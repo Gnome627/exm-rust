@@ -52,10 +52,12 @@ fn vec3(text: Option<&str>) -> Option<Vec3> {
     (v.len() >= 3).then(|| Vec3::new(v[0], v[1], v[2]))
 }
 
-pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
+/// Собрать дерево частей прототипа (`MainPartDescription` + `Parts`); возвращает и модель
+/// главной части — на ней ищутся точки крепления колёс.
+fn assemble(game: &Game, prototype: &str) -> Result<(VehicleSpec, gam::Model)> {
     let chain = game.prototype_chain(prototype);
     if chain.is_empty() {
-        bail!("нет прототипа машины {prototype}");
+        bail!("нет прототипа {prototype}");
     }
 
     // Какой прототип стоит в каждом гнезде: потомок перекрывает предка.
@@ -70,7 +72,7 @@ pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
         }
     }
 
-    let layout = chain.iter().find_map(|p| p.child("MainPartDescription")).context("у машины нет MainPartDescription")?;
+    let layout = chain.iter().find_map(|p| p.child("MainPartDescription")).context("нет MainPartDescription")?;
     let mut spec = VehicleSpec {
         prototype: prototype.to_string(),
         parts: Vec::new(),
@@ -84,7 +86,18 @@ pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
         camera_max_dist: game.prototype_f32(prototype, "CameraMaxDist").unwrap_or(25.0),
         hull: Vec::new(),
     };
-    let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec, 0)?.context("у машины нет шасси")?;
+    let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec, 0)?.context("нет главной части")?;
+    Ok((spec, chassis))
+}
+
+/// Неподвижные части составного объекта без колёс — турели: дот и орудие на нём.
+pub fn static_parts(game: &Game, prototype: &str) -> Result<Vec<Part>> {
+    Ok(assemble(game, prototype)?.0.parts)
+}
+
+pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
+    let (mut spec, chassis) = assemble(game, prototype)?;
+    let chain = game.prototype_chain(prototype);
 
     // Колёса перечислены по осям, слева направо: 0 и 1 — первая ось, 2 и 3 — вторая.
     let wheels = chain.iter().find_map(|p| p.child("Wheels"));

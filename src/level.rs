@@ -5,6 +5,7 @@
 
 use crate::formats::{gam, tagged::Tagged, xml};
 use crate::game::Game;
+use crate::vehicle;
 use anyhow::{ensure, Context, Result};
 use glam::{Mat3, Quat, Vec3};
 use std::collections::HashMap;
@@ -198,7 +199,7 @@ impl Level {
         let mut vehicles = Vec::new();
         match xml::load(&file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
-                collect_scene(&scene, game, &mut placements);
+                collect_scene(&scene, game, &terrain, &mut placements);
                 collect_wires(&scene, game, &mut placements);
                 player = find_player(&scene);
                 collect_vehicles(&scene, game, &mut vehicles);
@@ -395,36 +396,100 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
     }
 }
 
-/// Объекты сцены из `dynamicscene.xml`, у чьих прототипов есть модель: деревья, ящики, постройки.
-fn collect_scene(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
-    for obj in scene.children_named("Object") {
+/// Числа ломаемого объекта, если прототип — `BreakableObject`.
+fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
+    game.prototype_attr(proto, "Class").is_some_and(|c| c == "BreakableObject").then(|| {
+        let size = game
+            .prototype_attr(proto, "Size")
+            .map(|s| s.split_whitespace().filter_map(|v| v.parse::<f32>().ok()).collect::<Vec<_>>())
+            .filter(|v| v.len() >= 3)
+            .map(|v| Vec3::new(v[0], v[1], v[2]))
+            .unwrap_or(Vec3::new(1.0, 2.0, 1.0));
+        Breakable {
+            size: size.max(Vec3::splat(0.2)),
+            mass: game.prototype_f32(proto, "Mass").unwrap_or(100.0),
+            critical_energy: game.prototype_f32(proto, "CriticalHitEnergy").unwrap_or(0.0),
+        }
+    })
+}
+
+/// Поставить один объект по прототипу: простую модель, турель из частей (дот и орудие).
+/// Машины здесь не ставятся — у них своя сборка с физикой.
+fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec<Placement>) {
+    let class = game.prototype_attr(proto, "Class").unwrap_or("");
+    if class == "Vehicle" || class == "RopeObj" {
+        return;
+    }
+    if let Some(model) = game.prototype_model(proto) {
+        if game.model_file(model).is_some() {
+            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true });
+        }
+        return;
+    }
+    if game.prototype_chain(proto).iter().any(|p| p.child("MainPartDescription").is_some()) {
+        match vehicle::static_parts(game, proto) {
+            Ok(parts) => {
+                let base = glam::Mat4::from_rotation_translation(rot, pos);
+                for part in parts {
+                    let (scale, rot, pos) = (base * part.local).to_scale_rotation_translation();
+                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true });
+                }
+            }
+            Err(e) => eprintln!("объект {proto}: {e:#}"),
+        }
+    }
+}
+
+/// Объекты сцены из `dynamicscene.xml` на любой глубине вложенности: деревья, ящики, турели,
+/// а также содержимое заготовок (`ObjInfos` баррикад и `ObjPrefab`) — оно в сцену не записано
+/// и создаётся при загрузке, как в `objprefab.cpp` оригинала.
+fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut Vec<Placement>) {
+    for obj in node.children_named("Object") {
+        collect_scene(obj, game, terrain, out);
         let (Some(proto), Some(p)) = (obj.attr("Prototype"), obj.attr_floats("Pos")) else { continue };
-        let Some(model) = game.prototype_model(proto) else { continue };
-        if p.len() < 3 || game.model_file(model).is_none() {
+        if p.len() < 3 {
             continue;
         }
-        let breakable = game.prototype_attr(proto, "Class").is_some_and(|c| c == "BreakableObject").then(|| {
-            let size = game
-                .prototype_attr(proto, "Size")
-                .map(|s| s.split_whitespace().filter_map(|v| v.parse::<f32>().ok()).collect::<Vec<_>>())
-                .filter(|v| v.len() >= 3)
-                .map(|v| Vec3::new(v[0], v[1], v[2]))
-                .unwrap_or(Vec3::new(1.0, 2.0, 1.0));
-            Breakable {
-                size: size.max(Vec3::splat(0.2)),
-                mass: game.prototype_f32(proto, "Mass").unwrap_or(100.0),
-                critical_energy: game.prototype_f32(proto, "CriticalHitEnergy").unwrap_or(0.0),
+        let pos = Vec3::new(p[0], p[1], p[2]);
+        let rot = parse_rot(obj.attr_floats("Rot"));
+        place_prototype(game, proto, pos, rot, out);
+
+        let Some(infos) = game.prototype_chain(proto).iter().find_map(|p| p.child("ObjInfos")) else { continue };
+        // Что из заготовки уже записано в сцену своим объектом — второй раз не ставится.
+        let saved: Vec<&str> = obj
+            .children_named("Object")
+            .filter(|c| c.attr("Pos").is_some())
+            .filter_map(|c| c.attr("Prototype").and_then(|p| game.prototype_attr(p, "Class")))
+            .collect();
+        for info in infos.children_named("ObjInfo") {
+            let Some(child) = info.attr("Prototype") else { continue };
+            let class = game.prototype_attr(child, "Class").unwrap_or("");
+            if saved.contains(&class) {
+                continue;
             }
-        });
-        out.push(Placement {
-            model: model.to_ascii_lowercase(),
-            pos: Vec3::new(p[0], p[1], p[2]),
-            rot: parse_rot(obj.attr_floats("Rot")),
-            scale: Vec3::ONE,
-            solid: false,
-            breakable,
-            casts_shadow: true,
-        });
+            let rel = info.attr_floats("RelPos").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ZERO);
+            let mut at = pos + rot * rel;
+            let child_rot = rot * parse_rot(info.attr_floats("RelRot"));
+            match info.attr("ModelName").filter(|m| !m.is_empty() && game.model_file(m).is_some()) {
+                // Обстановка без прототипа с моделью: модель и масштаб заданы прямо в заготовке.
+                Some(model) => out.push(Placement {
+                    model: model.to_ascii_lowercase(),
+                    pos: at,
+                    rot: child_rot,
+                    scale: Vec3::splat(info.attr_f32("Scale").unwrap_or(1.0)),
+                    solid: true,
+                    breakable: None,
+                    casts_shadow: true,
+                }),
+                None => {
+                    // Стены и турели баррикад стоят на земле, каждая на своей высоте.
+                    if class == "BreakableObject" || class == "StaticAutoGun" {
+                        at.y = terrain.height(at.x, at.z) + rel.y;
+                    }
+                    place_prototype(game, child, at, child_rot, out);
+                }
+            }
+        }
     }
 }
 
