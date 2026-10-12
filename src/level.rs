@@ -1,0 +1,400 @@
+//! Уровень: всё, что лежит в `data/maps/<карта>` и нужно, чтобы его показать.
+//!
+//! Оси как в игре: левая система, Y вверх, +Z север. Ячейка высот 8 юнитов, тайл покрытия
+//! и воды — 32. Форматы сняты в vibemapper (`FORMAT.md`) и сверены с исходниками retruxx.
+
+use crate::formats::{tagged::Tagged, xml};
+use crate::game::Game;
+use anyhow::{ensure, Context, Result};
+use glam::{Quat, Vec3};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub const CELL: f32 = 8.0;
+pub const TILE: f32 = 32.0;
+/// Квант высоты воды в `water.raw`.
+pub const WATER_STEP: f32 = 0.12;
+
+pub struct Terrain {
+    /// Сторона сетки высот в вершинах.
+    pub n: usize,
+    pub heights: Vec<f32>,
+}
+
+impl Terrain {
+    pub fn world_size(&self) -> f32 {
+        self.n as f32 * CELL
+    }
+
+    pub fn at(&self, col: usize, row: usize) -> f32 {
+        self.heights[row.min(self.n - 1) * self.n + col.min(self.n - 1)]
+    }
+
+    /// Высота рельефа в мировой точке, билинейно — так стоят объекты оригинала.
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        let max = (self.n - 1) as f32;
+        let (fx, fz) = ((x / CELL).clamp(0.0, max), (z / CELL).clamp(0.0, max));
+        let (c, r) = (fx.floor() as usize, fz.floor() as usize);
+        let (tx, tz) = (fx - c as f32, fz - r as f32);
+        let top = self.at(c, r) * (1.0 - tx) + self.at(c + 1, r) * tx;
+        let bottom = self.at(c, r + 1) * (1.0 - tx) + self.at(c + 1, r + 1) * tx;
+        top * (1.0 - tz) + bottom * tz
+    }
+}
+
+pub struct Water {
+    pub side: usize,
+    /// Уровень в квантах `WATER_STEP`; ноль — воды в тайле нет.
+    pub levels: Vec<u16>,
+}
+
+impl Water {
+    /// Уровень воды в мировой точке; ноль — воды здесь нет.
+    pub fn level_at(&self, x: f32, z: f32) -> f32 {
+        if x < 0.0 || z < 0.0 {
+            return 0.0;
+        }
+        let (col, row) = ((x / TILE) as usize, (z / TILE) as usize);
+        if col >= self.side || row >= self.side {
+            return 0.0;
+        }
+        self.levels[row * self.side + col] as f32 * WATER_STEP
+    }
+}
+
+pub struct TileMap {
+    pub side: usize,
+    /// Пути текстур относительно `data/tiles`.
+    pub palette: Vec<String>,
+    /// Индекс в палитре на каждую ячейку 32x32.
+    pub cells: Vec<u8>,
+}
+
+/// Модель, поставленная в мир.
+pub struct Placement {
+    /// id из `animmodels.xml`.
+    pub model: String,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub scale: Vec3,
+    /// Твёрдая обстановка из `world.xml`: в неё упираются. Объекты сцены (деревья, ящики)
+    /// в оригинале ломаются и двигаются — пока сквозь них проезжают.
+    pub solid: bool,
+    /// Ломаемый объект сцены: дерево, забор, столб, бочка.
+    pub breakable: Option<Breakable>,
+}
+
+/// Числа ломаемого объекта из его прототипа (`breakableobjects.xml`).
+#[derive(Clone, Copy)]
+pub struct Breakable {
+    /// Коробка столкновений: полные размеры, стоит на земле.
+    pub size: Vec3,
+    pub mass: f32,
+    /// Энергия удара, после которой объект срывается с места; меньше нуля — не срывается никогда.
+    pub critical_energy: f32,
+}
+
+/// Цвета погоды на одно время суток, 0..1.
+#[derive(Clone, Copy)]
+pub struct Light {
+    pub sky: Vec3,
+    pub fog: Vec3,
+    pub ambient: Vec3,
+    pub diffuse: Vec3,
+    /// Направление на солнце.
+    pub sun_dir: Vec3,
+    /// Множитель высоты купола неба из погоды.
+    pub sky_dome_factor: f32,
+}
+
+pub struct Level {
+    pub name: String,
+    pub dir: PathBuf,
+    pub keys: HashMap<String, String>,
+    pub terrain: Terrain,
+    pub water: Water,
+    pub tiles: TileMap,
+    pub lightmap: Option<PathBuf>,
+    /// Текстура облаков на куполе неба.
+    pub clouds: Option<PathBuf>,
+    /// Высота купола неба над камерой в его середине.
+    pub sky_dome_height: f32,
+    pub light: Light,
+    /// Дороги и обрывы готовой геометрией: по ней и рисуют, и ездят.
+    pub roads: Vec<crate::roads::RoadBatch>,
+    pub grass: PathBuf,
+    pub placements: Vec<Placement>,
+    /// Стартовая камера из секции CAMERA: позиция и углы в градусах.
+    pub camera: Option<(Vec3, f32, f32)>,
+    /// Машина игрока из `dynamicscene.xml`.
+    pub player: Option<PlayerStart>,
+}
+
+pub struct PlayerStart {
+    /// Прототип машины, например `Bug01`.
+    pub prototype: String,
+    pub pos: Vec3,
+    pub rot: Quat,
+}
+
+impl Level {
+    pub fn load(game: &Game, name: &str) -> Result<Self> {
+        let ssl = game.root.join("data/maps").join(format!("{name}.ssl"));
+        let ini = xml::load(&ssl)?;
+        let mut keys = HashMap::new();
+        let mut camera_keys = HashMap::new();
+        for section in ini.children_named("Section") {
+            let target = match section.attr("name") {
+                Some("LEVEL") => &mut keys,
+                Some("CAMERA") => &mut camera_keys,
+                _ => continue,
+            };
+            for key in section.children_named("Key") {
+                if let Some(k) = key.attr("name") {
+                    target.insert(k.to_string(), key.text.clone());
+                }
+            }
+        }
+        let dir = match keys.get("PATH") {
+            Some(p) if !p.is_empty() => game.resolve(p),
+            _ => game.root.join("data/maps").join(name),
+        };
+        let file = |key: &str, default: &str| {
+            dir.join(keys.get(key).filter(|v| !v.is_empty()).map(String::as_str).unwrap_or(default))
+        };
+
+        let terrain = load_terrain(&file("HIGHMAP", "displace.bin"))?;
+        let water = load_water(&file("DETMAP", "water.raw"), terrain.n)?;
+        let tiles = load_tiles(&file("TILES", "level.tile"), terrain.n)?;
+
+        let weather = keys.get("WEATHERTYPE").cloned().unwrap_or_default();
+        let detail = file("WEATHERDETAIL", "weatherdetail.xml");
+        let lightmap = weather_detail(&detail, &weather, "day", "LightmapTexture").map(|f| dir.join(f)).filter(|p| p.is_file());
+        let clouds = weather_detail(&detail, &weather, "day", "CloudsTexture")
+            .map(|f| game.root.join("data/weathertexs").join(f))
+            .filter(|p| p.is_file());
+        let light = load_light(game, &keys, &weather, "day");
+        // Купол неба: ширина по размеру уровня в патчах, высота — через делитель карты и погоды.
+        let patches = terrain.n as f32 / 16.0;
+        let divider = keys.get("SKYDOMEDIVIDER").and_then(|v| v.trim().parse::<f32>().ok()).filter(|d| *d > 0.0).unwrap_or(8.0);
+        let sky_dome_height = sky_dome_width(patches) / (divider * light.sky_dome_factor);
+        let roads = crate::roads::build(game, &file("ROADSET", "roads.xml"), &file("ROADMAP", "levelroads.xml"), &terrain);
+        let grass = dir.join("grass.xml");
+
+        let mut placements = Vec::new();
+        match xml::load(&dir.join("world.xml")) {
+            Ok(world) => {
+                for node in &world.children {
+                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, &terrain, game, &mut placements);
+                }
+            }
+            Err(e) => eprintln!("world.xml: {e:#}"),
+        }
+        let mut player = None;
+        match xml::load(&file("SERVERDYN", "dynamicscene.xml")) {
+            Ok(scene) => {
+                collect_scene(&scene, game, &mut placements);
+                player = find_player(&scene);
+            }
+            Err(e) => eprintln!("dynamicscene.xml: {e:#}"),
+        }
+
+        let cam = |k: &str| camera_keys.get(k).and_then(|v| v.trim().parse::<f32>().ok());
+        let camera = match (cam("X"), cam("Y"), cam("Z")) {
+            (Some(x), Some(y), Some(z)) => {
+                Some((Vec3::new(x, y, z), cam("B").unwrap_or(0.0), cam("A").unwrap_or(0.0)))
+            }
+            _ => None,
+        };
+
+        Ok(Self {
+            name: name.to_string(),
+            dir,
+            keys,
+            terrain,
+            water,
+            tiles,
+            lightmap,
+            clouds,
+            sky_dome_height,
+            light,
+            roads,
+            grass,
+            placements,
+            camera,
+            player,
+        })
+    }
+}
+
+fn load_terrain(path: &std::path::Path) -> Result<Terrain> {
+    let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
+    let n = ((bytes.len() / 4) as f64).sqrt() as usize;
+    ensure!(n >= 2 && n * n * 4 == bytes.len(), "{}: размер {} не квадрат float32", path.display(), bytes.len());
+    let heights = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    Ok(Terrain { n, heights })
+}
+
+fn load_water(path: &std::path::Path, n: usize) -> Result<Water> {
+    let side = n / 4;
+    let levels = match std::fs::read(path) {
+        Ok(bytes) if bytes.len() == side * side * 2 => {
+            bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+        }
+        // Воды может не быть вовсе — карта от этого не ломается.
+        _ => vec![0; side * side],
+    };
+    Ok(Water { side, levels })
+}
+
+fn load_tiles(path: &std::path::Path, n: usize) -> Result<TileMap> {
+    let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
+    let file = Tagged::parse(&bytes).with_context(|| format!("{}", path.display()))?;
+    let mut r = file.require(0x0bad_f00d)?;
+    let side = r.u32()? as usize;
+    ensure!(side == n / 4, "сторона тайлмапа {side}, по рельефу ожидалось {}", n / 4);
+    let _base = r.len_str()?;
+    let count = r.u32()? as usize;
+    let mut palette = Vec::with_capacity(count);
+    for _ in 0..count {
+        palette.push(r.len_str()?);
+    }
+    // Младший байт ячейки — индекс в палитре, старшие почти всегда нули.
+    let cells = r.bytes(side * side * 4)?.chunks_exact(4).map(|c| c[0]).collect();
+    Ok(TileMap { side, palette, cells })
+}
+
+/// Сторона купола неба: уровень в патчах по 128 юнитов плюс запас в два патча.
+pub fn sky_dome_width(patches: f32) -> f32 {
+    (patches + 2.0) * 128.0
+}
+
+/// Текстура погоды на время суток (лайтмап, облака) — у каждой карты имена свои и лежат
+/// в weatherdetail.xml.
+fn weather_detail(detail: &std::path::Path, weather: &str, time: &str, attr: &str) -> Option<String> {
+    let root = xml::load(detail).ok()?;
+    let items: Vec<_> = root.children_named("WeatherItem").collect();
+    let item = items
+        .iter()
+        .find(|i| i.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(weather)))
+        .or(items.first())?;
+    let file = item
+        .children_named("ColorType")
+        .find(|c| c.attr("name") == Some(time))
+        .and_then(|c| c.attr(attr))
+        .map(str::to_string);
+    file
+}
+
+fn load_light(game: &Game, keys: &HashMap<String, String>, weather: &str, time: &str) -> Light {
+    let mut light = Light {
+        sky: Vec3::new(0.48, 0.57, 0.69),
+        fog: Vec3::new(0.91, 0.90, 0.82),
+        ambient: Vec3::splat(0.6),
+        diffuse: Vec3::splat(0.9),
+        sun_dir: Vec3::new(0.5, 0.7, 0.5).normalize(),
+        sky_dome_factor: 1.0,
+    };
+    if let Ok(root) = xml::load(&game.root.join("data/weather.xml")) {
+        let item = root
+            .children_named("WeatherItem")
+            .find(|i| i.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(weather)));
+        if let Some(item) = item {
+            let attr = format!("{time}Color");
+            let color = |tag: &str| {
+                let v = item.child(tag)?.attr_floats(&attr)?;
+                (v.len() >= 3).then(|| Vec3::new(v[0], v[1], v[2]) / 255.0)
+            };
+            light.sky = color("Sky").unwrap_or(light.sky);
+            light.fog = color("Fog").unwrap_or(light.fog);
+            light.ambient = color("Ambient").unwrap_or(light.ambient);
+            light.diffuse = color("Diffuse").unwrap_or(light.diffuse);
+            light.sky_dome_factor = item.attr_f32("skyDomeFactor").filter(|f| *f > 0.0).unwrap_or(1.0);
+        }
+    }
+    // Азимут от севера (+Z) к востоку (+X), возвышение от горизонта.
+    let num = |k: &str, d: f32| keys.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
+    let (az, asc) = (num("SUN_AZIMUTH", 45.0).to_radians(), num("SUN_DAY_ASCENTION", 55.0).to_radians());
+    light.sun_dir = Vec3::new(az.sin() * asc.cos(), asc.sin(), az.cos() * asc.cos()).normalize();
+    light
+}
+
+fn parse_rot(v: Option<Vec<f32>>) -> Quat {
+    match v.as_deref() {
+        Some([x, y, z, w]) => {
+            let q = Quat::from_xyzw(*x, *y, *z, *w);
+            if q.length_squared() > 1e-6 { q.normalize() } else { Quat::IDENTITY }
+        }
+        _ => Quat::IDENTITY,
+    }
+}
+
+/// Статичная обстановка из `world.xml`: дерево узлов, координаты детей — от родителя.
+fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>) {
+    if !node.name.eq_ignore_ascii_case("Node") {
+        return;
+    }
+    let org = node.attr_floats("org").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ZERO);
+    let mut pos = parent_pos + parent_rot * org;
+    // orgRel="1": высота отсчитывается от рельефа, а не от нуля мира.
+    if node.attr("orgRel") == Some("1") {
+        pos.y = terrain.height(pos.x, pos.z) + org.y;
+    }
+    let rot = parent_rot * parse_rot(node.attr_floats("rot"));
+    let class = node.attr("class").unwrap_or("");
+    if matches!(class, "SgAnimatedModelNode" | "SgGameUnitNode" | "SgStaticModelNode") {
+        if let Some(id) = node.attr("id") {
+            let scale = node.attr_floats("scale").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ONE);
+            if game.model_file(id).is_some() {
+                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None });
+            }
+        }
+    }
+    for child in &node.children {
+        collect_world(child, pos, rot, terrain, game, out);
+    }
+}
+
+/// Игрок — объект с прототипом `player`; его машина лежит внутри него.
+fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
+    let player = scene.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))?;
+    let car = player.children_named("Object").find(|o| o.attr("Pos").is_some())?;
+    let p = car.attr_floats("Pos").filter(|p| p.len() >= 3)?;
+    Some(PlayerStart {
+        prototype: car.attr("Prototype")?.to_string(),
+        pos: Vec3::new(p[0], p[1], p[2]),
+        rot: parse_rot(car.attr_floats("Rot")),
+    })
+}
+
+/// Объекты сцены из `dynamicscene.xml`, у чьих прототипов есть модель: деревья, ящики, постройки.
+fn collect_scene(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
+    for obj in scene.children_named("Object") {
+        let (Some(proto), Some(p)) = (obj.attr("Prototype"), obj.attr_floats("Pos")) else { continue };
+        let Some(model) = game.prototype_model(proto) else { continue };
+        if p.len() < 3 || game.model_file(model).is_none() {
+            continue;
+        }
+        let breakable = game.prototype_attr(proto, "Class").is_some_and(|c| c == "BreakableObject").then(|| {
+            let size = game
+                .prototype_attr(proto, "Size")
+                .map(|s| s.split_whitespace().filter_map(|v| v.parse::<f32>().ok()).collect::<Vec<_>>())
+                .filter(|v| v.len() >= 3)
+                .map(|v| Vec3::new(v[0], v[1], v[2]))
+                .unwrap_or(Vec3::new(1.0, 2.0, 1.0));
+            Breakable {
+                size: size.max(Vec3::splat(0.2)),
+                mass: game.prototype_f32(proto, "Mass").unwrap_or(100.0),
+                critical_energy: game.prototype_f32(proto, "CriticalHitEnergy").unwrap_or(0.0),
+            }
+        });
+        out.push(Placement {
+            model: model.to_ascii_lowercase(),
+            pos: Vec3::new(p[0], p[1], p[2]),
+            rot: parse_rot(obj.attr_floats("Rot")),
+            scale: Vec3::ONE,
+            solid: false,
+            breakable,
+        });
+    }
+}

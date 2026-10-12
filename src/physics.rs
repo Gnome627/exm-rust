@@ -1,0 +1,389 @@
+//! Физика: мир rapier с рельефом и машина на лучевых колёсах.
+//!
+//! Оригинал держит колёса отдельными телами на шарнирах ODE; здесь корпус — одно твёрдое тело,
+//! а каждое колесо — луч вниз с пружиной и силой сцепления в точке касания. Числа из прототипов
+//! (масса, скорость, скорость руля, ход подвески) используются, остальное подобрано.
+
+use crate::formats::gam;
+use crate::game::Game;
+use crate::level::{Level, Terrain, CELL};
+use std::collections::HashMap;
+use crate::vehicle::VehicleSpec;
+use glam::{Mat4, Quat, Vec3};
+use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
+use rapier3d::na::{DMatrix, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
+use rapier3d::prelude::*;
+
+pub const STEP: f32 = 1.0 / 60.0;
+/// Массы в прототипах заданы в условных единицах оригинала; во столько раз они легче килограммов.
+const MASS_SCALE: f32 = 10.0;
+/// Разгон на полном газу с места, м/с².
+const ACCELERATION: f32 = 6.0;
+const MAX_STEER: f32 = 0.6;
+/// Длина пружины в покое и её ход на единицу `SuspensionRange`.
+const SUSPENSION_REST: f32 = 0.35;
+const SUSPENSION_TRAVEL: f32 = 0.3;
+/// Сорванный объект легче, чем записано в прототипе: в оригинале дерево остаётся на шарнире
+/// и просто отгибается, здесь оно свободное тело, и полная масса останавливала бы машину.
+const BROKEN_MASS_SCALE: f32 = 1.5;
+/// Доля скорости, которую машина сохраняет, сбив объект.
+const BREAK_SPEED_KEEP: f32 = 0.88;
+
+/// Ломаемый объект: стоит неподвижно, пока в него не въедут достаточно сильно.
+struct BreakableBody {
+    body: RigidBodyHandle,
+    /// Номер расстановки в уровне — по нему рендер двигает модель.
+    placement: usize,
+    critical_energy: f32,
+    broken: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Input {
+    /// 1 — газ вперёд, -1 — назад.
+    pub throttle: f32,
+    /// -1 — влево, 1 — вправо.
+    pub steer: f32,
+    pub handbrake: bool,
+}
+
+fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
+    Isometry3::from_parts(Translation3::new(pos.x, pos.y, pos.z), UnitQuaternion::from_quaternion(Quaternion::new(rot.w, rot.x, rot.y, rot.z)))
+}
+
+pub struct Physics {
+    gravity: Vector<Real>,
+    params: IntegrationParameters,
+    pipeline: PhysicsPipeline,
+    islands: IslandManager,
+    broad: DefaultBroadPhase,
+    narrow: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    ccd: CCDSolver,
+    query: QueryPipeline,
+    breakables: Vec<BreakableBody>,
+    breakable_colliders: HashMap<ColliderHandle, usize>,
+}
+
+pub struct Car {
+    body: RigidBodyHandle,
+    collider: ColliderHandle,
+    /// Масса в единицах оригинала — в них же заданы пороги ломаемых объектов.
+    game_mass: f32,
+    controller: DynamicRayCastVehicleController,
+    /// Точки крепления колёс и их рулевой множитель.
+    wheels: Vec<(Mat4, f32)>,
+    mass: f32,
+    max_speed: f32,
+    steering_speed: f32,
+    steer: f32,
+}
+
+impl Physics {
+    pub fn new(terrain: &Terrain) -> Self {
+        let mut colliders = ColliderSet::new();
+        // Рельеф: строка матрицы идёт вдоль Z, столбец — вдоль X, как в displace.bin.
+        let n = terrain.n;
+        let heights = DMatrix::from_fn(n, n, |row, col| terrain.at(col, row));
+        let size = (n - 1) as f32 * CELL;
+        colliders.insert(
+            ColliderBuilder::heightfield(heights, Vector3::new(size, 1.0, size))
+                .translation(Vector3::new(size * 0.5, 0.0, size * 0.5))
+                .friction(1.0),
+        );
+        let mut params = IntegrationParameters::default();
+        params.dt = STEP;
+        Self {
+            gravity: Vector3::new(0.0, -9.81, 0.0),
+            params,
+            pipeline: PhysicsPipeline::new(),
+            islands: IslandManager::new(),
+            broad: DefaultBroadPhase::new(),
+            narrow: NarrowPhase::new(),
+            bodies: RigidBodySet::new(),
+            colliders,
+            impulse_joints: ImpulseJointSet::new(),
+            multibody_joints: MultibodyJointSet::new(),
+            ccd: CCDSolver::new(),
+            query: QueryPipeline::new(),
+            breakables: Vec::new(),
+            breakable_colliders: HashMap::new(),
+        }
+    }
+
+    /// Твёрдая обстановка карты: постройки, камни, мосты. Берётся сетка столкновений модели,
+    /// а если её нет — примитивы. Возвращает число поставленных тел.
+    pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
+        let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();
+        let mut count = 0;
+        for p in level.placements.iter().filter(|p| p.solid) {
+            let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
+            let Some(model) = model else { continue };
+            let place = iso(p.pos, p.rot);
+            if let Some(mesh) = &model.collision {
+                // Масштаб экземпляра запекается в вершины: у коллайдера своего масштаба нет.
+                let points = mesh.points.iter().map(|v| Point3::new(v[0] * p.scale.x, v[1] * p.scale.y, v[2] * p.scale.z)).collect();
+                let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+                self.colliders.insert(ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
+                count += 1;
+                continue;
+            }
+            if model.geoms.is_empty() {
+                continue;
+            }
+            for geom in &model.geoms {
+                let [x, y, z, w] = geom.rotation;
+                let rot = Quat::from_xyzw(x, y, z, w);
+                let rot = if rot.length_squared() > 1e-6 { rot.normalize() } else { Quat::IDENTITY };
+                let local = iso(Vec3::from(geom.translation) * p.scale, rot);
+                let s = Vec3::from(geom.sizes) * p.scale;
+                let shape = match geom.kind {
+                    gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
+                    // Ось цилиндра в данных не подписана; берётся вертикальная — так стоят столбы.
+                    gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
+                    _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
+                };
+                self.colliders.insert(shape.position(place * local).friction(0.8));
+                count += 1;
+            }
+        }
+        // Ломаемые объекты: коробка из прототипа, стоящая на земле. Отдельная группа столкновений —
+        // чтобы камера не дёргалась от каждого дерева между ней и машиной.
+        for (index, p) in level.placements.iter().enumerate() {
+            let Some(b) = p.breakable else { continue };
+            let body = self.bodies.insert(RigidBodyBuilder::fixed().position(iso(p.pos, p.rot)));
+            let collider = ColliderBuilder::cuboid(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5)
+                .translation(Vector3::new(0.0, b.size.y * 0.5, 0.0))
+                .mass(b.mass * BROKEN_MASS_SCALE)
+                .friction(0.7)
+                .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+            let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+            self.breakable_colliders.insert(handle, self.breakables.len());
+            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false });
+        }
+
+        // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
+        // тоже отдельная сетка столкновений. Мосты из дорожных кусков держат машину именно так.
+        for batch in &level.roads {
+            if batch.indices.len() < 3 {
+                continue;
+            }
+            let points = batch.vertices.iter().map(|v| Point3::new(v.pos[0], v.pos[1], v.pos[2])).collect();
+            let triangles = batch.indices.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+            self.colliders.insert(ColliderBuilder::trimesh(points, triangles).friction(1.0));
+            count += 1;
+        }
+        count
+    }
+
+    /// Расстояние от точки вдоль луча до первой преграды (рельеф, обстановка), не считая машины.
+    pub fn ray_distance(&self, car: &Car, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        self.query
+            .cast_ray(
+                &self.bodies,
+                &self.colliders,
+                &ray,
+                max,
+                true,
+                QueryFilter::default().exclude_rigid_body(car.body).groups(InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2))),
+            )
+            .map(|(_, toi)| toi)
+    }
+
+    pub fn add_car(&mut self, spec: &VehicleSpec, pos: Vec3, rot: Quat) -> Car {
+        let mass = spec.mass.max(10.0) * MASS_SCALE;
+        // Распределение массы — ящик MassSize, сдвинутый на MassTranslation (обычно вниз).
+        let s = spec.mass_size;
+        let inertia = Vector3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (mass / 12.0);
+        let o = spec.mass_offset;
+        let position = iso(pos, rot);
+        let body = self.bodies.insert(
+            RigidBodyBuilder::dynamic()
+                .position(position)
+                .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y + 0.6, o.z), mass, inertia))
+                .linear_damping(0.05)
+                .angular_damping(0.6)
+                .can_sleep(false),
+        );
+        // Корпус для столкновений — над колёсами, чтобы не цеплял землю на ровном месте.
+        let collider = ColliderBuilder::cuboid(s.x * 0.33, 0.5, s.z * 0.4)
+            .translation(Vector3::new(0.0, 1.0, 0.0))
+            .density(0.0)
+            .friction(0.4);
+        let collider = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+
+        let mut controller = DynamicRayCastVehicleController::new(body);
+        controller.index_up_axis = 1;
+        controller.index_forward_axis = 2;
+        let mut wheels = Vec::new();
+        for wheel in &spec.wheels {
+            let mount = wheel.mount.w_axis.truncate();
+            let tuning = WheelTuning {
+                suspension_stiffness: 28.0,
+                suspension_compression: 2.6,
+                suspension_damping: 3.4,
+                max_suspension_travel: SUSPENSION_TRAVEL * wheel.suspension_range,
+                friction_slip: 2.2,
+                // Потолок силы пружины — с запасом от веса машины: иначе тяжёлые садятся на днище.
+                max_suspension_force: mass * 9.81 * 4.0 / spec.wheels.len() as f32,
+                ..Default::default()
+            };
+            controller.add_wheel(
+                Point3::new(mount.x, mount.y + SUSPENSION_REST, mount.z),
+                Vector3::new(0.0, -1.0, 0.0),
+                Vector3::new(-1.0, 0.0, 0.0),
+                SUSPENSION_REST,
+                wheel.radius,
+                &tuning,
+            );
+            wheels.push((wheel.mount, wheel.steering));
+        }
+        Car { body, collider, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0 }
+    }
+
+    /// Один шаг длиной `STEP`.
+    pub fn step(&mut self, car: &mut Car, input: Input) {
+        let (forward, velocity) = {
+            let body = &self.bodies[car.body];
+            let f = body.rotation() * Vector3::z();
+            (f, *body.linvel())
+        };
+        let speed = forward.dot(&velocity);
+        let spin = *self.bodies[car.body].angvel();
+
+        // Руль доворачивается со скоростью из прототипа и зажимается на большой скорости.
+        let limit = MAX_STEER / (1.0 + speed.abs() / 14.0);
+        let target = input.steer.clamp(-1.0, 1.0) * limit;
+        let rate = car.steering_speed * 2.0 * STEP;
+        car.steer += (target - car.steer).clamp(-rate, rate);
+
+        // Газ против движения — это тормоз; тяга спадает к максимальной скорости.
+        let throttle = input.throttle.clamp(-1.0, 1.0);
+        let braking = (throttle > 0.0 && speed < -1.0) || (throttle < 0.0 && speed > 1.0);
+        let top = if throttle >= 0.0 { car.max_speed } else { car.max_speed * 0.35 };
+        let fade = (1.0 - (speed.abs() / top).powi(2)).clamp(0.0, 1.0);
+        let engine = if braking { 0.0 } else { throttle * car.mass * ACCELERATION * fade / car.wheels.len() as f32 };
+        let brake = if input.handbrake || braking {
+            car.mass * 0.012
+        } else if throttle == 0.0 {
+            car.mass * 0.0008
+        } else {
+            0.0
+        };
+
+        for (wheel, (_, steering)) in car.controller.wheels_mut().iter_mut().zip(&car.wheels) {
+            wheel.engine_force = engine;
+            wheel.brake = brake;
+            wheel.steering = car.steer * steering;
+        }
+        car.controller.update_vehicle(
+            STEP,
+            &mut self.bodies,
+            &self.colliders,
+            &self.query,
+            QueryFilter::exclude_dynamic().exclude_rigid_body(car.body),
+        );
+        self.pipeline.step(
+            &self.gravity,
+            &self.params,
+            &mut self.islands,
+            &mut self.broad,
+            &mut self.narrow,
+            &mut self.bodies,
+            &mut self.colliders,
+            &mut self.impulse_joints,
+            &mut self.multibody_joints,
+            &mut self.ccd,
+            Some(&mut self.query),
+            &(),
+            &(),
+        );
+
+        // Во что машина упёрлась на этом шаге. Удар сильнее порога срывает объект с места, и он
+        // падает как обычное тело; машина при этом почти не теряет ход. Слабый удар её останавливает.
+        let energy = 0.5 * car.game_mass * velocity.norm_squared();
+        let mut hit = Vec::new();
+        for pair in self.narrow.contact_pairs_with(car.collider) {
+            if !pair.has_any_active_contact {
+                continue;
+            }
+            let other = if pair.collider1 == car.collider { pair.collider2 } else { pair.collider1 };
+            if let Some(&index) = self.breakable_colliders.get(&other) {
+                let b = &self.breakables[index];
+                if !b.broken && b.critical_energy >= 0.0 && energy > b.critical_energy {
+                    hit.push(index);
+                }
+            }
+        }
+        if !hit.is_empty() {
+            for index in hit {
+                let b = &mut self.breakables[index];
+                b.broken = true;
+                let body = &mut self.bodies[b.body];
+                body.set_body_type(RigidBodyType::Dynamic, true);
+                // Объект получает толчок по ходу машины.
+                body.set_linvel(velocity * 0.6, true);
+            }
+            let body = &mut self.bodies[car.body];
+            body.set_linvel(velocity * BREAK_SPEED_KEEP, true);
+            body.set_angvel(spin, true);
+        }
+    }
+
+    /// Сорванные объекты, которые ещё двигаются: номер расстановки и положение в мире.
+    pub fn moving_breakables(&self) -> impl Iterator<Item = (usize, Mat4)> + '_ {
+        self.breakables.iter().filter(|b| b.broken).filter_map(|b| {
+            let body = &self.bodies[b.body];
+            if body.is_sleeping() {
+                return None;
+            }
+            let (t, q) = (body.translation(), body.rotation().coords);
+            Some((b.placement, Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x, t.y, t.z))))
+        })
+    }
+
+    pub fn broken_count(&self) -> usize {
+        self.breakables.iter().filter(|b| b.broken).count()
+    }
+
+    /// Положение корпуса в мире.
+    pub fn car_transform(&self, car: &Car) -> Mat4 {
+        let iso = self.bodies[car.body].position();
+        let (t, q) = (iso.translation.vector, iso.rotation.coords);
+        Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x, t.y, t.z))
+    }
+
+    /// Скорость вдоль корпуса, м/с.
+    pub fn car_speed(&self, car: &Car) -> f32 {
+        let body = &self.bodies[car.body];
+        (body.rotation() * Vector3::z()).dot(body.linvel())
+    }
+
+    /// Положения колёс в мире: ход подвески, поворот руля и вращение поверх точки крепления.
+    pub fn wheel_transforms(&self, car: &Car) -> Vec<Mat4> {
+        let chassis = self.car_transform(car);
+        car.controller
+            .wheels()
+            .iter()
+            .zip(&car.wheels)
+            .map(|(wheel, (mount, _))| {
+                let at = mount.w_axis.truncate();
+                let drop = wheel.raycast_info().suspension_length - SUSPENSION_REST;
+                let mount_rot = Mat4::from_quat(Quat::from_mat4(mount));
+                chassis
+                    * Mat4::from_translation(Vec3::new(at.x, at.y - drop, at.z))
+                    * Mat4::from_rotation_y(wheel.steering)
+                    * Mat4::from_rotation_x(wheel.rotation)
+                    * mount_rot
+            })
+            .collect()
+    }
+
+    pub fn wheels_on_ground(&self, car: &Car) -> usize {
+        car.controller.wheels().iter().filter(|w| w.raycast_info().is_in_contact).count()
+    }
+}

@@ -1,0 +1,614 @@
+//! exm — новый движок для ресурсов Ex Machina / Hard Truck Apocalypse.
+//!
+//! Этап 1: просмотр карты. Грузит уровень из оригинальной папки `data` и показывает
+//! ландшафт, воду и расставленные модели со свободной камерой.
+
+mod camera;
+mod formats;
+mod game;
+mod grass;
+mod level;
+mod physics;
+mod render;
+mod roads;
+mod vehicle;
+
+use anyhow::{bail, Context, Result};
+use camera::Camera;
+use game::Game;
+use glam::{Mat4, Vec3};
+use level::Level;
+use render::Renderer;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+const USAGE: &str = "\
+exm [карта] [параметры]
+
+  карта                 имя из data/maps (по умолчанию r1m1)
+  --game <путь>         папка игры (где лежит data); иначе ищется от текущей папки
+  --cam x y z рыск танг камера: позиция и углы в градусах (рыск 0 — на север)
+  --shot <файл.png>     нарисовать один кадр без окна и сохранить
+  --size <ШxВ>          размер окна или снимка (по умолчанию 1600x900)
+  --fog <начало> <конец> туман в метрах (по умолчанию как в игре: 256 1434)
+  --info                напечатать сводку по карте и выйти
+  --drive <сек>         вместе с --shot: проехать на машине игрока столько секунд и снять
+  --car x z рыск        поставить машину игрока в другое место карты
+  --throttle <-1..1>    газ для --drive (по умолчанию 1)
+  --steer <-1..1>       руль для --drive (по умолчанию 0)
+
+Управление машиной: W/S — газ и тормоз/задний ход, A/D — руль, пробел — ручной тормоз.
+Камера как в игре: щелчок в окне забирает мышь, она вращает камеру вокруг машины, колесо
+меняет дистанцию; Tab отпускает мышь. F — свободная камера и обратно. Свободная камера: WASD — движение, Q/E — вниз/вверх,
+правая кнопка мыши — обзор, Shift — быстрее, колесо — скорость. Esc — выход.";
+
+struct Args {
+    map: String,
+    game: Option<PathBuf>,
+    cam: Option<[f32; 5]>,
+    shot: Option<PathBuf>,
+    size: (u32, u32),
+    fog: (f32, f32),
+    info: bool,
+    drive: Option<f32>,
+    car: Option<[f32; 3]>,
+    throttle: f32,
+    steer: f32,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, steer: 0.0 };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
+        match a.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--game" => args.game = Some(value("--game")?.into()),
+            "--shot" => args.shot = Some(value("--shot")?.into()),
+            "--info" => args.info = true,
+            "--drive" => args.drive = Some(value("--drive")?.parse().context("--drive ждёт число секунд")?),
+            "--car" => {
+                let mut car = [0.0; 3];
+                for c in &mut car {
+                    *c = value("--car")?.parse().context("--car ждёт три числа")?;
+                }
+                args.car = Some(car);
+            }
+            "--throttle" => args.throttle = value("--throttle")?.parse().context("--throttle ждёт число")?,
+            "--steer" => args.steer = value("--steer")?.parse().context("--steer ждёт число")?,
+            "--fog" => {
+                let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
+                let end: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
+                args.fog = (start, end.max(start + 1.0));
+            }
+            "--size" => {
+                let v = value("--size")?;
+                let (w, h) = v.split_once(['x', 'X']).context("--size ждёт ШxВ")?;
+                args.size = (w.parse()?, h.parse()?);
+            }
+            "--cam" => {
+                let mut cam = [0.0; 5];
+                for c in &mut cam {
+                    *c = value("--cam")?.parse().context("--cam ждёт пять чисел")?;
+                }
+                args.cam = Some(cam);
+            }
+            other if other.starts_with("--") => bail!("неизвестный параметр {other}\n\n{USAGE}"),
+            other => args.map = other.to_string(),
+        }
+    }
+    Ok(args)
+}
+
+fn start_camera(args: &Args, level: &Level) -> Camera {
+    if let Some([x, y, z, yaw, pitch]) = args.cam {
+        return Camera::new(Vec3::new(x, y, z), yaw, pitch);
+    }
+    // По умолчанию — над серединой карты, взгляд на север с наклоном.
+    let c = level.terrain.world_size() / 2.0;
+    let (x, z) = level.camera.map(|(p, _, _)| (p.x, p.z)).unwrap_or((c, c));
+    Camera::new(Vec3::new(x, level.terrain.height(x, z) + 60.0, z), 0.0, -15.0)
+}
+
+/// Машина игрока: физика плюс её модели в рендере.
+struct Drive {
+    physics: physics::Physics,
+    car: physics::Car,
+    /// Номера моделей в рендере: неподвижные части с их местом на корпусе и колёса.
+    parts: Vec<(usize, Mat4)>,
+    wheels: Vec<usize>,
+    /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
+    /// углы задаёт мышь, дистанцию — колесо.
+    camera_height: f32,
+    camera_max_dist: f32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    /// Текущая дистанция и та, к которой она идёт.
+    rho: f32,
+    desired: f32,
+}
+
+/// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
+const CAMERA_DISTANCE: f32 = 25.0;
+const CAMERA_DISTANCE_SPEED: f32 = 20.0;
+/// Ближе этого к преграде и к воде камера не подходит.
+const CAMERA_RADIUS: f32 = 0.6;
+/// Градусов поворота камеры на единицу движения мыши (0.003 рад в оригинале).
+const MOUSE_SENSITIVITY: f32 = 0.172;
+
+impl Drive {
+    fn new(game: &Game, level: &Level, renderer: &mut Renderer, place: Option<[f32; 3]>) -> Option<Self> {
+        let start = level.player.as_ref()?;
+        let (start_pos, start_rot) = match place {
+            Some([x, z, yaw]) => (Vec3::new(x, f32::MIN, z), glam::Quat::from_rotation_y(yaw.to_radians())),
+            None => (start.pos, start.rot),
+        };
+        let spec = match vehicle::build(game, &start.prototype) {
+            Ok(spec) => spec,
+            Err(e) => {
+                eprintln!("машина игрока: {e:#}");
+                return None;
+            }
+        };
+        let mut physics = physics::Physics::new(&level.terrain);
+        let solids = physics.add_statics(game, level);
+        // Сцена хранит высоту машины приблизительно; ставим её над землёй, дальше сядет сама.
+        let ground = level.terrain.height(start_pos.x, start_pos.z);
+        let pos = Vec3::new(start_pos.x, start_pos.y.max(ground + 1.2), start_pos.z);
+        let car = physics.add_car(&spec, pos, start_rot);
+        let parts = spec.parts.iter().filter_map(|p| Some((renderer.add_dynamic(game, &p.model)?, p.local))).collect();
+        let wheels = spec.wheels.iter().filter_map(|w| renderer.add_dynamic(game, &w.model)).collect();
+        println!("твёрдых тел обстановки: {solids}");
+        println!(
+            "машина {}: частей {}, колёс {}, масса {:.0}, предел {:.0} км/ч",
+            spec.prototype,
+            spec.parts.len(),
+            spec.wheels.len(),
+            spec.mass,
+            spec.max_speed
+        );
+        // Сначала камера смотрит вдоль машины, чуть сверху.
+        let forward = start_rot * Vec3::Z;
+        let distance = CAMERA_DISTANCE.min(spec.camera_max_dist);
+        Some(Self {
+            physics,
+            car,
+            parts,
+            wheels,
+            camera_height: spec.camera_height,
+            camera_max_dist: spec.camera_max_dist,
+            orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
+            orbit_pitch: -12.0,
+            rho: distance,
+            desired: distance,
+        })
+    }
+
+    fn step(&mut self, input: physics::Input) {
+        self.physics.step(&mut self.car, input);
+    }
+
+    /// Передать рендеру текущие положения корпуса и колёс.
+    fn sync(&self, renderer: &mut Renderer) {
+        let chassis = self.physics.car_transform(&self.car);
+        for (handle, local) in &self.parts {
+            renderer.set_dynamic(*handle, chassis * *local);
+        }
+        for (handle, transform) in self.wheels.iter().zip(self.physics.wheel_transforms(&self.car)) {
+            renderer.set_dynamic(*handle, transform);
+        }
+        for (placement, transform) in self.physics.moving_breakables() {
+            renderer.set_placement(placement, transform);
+        }
+    }
+
+    fn turn_camera(&mut self, dx: f32, dy: f32) {
+        self.orbit_yaw = (self.orbit_yaw + dx * MOUSE_SENSITIVITY).rem_euclid(360.0);
+        self.orbit_pitch = (self.orbit_pitch - dy * MOUSE_SENSITIVITY).clamp(-80.0, 35.0);
+    }
+
+    fn zoom_camera(&mut self, steps: f32) {
+        self.desired = (self.desired - steps * 2.0).clamp(3.0, self.camera_max_dist);
+    }
+
+    /// Куда встать камере следования и куда смотреть. Камера стоит на луче взгляда позади
+    /// точки над машиной; если между ними преграда — подтягивается к машине, в воду не уходит.
+    fn chase(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
+        let car = self.physics.car_transform(&self.car).w_axis.truncate();
+        let target = car + Vec3::Y * self.camera_height;
+        let step = CAMERA_DISTANCE_SPEED * dt;
+        self.rho += (self.desired - self.rho).clamp(-step, step);
+        let back = -render::look_dir(self.orbit_yaw, self.orbit_pitch);
+        let clear = match self.physics.ray_distance(&self.car, target, back, self.rho + CAMERA_RADIUS) {
+            Some(hit) => (hit - CAMERA_RADIUS).max(0.5),
+            None => self.rho,
+        };
+        let mut pos = target + back * clear;
+        let water = level.water.level_at(pos.x, pos.z);
+        if water > 0.0 {
+            pos.y = pos.y.max(water + CAMERA_RADIUS + 0.1);
+        }
+        (pos, target)
+    }
+}
+
+fn print_info(level: &Level, renderer: Option<&Renderer>) {
+    let t = &level.terrain;
+    let (min, max) = t.heights.iter().fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+    println!("карта {}: {}x{} вершин, мир {} м, высоты {min:.1}..{max:.1}", level.name, t.n, t.n, t.world_size());
+    println!("тайлов в палитре: {}, тайлов воды: {}", level.tiles.palette.len(), level.water.levels.iter().filter(|&&l| l != 0).count());
+    println!("лайтмап: {}", level.lightmap.as_ref().map(|p| p.display().to_string()).unwrap_or("нет".into()));
+    println!("расставлено моделей: {}", level.placements.len());
+    if let Some(r) = renderer {
+        let s = &r.stats;
+        println!("загружено: {} моделей ({} экземпляров), {} текстур", s.models, s.instances, s.textures);
+        println!("дороги: {} треугольников, трава: {} кустиков", s.road_triangles, s.grass);
+        for (title, list) in [("не найдены текстуры", &s.missing_textures), ("не загружены модели", &s.failed_models)] {
+            if !list.is_empty() {
+                println!("{title}: {}", list.len());
+                for item in list.iter().take(12) {
+                    println!("  {item}");
+                }
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args = parse_args()?;
+    let started = Instant::now();
+    let game = Game::open(Game::locate(args.game.as_deref())?)?;
+    let level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
+    println!("уровень прочитан за {:.2} с", started.elapsed().as_secs_f32());
+
+    if args.info && args.shot.is_none() {
+        print_info(&level, None);
+        return Ok(());
+    }
+    if let Some(path) = &args.shot {
+        return shot(&args, &game, &level, path);
+    }
+
+    let event_loop = EventLoop::new()?;
+    let mut app = App { args, game, level, state: None, keys: HashSet::new(), looking: false, captured: false, speed: 80.0, last: Instant::now() };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+/// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
+fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Result<()> {
+    let (width, height) = args.size;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
+    let started = Instant::now();
+    let mut renderer = Renderer::new(device, queue, format, width, height, game, level, args.fog)?;
+    println!("ресурсы загружены за {:.2} с", started.elapsed().as_secs_f32());
+    print_info(level, Some(&renderer));
+
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shot"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut camera = start_camera(args, level);
+    if let Some(seconds) = args.drive {
+        match Drive::new(game, level, &mut renderer, args.car) {
+            Some(mut drive) => {
+                let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
+                let steps = (seconds / physics::STEP) as usize;
+                for i in 0..=steps {
+                    if i % 60 == 0 {
+                        let p = drive.physics.car_transform(&drive.car).w_axis;
+                        // Высота опоры под машиной: рельеф, дорога или настил моста.
+                        let support = drive.physics.ray_distance(&drive.car, p.truncate() + Vec3::Y * 3.0, -Vec3::Y, 50.0).map(|d| p.y + 3.0 - d);
+                        println!(
+                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}",
+                            i as f32 * physics::STEP,
+                            p.x,
+                            p.y,
+                            p.z,
+                            support.unwrap_or(f32::NAN),
+                            drive.physics.car_speed(&drive.car) * 3.6,
+                            drive.physics.wheels_on_ground(&drive.car)
+                        );
+                    }
+                    // Первую секунду машина просто садится на подвеску.
+                    drive.step(if i < 60 { physics::Input::default() } else { input });
+                    // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
+                    drive.sync(&mut renderer);
+                }
+                println!("сбито объектов: {}", drive.physics.broken_count());
+                drive.sync(&mut renderer);
+                if args.cam.is_none() {
+                    let (pos, target) = drive.chase(0.0, level);
+                    camera.pos = pos;
+                    camera.look_at(target);
+                }
+            }
+            None => println!("на карте нет машины игрока"),
+        }
+    }
+    renderer.render(&target.create_view(&Default::default()), &camera);
+
+    // Строки в буфере выровнены на 256 байт.
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shot"),
+        size: (row * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    renderer.queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.expect("чтение кадра"));
+    renderer.device.poll(wgpu::Maintain::Wait);
+    let data = slice.get_mapped_range();
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for line in data.chunks_exact(row as usize) {
+        pixels.extend_from_slice(&line[..(width * 4) as usize]);
+    }
+    image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)?;
+    println!("снимок: {}", path.display());
+    Ok(())
+}
+
+struct State {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+    camera: Camera,
+    drive: Option<Drive>,
+    /// Свободная камера вместо вождения.
+    free: bool,
+    /// Непрожитое физикой время кадра.
+    pending: f32,
+}
+
+struct App {
+    args: Args,
+    game: Game,
+    level: Level,
+    state: Option<State>,
+    keys: HashSet<KeyCode>,
+    looking: bool,
+    /// Мышь захвачена окном: её движение вращает камеру без зажатой кнопки.
+    captured: bool,
+    speed: f32,
+    last: Instant,
+}
+
+impl App {
+    fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
+        let (width, height) = self.args.size;
+        let window = Arc::new(event_loop.create_window(
+            Window::default_attributes()
+                .with_title(format!("exm — {}", self.level.name))
+                .with_inner_size(winit::dpi::PhysicalSize::new(width, height)),
+        )?);
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance.create_surface(window.clone())?;
+        let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
+        let caps = surface.get_capabilities(&adapter);
+        // Цвет считается в гамма-пространстве, поэтому нужна поверхность без sRGB-преобразования.
+        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+        let mut renderer = Renderer::new(device, queue, format, config.width, config.height, &self.game, &self.level, self.args.fog)?;
+        print_info(&self.level, Some(&renderer));
+        let drive = Drive::new(&self.game, &self.level, &mut renderer, self.args.car);
+        let mut camera = start_camera(&self.args, &self.level);
+        let mut drive = drive;
+        if let Some(drive) = &mut drive {
+            let (pos, target) = drive.chase(0.0, &self.level);
+            camera.pos = pos;
+            camera.look_at(target);
+        }
+        let free = drive.is_none() || self.args.cam.is_some();
+        Ok(State { window, surface, config, renderer, camera, drive, free, pending: 0.0 })
+    }
+
+    /// Забрать мышь под камеру или вернуть её системе.
+    fn capture(&mut self, on: bool) {
+        let Some(state) = &self.state else { return };
+        if on == self.captured {
+            return;
+        }
+        if on {
+            use winit::window::CursorGrabMode;
+            let grabbed = state.window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| state.window.set_cursor_grab(CursorGrabMode::Locked));
+            if grabbed.is_err() {
+                return;
+            }
+        } else {
+            let _ = state.window.set_cursor_grab(winit::window::CursorGrabMode::None);
+        }
+        state.window.set_cursor_visible(!on);
+        self.captured = on;
+    }
+
+    fn update(&mut self, dt: f32) {
+        let Some(state) = &mut self.state else { return };
+        let held = |key: KeyCode| self.keys.contains(&key) as u8 as f32;
+        if let Some(drive) = &mut state.drive {
+            // Физика идёт своим ровным шагом, сколько бы ни длился кадр.
+            let input = if state.free {
+                physics::Input::default()
+            } else {
+                physics::Input {
+                    throttle: held(KeyCode::KeyW) - held(KeyCode::KeyS),
+                    steer: held(KeyCode::KeyD) - held(KeyCode::KeyA),
+                    handbrake: self.keys.contains(&KeyCode::Space),
+                }
+            };
+            state.pending += dt;
+            while state.pending >= physics::STEP {
+                drive.step(input);
+                state.pending -= physics::STEP;
+            }
+            drive.sync(&mut state.renderer);
+            if !state.free {
+                let (pos, target) = drive.chase(dt, &self.level);
+                state.camera.pos = pos;
+                state.camera.look_at(target);
+                return;
+            }
+        }
+        let cam = &mut state.camera;
+        let (forward, right) = (cam.forward(), cam.right());
+        let mut dir = Vec3::ZERO;
+        for (key, v) in [
+            (KeyCode::KeyW, forward),
+            (KeyCode::KeyS, -forward),
+            (KeyCode::KeyD, right),
+            (KeyCode::KeyA, -right),
+            (KeyCode::KeyE, Vec3::Y),
+            (KeyCode::KeyQ, -Vec3::Y),
+        ] {
+            if self.keys.contains(&key) {
+                dir += v;
+            }
+        }
+        let boost = if self.keys.contains(&KeyCode::ShiftLeft) { 5.0 } else { 1.0 };
+        cam.pos += dir.normalize_or_zero() * self.speed * boost * dt;
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_none() {
+            match self.init(event_loop) {
+                Ok(state) => {
+                    self.last = Instant::now();
+                    self.state = Some(state);
+                }
+                Err(e) => {
+                    eprintln!("запуск окна: {e:#}");
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
+        let DeviceEvent::MouseMotion { delta } = event else { return };
+        let Some(state) = &mut self.state else { return };
+        if !(self.looking || self.captured) {
+            return;
+        }
+        let (dx, dy) = (delta.0 as f32, delta.1 as f32);
+        match &mut state.drive {
+            Some(drive) if !state.free => drive.turn_camera(dx, dy),
+            _ => state.camera.turn(dx * MOUSE_SENSITIVITY, -dy * MOUSE_SENSITIVITY),
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if code == KeyCode::Escape {
+                        event_loop.exit();
+                    } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
+                        self.capture(false);
+                    } else if code == KeyCode::KeyF && event.state == ElementState::Pressed && !event.repeat {
+                        if let Some(state) = &mut self.state {
+                            state.free = !state.free || state.drive.is_none();
+                        }
+                    } else if event.state == ElementState::Pressed {
+                        self.keys.insert(code);
+                    } else {
+                        self.keys.remove(&code);
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.looking = false;
+                self.capture(false);
+            }
+            // Щелчок в окне забирает мышь под управление камерой, как в игре; Tab отпускает.
+            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, .. } => self.capture(true),
+            WindowEvent::MouseInput { button: MouseButton::Right, state, .. } => {
+                self.looking = state == ElementState::Pressed;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                };
+                match self.state.as_mut().and_then(|s| if s.free { None } else { s.drive.as_mut() }) {
+                    Some(drive) => drive.zoom_camera(steps),
+                    None => self.speed = (self.speed * 1.25f32.powf(steps)).clamp(5.0, 2000.0),
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(state) = &mut self.state {
+                    if size.width > 0 && size.height > 0 {
+                        state.config.width = size.width;
+                        state.config.height = size.height;
+                        state.surface.configure(&state.renderer.device, &state.config);
+                        state.renderer.resize(size.width, size.height);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = (now - self.last).as_secs_f32().min(0.1);
+                self.last = now;
+                self.update(dt);
+                let Some(state) = &mut self.state else { return };
+                match state.surface.get_current_texture() {
+                    Ok(frame) => {
+                        let view = frame.texture.create_view(&Default::default());
+                        state.renderer.render(&view, &state.camera);
+                        frame.present();
+                    }
+                    // Поверхность устарела (свёрнутое окно, смена режима) — пересоздать.
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        state.surface.configure(&state.renderer.device, &state.config);
+                    }
+                    Err(e) => eprintln!("кадр: {e}"),
+                }
+                state.window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+}

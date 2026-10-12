@@ -1,0 +1,250 @@
+//! Текстуры игры: DDS (DXT1/3/5 и несжатые) и TGA.
+//!
+//! Сжатые блоки отдаются видеокарте как есть, вместе с мипами из файла. Распаковка в RGBA
+//! нужна только там, где текстуры разного формата надо свести в один массив (тайлы).
+
+use anyhow::{bail, ensure, Context, Result};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Bc1,
+    Bc2,
+    Bc3,
+    Rgba8,
+}
+
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    /// Уровни от крупного к мелкому.
+    pub mips: Vec<Vec<u8>>,
+}
+
+pub fn load(path: &Path) -> Result<Texture> {
+    let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
+    if bytes.starts_with(b"DDS ") {
+        parse_dds(&bytes).with_context(|| format!("DDS {}", path.display()))
+    } else {
+        let img = image::load_from_memory(&bytes)
+            .with_context(|| format!("текстура {}", path.display()))?
+            .into_rgba8();
+        Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))
+    }
+}
+
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+pub fn parse_dds(b: &[u8]) -> Result<Texture> {
+    ensure!(b.len() >= 128 && &b[..4] == b"DDS ", "не DDS");
+    let height = u32_at(b, 12);
+    let width = u32_at(b, 16);
+    let mip_count = u32_at(b, 28).max(1);
+    let pf_flags = u32_at(b, 80);
+    let fourcc = &b[84..88];
+    ensure!(width > 0 && height > 0 && width <= 8192 && height <= 8192, "размер {width}x{height}");
+    let body = &b[128..];
+
+    if pf_flags & 0x4 != 0 {
+        let (format, block) = match fourcc {
+            b"DXT1" => (Format::Bc1, 8),
+            b"DXT2" | b"DXT3" => (Format::Bc2, 16),
+            b"DXT4" | b"DXT5" => (Format::Bc3, 16),
+            _ => bail!("неизвестный fourCC {:?}", String::from_utf8_lossy(fourcc)),
+        };
+        let mut mips = Vec::new();
+        let (mut w, mut h, mut pos) = (width, height, 0usize);
+        for _ in 0..mip_count {
+            let size = (w.div_ceil(4) * h.div_ceil(4)) as usize * block;
+            if pos + size > body.len() {
+                break;
+            }
+            mips.push(body[pos..pos + size].to_vec());
+            pos += size;
+            if w == 1 && h == 1 {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        ensure!(!mips.is_empty(), "файл обрезан");
+        let tex = Texture { width, height, format, mips };
+        // Видеокарта принимает сжатую текстуру только с размерами, кратными четырём.
+        if width % 4 != 0 || height % 4 != 0 {
+            return Ok(Texture::from_rgba(width, height, tex.decode_rgba()));
+        }
+        return Ok(tex);
+    }
+
+    // Несжатый: раскладка каналов задана масками.
+    let bits = u32_at(b, 88);
+    let masks = [u32_at(b, 92), u32_at(b, 96), u32_at(b, 100), u32_at(b, 104)];
+    ensure!(matches!(bits, 8 | 16 | 24 | 32), "несжатый DDS с {bits} бит на пиксель");
+    let bpp = (bits / 8) as usize;
+    let count = (width * height) as usize;
+    ensure!(body.len() >= count * bpp, "файл обрезан");
+    let has_alpha = pf_flags & 0x1 != 0 && masks[3] != 0;
+    let luminance = pf_flags & 0x20000 != 0 || (masks[1] == 0 && masks[2] == 0);
+    let mut rgba = Vec::with_capacity(count * 4);
+    for px in body[..count * bpp].chunks_exact(bpp) {
+        let mut v = 0u32;
+        for (i, &byte) in px.iter().enumerate() {
+            v |= (byte as u32) << (8 * i);
+        }
+        let r = channel(v, masks[0]);
+        let (g, bl) = if luminance { (r, r) } else { (channel(v, masks[1]), channel(v, masks[2])) };
+        let a = if has_alpha { channel(v, masks[3]) } else { 255 };
+        rgba.extend_from_slice(&[r, g, bl, a]);
+    }
+    Ok(Texture::from_rgba(width, height, rgba))
+}
+
+/// Достать канал по маске и растянуть до 8 бит.
+fn channel(v: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max = mask >> shift;
+    (((v & mask) >> shift) * 255 / max) as u8
+}
+
+impl Texture {
+    /// Несжатая текстура с полной цепочкой мипов.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self { width, height, format: Format::Rgba8, mips: build_mips(width, height, rgba) }
+    }
+
+    /// Верхний уровень в RGBA8.
+    pub fn decode_rgba(&self) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let src = &self.mips[0];
+        if self.format == Format::Rgba8 {
+            return src.clone();
+        }
+        let block = if self.format == Format::Bc1 { 8 } else { 16 };
+        let mut out = vec![0u8; w * h * 4];
+        let mut px = [[0u8; 4]; 16];
+        for (i, data) in src.chunks_exact(block).enumerate() {
+            let (bx, by) = (i % w.div_ceil(4), i / w.div_ceil(4));
+            match self.format {
+                Format::Bc1 => decode_color(data, true, &mut px),
+                Format::Bc2 => {
+                    decode_color(&data[8..], false, &mut px);
+                    for (k, p) in px.iter_mut().enumerate() {
+                        p[3] = ((data[k / 2] >> (4 * (k % 2))) & 0xF) * 17;
+                    }
+                }
+                _ => {
+                    decode_color(&data[8..], false, &mut px);
+                    decode_alpha(data, &mut px);
+                }
+            }
+            for (k, p) in px.iter().enumerate() {
+                let (x, y) = (bx * 4 + k % 4, by * 4 + k / 4);
+                if x < w && y < h {
+                    out[(y * w + x) * 4..][..4].copy_from_slice(p);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn rgb565(c: u16) -> [u8; 4] {
+    let (r, g, b) = ((c >> 11) & 31, (c >> 5) & 63, c & 31);
+    [((r * 527 + 23) >> 6) as u8, ((g * 259 + 33) >> 6) as u8, ((b * 527 + 23) >> 6) as u8, 255]
+}
+
+fn decode_color(d: &[u8], allow_punch: bool, out: &mut [[u8; 4]; 16]) {
+    let c0 = u16::from_le_bytes([d[0], d[1]]);
+    let c1 = u16::from_le_bytes([d[2], d[3]]);
+    let (a, b) = (rgb565(c0), rgb565(c1));
+    let mix = |wa: u16, wb: u16, div: u16| {
+        let mut c = [0u8; 4];
+        for i in 0..3 {
+            c[i] = ((a[i] as u16 * wa + b[i] as u16 * wb) / div) as u8;
+        }
+        c[3] = 255;
+        c
+    };
+    let palette = if c0 > c1 || !allow_punch {
+        [a, b, mix(2, 1, 3), mix(1, 2, 3)]
+    } else {
+        [a, b, mix(1, 1, 2), [0, 0, 0, 0]]
+    };
+    let bits = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+    for (k, p) in out.iter_mut().enumerate() {
+        *p = palette[((bits >> (2 * k)) & 3) as usize];
+    }
+}
+
+fn decode_alpha(d: &[u8], out: &mut [[u8; 4]; 16]) {
+    let (a0, a1) = (d[0] as u32, d[1] as u32);
+    let mut table = [a0, a1, 0, 0, 0, 0, 0, 0];
+    if a0 > a1 {
+        for i in 1..7 {
+            table[i + 1] = ((7 - i as u32) * a0 + i as u32 * a1) / 7;
+        }
+    } else {
+        for i in 1..5 {
+            table[i + 1] = ((5 - i as u32) * a0 + i as u32 * a1) / 5;
+        }
+        table[7] = 255;
+    }
+    let mut bits = 0u64;
+    for i in 0..6 {
+        bits |= (d[2 + i] as u64) << (8 * i);
+    }
+    for (k, p) in out.iter_mut().enumerate() {
+        p[3] = table[((bits >> (3 * k)) & 7) as usize] as u8;
+    }
+}
+
+/// Цепочка мипов усреднением 2x2.
+pub fn build_mips(width: u32, height: u32, rgba: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut mips = vec![rgba];
+    let (mut w, mut h) = (width as usize, height as usize);
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let src = mips.last().unwrap();
+        let mut dst = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
+                let (x1, y1) = ((x * 2 + 1).min(w - 1), (y * 2 + 1).min(h - 1));
+                for c in 0..4 {
+                    let s = src[(y0 * w + x0) * 4 + c] as u32
+                        + src[(y0 * w + x1) * 4 + c] as u32
+                        + src[(y1 * w + x0) * 4 + c] as u32
+                        + src[(y1 * w + x1) * 4 + c] as u32;
+                    dst[(y * nw + x) * 4 + c] = ((s + 2) / 4) as u8;
+                }
+            }
+        }
+        mips.push(dst);
+        w = nw;
+        h = nh;
+    }
+    mips
+}
+
+/// Привести RGBA к квадрату `size` ближайшим соседом — тайлы бывают 256 и 512.
+pub fn resize_rgba(src: &[u8], w: u32, h: u32, size: u32) -> Vec<u8> {
+    if w == size && h == size {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let (sx, sy) = ((x * w / size) as usize, (y * h / size) as usize);
+            let s = (sy * w as usize + sx) * 4;
+            let d = ((y * size + x) * 4) as usize;
+            out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    out
+}

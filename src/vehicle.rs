@@ -1,0 +1,139 @@
+//! Машина как набор частей: что из чего собрано и какими числами описано.
+//!
+//! Прототип машины (`vehicles.xml`) задаёт дерево частей — шасси, на нём кабина и кузов, на них
+//! орудия — и список колёс. Каждая часть садится в точку крепления родителя (`LP_CAB01`…),
+//! колёса — в `LP_WHL<ось><L|R>` шасси. Числа берутся с наследованием по `ParentPrototype`.
+
+use crate::formats::{gam, xml};
+use crate::game::Game;
+use anyhow::{bail, Context, Result};
+use glam::{Mat4, Vec3};
+use std::collections::HashMap;
+
+/// Неподвижная относительно корпуса часть.
+pub struct Part {
+    /// id модели из `animmodels.xml`.
+    pub model: String,
+    /// Положение в осях машины (начало — модель шасси).
+    pub local: Mat4,
+}
+
+pub struct WheelSpec {
+    pub model: String,
+    /// Положение точки крепления на шасси: у правых колёс она развёрнута зеркально.
+    pub mount: Mat4,
+    pub radius: f32,
+    /// 1 — колесо поворачивает вместе с рулём, -1 — в противоход, 0 — не рулевое.
+    pub steering: f32,
+    /// Ход подвески из прототипа колеса.
+    pub suspension_range: f32,
+}
+
+pub struct VehicleSpec {
+    pub prototype: String,
+    pub parts: Vec<Part>,
+    pub wheels: Vec<WheelSpec>,
+    /// Сумма масс частей и колёс в единицах оригинала.
+    pub mass: f32,
+    /// Габариты и смещение ящика, которым оригинал задаёт распределение массы.
+    pub mass_size: Vec3,
+    pub mass_offset: Vec3,
+    /// Максимальная скорость, км/ч (из кабины).
+    pub max_speed: f32,
+    pub steering_speed: f32,
+    pub camera_height: f32,
+    pub camera_max_dist: f32,
+}
+
+fn vec3(text: Option<&str>) -> Option<Vec3> {
+    let v: Vec<f32> = text?.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+    (v.len() >= 3).then(|| Vec3::new(v[0], v[1], v[2]))
+}
+
+pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
+    let chain = game.prototype_chain(prototype);
+    if chain.is_empty() {
+        bail!("нет прототипа машины {prototype}");
+    }
+
+    // Какой прототип стоит в каждом гнезде: потомок перекрывает предка.
+    let mut slots: HashMap<String, String> = HashMap::new();
+    for proto in chain.iter().rev() {
+        for parts in proto.children_named("Parts") {
+            for part in parts.children_named("Part") {
+                if let (Some(id), Some(p)) = (part.attr("id"), part.attr("Prototype")) {
+                    slots.insert(id.to_string(), p.to_string());
+                }
+            }
+        }
+    }
+
+    let layout = chain.iter().find_map(|p| p.child("MainPartDescription")).context("у машины нет MainPartDescription")?;
+    let mut spec = VehicleSpec {
+        prototype: prototype.to_string(),
+        parts: Vec::new(),
+        wheels: Vec::new(),
+        mass: 0.0,
+        mass_size: vec3(game.prototype_attr(prototype, "MassSize")).unwrap_or(Vec3::new(3.0, 2.0, 8.0)),
+        mass_offset: vec3(game.prototype_attr(prototype, "MassTranslation")).unwrap_or(Vec3::ZERO),
+        max_speed: 80.0,
+        steering_speed: game.prototype_f32(prototype, "SteeringSpeed").unwrap_or(1.0),
+        camera_height: game.prototype_f32(prototype, "CameraHeight").filter(|h| *h > 0.0).unwrap_or(5.0),
+        camera_max_dist: game.prototype_f32(prototype, "CameraMaxDist").unwrap_or(25.0),
+    };
+    let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec)?.context("у машины нет шасси")?;
+
+    // Колёса перечислены по осям, слева направо: 0 и 1 — первая ось, 2 и 3 — вторая.
+    let wheels = chain.iter().find_map(|p| p.child("Wheels"));
+    for (i, wheel) in wheels.into_iter().flat_map(|w| w.children_named("Wheel")).enumerate() {
+        let Some(proto) = wheel.attr("Prototype") else { continue };
+        let (axle, side) = (i / 2 + 1, if i % 2 == 0 { 'L' } else { 'R' });
+        let Some(mount) = chassis.load_point(&format!("LP_WHL{axle:02}{side}")) else { continue };
+        let Some(model_id) = game.prototype_model(proto) else { continue };
+        let Some(model) = game.model_file(model_id).and_then(|f| gam::Model::load(&f).ok()) else { continue };
+        spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
+        // Подвеска пока рисуется неподвижной деталью шасси.
+        if let (Some(susp), Some(at)) = (game.prototype_attr(proto, "SuspensionModelFile"), chassis.load_point(&format!("LP_SSP{axle:02}{side}"))) {
+            if game.model_file(susp).is_some() {
+                spec.parts.push(Part { model: susp.to_ascii_lowercase(), local: at });
+            }
+        }
+        spec.wheels.push(WheelSpec {
+            model: model_id.to_ascii_lowercase(),
+            mount,
+            radius: ((model.bbox_max[1] - model.bbox_min[1]) * 0.5).max(0.1),
+            steering: match wheel.attr("steering") {
+                Some("correct") => 1.0,
+                Some("inverse") => -1.0,
+                _ => 0.0,
+            },
+            suspension_range: game.prototype_f32(proto, "SuspensionRange").unwrap_or(1.0),
+        });
+    }
+    if spec.wheels.is_empty() {
+        bail!("у машины {prototype} не нашлось колёс");
+    }
+    Ok(spec)
+}
+
+/// Поставить часть из описания `desc` и все вложенные в неё; возвращает модель этой части.
+fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, slots: &HashMap<String, String>, spec: &mut VehicleSpec) -> Result<Option<gam::Model>> {
+    let Some(proto) = desc.attr("id").and_then(|id| slots.get(id)) else { return Ok(None) };
+    let Some(model_id) = game.prototype_model(proto) else { return Ok(None) };
+    let Some(file) = game.model_file(model_id) else { return Ok(None) };
+    let model = gam::Model::load(&file)?;
+    let mount = match (desc.attr("lpName"), parent_model) {
+        (Some(lp), Some(pm)) => pm.load_point(lp).unwrap_or(Mat4::IDENTITY),
+        _ => Mat4::IDENTITY,
+    };
+    let local = parent * mount;
+    spec.parts.push(Part { model: model_id.to_ascii_lowercase(), local });
+    spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
+    if let Some(speed) = game.prototype_f32(proto, "MaxSpeed") {
+        spec.max_speed = speed;
+    }
+    for child in desc.children_named("PartDescription") {
+        attach(game, child, local, Some(&model), slots, spec)?;
+    }
+    Ok(Some(model))
+}
