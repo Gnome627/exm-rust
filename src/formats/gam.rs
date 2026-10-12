@@ -252,6 +252,19 @@ impl Model {
     }
 
     /// Какие меши видны в конфигурации по умолчанию: у каждой группы её нулевой вариант.
+    /// Габариты того, что у модели видно по умолчанию. `bbox` из файла шире: он охватывает
+    /// все варианты мешей сразу.
+    pub fn visible_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let (mut min, mut max) = (glam::Vec3::MAX, glam::Vec3::MIN);
+        for (mesh, _) in self.meshes.iter().zip(self.default_visible()).filter(|(_, v)| *v) {
+            for v in &mesh.vertices {
+                min = min.min(v.pos.into());
+                max = max.max(v.pos.into());
+            }
+        }
+        (min.x <= max.x).then_some((min.into(), max.into()))
+    }
+
     pub fn default_visible(&self) -> Vec<bool> {
         if self.groups.is_empty() {
             return vec![true; self.meshes.len()];

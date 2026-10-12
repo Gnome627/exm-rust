@@ -23,9 +23,17 @@ const MAX_STEER: f32 = 0.6;
 /// Замедление тормозами и накатом (без газа), м/с².
 const BRAKING: f32 = 9.0;
 const COASTING: f32 = 0.2;
+/// Тормоз стоящей чужой машины: держит её на склоне, но от удара она откатывается.
+const PARKED: f32 = 2.5;
 /// Длина пружины в покое и её ход на единицу `SuspensionRange`.
 const SUSPENSION_REST: f32 = 0.35;
 const SUSPENSION_TRAVEL: f32 = 0.3;
+/// На столько выше точки крепления начинается луч колеса. Луч, начатый под поверхностью,
+/// её не находит, и колесо проваливается; запас спасает на ударах, ямах и крутых склонах.
+const RAY_HEADROOM: f32 = 0.9;
+/// Днище корпуса для столкновений — на столько радиусов колеса выше оси. Ниже работают только
+/// колёса: с низким днищем машина садится носом и хвостом на любой бугор и вывешивает колёса.
+const HULL_FLOOR: f32 = 0.25;
 /// Сорванный объект легче, чем записано в прототипе: в оригинале дерево остаётся на шарнире
 /// и просто отгибается, здесь оно свободное тело, и полная масса останавливала бы машину.
 const BROKEN_MASS_SCALE: f32 = 1.5;
@@ -210,13 +218,24 @@ impl Physics {
                 .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y + 0.6, o.z), mass, inertia))
                 .linear_damping(0.05)
                 .angular_damping(0.6)
+                .ccd_enabled(true)
                 .can_sleep(false),
         );
-        // Корпус для столкновений — над колёсами, чтобы не цеплял землю на ровном месте.
-        let collider = ColliderBuilder::cuboid(s.x * 0.33, 0.5, s.z * 0.4)
-            .translation(Vector3::new(0.0, 1.0, 0.0))
-            .density(0.0)
-            .friction(0.4);
+        // Корпус для столкновений — коробки шасси, кабины и кузова по габаритам моделей. Снизу
+        // они подрезаны выше осей колёс: в стену и чужую машину корпус упирается, а землю не цепляет.
+        let floor = spec.wheels.iter().map(|w| w.mount.w_axis.y + w.radius * HULL_FLOOR).fold(f32::MIN, f32::max);
+        let mut boxes = Vec::new();
+        for &(center, half) in &spec.hull {
+            let (top, bottom) = (center.y + half.y, (center.y - half.y).max(floor));
+            if top - bottom > 0.1 {
+                let c = Vec3::new(center.x, (top + bottom) * 0.5, center.z);
+                boxes.push((iso(c, Quat::IDENTITY), SharedShape::cuboid(half.x, (top - bottom) * 0.5, half.z)));
+            }
+        }
+        if boxes.is_empty() {
+            boxes.push((iso(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY), SharedShape::cuboid(s.x * 0.33, 0.5, s.z * 0.4)));
+        }
+        let collider = ColliderBuilder::compound(boxes).density(0.0).friction(0.3);
         let collider = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
 
         let mut controller = DynamicRayCastVehicleController::new(body);
@@ -236,10 +255,10 @@ impl Physics {
                 ..Default::default()
             };
             controller.add_wheel(
-                Point3::new(mount.x, mount.y + SUSPENSION_REST, mount.z),
+                Point3::new(mount.x, mount.y + SUSPENSION_REST + RAY_HEADROOM, mount.z),
                 Vector3::new(0.0, -1.0, 0.0),
                 Vector3::new(-1.0, 0.0, 0.0),
-                SUSPENSION_REST,
+                SUSPENSION_REST + RAY_HEADROOM,
                 wheel.radius,
                 &tuning,
             );
@@ -252,15 +271,15 @@ impl Physics {
     pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [Car]) {
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
-        self.control(car, input);
+        self.control(car, input, BRAKING);
         for other in parked {
-            self.control(other, Input { handbrake: true, ..Input::default() });
+            self.control(other, Input { handbrake: true, ..Input::default() }, PARKED);
         }
         self.advance(car, velocity, spin);
     }
 
     /// Руль, тяга и тормоз одной машины; её колёса ищут опору.
-    fn control(&mut self, car: &mut Car, input: Input) {
+    fn control(&mut self, car: &mut Car, input: Input, braking_power: f32) {
         let speed = {
             let body = &self.bodies[car.body];
             (body.rotation() * Vector3::z()).dot(body.linvel())
@@ -280,7 +299,7 @@ impl Physics {
         let engine = if braking { 0.0 } else { throttle * car.mass * ACCELERATION * fade / car.wheels.len() as f32 };
         // Тормоз колеса — предел импульса за шаг; сверху его всё равно ограничит сцепление.
         let slowing = if input.handbrake || braking {
-            BRAKING
+            braking_power
         } else if throttle == 0.0 {
             COASTING
         } else {
@@ -298,6 +317,7 @@ impl Physics {
             &mut self.bodies,
             &self.colliders,
             &self.query,
+            // Колёса опираются только на неподвижное; на чужую машину они бы въезжали, как на трамплин.
             QueryFilter::exclude_dynamic().exclude_rigid_body(car.body),
         );
     }
@@ -389,7 +409,7 @@ impl Physics {
             .zip(&car.wheels)
             .map(|(wheel, (mount, _))| {
                 let at = mount.w_axis.truncate();
-                let drop = wheel.raycast_info().suspension_length - SUSPENSION_REST;
+                let drop = wheel.raycast_info().suspension_length - SUSPENSION_REST - RAY_HEADROOM;
                 let mount_rot = Mat4::from_quat(Quat::from_mat4(mount));
                 chassis
                     * Mat4::from_translation(Vec3::new(at.x, at.y - drop, at.z))

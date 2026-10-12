@@ -43,6 +43,8 @@ pub struct VehicleSpec {
     pub steering_speed: f32,
     pub camera_height: f32,
     pub camera_max_dist: f32,
+    /// Коробки корпуса в осях машины (центр и полуразмеры): шасси, кабина, кузов.
+    pub hull: Vec<(Vec3, Vec3)>,
 }
 
 fn vec3(text: Option<&str>) -> Option<Vec3> {
@@ -80,8 +82,9 @@ pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
         steering_speed: game.prototype_f32(prototype, "SteeringSpeed").unwrap_or(1.0),
         camera_height: game.prototype_f32(prototype, "CameraHeight").filter(|h| *h > 0.0).unwrap_or(5.0),
         camera_max_dist: game.prototype_f32(prototype, "CameraMaxDist").unwrap_or(25.0),
+        hull: Vec::new(),
     };
-    let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec)?.context("у машины нет шасси")?;
+    let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec, 0)?.context("у машины нет шасси")?;
 
     // Колёса перечислены по осям, слева направо: 0 и 1 — первая ось, 2 и 3 — вторая.
     let wheels = chain.iter().find_map(|p| p.child("Wheels"));
@@ -117,7 +120,7 @@ pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
 }
 
 /// Поставить часть из описания `desc` и все вложенные в неё; возвращает модель этой части.
-fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, slots: &HashMap<String, String>, spec: &mut VehicleSpec) -> Result<Option<gam::Model>> {
+fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, slots: &HashMap<String, String>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<gam::Model>> {
     let Some(proto) = desc.attr("id").and_then(|id| slots.get(id)) else { return Ok(None) };
     let Some(model_id) = game.prototype_model(proto) else { return Ok(None) };
     let Some(file) = game.model_file(model_id) else { return Ok(None) };
@@ -128,12 +131,25 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
     };
     let local = parent * mount;
     spec.parts.push(Part { model: model_id.to_ascii_lowercase(), local });
+    // Корпус для столкновений — габариты шасси и того, что стоит прямо на нём; орудия не в счёт.
+    if depth <= 1 {
+        let (lo, hi) = model.visible_bounds().unwrap_or((model.bbox_min, model.bbox_max));
+        let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+        let (mut min, mut max) = (Vec3::MAX, Vec3::MIN);
+        for i in 0..8 {
+            let corner = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+            let p = local.transform_point3(corner);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        spec.hull.push(((min + max) * 0.5, (max - min) * 0.5));
+    }
     spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
     if let Some(speed) = game.prototype_f32(proto, "MaxSpeed") {
         spec.max_speed = speed;
     }
     for child in desc.children_named("PartDescription") {
-        attach(game, child, local, Some(&model), slots, spec)?;
+        attach(game, child, local, Some(&model), slots, spec, depth + 1)?;
     }
     Ok(Some(model))
 }
