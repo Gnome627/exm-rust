@@ -233,11 +233,18 @@ impl Physics {
             .map(|(_, toi)| toi)
     }
 
-    /// Путь пули: расстояние до первой преграды и что это. Ломаемые объекты и чужие машины
-    /// пулю останавливают, своя машина — нет.
-    pub fn bullet_ray(&self, car: &Car, from: Vec3, dir: Vec3, max: f32) -> Option<(f32, Hit)> {
+    /// Путь пули: расстояние до первой преграды и что это. Ломаемые объекты и машины пулю
+    /// останавливают; машина стрелка (`shooter`) и его собственные расстановки (`own` — части
+    /// стреляющей турели) — нет.
+    pub fn bullet_ray(&self, shooter: Option<&Car>, own: &[usize], from: Vec3, dir: Vec3, max: f32) -> Option<(f32, Hit)> {
         let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
-        let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, QueryFilter::default().exclude_rigid_body(car.body))?;
+        let filter = match shooter {
+            Some(car) => QueryFilter::default().exclude_rigid_body(car.body),
+            None => QueryFilter::default(),
+        };
+        let not_own = |handle: ColliderHandle, _: &Collider| !self.solid_colliders.get(&handle).is_some_and(|p| own.contains(p));
+        let filter = filter.predicate(&not_own);
+        let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter)?;
         let hit = if let Some(&index) = self.breakable_colliders.get(&collider) {
             Hit::Breakable(self.breakables[index].placement)
         } else if let Some(&placement) = self.solid_colliders.get(&collider) {

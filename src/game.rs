@@ -14,6 +14,9 @@ pub struct Game {
     prototypes: HashMap<String, xml::Element>,
     /// Имя общей текстуры (в нижнем регистре) -> путь от корня игры, из `ModelTextures.xml`.
     textures: HashMap<String, String>,
+    relations: Relations,
+    /// Коэффициенты уровня сложности из `globalproperties.xml` (пока всегда средний).
+    pub difficulty: Difficulty,
 }
 
 impl Game {
@@ -68,7 +71,9 @@ impl Game {
                 }
             }
         }
-        Ok(Self { root, models, prototypes, textures })
+        let relations = Relations::load(&root.join("data/gamedata/relationship.xml"));
+        let difficulty = Difficulty::load(&root.join("data/gamedata/globalproperties.xml"), "MediumLevel");
+        Ok(Self { root, models, prototypes, textures, relations, difficulty })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
@@ -115,8 +120,87 @@ impl Game {
         self.prototype_attr(name, attr)?.trim().parse().ok()
     }
 
+    /// Отношение группировки `a` к группировке `b` (`Relationship::CheckTolerance` оригинала).
+    pub fn tolerance(&self, a: i32, b: i32) -> u8 {
+        let r = &self.relations;
+        if a == b {
+            return OWN;
+        }
+        if a < r.min || a > r.max || b < r.min || b > r.max {
+            return r.default;
+        }
+        r.table.get(&(a, b)).copied().unwrap_or(r.default)
+    }
+
     pub fn prototype_model(&self, prototype: &str) -> Option<&str> {
         self.prototype_attr(prototype, "ModelFile").filter(|m| !m.is_empty())
+    }
+}
+
+/// Отношение между группировками, как `eTolerance` оригинала.
+pub const ENEMY: u8 = 1;
+pub const NEUTRAL: u8 = 2;
+pub const ALLY: u8 = 3;
+pub const OWN: u8 = 4;
+
+/// Таблица отношений из `relationship.xml`: кто кому враг. Пара без записи — по умолчанию
+/// (`DefaultTolerance`, в игре это «враг»).
+struct Relations {
+    min: i32,
+    max: i32,
+    default: u8,
+    table: HashMap<(i32, i32), u8>,
+}
+
+impl Relations {
+    fn load(path: &Path) -> Self {
+        let name = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+            "enemy" => Some(ENEMY),
+            "neutral" => Some(NEUTRAL),
+            "ally" => Some(ALLY),
+            "own" => Some(OWN),
+            _ => None,
+        };
+        let mut r = Relations { min: 0, max: i32::MAX, default: ENEMY, table: HashMap::new() };
+        let Ok(doc) = xml::load(path) else { return r };
+        r.min = doc.attr("MinPlayerID").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        r.max = doc.attr("MaxPlayerID").and_then(|v| v.trim().parse().ok()).unwrap_or(i32::MAX);
+        r.default = doc.attr("DefaultTolerance").and_then(name).unwrap_or(ENEMY);
+        for set in doc.children_named("set") {
+            let (Some(forwhom), Some(tolerance)) = (set.attr("forwhom").and_then(|v| v.trim().parse::<i32>().ok()), set.attr("tolerance").and_then(name)) else { continue };
+            for who in set.attr("who").unwrap_or("").split_whitespace().filter_map(|v| v.parse::<i32>().ok()) {
+                // Таблица симметрична: `SetTolerance` оригинала пишет обе ячейки.
+                r.table.insert((forwhom, who), tolerance);
+                r.table.insert((who, forwhom), tolerance);
+            }
+        }
+        r
+    }
+}
+
+pub struct Difficulty {
+    /// Во сколько раз сильнее бьёт по игроку оружие врагов.
+    pub enemy_weapon_coeff: f32,
+    /// На сколько секунд назад враги «видят» цель, когда целятся.
+    pub enemy_shooting_delay: f32,
+}
+
+impl Difficulty {
+    fn load(path: &Path, level: &str) -> Self {
+        let mut d = Difficulty { enemy_weapon_coeff: 1.0, enemy_shooting_delay: 0.75 };
+        fn find<'a>(el: &'a xml::Element, level: &str) -> Option<&'a xml::Element> {
+            if el.name == "Level" && el.attr("Name") == Some(level) {
+                return Some(el);
+            }
+            el.children.iter().find_map(|c| find(c, level))
+        }
+        if let Ok(doc) = xml::load(path) {
+            if let Some(el) = find(&doc, level) {
+                d.enemy_weapon_coeff = el.attr_f32("EnemyWeaponCoeff").unwrap_or(d.enemy_weapon_coeff);
+                d.enemy_shooting_delay = el.attr_f32("EnemyShootingDelay").unwrap_or(d.enemy_shooting_delay);
+            }
+        }
+        d
     }
 }
 

@@ -98,6 +98,11 @@ pub struct Target {
     pub wreck: Option<String>,
     pub pos: Vec3,
     pub rot: Quat,
+    /// Группировка (`Belong`) и радиус обзора (`LookRadius`).
+    pub belong: i32,
+    pub look_radius: f32,
+    /// Орудие и номера расстановок его основания и ствола.
+    pub gun: Option<(vehicle::GunSpec, usize, usize)>,
 }
 
 /// Числа ломаемого объекта из его прототипа (`breakableobjects.xml`).
@@ -156,6 +161,7 @@ pub struct PlayerStart {
     pub prototype: String,
     pub pos: Vec3,
     pub rot: Quat,
+    pub belong: i32,
 }
 
 impl Level {
@@ -389,6 +395,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
     let p = car.attr_floats("Pos").filter(|p| p.len() >= 3)?;
     Some(PlayerStart {
         prototype: car.attr("Prototype")?.to_string(),
+        belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
         pos: Vec3::new(p[0], p[1], p[2]),
         rot: parse_rot(car.attr_floats("Rot")),
     })
@@ -406,6 +413,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         match pos {
             Some(p) if game.prototype_attr(proto, "Class") == Some("Vehicle") => out.push(PlayerStart {
                 prototype: proto.to_string(),
+                belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),
                 rot: parse_rot(obj.attr_floats("Rot")),
             }),
@@ -434,7 +442,7 @@ fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
 
 /// Поставить один объект по прототипу: простую модель, турель из частей (дот и орудие).
 /// Машины здесь не ставятся — у них своя сборка с физикой.
-fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
+fn place_prototype(game: &Game, proto: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     let wreck = |attr: &str| game.prototype_attr(proto, attr).filter(|m| game.model_file(m).is_some()).map(|m| m.to_ascii_lowercase());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
     if class == "Vehicle" || class == "RopeObj" {
@@ -448,11 +456,23 @@ fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec
     }
     if game.prototype_chain(proto).iter().any(|p| p.child("MainPartDescription").is_some()) {
         match vehicle::static_parts(game, proto) {
-            Ok(parts) => {
+            Ok(spec) => {
                 let base = glam::Mat4::from_rotation_translation(rot, pos);
-                targets.push(Target { max_health: game.prototype_f32(proto, "MaxHealth").unwrap_or(100.0), wreck: wreck("DestroyedModel"), pos, rot });
+                let first = out.len();
+                targets.push(Target {
+                    max_health: game.prototype_f32(proto, "MaxHealth").unwrap_or(100.0),
+                    wreck: wreck("DestroyedModel"),
+                    pos,
+                    rot,
+                    belong,
+                    look_radius: game.prototype_f32(proto, "LookRadius").unwrap_or(0.0),
+                    gun: spec.guns.into_iter().next().map(|g| {
+                        let (b, r) = (first + g.base, first + g.barrel);
+                        (g, b, r)
+                    }),
+                });
                 let owner = Some(targets.len() - 1);
-                for part in parts {
+                for part in spec.parts {
                     let (scale, rot, pos) = (base * part.local).to_scale_rotation_translation();
                     out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, wreck: None });
                 }
@@ -474,7 +494,8 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
         }
         let pos = Vec3::new(p[0], p[1], p[2]);
         let rot = parse_rot(obj.attr_floats("Rot"));
-        place_prototype(game, proto, pos, rot, out, targets);
+        let belong = obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1);
+        place_prototype(game, proto, belong, pos, rot, out, targets);
 
         let Some(infos) = game.prototype_chain(proto).iter().find_map(|p| p.child("ObjInfos")) else { continue };
         // Что из заготовки уже записано в сцену своим объектом — второй раз не ставится.
@@ -510,7 +531,7 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
                     if class == "BreakableObject" || class == "StaticAutoGun" {
                         at.y = terrain.height(at.x, at.z) + rel.y;
                     }
-                    place_prototype(game, child, at, child_rot, out, targets);
+                    place_prototype(game, child, belong, at, child_rot, out, targets);
                 }
             }
         }

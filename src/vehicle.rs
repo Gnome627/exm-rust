@@ -129,8 +129,8 @@ fn assemble(game: &Game, prototype: &str) -> Result<(VehicleSpec, gam::Model)> {
 }
 
 /// Неподвижные части составного объекта без колёс — турели: дот и орудие на нём.
-pub fn static_parts(game: &Game, prototype: &str) -> Result<Vec<Part>> {
-    Ok(assemble(game, prototype)?.0.parts)
+pub fn static_parts(game: &Game, prototype: &str) -> Result<VehicleSpec> {
+    Ok(assemble(game, prototype)?.0)
 }
 
 pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
