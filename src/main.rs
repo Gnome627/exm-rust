@@ -198,6 +198,7 @@ struct Gun {
     alpha: f32,
     beta: f32,
     fire_at: Vec3,
+    fire_dir: Vec3,
     /// Секунд между выстрелами, дальность, разброс в радианах, обойма, время перезарядки.
     interval: f32,
     range: f32,
@@ -210,6 +211,8 @@ struct Gun {
     shells: u32,
 }
 
+/// Дальность луча прицела.
+const AIM_REACH: f32 = 600.0;
 /// Сколько секунд виден трассер.
 const TRACER_LIFE: f32 = 0.06;
 
@@ -249,7 +252,7 @@ impl Drive {
         let guns: Vec<Gun> = spec
             .guns
             .iter()
-            .map(|g| Gun { base: handles[g.base], barrel: handles[g.barrel], mount: g.mount, barrel_at: g.barrel_at, turning_speed: g.turning_speed, alpha: 0.0, beta: 0.0, fire_at: g.fire_at, interval: 60.0 / g.firing_rate, range: g.firing_range, spread: g.grouping_angle.to_radians(), charge: g.charge_size, recharge: g.recharging_time, bullets: g.bullets, wait: 0.0, shells: g.charge_size })
+            .map(|g| Gun { base: handles[g.base], barrel: handles[g.barrel], mount: g.mount, barrel_at: g.barrel_at, turning_speed: g.turning_speed, alpha: 0.0, beta: 0.0, fire_at: g.fire_at, fire_dir: g.fire_dir, interval: 60.0 / g.firing_rate, range: g.firing_range, spread: g.grouping_angle.to_radians(), charge: g.charge_size, recharge: g.recharging_time, bullets: g.bullets, wait: 0.0, shells: g.charge_size })
             .collect();
         // Части орудий двигаются сами, остальные жёстко стоят на корпусе.
         let moving: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
@@ -341,7 +344,9 @@ impl Drive {
                 self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (self.seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0
             };
-            let local = Vec3::new(random() * gun.spread.tan(), random() * gun.spread.tan(), 1.0).normalize();
+            // Разброс — отклонение в конусе вокруг оси дула.
+            let across = gun.fire_dir.any_orthonormal_vector();
+            let local = gun.fire_dir + (across * random() + gun.fire_dir.cross(across) * random()) * gun.spread.tan();
             let (from, dir) = (barrel.transform_point3(gun.fire_at), barrel.transform_vector3(local).normalize());
             let hit = self.physics.ray_distance(&self.car, from, dir, gun.range);
             self.shots += 1;
@@ -409,8 +414,9 @@ impl Drive {
         if water > 0.0 {
             pos.y = pos.y.max(water + CAMERA_RADIUS + 0.1);
         }
-        // Прицел — далеко впереди по лучу взгляда камеры.
-        self.aim = target - back * 300.0;
+        // Прицел — то, во что упирается луч взгляда камеры; в небе — точка вдалеке.
+        let reach = self.physics.ray_distance(&self.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
+        self.aim = target - back * reach;
         (pos, target)
     }
 }
@@ -453,7 +459,7 @@ fn main() -> Result<()> {
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = App { args, game, level, state: None, keys: HashSet::new(), looking: false, captured: false, speed: 80.0, last: Instant::now() };
+    let mut app = App { args, game, level, state: None, keys: HashSet::new(), looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now() };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -587,6 +593,7 @@ struct App {
     state: Option<State>,
     keys: HashSet<KeyCode>,
     looking: bool,
+    fire: bool,
     /// Мышь захвачена окном: её движение вращает камеру без зажатой кнопки.
     captured: bool,
     speed: f32,
@@ -670,6 +677,7 @@ impl App {
                 }
             };
             state.pending += dt;
+            drive.firing = self.fire && !state.free;
             while state.pending >= physics::STEP {
                 drive.step(input);
                 state.pending -= physics::STEP;
@@ -757,7 +765,14 @@ impl ApplicationHandler for App {
                 self.capture(false);
             }
             // Щелчок в окне забирает мышь под управление камерой, как в игре; Tab отпускает.
-            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, .. } => self.capture(true),
+            // Пока мышь захвачена, левая кнопка — гашетка.
+            WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                let pressed = state == ElementState::Pressed;
+                self.fire = pressed && self.captured;
+                if pressed {
+                    self.capture(true);
+                }
+            }
             WindowEvent::MouseInput { button: MouseButton::Right, state, .. } => {
                 self.looking = state == ElementState::Pressed;
             }

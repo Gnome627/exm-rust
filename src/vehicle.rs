@@ -29,8 +29,10 @@ pub struct GunSpec {
     pub barrel_at: Vec3,
     /// Скорость наведения, рад/с.
     pub turning_speed: f32,
-    /// Дуло в осях ствола (`LP_FIRE01`).
+    /// Дуло в осях ствола (`LP_FIRE01`) и направление выстрела — ось Y этой кости, как в
+    /// `GetMatrixForShot` оригинала.
     pub fire_at: Vec3,
+    pub fire_dir: Vec3,
     /// Числа прототипа: выстрелов в минуту, дальность, разброс в градусах, обойма, перезарядка в секундах.
     pub firing_rate: f32,
     pub firing_range: f32,
@@ -185,6 +187,7 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
     // У орудия есть вторая модель — ствол; без наведения он смотрит прямо.
     let barrel_id = format!("{model_id}Gun");
     if game.model_file(&barrel_id).is_some() {
+        let fire = game.model_file(&barrel_id).and_then(|f| gam::Model::load(&f).ok()).and_then(|m| m.load_point("LP_FIRE01"));
         let barrel_at = model.load_point("LP_GUN").map(|m| m.w_axis.truncate()).unwrap_or(Vec3::ZERO);
         spec.guns.push(GunSpec {
             base: spec.parts.len() - 1,
@@ -192,12 +195,8 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             mount: local,
             barrel_at,
             turning_speed: game.prototype_f32(proto, "TurningSpeed").unwrap_or(180.0).to_radians(),
-            fire_at: game
-                .model_file(&barrel_id)
-                .and_then(|f| gam::Model::load(&f).ok())
-                .and_then(|m| m.load_point("LP_FIRE01"))
-                .map(|m| m.w_axis.truncate())
-                .unwrap_or(Vec3::ZERO),
+            fire_at: fire.map(|m| m.w_axis.truncate()).unwrap_or(Vec3::ZERO),
+            fire_dir: fire.and_then(|m| m.y_axis.truncate().try_normalize()).unwrap_or(Vec3::Z),
             firing_rate: game.prototype_f32(proto, "FiringRate").unwrap_or(60.0).max(1.0),
             firing_range: game.prototype_f32(proto, "FiringRange").unwrap_or(300.0),
             grouping_angle: game.prototype_f32(proto, "GroupingAngle").unwrap_or(0.0),
