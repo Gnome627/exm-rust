@@ -113,6 +113,29 @@ fn parse_args() -> Result<Args> {
     Ok(args)
 }
 
+/// Показать машины сцены без физики, там, где они записаны: для кадра без езды и для карт без
+/// машины игрока.
+fn show_standing(game: &Game, level: &Level, renderer: &mut Renderer, with_player: bool) {
+    let player = level.player.iter().filter(|_| with_player);
+    for car in level.vehicles.iter().chain(player) {
+        let spec = match vehicle::build(game, &car.prototype) {
+            Ok(spec) => spec,
+            Err(e) => {
+                eprintln!("машина {}: {e:#}", car.prototype);
+                continue;
+            }
+        };
+        let base = Mat4::from_rotation_translation(car.rot, car.pos);
+        let parts = spec.parts.iter().map(|p| (&p.model, p.local));
+        let wheels = spec.wheels.iter().map(|w| (&w.model, w.mount));
+        for (model, local) in parts.chain(wheels) {
+            if let Some(handle) = renderer.add_dynamic(game, model) {
+                renderer.set_dynamic(handle, base * local);
+            }
+        }
+    }
+}
+
 fn start_camera(args: &Args, level: &Level) -> Camera {
     if let Some([x, y, z, yaw, pitch]) = args.cam {
         return Camera::new(Vec3::new(x, y, z), yaw, pitch);
@@ -376,8 +399,13 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     camera.look_at(target);
                 }
             }
-            None => println!("на карте нет машины игрока"),
+            None => {
+                println!("на карте нет машины игрока");
+                show_standing(game, level, &mut renderer, false);
+            }
         }
+    } else {
+        show_standing(game, level, &mut renderer, true);
     }
     renderer.render(&target.create_view(&Default::default()), &camera);
 
@@ -473,6 +501,9 @@ impl App {
             let (pos, target) = drive.chase(0.0, &self.level);
             camera.pos = pos;
             camera.look_at(target);
+        }
+        if drive.is_none() {
+            show_standing(&self.game, &self.level, &mut renderer, false);
         }
         let free = drive.is_none() || self.args.cam.is_some();
         Ok(State { window, surface, config, renderer, camera, drive, free, pending: 0.0 })
