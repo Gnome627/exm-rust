@@ -248,15 +248,23 @@ impl Physics {
         Car { body, collider, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0 }
     }
 
-    /// Один шаг длиной `STEP`.
-    pub fn step(&mut self, car: &mut Car, input: Input) {
-        let (forward, velocity) = {
-            let body = &self.bodies[car.body];
-            let f = body.rotation() * Vector3::z();
-            (f, *body.linvel())
-        };
-        let speed = forward.dot(&velocity);
+    /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
+    pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [Car]) {
+        let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
+        self.control(car, input);
+        for other in parked {
+            self.control(other, Input { handbrake: true, ..Input::default() });
+        }
+        self.advance(car, velocity, spin);
+    }
+
+    /// Руль, тяга и тормоз одной машины; её колёса ищут опору.
+    fn control(&mut self, car: &mut Car, input: Input) {
+        let speed = {
+            let body = &self.bodies[car.body];
+            (body.rotation() * Vector3::z()).dot(body.linvel())
+        };
 
         // Руль доворачивается со скоростью из прототипа и зажимается на большой скорости.
         let limit = MAX_STEER / (1.0 + speed.abs() / 14.0);
@@ -292,6 +300,10 @@ impl Physics {
             &self.query,
             QueryFilter::exclude_dynamic().exclude_rigid_body(car.body),
         );
+    }
+
+    /// Шаг мира и разбор того, что машина игрока сбила.
+    fn advance(&mut self, car: &Car, velocity: Vector3<f32>, spin: Vector3<f32>) {
         self.pipeline.step(
             &self.gravity,
             &self.params,

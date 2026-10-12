@@ -91,6 +91,7 @@ struct ModelGpu {
     materials: Vec<MaterialGpu>,
     instances: wgpu::Buffer,
     instance_count: u32,
+    casts_shadow: bool,
 }
 
 /// Геометрия в мировых координатах с одним материалом: куски дорог и обрывов.
@@ -717,6 +718,7 @@ impl Renderer {
         };
 
         let mut by_model: HashMap<&str, Vec<[f32; 16]>> = HashMap::new();
+        let shadowless: std::collections::HashSet<&str> = level.placements.iter().filter(|p| !p.casts_shadow).map(|p| p.model.as_str()).collect();
         let mut placement_keys = Vec::with_capacity(level.placements.len());
         for p in &level.placements {
             let m = Mat4::from_scale_rotation_translation(p.scale, p.rot, p.pos);
@@ -745,7 +747,7 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32 });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id) });
                 }
                 Err(e) => stats.failed_models.push(format!("{id}: {e}")),
             }
@@ -768,6 +770,7 @@ impl Renderer {
                                 materials,
                                 instances: vertex_buffer(&device, &kind.instances),
                                 instance_count: kind.instances.len() as u32,
+                                casts_shadow: false,
                             });
                         }
                         Err(e) => stats.failed_models.push(format!("{}: {e}", kind.model.display())),
@@ -876,7 +879,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 1 });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 1, casts_shadow: true });
         Some(self.dynamic.len() - 1)
     }
 
@@ -967,7 +970,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, bind, &[]);
-            for model in self.models.iter().chain(&self.dynamic) {
+            for model in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow) {
                 pass.set_vertex_buffer(1, model.instances.slice(..));
                 for mesh in &model.meshes {
                     pass.set_bind_group(1, &model.materials[mesh.material].bind_group, &[]);

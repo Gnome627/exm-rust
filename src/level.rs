@@ -3,10 +3,10 @@
 //! Оси как в игре: левая система, Y вверх, +Z север. Ячейка высот 8 юнитов, тайл покрытия
 //! и воды — 32. Форматы сняты в vibemapper (`FORMAT.md`) и сверены с исходниками retruxx.
 
-use crate::formats::{tagged::Tagged, xml};
+use crate::formats::{gam, tagged::Tagged, xml};
 use crate::game::Game;
 use anyhow::{ensure, Context, Result};
-use glam::{Quat, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -82,6 +82,8 @@ pub struct Placement {
     pub solid: bool,
     /// Ломаемый объект сцены: дерево, забор, столб, бочка.
     pub breakable: Option<Breakable>,
+    /// Отбрасывает ли тень (провода — нет: они тоньше текселя карты теней).
+    pub casts_shadow: bool,
 }
 
 /// Числа ломаемого объекта из его прототипа (`breakableobjects.xml`).
@@ -128,6 +130,8 @@ pub struct Level {
     pub camera: Option<(Vec3, f32, f32)>,
     /// Машина игрока из `dynamicscene.xml`.
     pub player: Option<PlayerStart>,
+    /// Чужие машины, записанные в сцене: охрана баррикад, машины поселений.
+    pub vehicles: Vec<PlayerStart>,
 }
 
 pub struct PlayerStart {
@@ -191,10 +195,13 @@ impl Level {
             Err(e) => eprintln!("world.xml: {e:#}"),
         }
         let mut player = None;
+        let mut vehicles = Vec::new();
         match xml::load(&file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
                 collect_scene(&scene, game, &mut placements);
+                collect_wires(&scene, game, &mut placements);
                 player = find_player(&scene);
+                collect_vehicles(&scene, game, &mut vehicles);
             }
             Err(e) => eprintln!("dynamicscene.xml: {e:#}"),
         }
@@ -223,6 +230,7 @@ impl Level {
             placements,
             camera,
             player,
+            vehicles,
         })
     }
 }
@@ -346,7 +354,7 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
         if let Some(id) = node.attr("id") {
             let scale = node.attr_floats("scale").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ONE);
             if game.model_file(id).is_some() {
-                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None });
+                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true });
             }
         }
     }
@@ -365,6 +373,26 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         pos: Vec3::new(p[0], p[1], p[2]),
         rot: parse_rot(car.attr_floats("Rot")),
     })
+}
+
+/// Машины сцены, кроме машины игрока. Лежат внутри команд (`settlementTeam`) на любой глубине,
+/// координаты у них мировые.
+fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>) {
+    for obj in node.children_named("Object") {
+        let Some(proto) = obj.attr("Prototype") else { continue };
+        if proto.eq_ignore_ascii_case("player") {
+            continue;
+        }
+        let pos = obj.attr_floats("Pos").filter(|p| p.len() >= 3);
+        match pos {
+            Some(p) if game.prototype_attr(proto, "Class") == Some("Vehicle") => out.push(PlayerStart {
+                prototype: proto.to_string(),
+                pos: Vec3::new(p[0], p[1], p[2]),
+                rot: parse_rot(obj.attr_floats("Rot")),
+            }),
+            _ => collect_vehicles(obj, game, out),
+        }
+    }
 }
 
 /// Объекты сцены из `dynamicscene.xml`, у чьих прототипов есть модель: деревья, ящики, постройки.
@@ -395,6 +423,50 @@ fn collect_scene(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
             scale: Vec3::ONE,
             solid: false,
             breakable,
+            casts_shadow: true,
+        });
+    }
+}
+
+/// Провода (`Class="RopeObj"`): модель лежит вдоль своей оси Z и растягивается от одной точки
+/// привязки (`PostTiePos`) до другой, как в `ropeobj.cpp` оригинала. Провис — в самой модели.
+fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
+    // Протяжённость модели по Z: (начало, длина).
+    let mut spans: HashMap<String, Option<(f32, f32)>> = HashMap::new();
+    for obj in scene.children_named("Object") {
+        let Some(proto) = obj.attr("Prototype") else { continue };
+        if !game.prototype_attr(proto, "Class").is_some_and(|c| c == "RopeObj") {
+            continue;
+        }
+        let ties: Vec<Vec3> = obj
+            .children_named("Post")
+            .filter_map(|post| post.attr_floats("PostTiePos").filter(|p| p.len() >= 3).map(|p| Vec3::new(p[0], p[1], p[2])))
+            .collect();
+        let (Some(model), [from, to]) = (game.prototype_model(proto), ties.as_slice()) else { continue };
+        let model = model.to_ascii_lowercase();
+        let span = *spans.entry(model.clone()).or_insert_with(|| {
+            let loaded = gam::Model::load(&game.model_file(&model)?).ok()?;
+            let length = loaded.bbox_max[2] - loaded.bbox_min[2];
+            (length > 0.01).then_some((loaded.bbox_min[2], length))
+        });
+        let Some((start, length)) = span else { continue };
+        let along = *to - *from;
+        let distance = along.length();
+        if distance < 0.01 {
+            continue;
+        }
+        let z = along / distance;
+        let x = Vec3::Y.cross(z).try_normalize().unwrap_or(Vec3::X);
+        let rot = Quat::from_mat3(&Mat3::from_cols(x, z.cross(x), z));
+        let stretch = distance / length;
+        out.push(Placement {
+            model,
+            pos: *from - z * (start * stretch),
+            rot,
+            scale: Vec3::new(1.0, 1.0, stretch),
+            solid: false,
+            breakable: None,
+            casts_shadow: false,
         });
     }
 }

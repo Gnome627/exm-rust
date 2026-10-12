@@ -130,6 +130,9 @@ struct Drive {
     /// Номера моделей в рендере: неподвижные части с их местом на корпусе и колёса.
     parts: Vec<(usize, Mat4)>,
     wheels: Vec<usize>,
+    /// Чужие машины из сцены: стоят на тормозе, их можно толкать.
+    parked: Vec<physics::Car>,
+    parked_models: Vec<(Vec<(usize, Mat4)>, Vec<usize>)>,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
@@ -171,7 +174,22 @@ impl Drive {
         let car = physics.add_car(&spec, pos, start_rot);
         let parts = spec.parts.iter().filter_map(|p| Some((renderer.add_dynamic(game, &p.model)?, p.local))).collect();
         let wheels = spec.wheels.iter().filter_map(|w| renderer.add_dynamic(game, &w.model)).collect();
-        println!("твёрдых тел обстановки: {solids}");
+        let (mut parked, mut parked_models) = (Vec::new(), Vec::new());
+        for other in &level.vehicles {
+            match vehicle::build(game, &other.prototype) {
+                Ok(spec) => {
+                    let ground = level.terrain.height(other.pos.x, other.pos.z);
+                    let pos = Vec3::new(other.pos.x, other.pos.y.max(ground + 1.2), other.pos.z);
+                    parked.push(physics.add_car(&spec, pos, other.rot));
+                    parked_models.push((
+                        spec.parts.iter().filter_map(|p| Some((renderer.add_dynamic(game, &p.model)?, p.local))).collect(),
+                        spec.wheels.iter().filter_map(|w| renderer.add_dynamic(game, &w.model)).collect(),
+                    ));
+                }
+                Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
+            }
+        }
+        println!("твёрдых тел обстановки: {solids}, чужих машин: {}", parked.len());
         println!(
             "машина {}: частей {}, колёс {}, масса {:.0}, предел {:.0} км/ч",
             spec.prototype,
@@ -188,6 +206,8 @@ impl Drive {
             car,
             parts,
             wheels,
+            parked,
+            parked_models,
             camera_height: spec.camera_height,
             camera_max_dist: spec.camera_max_dist,
             orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
@@ -198,7 +218,7 @@ impl Drive {
     }
 
     fn step(&mut self, input: physics::Input) {
-        self.physics.step(&mut self.car, input);
+        self.physics.step(&mut self.car, input, &mut self.parked);
     }
 
     /// Передать рендеру текущие положения корпуса и колёс.
@@ -209,6 +229,15 @@ impl Drive {
         }
         for (handle, transform) in self.wheels.iter().zip(self.physics.wheel_transforms(&self.car)) {
             renderer.set_dynamic(*handle, transform);
+        }
+        for (car, (parts, wheels)) in self.parked.iter().zip(&self.parked_models) {
+            let chassis = self.physics.car_transform(car);
+            for (handle, local) in parts {
+                renderer.set_dynamic(*handle, chassis * *local);
+            }
+            for (handle, transform) in wheels.iter().zip(self.physics.wheel_transforms(car)) {
+                renderer.set_dynamic(*handle, transform);
+            }
         }
         for (placement, transform) in self.physics.moving_breakables() {
             renderer.set_placement(placement, transform);
