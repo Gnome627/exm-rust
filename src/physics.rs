@@ -20,6 +20,9 @@ const MASS_SCALE: f32 = 10.0;
 /// Разгон на полном газу с места, м/с².
 const ACCELERATION: f32 = 6.0;
 const MAX_STEER: f32 = 0.6;
+/// Замедление тормозами и накатом (без газа), м/с².
+const BRAKING: f32 = 9.0;
+const COASTING: f32 = 0.2;
 /// Длина пружины в покое и её ход на единицу `SuspensionRange`.
 const SUSPENSION_REST: f32 = 0.35;
 const SUSPENSION_TRAVEL: f32 = 0.3;
@@ -267,13 +270,15 @@ impl Physics {
         let top = if throttle >= 0.0 { car.max_speed } else { car.max_speed * 0.35 };
         let fade = (1.0 - (speed.abs() / top).powi(2)).clamp(0.0, 1.0);
         let engine = if braking { 0.0 } else { throttle * car.mass * ACCELERATION * fade / car.wheels.len() as f32 };
-        let brake = if input.handbrake || braking {
-            car.mass * 0.012
+        // Тормоз колеса — предел импульса за шаг; сверху его всё равно ограничит сцепление.
+        let slowing = if input.handbrake || braking {
+            BRAKING
         } else if throttle == 0.0 {
-            car.mass * 0.0008
+            COASTING
         } else {
             0.0
         };
+        let brake = car.mass * slowing * STEP / car.wheels.len() as f32;
 
         for (wheel, (_, steering)) in car.controller.wheels_mut().iter_mut().zip(&car.wheels) {
             wheel.engine_force = engine;

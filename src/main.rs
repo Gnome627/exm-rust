@@ -42,6 +42,7 @@ exm [карта] [параметры]
   --drive <сек>         вместе с --shot: проехать на машине игрока столько секунд и снять
   --car x z рыск        поставить машину игрока в другое место карты
   --throttle <-1..1>    газ для --drive (по умолчанию 1)
+  --brake <с>           с этой секунды --drive газ меняется на обратный (тормоз)
   --steer <-1..1>       руль для --drive (по умолчанию 0)
 
 Управление машиной: W/S — газ и тормоз/задний ход, A/D — руль, пробел — ручной тормоз.
@@ -60,11 +61,12 @@ struct Args {
     drive: Option<f32>,
     car: Option<[f32; 3]>,
     throttle: f32,
+    brake: Option<f32>,
     steer: f32,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, steer: 0.0 };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, steer: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -85,6 +87,7 @@ fn parse_args() -> Result<Args> {
                 args.car = Some(car);
             }
             "--throttle" => args.throttle = value("--throttle")?.parse().context("--throttle ждёт число")?,
+            "--brake" => args.brake = Some(value("--brake")?.parse().context("--brake ждёт секунды")?),
             "--steer" => args.steer = value("--steer")?.parse().context("--steer ждёт число")?,
             "--fog" => {
                 let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
@@ -310,7 +313,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
     if let Some(seconds) = args.drive {
         match Drive::new(game, level, &mut renderer, args.car) {
             Some(mut drive) => {
-                let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
+                let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 for i in 0..=steps {
                     if i % 60 == 0 {
@@ -327,6 +330,9 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                             drive.physics.car_speed(&drive.car) * 3.6,
                             drive.physics.wheels_on_ground(&drive.car)
                         );
+                    }
+                    if args.brake.is_some_and(|t| i as f32 * physics::STEP >= t) {
+                        input.throttle = -args.throttle;
                     }
                     // Первую секунду машина просто садится на подвеску.
                     drive.step(if i < 60 { physics::Input::default() } else { input });

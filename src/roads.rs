@@ -242,7 +242,11 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
             let n = Vec3::from(v.normal);
             let nz = if node.inverted { -n.z } else { n.z };
             let normal = Vec3::new(n.x * tangent.z + nz * tangent.x, n.y, nz * tangent.z - n.x * tangent.x);
-            batch.vertices.push(gam::Vertex { pos: [on_road.x, y, on_road.z], normal: normal.into(), ..*v });
+            // В альфе цвета — подъём полотна над рельефом (до 2 м): по нему шейдер находит
+            // точку земли под дорогой и берёт тень там же, где её берёт ландшафт.
+            let lift = if node.cliff { 0.0 } else { v.pos[1].clamp(0.0, 2.0) };
+            let color = [v.color[0], v.color[1], v.color[2], (lift * 127.5).round() as u8];
+            batch.vertices.push(gam::Vertex { pos: [on_road.x, y, on_road.z], normal: normal.into(), color, ..*v });
         }
         // Зеркальный кусок вывернут наизнанку, поэтому обход граней тоже меняется.
         for tri in mesh.indices.chunks_exact(3) {
