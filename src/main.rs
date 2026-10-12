@@ -43,6 +43,7 @@ exm [карта] [параметры]
   --car x z рыск        поставить машину игрока в другое место карты
   --throttle <-1..1>    газ для --drive (по умолчанию 1)
   --brake <с>           с этой секунды --drive газ меняется на обратный (тормоз)
+  --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
   --steer <-1..1>       руль для --drive (по умолчанию 0)
 
 Управление машиной: W/S — газ и тормоз/задний ход, A/D — руль, пробел — ручной тормоз.
@@ -62,11 +63,12 @@ struct Args {
     car: Option<[f32; 3]>,
     throttle: f32,
     brake: Option<f32>,
+    look: Option<(f32, f32)>,
     steer: f32,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, steer: 0.0 };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, steer: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -88,6 +90,11 @@ fn parse_args() -> Result<Args> {
             }
             "--throttle" => args.throttle = value("--throttle")?.parse().context("--throttle ждёт число")?,
             "--brake" => args.brake = Some(value("--brake")?.parse().context("--brake ждёт секунды")?),
+            "--look" => {
+                let yaw = value("--look")?.parse().context("--look ждёт рыск и тангаж")?;
+                let pitch = value("--look")?.parse().context("--look ждёт рыск и тангаж")?;
+                args.look = Some((yaw, pitch));
+            }
             "--steer" => args.steer = value("--steer")?.parse().context("--steer ждёт число")?,
             "--fog" => {
                 let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
@@ -153,6 +160,9 @@ struct Drive {
     /// Номера моделей в рендере: неподвижные части с их местом на корпусе и колёса.
     parts: Vec<(usize, Mat4)>,
     wheels: Vec<usize>,
+    guns: Vec<Gun>,
+    /// Точка в мире, куда смотрит камера: туда наводятся орудия.
+    aim: Vec3,
     /// Чужие машины из сцены: стоят на тормозе, их можно толкать.
     parked: Vec<physics::Car>,
     parked_models: Vec<(Vec<(usize, Mat4)>, Vec<usize>)>,
@@ -166,6 +176,22 @@ struct Drive {
     rho: f32,
     desired: f32,
 }
+
+/// Орудие машины игрока: основание крутится по горизонту, ствол качается по вертикали.
+struct Gun {
+    base: Option<usize>,
+    barrel: Option<usize>,
+    mount: Mat4,
+    barrel_at: Vec3,
+    turning_speed: f32,
+    /// Текущие углы: поворот основания и подъём ствола, радианы.
+    alpha: f32,
+    beta: f32,
+}
+
+/// Пределы подъёма ствола, пока они не читаются из костей модели (в оригинале — у `LP_GUN`).
+const GUN_LOW: f32 = -0.35;
+const GUN_HIGH: f32 = 1.05;
 
 /// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
 const CAMERA_DISTANCE: f32 = 25.0;
@@ -195,7 +221,15 @@ impl Drive {
         let ground = level.terrain.height(start_pos.x, start_pos.z);
         let pos = Vec3::new(start_pos.x, start_pos.y.max(ground + 1.2), start_pos.z);
         let car = physics.add_car(&spec, pos, start_rot);
-        let parts = spec.parts.iter().filter_map(|p| Some((renderer.add_dynamic(game, &p.model)?, p.local))).collect();
+        let handles: Vec<Option<usize>> = spec.parts.iter().map(|p| renderer.add_dynamic(game, &p.model)).collect();
+        let guns: Vec<Gun> = spec
+            .guns
+            .iter()
+            .map(|g| Gun { base: handles[g.base], barrel: handles[g.barrel], mount: g.mount, barrel_at: g.barrel_at, turning_speed: g.turning_speed, alpha: 0.0, beta: 0.0 })
+            .collect();
+        // Части орудий двигаются сами, остальные жёстко стоят на корпусе.
+        let moving: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
+        let parts = spec.parts.iter().zip(&handles).enumerate().filter(|(i, _)| !moving.contains(i)).filter_map(|(_, (p, h))| Some(((*h)?, p.local))).collect();
         let wheels = spec.wheels.iter().filter_map(|w| renderer.add_dynamic(game, &w.model)).collect();
         let (mut parked, mut parked_models) = (Vec::new(), Vec::new());
         for other in &level.vehicles {
@@ -229,6 +263,8 @@ impl Drive {
             car,
             parts,
             wheels,
+            guns,
+            aim: start_pos + forward * 300.0,
             parked,
             parked_models,
             camera_height: spec.camera_height,
@@ -242,6 +278,18 @@ impl Drive {
 
     fn step(&mut self, input: physics::Input) {
         self.physics.step(&mut self.car, input, &mut self.parked);
+        // Орудия доворачиваются к точке прицела со своей скоростью.
+        let chassis = self.physics.car_transform(&self.car);
+        for gun in &mut self.guns {
+            let to = (chassis * gun.mount).inverse().transform_point3(self.aim) - gun.barrel_at;
+            let alpha = to.x.atan2(to.z);
+            let beta = to.y.atan2(to.x.hypot(to.z)).clamp(GUN_LOW, GUN_HIGH);
+            let rate = gun.turning_speed * physics::STEP;
+            // По горизонту — кратчайшей дугой.
+            let turn = (alpha - gun.alpha + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            gun.alpha += turn.clamp(-rate, rate);
+            gun.beta += (beta - gun.beta).clamp(-rate, rate);
+        }
     }
 
     /// Передать рендеру текущие положения корпуса и колёс.
@@ -252,6 +300,15 @@ impl Drive {
         }
         for (handle, transform) in self.wheels.iter().zip(self.physics.wheel_transforms(&self.car)) {
             renderer.set_dynamic(*handle, transform);
+        }
+        for gun in &self.guns {
+            let base = chassis * gun.mount * Mat4::from_rotation_y(gun.alpha);
+            if let Some(handle) = gun.base {
+                renderer.set_dynamic(handle, base);
+            }
+            if let Some(handle) = gun.barrel {
+                renderer.set_dynamic(handle, base * Mat4::from_translation(gun.barrel_at) * Mat4::from_rotation_x(-gun.beta));
+            }
         }
         for (car, (parts, wheels)) in self.parked.iter().zip(&self.parked_models) {
             let chassis = self.physics.car_transform(car);
@@ -293,6 +350,8 @@ impl Drive {
         if water > 0.0 {
             pos.y = pos.y.max(water + CAMERA_RADIUS + 0.1);
         }
+        // Прицел — далеко впереди по лучу взгляда камеры.
+        self.aim = target - back * 300.0;
         (pos, target)
     }
 }
@@ -386,6 +445,11 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     if args.brake.is_some_and(|t| i as f32 * physics::STEP >= t) {
                         input.throttle = -args.throttle;
                     }
+                    if let Some((yaw, pitch)) = args.look {
+                        drive.orbit_yaw = yaw;
+                        drive.orbit_pitch = pitch;
+                    }
+                    drive.chase(physics::STEP, level);
                     // Первую секунду машина просто садится на подвеску.
                     drive.step(if i < 60 { physics::Input::default() } else { input });
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.

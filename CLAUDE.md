@@ -53,6 +53,7 @@ engine/target/release/exm.exe r1m1 --shot кадр.png --cam x y z рыск та
 engine/target/release/exm.exe r1m1 --shot кадр.png --drive 8                 # 8 с езды, лог раз в секунду
 engine/target/release/exm.exe r1m1 --shot кадр.png --car x z рыск --drive 6 --throttle 0.5 --steer 1
 engine/target/release/exm.exe r1m1 --shot кадр.png --drive 6.1 --brake 4                    # с 4-й секунды тормоз
+engine/target/release/exm.exe r1m1 --shot кадр.png --drive 3.1 --throttle 0 --look 250 -5   # камера и орудия смотрят по рыску 250
 ```
 
 Снимок читать инструментом Read. Лог `--drive` печатает позицию, высоту опоры под машиной,

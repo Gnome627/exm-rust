@@ -18,6 +18,19 @@ pub struct Part {
     pub local: Mat4,
 }
 
+/// Орудие: основание поворачивается вокруг вертикали своего гнезда, ствол — отдельная модель
+/// `<модель>Gun` в точке `LP_GUN` основания — качается вверх-вниз (как в `gun.cpp` оригинала).
+pub struct GunSpec {
+    /// Номера основания и ствола в `parts`.
+    pub base: usize,
+    pub barrel: usize,
+    /// Гнездо орудия в осях машины и место ствола в осях основания.
+    pub mount: Mat4,
+    pub barrel_at: Vec3,
+    /// Скорость наведения, рад/с.
+    pub turning_speed: f32,
+}
+
 pub struct WheelSpec {
     pub model: String,
     /// Положение точки крепления на шасси: у правых колёс она развёрнута зеркально.
@@ -45,6 +58,7 @@ pub struct VehicleSpec {
     pub camera_max_dist: f32,
     /// Коробки корпуса в осях машины (центр и полуразмеры): шасси, кабина, кузов.
     pub hull: Vec<(Vec3, Vec3)>,
+    pub guns: Vec<GunSpec>,
 }
 
 fn vec3(text: Option<&str>) -> Option<Vec3> {
@@ -85,6 +99,7 @@ fn assemble(game: &Game, prototype: &str) -> Result<(VehicleSpec, gam::Model)> {
         camera_height: game.prototype_f32(prototype, "CameraHeight").filter(|h| *h > 0.0).unwrap_or(5.0),
         camera_max_dist: game.prototype_f32(prototype, "CameraMaxDist").unwrap_or(25.0),
         hull: Vec::new(),
+        guns: Vec::new(),
     };
     let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec, 0)?.context("нет главной части")?;
     Ok((spec, chassis))
@@ -156,6 +171,19 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             max = max.max(p);
         }
         spec.hull.push(((min + max) * 0.5, (max - min) * 0.5));
+    }
+    // У орудия есть вторая модель — ствол; без наведения он смотрит прямо.
+    let barrel_id = format!("{model_id}Gun");
+    if game.model_file(&barrel_id).is_some() {
+        let barrel_at = model.load_point("LP_GUN").map(|m| m.w_axis.truncate()).unwrap_or(Vec3::ZERO);
+        spec.guns.push(GunSpec {
+            base: spec.parts.len() - 1,
+            barrel: spec.parts.len(),
+            mount: local,
+            barrel_at,
+            turning_speed: game.prototype_f32(proto, "TurningSpeed").unwrap_or(180.0).to_radians(),
+        });
+        spec.parts.push(Part { model: barrel_id.to_ascii_lowercase(), local: local * Mat4::from_translation(barrel_at) });
     }
     spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
     if let Some(speed) = game.prototype_f32(proto, "MaxSpeed") {
