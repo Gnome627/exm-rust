@@ -81,12 +81,9 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let visibility = sun_visibility(in.world + n * 0.12);
     var light = shade(visibility);
     if (material.flags.w > 0.5) {
-        // Полотно полупрозрачное и приподнято над рельефом. Чтобы сквозь него не была видна
-        // вторая, сдвинутая тень на земле, тень берётся в точке земли, которую этот пиксель
-        // закрывает: по лучу взгляда вниз на высоту подъёма (она в альфе цвета вершины).
-        let ray = normalize(in.world - g.camera.xyz);
-        let under = in.world + ray * min(in.color.a * 2.0 / max(-ray.y, 0.02), 12.0);
-        light = ground * shade(sun_visibility(under));
+        // Тень лежит на самом полотне. Земля под ним перед этим перерисована подложкой
+        // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
+        light = ground * shade(sun_visibility(in.world));
     } else if (material.flags.y < 0.5) {
         light = clamp(g.ambient.rgb + g.diffuse.rgb * max(dot(n, g.sun.xyz), 0.0) * visibility, vec3<f32>(0.0), vec3<f32>(1.0));
     }

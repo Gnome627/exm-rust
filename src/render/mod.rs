@@ -150,6 +150,7 @@ pub struct Renderer {
     textures: TextureCache,
     grass: Vec<ModelGpu>,
     road_pipeline: wgpu::RenderPipeline,
+    road_underlay_pipeline: wgpu::RenderPipeline,
     roads: Vec<BatchGpu>,
     cliffs: Vec<BatchGpu>,
     /// Единичная матрица для геометрии, которая уже стоит в мировых координатах.
@@ -289,6 +290,8 @@ struct PipelineSpec<'a> {
     blend: bool,
     /// Сдвиг глубины к камере — для полотна дороги, лежащего на ландшафте.
     bias: bool,
+    /// Подложка дороги: входы `vs_road`/`fs_road`, цвет пишется, глубина — нет.
+    underlay: bool,
 }
 
 fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSpec) -> wgpu::RenderPipeline {
@@ -306,13 +309,13 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSp
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: Some("vs"),
+            entry_point: Some(if spec.underlay { "vs_road" } else { "vs" }),
             buffers: spec.buffers,
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: Some("fs"),
+            entry_point: Some(if spec.underlay { "fs_road" } else { "fs" }),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: spec.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
@@ -328,7 +331,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSp
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: !spec.blend,
+            depth_write_enabled: !spec.blend && !spec.underlay,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: Default::default(),
             bias: if spec.bias { wgpu::DepthBiasState { constant: -8, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() },
@@ -585,6 +588,7 @@ impl Renderer {
             cull: false,
             blend: true,
             bias: false,
+            underlay: false,
         });
         let sky = level.clouds.as_deref().and_then(|path| match dds::load(path) {
             Ok(tex) => {
@@ -634,6 +638,7 @@ impl Renderer {
             cull: true,
             blend: false,
             bias: false,
+            underlay: false,
         });
         let (terrain_vertices, terrain_indices, terrain_index_count) = terrain_mesh(&device, level);
 
@@ -669,6 +674,7 @@ impl Renderer {
             cull,
             blend,
             bias: blend,
+            underlay: false,
         };
         let shadow_pipeline = {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -703,6 +709,16 @@ impl Renderer {
         let model_pipeline = pipeline(&device, format, model_spec(true, false));
         let model_pipeline_two_sided = pipeline(&device, format, model_spec(false, false));
         let road_pipeline = pipeline(&device, format, model_spec(true, true));
+        let road_underlay_pipeline = pipeline(&device, format, PipelineSpec {
+            label: "road underlay",
+            source: include_str!("terrain.wgsl"),
+            layouts: &[&globals_layout, &terrain_layout],
+            buffers: &model_buffers,
+            cull: true,
+            blend: false,
+            bias: true,
+            underlay: true,
+        });
 
         let repeat_sampler = sampler(&device, wgpu::AddressMode::Repeat, 8);
         let clamp_sampler = sampler(&device, wgpu::AddressMode::ClampToEdge, 8);
@@ -813,6 +829,7 @@ impl Renderer {
             cull: false,
             blend: true,
             bias: false,
+            underlay: false,
         });
         let water = water_mesh(&device, level);
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
@@ -850,6 +867,7 @@ impl Renderer {
             textures,
             grass: grass_models,
             road_pipeline,
+            road_underlay_pipeline,
             roads: road_batches,
             cliffs: cliff_batches,
             identity,
@@ -1038,6 +1056,14 @@ impl Renderer {
 
             // Обрывы — непрозрачные, полотно дорог — поверх ландшафта со смешиванием.
             pass.set_vertex_buffer(1, self.identity.slice(..));
+            // Под полотном дорог земля рисуется заново — с тенью, лежащей на дороге.
+            pass.set_pipeline(&self.road_underlay_pipeline);
+            pass.set_bind_group(1, &self.terrain_bind, &[]);
+            for batch in &self.roads {
+                pass.set_vertex_buffer(0, batch.vertices.slice(..));
+                pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..batch.index_count, 0, 0..1);
+            }
             for (pipeline, batches) in [(&self.model_pipeline, &self.cliffs), (&self.road_pipeline, &self.roads)] {
                 pass.set_pipeline(pipeline);
                 for batch in batches {
