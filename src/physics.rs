@@ -47,6 +47,21 @@ struct BreakableBody {
     placement: usize,
     critical_energy: f32,
     broken: bool,
+    /// Уничтожен выстрелом: тела в мире больше нет.
+    removed: bool,
+}
+
+/// Во что попала пуля.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Hit {
+    /// Рельеф, дорога, обстановка без владельца.
+    World,
+    /// Твёрдая расстановка уровня (например, часть турели): её номер.
+    Placement(usize),
+    /// Ломаемый объект: номер расстановки и разрушаем ли он.
+    Breakable(usize),
+    /// Корпус машины.
+    Car(ColliderHandle),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,6 +92,8 @@ pub struct Physics {
     query: QueryPipeline,
     breakables: Vec<BreakableBody>,
     breakable_colliders: HashMap<ColliderHandle, usize>,
+    /// Коллайдеры твёрдой обстановки -> номер расстановки.
+    solid_colliders: HashMap<ColliderHandle, usize>,
 }
 
 pub struct Car {
@@ -91,6 +108,14 @@ pub struct Car {
     max_speed: f32,
     steering_speed: f32,
     steer: f32,
+    /// Уничтожена: тела в мире нет.
+    pub dead: bool,
+}
+
+impl Car {
+    pub fn collider(&self) -> ColliderHandle {
+        self.collider
+    }
 }
 
 impl Physics {
@@ -122,6 +147,7 @@ impl Physics {
             query: QueryPipeline::new(),
             breakables: Vec::new(),
             breakable_colliders: HashMap::new(),
+            solid_colliders: HashMap::new(),
         }
     }
 
@@ -130,7 +156,7 @@ impl Physics {
     pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
         let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();
         let mut count = 0;
-        for p in level.placements.iter().filter(|p| p.solid) {
+        for (index, p) in level.placements.iter().enumerate().filter(|(_, p)| p.solid) {
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
             let Some(model) = model else { continue };
             let place = iso(p.pos, p.rot);
@@ -138,7 +164,8 @@ impl Physics {
                 // Масштаб экземпляра запекается в вершины: у коллайдера своего масштаба нет.
                 let points = mesh.points.iter().map(|v| Point3::new(v[0] * p.scale.x, v[1] * p.scale.y, v[2] * p.scale.z)).collect();
                 let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
-                self.colliders.insert(ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
+                let handle = self.colliders.insert(ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
+                self.solid_colliders.insert(handle, index);
                 count += 1;
                 continue;
             }
@@ -157,7 +184,8 @@ impl Physics {
                     gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
                     _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
                 };
-                self.colliders.insert(shape.position(place * local).friction(0.8));
+                let handle = self.colliders.insert(shape.position(place * local).friction(0.8));
+                self.solid_colliders.insert(handle, index);
                 count += 1;
             }
         }
@@ -173,7 +201,7 @@ impl Physics {
                 .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
             let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
             self.breakable_colliders.insert(handle, self.breakables.len());
-            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false });
+            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false, removed: false });
         }
 
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
@@ -203,6 +231,39 @@ impl Physics {
                 QueryFilter::default().exclude_rigid_body(car.body).groups(InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2))),
             )
             .map(|(_, toi)| toi)
+    }
+
+    /// Путь пули: расстояние до первой преграды и что это. Ломаемые объекты и чужие машины
+    /// пулю останавливают, своя машина — нет.
+    pub fn bullet_ray(&self, car: &Car, from: Vec3, dir: Vec3, max: f32) -> Option<(f32, Hit)> {
+        let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, QueryFilter::default().exclude_rigid_body(car.body))?;
+        let hit = if let Some(&index) = self.breakable_colliders.get(&collider) {
+            Hit::Breakable(self.breakables[index].placement)
+        } else if let Some(&placement) = self.solid_colliders.get(&collider) {
+            Hit::Placement(placement)
+        } else if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) {
+            Hit::Car(collider)
+        } else {
+            Hit::World
+        };
+        Some((distance, hit))
+    }
+
+    /// Убрать из мира ломаемый объект, уничтоженный выстрелом.
+    pub fn remove_breakable(&mut self, placement: usize) {
+        let Some(b) = self.breakables.iter_mut().find(|b| b.placement == placement && !b.removed) else { return };
+        b.removed = true;
+        let body = b.body;
+        self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
+    }
+
+    /// Убрать из мира уничтоженную машину.
+    pub fn remove_car(&mut self, car: &mut Car) {
+        if !car.dead {
+            car.dead = true;
+            self.bodies.remove(car.body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
+        }
     }
 
     pub fn add_car(&mut self, spec: &VehicleSpec, pos: Vec3, rot: Quat) -> Car {
@@ -264,7 +325,7 @@ impl Physics {
             );
             wheels.push((wheel.mount, wheel.steering));
         }
-        Car { body, collider, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0 }
+        Car { body, collider, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0, dead: false }
     }
 
     /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
@@ -280,6 +341,9 @@ impl Physics {
 
     /// Руль, тяга и тормоз одной машины; её колёса ищут опору.
     fn control(&mut self, car: &mut Car, input: Input, braking_power: f32) {
+        if car.dead {
+            return;
+        }
         let speed = {
             let body = &self.bodies[car.body];
             (body.rotation() * Vector3::z()).dot(body.linvel())
@@ -351,7 +415,7 @@ impl Physics {
             let other = if pair.collider1 == car.collider { pair.collider2 } else { pair.collider1 };
             if let Some(&index) = self.breakable_colliders.get(&other) {
                 let b = &self.breakables[index];
-                if !b.broken && b.critical_energy >= 0.0 && energy > b.critical_energy {
+                if !b.broken && !b.removed && b.critical_energy >= 0.0 && energy > b.critical_energy {
                     hit.push(index);
                 }
             }
@@ -373,7 +437,7 @@ impl Physics {
 
     /// Сорванные объекты, которые ещё двигаются: номер расстановки и положение в мире.
     pub fn moving_breakables(&self) -> impl Iterator<Item = (usize, Mat4)> + '_ {
-        self.breakables.iter().filter(|b| b.broken).filter_map(|b| {
+        self.breakables.iter().filter(|b| b.broken && !b.removed).filter_map(|b| {
             let body = &self.bodies[b.body];
             if body.is_sleeping() {
                 return None;

@@ -85,6 +85,19 @@ pub struct Placement {
     pub breakable: Option<Breakable>,
     /// Отбрасывает ли тень (провода — нет: они тоньше текселя карты теней).
     pub casts_shadow: bool,
+    /// Часть составной цели (турели): номер в `Level::targets`.
+    pub owner: Option<usize>,
+    /// Модель, которой объект сменяется после уничтожения (`DestroyedModel` прототипа).
+    pub wreck: Option<String>,
+}
+
+/// Цель со здоровьем, собранная из нескольких расстановок: турель (дот и орудие).
+pub struct Target {
+    pub max_health: f32,
+    /// Модель обломков и место, где она встаёт.
+    pub wreck: Option<String>,
+    pub pos: Vec3,
+    pub rot: Quat,
 }
 
 /// Числа ломаемого объекта из его прототипа (`breakableobjects.xml`).
@@ -95,6 +108,8 @@ pub struct Breakable {
     pub mass: f32,
     /// Энергия удара, после которой объект срывается с места; меньше нуля — не срывается никогда.
     pub critical_energy: f32,
+    /// `Destroyable` прототипа: снаряд уничтожает объект, а не просто попадает в него.
+    pub destroyable: bool,
 }
 
 /// Цвета погоды на одно время суток, 0..1.
@@ -133,6 +148,7 @@ pub struct Level {
     pub player: Option<PlayerStart>,
     /// Чужие машины, записанные в сцене: охрана баррикад, машины поселений.
     pub vehicles: Vec<PlayerStart>,
+    pub targets: Vec<Target>,
 }
 
 pub struct PlayerStart {
@@ -197,9 +213,10 @@ impl Level {
         }
         let mut player = None;
         let mut vehicles = Vec::new();
+        let mut targets = Vec::new();
         match xml::load(&file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
-                collect_scene(&scene, game, &terrain, &mut placements);
+                collect_scene(&scene, game, &terrain, &mut placements, &mut targets);
                 collect_wires(&scene, game, &mut placements);
                 player = find_player(&scene);
                 collect_vehicles(&scene, game, &mut vehicles);
@@ -232,6 +249,7 @@ impl Level {
             camera,
             player,
             vehicles,
+            targets,
         })
     }
 }
@@ -355,7 +373,7 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
         if let Some(id) = node.attr("id") {
             let scale = node.attr_floats("scale").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ONE);
             if game.model_file(id).is_some() {
-                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true });
+                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner: None, wreck: None });
             }
         }
     }
@@ -409,20 +427,22 @@ fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
             size: size.max(Vec3::splat(0.2)),
             mass: game.prototype_f32(proto, "Mass").unwrap_or(100.0),
             critical_energy: game.prototype_f32(proto, "CriticalHitEnergy").unwrap_or(0.0),
+            destroyable: game.prototype_f32(proto, "Destroyable").unwrap_or(0.0) > 0.0,
         }
     })
 }
 
 /// Поставить один объект по прототипу: простую модель, турель из частей (дот и орудие).
 /// Машины здесь не ставятся — у них своя сборка с физикой.
-fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec<Placement>) {
+fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
+    let wreck = |attr: &str| game.prototype_attr(proto, attr).filter(|m| game.model_file(m).is_some()).map(|m| m.to_ascii_lowercase());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
     if class == "Vehicle" || class == "RopeObj" {
         return;
     }
     if let Some(model) = game.prototype_model(proto) {
         if game.model_file(model).is_some() {
-            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true });
+            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, wreck: wreck("DestroyedModel") });
         }
         return;
     }
@@ -430,9 +450,11 @@ fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec
         match vehicle::static_parts(game, proto) {
             Ok(parts) => {
                 let base = glam::Mat4::from_rotation_translation(rot, pos);
+                targets.push(Target { max_health: game.prototype_f32(proto, "MaxHealth").unwrap_or(100.0), wreck: wreck("DestroyedModel"), pos, rot });
+                let owner = Some(targets.len() - 1);
                 for part in parts {
                     let (scale, rot, pos) = (base * part.local).to_scale_rotation_translation();
-                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true });
+                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, wreck: None });
                 }
             }
             Err(e) => eprintln!("объект {proto}: {e:#}"),
@@ -443,16 +465,16 @@ fn place_prototype(game: &Game, proto: &str, pos: Vec3, rot: Quat, out: &mut Vec
 /// Объекты сцены из `dynamicscene.xml` на любой глубине вложенности: деревья, ящики, турели,
 /// а также содержимое заготовок (`ObjInfos` баррикад и `ObjPrefab`) — оно в сцену не записано
 /// и создаётся при загрузке, как в `objprefab.cpp` оригинала.
-fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut Vec<Placement>) {
+fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     for obj in node.children_named("Object") {
-        collect_scene(obj, game, terrain, out);
+        collect_scene(obj, game, terrain, out, targets);
         let (Some(proto), Some(p)) = (obj.attr("Prototype"), obj.attr_floats("Pos")) else { continue };
         if p.len() < 3 {
             continue;
         }
         let pos = Vec3::new(p[0], p[1], p[2]);
         let rot = parse_rot(obj.attr_floats("Rot"));
-        place_prototype(game, proto, pos, rot, out);
+        place_prototype(game, proto, pos, rot, out, targets);
 
         let Some(infos) = game.prototype_chain(proto).iter().find_map(|p| p.child("ObjInfos")) else { continue };
         // Что из заготовки уже записано в сцену своим объектом — второй раз не ставится.
@@ -480,13 +502,15 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
                     solid: true,
                     breakable: None,
                     casts_shadow: true,
+                    owner: None,
+                    wreck: None,
                 }),
                 None => {
                     // Стены и турели баррикад стоят на земле, каждая на своей высоте.
                     if class == "BreakableObject" || class == "StaticAutoGun" {
                         at.y = terrain.height(at.x, at.z) + rel.y;
                     }
-                    place_prototype(game, child, at, child_rot, out);
+                    place_prototype(game, child, at, child_rot, out, targets);
                 }
             }
         }
@@ -532,6 +556,8 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
             solid: false,
             breakable: None,
             casts_shadow: false,
+            owner: None,
+            wreck: None,
         });
     }
 }

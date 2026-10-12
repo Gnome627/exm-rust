@@ -41,6 +41,8 @@ pub struct GunSpec {
     pub recharging_time: f32,
     /// Пулевое оружие (`BulletLauncher`); остальные виды пока не стреляют.
     pub bullets: bool,
+    /// Урон одного выстрела.
+    pub damage: f32,
 }
 
 pub struct WheelSpec {
@@ -71,6 +73,12 @@ pub struct VehicleSpec {
     /// Коробки корпуса в осях машины (центр и полуразмеры): шасси, кабина, кузов.
     pub hull: Vec<(Vec3, Vec3)>,
     pub guns: Vec<GunSpec>,
+    /// Здоровье машины — `MaxHealth` шасси (`Vehicle::GetMaxHealth` оригинала).
+    pub max_health: f32,
+    /// Прочность кабины и кузова (`Durability`) и их коэффициент против пуль
+    /// (первое число `DurCoeffsForDamageTypes`): ими режется входящий урон.
+    pub durability: f32,
+    pub piercing_coeff: f32,
 }
 
 fn vec3(text: Option<&str>) -> Option<Vec3> {
@@ -112,6 +120,9 @@ fn assemble(game: &Game, prototype: &str) -> Result<(VehicleSpec, gam::Model)> {
         camera_max_dist: game.prototype_f32(prototype, "CameraMaxDist").unwrap_or(25.0),
         hull: Vec::new(),
         guns: Vec::new(),
+        max_health: 0.0,
+        durability: 0.0,
+        piercing_coeff: 0.0,
     };
     let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec, 0)?.context("нет главной части")?;
     Ok((spec, chassis))
@@ -203,10 +214,20 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             charge_size: game.prototype_f32(proto, "ChargeSize").unwrap_or(1.0).max(1.0) as u32,
             recharging_time: game.prototype_f32(proto, "RechargingTime").unwrap_or(1.0),
             bullets: game.prototype_attr(proto, "Class") == Some("BulletLauncher"),
+            damage: game.prototype_f32(proto, "Damage").unwrap_or(0.0),
         });
         spec.parts.push(Part { model: barrel_id.to_ascii_lowercase(), local: local * Mat4::from_translation(barrel_at) });
     }
     spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
+    if depth == 0 {
+        spec.max_health = game.prototype_f32(proto, "MaxHealth").unwrap_or(0.0);
+    } else if depth == 1 {
+        spec.durability += game.prototype_f32(proto, "Durability").unwrap_or(0.0);
+        spec.piercing_coeff += game
+            .prototype_attr(proto, "DurCoeffsForDamageTypes")
+            .and_then(|s| s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).find(|t| !t.is_empty())?.parse::<f32>().ok())
+            .unwrap_or(0.0);
+    }
     if let Some(speed) = game.prototype_f32(proto, "MaxSpeed") {
         spec.max_speed = speed;
     }
