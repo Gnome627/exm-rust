@@ -29,6 +29,16 @@ pub struct GunSpec {
     pub barrel_at: Vec3,
     /// Скорость наведения, рад/с.
     pub turning_speed: f32,
+    /// Дуло в осях ствола (`LP_FIRE01`).
+    pub fire_at: Vec3,
+    /// Числа прототипа: выстрелов в минуту, дальность, разброс в градусах, обойма, перезарядка в секундах.
+    pub firing_rate: f32,
+    pub firing_range: f32,
+    pub grouping_angle: f32,
+    pub charge_size: u32,
+    pub recharging_time: f32,
+    /// Пулевое оружие (`BulletLauncher`); остальные виды пока не стреляют.
+    pub bullets: bool,
 }
 
 pub struct WheelSpec {
@@ -182,6 +192,18 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             mount: local,
             barrel_at,
             turning_speed: game.prototype_f32(proto, "TurningSpeed").unwrap_or(180.0).to_radians(),
+            fire_at: game
+                .model_file(&barrel_id)
+                .and_then(|f| gam::Model::load(&f).ok())
+                .and_then(|m| m.load_point("LP_FIRE01"))
+                .map(|m| m.w_axis.truncate())
+                .unwrap_or(Vec3::ZERO),
+            firing_rate: game.prototype_f32(proto, "FiringRate").unwrap_or(60.0).max(1.0),
+            firing_range: game.prototype_f32(proto, "FiringRange").unwrap_or(300.0),
+            grouping_angle: game.prototype_f32(proto, "GroupingAngle").unwrap_or(0.0),
+            charge_size: game.prototype_f32(proto, "ChargeSize").unwrap_or(1.0).max(1.0) as u32,
+            recharging_time: game.prototype_f32(proto, "RechargingTime").unwrap_or(1.0),
+            bullets: game.prototype_attr(proto, "Class") == Some("BulletLauncher"),
         });
         spec.parts.push(Part { model: barrel_id.to_ascii_lowercase(), local: local * Mat4::from_translation(barrel_at) });
     }

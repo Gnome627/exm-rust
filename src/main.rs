@@ -43,6 +43,7 @@ exm [карта] [параметры]
   --car x z рыск        поставить машину игрока в другое место карты
   --throttle <-1..1>    газ для --drive (по умолчанию 1)
   --brake <с>           с этой секунды --drive газ меняется на обратный (тормоз)
+  --fire                в --drive держать гашетку
   --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
   --steer <-1..1>       руль для --drive (по умолчанию 0)
 
@@ -64,11 +65,12 @@ struct Args {
     throttle: f32,
     brake: Option<f32>,
     look: Option<(f32, f32)>,
+    fire: bool,
     steer: f32,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, steer: 0.0 };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -90,6 +92,7 @@ fn parse_args() -> Result<Args> {
             }
             "--throttle" => args.throttle = value("--throttle")?.parse().context("--throttle ждёт число")?,
             "--brake" => args.brake = Some(value("--brake")?.parse().context("--brake ждёт секунды")?),
+            "--fire" => args.fire = true,
             "--look" => {
                 let yaw = value("--look")?.parse().context("--look ждёт рыск и тангаж")?;
                 let pitch = value("--look")?.parse().context("--look ждёт рыск и тангаж")?;
@@ -163,6 +166,13 @@ struct Drive {
     guns: Vec<Gun>,
     /// Точка в мире, куда смотрит камера: туда наводятся орудия.
     aim: Vec3,
+    /// Гашетка нажата.
+    pub firing: bool,
+    /// Трассеры: от дула до попадания и сколько им ещё светиться.
+    tracers: Vec<(Vec3, Vec3, f32)>,
+    pub shots: u32,
+    pub hits: u32,
+    seed: u32,
     /// Чужие машины из сцены: стоят на тормозе, их можно толкать.
     parked: Vec<physics::Car>,
     parked_models: Vec<(Vec<(usize, Mat4)>, Vec<usize>)>,
@@ -187,7 +197,21 @@ struct Gun {
     /// Текущие углы: поворот основания и подъём ствола, радианы.
     alpha: f32,
     beta: f32,
+    fire_at: Vec3,
+    /// Секунд между выстрелами, дальность, разброс в радианах, обойма, время перезарядки.
+    interval: f32,
+    range: f32,
+    spread: f32,
+    charge: u32,
+    recharge: f32,
+    bullets: bool,
+    /// Сколько ждать до следующего выстрела и сколько патронов осталось в обойме.
+    wait: f32,
+    shells: u32,
 }
+
+/// Сколько секунд виден трассер.
+const TRACER_LIFE: f32 = 0.06;
 
 /// Пределы подъёма ствола, пока они не читаются из костей модели (в оригинале — у `LP_GUN`).
 const GUN_LOW: f32 = -0.35;
@@ -225,7 +249,7 @@ impl Drive {
         let guns: Vec<Gun> = spec
             .guns
             .iter()
-            .map(|g| Gun { base: handles[g.base], barrel: handles[g.barrel], mount: g.mount, barrel_at: g.barrel_at, turning_speed: g.turning_speed, alpha: 0.0, beta: 0.0 })
+            .map(|g| Gun { base: handles[g.base], barrel: handles[g.barrel], mount: g.mount, barrel_at: g.barrel_at, turning_speed: g.turning_speed, alpha: 0.0, beta: 0.0, fire_at: g.fire_at, interval: 60.0 / g.firing_rate, range: g.firing_range, spread: g.grouping_angle.to_radians(), charge: g.charge_size, recharge: g.recharging_time, bullets: g.bullets, wait: 0.0, shells: g.charge_size })
             .collect();
         // Части орудий двигаются сами, остальные жёстко стоят на корпусе.
         let moving: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
@@ -265,6 +289,11 @@ impl Drive {
             wheels,
             guns,
             aim: start_pos + forward * 300.0,
+            firing: false,
+            tracers: Vec::new(),
+            shots: 0,
+            hits: 0,
+            seed: 0x2545_f491,
             parked,
             parked_models,
             camera_height: spec.camera_height,
@@ -290,6 +319,35 @@ impl Drive {
             gun.alpha += turn.clamp(-rate, rate);
             gun.beta += (beta - gun.beta).clamp(-rate, rate);
         }
+
+        // Стрельба: пуля — луч из дула вдоль ствола с разбросом; обойма кончилась — перезарядка.
+        self.tracers.retain_mut(|t| {
+            t.2 -= physics::STEP;
+            t.2 > 0.0
+        });
+        for i in 0..self.guns.len() {
+            let gun = &mut self.guns[i];
+            gun.wait = (gun.wait - physics::STEP).max(0.0);
+            if !(self.firing && gun.bullets && gun.wait <= 0.0) {
+                continue;
+            }
+            gun.shells -= 1;
+            gun.wait = if gun.shells == 0 { gun.recharge } else { gun.interval };
+            if gun.shells == 0 {
+                gun.shells = gun.charge;
+            }
+            let barrel = chassis * gun.mount * Mat4::from_rotation_y(gun.alpha) * Mat4::from_translation(gun.barrel_at) * Mat4::from_rotation_x(-gun.beta);
+            let mut random = || {
+                self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (self.seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0
+            };
+            let local = Vec3::new(random() * gun.spread.tan(), random() * gun.spread.tan(), 1.0).normalize();
+            let (from, dir) = (barrel.transform_point3(gun.fire_at), barrel.transform_vector3(local).normalize());
+            let hit = self.physics.ray_distance(&self.car, from, dir, gun.range);
+            self.shots += 1;
+            self.hits += hit.is_some() as u32;
+            self.tracers.push((from, from + dir * hit.unwrap_or(gun.range), TRACER_LIFE));
+        }
     }
 
     /// Передать рендеру текущие положения корпуса и колёс.
@@ -301,6 +359,7 @@ impl Drive {
         for (handle, transform) in self.wheels.iter().zip(self.physics.wheel_transforms(&self.car)) {
             renderer.set_dynamic(*handle, transform);
         }
+        renderer.set_tracers(self.tracers.iter().map(|t| (t.0, t.1)));
         for gun in &self.guns {
             let base = chassis * gun.mount * Mat4::from_rotation_y(gun.alpha);
             if let Some(handle) = gun.base {
@@ -450,12 +509,16 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         drive.orbit_pitch = pitch;
                     }
                     drive.chase(physics::STEP, level);
+                    drive.firing = args.fire && i >= 60;
                     // Первую секунду машина просто садится на подвеску.
                     drive.step(if i < 60 { physics::Input::default() } else { input });
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(&mut renderer);
                 }
                 println!("сбито объектов: {}", drive.physics.broken_count());
+                if args.fire {
+                    println!("выстрелов: {}, попаданий: {}", drive.shots, drive.hits);
+                }
                 drive.sync(&mut renderer);
                 if args.cam.is_none() {
                     let (pos, target) = drive.chase(0.0, level);

@@ -157,6 +157,10 @@ pub struct Renderer {
     identity: wgpu::Buffer,
     water_pipeline: wgpu::RenderPipeline,
     water: Option<(wgpu::Buffer, u32)>,
+    tracer_pipeline: wgpu::RenderPipeline,
+    tracer_buffer: wgpu::Buffer,
+    /// Отрезки трассеров на этот кадр.
+    tracers: Vec<(Vec3, Vec3)>,
     pub stats: Stats,
 }
 
@@ -280,6 +284,9 @@ fn index_buffer<T: bytemuck::Pod>(device: &wgpu::Device, data: &[T]) -> wgpu::Bu
         usage: wgpu::BufferUsages::INDEX,
     })
 }
+
+/// Сколько трассеров рисуется за кадр.
+const MAX_TRACERS: usize = 256;
 
 struct PipelineSpec<'a> {
     label: &'a str,
@@ -832,6 +839,22 @@ impl Renderer {
             underlay: false,
         });
         let water = water_mesh(&device, level);
+        let tracer_pipeline = pipeline(&device, format, PipelineSpec {
+            label: "tracer",
+            source: include_str!("tracer.wgsl"),
+            layouts: &[&globals_layout],
+            buffers: &[POSITION_LAYOUT],
+            cull: false,
+            blend: true,
+            bias: false,
+            underlay: false,
+        });
+        let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tracers"),
+            size: (MAX_TRACERS * 6 * 12) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
         Ok(Self {
@@ -872,6 +895,9 @@ impl Renderer {
             cliffs: cliff_batches,
             identity,
             water_pipeline,
+            tracer_pipeline,
+            tracer_buffer,
+            tracers: Vec::new(),
             water,
             stats,
             device,
@@ -906,6 +932,12 @@ impl Renderer {
         if let Some(Some((model, instance))) = self.placement_slots.get(placement) {
             self.queue.write_buffer(&self.models[*model].instances, *instance as u64 * 64, bytemuck::cast_slice(&transform.to_cols_array()));
         }
+    }
+
+    /// Трассеры выстрелов на ближайший кадр: отрезки от дула до точки попадания.
+    pub fn set_tracers(&mut self, segments: impl Iterator<Item = (Vec3, Vec3)>) {
+        self.tracers.clear();
+        self.tracers.extend(segments.take(MAX_TRACERS));
     }
 
     pub fn set_dynamic(&mut self, handle: usize, transform: Mat4) {
@@ -960,6 +992,16 @@ impl Renderer {
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
+        // Полоса трассера шириной в несколько сантиметров, развёрнутая к камере.
+        let mut tracer_vertices: Vec<[f32; 3]> = Vec::with_capacity(self.tracers.len() * 6);
+        for &(a, b) in &self.tracers {
+            let side = (b - a).cross(camera.pos - a).normalize_or_zero() * 0.04;
+            let quad = [a - side, a + side, b + side, a - side, b + side, b - side];
+            tracer_vertices.extend(quad.iter().map(|v| v.to_array()));
+        }
+        if !tracer_vertices.is_empty() {
+            self.queue.write_buffer(&self.tracer_buffer, 0, bytemuck::cast_slice(&tracer_vertices));
+        }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
@@ -1078,6 +1120,11 @@ impl Renderer {
                 pass.set_pipeline(&self.water_pipeline);
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.draw(0..*count, 0..1);
+            }
+            if !tracer_vertices.is_empty() {
+                pass.set_pipeline(&self.tracer_pipeline);
+                pass.set_vertex_buffer(0, self.tracer_buffer.slice(..));
+                pass.draw(0..tracer_vertices.len() as u32, 0..1);
             }
         }
         self.queue.submit([encoder.finish()]);
