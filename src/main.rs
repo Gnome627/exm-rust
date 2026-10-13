@@ -230,9 +230,9 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 let steps = (seconds / physics::STEP) as usize;
                 for i in 0..=steps {
                     if i % 60 == 0 {
-                        let p = drive.physics.car_transform(&drive.car).w_axis;
+                        let p = drive.physics.car_transform(&drive.player.car).w_axis;
                         // Высота опоры под машиной: рельеф, дорога или настил моста.
-                        let support = drive.physics.ray_distance(&drive.car, p.truncate() + Vec3::Y * 3.0, -Vec3::Y, 50.0).map(|d| p.y + 3.0 - d);
+                        let support = drive.physics.ray_distance(&drive.player.car, p.truncate() + Vec3::Y * 3.0, -Vec3::Y, 50.0).map(|d| p.y + 3.0 - d);
                         println!(
                             "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}",
                             i as f32 * physics::STEP,
@@ -240,8 +240,8 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                             p.y,
                             p.z,
                             support.unwrap_or(f32::NAN),
-                            drive.physics.car_speed(&drive.car) * 3.6,
-                            drive.physics.wheels_on_ground(&drive.car)
+                            drive.physics.car_speed(&drive.player.car) * 3.6,
+                            drive.physics.wheels_on_ground(&drive.player.car)
                         );
                     }
                     if args.brake.is_some_and(|t| i as f32 * physics::STEP >= t) {
@@ -261,16 +261,17 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 println!("сбито объектов: {}", drive.physics.broken_count());
                 println!(
                     "здоровье игрока {:.0}, прочность {:.1}; по нему стреляли {} раз, попали {}",
-                    drive.health.health, drive.health.durability, drive.enemy_shots, drive.enemy_hits
+                    drive.player.health.health, drive.player.health.durability, drive.enemy_shots, drive.enemy_hits
                 );
                 if args.fire {
                     println!("выстрелов: {}, попаданий: {}", drive.shots, drive.hits);
                     println!("уничтожено: турелей {}, машин {}, объектов {}", drive.destroyed[0], drive.destroyed[1], drive.destroyed[2]);
                     let k = drive.hit_kinds;
                     println!("попадания: мир {}, обстановка {}, ломаемые {}, машины {}", k[0], k[1], k[2], k[3]);
-                    for (i, h) in drive.parked_health.iter().enumerate() {
-                        let at = if drive.parked[i].dead { Vec3::ZERO } else { drive.physics.car_transform(&drive.parked[i]).w_axis.truncate() };
-                        println!("  чужая машина {i}: здоровье {:.0}, прочность {:.1} из {:.1}, место {:.1} {:.1} {:.1}", h.health, h.durability, h.max_durability, at.x, at.y, at.z);
+                    for (i, unit) in drive.others.iter().enumerate() {
+                        let (h, at) = (&unit.health, drive.physics.car_transform(&unit.car).w_axis.truncate());
+                        let state = if unit.dead { "остов" } else { "цела" };
+                        println!("  чужая машина {i} ({state}): здоровье {:.0}, прочность {:.1} из {:.1}, место {:.1} {:.1} {:.1}", h.health, h.durability, h.max_durability, at.x, at.y, at.z);
                     }
                 }
                 drive.sync(game, level, &mut renderer);

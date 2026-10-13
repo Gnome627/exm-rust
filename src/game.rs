@@ -17,6 +17,8 @@ pub struct Game {
     relations: Relations,
     /// Коэффициенты уровня сложности из `globalproperties.xml` (пока всегда средний).
     pub difficulty: Difficulty,
+    /// `DeathProperties` из `globalproperties.xml`: как разлетается убитая машина.
+    pub death: DeathProps,
 }
 
 impl Game {
@@ -73,7 +75,8 @@ impl Game {
         }
         let relations = Relations::load(&root.join("data/gamedata/relationship.xml"));
         let difficulty = Difficulty::load(&root.join("data/gamedata/globalproperties.xml"), "MediumLevel");
-        Ok(Self { root, models, prototypes, textures, relations, difficulty })
+        let death = DeathProps::load(&root.join("data/gamedata/globalproperties.xml"));
+        Ok(Self { root, models, prototypes, textures, relations, difficulty, death })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
@@ -175,6 +178,34 @@ impl Relations {
             }
         }
         r
+    }
+}
+
+pub struct DeathProps {
+    /// Во сколько весов машины сила, подбрасывающая её при гибели.
+    pub throw_coeff: f32,
+    /// Средняя скорость отлетающей части и отлетающего колеса, м/с.
+    pub flow_part_velocity: f32,
+    pub flow_wheel_velocity: f32,
+}
+
+impl DeathProps {
+    fn load(path: &Path) -> Self {
+        let mut d = DeathProps { throw_coeff: 3.0, flow_part_velocity: 6.0, flow_wheel_velocity: 4.0 };
+        fn find<'a>(el: &'a xml::Element, name: &str) -> Option<&'a xml::Element> {
+            if el.name == name {
+                return Some(el);
+            }
+            el.children.iter().find_map(|c| find(c, name))
+        }
+        if let Ok(doc) = xml::load(path) {
+            if let Some(el) = find(&doc, "DeathProperties") {
+                d.throw_coeff = el.attr_f32("ThrowCoeff").unwrap_or(d.throw_coeff);
+                d.flow_part_velocity = el.attr_f32("FlowVpVelocity").unwrap_or(d.flow_part_velocity);
+                d.flow_wheel_velocity = el.attr_f32("FlowWheelVelocity").unwrap_or(d.flow_wheel_velocity);
+            }
+        }
+        d
     }
 }
 

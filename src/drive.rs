@@ -1,103 +1,64 @@
 //! Езда и бой: машина игрока, чужие машины, турели, выстрелы и урон.
 //!
 //! Правила взяты из оригинала (retruxxextra): наведение и стрельба — `guns/gun.cpp`, урон —
-//! `Vehicle::InflictDamage` и `StaticAutoGun::InflictDamage`, поведение турелей —
-//! `StaticAutoGun::Update`, камера следования — `view32.cpp`.
+//! `Vehicle::InflictDamage` и `StaticAutoGun::InflictDamage`, гибель машины — конец
+//! `Vehicle::_OnHealthValueAfterChange`, поведение турелей — `StaticAutoGun::Update`, камера
+//! следования — `view32.cpp`.
 
 use crate::game::{self, Game};
 use crate::level::Level;
 use crate::render::{self, Renderer};
 use crate::{physics, vehicle};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
+use std::collections::VecDeque;
 
-/// Машина игрока: физика плюс её модели в рендере.
-pub struct Drive {
-    pub physics: physics::Physics,
-    pub car: physics::Car,
-    /// Номера моделей в рендере: неподвижные части с их местом на корпусе и колёса.
-    pub parts: Vec<(usize, Mat4)>,
-    pub wheels: Vec<usize>,
-    pub guns: Vec<Gun>,
-    /// Точка в мире, куда смотрит камера: туда наводятся орудия.
-    pub aim: Vec3,
-    /// Гашетка нажата.
-    pub firing: bool,
-    /// Трассеры: от дула до попадания и сколько им ещё светиться.
-    pub tracers: Vec<(Vec3, Vec3, f32)>,
-    pub shots: u32,
-    pub hits: u32,
-    pub seed: u32,
-    /// Здоровье турелей (по `Level::targets`) и чужих машин.
-    pub target_health: Vec<f32>,
-    pub parked_health: Vec<CarHealth>,
-    pub kills: Vec<Kill>,
-    /// Счётчики уничтоженного: турели, машины, объекты.
-    pub destroyed: [u32; 3],
-    pub turrets: Vec<Turret>,
-    /// Группировка игрока, его здоровье и след последних положений.
-    pub belong: i32,
-    pub health: CarHealth,
-    pub dead: bool,
-    pub trail: std::collections::VecDeque<Vec3>,
-    pub enemy_shots: u32,
-    pub enemy_hits: u32,
-    /// Попадания по видам: мир, турели, ломаемые объекты, машины.
-    pub hit_kinds: [u32; 4],
-    /// Чужие машины из сцены: стоят на тормозе, их можно толкать.
-    pub parked: Vec<physics::Car>,
-    pub parked_models: Vec<(Vec<(usize, Mat4)>, Vec<usize>)>,
-    /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
-    /// углы задаёт мышь, дистанцию — колесо.
-    pub camera_height: f32,
-    pub camera_max_dist: f32,
-    pub orbit_yaw: f32,
-    pub orbit_pitch: f32,
-    /// Текущая дистанция и та, к которой она идёт.
-    pub rho: f32,
-    pub desired: f32,
+/// Дальность луча прицела.
+const AIM_REACH: f32 = 600.0;
+/// Сколько секунд виден трассер.
+const TRACER_LIFE: f32 = 0.06;
+/// Сколько шагов хранится след машины игрока: по нему враги целятся с запаздыванием.
+const TRAIL_STEPS: usize = 120;
+/// Пределы подъёма ствола, пока они не читаются из костей модели (в оригинале — у `LP_GUN`).
+const GUN_LOW: f32 = -0.35;
+const GUN_HIGH: f32 = 1.05;
+/// Скин обгоревшего остова (`SetSkin(8)` при гибели машины).
+const WRECK_SKIN: usize = 8;
+
+/// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
+const CAMERA_DISTANCE: f32 = 25.0;
+const CAMERA_DISTANCE_SPEED: f32 = 20.0;
+/// Ближе этого к преграде и к воде камера не подходит.
+const CAMERA_RADIUS: f32 = 0.6;
+/// Градусов поворота камеры на единицу движения мыши (0.003 рад в оригинале).
+pub const MOUSE_SENSITIVITY: f32 = 0.172;
+
+/// Случайное число в [-1, 1): свой простой генератор, чтобы прогоны повторялись.
+fn random(seed: &mut u32) -> f32 {
+    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    (*seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0
 }
 
-/// Орудие машины игрока: основание крутится по горизонту, ствол качается по вертикали.
-pub struct Gun {
-    pub base: Option<usize>,
-    pub barrel: Option<usize>,
-    pub mount: Mat4,
-    pub barrel_at: Vec3,
-    pub turning_speed: f32,
-    /// Текущие углы: поворот основания и подъём ствола, радианы.
-    pub alpha: f32,
-    pub beta: f32,
-    pub fire_at: Vec3,
-    pub fire_dir: Vec3,
-    /// Секунд между выстрелами, дальность, разброс в радианах, обойма, время перезарядки.
-    pub interval: f32,
-    pub range: f32,
-    pub spread: f32,
-    pub charge: u32,
-    pub recharge: f32,
-    pub bullets: bool,
-    pub damage: f32,
-    /// Сколько ждать до следующего выстрела и сколько патронов осталось в обойме.
-    pub wait: f32,
-    pub shells: u32,
+/// Орёл или решка — `2 * rand() / 0x8000 == 1` оригинала.
+fn coin(seed: &mut u32) -> bool {
+    random(seed) >= 0.0
 }
 
-/// Состояние чужой машины под огнём, как в `Vehicle::InflictDamage` оригинала.
+/// Здоровье машины под огнём, как в `Vehicle::InflictDamage` оригинала.
 pub struct CarHealth {
     pub health: f32,
     pub durability: f32,
     pub max_durability: f32,
-    pub piercing_coeff: f32,
+    piercing_coeff: f32,
 }
 
 impl CarHealth {
-    pub fn new(spec: &vehicle::VehicleSpec) -> Self {
+    fn new(spec: &vehicle::VehicleSpec) -> Self {
         CarHealth { health: spec.max_health.max(1.0), durability: spec.durability, max_durability: spec.durability, piercing_coeff: spec.piercing_coeff }
     }
 
     /// Попадание пули: прочность кабины и кузова срезает часть урона и сама изнашивается,
     /// остаток снимается со здоровья. Возвращает `true`, если машина погибла.
-    pub fn inflict(&mut self, damage: f32, coeff: f32) -> bool {
+    fn inflict(&mut self, damage: f32, coeff: f32) -> bool {
         let soak = if self.durability > 0.0001 { ((self.max_durability + self.durability) * 0.05 + self.piercing_coeff) * 0.01 } else { 0.0 };
         let dealt = (1.0 - soak) * coeff * damage;
         if dealt < 0.01 || self.health <= 0.0 {
@@ -109,20 +70,34 @@ impl CarHealth {
     }
 }
 
-/// Что уничтожено выстрелами с прошлой синхронизации — рендеру надо сменить модели.
-pub enum Kill {
-    Turret(usize),
-    Car(usize),
-    Breakable(usize),
+/// Орудие: основание крутится по горизонту, ствол качается по вертикали.
+struct Gun {
+    /// Номера частей носителя — основания и ствола (у турели это номера расстановок уровня).
+    base: usize,
+    barrel: usize,
+    mount: Mat4,
+    barrel_at: Vec3,
+    turning_speed: f32,
+    /// Текущие углы: поворот основания и подъём ствола, радианы.
+    alpha: f32,
+    beta: f32,
+    fire_at: Vec3,
+    fire_dir: Vec3,
+    /// Секунд между выстрелами, дальность, разброс в радианах, обойма, время перезарядки.
+    interval: f32,
+    range: f32,
+    spread: f32,
+    charge: u32,
+    recharge: f32,
+    bullets: bool,
+    damage: f32,
+    /// Сколько ждать до следующего выстрела и сколько патронов осталось в обойме.
+    wait: f32,
+    shells: u32,
 }
 
-/// Дальность луча прицела.
-const AIM_REACH: f32 = 600.0;
-/// Сколько секунд виден трассер.
-const TRACER_LIFE: f32 = 0.06;
-
 impl Gun {
-    pub fn new(g: &vehicle::GunSpec, base: Option<usize>, barrel: Option<usize>) -> Self {
+    fn new(g: &vehicle::GunSpec, base: usize, barrel: usize) -> Self {
         Gun {
             base,
             barrel,
@@ -146,7 +121,7 @@ impl Gun {
     }
 
     /// Довернуть орудие к точке мира со своей скоростью; `owner` — положение носителя.
-    pub fn aim_at(&mut self, owner: Mat4, point: Vec3) {
+    fn aim_at(&mut self, owner: Mat4, point: Vec3) {
         let to = (owner * self.mount).inverse().transform_point3(point) - self.barrel_at;
         let alpha = to.x.atan2(to.z);
         let beta = to.y.atan2(to.x.hypot(to.z)).clamp(GUN_LOW, GUN_HIGH);
@@ -158,17 +133,17 @@ impl Gun {
     }
 
     /// Положение основания и ствола в мире.
-    pub fn base_matrix(&self, owner: Mat4) -> Mat4 {
+    fn base_matrix(&self, owner: Mat4) -> Mat4 {
         owner * self.mount * Mat4::from_rotation_y(self.alpha)
     }
 
-    pub fn barrel(&self, owner: Mat4) -> Mat4 {
+    fn barrel(&self, owner: Mat4) -> Mat4 {
         self.base_matrix(owner) * Mat4::from_translation(self.barrel_at) * Mat4::from_rotation_x(-self.beta)
     }
 
     /// Шаг орудия: темп, обойма, перезарядка. Если на этом шаге вылетает пуля — её начало и
     /// направление (ось дула с разбросом в конусе).
-    pub fn shoot(&mut self, firing: bool, owner: Mat4, seed: &mut u32) -> Option<(Vec3, Vec3)> {
+    fn shoot(&mut self, firing: bool, owner: Mat4, seed: &mut u32) -> Option<(Vec3, Vec3)> {
         self.wait = (self.wait - physics::STEP).max(0.0);
         if !(firing && self.bullets && self.wait <= 0.0) {
             return None;
@@ -178,54 +153,259 @@ impl Gun {
         if self.shells == 0 {
             self.shells = self.charge;
         }
-        let mut random = || {
-            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (*seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0
-        };
         let across = self.fire_dir.any_orthonormal_vector();
-        let local = self.fire_dir + (across * random() + self.fire_dir.cross(across) * random()) * self.spread.tan();
+        let local = self.fire_dir + (across * random(seed) + self.fire_dir.cross(across) * random(seed)) * self.spread.tan();
         let barrel = self.barrel(owner);
         Some((barrel.transform_point3(self.fire_at), barrel.transform_vector3(local).normalize()))
     }
 }
 
-/// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
-pub struct Turret {
-    pub target: usize,
-    pub gun: Gun,
-    /// Номера расстановок основания и ствола — их двигает рендер.
-    pub base: usize,
-    pub barrel: usize,
-    pub world: Mat4,
-    /// Все расстановки этой турели: свои пули сквозь них проходят.
-    pub own: Vec<usize>,
-    pub belong: i32,
-    pub look_radius: f32,
-    /// Секунд до следующего поиска врага.
-    pub timer: f32,
-    pub enemy: bool,
+/// Что стало с частью или колесом машины.
+#[derive(Clone, Copy)]
+enum Fate {
+    /// На своём месте на корпусе.
+    Attached,
+    /// Оторвалось и летит своим телом; матрица — место модели относительно этого тела.
+    Flying(physics::RigidBodyHandle, Mat4),
+    /// Взорвалось, его больше нет.
+    Gone,
 }
 
-/// Сколько шагов хранится след машины игрока: по нему враги целятся с запаздыванием.
-const TRAIL_STEPS: usize = 120;
+/// Модель части машины или колеса в рендере.
+struct Piece {
+    model: String,
+    handle: Option<usize>,
+    /// Место на корпусе (для колёс не используется — их ставит подвеска).
+    local: Mat4,
+    parent: Option<usize>,
+    /// Полуразмеры коробки для обломка.
+    half: Vec3,
+    fate: Fate,
+}
 
-/// Пределы подъёма ствола, пока они не читаются из костей модели (в оригинале — у `LP_GUN`).
-const GUN_LOW: f32 = -0.35;
-const GUN_HIGH: f32 = 1.05;
+/// Машина в мире: тело, модели, орудия, здоровье. Игрок и чужие машины устроены одинаково.
+pub struct Unit {
+    pub car: physics::Car,
+    parts: Vec<Piece>,
+    wheels: Vec<Piece>,
+    guns: Vec<Gun>,
+    pub health: CarHealth,
+    pub belong: i32,
+    pub dead: bool,
+    /// Часть, в которую пришлось последнее попадание: при гибели отлетает или взрывается она.
+    last_hit_part: usize,
+    /// После гибели модели надо заменить на обгоревшие — это делает `sync`.
+    reskin: bool,
+}
 
-/// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
-const CAMERA_DISTANCE: f32 = 25.0;
-const CAMERA_DISTANCE_SPEED: f32 = 20.0;
-/// Ближе этого к преграде и к воде камера не подходит.
-const CAMERA_RADIUS: f32 = 0.6;
-/// Градусов поворота камеры на единицу движения мыши (0.003 рад в оригинале).
-pub const MOUSE_SENSITIVITY: f32 = 0.172;
+impl Unit {
+    fn new(game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, spec: &vehicle::VehicleSpec, pos: Vec3, rot: Quat, belong: i32) -> Self {
+        let car = physics.add_car(spec, pos, rot);
+        let half_of = |i: usize| spec.hull.iter().find(|h| h.0 == i).map_or(Vec3::splat(0.3), |h| h.2);
+        let parts = spec
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Piece { model: p.model.clone(), handle: renderer.add_dynamic(game, &p.model), local: p.local, parent: p.parent, half: half_of(i), fate: Fate::Attached })
+            .collect();
+        let wheels = spec
+            .wheels
+            .iter()
+            .map(|w| Piece {
+                model: w.model.clone(),
+                handle: renderer.add_dynamic(game, &w.model),
+                local: w.mount,
+                parent: None,
+                half: Vec3::new(w.radius * 0.4, w.radius, w.radius),
+                fate: Fate::Attached,
+            })
+            .collect();
+        Unit {
+            car,
+            parts,
+            wheels,
+            guns: spec.guns.iter().map(|g| Gun::new(g, g.base, g.barrel)).collect(),
+            health: CarHealth::new(spec),
+            belong,
+            dead: false,
+            last_hit_part: 0,
+            reskin: false,
+        }
+    }
+
+    /// Попадание пули в часть `part`. Возвращает `true`, если машина от него погибла.
+    fn hit(&mut self, part: usize, damage: f32, coeff: f32) -> bool {
+        self.last_hit_part = part;
+        !self.dead && self.health.inflict(damage, coeff)
+    }
+
+    /// Гибель от пуль (`DAMAGE_PIERCING` в оригинале): машину подбрасывает, подбитая часть — если
+    /// это не шасси — с равными шансами отлетает или взрывается, каждое колесо с шансом 1/2
+    /// отлетает, остальное остаётся обгоревшим остовом.
+    fn die(&mut self, game: &Game, physics: &mut physics::Physics, seed: &mut u32) {
+        if self.dead {
+            return;
+        }
+        self.dead = true;
+        self.reskin = true;
+        let chassis = physics.car_transform(&self.car);
+        let velocity = physics.car_velocity(&self.car);
+        let forward = chassis.transform_vector3(Vec3::Z);
+        physics.kill_car(&mut self.car, game.death.throw_coeff);
+
+        let root = self.last_hit_part;
+        if root != 0 && root < self.parts.len() {
+            // Вместе с частью уходит всё, что на ней стоит (орудия на кабине).
+            let group: Vec<usize> = (0..self.parts.len())
+                .filter(|&i| std::iter::successors(Some(i), |&j| self.parts[j].parent).any(|j| j == root))
+                .collect();
+            physics.detach_part(&mut self.car, root);
+            if coin(seed) {
+                let at = chassis * self.parts[root].local;
+                let body = physics.spawn_debris(at, self.parts[root].half, fling(velocity, forward, game.death.flow_part_velocity, seed), spin(seed), 30.0);
+                for i in group {
+                    let offset = at.inverse() * self.part_matrix(i, chassis);
+                    self.parts[i].fate = Fate::Flying(body, offset);
+                }
+            } else {
+                for i in group {
+                    self.parts[i].fate = Fate::Gone;
+                }
+            }
+        }
+        let places = physics.wheel_transforms(&self.car);
+        for (i, wheel) in self.wheels.iter_mut().enumerate() {
+            if coin(seed) {
+                physics.drop_wheel(&mut self.car, i);
+                let body = physics.spawn_debris(places[i], wheel.half, fling(velocity, forward, game.death.flow_wheel_velocity, seed), spin(seed), 10.0);
+                wheel.fate = Fate::Flying(body, Mat4::IDENTITY);
+            }
+        }
+    }
+
+    /// Место части на корпусе с учётом поворота орудий.
+    fn part_matrix(&self, index: usize, chassis: Mat4) -> Mat4 {
+        for gun in &self.guns {
+            if gun.base == index {
+                return gun.base_matrix(chassis);
+            }
+            if gun.barrel == index {
+                return gun.barrel(chassis);
+            }
+        }
+        chassis * self.parts[index].local
+    }
+
+    /// Передать рендеру положения частей и колёс.
+    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer) {
+        let hidden = Mat4::from_scale(Vec3::ZERO);
+        if std::mem::take(&mut self.reskin) {
+            // Остов: те же модели с обгоревшим скином. У кого такого скина нет — остаётся прежним.
+            for piece in self.parts.iter_mut().chain(&mut self.wheels) {
+                if let Some(old) = piece.handle {
+                    renderer.set_dynamic(old, hidden);
+                }
+                piece.handle = renderer.add_dynamic_skin(game, &piece.model, WRECK_SKIN);
+            }
+        }
+        let chassis = physics.car_transform(&self.car);
+        for i in 0..self.parts.len() {
+            let Some(handle) = self.parts[i].handle else { continue };
+            let at = match self.parts[i].fate {
+                Fate::Attached => self.part_matrix(i, chassis),
+                Fate::Flying(body, offset) => physics.body_transform(body) * offset,
+                Fate::Gone => hidden,
+            };
+            renderer.set_dynamic(handle, at);
+        }
+        let places = physics.wheel_transforms(&self.car);
+        for (wheel, place) in self.wheels.iter().zip(places) {
+            let Some(handle) = wheel.handle else { continue };
+            let at = match wheel.fate {
+                Fate::Attached => place,
+                Fate::Flying(body, offset) => physics.body_transform(body) * offset,
+                Fate::Gone => hidden,
+            };
+            renderer.set_dynamic(handle, at);
+        }
+    }
+}
+
+/// Скорость обломка: скорость машины плюс бросок вперёд-вверх со случайным разлётом.
+/// В оригинале обломок получает направление машины и среднюю скорость (`_TearOffPart`);
+/// точный закон разброса из `_CreateSplinterFromSgNode` ещё не перенесён.
+fn fling(base: Vec3, forward: Vec3, speed: f32, seed: &mut u32) -> Vec3 {
+    let side = Vec3::new(random(seed), 0.0, random(seed));
+    base + (forward + side * 0.6 + Vec3::Y * (0.8 + 0.4 * random(seed))).normalize_or_zero() * speed * (1.0 + 0.3 * random(seed))
+}
+
+fn spin(seed: &mut u32) -> Vec3 {
+    Vec3::new(random(seed), random(seed), random(seed)) * 4.0
+}
+
+/// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
+struct Turret {
+    target: usize,
+    gun: Gun,
+    world: Mat4,
+    /// Все расстановки этой турели: свои пули сквозь них проходят.
+    own: Vec<usize>,
+    belong: i32,
+    look_radius: f32,
+    /// Секунд до следующего поиска врага.
+    timer: f32,
+    enemy: bool,
+}
+
+/// Что уничтожено выстрелами с прошлой синхронизации — рендеру надо сменить модели.
+enum Kill {
+    Turret(usize),
+    Breakable(usize),
+}
+
+/// Езда и бой на карте: физический мир, игрок, чужие машины, турели и камера следования.
+pub struct Drive {
+    pub physics: physics::Physics,
+    pub player: Unit,
+    /// Чужие машины из сцены: стоят на тормозе, их можно толкать и расстрелять.
+    pub others: Vec<Unit>,
+    turrets: Vec<Turret>,
+    /// Здоровье турелей (по `Level::targets`).
+    target_health: Vec<f32>,
+    kills: Vec<Kill>,
+    /// Точка в мире, куда смотрит камера: туда наводятся орудия.
+    aim: Vec3,
+    /// Гашетка нажата.
+    pub firing: bool,
+    /// Трассеры: от дула до попадания и сколько им ещё светиться.
+    tracers: Vec<(Vec3, Vec3, f32)>,
+    /// След последних положений игрока.
+    trail: VecDeque<Vec3>,
+    seed: u32,
+    pub shots: u32,
+    pub hits: u32,
+    /// Счётчики уничтоженного: турели, машины, объекты.
+    pub destroyed: [u32; 3],
+    pub enemy_shots: u32,
+    pub enemy_hits: u32,
+    /// Попадания по видам: мир, турели, ломаемые объекты, машины.
+    pub hit_kinds: [u32; 4],
+    /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
+    /// углы задаёт мышь, дистанцию — колесо.
+    camera_height: f32,
+    camera_max_dist: f32,
+    pub orbit_yaw: f32,
+    pub orbit_pitch: f32,
+    /// Текущая дистанция и та, к которой она идёт.
+    rho: f32,
+    desired: f32,
+}
 
 impl Drive {
     pub fn new(game: &Game, level: &Level, renderer: &mut Renderer, place: Option<[f32; 3]>) -> Option<Self> {
         let start = level.player.as_ref()?;
         let (start_pos, start_rot) = match place {
-            Some([x, z, yaw]) => (Vec3::new(x, f32::MIN, z), glam::Quat::from_rotation_y(yaw.to_radians())),
+            Some([x, z, yaw]) => (Vec3::new(x, f32::MIN, z), Quat::from_rotation_y(yaw.to_radians())),
             None => (start.pos, start.rot),
         };
         let spec = match vehicle::build(game, &start.prototype) {
@@ -238,11 +418,15 @@ impl Drive {
         let mut physics = physics::Physics::new(&level.terrain);
         let solids = physics.add_statics(game, level);
         // Сцена хранит высоту машины приблизительно; ставим её над землёй, дальше сядет сама.
-        let ground = level.terrain.height(start_pos.x, start_pos.z);
-        let pos = Vec3::new(start_pos.x, start_pos.y.max(ground + 1.2), start_pos.z);
-        let car = physics.add_car(&spec, pos, start_rot);
-        let handles: Vec<Option<usize>> = spec.parts.iter().map(|p| renderer.add_dynamic(game, &p.model)).collect();
-        let guns: Vec<Gun> = spec.guns.iter().map(|g| Gun::new(g, handles[g.base], handles[g.barrel])).collect();
+        let grounded = |pos: Vec3| Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
+        let player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
+        let mut others = Vec::new();
+        for other in &level.vehicles {
+            match vehicle::build(game, &other.prototype) {
+                Ok(spec) => others.push(Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong)),
+                Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
+            }
+        }
         let turrets = level
             .targets
             .iter()
@@ -251,9 +435,7 @@ impl Drive {
                 let (g, base, barrel) = t.gun.as_ref()?;
                 Some(Turret {
                     target,
-                    gun: Gun::new(g, None, None),
-                    base: *base,
-                    barrel: *barrel,
+                    gun: Gun::new(g, *base, *barrel),
                     world: Mat4::from_rotation_translation(t.rot, t.pos),
                     own: level.placements.iter().enumerate().filter(|(_, p)| p.owner == Some(target)).map(|(i, _)| i).collect(),
                     belong: t.belong,
@@ -263,28 +445,7 @@ impl Drive {
                 })
             })
             .collect();
-        // Части орудий двигаются сами, остальные жёстко стоят на корпусе.
-        let moving: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
-        let parts = spec.parts.iter().zip(&handles).enumerate().filter(|(i, _)| !moving.contains(i)).filter_map(|(_, (p, h))| Some(((*h)?, p.local))).collect();
-        let wheels = spec.wheels.iter().filter_map(|w| renderer.add_dynamic(game, &w.model)).collect();
-        let (mut parked, mut parked_models) = (Vec::new(), Vec::new());
-        let mut parked_health = Vec::new();
-        for other in &level.vehicles {
-            match vehicle::build(game, &other.prototype) {
-                Ok(spec) => {
-                    let ground = level.terrain.height(other.pos.x, other.pos.z);
-                    let pos = Vec3::new(other.pos.x, other.pos.y.max(ground + 1.2), other.pos.z);
-                    parked.push(physics.add_car(&spec, pos, other.rot));
-                    parked_health.push(CarHealth::new(&spec));
-                    parked_models.push((
-                        spec.parts.iter().filter_map(|p| Some((renderer.add_dynamic(game, &p.model)?, p.local))).collect(),
-                        spec.wheels.iter().filter_map(|w| renderer.add_dynamic(game, &w.model)).collect(),
-                    ));
-                }
-                Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
-            }
-        }
-        println!("твёрдых тел обстановки: {solids}, чужих машин: {}", parked.len());
+        println!("твёрдых тел обстановки: {solids}, чужих машин: {}", others.len());
         println!(
             "машина {}: частей {}, колёс {}, масса {:.0}, предел {:.0} км/ч",
             spec.prototype,
@@ -298,30 +459,22 @@ impl Drive {
         let distance = CAMERA_DISTANCE.min(spec.camera_max_dist);
         Some(Self {
             physics,
-            car,
-            parts,
-            wheels,
-            guns,
-            aim: start_pos + forward * 300.0,
+            player,
+            others,
+            turrets,
+            target_health: level.targets.iter().map(|t| t.max_health).collect(),
+            kills: Vec::new(),
+            aim: grounded(start_pos) + forward * 300.0,
             firing: false,
             tracers: Vec::new(),
+            trail: VecDeque::new(),
+            seed: 0x2545_f491,
             shots: 0,
             hits: 0,
-            seed: 0x2545_f491,
-            target_health: level.targets.iter().map(|t| t.max_health).collect(),
-            parked_health,
-            kills: Vec::new(),
             destroyed: [0; 3],
-            turrets,
-            belong: start.belong,
-            health: CarHealth::new(&spec),
-            dead: false,
-            trail: std::collections::VecDeque::new(),
             enemy_shots: 0,
             enemy_hits: 0,
             hit_kinds: [0; 4],
-            parked,
-            parked_models,
             camera_height: spec.camera_height,
             camera_max_dist: spec.camera_max_dist,
             orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
@@ -332,14 +485,13 @@ impl Drive {
     }
 
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
-        // Уничтоженная машина игрока не едет и не стреляет.
-        let input = if self.dead { physics::Input { handbrake: true, ..Default::default() } } else { input };
-        self.physics.step(&mut self.car, input, &mut self.parked);
+        let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
+        self.physics.step(&mut self.player.car, input, &mut parked);
         self.tracers.retain_mut(|t| {
             t.2 -= physics::STEP;
             t.2 > 0.0
         });
-        let chassis = self.physics.car_transform(&self.car);
+        let chassis = self.physics.car_transform(&self.player.car);
         let player_at = chassis.w_axis.truncate();
         self.trail.push_back(player_at);
         if self.trail.len() > TRAIL_STEPS {
@@ -347,12 +499,15 @@ impl Drive {
         }
 
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
-        for i in 0..self.guns.len() {
-            let gun = &mut self.guns[i];
-            gun.aim_at(chassis, self.aim);
-            let Some((from, dir)) = gun.shoot(self.firing && !self.dead, chassis, &mut self.seed) else { continue };
+        for i in 0..self.player.guns.len() {
+            let alive = !self.player.dead;
+            let gun = &mut self.player.guns[i];
+            if alive {
+                gun.aim_at(chassis, self.aim);
+            }
+            let Some((from, dir)) = gun.shoot(self.firing && alive, chassis, &mut self.seed) else { continue };
             let (range, damage) = (gun.range, gun.damage);
-            let hit = self.physics.bullet_ray(Some(&self.car), &[], from, dir, range);
+            let hit = self.physics.bullet_ray(Some(&self.player.car), &[], from, dir, range);
             self.shots += 1;
             self.hits += hit.is_some() as u32;
             self.tracers.push((from, from + dir * hit.map_or(range, |h| h.0), TRACER_LIFE));
@@ -370,7 +525,7 @@ impl Drive {
                 Some(physics::Hit::Placement(index)) => {
                     if let Some(target) = level.placements[index].owner {
                         let health = &mut self.target_health[target];
-                        if *health > 0.0 && game.tolerance(self.belong, level.targets[target].belong) < game::ALLY {
+                        if *health > 0.0 && game.tolerance(self.player.belong, level.targets[target].belong) < game::ALLY {
                             *health -= damage;
                             if *health <= 0.0 {
                                 self.kills.push(Kill::Turret(target));
@@ -386,10 +541,12 @@ impl Drive {
                     }
                 }
                 Some(physics::Hit::Car(collider)) => {
-                    if let Some(k) = self.parked.iter().position(|c| c.collider() == collider && !c.dead) {
-                        if game.tolerance(self.belong, level.vehicles[k].belong) < game::ALLY && self.parked_health[k].inflict(damage, 1.0) {
-                            self.physics.remove_car(&mut self.parked[k]);
-                            self.kills.push(Kill::Car(k));
+                    let belong = self.player.belong;
+                    let struck = self.others.iter_mut().find_map(|u| Some((u.car.part_of(collider)?, u)));
+                    if let Some((part, unit)) = struck {
+                        if game.tolerance(belong, unit.belong) < game::ALLY && unit.hit(part, damage, 1.0) {
+                            unit.die(game, &mut self.physics, &mut self.seed);
+                            self.destroyed[1] += 1;
                         }
                     }
                 }
@@ -409,10 +566,9 @@ impl Drive {
             }
             turret.timer -= physics::STEP;
             if turret.timer <= 0.0 {
-                self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                turret.timer = 1.0 + (self.seed >> 8) as f32 / 16_777_216.0 * 0.5;
+                turret.timer = 1.25 + random(&mut self.seed) * 0.25;
                 let near = player_at.distance(turret.world.w_axis.truncate()) <= turret.look_radius;
-                turret.enemy = near && !self.dead && game.tolerance(self.belong, turret.belong) <= game::ENEMY;
+                turret.enemy = near && !self.player.dead && game.tolerance(self.player.belong, turret.belong) <= game::ENEMY;
             }
             let mut fire = false;
             if turret.enemy {
@@ -422,7 +578,7 @@ impl Drive {
                 // Точка достижима: в пределах дальности, и на пути ничего, кроме самой цели.
                 let clear = match self.physics.bullet_ray(None, &turret.own, muzzle, to / distance.max(0.001), distance) {
                     None => true,
-                    Some((_, physics::Hit::Car(c))) => c == self.car.collider(),
+                    Some((_, physics::Hit::Car(c))) => self.player.car.part_of(c).is_some(),
                     Some(_) => false,
                 };
                 if distance <= turret.gun.range && clear {
@@ -432,24 +588,27 @@ impl Drive {
             }
             let Some((from, dir)) = turret.gun.shoot(fire, turret.world, &mut self.seed) else { continue };
             let (range, damage) = (turret.gun.range, turret.gun.damage);
-            let hit = self.physics.bullet_ray(None, &self.turrets[i].own, from, dir, range);
+            let hit = self.physics.bullet_ray(None, &turret.own, from, dir, range);
             self.tracers.push((from, from + dir * hit.map_or(range, |h| h.0), TRACER_LIFE));
             self.enemy_shots += 1;
-            if matches!(hit, Some((_, physics::Hit::Car(c))) if c == self.car.collider()) && !self.dead {
-                self.enemy_hits += 1;
-                // По игроку оружие врагов бьёт с коэффициентом сложности.
-                if self.health.inflict(damage, game.difficulty.enemy_weapon_coeff) {
-                    self.dead = true;
-                    println!("машина игрока уничтожена");
-                }
+            let Some((_, physics::Hit::Car(collider))) = hit else { continue };
+            let Some(part) = self.player.car.part_of(collider) else { continue };
+            if self.player.dead {
+                continue;
+            }
+            self.enemy_hits += 1;
+            // По игроку оружие врагов бьёт с коэффициентом сложности.
+            if self.player.hit(part, damage, game.difficulty.enemy_weapon_coeff) {
+                self.player.die(game, &mut self.physics, &mut self.seed);
+                println!("машина игрока уничтожена");
             }
         }
     }
 
-    /// Передать рендеру текущие положения корпуса и колёс.
+    /// Передать рендеру всё, что сдвинулось или сменило вид.
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
-        // Уничтоженное меняет вид: у турели пропадает орудие, а дот сменяется обломками
-        // (`DestroyedModel`); разрушаемый объект — своими обломками; машина пока просто исчезает.
+        // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`);
+        // разрушаемый объект — своими обломками.
         let hidden = Mat4::from_scale(Vec3::ZERO);
         for kill in self.kills.drain(..) {
             let wreck = match kill {
@@ -467,14 +626,6 @@ impl Drive {
                     let p = &level.placements[index];
                     p.wreck.as_ref().map(|m| (m, Mat4::from_rotation_translation(p.rot, p.pos)))
                 }
-                Kill::Car(k) => {
-                    self.destroyed[1] += 1;
-                    let (parts, wheels) = &self.parked_models[k];
-                    for handle in parts.iter().map(|p| p.0).chain(wheels.iter().copied()) {
-                        renderer.set_dynamic(handle, hidden);
-                    }
-                    None
-                }
             };
             if let Some((model, at)) = wreck {
                 if let Some(handle) = renderer.add_dynamic(game, model) {
@@ -482,34 +633,14 @@ impl Drive {
                 }
             }
         }
-        let chassis = self.physics.car_transform(&self.car);
-        for (handle, local) in &self.parts {
-            renderer.set_dynamic(*handle, chassis * *local);
-        }
-        for (handle, transform) in self.wheels.iter().zip(self.physics.wheel_transforms(&self.car)) {
-            renderer.set_dynamic(*handle, transform);
+        self.player.sync(game, &self.physics, renderer);
+        for unit in &mut self.others {
+            unit.sync(game, &self.physics, renderer);
         }
         renderer.set_tracers(self.tracers.iter().map(|t| (t.0, t.1)));
-        for gun in &self.guns {
-            if let Some(handle) = gun.base {
-                renderer.set_dynamic(handle, gun.base_matrix(chassis));
-            }
-            if let Some(handle) = gun.barrel {
-                renderer.set_dynamic(handle, gun.barrel(chassis));
-            }
-        }
         for turret in self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0) {
-            renderer.set_placement(turret.base, turret.gun.base_matrix(turret.world));
-            renderer.set_placement(turret.barrel, turret.gun.barrel(turret.world));
-        }
-        for (car, (parts, wheels)) in self.parked.iter().zip(&self.parked_models).filter(|(c, _)| !c.dead) {
-            let chassis = self.physics.car_transform(car);
-            for (handle, local) in parts {
-                renderer.set_dynamic(*handle, chassis * *local);
-            }
-            for (handle, transform) in wheels.iter().zip(self.physics.wheel_transforms(car)) {
-                renderer.set_dynamic(*handle, transform);
-            }
+            renderer.set_placement(turret.gun.base, turret.gun.base_matrix(turret.world));
+            renderer.set_placement(turret.gun.barrel, turret.gun.barrel(turret.world));
         }
         for (placement, transform) in self.physics.moving_breakables() {
             renderer.set_placement(placement, transform);
@@ -528,12 +659,12 @@ impl Drive {
     /// Куда встать камере следования и куда смотреть. Камера стоит на луче взгляда позади
     /// точки над машиной; если между ними преграда — подтягивается к машине, в воду не уходит.
     pub fn chase(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
-        let car = self.physics.car_transform(&self.car).w_axis.truncate();
+        let car = self.physics.car_transform(&self.player.car).w_axis.truncate();
         let target = car + Vec3::Y * self.camera_height;
         let step = CAMERA_DISTANCE_SPEED * dt;
         self.rho += (self.desired - self.rho).clamp(-step, step);
         let back = -render::look_dir(self.orbit_yaw, self.orbit_pitch);
-        let clear = match self.physics.ray_distance(&self.car, target, back, self.rho + CAMERA_RADIUS) {
+        let clear = match self.physics.ray_distance(&self.player.car, target, back, self.rho + CAMERA_RADIUS) {
             Some(hit) => (hit - CAMERA_RADIUS).max(0.5),
             None => self.rho,
         };
@@ -543,9 +674,8 @@ impl Drive {
             pos.y = pos.y.max(water + CAMERA_RADIUS + 0.1);
         }
         // Прицел — то, во что упирается луч взгляда камеры; в небе — точка вдалеке.
-        let reach = self.physics.ray_distance(&self.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
+        let reach = self.physics.ray_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
         self.aim = target - back * reach;
         (pos, target)
     }
 }
-

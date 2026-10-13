@@ -14,6 +14,8 @@ use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
 use rapier3d::na::{DMatrix, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::prelude::*;
 
+pub use rapier3d::prelude::{ColliderHandle, RigidBodyHandle};
+
 pub const STEP: f32 = 1.0 / 60.0;
 /// Массы в прототипах заданы в условных единицах оригинала; во столько раз они легче килограммов.
 const MASS_SCALE: f32 = 10.0;
@@ -98,7 +100,8 @@ pub struct Physics {
 
 pub struct Car {
     body: RigidBodyHandle,
-    collider: ColliderHandle,
+    /// Коробки корпуса: коллайдер и номер части машины, которую он изображает.
+    colliders: Vec<(ColliderHandle, usize)>,
     /// Масса в единицах оригинала — в них же заданы пороги ломаемых объектов.
     game_mass: f32,
     controller: DynamicRayCastVehicleController,
@@ -108,13 +111,14 @@ pub struct Car {
     max_speed: f32,
     steering_speed: f32,
     steer: f32,
-    /// Уничтожена: тела в мире нет.
+    /// Уничтожена: остов стоит на тормозе и не едет.
     pub dead: bool,
 }
 
 impl Car {
-    pub fn collider(&self) -> ColliderHandle {
-        self.collider
+    /// Часть машины, которой принадлежит коллайдер, если он её.
+    pub fn part_of(&self, collider: ColliderHandle) -> Option<usize> {
+        self.colliders.iter().find(|c| c.0 == collider).map(|c| c.1)
     }
 }
 
@@ -265,12 +269,60 @@ impl Physics {
         self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
     }
 
-    /// Убрать из мира уничтоженную машину.
-    pub fn remove_car(&mut self, car: &mut Car) {
-        if !car.dead {
-            car.dead = true;
-            self.bodies.remove(car.body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
+    /// Гибель машины: её подбрасывает силой в `throw_coeff` весов на один шаг
+    /// (`AddForce(0, mass * ThrowCoeff * g, 0)` оригинала), дальше это остов на тормозе.
+    pub fn kill_car(&mut self, car: &mut Car, throw_coeff: f32) {
+        if car.dead {
+            return;
         }
+        car.dead = true;
+        let impulse = car.mass * throw_coeff * 9.81 * STEP;
+        self.bodies[car.body].apply_impulse(Vector3::new(0.0, impulse, 0.0), true);
+    }
+
+    /// Колесо отлетело: эта опора машину больше не держит и не тормозит.
+    pub fn drop_wheel(&mut self, car: &mut Car, wheel: usize) {
+        if let Some(w) = car.controller.wheels_mut().get_mut(wheel) {
+            w.max_suspension_force = 0.0;
+            w.friction_slip = 0.0;
+        }
+    }
+
+    /// Часть оторвалась или взорвалась: её коробки на корпусе больше нет.
+    pub fn detach_part(&mut self, car: &mut Car, part: usize) {
+        for (handle, _) in car.colliders.iter().filter(|c| c.1 == part) {
+            self.colliders.remove(*handle, &mut self.islands, &mut self.bodies, true);
+        }
+        car.colliders.retain(|c| c.1 != part);
+    }
+
+    /// Обломок — свободное тело-коробка, летящее с заданной скоростью. Камера и колёса его не
+    /// замечают, как и ломаемые объекты.
+    pub fn spawn_debris(&mut self, at: Mat4, half: Vec3, velocity: Vec3, spin: Vec3, mass: f32) -> RigidBodyHandle {
+        let (_, rot, pos) = at.to_scale_rotation_translation();
+        let body = self.bodies.insert(
+            RigidBodyBuilder::dynamic()
+                .position(iso(pos, rot))
+                .linvel(Vector3::new(velocity.x, velocity.y, velocity.z))
+                .angvel(Vector3::new(spin.x, spin.y, spin.z)),
+        );
+        let collider = ColliderBuilder::cuboid(half.x.max(0.1), half.y.max(0.1), half.z.max(0.1))
+            .mass(mass.max(1.0))
+            .friction(0.7)
+            .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+        self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        body
+    }
+
+    pub fn body_transform(&self, body: RigidBodyHandle) -> Mat4 {
+        let iso = self.bodies[body].position();
+        let (t, q) = (iso.translation.vector, iso.rotation.coords);
+        Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x, t.y, t.z))
+    }
+
+    pub fn car_velocity(&self, car: &Car) -> Vec3 {
+        let v = self.bodies[car.body].linvel();
+        Vec3::new(v.x, v.y, v.z)
     }
 
     pub fn add_car(&mut self, spec: &VehicleSpec, pos: Vec3, rot: Quat) -> Car {
@@ -292,19 +344,23 @@ impl Physics {
         // Корпус для столкновений — коробки шасси, кабины и кузова по габаритам моделей. Снизу
         // они подрезаны выше осей колёс: в стену и чужую машину корпус упирается, а землю не цепляет.
         let floor = spec.wheels.iter().map(|w| w.mount.w_axis.y + w.radius * HULL_FLOOR).fold(f32::MIN, f32::max);
+        // Каждая часть — свой коллайдер: по нему видно, во что попала пуля.
         let mut boxes = Vec::new();
-        for &(center, half) in &spec.hull {
+        for &(part, center, half) in &spec.hull {
             let (top, bottom) = (center.y + half.y, (center.y - half.y).max(floor));
             if top - bottom > 0.1 {
                 let c = Vec3::new(center.x, (top + bottom) * 0.5, center.z);
-                boxes.push((iso(c, Quat::IDENTITY), SharedShape::cuboid(half.x, (top - bottom) * 0.5, half.z)));
+                boxes.push((part, c, Vec3::new(half.x, (top - bottom) * 0.5, half.z)));
             }
         }
         if boxes.is_empty() {
-            boxes.push((iso(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY), SharedShape::cuboid(s.x * 0.33, 0.5, s.z * 0.4)));
+            boxes.push((0, Vec3::new(0.0, 1.0, 0.0), Vec3::new(s.x * 0.33, 0.5, s.z * 0.4)));
         }
-        let collider = ColliderBuilder::compound(boxes).density(0.0).friction(0.3);
-        let collider = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        let mut colliders = Vec::new();
+        for (part, c, half) in boxes {
+            let collider = ColliderBuilder::cuboid(half.x, half.y, half.z).translation(Vector3::new(c.x, c.y, c.z)).density(0.0).friction(0.3);
+            colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
+        }
 
         let mut controller = DynamicRayCastVehicleController::new(body);
         controller.index_up_axis = 1;
@@ -332,15 +388,15 @@ impl Physics {
             );
             wheels.push((wheel.mount, wheel.steering));
         }
-        Car { body, collider, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0, dead: false }
+        Car { body, colliders, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0, dead: false }
     }
 
     /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
-    pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [Car]) {
+    pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [&mut Car]) {
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
         self.control(car, input, BRAKING);
-        for other in parked {
+        for other in parked.iter_mut() {
             self.control(other, Input { handbrake: true, ..Input::default() }, PARKED);
         }
         self.advance(car, velocity, spin);
@@ -348,9 +404,8 @@ impl Physics {
 
     /// Руль, тяга и тормоз одной машины; её колёса ищут опору.
     fn control(&mut self, car: &mut Car, input: Input, braking_power: f32) {
-        if car.dead {
-            return;
-        }
+        // Остов не едет и не рулит — только стоит на тормозе.
+        let (input, braking_power) = if car.dead { (Input { handbrake: true, ..Input::default() }, PARKED) } else { (input, braking_power) };
         let speed = {
             let body = &self.bodies[car.body];
             (body.rotation() * Vector3::z()).dot(body.linvel())
@@ -415,11 +470,11 @@ impl Physics {
         // падает как обычное тело; машина при этом почти не теряет ход. Слабый удар её останавливает.
         let energy = 0.5 * car.game_mass * velocity.norm_squared();
         let mut hit = Vec::new();
-        for pair in self.narrow.contact_pairs_with(car.collider) {
+        for (pair, own) in car.colliders.iter().flat_map(|c| self.narrow.contact_pairs_with(c.0).map(move |p| (p, c.0))) {
             if !pair.has_any_active_contact {
                 continue;
             }
-            let other = if pair.collider1 == car.collider { pair.collider2 } else { pair.collider1 };
+            let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
             if let Some(&index) = self.breakable_colliders.get(&other) {
                 let b = &self.breakables[index];
                 if !b.broken && !b.removed && b.critical_energy >= 0.0 && energy > b.critical_energy {

@@ -399,8 +399,8 @@ impl MaterialFactory<'_> {
     }
 
     /// Меши и материалы модели в видеопамяти (нулевой скин, вариант мешей по умолчанию).
-    fn model(&mut self, model: &gam::Model, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
-        let skin = model.skins.first()?;
+    fn model(&mut self, model: &gam::Model, skin: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
+        let skin = model.skins.get(skin).or(model.skins.first())?;
         let mut materials = Vec::with_capacity(skin.len());
         for mat in skin {
             let shader = mat.shader.to_ascii_lowercase();
@@ -757,7 +757,7 @@ impl Renderer {
             let instances = &by_model[id];
             let Some(path) = game.model_file(id) else { continue };
             let loaded = gam::Model::load(&path).map_err(|e| format!("{e:#}")).and_then(|model| {
-                factory.model(&model, Shading::Lit, &mut stats).ok_or_else(|| "нет скинов".to_string())
+                factory.model(&model, 0, Shading::Lit, &mut stats).ok_or_else(|| "нет скинов".to_string())
             });
             match loaded {
                 Ok((meshes, materials)) => {
@@ -783,7 +783,7 @@ impl Renderer {
             Ok(kinds) => {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|model| {
-                        factory.model(&model, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).ok_or_else(|| "нет скинов".to_string())
+                        factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).ok_or_else(|| "нет скинов".to_string())
                     });
                     match loaded {
                         Ok((meshes, materials)) => {
@@ -907,6 +907,11 @@ impl Renderer {
 
     /// Завести подвижную модель; возвращает её номер для `set_dynamic`.
     pub fn add_dynamic(&mut self, game: &Game, model_id: &str) -> Option<usize> {
+        self.add_dynamic_skin(game, model_id, 0)
+    }
+
+    /// То же с выбором скина модели (у машин скин 8 — обгоревший остов).
+    pub fn add_dynamic_skin(&mut self, game: &Game, model_id: &str, skin: usize) -> Option<usize> {
         let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
         let mut factory = MaterialFactory {
             device: &self.device,
@@ -917,7 +922,7 @@ impl Renderer {
             clamp: &self.clamp_sampler,
             textures: &mut self.textures,
         };
-        let (meshes, materials) = factory.model(&model, Shading::Lit, &mut self.stats)?;
+        let (meshes, materials) = factory.model(&model, skin, Shading::Lit, &mut self.stats)?;
         let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),

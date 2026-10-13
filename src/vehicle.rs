@@ -16,6 +16,8 @@ pub struct Part {
     pub model: String,
     /// Положение в осях машины (начало — модель шасси).
     pub local: Mat4,
+    /// На какой части стоит: у шасси родителя нет.
+    pub parent: Option<usize>,
 }
 
 /// Орудие: основание поворачивается вокруг вертикали своего гнезда, ствол — отдельная модель
@@ -70,8 +72,8 @@ pub struct VehicleSpec {
     pub steering_speed: f32,
     pub camera_height: f32,
     pub camera_max_dist: f32,
-    /// Коробки корпуса в осях машины (центр и полуразмеры): шасси, кабина, кузов.
-    pub hull: Vec<(Vec3, Vec3)>,
+    /// Коробки корпуса в осях машины: номер части, центр и полуразмеры (шасси, кабина, кузов).
+    pub hull: Vec<(usize, Vec3, Vec3)>,
     pub guns: Vec<GunSpec>,
     /// Здоровье машины — `MaxHealth` шасси (`Vehicle::GetMaxHealth` оригинала).
     pub max_health: f32,
@@ -124,7 +126,7 @@ fn assemble(game: &Game, prototype: &str) -> Result<(VehicleSpec, gam::Model)> {
         durability: 0.0,
         piercing_coeff: 0.0,
     };
-    let chassis = attach(game, layout, Mat4::IDENTITY, None, &slots, &mut spec, 0)?.context("нет главной части")?;
+    let chassis = attach(game, layout, Mat4::IDENTITY, None, None, &slots, &mut spec, 0)?.context("нет главной части")?;
     Ok((spec, chassis))
 }
 
@@ -149,7 +151,7 @@ pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
         // Подвеска пока рисуется неподвижной деталью шасси.
         if let (Some(susp), Some(at)) = (game.prototype_attr(proto, "SuspensionModelFile"), chassis.load_point(&format!("LP_SSP{axle:02}{side}"))) {
             if game.model_file(susp).is_some() {
-                spec.parts.push(Part { model: susp.to_ascii_lowercase(), local: at });
+                spec.parts.push(Part { model: susp.to_ascii_lowercase(), local: at, parent: Some(0) });
             }
         }
         spec.wheels.push(WheelSpec {
@@ -171,7 +173,7 @@ pub fn build(game: &Game, prototype: &str) -> Result<VehicleSpec> {
 }
 
 /// Поставить часть из описания `desc` и все вложенные в неё; возвращает модель этой части.
-fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, slots: &HashMap<String, String>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<gam::Model>> {
+fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, parent_index: Option<usize>, slots: &HashMap<String, String>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<gam::Model>> {
     let Some(proto) = desc.attr("id").and_then(|id| slots.get(id)) else { return Ok(None) };
     let Some(model_id) = game.prototype_model(proto) else { return Ok(None) };
     let Some(file) = game.model_file(model_id) else { return Ok(None) };
@@ -181,7 +183,8 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
         _ => Mat4::IDENTITY,
     };
     let local = parent * mount;
-    spec.parts.push(Part { model: model_id.to_ascii_lowercase(), local });
+    spec.parts.push(Part { model: model_id.to_ascii_lowercase(), local, parent: parent_index });
+    let index = spec.parts.len() - 1;
     // Корпус для столкновений — габариты шасси и того, что стоит прямо на нём; орудия не в счёт.
     if depth <= 1 {
         let (lo, hi) = model.visible_bounds().unwrap_or((model.bbox_min, model.bbox_max));
@@ -193,7 +196,7 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             min = min.min(p);
             max = max.max(p);
         }
-        spec.hull.push(((min + max) * 0.5, (max - min) * 0.5));
+        spec.hull.push((index, (min + max) * 0.5, (max - min) * 0.5));
     }
     // У орудия есть вторая модель — ствол; без наведения он смотрит прямо.
     let barrel_id = format!("{model_id}Gun");
@@ -216,7 +219,7 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             bullets: game.prototype_attr(proto, "Class") == Some("BulletLauncher"),
             damage: game.prototype_f32(proto, "Damage").unwrap_or(0.0),
         });
-        spec.parts.push(Part { model: barrel_id.to_ascii_lowercase(), local: local * Mat4::from_translation(barrel_at) });
+        spec.parts.push(Part { model: barrel_id.to_ascii_lowercase(), local: local * Mat4::from_translation(barrel_at), parent: Some(index) });
     }
     spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
     if depth == 0 {
@@ -232,7 +235,7 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
         spec.max_speed = speed;
     }
     for child in desc.children_named("PartDescription") {
-        attach(game, child, local, Some(&model), slots, spec, depth + 1)?;
+        attach(game, child, local, Some(&model), Some(index), slots, spec, depth + 1)?;
     }
     Ok(Some(model))
 }
