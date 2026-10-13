@@ -1,16 +1,19 @@
 //! Езда и бой: машина игрока, чужие машины, турели, выстрелы и урон.
 //!
-//! Правила взяты из оригинала (retruxxextra): наведение и стрельба — `guns/gun.cpp`, урон —
-//! `Vehicle::InflictDamage` и `StaticAutoGun::InflictDamage`, гибель машины — конец
-//! `Vehicle::_OnHealthValueAfterChange`, поведение турелей — `StaticAutoGun::Update`, камера
-//! следования — `view32.cpp`.
+//! Правила взяты из оригинала (retruxxextra): наведение и стрельба — `guns/gun.cpp` и его
+//! наследники, попадание снаряда — `DynamicScene::ProcessShellAndBody`, урон —
+//! `Vehicle::InflictDamage` и `StaticAutoGun::InflictDamage`, взрывная волна — `blastwave.cpp`,
+//! удары — `colliders/vehiclecolliders.cpp`, гибель машины — `Vehicle::_EvaluateToDead`,
+//! поведение турелей — `StaticAutoGun::Update`, камера следования — `view32.cpp`.
 
-use crate::game::{self, Game};
+use crate::game::{self, Blast, Game};
 use crate::level::Level;
 use crate::render::{self, Renderer};
-use crate::{physics, vehicle};
+use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATER};
+use crate::physics;
 use glam::{Mat4, Quat, Vec3};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::{PI, TAU};
 
 /// Дальность луча прицела.
 const AIM_REACH: f32 = 600.0;
@@ -18,11 +21,18 @@ const AIM_REACH: f32 = 600.0;
 const TRACER_LIFE: f32 = 0.06;
 /// Сколько шагов хранится след машины игрока: по нему враги целятся с запаздыванием.
 const TRAIL_STEPS: usize = 120;
-/// Пределы подъёма ствола, пока они не читаются из костей модели (в оригинале — у `LP_GUN`).
-const GUN_LOW: f32 = -0.35;
-const GUN_HIGH: f32 = 1.05;
 /// Скин обгоревшего остова (`SetSkin(8)` при гибели машины).
 const WRECK_SKIN: usize = 8;
+/// Обломки и отлетевшие колёса исчезают через минуту (`SetDeadTimer(60000)`).
+const DEBRIS_LIFE: f32 = 60.0;
+/// Ящик из убитой машины лежит две минуты (`LifeTime` прототипа `vanishingChest`).
+const CHEST_PROTOTYPE: &str = "vanishingChest";
+/// Ракета, у которой кончилось топливо, падает не дольше этого (`SetDeadTimer(100000)`).
+const SHELL_LIFE: f32 = 100.0;
+/// Захват цели ракетами срывается, когда цель уходит от прицела дальше этого угла. В оригинале
+/// это область экрана `UnlockRegion` (422 из 1024 точек) — здесь её угловой размер.
+const UNLOCK_ANGLE: f32 = 0.6;
+const GRAVITY: f32 = 9.81;
 
 /// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
 const CAMERA_DISTANCE: f32 = 25.0;
@@ -38,125 +48,194 @@ fn random(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0
 }
 
+/// Случайное число в [0, 1).
+fn uniform(seed: &mut u32) -> f32 {
+    random(seed) * 0.5 + 0.5
+}
+
 /// Орёл или решка — `2 * rand() / 0x8000 == 1` оригинала.
 fn coin(seed: &mut u32) -> bool {
     random(seed) >= 0.0
 }
 
-/// Здоровье машины под огнём, как в `Vehicle::InflictDamage` оригинала.
-pub struct CarHealth {
-    pub health: f32,
-    pub durability: f32,
-    pub max_durability: f32,
-    piercing_coeff: f32,
+/// Случайное направление не дальше `max_angle` от оси (`GetRandomDeviatedVector`): угол
+/// отклонения и поворот вокруг оси равномерны.
+fn deviate(axis: Vec3, max_angle: f32, seed: &mut u32) -> Vec3 {
+    let (angle, roll) = (uniform(seed) * max_angle, uniform(seed) * TAU);
+    let across = axis.any_orthonormal_vector();
+    let side = across * roll.cos() + axis.cross(across) * roll.sin();
+    (axis * angle.cos() + side * angle.sin()).normalize_or(axis)
 }
 
-impl CarHealth {
-    fn new(spec: &vehicle::VehicleSpec) -> Self {
-        CarHealth { health: spec.max_health.max(1.0), durability: spec.durability, max_durability: spec.durability, piercing_coeff: spec.piercing_coeff }
-    }
-
-    /// Попадание пули: прочность кабины и кузова срезает часть урона и сама изнашивается,
-    /// остаток снимается со здоровья. Возвращает `true`, если машина погибла.
-    fn inflict(&mut self, damage: f32, coeff: f32) -> bool {
-        let soak = if self.durability > 0.0001 { ((self.max_durability + self.durability) * 0.05 + self.piercing_coeff) * 0.01 } else { 0.0 };
-        let dealt = (1.0 - soak) * coeff * damage;
-        if dealt < 0.01 || self.health <= 0.0 {
-            return false;
-        }
-        self.durability = (self.durability - (100.0 - self.piercing_coeff) * dealt * 0.0005).max(0.0);
-        self.health -= dealt;
-        self.health <= 0.0
-    }
+/// Кто стреляет или в кого попали.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Who {
+    Player,
+    /// Чужая машина: номер в `Drive::others`.
+    Other(usize),
+    /// Турель: номер в `Level::targets`.
+    Turret(usize),
 }
 
-/// Орудие: основание крутится по горизонту, ствол качается по вертикали.
+/// Чем нанесён урон: от этого зависит коэффициент (`Vehicle::InflictDamage`).
+#[derive(Clone, Copy, PartialEq)]
+enum Agent {
+    Shell,
+    Wave,
+    Ram,
+    World,
+}
+
+/// Орудие на носителе: основание крутится по горизонту, ствол качается по вертикали.
 struct Gun {
+    spec: GunSpec,
     /// Номера частей носителя — основания и ствола (у турели это номера расстановок уровня).
     base: usize,
     barrel: usize,
-    mount: Mat4,
-    barrel_at: Vec3,
-    turning_speed: f32,
     /// Текущие углы: поворот основания и подъём ствола, радианы.
     alpha: f32,
     beta: f32,
-    fire_at: Vec3,
-    fire_dir: Vec3,
-    /// Секунд между выстрелами, дальность, разброс в радианах, обойма, время перезарядки.
-    interval: f32,
-    range: f32,
-    spread: f32,
-    charge: u32,
-    recharge: f32,
-    bullets: bool,
-    damage: f32,
-    /// Сколько ждать до следующего выстрела и сколько патронов осталось в обойме.
-    wait: f32,
+    /// Цель лежит в секторе орудия (`CanLookAtTarget`).
+    reachable: bool,
+    /// Секунд с прошлого выстрела, патронов в обойме, запас, идёт ли перезарядка и сколько уже.
+    since_shot: f32,
     shells: u32,
+    pool: Option<u32>,
+    charging: Option<f32>,
+    /// Из какого дула следующий выстрел; счётчик пуль до трассера; сколько ракет залпа осталось.
+    muzzle: usize,
+    tracer: u32,
+    volley: u32,
 }
 
 impl Gun {
-    fn new(g: &vehicle::GunSpec, base: usize, barrel: usize) -> Self {
-        Gun {
-            base,
-            barrel,
-            mount: g.mount,
-            barrel_at: g.barrel_at,
-            turning_speed: g.turning_speed,
-            alpha: 0.0,
-            beta: 0.0,
-            fire_at: g.fire_at,
-            fire_dir: g.fire_dir,
-            interval: 60.0 / g.firing_rate,
-            range: g.firing_range,
-            spread: g.grouping_angle.to_radians(),
-            charge: g.charge_size,
-            recharge: g.recharging_time,
-            bullets: g.bullets,
-            damage: g.damage,
-            wait: 0.0,
-            shells: g.charge_size,
-        }
+    fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0 }
     }
 
-    /// Довернуть орудие к точке мира со своей скоростью; `owner` — положение носителя.
+    /// Довернуть орудие к точке мира со своей скоростью; `owner` — положение носителя
+    /// (`Gun::_GetOffsetAngles`). Миномёт целится по навесной траектории.
     fn aim_at(&mut self, owner: Mat4, point: Vec3) {
-        let to = (owner * self.mount).inverse().transform_point3(point) - self.barrel_at;
-        let alpha = to.x.atan2(to.z);
-        let beta = to.y.atan2(to.x.hypot(to.z)).clamp(GUN_LOW, GUN_HIGH);
-        let rate = self.turning_speed * physics::STEP;
-        // По горизонту — кратчайшей дугой.
-        let turn = (alpha - self.alpha + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-        self.alpha += turn.clamp(-rate, rate);
-        self.beta += (beta - self.beta).clamp(-rate, rate);
+        let g = &self.spec;
+        let (left, right, low, high) = (g.left_stop, g.right_stop, g.low_stop, g.high_stop);
+        let mut point = point;
+        if g.kind == GunKind::Mortar && g.initial_velocity > 0.0 {
+            let from = self.barrel(owner).w_axis.truncate();
+            let dir = mortar_direction(self.fire_dir(owner), from, point, g.initial_velocity, low, high);
+            point = from + dir * 1000.0;
+        }
+        let to = ((owner * g.mount).inverse().transform_point3(point) - g.barrel_at).normalize_or(Vec3::Z);
+        let rate = g.turning_speed * physics::STEP;
+        let wished_alpha = to.x.atan2(to.z);
+        let wished_beta = to.y.clamp(-1.0, 1.0).asin();
+        let full_circle = right - left > 6.283_184_5;
+        self.reachable = (full_circle || (left..=right).contains(&wished_alpha)) && (low..=high).contains(&wished_beta);
+        if full_circle {
+            // Кратчайшей дугой.
+            let turn = (wished_alpha - self.alpha + PI).rem_euclid(TAU) - PI;
+            self.alpha += turn.clamp(-rate, rate);
+        } else {
+            let alpha = wished_alpha.clamp(left, right);
+            self.alpha = (self.alpha + (alpha - self.alpha).clamp(-rate, rate)).clamp(left, right);
+        }
+        let beta = wished_beta.clamp(low, high);
+        self.beta = (self.beta + (beta - self.beta).clamp(-rate, rate)).clamp(low, high);
     }
 
     /// Положение основания и ствола в мире.
     fn base_matrix(&self, owner: Mat4) -> Mat4 {
-        owner * self.mount * Mat4::from_rotation_y(self.alpha)
+        owner * self.spec.mount * Mat4::from_rotation_y(self.alpha)
     }
 
     fn barrel(&self, owner: Mat4) -> Mat4 {
-        self.base_matrix(owner) * Mat4::from_translation(self.barrel_at) * Mat4::from_rotation_x(-self.beta)
+        self.base_matrix(owner) * Mat4::from_translation(self.spec.barrel_at) * Mat4::from_rotation_x(-self.beta)
     }
 
-    /// Шаг орудия: темп, обойма, перезарядка. Если на этом шаге вылетает пуля — её начало и
-    /// направление (ось дула с разбросом в конусе).
-    fn shoot(&mut self, firing: bool, owner: Mat4, seed: &mut u32) -> Option<(Vec3, Vec3)> {
-        self.wait = (self.wait - physics::STEP).max(0.0);
-        if !(firing && self.bullets && self.wait <= 0.0) {
+    /// Дуло следующего выстрела в мире: точка и направление.
+    fn fire_point(&self, owner: Mat4) -> Vec3 {
+        self.barrel(owner).transform_point3(self.spec.muzzles[self.muzzle].0)
+    }
+
+    fn fire_dir(&self, owner: Mat4) -> Vec3 {
+        self.barrel(owner).transform_vector3(self.spec.muzzles[self.muzzle].1).normalize_or(Vec3::Z)
+    }
+
+    /// Течение времени: темп и перезарядка (`Gun::Update`).
+    fn step(&mut self) {
+        self.since_shot += physics::STEP;
+        let Some(time) = self.charging.as_mut() else { return };
+        *time += physics::STEP;
+        if *time > self.spec.recharging_time {
+            match self.pool.as_mut() {
+                Some(pool) => {
+                    let n = (self.spec.charge_size - self.shells).min(*pool);
+                    *pool -= n;
+                    self.shells += n;
+                }
+                None => self.shells = self.spec.charge_size,
+            }
+            self.charging = None;
+        }
+    }
+
+    /// Можно ли стрелять (`Gun::CanFire`); `durable` — прочность орудия не на нуле.
+    fn can_fire(&self, durable: bool) -> bool {
+        self.charging.is_none() && self.shells > 0 && (self.spec.ignore_stops || self.reachable) && durable
+    }
+
+    /// Выстрел, если подошёл темп (`Gun::_DoFire`): расход обоймы и переход к следующему дулу.
+    /// Возвращает дуло, из которого вылетает снаряд: точку и направление.
+    fn fire(&mut self, owner: Mat4) -> Option<(Vec3, Vec3)> {
+        if 60.0 / self.spec.firing_rate > self.since_shot {
             return None;
         }
+        let shot = (self.fire_point(owner), self.fire_dir(owner));
         self.shells -= 1;
-        self.wait = if self.shells == 0 { self.recharge } else { self.interval };
         if self.shells == 0 {
-            self.shells = self.charge;
+            if !self.spec.with_charging {
+                self.shells = self.spec.charge_size;
+            } else if self.pool.is_none_or(|p| p > 0) {
+                self.charging = Some(0.0);
+            }
         }
-        let across = self.fire_dir.any_orthonormal_vector();
-        let local = self.fire_dir + (across * random(seed) + self.fire_dir.cross(across) * random(seed)) * self.spread.tan();
-        let barrel = self.barrel(owner);
-        Some((barrel.transform_point3(self.fire_at), barrel.transform_vector3(local).normalize()))
+        self.since_shot = 0.0;
+        self.muzzle = (self.muzzle + 1) % self.spec.muzzles.len();
+        Some(shot)
+    }
+}
+
+/// Куда смотреть миномёту, чтобы мина со скоростью `speed` упала в `to`
+/// (`Mortar::GetMortarDirection`): из настильной и навесной траекторий берётся более пологая,
+/// до которой ствол достаёт; без решения орудие остаётся как было.
+fn mortar_direction(current: Vec3, from: Vec3, to: Vec3, speed: f32, low: f32, high: f32) -> Vec3 {
+    let d = to - from;
+    let flat = d.x.hypot(d.z);
+    let phi = d.x.atan2(d.z);
+    let b = d.y * GRAVITY - speed * speed;
+    let disc = b * b - d.length_squared() * GRAVITY * GRAVITY;
+    if disc < 0.0 {
+        return current;
+    }
+    let dir = |theta: f32| Vec3::new(phi.sin() * theta.cos(), theta.sin(), phi.cos() * theta.cos());
+    let miss = |theta: f32, time: f32| {
+        let v = dir(theta) * speed;
+        (Vec3::new(v.x * time, (v.y - time * GRAVITY * 0.5) * time, v.z * time) - d).length()
+    };
+    let solve = |time_sq: f32| {
+        let time = (time_sq >= 0.0).then(|| time_sq.sqrt())?;
+        let cos = flat / (speed * time);
+        let mut theta = (cos.abs() <= 1.0).then(|| cos.acos())?;
+        if miss(theta, time) > 3.0 {
+            theta = -theta;
+        }
+        (miss(theta, time) <= 5.0).then_some(theta)
+    };
+    let k = 2.0 / (GRAVITY * GRAVITY);
+    let mut angles: Vec<f32> = [solve((disc.sqrt() - b) * k), solve((-b - disc.sqrt()) * k)].into_iter().flatten().collect();
+    angles.sort_by(f32::total_cmp);
+    match angles.iter().find(|a| (low..=high).contains(*a)).or(angles.first()) {
+        Some(theta) => dir(*theta),
+        None => current,
     }
 }
 
@@ -165,8 +244,9 @@ impl Gun {
 enum Fate {
     /// На своём месте на корпусе.
     Attached,
-    /// Оторвалось и летит своим телом; матрица — место модели относительно этого тела.
-    Flying(physics::RigidBodyHandle, Mat4),
+    /// Оторвалось и летит своим телом; матрица — место модели относительно этого тела, число —
+    /// сколько секунд обломку осталось.
+    Flying(physics::RigidBodyHandle, Mat4, f32),
     /// Взорвалось, его больше нет.
     Gone,
 }
@@ -174,13 +254,27 @@ enum Fate {
 /// Модель части машины или колеса в рендере.
 struct Piece {
     model: String,
+    prototype: String,
     handle: Option<usize>,
     /// Место на корпусе (для колёс не используется — их ставит подвеска).
     local: Mat4,
     parent: Option<usize>,
+    role: Role,
+    /// Прочность части сейчас и наибольшая; коэффициенты против видов урона.
+    durability: f32,
+    max_durability: f32,
+    coeffs: [f32; 4],
+    mass: f32,
+    droppable: bool,
     /// Полуразмеры коробки для обломка.
     half: Vec3,
     fate: Fate,
+}
+
+impl Piece {
+    fn attached(&self) -> bool {
+        matches!(self.fate, Fate::Attached)
+    }
 }
 
 /// Машина в мире: тело, модели, орудия, здоровье. Игрок и чужие машины устроены одинаково.
@@ -189,59 +283,128 @@ pub struct Unit {
     parts: Vec<Piece>,
     wheels: Vec<Piece>,
     guns: Vec<Gun>,
-    pub health: CarHealth,
+    /// Здоровье машины — `MaxHealth` шасси.
+    pub health: f32,
+    pub max_health: f32,
     pub belong: i32,
     pub dead: bool,
-    /// Часть, в которую пришлось последнее попадание: при гибели отлетает или взрывается она.
+    /// Часть, в которую пришлось последнее попадание, и вид урона: от них зависит, как машина гибнет.
     last_hit_part: usize,
+    last_damage: usize,
     /// После гибели модели надо заменить на обгоревшие — это делает `sync`.
     reskin: bool,
+    /// Секунд после гибели и после того, как от остова в последний раз что-то отгорело; сколько
+    /// частей уже отгорело (гибель от энергии).
+    since_death: f32,
+    since_blow: f32,
+    blown: usize,
+    /// Остова нет: машину разнесло взрывом.
+    gone: bool,
+    /// Габариты корпуса; взрывная волна при гибели; число настоящих частей (без стволов и подвески).
+    size: Vec3,
+    blast: Option<Blast>,
+    real_parts: usize,
 }
 
 impl Unit {
     fn new(game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, spec: &vehicle::VehicleSpec, pos: Vec3, rot: Quat, belong: i32) -> Self {
         let car = physics.add_car(spec, pos, rot);
         let half_of = |i: usize| spec.hull.iter().find(|h| h.0 == i).map_or(Vec3::splat(0.3), |h| h.2);
-        let parts = spec
+        let piece = |model: &str, handle, local, half| Piece {
+            model: model.to_string(),
+            prototype: String::new(),
+            handle,
+            local,
+            parent: None,
+            role: Role::Detail,
+            durability: 0.0,
+            max_durability: 0.0,
+            coeffs: [0.0; 4],
+            mass: 10.0,
+            droppable: false,
+            half,
+            fate: Fate::Attached,
+        };
+        let parts: Vec<Piece> = spec
             .parts
             .iter()
             .enumerate()
-            .map(|(i, p)| Piece { model: p.model.clone(), handle: renderer.add_dynamic(game, &p.model), local: p.local, parent: p.parent, half: half_of(i), fate: Fate::Attached })
-            .collect();
-        let wheels = spec
-            .wheels
-            .iter()
-            .map(|w| Piece {
-                model: w.model.clone(),
-                handle: renderer.add_dynamic(game, &w.model),
-                local: w.mount,
-                parent: None,
-                half: Vec3::new(w.radius * 0.4, w.radius, w.radius),
-                fate: Fate::Attached,
+            .map(|(i, p)| Piece {
+                prototype: p.prototype.clone(),
+                parent: p.parent,
+                role: p.role,
+                durability: p.durability,
+                max_durability: p.durability,
+                coeffs: p.coeffs,
+                mass: p.mass.max(1.0),
+                droppable: p.droppable,
+                ..piece(&p.model, renderer.add_dynamic(game, &p.model), p.local, half_of(i))
             })
             .collect();
+        let wheels = spec.wheels.iter().map(|w| piece(&w.model, renderer.add_dynamic(game, &w.model), w.mount, Vec3::new(w.radius * 0.4, w.radius, w.radius))).collect();
         Unit {
             car,
+            real_parts: parts.iter().filter(|p| p.role != Role::Detail).count().max(1),
             parts,
             wheels,
             guns: spec.guns.iter().map(|g| Gun::new(g, g.base, g.barrel)).collect(),
-            health: CarHealth::new(spec),
+            health: spec.max_health.max(1.0),
+            max_health: spec.max_health.max(1.0),
             belong,
             dead: false,
             last_hit_part: 0,
+            last_damage: PIERCING,
             reskin: false,
+            since_death: 0.0,
+            since_blow: 0.0,
+            blown: 0,
+            gone: false,
+            size: spec.size(),
+            blast: spec.blast,
         }
     }
 
-    /// Попадание пули в часть `part`. Возвращает `true`, если машина от него погибла.
-    fn hit(&mut self, part: usize, damage: f32, coeff: f32) -> bool {
-        self.last_hit_part = part;
-        !self.dead && self.health.inflict(damage, coeff)
+    /// Прочность кабины и кузова вместе: сейчас и наибольшая (`GetFullDurability`).
+    pub fn durability(&self) -> (f32, f32) {
+        let armor = self.parts.iter().filter(|p| p.attached() && matches!(p.role, Role::Cabin | Role::Basket));
+        armor.fold((0.0, 0.0), |(now, max), p| (now + p.durability, max + p.max_durability))
     }
 
-    /// Гибель от пуль (`DAMAGE_PIERCING` в оригинале): машину подбрасывает, подбитая часть — если
-    /// это не шасси — с равными шансами отлетает или взрывается, каждое колесо с шансом 1/2
-    /// отлетает, остальное остаётся обгоревшим остовом.
+    /// Урон `raw` вида `kind` в часть `part` (`Vehicle::InflictDamage`): прочность кабины и кузова
+    /// срезает его долю, остаток снимается со здоровья, а прочность задетой части изнашивается.
+    /// Возвращает `true`, если машина от этого погибла.
+    fn inflict(&mut self, part: usize, raw: f32, kind: usize, coeff: f32) -> bool {
+        if self.dead || raw < 0.01 {
+            return false;
+        }
+        let (now, max) = self.durability();
+        let special: f32 = self.parts.iter().filter(|p| p.attached() && matches!(p.role, Role::Cabin | Role::Basket)).map(|p| p.coeffs[kind]).sum();
+        let soak = if now > 0.0001 { ((max + now) * 0.05 + special) * 0.01 } else { 0.0 };
+        let dealt = (1.0 - soak) * coeff * raw;
+        if dealt < 0.01 {
+            return false;
+        }
+        // Ствол и подвеска — детали своей части.
+        let mut part = if part < self.parts.len() { part } else { 0 };
+        while self.parts[part].role == Role::Detail {
+            part = self.parts[part].parent.unwrap_or(0);
+            if part == 0 {
+                break;
+            }
+        }
+        self.last_hit_part = part;
+        self.last_damage = kind;
+        let piece = &mut self.parts[part];
+        piece.durability = (piece.durability - (100.0 - special) * dealt * 0.0005).max(0.0);
+        self.health -= dealt;
+        self.health <= 0.0
+    }
+
+    /// Гибель (`Vehicle::_EvaluateToDead`). От пуль: машину подбрасывает, подбитая часть — если
+    /// это не шасси — отлетает или взрывается, каждое колесо с шансом 1/2 отлетает, остальное —
+    /// обгоревший остов. От взрыва: подбитая часть взрывается, остальные и все колёса
+    /// разлетаются, остова нет. От энергии: подбрасывает и сгорает целиком, потом от остова
+    /// отгорают части (`dead_step`). От воды — просто остов.
     fn die(&mut self, game: &Game, physics: &mut physics::Physics, seed: &mut u32) {
         if self.dead {
             return;
@@ -249,36 +412,141 @@ impl Unit {
         self.dead = true;
         self.reskin = true;
         let chassis = physics.car_transform(&self.car);
-        let velocity = physics.car_velocity(&self.car);
-        let forward = chassis.transform_vector3(Vec3::Z);
-        physics.kill_car(&mut self.car, game.death.throw_coeff);
-
-        let root = self.last_hit_part;
-        if root != 0 && root < self.parts.len() {
-            // Вместе с частью уходит всё, что на ней стоит (орудия на кабине).
-            let group: Vec<usize> = (0..self.parts.len())
-                .filter(|&i| std::iter::successors(Some(i), |&j| self.parts[j].parent).any(|j| j == root))
-                .collect();
-            physics.detach_part(&mut self.car, root);
-            if coin(seed) {
-                let at = chassis * self.parts[root].local;
-                let body = physics.spawn_debris(at, self.parts[root].half, fling(velocity, forward, game.death.flow_part_velocity, seed), spin(seed), 30.0);
-                for i in group {
-                    let offset = at.inverse() * self.part_matrix(i, chassis);
-                    self.parts[i].fate = Fate::Flying(body, offset);
+        let death = &game.death;
+        match self.last_damage {
+            BLAST => {
+                for i in 0..self.parts.len() {
+                    if self.parts[i].role == Role::Detail || !self.parts[i].attached() {
+                        continue;
+                    }
+                    if i == self.last_hit_part {
+                        self.shed(physics, i, None, chassis, seed);
+                    } else {
+                        self.shed(physics, i, Some(death.flow_part_velocity), chassis, seed);
+                    }
                 }
-            } else {
-                for i in group {
-                    self.parts[i].fate = Fate::Gone;
+                for i in 0..self.wheels.len() {
+                    self.shed_wheel(physics, i, Some(death.flow_wheel_velocity), chassis, seed);
+                }
+                physics.vanish_car(&mut self.car);
+                self.gone = true;
+            }
+            PIERCING => {
+                physics.kill_car(&mut self.car, death.throw_coeff);
+                let root = self.last_hit_part;
+                if root != 0 && self.parts[root].attached() {
+                    self.shed(physics, root, coin(seed).then_some(death.flow_part_velocity), chassis, seed);
+                }
+                for i in 0..self.wheels.len() {
+                    if coin(seed) {
+                        self.shed_wheel(physics, i, Some(death.flow_wheel_velocity), chassis, seed);
+                    }
+                }
+                self.shed_orphans(physics, death.flow_wheel_velocity, chassis, seed);
+            }
+            ENERGY => physics.kill_car(&mut self.car, death.throw_coeff),
+            _ => physics.kill_car(&mut self.car, 0.0),
+        }
+    }
+
+    /// Остов после гибели: обломки доживают свой срок, а сгоревшая от энергии машина раз в
+    /// `EnergyBlowDeltaTime` теряет части и колёса, пока не останется 40% (`_DeadActions`).
+    fn dead_step(&mut self, game: &Game, physics: &mut physics::Physics, seed: &mut u32) {
+        for piece in self.parts.iter_mut().chain(&mut self.wheels) {
+            if let Fate::Flying(body, _, life) = &mut piece.fate {
+                *life -= physics::STEP;
+                if *life <= 0.0 {
+                    physics.remove_body(*body);
+                    piece.fate = Fate::Gone;
                 }
             }
         }
-        let places = physics.wheel_transforms(&self.car);
-        for (i, wheel) in self.wheels.iter_mut().enumerate() {
-            if coin(seed) {
-                physics.drop_wheel(&mut self.car, i);
-                let body = physics.spawn_debris(places[i], wheel.half, fling(velocity, forward, game.death.flow_wheel_velocity, seed), spin(seed), 10.0);
-                wheel.fate = Fate::Flying(body, Mat4::IDENTITY);
+        // У нескольких моделей одного обломка тело общее: убираем его один раз.
+        if !self.dead || self.gone {
+            return;
+        }
+        self.since_death += physics::STEP;
+        self.since_blow += physics::STEP;
+        let death = &game.death;
+        let total = self.real_parts + self.wheels.len();
+        if self.last_damage != ENERGY || self.since_death < death.energy_blow_delta * 2.0 || self.since_blow < death.energy_blow_delta || self.blown as f32 > total as f32 * 0.6 {
+            return;
+        }
+        let chassis = physics.car_transform(&self.car);
+        let part_chance = 1.0 / (death.energy_part_chance * self.real_parts as f32).max(1.0);
+        for i in 1..self.parts.len() {
+            if self.parts[i].role != Role::Detail && self.parts[i].attached() && uniform(seed) < part_chance {
+                self.shed(physics, i, None, chassis, seed);
+                self.blown += 1;
+                self.since_blow = 0.0;
+            }
+        }
+        let wheel_chance = 1.0 / (death.energy_wheel_chance * self.wheels.len() as f32).max(1.0);
+        for i in 0..self.wheels.len() {
+            if self.wheels[i].attached() && uniform(seed) < wheel_chance {
+                self.shed_wheel(physics, i, None, chassis, seed);
+                self.blown += 1;
+                self.since_blow = 0.0;
+            }
+        }
+        self.shed_orphans(physics, death.flow_wheel_velocity, chassis, seed);
+    }
+
+    /// Часть `root` вместе со своими деталями (ствол, подвеска) покидает машину: со скоростью
+    /// `speed` отлетает обломком (`Flow`), без неё — взрывается и исчезает (`Blow`).
+    fn shed(&mut self, physics: &mut physics::Physics, root: usize, speed: Option<f32>, chassis: Mat4, seed: &mut u32) {
+        let group: Vec<usize> = (0..self.parts.len())
+            .filter(|&i| i == root || (self.parts[i].role == Role::Detail && self.parts[i].attached() && std::iter::successors(Some(i), |&j| self.parts[j].parent.filter(|_| self.parts[j].role == Role::Detail)).any(|j| j == root)))
+            .collect();
+        physics.detach_part(&mut self.car, root);
+        let Some(speed) = speed else {
+            for i in group {
+                self.parts[i].fate = Fate::Gone;
+            }
+            return;
+        };
+        // Закон разлёта — `_CreateSplinterFromSgNode`: от центра машины (а если часть в центре —
+        // вверх) с отклонением до радиана, скорость от половины до полутора средних; обломок
+        // кувыркается вокруг оси, поперечной полёту и ходу машины, 2–6 рад/с.
+        let at = self.part_matrix(root, chassis);
+        let away = at.w_axis.truncate() - chassis.w_axis.truncate();
+        let fly = deviate(if away.length() < 0.0001 { Vec3::Y } else { away.normalize() }, 1.0, seed);
+        let velocity = fly * speed * (0.5 + uniform(seed));
+        let forward = chassis.transform_vector3(Vec3::Z);
+        let heading = if forward.dot(fly) < 0.0 { -forward } else { forward };
+        let spin = fly.cross(heading).normalize_or(Vec3::X) * (2.0 + uniform(seed) * 4.0);
+        let body = physics.spawn_debris(at, self.parts[root].half, velocity, spin, self.parts[root].mass);
+        for i in group {
+            let offset = at.inverse() * self.part_matrix(i, chassis);
+            self.parts[i].fate = Fate::Flying(body, offset, DEBRIS_LIFE);
+        }
+    }
+
+    /// Колесо отлетает (`Vehicle::Flow`: от центра машины, приподнятого на её высоту) или
+    /// взрывается (`Vehicle::Blow`).
+    fn shed_wheel(&mut self, physics: &mut physics::Physics, index: usize, speed: Option<f32>, chassis: Mat4, seed: &mut u32) {
+        if !self.wheels[index].attached() {
+            return;
+        }
+        let place = physics.wheel_transforms(&self.car)[index];
+        physics.drop_wheel(&mut self.car, index);
+        let Some(speed) = speed else {
+            self.wheels[index].fate = Fate::Gone;
+            return;
+        };
+        let away = place.w_axis.truncate() - chassis.w_axis.truncate() + Vec3::Y * self.size.y;
+        let velocity = deviate(away.normalize_or(Vec3::Y), 1.0, seed) * speed * (0.5 + uniform(seed));
+        let body = physics.spawn_debris(place, self.wheels[index].half, velocity, Vec3::ZERO, 10.0);
+        self.wheels[index].fate = Fate::Flying(body, Mat4::IDENTITY, DEBRIS_LIFE);
+    }
+
+    /// Части, которым больше не на чем стоять (орудия оторванной кабины), отлетают следом
+    /// (`FlowUnattachableParts`).
+    fn shed_orphans(&mut self, physics: &mut physics::Physics, speed: f32, chassis: Mat4, seed: &mut u32) {
+        for i in 1..self.parts.len() {
+            let orphan = self.parts[i].role != Role::Detail && self.parts[i].attached() && std::iter::successors(self.parts[i].parent, |&j| self.parts[j].parent).any(|j| !self.parts[j].attached());
+            if orphan {
+                self.shed(physics, i, Some(speed), chassis, seed);
             }
         }
     }
@@ -313,7 +581,7 @@ impl Unit {
             let Some(handle) = self.parts[i].handle else { continue };
             let at = match self.parts[i].fate {
                 Fate::Attached => self.part_matrix(i, chassis),
-                Fate::Flying(body, offset) => physics.body_transform(body) * offset,
+                Fate::Flying(body, offset, _) => physics.body_transform(body) * offset,
                 Fate::Gone => hidden,
             };
             renderer.set_dynamic(handle, at);
@@ -323,24 +591,12 @@ impl Unit {
             let Some(handle) = wheel.handle else { continue };
             let at = match wheel.fate {
                 Fate::Attached => place,
-                Fate::Flying(body, offset) => physics.body_transform(body) * offset,
+                Fate::Flying(body, offset, _) => physics.body_transform(body) * offset,
                 Fate::Gone => hidden,
             };
             renderer.set_dynamic(handle, at);
         }
     }
-}
-
-/// Скорость обломка: скорость машины плюс бросок вперёд-вверх со случайным разлётом.
-/// В оригинале обломок получает направление машины и среднюю скорость (`_TearOffPart`);
-/// точный закон разброса из `_CreateSplinterFromSgNode` ещё не перенесён.
-fn fling(base: Vec3, forward: Vec3, speed: f32, seed: &mut u32) -> Vec3 {
-    let side = Vec3::new(random(seed), 0.0, random(seed));
-    base + (forward + side * 0.6 + Vec3::Y * (0.8 + 0.4 * random(seed))).normalize_or_zero() * speed * (1.0 + 0.3 * random(seed))
-}
-
-fn spin(seed: &mut u32) -> Vec3 {
-    Vec3::new(random(seed), random(seed), random(seed)) * 4.0
 }
 
 /// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
@@ -355,12 +611,80 @@ struct Turret {
     /// Секунд до следующего поиска врага.
     timer: f32,
     enemy: bool,
+    /// Сейчас по врагу есть прямой выстрел.
+    firing: bool,
 }
 
-/// Что уничтожено выстрелами с прошлой синхронизации — рендеру надо сменить модели.
+/// Что исчезло из мира с прошлой синхронизации — рендеру надо сменить модели.
 enum Kill {
     Turret(usize),
+    /// Разрушаемый объект: на его месте остаются обломки.
     Breakable(usize),
+    /// Объект снесён взрывом без следа.
+    Vanish(usize),
+}
+
+/// Чей снаряд и что он несёт.
+#[derive(Clone, Copy)]
+struct Shot {
+    who: Who,
+    belong: i32,
+    damage: f32,
+    kind: usize,
+    /// Волна орудия в точке попадания и волна самого снаряда.
+    gun_blast: Option<Blast>,
+    shell_blast: Option<Blast>,
+}
+
+/// Как летит снаряд.
+enum Flight {
+    /// Ракета: сама разгоняется и доворачивает к цели, пока есть топливо (`Rocket::Update`).
+    Rocket { target: Option<Who>, radius: f32, launch_dir: Vec3, circles: u32, angle_limit: bool, drift: Vec3 },
+    /// Ракета без топлива: просто падает.
+    Falling { velocity: Vec3 },
+    /// Мина миномёта: дуга из точки пуска (`Mortar::GetMortarShellPosition`).
+    Mortar { from: Vec3, velocity: Vec3 },
+    /// Плазма: прямо, с разгоном.
+    Plasma,
+}
+
+/// Летящий снаряд.
+struct Projectile {
+    shot: Shot,
+    flight: Flight,
+    pos: Vec3,
+    dir: Vec3,
+    speed: f32,
+    max_speed: f32,
+    acceleration: f32,
+    /// Секунд в полёте и сколько их отпущено.
+    age: f32,
+    fly_time: f32,
+    model: Option<String>,
+    handle: Option<usize>,
+}
+
+/// Взрывная волна, которая сработает на следующем шаге (в оригинале — через кадр).
+struct Wave {
+    at: Vec3,
+    blast: Blast,
+    attacker: Option<Who>,
+}
+
+/// Ящик, выпавший из убитой машины: в нём уцелевшие орудия (прототип и остаток прочности).
+pub struct Chest {
+    body: physics::RigidBodyHandle,
+    handle: Option<usize>,
+    life: f32,
+    pub guns: Vec<(String, f32)>,
+}
+
+/// Чем заменить машину игрока и её части в проверочном прогоне (`--vehicle`, `--part`).
+#[derive(Default, Clone)]
+pub struct Outfit {
+    pub vehicle: Option<String>,
+    /// Гнездо и прототип части, которую в него поставить.
+    pub parts: Vec<(String, String)>,
 }
 
 /// Езда и бой на карте: физический мир, игрок, чужие машины, турели и камера следования.
@@ -373,8 +697,22 @@ pub struct Drive {
     /// Здоровье турелей (по `Level::targets`).
     target_health: Vec<f32>,
     kills: Vec<Kill>,
-    /// Точка в мире, куда смотрит камера: туда наводятся орудия.
+    projectiles: Vec<Projectile>,
+    waves: Vec<Wave>,
+    pub chests: Vec<Chest>,
+    /// Модели снарядов, отлетавших своё: их место в рендере занимают следующие.
+    spare: HashMap<String, Vec<usize>>,
+    retired: Vec<(String, usize)>,
+    chest_model: Option<String>,
+    chest_life: f32,
+    /// Точка в мире, куда смотрит камера (туда наводятся орудия), и сам луч взгляда.
     aim: Vec3,
+    look_from: Vec3,
+    look_dir: Vec3,
+    /// Захват цели ракетами (`_UpdateLockedObj`): кого держим на прицеле и сколько, кто захвачен.
+    seen: Option<Who>,
+    seen_for: f32,
+    pub locked: Option<Who>,
     /// Гашетка нажата.
     pub firing: bool,
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
@@ -390,6 +728,12 @@ pub struct Drive {
     pub enemy_hits: u32,
     /// Попадания по видам: мир, турели, ломаемые объекты, машины.
     pub hit_kinds: [u32; 4],
+    /// Сколько здоровья игрок потерял от ударов и от воды; сколько взрывных волн прошло.
+    pub crash_damage: f32,
+    pub water_damage: f32,
+    pub wave_count: u32,
+    /// Машина игрока погибла — игра окончена (в оригинале постэффект `Dead` и скрипт `PlayerDead`).
+    pub game_over: bool,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
@@ -402,13 +746,13 @@ pub struct Drive {
 }
 
 impl Drive {
-    pub fn new(game: &Game, level: &Level, renderer: &mut Renderer, place: Option<[f32; 3]>) -> Option<Self> {
+    pub fn new(game: &Game, level: &Level, renderer: &mut Renderer, place: Option<[f32; 3]>, outfit: &Outfit) -> Option<Self> {
         let start = level.player.as_ref()?;
         let (start_pos, start_rot) = match place {
             Some([x, z, yaw]) => (Vec3::new(x, f32::MIN, z), Quat::from_rotation_y(yaw.to_radians())),
             None => (start.pos, start.rot),
         };
-        let spec = match vehicle::build(game, &start.prototype) {
+        let spec = match vehicle::build_with(game, outfit.vehicle.as_deref().unwrap_or(&start.prototype), &outfit.parts) {
             Ok(spec) => spec,
             Err(e) => {
                 eprintln!("машина игрока: {e:#}");
@@ -442,6 +786,7 @@ impl Drive {
                     look_radius: t.look_radius,
                     timer: 0.1,
                     enemy: false,
+                    firing: false,
                 })
             })
             .collect();
@@ -454,6 +799,20 @@ impl Drive {
             spec.mass,
             spec.max_speed
         );
+        for g in &spec.guns {
+            println!(
+                "  орудие {}: сектор {:.0}..{:.0}°, подъём {:.0}..{:.0}°, дул {}, урон {:.0}, темп {:.0}/мин, обойма {}",
+                spec.parts[g.base].prototype,
+                g.left_stop.to_degrees(),
+                g.right_stop.to_degrees(),
+                g.low_stop.to_degrees(),
+                g.high_stop.to_degrees(),
+                g.muzzles.len(),
+                g.damage * g.pellets as f32,
+                g.firing_rate,
+                g.charge_size
+            );
+        }
         // Сначала камера смотрит вдоль машины, чуть сверху.
         let forward = start_rot * Vec3::Z;
         let distance = CAMERA_DISTANCE.min(spec.camera_max_dist);
@@ -464,7 +823,19 @@ impl Drive {
             turrets,
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
             kills: Vec::new(),
+            projectiles: Vec::new(),
+            waves: Vec::new(),
+            chests: Vec::new(),
+            spare: HashMap::new(),
+            retired: Vec::new(),
+            chest_model: game.prototype_model(CHEST_PROTOTYPE).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
+            chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
             aim: grounded(start_pos) + forward * 300.0,
+            look_from: grounded(start_pos),
+            look_dir: forward,
+            seen: None,
+            seen_for: 0.0,
+            locked: None,
             firing: false,
             tracers: Vec::new(),
             trail: VecDeque::new(),
@@ -475,6 +846,10 @@ impl Drive {
             enemy_shots: 0,
             enemy_hits: 0,
             hit_kinds: [0; 4],
+            crash_damage: 0.0,
+            water_damage: 0.0,
+            wave_count: 0,
+            game_over: false,
             camera_height: spec.camera_height,
             camera_max_dist: spec.camera_max_dist,
             orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
@@ -484,7 +859,529 @@ impl Drive {
         })
     }
 
+    fn unit(&self, who: Who) -> Option<&Unit> {
+        match who {
+            Who::Player => Some(&self.player),
+            Who::Other(i) => self.others.get(i),
+            Who::Turret(_) => None,
+        }
+    }
+
+    fn unit_mut(&mut self, who: Who) -> Option<&mut Unit> {
+        match who {
+            Who::Player => Some(&mut self.player),
+            Who::Other(i) => self.others.get_mut(i),
+            Who::Turret(_) => None,
+        }
+    }
+
+    /// Чья это часть корпуса: машина и номер части.
+    fn owner_of(&self, collider: physics::ColliderHandle) -> Option<(Who, usize)> {
+        if let Some(part) = self.player.car.part_of(collider) {
+            return Some((Who::Player, part));
+        }
+        self.others.iter().enumerate().find_map(|(i, u)| Some((Who::Other(i), u.car.part_of(collider)?)))
+    }
+
+    fn belong(&self, who: Who, level: &Level) -> i32 {
+        match who {
+            Who::Turret(t) => level.targets[t].belong,
+            _ => self.unit(who).map_or(-1, |u| u.belong),
+        }
+    }
+
+    fn alive(&self, who: Who) -> bool {
+        match who {
+            Who::Turret(t) => self.target_health[t] > 0.0,
+            _ => self.unit(who).is_some_and(|u| !u.dead),
+        }
+    }
+
+    /// Середина цели в мире.
+    fn center(&self, who: Who, level: &Level) -> Vec3 {
+        match who {
+            Who::Turret(t) => level.targets[t].pos + Vec3::Y,
+            _ => self.unit(who).map_or(Vec3::ZERO, |u| self.physics.car_transform(&u.car).transform_point3(Vec3::Y * u.size.y * 0.5)),
+        }
+    }
+
+    /// Живые враги не дальше `radius`, ближние первыми (`GetEnemiesInNeighborhood`): машины и турели.
+    fn enemies_near(&self, of: Who, radius: f32, game: &Game, level: &Level) -> Vec<Who> {
+        let (mine, from) = (self.belong(of, level), self.center(of, level));
+        let all = std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).chain(self.turrets.iter().map(|t| Who::Turret(t.target)));
+        let mut found: Vec<(f32, Who)> = all
+            .filter(|&w| w != of && self.alive(w) && game.tolerance(mine, self.belong(w, level)) <= game::ENEMY)
+            .map(|w| (self.center(w, level).distance(from), w))
+            .filter(|(d, _)| *d < radius)
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// Путь снаряда стрелка `who`: его собственный корпус и расстановки не в счёт.
+    fn ray(&self, who: Who, from: Vec3, dir: Vec3, max: f32) -> Option<(f32, physics::Hit)> {
+        match who {
+            Who::Turret(t) => {
+                let own = self.turrets.iter().find(|x| x.target == t).map_or(&[][..], |x| &x.own[..]);
+                self.physics.bullet_ray(None, own, from, dir, max)
+            }
+            _ => self.physics.bullet_ray(self.unit(who).map(|u| &u.car), &[], from, dir, max),
+        }
+    }
+
+    /// Урон машине (`Vehicle::InflictDamage`): по своим и союзникам он не идёт, если удар не
+    /// «бьёт всех» (`friends`); по игроку снаряды и волны бьют с коэффициентом сложности, таран
+    /// игрока по чужим — со своим.
+    fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool) -> f32 {
+        if let (false, Some(a)) = (friends, attacker) {
+            if game.tolerance(self.belong(a, level), self.belong(victim, level)) >= game::ALLY {
+                return 0.0;
+            }
+        }
+        let coeff = match (victim, agent) {
+            (Who::Player, Agent::Shell | Agent::Wave) => game.difficulty.enemy_weapon_coeff,
+            (Who::Other(_), Agent::Ram) if attacker == Some(Who::Player) => game.config_f32("ai_enemies_ramming_damage_coeff", 1.0),
+            _ => 1.0,
+        };
+        let Some(unit) = self.unit_mut(victim) else { return 0.0 };
+        let before = unit.health;
+        let died = unit.inflict(part, raw, kind, coeff);
+        let lost = before - unit.health;
+        if died {
+            self.kill_unit(game, victim);
+        }
+        lost
+    }
+
+    /// Гибель машины: взрывная волна, ящик с уцелевшими орудиями, разлёт частей.
+    fn kill_unit(&mut self, game: &Game, victim: Who) {
+        let mut seed = self.seed;
+        let (physics, unit) = match victim {
+            Who::Player => (&mut self.physics, &mut self.player),
+            Who::Other(i) => (&mut self.physics, &mut self.others[i]),
+            Who::Turret(_) => return,
+        };
+        let chassis = physics.car_transform(&unit.car);
+        if let Some(blast) = unit.blast {
+            self.waves.push(Wave { at: chassis.w_axis.truncate(), blast, attacker: None });
+        }
+        // `_DropChests`: каждое орудие из энциклопедии с шансом попадает в ящик, потрёпанное до
+        // 20–50% прочности; ящик вылетает позади остова. Груза у машин пока нет.
+        if game.death.drop_chests {
+            let mut guns = Vec::new();
+            for i in 0..unit.parts.len() {
+                if unit.parts[i].droppable && unit.parts[i].attached() && game.death.drop_gun_probability > uniform(&mut seed) * 0.99 {
+                    guns.push((unit.parts[i].prototype.clone(), (uniform(&mut seed) * 0.3 + 0.2) * unit.parts[i].max_durability));
+                    unit.shed(physics, i, None, chassis, &mut seed);
+                }
+            }
+            if !guns.is_empty() {
+                let back = chassis.transform_vector3(Vec3::Z) * (unit.size.z * 0.6 + 1.0);
+                let at = Mat4::from_translation(chassis.w_axis.truncate() - back + Vec3::Y);
+                let velocity = deviate(Vec3::Y, PI * 0.5, &mut seed) * (uniform(&mut seed) * 5.0 + 2.0);
+                let body = physics.spawn_debris(at, Vec3::splat(0.6), velocity, Vec3::ZERO, 15.0);
+                self.chests.push(Chest { body, handle: None, life: self.chest_life, guns });
+            }
+        }
+        unit.die(game, physics, &mut seed);
+        self.seed = seed;
+        match victim {
+            Who::Player => {
+                self.game_over = true;
+                println!("машина игрока уничтожена");
+            }
+            _ => self.destroyed[1] += 1,
+        }
+    }
+
+    /// Урон турели (`StaticAutoGun::InflictDamage`): весь идёт в здоровье.
+    fn hurt_turret(&mut self, game: &Game, level: &Level, target: usize, raw: f32, attacker: Option<Who>, friends: bool) {
+        if let (false, Some(a)) = (friends, attacker) {
+            if game.tolerance(self.belong(a, level), level.targets[target].belong) >= game::ALLY {
+                return;
+            }
+        }
+        let health = &mut self.target_health[target];
+        if *health > 0.0 {
+            *health -= raw;
+            if *health <= 0.0 {
+                self.kills.push(Kill::Turret(target));
+            }
+        }
+    }
+
+    /// Снаряд во что-то попал (`ProcessShellAndBody`): волна орудия и волна снаряда в точке
+    /// попадания, прямой урон — чужим (другой группировки) машинам и турелям.
+    fn shell_hit(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, hit: physics::Hit) {
+        for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
+            self.waves.push(Wave { at, blast, attacker: Some(shot.who) });
+        }
+        if shot.who == Who::Player {
+            self.hits += 1;
+            self.hit_kinds[match hit {
+                physics::Hit::World => 0,
+                physics::Hit::Placement(_) => 1,
+                physics::Hit::Breakable(_) => 2,
+                physics::Hit::Car(_) => 3,
+            }] += 1;
+        }
+        match hit {
+            physics::Hit::Placement(index) => {
+                if let Some(target) = level.placements[index].owner {
+                    if shot.who != Who::Turret(target) && level.targets[target].belong != shot.belong {
+                        self.hurt_turret(game, level, target, shot.damage, Some(shot.who), false);
+                    }
+                }
+            }
+            // Разрушаемый объект снаряд уничтожает; остальным не вредит.
+            physics::Hit::Breakable(index) => {
+                if level.placements[index].breakable.is_some_and(|b| b.destroyable) {
+                    self.physics.remove_breakable(index);
+                    self.kills.push(Kill::Breakable(index));
+                }
+            }
+            physics::Hit::Car(collider) => {
+                let Some((victim, part)) = self.owner_of(collider) else { return };
+                if victim == shot.who || self.belong(victim, level) == shot.belong {
+                    return;
+                }
+                if victim == Who::Player && matches!(shot.who, Who::Turret(_)) {
+                    self.enemy_hits += 1;
+                }
+                self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false);
+            }
+            physics::Hit::World => {}
+        }
+    }
+
+    /// Взрывная волна (`BlastWave::CollideBlastWaveAndPhysicObj`): каждой задетой части машины —
+    /// урон и толчок, ослабленные расстоянием и поделённые на число частей; ломаемые объекты
+    /// сносит, если толчок сильнее их порога. Бьёт и своих.
+    fn blast(&mut self, game: &Game, level: &Level, wave: Wave) {
+        self.wave_count += 1;
+        let Wave { at, blast, attacker } = wave;
+        for hit in self.physics.sphere_hits(at, blast.radius) {
+            match hit {
+                physics::Hit::Car(collider) => {
+                    let Some((victim, part)) = self.owner_of(collider) else { continue };
+                    let Some(unit) = self.unit(victim) else { continue };
+                    let center = unit.part_matrix(part, self.physics.car_transform(&unit.car)).w_axis.truncate();
+                    let (dist, parts) = (center.distance(at), unit.real_parts as f32);
+                    let push = ((center - at).normalize_or_zero() + Vec3::Y * 0.1).normalize_or(Vec3::Y) * blast.force_at(dist) / parts;
+                    let body = unit.car.body();
+                    self.physics.push_car(body, push);
+                    self.hurt_unit(game, level, victim, part, blast.damage_at(dist) / parts, BLAST, attacker, Agent::Wave, true);
+                }
+                physics::Hit::Breakable(index) => {
+                    let Some(threshold) = self.physics.breakable_threshold(index) else { continue };
+                    let force = blast.force_at(level.placements[index].pos.distance(at));
+                    if threshold < 0.0 || force <= game.config_f32("ai_bo_activate_coeff", 0.01) * threshold {
+                        continue;
+                    }
+                    self.physics.remove_breakable(index);
+                    let destroyable = level.placements[index].breakable.is_some_and(|b| b.destroyable);
+                    self.kills.push(if destroyable { Kill::Breakable(index) } else { Kill::Vanish(index) });
+                }
+                physics::Hit::Placement(index) => {
+                    let Some(target) = level.placements[index].owner else { continue };
+                    let parts = level.placements.iter().filter(|p| p.owner == Some(target)).count().max(1) as f32;
+                    let dist = level.placements[index].pos.distance(at);
+                    self.hurt_turret(game, level, target, blast.damage_at(dist) / parts, attacker, true);
+                }
+                physics::Hit::World => {}
+            }
+        }
+    }
+
+    /// Орудия стрелка `who`: доворот к `aim`, перезарядка и, если `firing`, выстрелы.
+    fn work_guns(&mut self, game: &Game, level: &Level, who: Who, owner: Mat4, aim: Option<Vec3>, firing: bool) {
+        let count = match who {
+            Who::Turret(_) => 1,
+            _ => self.unit(who).map_or(0, |u| u.guns.len()),
+        };
+        let belong = self.belong(who, level);
+        for index in 0..count {
+            // Прочность орудия на нуле — оно молчит (`IsDurabilityEnoughForFiring`).
+            let durable = self.unit(who).is_none_or(|u| {
+                let p = &u.parts[u.guns[index].base];
+                p.attached() && (p.max_durability <= 0.0 || p.durability > 0.0)
+            });
+            let action_dist = self.gun(who, index).spec.action_dist;
+            let kind = self.gun(who, index).spec.kind;
+            // Залповая установка и молния сами ищут врагов вокруг.
+            let enemies = match kind {
+                GunKind::Rocket { volley: true } | GunKind::Thunderbolt if firing || self.gun(who, index).volley > 0 => self.enemies_near(who, action_dist, game, level),
+                _ => Vec::new(),
+            };
+            let locked = if who == Who::Player { self.locked } else { Some(Who::Player).filter(|_| matches!(who, Who::Turret(_))) };
+            let gun = self.gun_mut(who, index);
+            gun.step();
+            if let Some(point) = aim {
+                gun.aim_at(owner, point);
+            }
+            let mut trigger = firing;
+            match kind {
+                GunKind::Idle => trigger = false,
+                GunKind::Rocket { volley: true } => {
+                    // Залп: по ракете на дуло, пока хватает обоймы; без врагов рядом не начинается.
+                    if gun.volley == 0 && firing && !enemies.is_empty() {
+                        gun.volley = gun.shells.min(gun.spec.muzzles.len() as u32);
+                    }
+                    trigger = gun.volley > 0 && !enemies.is_empty();
+                    if enemies.is_empty() {
+                        gun.volley = 0;
+                    }
+                }
+                GunKind::Thunderbolt => trigger = firing && !enemies.is_empty(),
+                _ => {}
+            }
+            if !(trigger && gun.can_fire(durable)) {
+                continue;
+            }
+            let Some((from, dir)) = gun.fire(owner) else { continue };
+            gun.volley = gun.volley.saturating_sub(1);
+            gun.tracer += 1;
+            let traced = gun.tracer >= gun.spec.tracer_range;
+            if traced {
+                gun.tracer = 0;
+            }
+            let spec = gun.spec.clone();
+            let salvo_index = gun.volley as usize;
+            let shot = Shot { who, belong, damage: spec.damage, kind: spec.damage_type, gun_blast: spec.blast, shell_blast: spec.shell.blast };
+            match who {
+                Who::Player => self.shots += 1,
+                Who::Turret(_) => self.enemy_shots += 1,
+                _ => {}
+            }
+            // Отдача (`Gun::DoRecoil`): сила против выстрела и чуть вниз, в месте орудия.
+            if let (true, Some(body)) = (spec.recoil > 0.0, self.unit(who).map(|u| u.car.body())) {
+                let force = -dir * spec.recoil - Vec3::Y * spec.recoil * 0.3;
+                self.physics.force_car_at(body, force, spec.mount.w_axis.truncate());
+            }
+            let owner_velocity = self.unit(who).map_or(Vec3::ZERO, |u| self.physics.car_velocity(&u.car));
+            let flying = |flight: Flight, speed: f32, fly_time: f32| Projectile {
+                shot,
+                flight,
+                pos: from,
+                dir,
+                speed,
+                max_speed: spec.shell.velocity,
+                acceleration: spec.shell.acceleration,
+                age: 0.0,
+                fly_time,
+                model: spec.shell.model.clone(),
+                handle: None,
+            };
+            match kind {
+                GunKind::Bullet => {
+                    for _ in 0..spec.pellets {
+                        let way = deviate(dir, spec.grouping_angle, &mut self.seed);
+                        let hit = self.ray(who, from, way, spec.firing_range);
+                        if traced {
+                            self.tracers.push((from, from + way * hit.map_or(spec.firing_range, |h| h.0), TRACER_LIFE));
+                        }
+                        if let Some((distance, what)) = hit {
+                            self.shell_hit(game, level, shot, from + way * distance, what);
+                        }
+                    }
+                }
+                GunKind::Rocket { volley } => {
+                    let target = if volley { enemies.get(salvo_index % enemies.len().max(1)).copied() } else { locked };
+                    let drift = owner_velocity;
+                    self.projectiles.push(flying(Flight::Rocket { target, radius: spec.shell.turning_radius, launch_dir: dir, circles: 0, angle_limit: spec.angle_limit, drift }, 0.0, spec.shell.fly_time));
+                }
+                GunKind::Mortar => self.projectiles.push(flying(Flight::Mortar { from, velocity: dir * spec.initial_velocity }, spec.initial_velocity, spec.shell.fly_time)),
+                // Сгусток стартует со скоростью машины и разгоняется сам.
+                GunKind::Plasma => self.projectiles.push(flying(Flight::Plasma, owner_velocity.length(), spec.shell.fly_time)),
+                GunKind::Thunderbolt => {
+                    // Молния бьёт по всем врагам с той стороны машины, где стоит орудие.
+                    let side = owner.transform_vector3(Vec3::X);
+                    let muzzle_side = (from - owner.w_axis.truncate()).dot(side);
+                    for enemy in enemies {
+                        let at = self.center(enemy, level);
+                        if (at - owner.w_axis.truncate()).dot(side) * muzzle_side <= 0.0 {
+                            continue;
+                        }
+                        self.tracers.push((from, at, TRACER_LIFE * 4.0));
+                        match enemy {
+                            Who::Turret(t) => self.hurt_turret(game, level, t, spec.shell.damage, Some(who), false),
+                            _ => {
+                                self.hurt_unit(game, level, enemy, 0, spec.shell.damage, ENERGY, Some(who), Agent::Shell, false);
+                            }
+                        }
+                    }
+                }
+                GunKind::Idle => {}
+            }
+        }
+    }
+
+    fn gun(&self, who: Who, index: usize) -> &Gun {
+        match who {
+            Who::Player => &self.player.guns[index],
+            Who::Other(i) => &self.others[i].guns[index],
+            Who::Turret(t) => &self.turrets.iter().find(|x| x.target == t).expect("турель").gun,
+        }
+    }
+
+    fn gun_mut(&mut self, who: Who, index: usize) -> &mut Gun {
+        match who {
+            Who::Player => &mut self.player.guns[index],
+            Who::Other(i) => &mut self.others[i].guns[index],
+            Who::Turret(t) => &mut self.turrets.iter_mut().find(|x| x.target == t).expect("турель").gun,
+        }
+    }
+
+    /// Полёт снарядов: ракеты, мины, плазма. Путь за шаг проверяется лучом — снаряд не
+    /// проскочит сквозь тонкую преграду.
+    fn fly(&mut self, game: &Game, level: &Level) {
+        let dt = physics::STEP;
+        let mut flying = std::mem::take(&mut self.projectiles);
+        flying.retain_mut(|p| {
+            p.age += dt;
+            let mut next = p.pos;
+            let mut burnt_out = false;
+            match &mut p.flight {
+                Flight::Rocket { target, radius, launch_dir, circles, angle_limit, drift } => {
+                    if p.age >= p.fly_time {
+                        burnt_out = true;
+                    } else {
+                        p.speed = (p.speed + p.acceleration * dt).min(p.max_speed);
+                        // Скорость носителя гаснет после первой секунды полёта.
+                        if p.age > 1.0 {
+                            let left = (drift.length() - dt * 20.0).max(0.0);
+                            *drift = drift.normalize_or_zero() * left;
+                        }
+                        let before = p.dir;
+                        if let Some(who) = *target {
+                            let alive = self.alive(who);
+                            let to = self.center(who, level) - p.pos;
+                            if !alive {
+                                *target = None;
+                            } else if to.length_squared() > 0.01 {
+                                let to = to.normalize();
+                                let angle = p.dir.dot(to).clamp(-0.999_999, 0.999_999).acos();
+                                if angle > 0.02 && p.speed > 0.000_001 {
+                                    // Разворот по окружности наименьшего радиуса, сколько успевает за шаг.
+                                    let axis = p.dir.cross(to).try_normalize().unwrap_or(p.dir.any_orthonormal_vector());
+                                    p.dir = (Quat::from_axis_angle(axis, angle.min(p.speed / *radius * dt)) * p.dir).normalize();
+                                }
+                            }
+                        }
+                        next = p.pos + p.dir * p.speed * dt + *drift * dt;
+                        // Цель брошена, если ракета развернулась от пуска больше чем на ~143° (когда
+                        // угол ограничен) или сделала два круга.
+                        let (new, old) = (launch_dir.dot(p.dir), launch_dir.dot(before));
+                        if new < -0.8 && old >= -0.8 {
+                            *circles += 1;
+                        }
+                        if (*angle_limit && new < -0.8) || *circles >= 2 {
+                            *target = None;
+                        }
+                    }
+                }
+                Flight::Falling { velocity } => {
+                    velocity.y -= GRAVITY * dt;
+                    next = p.pos + *velocity * dt;
+                    p.dir = velocity.normalize_or(p.dir);
+                    if p.age > p.fly_time + SHELL_LIFE {
+                        self.retire(p);
+                        return false;
+                    }
+                }
+                Flight::Mortar { from, velocity } => {
+                    if p.age >= p.fly_time {
+                        self.retire(p);
+                        return false;
+                    }
+                    next = *from + Vec3::new(velocity.x * p.age, (velocity.y - p.age * GRAVITY * 0.5) * p.age, velocity.z * p.age);
+                    p.dir = (next - p.pos).normalize_or(p.dir);
+                }
+                Flight::Plasma => {
+                    if p.age >= p.fly_time {
+                        self.retire(p);
+                        return false;
+                    }
+                    p.speed = (p.speed + p.acceleration * dt).min(p.max_speed);
+                    next = p.pos + p.dir * p.speed * dt;
+                }
+            }
+            if burnt_out {
+                // Топливо кончилось: дальше ракета летит как брошенное тело.
+                p.flight = Flight::Falling { velocity: p.dir * p.speed };
+                return true;
+            }
+            let step = next - p.pos;
+            let length = step.length();
+            if length > 0.0001 {
+                if let Some((distance, what)) = self.ray(p.shot.who, p.pos, step / length, length) {
+                    let at = p.pos + step / length * distance;
+                    self.shell_hit(game, level, p.shot, at, what);
+                    self.retire(p);
+                    return false;
+                }
+            }
+            p.pos = next;
+            // В воде снаряд гаснет (`CollideShellAndWater`).
+            let water = level.water.level_at(p.pos.x, p.pos.z);
+            if water > 0.0 && p.pos.y < water {
+                self.retire(p);
+                return false;
+            }
+            true
+        });
+        flying.append(&mut self.projectiles);
+        self.projectiles = flying;
+    }
+
+    /// Снаряд отлетал: его модель освобождается для следующего.
+    fn retire(&mut self, p: &mut Projectile) {
+        if let (Some(model), Some(handle)) = (p.model.take(), p.handle.take()) {
+            self.retired.push((model, handle));
+        }
+    }
+
+    /// Захват цели ракетами (`Vehicle::_UpdateLockedObj`): враг, которого держат на прицеле
+    /// `LockTimeout` секунд, захвачен, пока не уйдёт далеко от прицела или не погибнет.
+    fn update_lock(&mut self, game: &Game, level: &Level) {
+        if !self.player.guns.iter().any(|g| matches!(g.spec.kind, GunKind::Rocket { .. })) || self.player.dead {
+            (self.seen, self.seen_for, self.locked) = (None, 0.0, None);
+            return;
+        }
+        let seen = match self.physics.bullet_ray(Some(&self.player.car), &[], self.look_from, self.look_dir, AIM_REACH).map(|h| h.1) {
+            Some(physics::Hit::Car(c)) => self.owner_of(c).map(|o| o.0),
+            Some(physics::Hit::Placement(p)) => level.placements[p].owner.map(Who::Turret),
+            _ => None,
+        }
+        .filter(|&w| self.alive(w));
+        match seen {
+            Some(who) if Some(who) != self.locked => {
+                if self.seen != seen {
+                    (self.seen, self.seen_for) = (seen, 0.0);
+                }
+                if self.seen_for >= game.death.lock_timeout {
+                    (self.locked, self.seen, self.seen_for) = (seen, None, 0.0);
+                    println!("ракеты захватили цель: {who:?}");
+                } else {
+                    self.seen_for += physics::STEP;
+                }
+            }
+            _ => (self.seen, self.seen_for) = (None, 0.0),
+        }
+        if let Some(who) = self.locked {
+            let to = (self.center(who, level) - self.look_from).normalize_or(self.look_dir);
+            if !self.alive(who) || to.dot(self.look_dir) < UNLOCK_ANGLE.cos() {
+                self.locked = None;
+            }
+        }
+    }
+
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
+        // Волны, поднятые на прошлом шаге.
+        for wave in std::mem::take(&mut self.waves) {
+            self.blast(game, level, wave);
+        }
+
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut self.player.car, input, &mut parked);
         self.tracers.retain_mut(|t| {
@@ -498,61 +1395,13 @@ impl Drive {
             self.trail.pop_front();
         }
 
+        self.crash(game, level);
+        self.water(game, level);
+        self.update_lock(game, level);
+
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
-        for i in 0..self.player.guns.len() {
-            let alive = !self.player.dead;
-            let gun = &mut self.player.guns[i];
-            if alive {
-                gun.aim_at(chassis, self.aim);
-            }
-            let Some((from, dir)) = gun.shoot(self.firing && alive, chassis, &mut self.seed) else { continue };
-            let (range, damage) = (gun.range, gun.damage);
-            let hit = self.physics.bullet_ray(Some(&self.player.car), &[], from, dir, range);
-            self.shots += 1;
-            self.hits += hit.is_some() as u32;
-            self.tracers.push((from, from + dir * hit.map_or(range, |h| h.0), TRACER_LIFE));
-            if let Some((_, kind)) = hit {
-                self.hit_kinds[match kind {
-                    physics::Hit::World => 0,
-                    physics::Hit::Placement(_) => 1,
-                    physics::Hit::Breakable(_) => 2,
-                    physics::Hit::Car(_) => 3,
-                }] += 1;
-            }
-            match hit.map(|h| h.1) {
-                // Турель: весь урон идёт в здоровье (`StaticAutoGun::InflictDamage`); по своим и
-                // союзникам урон не проходит.
-                Some(physics::Hit::Placement(index)) => {
-                    if let Some(target) = level.placements[index].owner {
-                        let health = &mut self.target_health[target];
-                        if *health > 0.0 && game.tolerance(self.player.belong, level.targets[target].belong) < game::ALLY {
-                            *health -= damage;
-                            if *health <= 0.0 {
-                                self.kills.push(Kill::Turret(target));
-                            }
-                        }
-                    }
-                }
-                // Разрушаемый объект снаряд уничтожает; остальным пуля не вредит.
-                Some(physics::Hit::Breakable(index)) => {
-                    if level.placements[index].breakable.is_some_and(|b| b.destroyable) {
-                        self.physics.remove_breakable(index);
-                        self.kills.push(Kill::Breakable(index));
-                    }
-                }
-                Some(physics::Hit::Car(collider)) => {
-                    let belong = self.player.belong;
-                    let struck = self.others.iter_mut().find_map(|u| Some((u.car.part_of(collider)?, u)));
-                    if let Some((part, unit)) = struck {
-                        if game.tolerance(belong, unit.belong) < game::ALLY && unit.hit(part, damage, 1.0) {
-                            unit.die(game, &mut self.physics, &mut self.seed);
-                            self.destroyed[1] += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        let alive = !self.player.dead;
+        self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive);
 
         // Турели (`StaticAutoGun::Update`): раз в 1–1,5 с высматривают врага в радиусе обзора,
         // между проверками целятся туда, где он был `EnemyShootingDelay` секунд назад, и
@@ -561,7 +1410,8 @@ impl Drive {
         let seen_at = self.trail[self.trail.len().saturating_sub(1 + delayed)];
         for i in 0..self.turrets.len() {
             let turret = &mut self.turrets[i];
-            if self.target_health[turret.target] <= 0.0 {
+            let target = turret.target;
+            if self.target_health[target] <= 0.0 {
                 continue;
             }
             turret.timer -= physics::STEP;
@@ -570,37 +1420,84 @@ impl Drive {
                 let near = player_at.distance(turret.world.w_axis.truncate()) <= turret.look_radius;
                 turret.enemy = near && !self.player.dead && game.tolerance(self.player.belong, turret.belong) <= game::ENEMY;
             }
-            let mut fire = false;
-            if turret.enemy {
-                let muzzle = turret.gun.barrel(turret.world).transform_point3(turret.gun.fire_at);
+            let (world, range, enemy) = (turret.world, turret.gun.spec.firing_range, turret.enemy);
+            let mut clear = false;
+            if enemy {
+                let muzzle = turret.gun.fire_point(world);
                 let to = seen_at - muzzle;
                 let distance = to.length();
                 // Точка достижима: в пределах дальности, и на пути ничего, кроме самой цели.
-                let clear = match self.physics.bullet_ray(None, &turret.own, muzzle, to / distance.max(0.001), distance) {
-                    None => true,
-                    Some((_, physics::Hit::Car(c))) => self.player.car.part_of(c).is_some(),
-                    Some(_) => false,
-                };
-                if distance <= turret.gun.range && clear {
-                    turret.gun.aim_at(turret.world, seen_at);
-                    fire = true;
-                }
+                clear = distance <= range
+                    && match self.physics.bullet_ray(None, &turret.own, muzzle, to / distance.max(0.001), distance) {
+                        None => true,
+                        Some((_, physics::Hit::Car(c))) => self.player.car.part_of(c).is_some(),
+                        Some(_) => false,
+                    };
             }
-            let Some((from, dir)) = turret.gun.shoot(fire, turret.world, &mut self.seed) else { continue };
-            let (range, damage) = (turret.gun.range, turret.gun.damage);
-            let hit = self.physics.bullet_ray(None, &turret.own, from, dir, range);
-            self.tracers.push((from, from + dir * hit.map_or(range, |h| h.0), TRACER_LIFE));
-            self.enemy_shots += 1;
-            let Some((_, physics::Hit::Car(collider))) = hit else { continue };
-            let Some(part) = self.player.car.part_of(collider) else { continue };
-            if self.player.dead {
+            self.turrets[i].firing = clear;
+            self.work_guns(game, level, Who::Turret(target), world, clear.then_some(seen_at), clear);
+        }
+
+        self.fly(game, level);
+
+        // Остовы и обломки доживают своё; ящики исчезают.
+        let mut seed = self.seed;
+        for unit in std::iter::once(&mut self.player).chain(&mut self.others) {
+            unit.dead_step(game, &mut self.physics, &mut seed);
+        }
+        self.seed = seed;
+        for chest in &mut self.chests {
+            chest.life -= physics::STEP;
+            if chest.life <= 0.0 && chest.life + physics::STEP > 0.0 {
+                self.physics.remove_body(chest.body);
+            }
+        }
+    }
+
+    /// Урон от ударов (`CalcDamageToVehicles`): масса × коэффициент × квадрат скорости сближения
+    /// сверх порога; две машины делят удар через приведённую массу. Вид урона — взрыв.
+    fn crash(&mut self, game: &Game, level: &Level) {
+        let floor = game.config_f32("ai_min_hit_velocity", 40.0) / 3.6;
+        // В оригинале коэффициент растёт на коротких кадрах: удар приходится на один кадр.
+        let coeff = game.config_f32("ai_min_frame_time", 0.05) / physics::STEP * game.config_f32("ai_clash_coeff", 0.01);
+        for impact in std::mem::take(&mut self.physics.impacts) {
+            let over = (impact.speed - floor).max(0.0);
+            let Some((victim, part)) = self.owner_of(impact.collider).filter(|_| over > 0.0) else { continue };
+            let Some(mass) = self.unit(victim).map(|u| self.physics.car_mass(&u.car)) else { continue };
+            let shared = |other: f32| mass * other / (mass + other);
+            let (weight, attacker) = match impact.obstacle {
+                physics::Obstacle::Fixed => (mass, None),
+                physics::Obstacle::Car(c) => match self.owner_of(c) {
+                    Some((other, _)) => (shared(self.unit(other).map_or(mass, |u| self.physics.car_mass(&u.car))), Some(other)),
+                    None => (mass, None),
+                },
+                physics::Obstacle::Loose(other, halved) => (shared(other) * if halved { 0.5 } else { 1.0 }, None),
+            };
+            let agent = if attacker.is_some() { Agent::Ram } else { Agent::World };
+            let lost = self.hurt_unit(game, level, victim, part, weight * coeff * over * over, BLAST, attacker, agent, false);
+            if victim == Who::Player {
+                self.crash_damage += lost;
+            }
+        }
+    }
+
+    /// Вода (`CollideVehicleAndWater`, `_TakeWaterIntoAccount`): тормозит машину, а ушедшую под
+    /// воду целиком топит — пятая часть здоровья шасси в секунду.
+    fn water(&mut self, game: &Game, level: &Level) {
+        for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
+            let Some(unit) = self.unit(who).filter(|u| !u.dead) else { continue };
+            let at = self.physics.car_transform(&unit.car).w_axis.truncate();
+            let surface = level.water.level_at(at.x, at.z);
+            if surface <= at.y {
                 continue;
             }
-            self.enemy_hits += 1;
-            // По игроку оружие врагов бьёт с коэффициентом сложности.
-            if self.player.hit(part, damage, game.difficulty.enemy_weapon_coeff) {
-                self.player.die(game, &mut self.physics, &mut self.seed);
-                println!("машина игрока уничтожена");
+            let (size, drowning, body) = (unit.size, unit.max_health * physics::STEP * 0.2, unit.car.body());
+            self.physics.drag_car(body, size.x * size.y);
+            if surface > at.y + size.y {
+                let lost = self.hurt_unit(game, level, who, 0, drowning, WATER, None, Agent::World, false);
+                if who == Who::Player {
+                    self.water_damage += lost;
+                }
             }
         }
     }
@@ -626,6 +1523,11 @@ impl Drive {
                     let p = &level.placements[index];
                     p.wreck.as_ref().map(|m| (m, Mat4::from_rotation_translation(p.rot, p.pos)))
                 }
+                Kill::Vanish(index) => {
+                    self.destroyed[2] += 1;
+                    renderer.set_placement(index, hidden);
+                    None
+                }
             };
             if let Some((model, at)) = wreck {
                 if let Some(handle) = renderer.add_dynamic(game, model) {
@@ -637,6 +1539,35 @@ impl Drive {
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer);
         }
+        // Снаряды: модель носом по полёту.
+        for (model, handle) in self.retired.drain(..) {
+            renderer.set_dynamic(handle, hidden);
+            self.spare.entry(model).or_default().push(handle);
+        }
+        for p in &mut self.projectiles {
+            let Some(model) = &p.model else { continue };
+            if p.handle.is_none() {
+                p.handle = self.spare.get_mut(model).and_then(Vec::pop).or_else(|| renderer.add_dynamic(game, model));
+            }
+            if let Some(handle) = p.handle {
+                renderer.set_dynamic(handle, Mat4::from_rotation_translation(Quat::from_rotation_arc(Vec3::Z, p.dir), p.pos));
+            }
+        }
+        for chest in &mut self.chests {
+            if chest.life <= 0.0 {
+                if let Some(handle) = chest.handle.take() {
+                    renderer.set_dynamic(handle, hidden);
+                }
+                continue;
+            }
+            if chest.handle.is_none() {
+                chest.handle = self.chest_model.as_ref().and_then(|m| renderer.add_dynamic(game, m));
+            }
+            if let Some(handle) = chest.handle {
+                renderer.set_dynamic(handle, self.physics.body_transform(chest.body));
+            }
+        }
+        self.chests.retain(|c| c.life > 0.0);
         renderer.set_tracers(self.tracers.iter().map(|t| (t.0, t.1)));
         for turret in self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0) {
             renderer.set_placement(turret.gun.base, turret.gun.base_matrix(turret.world));
@@ -645,6 +1576,11 @@ impl Drive {
         for (placement, transform) in self.physics.moving_breakables() {
             renderer.set_placement(placement, transform);
         }
+    }
+
+    /// Сколько снарядов сейчас в полёте.
+    pub fn flying(&self) -> usize {
+        self.projectiles.len()
     }
 
     pub fn turn_camera(&mut self, dx: f32, dy: f32) {
@@ -676,6 +1612,7 @@ impl Drive {
         // Прицел — то, во что упирается луч взгляда камеры; в небе — точка вдалеке.
         let reach = self.physics.ray_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
         self.aim = target - back * reach;
+        (self.look_from, self.look_dir) = (target, -back);
         (pos, target)
     }
 }

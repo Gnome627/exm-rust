@@ -19,6 +19,32 @@ pub struct Game {
     pub difficulty: Difficulty,
     /// `DeathProperties` из `globalproperties.xml`: как разлетается убитая машина.
     pub death: DeathProps,
+    /// Настройки движка из `data/config.cfg` (`ai_clash_coeff` и прочие).
+    config: HashMap<String, String>,
+}
+
+/// Взрывная волна (прототип класса `BlastWave`): радиус шара и сила толчка и урона в центре.
+#[derive(Clone, Copy)]
+pub struct Blast {
+    pub radius: f32,
+    pub force: f32,
+    pub damage: f32,
+}
+
+impl Blast {
+    /// Во сколько раз волна слабее на расстоянии `dist`: до десятой доли на краю радиуса.
+    fn damping(&self, dist: f32) -> f32 {
+        (dist / self.radius * -2.3).exp()
+    }
+
+    pub fn damage_at(&self, dist: f32) -> f32 {
+        self.damping(dist) * self.damage
+    }
+
+    /// Толчок спадает так же, но уже в центре он вдвое слабее записанного.
+    pub fn force_at(&self, dist: f32) -> f32 {
+        ((dist * -2.3 - self.radius * 0.69) / self.radius).exp() * self.force
+    }
 }
 
 impl Game {
@@ -76,7 +102,15 @@ impl Game {
         let relations = Relations::load(&root.join("data/gamedata/relationship.xml"));
         let difficulty = Difficulty::load(&root.join("data/gamedata/globalproperties.xml"), "MediumLevel");
         let death = DeathProps::load(&root.join("data/gamedata/globalproperties.xml"));
-        Ok(Self { root, models, prototypes, textures, relations, difficulty, death })
+        let mut config = HashMap::new();
+        if let Ok(bytes) = std::fs::read(root.join("data/config.cfg")) {
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if let Some((name, value)) = line.split_once('=') {
+                    config.insert(name.trim().to_ascii_lowercase(), value.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+        Ok(Self { root, models, prototypes, textures, relations, difficulty, death, config })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
@@ -135,6 +169,21 @@ impl Game {
         r.table.get(&(a, b)).copied().unwrap_or(r.default)
     }
 
+    /// Число из `config.cfg`; `default` — значение, зашитое в оригинал.
+    pub fn config_f32(&self, name: &str, default: f32) -> f32 {
+        self.config.get(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    /// Взрывная волна по имени прототипа.
+    pub fn blast(&self, prototype: &str) -> Option<Blast> {
+        self.prototype(prototype)?;
+        Some(Blast {
+            radius: self.prototype_f32(prototype, "Radius").filter(|r| *r > 0.0)?,
+            force: self.prototype_f32(prototype, "WaveForceIntensity").unwrap_or(0.0),
+            damage: self.prototype_f32(prototype, "WaveDamageIntensity").unwrap_or(0.0),
+        })
+    }
+
     pub fn prototype_model(&self, prototype: &str) -> Option<&str> {
         self.prototype_attr(prototype, "ModelFile").filter(|m| !m.is_empty())
     }
@@ -187,11 +236,38 @@ pub struct DeathProps {
     /// Средняя скорость отлетающей части и отлетающего колеса, м/с.
     pub flow_part_velocity: f32,
     pub flow_wheel_velocity: f32,
+    /// Гибель от энергии: раз в столько секунд у остова отгорают части; шанс у части — один из
+    /// `energy_part_chance` × число частей, у колеса — из `energy_wheel_chance` × число колёс.
+    pub energy_blow_delta: f32,
+    pub energy_part_chance: f32,
+    pub energy_wheel_chance: f32,
+    /// Из убитой машины выпадает ящик; шанс каждого орудия попасть в него.
+    pub drop_chests: bool,
+    pub drop_gun_probability: f32,
+    /// Наибольший разброс пуль (половина угла конуса), радианы.
+    pub max_grouping_angle: f32,
+    /// Сколько секунд держать врага на прицеле, чтобы ракеты его захватили.
+    pub lock_timeout: f32,
 }
 
 impl DeathProps {
     fn load(path: &Path) -> Self {
-        let mut d = DeathProps { throw_coeff: 3.0, flow_part_velocity: 6.0, flow_wheel_velocity: 4.0 };
+        let mut d = DeathProps {
+            throw_coeff: 3.0,
+            flow_part_velocity: 6.0,
+            flow_wheel_velocity: 4.0,
+            energy_blow_delta: 1.2,
+            energy_part_chance: 5.0,
+            energy_wheel_chance: 2.0,
+            drop_chests: true,
+            drop_gun_probability: 0.65,
+            max_grouping_angle: 2.5f32.to_radians(),
+            lock_timeout: 1.5,
+        };
+        // Нужное свойство лежит в одном из разделов файла — ищем по имени атрибута.
+        fn attr<'a>(el: &'a xml::Element, name: &str) -> Option<&'a str> {
+            el.attr(name).or_else(|| el.children.iter().find_map(|c| attr(c, name)))
+        }
         fn find<'a>(el: &'a xml::Element, name: &str) -> Option<&'a xml::Element> {
             if el.name == name {
                 return Some(el);
@@ -203,7 +279,15 @@ impl DeathProps {
                 d.throw_coeff = el.attr_f32("ThrowCoeff").unwrap_or(d.throw_coeff);
                 d.flow_part_velocity = el.attr_f32("FlowVpVelocity").unwrap_or(d.flow_part_velocity);
                 d.flow_wheel_velocity = el.attr_f32("FlowWheelVelocity").unwrap_or(d.flow_wheel_velocity);
+                d.energy_blow_delta = el.attr_f32("EnergyBlowDeltaTime").unwrap_or(d.energy_blow_delta);
+                d.energy_part_chance = el.attr_f32("EnergyVpBlowProbability").unwrap_or(d.energy_part_chance);
+                d.energy_wheel_chance = el.attr_f32("EnergyWheelBlowProbability").unwrap_or(d.energy_wheel_chance);
             }
+            let number = |name: &str| attr(&doc, name).and_then(|v| v.trim().parse::<f32>().ok());
+            d.drop_chests = attr(&doc, "VehiclesDropChests").map_or(d.drop_chests, |v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
+            d.drop_gun_probability = number("ProbabilityToDropGunsFromDeadVehicles").unwrap_or(d.drop_gun_probability);
+            d.max_grouping_angle = number("MaxGroupingAngle").map_or(d.max_grouping_angle, |full| full.to_radians() * 0.5);
+            d.lock_timeout = number("LockTimeout").unwrap_or(d.lock_timeout);
         }
         d
     }

@@ -7,7 +7,7 @@
 use crate::formats::gam;
 use crate::game::Game;
 use crate::level::{Level, Terrain, CELL};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::vehicle::VehicleSpec;
 use glam::{Mat4, Quat, Vec3};
 use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
@@ -51,6 +51,29 @@ struct BreakableBody {
     broken: bool,
     /// Уничтожен выстрелом: тела в мире больше нет.
     removed: bool,
+    /// Масса в единицах оригинала и разрушаем ли объект — для урона машине от удара о него.
+    mass: f32,
+    destroyable: bool,
+}
+
+/// Обо что ударился корпус машины.
+#[derive(Clone, Copy)]
+pub enum Obstacle {
+    /// Рельеф, дорога, постройка, устоявший ломаемый объект: весь удар достаётся машине.
+    Fixed,
+    /// Другая машина: её коллайдер.
+    Car(ColliderHandle),
+    /// Свободное тело (обломок, сорванный объект): его масса в единицах оригинала; у
+    /// разрушаемого объекта удар вдвое слабее.
+    Loose(f32, bool),
+}
+
+/// Новое касание корпуса на этом шаге: чем, обо что и с какой скоростью сближения по нормали.
+#[derive(Clone, Copy)]
+pub struct Impact {
+    pub collider: ColliderHandle,
+    pub obstacle: Obstacle,
+    pub speed: f32,
 }
 
 /// Во что попала пуля.
@@ -96,6 +119,10 @@ pub struct Physics {
     breakable_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
     solid_colliders: HashMap<ColliderHandle, usize>,
+    /// Пары, которые касались на прошлом шаге: удар считается один раз, в момент касания.
+    touching: HashSet<(ColliderHandle, ColliderHandle)>,
+    /// Удары корпусов машин за последний шаг.
+    pub impacts: Vec<Impact>,
 }
 
 pub struct Car {
@@ -116,6 +143,10 @@ pub struct Car {
 }
 
 impl Car {
+    pub fn body(&self) -> RigidBodyHandle {
+        self.body
+    }
+
     /// Часть машины, которой принадлежит коллайдер, если он её.
     pub fn part_of(&self, collider: ColliderHandle) -> Option<usize> {
         self.colliders.iter().find(|c| c.0 == collider).map(|c| c.1)
@@ -152,6 +183,8 @@ impl Physics {
             breakables: Vec::new(),
             breakable_colliders: HashMap::new(),
             solid_colliders: HashMap::new(),
+            touching: HashSet::new(),
+            impacts: Vec::new(),
         }
     }
 
@@ -205,7 +238,7 @@ impl Physics {
                 .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
             let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
             self.breakable_colliders.insert(handle, self.breakables.len());
-            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false, removed: false });
+            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable });
         }
 
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
@@ -288,6 +321,75 @@ impl Physics {
         }
     }
 
+    /// Корпус разнесло взрывом: остова нет, тело остаётся на месте пустым и неподвижным.
+    pub fn vanish_car(&mut self, car: &mut Car) {
+        car.dead = true;
+        for (handle, _) in car.colliders.drain(..) {
+            self.colliders.remove(handle, &mut self.islands, &mut self.bodies, true);
+        }
+        for w in car.controller.wheels_mut() {
+            w.max_suspension_force = 0.0;
+            w.friction_slip = 0.0;
+        }
+        self.bodies[car.body].set_body_type(RigidBodyType::Fixed, true);
+    }
+
+    /// Толчок машине в единицах оригинала (`AddImpulse`).
+    pub fn push_car(&mut self, body: RigidBodyHandle, impulse: Vec3) {
+        let i = impulse * MASS_SCALE;
+        if self.bodies[body].is_dynamic() {
+            self.bodies[body].apply_impulse(Vector3::new(i.x, i.y, i.z), true);
+        }
+    }
+
+    /// Сила в единицах оригинала, приложенная на один шаг в точке корпуса (`dBodyAddForceAtRelPos`).
+    pub fn force_car_at(&mut self, body: RigidBodyHandle, force: Vec3, at: Vec3) {
+        let body = &mut self.bodies[body];
+        if !body.is_dynamic() {
+            return;
+        }
+        let point = body.position() * Point3::new(at.x, at.y, at.z);
+        let i = force * (STEP * MASS_SCALE);
+        body.apply_impulse_at_point(Vector3::new(i.x, i.y, i.z), point, true);
+    }
+
+    /// Сопротивление воды: сила против скорости, в единицах оригинала.
+    pub fn drag_car(&mut self, body: RigidBodyHandle, coeff: f32) {
+        let body = &mut self.bodies[body];
+        if body.is_dynamic() {
+            let i = -*body.linvel() * (coeff * STEP * MASS_SCALE);
+            body.apply_impulse(i, true);
+        }
+    }
+
+    pub fn remove_body(&mut self, body: RigidBodyHandle) {
+        self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
+    }
+
+    /// Что задевает шар: машины, ломаемые объекты, части турелей. Рельеф и постройки не в счёт.
+    pub fn sphere_hits(&self, center: Vec3, radius: f32) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        let at = Isometry3::translation(center.x, center.y, center.z);
+        self.query.intersections_with_shape(&self.bodies, &self.colliders, &at, &Ball::new(radius), QueryFilter::default(), |collider| {
+            if let Some(&index) = self.breakable_colliders.get(&collider) {
+                if !self.breakables[index].removed {
+                    hits.push(Hit::Breakable(self.breakables[index].placement));
+                }
+            } else if let Some(&placement) = self.solid_colliders.get(&collider) {
+                hits.push(Hit::Placement(placement));
+            } else if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) {
+                hits.push(Hit::Car(collider));
+            }
+            true
+        });
+        hits
+    }
+
+    /// Порог ломаемого объекта (`CriticalHitEnergy`), если он ещё стоит в мире.
+    pub fn breakable_threshold(&self, placement: usize) -> Option<f32> {
+        self.breakables.iter().find(|b| b.placement == placement && !b.removed).map(|b| b.critical_energy)
+    }
+
     /// Часть оторвалась или взорвалась: её коробки на корпусе больше нет.
     pub fn detach_part(&mut self, car: &mut Car, part: usize) {
         for (handle, _) in car.colliders.iter().filter(|c| c.1 == part) {
@@ -362,6 +464,11 @@ impl Physics {
             colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
         }
 
+        for &(part, c, radius) in &spec.gun_balls {
+            let collider = ColliderBuilder::ball(radius).translation(Vector3::new(c.x, c.y, c.z)).density(0.0).sensor(true);
+            colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
+        }
+
         let mut controller = DynamicRayCastVehicleController::new(body);
         controller.index_up_axis = 1;
         controller.index_forward_axis = 2;
@@ -399,7 +506,66 @@ impl Physics {
         for other in parked.iter_mut() {
             self.control(other, Input { handbrake: true, ..Input::default() }, PARKED);
         }
+        // Скорости тел до шага: по ним считается сила удара.
+        let before: HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)> = std::iter::once(&*car)
+            .chain(parked.iter().map(|c| &**c))
+            .map(|c| {
+                let b = &self.bodies[c.body];
+                (c.body, (*b.linvel(), *b.angvel(), *b.center_of_mass()))
+            })
+            .collect();
         self.advance(car, velocity, spin);
+        self.collect_impacts(car, parked, &before);
+    }
+
+    /// Новые касания корпусов машин: скорость сближения по нормали берётся до шага.
+    fn collect_impacts(&mut self, car: &Car, parked: &[&mut Car], before: &HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)>) {
+        self.impacts.clear();
+        let mut touching = HashSet::new();
+        let point_velocity = |body: Option<RigidBodyHandle>, point: &Point3<f32>| {
+            body.and_then(|b| before.get(&b)).map_or(Vector3::zeros(), |(lin, ang, com)| lin + ang.cross(&(point - com)))
+        };
+        for c in std::iter::once(car).chain(parked.iter().map(|c| &**c)) {
+            for &(own, _) in &c.colliders {
+                for pair in self.narrow.contact_pairs_with(own) {
+                    if !pair.has_any_active_contact {
+                        continue;
+                    }
+                    let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
+                    let key = if own.into_raw_parts() < other.into_raw_parts() { (own, other) } else { (other, own) };
+                    if !touching.insert(key) || self.touching.contains(&key) {
+                        continue;
+                    }
+                    let Some(manifold) = pair.manifolds.iter().find(|m| !m.points.is_empty()) else { continue };
+                    let point = self.colliders[pair.collider1].position() * manifold.points[0].local_p1;
+                    let other_body = self.colliders.get(other).and_then(|c| c.parent());
+                    let closing = point_velocity(Some(c.body), &point) - point_velocity(other_body, &point);
+                    let speed = closing.dot(&manifold.data.normal).abs();
+                    let other_is_car = other_body.is_some_and(|b| before.contains_key(&b));
+                    let obstacle = if other_is_car {
+                        Obstacle::Car(other)
+                    } else if let Some(&index) = self.breakable_colliders.get(&other) {
+                        let b = &self.breakables[index];
+                        if b.broken { Obstacle::Loose(b.mass, b.destroyable) } else { Obstacle::Fixed }
+                    } else if let Some(body) = other_body.filter(|b| self.bodies[*b].is_dynamic()) {
+                        Obstacle::Loose(self.bodies[body].mass() / MASS_SCALE, false)
+                    } else {
+                        Obstacle::Fixed
+                    };
+                    self.impacts.push(Impact { collider: own, obstacle, speed });
+                    // Вторая машина получает свой удар от того же касания.
+                    if other_is_car {
+                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed });
+                    }
+                }
+            }
+        }
+        self.touching = touching;
+    }
+
+    /// Масса машины в единицах оригинала.
+    pub fn car_mass(&self, car: &Car) -> f32 {
+        car.game_mass
     }
 
     /// Руль, тяга и тормоз одной машины; её колёса ищут опору.

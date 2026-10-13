@@ -120,6 +120,9 @@ pub struct Model {
     pub groups: Vec<MeshGroup>,
     pub collision: Option<CollisionMesh>,
     pub geoms: Vec<Geom>,
+    /// Пределы поворота костей (чанк 128): номер кости, наименьшие и наибольшие углы по осям,
+    /// радианы. По ним оригинал ограничивает наведение орудий.
+    pub limits: Vec<(u32, [f32; 3], [f32; 3])>,
     pub bbox_min: [f32; 3],
     pub bbox_max: [f32; 3],
 }
@@ -226,7 +229,14 @@ impl Model {
             }
         }
 
-        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, bbox_min, bbox_max })
+        let mut limits = Vec::new();
+        if let Some(mut r) = file.chunk(128) {
+            for _ in 0..r.u32()? {
+                limits.push((r.u32()?, r.vec3()?, r.vec3()?));
+            }
+        }
+
+        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, limits, bbox_min, bbox_max })
     }
 
     /// Положение кости в осях модели: своя трансформация поверх цепочки родителей.
@@ -251,7 +261,13 @@ impl Model {
         Some(self.bone_matrix(index))
     }
 
-    /// Какие меши видны в конфигурации по умолчанию: у каждой группы её нулевой вариант.
+    /// Пределы поворота точки крепления; у кости без записи — полный оборот в обе стороны
+    /// (`DRAFT_BoneBounds` оригинала по умолчанию).
+    pub fn load_point_limits(&self, name: &str) -> ([f32; 3], [f32; 3]) {
+        let index = self.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name));
+        index.and_then(|i| self.limits.iter().find(|l| l.0 as usize == i)).map_or(([-std::f32::consts::TAU; 3], [std::f32::consts::TAU; 3]), |l| (l.1, l.2))
+    }
+
     /// Габариты того, что у модели видно по умолчанию. `bbox` из файла шире: он охватывает
     /// все варианты мешей сразу.
     pub fn visible_bounds(&self) -> Option<([f32; 3], [f32; 3])> {

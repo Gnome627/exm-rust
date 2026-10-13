@@ -46,6 +46,10 @@ exm [карта] [параметры]
   --throttle <-1..1>    газ для --drive (по умолчанию 1)
   --brake <с>           с этой секунды --drive газ меняется на обратный (тормоз)
   --fire                в --drive держать гашетку
+  --fire-from сек       с какой секунды держать гашетку (по умолчанию с первой)
+  --turn сек рыск тангаж  с этой секунды смотреть в другую сторону
+  --vehicle прототип    другая машина игрока (проверка: Ural01, Belaz01…)
+  --part гнездо прототип  поставить в гнездо другую часть, можно несколько раз
   --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
   --steer <-1..1>       руль для --drive (по умолчанию 0)
 
@@ -69,10 +73,14 @@ struct Args {
     look: Option<(f32, f32)>,
     fire: bool,
     steer: f32,
+    outfit: drive::Outfit,
+    /// С какой секунды держать гашетку и когда перевести взгляд: секунда, рыск, тангаж.
+    fire_from: f32,
+    turn: Option<(f32, f32, f32)>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0 };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), fire_from: 1.0, turn: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -95,6 +103,20 @@ fn parse_args() -> Result<Args> {
             "--throttle" => args.throttle = value("--throttle")?.parse().context("--throttle ждёт число")?,
             "--brake" => args.brake = Some(value("--brake")?.parse().context("--brake ждёт секунды")?),
             "--fire" => args.fire = true,
+            "--fire-from" => args.fire_from = value("--fire-from")?.parse().context("--fire-from ждёт секунды")?,
+            "--turn" => {
+                let mut v = [0.0f32; 3];
+                for c in &mut v {
+                    *c = value("--turn")?.parse().context("--turn ждёт секунду, рыск и тангаж")?;
+                }
+                args.turn = Some((v[0], v[1], v[2]));
+            }
+            "--vehicle" => args.outfit.vehicle = Some(value("--vehicle")?),
+            "--part" => {
+                let slot = value("--part")?;
+                let proto = value("--part")?;
+                args.outfit.parts.push((slot, proto));
+            }
             "--look" => {
                 let yaw = value("--look")?.parse().context("--look ждёт рыск и тангаж")?;
                 let pitch = value("--look")?.parse().context("--look ждёт рыск и тангаж")?;
@@ -163,6 +185,18 @@ fn print_info(level: &Level, renderer: Option<&Renderer>) {
     let (min, max) = t.heights.iter().fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
     println!("карта {}: {}x{} вершин, мир {} м, высоты {min:.1}..{max:.1}", level.name, t.n, t.n, t.world_size());
     println!("тайлов в палитре: {}, тайлов воды: {}", level.tiles.palette.len(), level.water.levels.iter().filter(|&&l| l != 0).count());
+    // Самое глубокое место — чтобы было куда заехать, проверяя воду.
+    let w = &level.water;
+    let deepest = (0..w.levels.len())
+        .filter(|&i| w.levels[i] != 0)
+        .map(|i| {
+            let (x, z) = (((i % w.side) as f32 + 0.5) * level::TILE, ((i / w.side) as f32 + 0.5) * level::TILE);
+            (w.level_at(x, z) - t.height(x, z), x, z)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((depth, x, z)) = deepest {
+        println!("самая глубокая вода: {depth:.1} м в точке {x:.0} {z:.0}");
+    }
     println!("лайтмап: {}", level.lightmap.as_ref().map(|p| p.display().to_string()).unwrap_or("нет".into()));
     println!("расставлено моделей: {}", level.placements.len());
     if let Some(r) = renderer {
@@ -224,7 +258,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
     });
     let mut camera = start_camera(args, level);
     if let Some(seconds) = args.drive {
-        match Drive::new(game, level, &mut renderer, args.car) {
+        match Drive::new(game, level, &mut renderer, args.car, &args.outfit) {
             Some(mut drive) => {
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
@@ -247,12 +281,17 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     if args.brake.is_some_and(|t| i as f32 * physics::STEP >= t) {
                         input.throttle = -args.throttle;
                     }
-                    if let Some((yaw, pitch)) = args.look {
+                    let now = i as f32 * physics::STEP;
+                    let look = match args.turn {
+                        Some((at, yaw, pitch)) if now >= at => Some((yaw, pitch)),
+                        _ => args.look,
+                    };
+                    if let Some((yaw, pitch)) = look {
                         drive.orbit_yaw = yaw;
                         drive.orbit_pitch = pitch;
                     }
                     drive.chase(physics::STEP, level);
-                    drive.firing = args.fire && i >= 60;
+                    drive.firing = args.fire && now >= args.fire_from;
                     // Первую секунду машина просто садится на подвеску.
                     drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
@@ -260,18 +299,31 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 }
                 println!("сбито объектов: {}", drive.physics.broken_count());
                 println!(
-                    "здоровье игрока {:.0}, прочность {:.1}; по нему стреляли {} раз, попали {}",
-                    drive.player.health.health, drive.player.health.durability, drive.enemy_shots, drive.enemy_hits
+                    "здоровье игрока {:.0} из {:.0}, прочность {:.1}; по нему стреляли {} раз, попали {}; от ударов потеряно {:.0}, от воды {:.0}",
+                    drive.player.health,
+                    drive.player.max_health,
+                    drive.player.durability().0,
+                    drive.enemy_shots,
+                    drive.enemy_hits,
+                    drive.crash_damage,
+                    drive.water_damage
                 );
+                if drive.game_over {
+                    println!("игра окончена: машина игрока уничтожена");
+                }
+                if drive.wave_count > 0 || !drive.chests.is_empty() {
+                    let guns: Vec<&str> = drive.chests.iter().flat_map(|c| c.guns.iter().map(|g| g.0.as_str())).collect();
+                    println!("взрывных волн: {}, ящиков: {} (орудия: {})", drive.wave_count, drive.chests.len(), guns.join(", "));
+                }
                 if args.fire {
                     println!("выстрелов: {}, попаданий: {}", drive.shots, drive.hits);
                     println!("уничтожено: турелей {}, машин {}, объектов {}", drive.destroyed[0], drive.destroyed[1], drive.destroyed[2]);
                     let k = drive.hit_kinds;
                     println!("попадания: мир {}, обстановка {}, ломаемые {}, машины {}", k[0], k[1], k[2], k[3]);
                     for (i, unit) in drive.others.iter().enumerate() {
-                        let (h, at) = (&unit.health, drive.physics.car_transform(&unit.car).w_axis.truncate());
+                        let ((now, max), at) = (unit.durability(), drive.physics.car_transform(&unit.car).w_axis.truncate());
                         let state = if unit.dead { "остов" } else { "цела" };
-                        println!("  чужая машина {i} ({state}): здоровье {:.0}, прочность {:.1} из {:.1}, место {:.1} {:.1} {:.1}", h.health, h.durability, h.max_durability, at.x, at.y, at.z);
+                        println!("  чужая машина {i} ({state}): здоровье {:.0}, прочность {:.1} из {:.1}, место {:.1} {:.1} {:.1}", unit.health, now, max, at.x, at.y, at.z);
                     }
                 }
                 drive.sync(game, level, &mut renderer);
@@ -377,7 +429,7 @@ impl App {
         surface.configure(&device, &config);
         let mut renderer = Renderer::new(device, queue, format, config.width, config.height, &self.game, &self.level, self.args.fog)?;
         print_info(&self.level, Some(&renderer));
-        let drive = Drive::new(&self.game, &self.level, &mut renderer, self.args.car);
+        let drive = Drive::new(&self.game, &self.level, &mut renderer, self.args.car, &self.args.outfit);
         let mut camera = start_camera(&self.args, &self.level);
         let mut drive = drive;
         if let Some(drive) = &mut drive {
