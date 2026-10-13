@@ -464,8 +464,13 @@ impl Physics {
             colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
         }
 
+        // Шары орудий ни с чем не сталкиваются (как датчики они замедляли шаг в 14 раз): пустая
+        // маска столкновений, а лучи пуль и шары взрывов их всё равно находят.
         for &(part, c, radius) in &spec.gun_balls {
-            let collider = ColliderBuilder::ball(radius).translation(Vector3::new(c.x, c.y, c.z)).density(0.0).sensor(true);
+            let collider = ColliderBuilder::ball(radius)
+                .translation(Vector3::new(c.x, c.y, c.z))
+                .density(0.0)
+                .collision_groups(InteractionGroups::new(Group::GROUP_3, Group::NONE));
             colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
         }
 
