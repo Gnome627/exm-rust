@@ -685,6 +685,8 @@ pub struct Outfit {
     pub vehicle: Option<String>,
     /// Гнездо и прототип части, которую в него поставить.
     pub parts: Vec<(String, String)>,
+    /// Прицеп машины игрока (`AttachTrailer` из скриптов, например `MolokovozTrailer`).
+    pub trailer: Option<String>,
 }
 
 /// Езда и бой на карте: физический мир, игрок, чужие машины, турели и камера следования.
@@ -769,6 +771,20 @@ impl Drive {
             match vehicle::build(game, &other.prototype) {
                 Ok(spec) => others.push(Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong)),
                 Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
+            }
+        }
+        // Прицеп встаёт за машиной игрока и цепляется к ней (`Vehicle::AttachTrailer`).
+        if let Some(name) = &outfit.trailer {
+            match vehicle::build(game, name) {
+                Ok(trailer) => {
+                    let mut unit = Unit::new(game, renderer, &mut physics, &trailer, grounded(start_pos) - start_rot * Vec3::Z * 10.0, start_rot, start.belong);
+                    let on_tractor = spec.hitch_basket.or(spec.hitch_chassis).unwrap_or(Vec3::new(0.0, 1.0, -spec.size().z * 0.5));
+                    let on_trailer = trailer.hitch_chassis.unwrap_or(Vec3::new(0.0, 1.0, trailer.size().z * 0.5));
+                    physics.attach_trailer(&player.car, &mut unit.car, on_tractor, on_trailer);
+                    println!("прицеп {name}: сцепка на тягаче {on_tractor:.2}, на прицепе {on_trailer:.2}");
+                    others.push(unit);
+                }
+                Err(e) => eprintln!("прицеп {name}: {e:#}"),
             }
         }
         let turrets = level

@@ -8,7 +8,16 @@ use crate::formats::gam;
 use crate::game::Game;
 use crate::level::{Level, Terrain, CELL};
 use std::collections::{HashMap, HashSet};
-use crate::vehicle::VehicleSpec;
+use crate::vehicle::{Engine, VehicleSpec};
+
+/// Передаточные числа пяти передач (`Vehicle::GEAR_RATIOS`).
+const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
+/// Руль игрока выворачивается на 45° (`view32.cpp`).
+const FULL_STEER: f32 = 0.785_398_2;
+/// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
+const ODE_STEP: f32 = 1.0 / 60.0;
+/// Без топлива машина игрока едет не быстрее этого, м/с (`MaxSpeedWithNoFuel`).
+pub const NO_FUEL_SPEED: f32 = 10.0 / 3.6;
 use glam::{Mat4, Quat, Vec3};
 use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
 use rapier3d::na::{DMatrix, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
@@ -20,13 +29,8 @@ pub const STEP: f32 = 1.0 / 60.0;
 /// Массы в прототипах заданы в условных единицах оригинала; во столько раз они легче килограммов.
 const MASS_SCALE: f32 = 10.0;
 /// Разгон на полном газу с места, м/с².
-const ACCELERATION: f32 = 6.0;
-const MAX_STEER: f32 = 0.6;
 /// Замедление тормозами и накатом (без газа), м/с².
-const BRAKING: f32 = 9.0;
-const COASTING: f32 = 0.2;
 /// Тормоз стоящей чужой машины: держит её на склоне, но от удара она откатывается.
-const PARKED: f32 = 2.5;
 /// Длина пружины в покое и её ход на единицу `SuspensionRange`.
 const SUSPENSION_REST: f32 = 0.35;
 const SUSPENSION_TRAVEL: f32 = 0.3;
@@ -123,6 +127,14 @@ pub struct Physics {
     touching: HashSet<(ColliderHandle, ColliderHandle)>,
     /// Удары корпусов машин за последний шаг.
     pub impacts: Vec<Impact>,
+    /// Коллайдер рельефа и коллайдеры дорог: колесо на дороге держится как на асфальте.
+    terrain: Option<ColliderHandle>,
+    roads: HashSet<ColliderHandle>,
+    /// Грунт под колесом: трение и сопротивление качению по ячейкам карты тайлов
+    /// (`data/tiles/TilesProps.xml`).
+    soil: Vec<(f32, f32)>,
+    soil_side: usize,
+    soil_cell: f32,
 }
 
 pub struct Car {
@@ -135,11 +147,24 @@ pub struct Car {
     /// Точки крепления колёс и их рулевой множитель.
     wheels: Vec<(Mat4, f32)>,
     mass: f32,
-    max_speed: f32,
     steering_speed: f32,
     steer: f32,
     /// Уничтожена: остов стоит на тормозе и не едет.
     pub dead: bool,
+    engine: Engine,
+    /// Предельная скорость по колёсам, м/с (`MaxSpeed` кабины).
+    top_speed: f32,
+    /// Колёса: радиус, масса, осталось ли колесо на месте.
+    wheel_props: Vec<(f32, f32, bool)>,
+    /// Передача, обороты, ручной тормоз, сколько колёс касается земли.
+    pub gear: usize,
+    pub rpm: f32,
+    handbrake: bool,
+    on_ground: usize,
+    /// Топливо в баке; кончилось — машина игрока ползёт.
+    pub fuel: f32,
+    /// Прицеп: тело тягача. Прицеп катится сам, а передние колёса смотрят на тягач.
+    towed_by: Option<RigidBodyHandle>,
 }
 
 impl Car {
@@ -160,7 +185,7 @@ impl Physics {
         let n = terrain.n;
         let heights = DMatrix::from_fn(n, n, |row, col| terrain.at(col, row));
         let size = (n - 1) as f32 * CELL;
-        colliders.insert(
+        let terrain_collider = colliders.insert(
             ColliderBuilder::heightfield(heights, Vector3::new(size, 1.0, size))
                 .translation(Vector3::new(size * 0.5, 0.0, size * 0.5))
                 .friction(1.0),
@@ -185,12 +210,56 @@ impl Physics {
             solid_colliders: HashMap::new(),
             touching: HashSet::new(),
             impacts: Vec::new(),
+            terrain: Some(terrain_collider),
+            roads: HashSet::new(),
+            soil: Vec::new(),
+            soil_side: 0,
+            soil_cell: 1.0,
         }
+    }
+
+    /// Грунты карты: у каждой текстуры тайла свой тип из `TilesProps.xml` (трение и сопротивление
+    /// качению), текстура может их переопределить; неизвестная — `GRASS_GENERAL`.
+    fn load_soil(&mut self, game: &Game, level: &Level) {
+        let Ok(doc) = crate::formats::xml::load(&game.root.join("data/tiles/TilesProps.xml")) else { return };
+        let mut types: HashMap<String, (f32, f32)> = HashMap::new();
+        for t in doc.children_named("types").flat_map(|ts| ts.children_named("type")) {
+            if let Some(name) = t.attr("name") {
+                types.insert(name.to_string(), (t.attr_f32("friction").unwrap_or(1.0), t.attr_f32("resistance").unwrap_or(0.0)));
+            }
+        }
+        let tiles = doc.child("tiles");
+        let props: Vec<(f32, f32)> = level
+            .tiles
+            .palette
+            .iter()
+            .map(|path| {
+                let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let name = file.split('.').next().unwrap_or(file);
+                let el = tiles.and_then(|ts| ts.children.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+                let base = el.and_then(|e| e.attr("type")).and_then(|t| types.get(t)).or(types.get("GRASS_GENERAL")).copied().unwrap_or((1.0, 0.3));
+                (el.and_then(|e| e.attr_f32("friction")).unwrap_or(base.0), el.and_then(|e| e.attr_f32("resistance")).unwrap_or(base.1))
+            })
+            .collect();
+        self.soil = level.tiles.cells.iter().map(|&c| props.get(c as usize).copied().unwrap_or((1.0, 0.3))).collect();
+        self.soil_side = level.tiles.side;
+        self.soil_cell = level.terrain.world_size() / level.tiles.side.max(1) as f32;
+    }
+
+    /// Трение и сопротивление качению под колесом: дорога — асфальт (1 и 0), рельеф — грунт ячейки,
+    /// прочее — как асфальт (`CollideWheelDefault`).
+    fn ground(&self, collider: Option<ColliderHandle>, at: Point3<f32>) -> (f32, f32) {
+        if collider.is_none() || collider != self.terrain || self.soil_side == 0 {
+            return (1.0, 0.0);
+        }
+        let (col, row) = ((at.x / self.soil_cell + 0.5) as usize, (at.z / self.soil_cell + 0.5) as usize);
+        self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).copied().unwrap_or((1.0, 0.3))
     }
 
     /// Твёрдая обстановка карты: постройки, камни, мосты. Берётся сетка столкновений модели,
     /// а если её нет — примитивы. Возвращает число поставленных тел.
     pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
+        self.load_soil(game, level);
         let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();
         let mut count = 0;
         for (index, p) in level.placements.iter().enumerate().filter(|(_, p)| p.solid) {
@@ -249,7 +318,8 @@ impl Physics {
             }
             let points = batch.vertices.iter().map(|v| Point3::new(v.pos[0], v.pos[1], v.pos[2])).collect();
             let triangles = batch.indices.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
-            self.colliders.insert(ColliderBuilder::trimesh(points, triangles).friction(1.0));
+            let handle = self.colliders.insert(ColliderBuilder::trimesh(points, triangles).friction(1.0));
+            self.roads.insert(handle);
             count += 1;
         }
         count
@@ -318,6 +388,9 @@ impl Physics {
         if let Some(w) = car.controller.wheels_mut().get_mut(wheel) {
             w.max_suspension_force = 0.0;
             w.friction_slip = 0.0;
+        }
+        if let Some(p) = car.wheel_props.get_mut(wheel) {
+            p.2 = false;
         }
     }
 
@@ -480,12 +553,18 @@ impl Physics {
         let mut wheels = Vec::new();
         for wheel in &spec.wheels {
             let mount = wheel.mount.w_axis.truncate();
+            // Пружина шарнира ODE: жёсткость ERP / (CFM · шаг), вязкость (1 − ERP) / CFM — на массу
+            // машины в единицах оригинала (rapier сам умножит силу на массу корпуса).
+            let per_mass = 1.0 / spec.mass.max(10.0);
+            let stiffness = wheel.erp / (wheel.cfm * ODE_STEP) * per_mass;
+            let damping = (1.0 - wheel.erp) / wheel.cfm * per_mass;
             let tuning = WheelTuning {
-                suspension_stiffness: 28.0,
-                suspension_compression: 2.6,
-                suspension_damping: 3.4,
+                suspension_stiffness: stiffness,
+                suspension_compression: damping,
+                suspension_damping: damping,
                 max_suspension_travel: SUSPENSION_TRAVEL * wheel.suspension_range,
-                friction_slip: 2.2,
+                // Поперёк протектора шина держит в полтора раза сильнее (`mu2 = 1.5`).
+                friction_slip: 1.5,
                 // Потолок силы пружины — с запасом от веса машины: иначе тяжёлые садятся на днище.
                 max_suspension_force: mass * 9.81 * 4.0 / spec.wheels.len() as f32,
                 ..Default::default()
@@ -500,16 +579,35 @@ impl Physics {
             );
             wheels.push((wheel.mount, wheel.steering));
         }
-        Car { body, colliders, game_mass: spec.mass, controller, wheels, mass, max_speed: spec.max_speed / 3.6, steering_speed: spec.steering_speed, steer: 0.0, dead: false }
+        Car {
+            body,
+            colliders,
+            game_mass: spec.mass,
+            controller,
+            wheels,
+            mass,
+            steering_speed: spec.steering_speed,
+            steer: 0.0,
+            dead: false,
+            engine: spec.engine,
+            top_speed: spec.max_speed / 3.6,
+            wheel_props: spec.wheels.iter().map(|w| (w.radius, w.mass, true)).collect(),
+            gear: 0,
+            rpm: 0.0,
+            handbrake: false,
+            on_ground: 0,
+            fuel: spec.engine.max_fuel,
+            towed_by: None,
+        }
     }
 
     /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
     pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [&mut Car]) {
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
-        self.control(car, input, BRAKING);
+        self.control(car, input, true);
         for other in parked.iter_mut() {
-            self.control(other, Input { handbrake: true, ..Input::default() }, PARKED);
+            self.control(other, Input::default(), false);
         }
         // Скорости тел до шага: по ним считается сила удара.
         let before: HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)> = std::iter::once(&*car)
@@ -568,46 +666,148 @@ impl Physics {
         self.touching = touching;
     }
 
+    /// Прицепить `trailer` к `tractor` (`Vehicle::_AttachExistingTrailer`): прицеп ставится так,
+    /// чтобы его сцепка совпала со сцепкой тягача, и связывается с ним кардаными шарниром — поворот
+    /// и наклон до 45°, без крена.
+    pub fn attach_trailer(&mut self, tractor: &Car, trailer: &mut Car, on_tractor: Vec3, on_trailer: Vec3) {
+        let place = *self.bodies[tractor.body].position();
+        let at = place * Point3::new(on_tractor.x, on_tractor.y, on_tractor.z);
+        let offset = place.rotation * Vector3::new(on_trailer.x, on_trailer.y, on_trailer.z);
+        let body = &mut self.bodies[trailer.body];
+        body.set_position(Isometry3::from_parts(Translation3::from(at.coords - offset), place.rotation), true);
+        body.set_linvel(Vector3::zeros(), true);
+        let joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_Z)
+            .local_anchor1(Point3::new(on_tractor.x, on_tractor.y, on_tractor.z))
+            .local_anchor2(Point3::new(on_trailer.x, on_trailer.y, on_trailer.z))
+            .limits(JointAxis::AngX, [-FULL_STEER, FULL_STEER])
+            .limits(JointAxis::AngY, [-FULL_STEER, FULL_STEER])
+            // Тягач и прицеп друг о друга не бьются: их держит шарнир.
+            .contacts_enabled(false);
+        self.impulse_joints.insert(tractor.body, trailer.body, joint, true);
+        trailer.towed_by = Some(tractor.body);
+    }
+
     /// Масса машины в единицах оригинала.
     pub fn car_mass(&self, car: &Car) -> f32 {
         car.game_mass
     }
 
-    /// Руль, тяга и тормоз одной машины; её колёса ищут опору.
-    fn control(&mut self, car: &mut Car, input: Input, braking_power: f32) {
-        // Остов не едет и не рулит — только стоит на тормозе.
-        let (input, braking_power) = if car.dead { (Input { handbrake: true, ..Input::default() }, PARKED) } else { (input, braking_power) };
-        let speed = {
+    /// Педали, двигатель, коробка, руль и прижим одной машины (`Vehicle::Update`: `_KeepThrottle`,
+    /// `_KeepGearBox`, `_KeepSteer`, `_ApplyStabilizingForces`). У оригинала колёса — тела на
+    /// шарнирах с мотором: мотор гонит колесо к целевым оборотам с моментом не больше заданного.
+    /// Здесь колесо — луч, и мотор — сила на ободе, которая доводит скорость колеса до целевой.
+    /// `player` — машиной правит человек; остальные ждут на месте (`SetThrottle(0, true)`).
+    fn control(&mut self, car: &mut Car, input: Input, player: bool) {
+        let e = car.engine;
+        let (rotation, velocity, mass) = {
             let body = &self.bodies[car.body];
-            (body.rotation() * Vector3::z()).dot(body.linvel())
+            (*body.rotation(), *body.linvel(), body.mass())
         };
+        if !self.bodies[car.body].is_dynamic() {
+            return;
+        }
+        let forward = rotation * Vector3::z();
+        let along = forward.dot(&velocity);
+        let present: Vec<usize> = (0..car.wheel_props.len()).filter(|&i| car.wheel_props[i].2).collect();
+        let etalon = present.first().map_or(0.5, |&i| car.wheel_props[i].0);
+        // Средние обороты колёс и двигателя (`_CalcRpms`): колесо катится без проскальзывания.
+        let wheel_spin = along / etalon;
+        car.rpm = GEAR_RATIOS[car.gear] * e.diff_ratio * 108.0 * wheel_spin / std::f32::consts::TAU;
+        let rough_sign = |x: f32| if x > 0.000_001 { 1.0 } else if x < -0.000_001 { -1.0 } else { 0.0 };
 
-        // Руль доворачивается со скоростью из прототипа и зажимается на большой скорости.
-        let limit = MAX_STEER / (1.0 + speed.abs() / 14.0);
-        let target = input.steer.clamp(-1.0, 1.0) * limit;
-        let rate = car.steering_speed * 2.0 * STEP;
-        car.steer += (target - car.steer).clamp(-rate, rate);
+        // Педали (`view32.cpp`): газ и тормоз — `SetThrottle(±1, autoBrake)`, отпущены —
+        // `ReleaseAllPedals`: двигатель слегка тормозит.
+        let live = player && !car.dead;
+        let pedal = if live { input.throttle.clamp(-1.0, 1.0) } else { 0.0 };
+        // Прицеп только катится (`SetThrottle(0, false)`): без тормоза, пока его тянут.
+        let towed = car.towed_by.is_some() && !car.dead;
+        let (mut throttle, mut brake, auto_brake) = if towed {
+            (0.0, 0.0, false)
+        } else if !live || pedal != 0.0 {
+            (pedal, 0.0, true)
+        } else {
+            (0.0, e.self_braking, false)
+        };
+        if live && input.handbrake {
+            car.handbrake = true;
+        }
+        if throttle.abs() > 0.001 {
+            car.handbrake = false;
+        }
+        // `_KeepThrottle`: педаль против хода — это тормоз; стоя без газа — ручник.
+        if auto_brake {
+            let sign = rough_sign(throttle);
+            let wrong_way = (wheel_spin.abs() * 9.549_296_6 > 5.0 && rough_sign(car.rpm) * sign <= 0.0) || (wheel_spin.abs() * 9.549_296_6 <= 5.0 && (sign == 0.0 || along * sign < -0.1));
+            if wrong_way {
+                throttle = 0.0;
+                brake = 1.0;
+            }
+        }
+        if rough_sign(throttle) == 0.0 && velocity.norm() < 0.5 {
+            car.handbrake = true;
+        }
+        if car.handbrake {
+            throttle = 0.0;
+            brake = 1.0;
+        }
+        let real_throttle = throttle - rough_sign(car.rpm) * brake * 10.0;
 
-        // Газ против движения — это тормоз; тяга спадает к максимальной скорости.
-        let throttle = input.throttle.clamp(-1.0, 1.0);
-        let braking = (throttle > 0.0 && speed < -1.0) || (throttle < 0.0 && speed > 1.0);
-        let top = if throttle >= 0.0 { car.max_speed } else { car.max_speed * 0.35 };
-        let fade = (1.0 - (speed.abs() / top).powi(2)).clamp(0.0, 1.0);
-        let engine = if braking { 0.0 } else { throttle * car.mass * ACCELERATION * fade / car.wheels.len() as f32 };
-        // Тормоз колеса — предел импульса за шаг; сверху его всё равно ограничит сцепление.
-        let slowing = if input.handbrake || braking {
-            braking_power
-        } else if throttle == 0.0 {
-            COASTING
+        // `_KeepGearBox`: момент по педали, отсечка на предельной скорости, автомат по оборотам.
+        let mut torque = e.max_torque * real_throttle.abs();
+        let top = if player && car.fuel <= 0.0 && e.max_fuel > 0.0 { car.top_speed.min(NO_FUEL_SPEED) } else { car.top_speed };
+        if wheel_spin.abs() * etalon - top > 0.1 && brake <= e.self_braking + 0.0001 {
+            torque = 0.0;
+        }
+        if car.rpm < e.low_shift && car.gear > 0 {
+            car.gear -= 1;
+        }
+        if car.rpm > e.high_shift && car.gear < GEAR_RATIOS.len() - 1 {
+            car.gear += 1;
+        }
+        let target_rpm = if throttle > 0.000_001 {
+            e.max_rpm
+        } else if throttle < -0.000_001 {
+            -4000.0
         } else {
             0.0
         };
-        let brake = car.mass * slowing * STEP / car.wheels.len() as f32;
+        let driven = present.len().max(1) as f32;
+        let share = mass / driven;
 
-        for (wheel, (_, steering)) in car.controller.wheels_mut().iter_mut().zip(&car.wheels) {
-            wheel.engine_force = engine;
-            wheel.brake = brake;
+        // `_KeepSteer`: колёса доворачиваются со скоростью руля, к середине — быстрее.
+        let target = match car.towed_by.filter(|_| towed) {
+            // `_AdjustTrailer`: колёса прицепа поворачивают к тягачу.
+            Some(tractor) => {
+                let to = rotation.inverse() * (self.bodies[tractor].translation() - self.bodies[car.body].translation());
+                to.x.atan2(to.z).clamp(-FULL_STEER, FULL_STEER)
+            }
+            None if live => input.steer.clamp(-1.0, 1.0) * FULL_STEER,
+            None => 0.0,
+        };
+        let mut speed = car.steering_speed;
+        if (target - car.steer) * car.steer < -0.000_001 {
+            speed *= car.steer.abs() * 2.0 + 1.0;
+        }
+        let step = (target - car.steer).signum() * speed * STEP;
+        car.steer = if (car.steer + step - target).signum() != (car.steer - target).signum() { target } else { car.steer + step };
+
+        for (i, (wheel, (_, steering))) in car.controller.wheels_mut().iter_mut().zip(&car.wheels).enumerate() {
+            let (radius, _, attached) = car.wheel_props[i];
             wheel.steering = car.steer * steering;
+            wheel.brake = 0.0;
+            if !attached {
+                wheel.engine_force = 0.0;
+                continue;
+            }
+            // Мотор колеса: сила на ободе, не больше момента передачи, к целевой скорости обода.
+            let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
+            let max_force = gear_ratio * torque * 1.8 / (driven * etalon) / radius * MASS_SCALE;
+            let target_speed = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0) * radius;
+            // Вдоль протектора шина держит с коэффициентом грунта (`mu`), поперёк — в полтора раза
+            // сильнее: продольную силу ограничиваем сами, а поперечную — rapier.
+            let grip = wheel.wheel_suspension_force * wheel.friction_slip / 1.5;
+            let limit = if wheel.raycast_info().is_in_contact { max_force.min(grip) } else { max_force };
+            wheel.engine_force = (share * (target_speed - along) / STEP).clamp(-limit, limit);
         }
         car.controller.update_vehicle(
             STEP,
@@ -617,6 +817,41 @@ impl Physics {
             // Колёса опираются только на неподвижное; на чужую машину они бы въезжали, как на трамплин.
             QueryFilter::exclude_dynamic().exclude_rigid_body(car.body),
         );
+
+        // Сцепление и сопротивление качению — по тому, на чём стоит колесо.
+        let mut drag = 0.0;
+        car.on_ground = 0;
+        for (i, wheel) in car.controller.wheels_mut().iter_mut().enumerate() {
+            let (radius, wheel_mass, attached) = car.wheel_props[i];
+            let info = wheel.raycast_info();
+            if !attached || !info.is_in_contact {
+                continue;
+            }
+            car.on_ground += 1;
+            let (friction, resistance) = self.ground(info.ground_object, info.contact_point_ws);
+            wheel.friction_slip = friction * 1.5;
+            drag += resistance * wheel_mass / radius;
+        }
+        let body = &mut self.bodies[car.body];
+        if drag > 0.0 {
+            body.apply_impulse(-velocity * (drag * STEP * MASS_SCALE), true);
+        }
+        // `_ApplyStabilizingForces`: на скорости машину прижимает к земле, а руль доворачивает
+        // корпус (назад — в другую сторону), тем сильнее, чем быстрее машина и чем сильнее газ.
+        if car.on_ground > 0 && !car.dead {
+            let horizontal = velocity.x.hypot(velocity.z);
+            if horizontal > 5.0 {
+                body.apply_impulse(Vector3::new(0.0, -mass * e.pressing * horizontal * 0.1962 * STEP, 0.0), true);
+            }
+            let sign = if along < 0.0 { -1.0 } else { 1.0 };
+            let control = 1.5 - e.control * 0.01;
+            let turn = car.steer * mass * velocity.norm() * e.drift * control * sign * (throttle.abs() * 0.5 + 0.5);
+            body.apply_torque_impulse(rotation * Vector3::new(0.0, turn * STEP, 0.0), true);
+        }
+        // Топливо (`Vehicle::Update`): расход растёт с массой и оборотами.
+        if player && !car.dead && e.max_fuel > 0.0 {
+            car.fuel = (car.fuel - car.game_mass * car.rpm.abs() * e.fuel_consumption * STEP * 0.000_001).max(0.0);
+        }
     }
 
     /// Шаг мира и разбор того, что машина игрока сбила.

@@ -48,6 +48,7 @@ exm [карта] [параметры]
   --fire                в --drive держать гашетку
   --fire-from сек       с какой секунды держать гашетку (по умолчанию с первой)
   --turn сек рыск тангаж  с этой секунды смотреть в другую сторону
+  --trailer прототип    прицепить к машине игрока прицеп (MolokovozTrailer)
   --vehicle прототип    другая машина игрока (проверка: Ural01, Belaz01…)
   --part гнездо прототип  поставить в гнездо другую часть, можно несколько раз
   --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
@@ -112,6 +113,7 @@ fn parse_args() -> Result<Args> {
                 args.turn = Some((v[0], v[1], v[2]));
             }
             "--vehicle" => args.outfit.vehicle = Some(value("--vehicle")?),
+            "--trailer" => args.outfit.trailer = Some(value("--trailer")?),
             "--part" => {
                 let slot = value("--part")?;
                 let proto = value("--part")?;
@@ -268,14 +270,17 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         // Высота опоры под машиной: рельеф, дорога или настил моста.
                         let support = drive.physics.ray_distance(&drive.player.car, p.truncate() + Vec3::Y * 3.0, -Vec3::Y, 50.0).map(|d| p.y + 3.0 - d);
                         println!(
-                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}",
+                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}  передача {} обороты {:.0} топливо {:.1}",
                             i as f32 * physics::STEP,
                             p.x,
                             p.y,
                             p.z,
                             support.unwrap_or(f32::NAN),
                             drive.physics.car_speed(&drive.player.car) * 3.6,
-                            drive.physics.wheels_on_ground(&drive.player.car)
+                            drive.physics.wheels_on_ground(&drive.player.car),
+                            drive.player.car.gear + 1,
+                            drive.player.car.rpm,
+                            drive.player.car.fuel
                         );
                     }
                     if args.brake.is_some_and(|t| i as f32 * physics::STEP >= t) {

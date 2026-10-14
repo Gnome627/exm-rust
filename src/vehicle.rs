@@ -141,6 +141,31 @@ pub struct WheelSpec {
     pub steering: f32,
     /// Ход подвески из прототипа колеса.
     pub suspension_range: f32,
+    /// Масса колеса, мягкость и упругость подвески (`SuspensionCFM`, `SuspensionERP` шарнира ODE).
+    pub mass: f32,
+    pub cfm: f32,
+    pub erp: f32,
+}
+
+/// Двигатель и ходовая — числа прототипа машины, кабины и шасси (`Vehicle::_KeepGearBox`).
+#[derive(Clone, Copy)]
+pub struct Engine {
+    /// Момент двигателя (`MaxTorque` кабины), главная передача, обороты.
+    pub max_torque: f32,
+    pub diff_ratio: f32,
+    pub max_rpm: f32,
+    pub low_shift: f32,
+    pub high_shift: f32,
+    /// Торможение двигателем при отпущенных педалях.
+    pub self_braking: f32,
+    /// Прижим на скорости и доворот корпуса рулём.
+    pub pressing: f32,
+    pub drift: f32,
+    /// `Control` кабины, 0..100.
+    pub control: f32,
+    /// Топливо: запас шасси и расход кабины.
+    pub max_fuel: f32,
+    pub fuel_consumption: f32,
 }
 
 pub struct VehicleSpec {
@@ -166,6 +191,10 @@ pub struct VehicleSpec {
     pub max_health: f32,
     /// Взрывная волна при гибели (`BlastWave` прототипа машины).
     pub blast: Option<Blast>,
+    pub engine: Engine,
+    /// Сцепка `LP_TRAIL01` в осях машины: у тягача — на кузове, у прицепа — на шасси.
+    pub hitch_basket: Option<Vec3>,
+    pub hitch_chassis: Option<Vec3>,
 }
 
 impl VehicleSpec {
@@ -232,6 +261,21 @@ fn assemble(game: &Game, prototype: &str, refit: &[(String, String)]) -> Result<
         guns: Vec::new(),
         max_health: 0.0,
         blast: game.prototype_attr(prototype, "BlastWave").and_then(|b| game.blast(b)),
+        engine: Engine {
+            max_torque: 0.0,
+            diff_ratio: game.prototype_f32(prototype, "DiffRatio").unwrap_or(3.0),
+            max_rpm: game.prototype_f32(prototype, "MaxEngineRpm").unwrap_or(6000.0),
+            low_shift: game.prototype_f32(prototype, "LowGearShiftLimit").unwrap_or(3000.0),
+            high_shift: game.prototype_f32(prototype, "HighGearShiftLimit").unwrap_or(3300.0),
+            self_braking: game.prototype_f32(prototype, "SelfBrakingCoeff").unwrap_or(0.006),
+            pressing: game.prototype_f32(prototype, "PressingForce").unwrap_or(1.0),
+            drift: game.prototype_f32(prototype, "DriftCoeff").unwrap_or(1.0),
+            control: 50.0,
+            max_fuel: 0.0,
+            fuel_consumption: 0.0,
+        },
+        hitch_basket: None,
+        hitch_chassis: None,
     };
     let chassis = attach(game, layout, Mat4::IDENTITY, None, None, &slots, &mut spec, 0)?.context("нет главной части")?;
     Ok((spec, chassis))
@@ -276,6 +320,9 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
                 _ => 0.0,
             },
             suspension_range: game.prototype_f32(proto, "SuspensionRange").unwrap_or(1.0),
+            mass: game.prototype_f32(proto, "Mass").unwrap_or(10.0).max(0.1),
+            cfm: game.prototype_f32(proto, "SuspensionCFM").unwrap_or(0.1).max(0.000_01),
+            erp: game.prototype_f32(proto, "SuspensionERP").unwrap_or(0.8).clamp(0.01, 1.0),
         });
     }
     if spec.wheels.is_empty() {
@@ -482,6 +529,20 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
     spec.mass += mass;
     if depth == 0 {
         spec.max_health = game.prototype_f32(proto, "MaxHealth").unwrap_or(0.0);
+        spec.engine.max_fuel = game.prototype_f32(proto, "MaxFuel").unwrap_or(0.0);
+    }
+    if let Some(lp) = model.load_point("LP_TRAIL01") {
+        let at = local.transform_point3(lp.w_axis.truncate());
+        match role {
+            Role::Chassis => spec.hitch_chassis = Some(at),
+            Role::Basket => spec.hitch_basket = Some(at),
+            _ => {}
+        }
+    }
+    if role == Role::Cabin {
+        spec.engine.max_torque = game.prototype_f32(proto, "MaxTorque").unwrap_or(0.0);
+        spec.engine.control = game.prototype_f32(proto, "Control").unwrap_or(50.0).clamp(0.0, 100.0);
+        spec.engine.fuel_consumption = game.prototype_f32(proto, "FuelConsumption").unwrap_or(0.0);
     }
     if let Some(speed) = game.prototype_f32(proto, "MaxSpeed") {
         spec.max_speed = speed;
