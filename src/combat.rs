@@ -727,7 +727,7 @@ pub fn attack_order(sh: &mut Shared, team: i32) -> Param {
     let mut aims = Vec::new();
     for &v in &vehicles {
         let Some(me) = sh.world.get(v) else { continue };
-        let Some(target) = candidates.iter().filter_map(|&c| sh.world.get(c)).find(|t| sh.world.relations.tolerance(me.belong, t.belong) <= crate::game::ENEMY) else { continue };
+        let Some(target) = candidates.iter().filter_map(|&c| sh.world.get(c)).find(|t| sh.world.relations.borrow().tolerance(me.belong, t.belong) <= crate::game::ENEMY) else { continue };
         let radius = sh.fighters.get(&v).map_or(0.0, |f| f.radius);
         aims.push(Aim { center: Vec2::new(me.pos.x, me.pos.z), radius, target: Vec2::new(target.pos.x, target.pos.z) });
     }

@@ -17,15 +17,13 @@ use crate::script::{Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
 use glam::{Mat3, Mat4, Quat, Vec3};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 /// Дальность луча прицела.
 const AIM_REACH: f32 = 600.0;
 /// Сколько секунд виден трассер.
 const TRACER_LIFE: f32 = 0.06;
-/// Сколько шагов хранится след машины игрока: по нему враги целятся с запаздыванием.
-const TRAIL_STEPS: usize = 120;
 /// Скин обгоревшего остова (`SetSkin(8)` при гибели машины).
 const WRECK_SKIN: usize = 8;
 /// Обломки и отлетевшие колёса исчезают через минуту (`SetDeadTimer(60000)`).
@@ -846,7 +844,7 @@ struct Turret {
     look_radius: f32,
     /// Секунд до следующего поиска врага.
     timer: f32,
-    enemy: bool,
+    enemy: Option<Who>,
     /// Сейчас по врагу есть прямой выстрел.
     firing: bool,
 }
@@ -962,8 +960,6 @@ pub struct Drive {
     pub firing: bool,
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
     tracers: Vec<(Vec3, Vec3, f32)>,
-    /// След последних положений игрока.
-    trail: VecDeque<Vec3>,
     seed: u32,
     pub shots: u32,
     pub hits: u32,
@@ -992,6 +988,8 @@ pub struct Drive {
     pub spawned_cars: u32,
     /// Сколько секунд ушло на части шага (для `EXM_PROFILE`): см. `PROF_NAMES`.
     pub prof: [f64; PROF_PARTS],
+    /// Отношения группировок: общая со скриптами таблица, урон от игрока её снижает.
+    relations: game::SharedRelations,
     /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
     /// `GE_UNDER_ATTACK`; сколько раз машины ИИ заметили врага.
     clock: f64,
@@ -1062,7 +1060,7 @@ impl Drive {
                     belong: t.belong,
                     look_radius: t.look_radius,
                     timer: 0.1,
-                    enemy: false,
+                    enemy: None,
                     firing: false,
                 })
             })
@@ -1110,6 +1108,7 @@ impl Drive {
             chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
             static_obstacles,
             prof: [0.0; PROF_PARTS],
+            relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())),
             clock: 0.0,
             under_fire: Vec::new(),
             ai_shots: 0,
@@ -1125,7 +1124,6 @@ impl Drive {
             locked: None,
             firing: false,
             tracers: Vec::new(),
-            trail: VecDeque::new(),
             seed: 0x2545_f491,
             shots: 0,
             hits: 0,
@@ -1200,11 +1198,11 @@ impl Drive {
     }
 
     /// Живые враги не дальше `radius`, ближние первыми (`GetEnemiesInNeighborhood`): машины и турели.
-    fn enemies_near(&self, of: Who, radius: f32, game: &Game, level: &Level) -> Vec<Who> {
+    fn enemies_near(&self, of: Who, radius: f32, level: &Level) -> Vec<Who> {
         let (mine, from) = (self.belong(of, level), self.center(of, level));
         let all = std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).chain(self.turrets.iter().map(|t| Who::Turret(t.target)));
         let mut found: Vec<(f32, Who)> = all
-            .filter(|&w| w != of && self.alive(w) && game.tolerance(mine, self.belong(w, level)) <= game::ENEMY)
+            .filter(|&w| w != of && self.alive(w) && self.tolerance(mine, self.belong(w, level)) <= game::ENEMY)
             .map(|w| (self.center(w, level).distance(from), w))
             .filter(|(d, _)| *d < radius)
             .collect();
@@ -1228,7 +1226,7 @@ impl Drive {
     /// игрока по чужим — со своим.
     fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool) -> f32 {
         if let (false, Some(a)) = (friends, attacker) {
-            if game.tolerance(self.belong(a, level), self.belong(victim, level)) >= game::ALLY {
+            if self.relations.borrow().value(self.belong(a, level), self.belong(victim, level)) >= 3.0 {
                 return 0.0;
             }
         }
@@ -1245,6 +1243,12 @@ impl Drive {
         let before = unit.health;
         let died = unit.inflict(part, raw, kind, coeff);
         let lost = before - unit.health;
+        let share = lost / unit.max_health.max(1.0);
+        let victim_belong = unit.belong;
+        // Урон от игрока портит отношение группировки жертвы к нему (`Chassis::_OnHealth…`).
+        if attacker == Some(Who::Player) && victim != Who::Player && victim_belong != self.player.belong && lost > 0.0 {
+            self.lose_reputation(victim_belong, share);
+        }
         if died {
             self.kill_unit(game, victim);
         }
@@ -1294,11 +1298,16 @@ impl Drive {
     }
 
     /// Урон турели (`StaticAutoGun::InflictDamage`): весь идёт в здоровье.
-    fn hurt_turret(&mut self, game: &Game, level: &Level, target: usize, raw: f32, attacker: Option<Who>, friends: bool) {
+    fn hurt_turret(&mut self, level: &Level, target: usize, raw: f32, attacker: Option<Who>, friends: bool) {
         if let (false, Some(a)) = (friends, attacker) {
-            if game.tolerance(self.belong(a, level), level.targets[target].belong) >= game::ALLY {
+            if self.relations.borrow().value(self.belong(a, level), level.targets[target].belong) >= 3.0 {
                 return;
             }
+        }
+        let belong = level.targets[target].belong;
+        if attacker == Some(Who::Player) && belong != self.player.belong && self.target_health[target] > 0.0 {
+            let lost = raw.min(self.target_health[target]);
+            self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0));
         }
         let health = &mut self.target_health[target];
         if *health > 0.0 {
@@ -1328,7 +1337,7 @@ impl Drive {
             physics::Hit::Placement(index) => {
                 if let Some(target) = level.placements[index].owner {
                     if shot.who != Who::Turret(target) && level.targets[target].belong != shot.belong {
-                        self.hurt_turret(game, level, target, shot.damage, Some(shot.who), false);
+                        self.hurt_turret(level, target, shot.damage, Some(shot.who), false);
                     }
                 }
             }
@@ -1385,7 +1394,7 @@ impl Drive {
                     let Some(target) = level.placements[index].owner else { continue };
                     let parts = level.placements.iter().filter(|p| p.owner == Some(target)).count().max(1) as f32;
                     let dist = level.placements[index].pos.distance(at);
-                    self.hurt_turret(game, level, target, blast.damage_at(dist) / parts, attacker, true);
+                    self.hurt_turret(level, target, blast.damage_at(dist) / parts, attacker, true);
                 }
                 physics::Hit::World => {}
             }
@@ -1413,12 +1422,12 @@ impl Drive {
             let kind = self.gun(who, index).spec.kind;
             // Залповая установка и молния сами ищут врагов вокруг.
             let enemies = match kind {
-                GunKind::Rocket { volley: true } | GunKind::Thunderbolt if firing || self.gun(who, index).volley > 0 => self.enemies_near(who, action_dist, game, level),
+                GunKind::Rocket { volley: true } | GunKind::Thunderbolt if firing || self.gun(who, index).volley > 0 => self.enemies_near(who, action_dist, level),
                 _ => Vec::new(),
             };
             let locked = match who {
                 Who::Player => self.locked,
-                Who::Turret(_) => Some(Who::Player),
+                Who::Turret(t) => self.turrets.iter().find(|x| x.target == t).and_then(|x| x.enemy),
                 // Цель ИИ (`Gun::SetTargetId`): по ней наводятся ракеты.
                 Who::Other(_) => gate.and_then(|g| g.1),
             };
@@ -1520,7 +1529,7 @@ impl Drive {
                         }
                         self.tracers.push((from, at, TRACER_LIFE * 4.0));
                         match enemy {
-                            Who::Turret(t) => self.hurt_turret(game, level, t, spec.shell.damage, Some(who), false),
+                            Who::Turret(t) => self.hurt_turret(level, t, spec.shell.damage, Some(who), false),
                             _ => {
                                 self.hurt_unit(game, level, enemy, 0, spec.shell.damage, ENERGY, Some(who), Agent::Shell, false);
                             }
@@ -1731,6 +1740,7 @@ impl Drive {
         let map_dir = game.root.join("data/maps").join(&level.name);
         let mut w = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
+        w.relations = self.relations.clone();
         let mut entities = vec![w.player_vehicle()];
         entities.extend(level.vehicles.iter().map(|v| w.find(&v.name).filter(|_| !v.name.is_empty())));
         for (n, id) in entities.iter().enumerate() {
@@ -1874,6 +1884,32 @@ impl Drive {
         }
     }
 
+    /// Отношение группировки `a` к `b` по общей таблице (`CheckTolerance`).
+    fn tolerance(&self, a: i32, b: i32) -> u8 {
+        self.relations.borrow().tolerance(a, b)
+    }
+
+    /// Игрок нанёс урон группировке (`DecToleranceWhenDamageFromPlayerInflicted`): её отношение к
+    /// нему падает на 4 × долю снятого здоровья. Стала врагом та, что по умолчанию врагом не была, —
+    /// `GE_RELATION_CHANGED` для триггеров (в оригинале ещё и квест на мир в первом городе, где
+    /// игрока терпят, — квестов пока нет).
+    fn lose_reputation(&mut self, victim: i32, share: f32) {
+        let me = self.player.belong;
+        let (before, after, pristine) = {
+            let mut r = self.relations.borrow_mut();
+            let before = r.tolerance(victim, me);
+            r.inc(victim, me, share * -4.0);
+            (before, r.tolerance(victim, me), r.default_tolerance(victim, me))
+        };
+        if pristine <= game::ENEMY || before <= game::ENEMY || after > game::ENEMY {
+            return;
+        }
+        println!("отношения: группировка {victim} теперь враг игроку");
+        if let (Some(script), Some(player)) = (self.script.as_ref(), self.entity_of(Who::Player)) {
+            script.shared.borrow_mut().world.events.push(("GE_RELATION_CHANGED".into(), player));
+        }
+    }
+
     /// Кто это в бою: машина по номеру реестра.
     fn who_of(&self, entity: i32) -> Option<Who> {
         match self.entities.iter().position(|e| *e == Some(entity))? {
@@ -1909,7 +1945,7 @@ impl Drive {
         for (victim, attacker) in std::mem::take(&mut self.under_fire) {
             let (Some(v), Some(a)) = (self.entity_of(victim), self.entity_of(attacker)) else { continue };
             let Some(team) = sh.team_of(v) else { continue };
-            if game.tolerance(self.belong(attacker, level), self.belong(victim, level)) <= game::NEUTRAL {
+            if self.relations.borrow().value(self.belong(attacker, level), self.belong(victim, level)) <= 2.0 {
                 sh.notices.push(Notice::Hit { team, attacker: a });
             }
         }
@@ -2126,11 +2162,6 @@ impl Drive {
             t.2 > 0.0
         });
         let chassis = self.physics.car_transform(&self.player.car);
-        let player_at = chassis.w_axis.truncate();
-        self.trail.push_back(player_at);
-        if self.trail.len() > TRAIL_STEPS {
-            self.trail.pop_front();
-        }
 
         self.crash(game, level);
         lap(2, &mut self.prof);
@@ -2142,36 +2173,37 @@ impl Drive {
         self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive, None);
         lap(3, &mut self.prof);
 
-        // Турели (`StaticAutoGun::Update`): раз в 1–1,5 с высматривают врага в радиусе обзора,
-        // между проверками целятся туда, где он был `EnemyShootingDelay` секунд назад, и
-        // стреляют, пока до этой точки есть прямой выстрел.
-        let delayed = (game.difficulty.enemy_shooting_delay / physics::STEP) as usize;
-        let seen_at = self.trail[self.trail.len().saturating_sub(1 + delayed)];
+        // Турели (`StaticAutoGun::Update`): раз в 1–1,5 с берут первую живую вражескую машину в
+        // шаре обзора — игрока или машину ИИ; между проверками целятся туда, где она была
+        // случайные 0…`EnemyShootingDelay` секунд назад (`GetRecollectionPosition`), и стреляют,
+        // пока до этой точки есть прямой выстрел.
         for i in 0..self.turrets.len() {
-            let turret = &mut self.turrets[i];
-            let target = turret.target;
+            let target = self.turrets[i].target;
             if self.target_health[target] <= 0.0 {
                 continue;
             }
-            turret.timer -= physics::STEP;
-            if turret.timer <= 0.0 {
-                turret.timer = 1.25 + random(&mut self.seed) * 0.25;
-                let near = player_at.distance(turret.world.w_axis.truncate()) <= turret.look_radius;
-                turret.enemy = near && !self.player.dead && game.tolerance(self.player.belong, turret.belong) <= game::ENEMY;
+            self.turrets[i].timer -= physics::STEP;
+            if self.turrets[i].timer <= 0.0 {
+                self.turrets[i].timer = uniform(&mut self.seed) * 0.5 + 1.0;
+                let turret = &self.turrets[i];
+                let (at, look, belong) = (turret.world.w_axis.truncate(), turret.look_radius, turret.belong);
+                let found = std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).find(|&w| {
+                    self.unit(w).is_some_and(|u| {
+                        !u.dead && !u.gone && self.physics.car_transform(&u.car).w_axis.truncate().distance(at) < look + u.radius && self.tolerance(u.belong, belong) <= game::ENEMY
+                    })
+                });
+                self.turrets[i].enemy = found;
             }
-            let (world, range, enemy) = (turret.world, turret.gun.spec.firing_range, turret.enemy);
+            let (world, range, enemy) = (self.turrets[i].world, self.turrets[i].gun.spec.firing_range, self.turrets[i].enemy.filter(|&w| self.alive(w)));
             let mut clear = false;
-            if enemy {
-                let muzzle = turret.gun.fire_point(world);
-                let to = seen_at - muzzle;
-                let distance = to.length();
+            let mut seen_at = Vec3::ZERO;
+            if let Some(w) = enemy {
+                let back = uniform(&mut self.seed) * game.difficulty.enemy_shooting_delay;
+                let center = self.center(w, level);
+                seen_at = self.unit(w).map_or(center, |u| u.recollection.at(self.clock - back as f64, center));
+                let muzzle = self.turrets[i].gun.fire_point(world);
                 // Точка достижима: в пределах дальности, и на пути ничего, кроме самой цели.
-                clear = distance <= range
-                    && match self.physics.bullet_ray(None, &turret.own, muzzle, to / distance.max(0.001), distance) {
-                        None => true,
-                        Some((_, physics::Hit::Car(c))) => self.player.car.part_of(c).is_some(),
-                        Some(_) => false,
-                    };
+                clear = muzzle.distance(seen_at) <= range && self.line_clear(Who::Turret(target), &[w], muzzle, seen_at);
             }
             self.turrets[i].firing = clear;
             self.work_guns(game, level, Who::Turret(target), world, clear.then_some(seen_at), clear, None);

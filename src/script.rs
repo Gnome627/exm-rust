@@ -572,6 +572,22 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             }
             Ok(id)
         }),
+        // Отношения группировок (`ObjContainer::SetTolerance`, `GetTolerance`, `IncTolerance`).
+        (Handle::Global(g), "SetTolerance" | "IncTolerance") if g == "g_ObjContainer" => {
+            let set = key == "SetTolerance";
+            f!(move |lua, (_, a, b, v): (Value, i32, i32, f32)| {
+                let s = shared(lua);
+                let sh = s.borrow();
+                let mut r = sh.world.relations.borrow_mut();
+                if set {
+                    r.set(a, b, v);
+                } else {
+                    r.inc(a, b, v);
+                }
+                Ok(())
+            })
+        }
+        (Handle::Global(g), "GetTolerance") if g == "g_ObjContainer" => f!(move |lua, (_, a, b): (Value, i32, i32)| Ok(shared(lua).borrow().world.relations.borrow().value(a, b))),
         (Handle::Global(g), "SetGameTime") if g == "g_ObjContainer" => f!(move |lua, (_, t): (Value, Variadic<f32>)| {
             shared(lua).borrow_mut().world.game_time = t.to_vec();
             Ok(())

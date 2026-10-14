@@ -157,12 +157,8 @@ impl Game {
         self.prototype_attr(name, attr)?.trim().parse().ok()
     }
 
-    /// Отношение группировки `a` к группировке `b` (`Relationship::CheckTolerance` оригинала).
-    pub fn tolerance(&self, a: i32, b: i32) -> u8 {
-        self.relations.tolerance(a, b)
-    }
-
-    /// Таблица отношений группировок (её копию держит реестр объектов для скриптов и ИИ).
+    /// Таблица отношений группировок из файла: бой и скрипты работают с её копией
+    /// (`SharedRelations`), которая меняется по ходу игры.
     pub fn relations(&self) -> &Relations {
         &self.relations
     }
@@ -198,26 +194,90 @@ pub const NEUTRAL: u8 = 2;
 pub const ALLY: u8 = 3;
 pub const OWN: u8 = 4;
 
-/// Таблица отношений из `relationship.xml`: кто кому враг. Пара без записи — по умолчанию
-/// (`DefaultTolerance`, в игре это «враг»).
+/// Таблица отношений из `relationship.xml` (`Relationship` оригинала): у каждой пары группировок —
+/// дробное число от 0 до 3, которое меняется по ходу игры (скрипты, урон от игрока); «враг»,
+/// «нейтрал», «союзник» — ближайшая к нему ступень. Пара без записи — по умолчанию
+/// (`DefaultTolerance`, в игре это «враг»). Нетронутая таблица из файла хранится рядом.
 #[derive(Clone, Default)]
 pub struct Relations {
     min: i32,
     max: i32,
     default: u8,
-    table: HashMap<(i32, i32), u8>,
+    table: HashMap<(i32, i32), f32>,
+    pristine: HashMap<(i32, i32), f32>,
 }
 
+/// Общая для боя и скриптов таблица отношений: её меняют и те, и другие.
+pub type SharedRelations = std::rc::Rc<std::cell::RefCell<Relations>>;
+
 impl Relations {
+    fn in_range(&self, a: i32, b: i32) -> bool {
+        a >= self.min && a <= self.max && b >= self.min && b <= self.max
+    }
+
+    /// Число отношения `a` к `b` (`GetTolerance`): своим — 4.
+    pub fn value(&self, a: i32, b: i32) -> f32 {
+        self.value_in(&self.table, a, b)
+    }
+
+    fn value_in(&self, table: &HashMap<(i32, i32), f32>, a: i32, b: i32) -> f32 {
+        if a == b {
+            return OWN as f32;
+        }
+        if !self.in_range(a, b) {
+            return self.default as f32;
+        }
+        table.get(&(a, b)).copied().unwrap_or(self.default as f32)
+    }
+
+    /// Ступень, ближайшая к числу (`CheckTolerance`); при равенстве — та, что по умолчанию или раньше.
+    fn step(&self, value: f32) -> u8 {
+        let mut best = self.default;
+        let mut min = (value - self.default as f32).abs();
+        for t in [ENEMY, NEUTRAL, ALLY, OWN] {
+            if min > (value - t as f32).abs() {
+                (best, min) = (t, (value - t as f32).abs());
+            }
+        }
+        best
+    }
+
     /// Отношение группировки `a` к группировке `b` (`Relationship::CheckTolerance` оригинала).
     pub fn tolerance(&self, a: i32, b: i32) -> u8 {
         if a == b {
             return OWN;
         }
-        if a < self.min || a > self.max || b < self.min || b > self.max {
+        if !self.in_range(a, b) {
             return self.default;
         }
-        self.table.get(&(a, b)).copied().unwrap_or(self.default)
+        self.step(self.value(a, b))
+    }
+
+    /// Отношение по нетронутой таблице из файла (`CheckDefaultTolerance`).
+    pub fn default_tolerance(&self, a: i32, b: i32) -> u8 {
+        if a == b {
+            return OWN;
+        }
+        if !self.in_range(a, b) {
+            return self.default;
+        }
+        self.step(self.value_in(&self.pristine, a, b))
+    }
+
+    /// Задать отношение (`SetTolerance`): таблица симметрична, пишутся обе ячейки.
+    pub fn set(&mut self, a: i32, b: i32, value: f32) {
+        if a != b && self.in_range(a, b) {
+            self.table.insert((a, b), value);
+            self.table.insert((b, a), value);
+        }
+    }
+
+    /// Сдвинуть отношение (`IncTolerance`), не выходя из 0…3.
+    pub fn inc(&mut self, a: i32, b: i32, delta: f32) {
+        if a != b && self.in_range(a, b) {
+            let v = (self.value(a, b) + delta).clamp(0.0, 3.0);
+            self.set(a, b, v);
+        }
     }
 
     fn load(path: &Path) -> Self {
@@ -228,7 +288,7 @@ impl Relations {
             "own" => Some(OWN),
             _ => None,
         };
-        let mut r = Relations { min: 0, max: i32::MAX, default: ENEMY, table: HashMap::new() };
+        let mut r = Relations { min: 0, max: i32::MAX, default: ENEMY, ..Default::default() };
         let Ok(doc) = xml::load(path) else { return r };
         r.min = doc.attr("MinPlayerID").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         r.max = doc.attr("MaxPlayerID").and_then(|v| v.trim().parse().ok()).unwrap_or(i32::MAX);
@@ -236,11 +296,10 @@ impl Relations {
         for set in doc.children_named("set") {
             let (Some(forwhom), Some(tolerance)) = (set.attr("forwhom").and_then(|v| v.trim().parse::<i32>().ok()), set.attr("tolerance").and_then(name)) else { continue };
             for who in set.attr("who").unwrap_or("").split_whitespace().filter_map(|v| v.parse::<i32>().ok()) {
-                // Таблица симметрична: `SetTolerance` оригинала пишет обе ячейки.
-                r.table.insert((forwhom, who), tolerance);
-                r.table.insert((who, forwhom), tolerance);
+                r.set(forwhom, who, tolerance as f32);
             }
         }
+        r.pristine = r.table.clone();
         r
     }
 }
@@ -342,5 +401,33 @@ fn collect_prototypes(el: &xml::Element, out: &mut HashMap<String, xml::Element>
     }
     for child in &el.children {
         collect_prototypes(child, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relations() -> Relations {
+        let mut r = Relations { min: 1000, max: 1200, default: ENEMY, ..Default::default() };
+        r.set(1002, 1005, NEUTRAL as f32);
+        r.pristine = r.table.clone();
+        r
+    }
+
+    #[test]
+    fn nearest_step_and_ties_go_to_default() {
+        let mut r = relations();
+        assert_eq!(r.tolerance(1005, 1002), NEUTRAL);
+        r.inc(1005, 1002, -0.4);
+        assert_eq!(r.tolerance(1002, 1005), NEUTRAL);
+        r.inc(1002, 1005, -0.1);
+        // 1,5 — ровно между врагом и нейтралом: побеждает ступень по умолчанию.
+        assert_eq!(r.tolerance(1002, 1005), ENEMY);
+        assert_eq!(r.default_tolerance(1002, 1005), NEUTRAL);
+        r.inc(1002, 1005, -9.0);
+        assert_eq!(r.value(1002, 1005), 0.0);
+        assert_eq!(r.tolerance(1002, 1002), OWN);
+        assert_eq!(r.tolerance(900, 1002), ENEMY);
     }
 }
