@@ -10,6 +10,7 @@
 //! Файлы в cp1251; строки в Lua — байты, поэтому текст скриптов не перекодируется, а в лог
 //! выводится через cp1251.
 
+use crate::ai::{self, Actions, Ai, Matrix, Param};
 use crate::formats::xml;
 use crate::world::{Command, Entity, Kind, World};
 use anyhow::Result;
@@ -81,6 +82,192 @@ pub struct Shared {
     pub report: Report,
     /// Скрипт запустил катсцену: её пока нет, поэтому она сразу «кончается».
     pub cinematic: bool,
+    /// Матрицы решений ИИ, их имена, реестр функций ИИ по именам и ИИ объектов.
+    pub matrices: Vec<Matrix>,
+    pub matrix_names: HashMap<String, usize>,
+    pub funcs: Vec<String>,
+    pub ais: HashMap<i32, Ai>,
+}
+
+impl Shared {
+    /// Номер функции ИИ по имени (`AIManager::GetFuncNum`); реестр пополняется по мере надобности.
+    pub fn func_num(&mut self, name: &str) -> usize {
+        if name.is_empty() {
+            return ai::NONE;
+        }
+        match self.funcs.iter().position(|f| f == name) {
+            Some(i) => i,
+            None => {
+                self.funcs.push(name.to_string());
+                self.funcs.len() - 1
+            }
+        }
+    }
+}
+
+/// Матрица решений в Lua (объект, который строит `aireader.lua`).
+#[derive(Clone, Copy)]
+struct MatrixHandle(usize);
+
+impl UserData for MatrixHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        fn with(lua: &Lua, this: &MatrixHandle, f: impl FnOnce(&mut Matrix, &mut Shared)) {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let mut m = std::mem::take(&mut sh.matrices[this.0]);
+            f(&mut m, &mut sh);
+            sh.matrices[this.0] = m;
+        }
+        let name = |v: &Value| match v {
+            Value::String(s) => text(&s.as_bytes()),
+            _ => String::new(),
+        };
+        methods.add_method("AddSignal", move |lua, this, (signal, ext, func): (Value, Value, Value)| {
+            let (signal, ext, func) = (name(&signal), name(&ext), name(&func));
+            with(lua, this, |m, sh| {
+                let scheme = (!ext.is_empty()).then(|| ext.trim_start_matches('S').parse::<usize>().ok()).flatten();
+                let f = sh.func_num(&func);
+                m.add_signal(&signal, scheme, f);
+            });
+            Ok(())
+        });
+        methods.add_method("AddState", move |lua, this, (state, func): (Value, Value)| {
+            let (state, func) = (name(&state), name(&func));
+            with(lua, this, |m, sh| {
+                let f = sh.func_num(&func);
+                m.add_state(&state, f);
+            });
+            Ok(())
+        });
+        methods.add_method("SetRetValueInterpretation", move |lua, this, (state, scheme, signal): (Value, Value, Value)| {
+            let (state, scheme, signal) = (name(&state), name(&scheme), name(&signal));
+            if let Ok(n) = scheme.trim_start_matches('S').parse::<usize>() {
+                with(lua, this, |m, _| m.set_ret_value(&state, n, &signal));
+            }
+            Ok(())
+        });
+        methods.add_method("SetDefaultState", move |lua, this, state: Value| {
+            let state = name(&state);
+            with(lua, this, |m, _| m.set_default(&state));
+            Ok(())
+        });
+        methods.add_method("AddDefaultStateParam", move |lua, this, func: Value| {
+            let func = name(&func);
+            with(lua, this, |m, sh| {
+                let f = sh.func_num(&func);
+                m.add_default_param(f);
+            });
+            Ok(())
+        });
+        methods.add_method("SetExitState", move |lua, this, state: Value| {
+            let state = name(&state);
+            with(lua, this, |m, _| m.set_exit(&state));
+            Ok(())
+        });
+        methods.add_method("FitMatrix", |lua, this, ()| {
+            with(lua, this, |m, _| m.fit());
+            Ok(())
+        });
+        methods.add_method("SetSaveStackFlag", move |lua, this, (state, signal): (Value, Value)| {
+            let (state, signal) = (name(&state), name(&signal));
+            with(lua, this, |m, _| m.save_stack(&state, &signal));
+            Ok(())
+        });
+        methods.add_method("ClearTemporaryParams", |lua, this, ()| {
+            with(lua, this, |m, _| m.clear_tmp());
+            Ok(())
+        });
+        methods.add_method("AddTemporaryParam", move |lua, this, func: Value| {
+            let func = name(&func);
+            with(lua, this, |m, sh| {
+                let f = sh.func_num(&func);
+                m.add_tmp(f);
+            });
+            Ok(())
+        });
+        methods.add_method("AddCommand", move |lua, this, (state, signal, new_state): (Value, Value, Value)| {
+            let (state, signal, new_state) = (name(&state), name(&signal), name(&new_state));
+            with(lua, this, |m, _| m.add_command(&state, &signal, &new_state));
+            Ok(())
+        });
+        methods.add_method("AddSublevel", move |lua, this, (state, child): (Value, Value)| {
+            let state = name(&state);
+            if let Value::UserData(u) = child {
+                if let Ok(c) = u.borrow::<MatrixHandle>() {
+                    let c = c.0;
+                    with(lua, this, |m, _| m.add_sublevel(&state, c));
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Матрица по имени файла (`AIManager::LoadMatrix`): уже прочитанная — из реестра, иначе её
+/// строит `ReadMatrix` из `aireader.lua`.
+fn load_matrix(lua: &Lua, file: &str) -> Option<usize> {
+    let key = file.to_ascii_lowercase();
+    if let Some(&i) = shared(lua).borrow().matrix_names.get(&key) {
+        return Some(i);
+    }
+    let read: Function = lua.globals().get("ReadMatrix").ok()?;
+    match read.call::<Value>(file) {
+        Ok(Value::UserData(u)) => {
+            let i = u.borrow::<MatrixHandle>().ok()?.0;
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            sh.matrices[i].name = file.to_string();
+            sh.matrix_names.insert(key, i);
+            Some(i)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            shared(lua).borrow_mut().report.error(&format!("матрица {file}"), &e);
+            None
+        }
+    }
+}
+
+/// ИИ объекта по матрице его прототипа (`DecisionMatrix`), если она есть.
+fn attach_ai(lua: &Lua, id: i32) {
+    let file = {
+        let sh = shared(lua);
+        let sh = sh.borrow();
+        let Some(e) = sh.world.get(id) else { return };
+        if sh.ais.contains_key(&id) {
+            return;
+        }
+        sh.world.matrices.get(&e.prototype.to_ascii_lowercase()).cloned()
+    };
+    if let Some(m) = file.and_then(|f| load_matrix(lua, &f)) {
+        shared(lua).borrow_mut().ais.insert(id, Ai::new(m));
+    }
+}
+
+/// Поведение объектов для исполнителя матриц: функции состояний и параметров ИИ по именам.
+/// Не перенесённая функция отмечается в сводке и отвечает «продолжаю» (0).
+struct WorldActions<'a> {
+    sh: &'a mut Shared,
+    id: i32,
+}
+
+impl Actions for WorldActions<'_> {
+    fn action(&mut self, func: usize, ai: &Ai) -> Param {
+        let Some(name) = self.sh.funcs.get(func).cloned() else { return Param::Undefined };
+        match name.as_str() {
+            "AIGetCmdParam1" => ai.cmd_param(0),
+            "AIGetCmdParam2" => ai.cmd_param(1),
+            "AIGetCmdParam3" => ai.cmd_param(2),
+            // Параметры текущего состояния: внешнего уровня (`State2`) и подматрицы (`State1`).
+            n if n.starts_with("AIGetState2Param") => ai.state_param(n[16..].parse::<usize>().unwrap_or(1).saturating_sub(1)),
+            n if n.starts_with("AIGetState1Param") => ai.sub_state_param(n[16..].parse::<usize>().unwrap_or(1).saturating_sub(1)),
+            _ => {
+                let _ = self.id;
+                *self.sh.report.missing_methods.entry(format!("ИИ:{name}")).or_default() += 1;
+                Param::Id(0)
+            }
+        }
+    }
 }
 
 type Rcs = Rc<RefCell<Shared>>;
@@ -185,6 +372,22 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             shared(lua).borrow_mut().world.game_time = t.to_vec();
             Ok(())
         }),
+        // Менеджер ИИ (`AIManager`): матрицы строит `aireader.lua`.
+        (Handle::Global(g), "CreateNewDecisionMatrix") if g == "g_AIManager" => f!(move |lua, _: Value| {
+            let s = shared(lua);
+            let i = {
+                let mut sh = s.borrow_mut();
+                sh.matrices.push(Matrix::new());
+                sh.matrices.len() - 1
+            };
+            lua.create_userdata(MatrixHandle(i))
+        }),
+        (Handle::Global(g), "LoadMatrix") if g == "g_AIManager" => f!(move |lua, (_, file): (Value, mlua::String)| {
+            match load_matrix(lua, &text(&file.as_bytes())) {
+                Some(i) => lua.create_userdata(MatrixHandle(i)).map(Value::UserData),
+                None => Ok(Value::Nil),
+            }
+        }),
         // Уровень.
         (Handle::Global(g), "GetLevelName") if g == "CurrentLevel" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.level_name.clone())),
         (Handle::Global(g), "GetLandSize") if g == "CurrentLevel" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.level_size / 32.0)),
@@ -267,6 +470,27 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 // Раскраски из сцены пока нет (долг `Skin`) — случайная тоже не выбирается.
                 "SetRandomSkin" | "SetSkin" => f!(move |_, _: Variadic<Value>| Ok(())),
+                // Очередь команд ИИ (`Obj::StackOpen`, `StackClose`, `StackLoop`, `Team::SetDestination`).
+                "StackOpen" | "StackClose" | "StackLoop" | "SetDestination" => {
+                    let key = key.to_string();
+                    f!(move |lua, (_, v): (Value, Value)| {
+                        attach_ai(lua, id);
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let Some(ai) = sh.ais.get_mut(&id) else { return Ok(()) };
+                        match key.as_str() {
+                            "StackOpen" => ai.command_stack_open = true,
+                            "StackClose" => ai.command_stack_open = false,
+                            "StackLoop" => ai.put_command(ai::CMD_LOOP, Vec::new()),
+                            _ => {
+                                if let Some(p) = read_vector(&v) {
+                                    ai.put_command(1, vec![Param::Vec(p)]);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                }
                 "GetRadius" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.radius))),
                 "IsAlive" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).is_some_and(|e| e.alive))),
                 "GetParent" => f!(move |lua, _: Value| {
@@ -410,7 +634,16 @@ impl Script {
     /// Lua с загруженными скриптами игры (`core.lua`, затем `server.lua`) и триггерами карты.
     pub fn new(root: &Path, world: World, map_dir: &Path) -> Result<Self> {
         let lua = Lua::new();
-        let shared = Rc::new(RefCell::new(Shared { world, triggers: Vec::new(), report: Report::default(), cinematic: false }));
+        let shared = Rc::new(RefCell::new(Shared {
+            world,
+            triggers: Vec::new(),
+            report: Report::default(),
+            cinematic: false,
+            matrices: Vec::new(),
+            matrix_names: HashMap::new(),
+            funcs: Vec::new(),
+            ais: HashMap::new(),
+        }));
         lua.set_app_data(shared.clone());
         let mut script = Script { lua, root: root.to_path_buf(), shared };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -610,6 +843,18 @@ impl Script {
                     t.state = State::Wait;
                     due.push((i, t.name.clone(), t.entity));
                 }
+            }
+        }
+        // ИИ объектов: шаг двухуровневого автомата каждого (`AI::AIUpdate`).
+        {
+            let mut sh = self.shared.borrow_mut();
+            let ids: Vec<i32> = sh.ais.keys().copied().collect();
+            for id in ids {
+                let Some(mut a) = sh.ais.remove(&id) else { continue };
+                let matrices = std::mem::take(&mut sh.matrices);
+                a.update(&matrices, &mut WorldActions { sh: &mut sh, id });
+                sh.matrices = matrices;
+                sh.ais.insert(id, a);
             }
         }
         for (i, name, entity) in due {

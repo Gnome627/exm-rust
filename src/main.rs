@@ -12,6 +12,7 @@ mod level;
 mod physics;
 mod render;
 mod roads;
+mod ai;
 mod script;
 mod world;
 mod vehicle;

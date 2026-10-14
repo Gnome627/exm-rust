@@ -74,12 +74,15 @@ pub struct World {
     pub clock: f64,
     /// Класс каждого прототипа (с наследованием), по имени в нижнем регистре.
     pub classes: HashMap<String, String>,
+    /// Матрица решений прототипа (`DecisionMatrix`), если она есть.
+    pub matrices: HashMap<String, String>,
 }
 
 impl World {
     /// Реестр из `dynamicscene.xml` карты.
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
         let mut w = World { level_name: level_name.to_string(), level_size, ..Default::default() };
+        w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
         if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
             w.collect(game, &doc, None);
