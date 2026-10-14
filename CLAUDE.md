@@ -21,6 +21,10 @@
 git clone --depth 1 https://github.com/DeusExMachinaOrg/retruxxextra
 ```
 
+Функции оттуда вынимать скриптом, а не читать файлы кусками с запасом (экономит контекст):
+`python engine/tools/retruxx.py fn Vehicle::_CalcSteeringForce --root <клон>` — тело функции,
+`... where m_repulsiveCoeff` — строки с именем (или переменная `RETRUXX=<клон>`).
+
 Где что искать: `lib/engine/skelmodel.cpp` (формат `.gam`), `lib/engine/landscape/roads/`
 (дороги), `lib/engine/weather/` (небо, погода), `lib/game/view32.cpp` (камера, ввод),
 `lib/server/objects/` (игровые объекты: `vehicle.cpp`, `wheel.cpp`, `breakableobject.cpp`),
