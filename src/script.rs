@@ -106,6 +106,9 @@ pub struct Shared {
     pub enemy_destroyed: Vec<i32>,
     pub caravan_hits: Vec<(i32, i32)>,
     pub forced_fire: HashMap<i32, i32>,
+    /// Просьбы скриптов к погоде (`UpdateWeather`, `SetWeather`): `None` — пересчитать время суток,
+    /// номер — сменить погоду и пересчитать.
+    pub weather: Vec<Option<usize>>,
 }
 
 /// Событие боя для команды машины.
@@ -599,10 +602,29 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             })
         }
         (Handle::Global(g), "GetTolerance") if g == "g_ObjContainer" => f!(move |lua, (_, a, b): (Value, i32, i32)| Ok(shared(lua).borrow().world.relations.borrow().value(a, b))),
+        // Игровое время (`ObjContainer::SetGameTime`, `GetGameTime`, `Get24HourTime`, `PauseGameTime`).
         (Handle::Global(g), "SetGameTime") if g == "g_ObjContainer" => f!(move |lua, (_, t): (Value, Variadic<f32>)| {
-            shared(lua).borrow_mut().world.game_time = t.to_vec();
+            let n = |i: usize| t.get(i).copied().unwrap_or(0.0) as i32;
+            shared(lua).borrow_mut().world.time.set(n(0), n(1), n(2), n(3), n(4));
             Ok(())
         }),
+        (Handle::Global(g), "GetGameTime" | "Get24HourTime") if g == "g_ObjContainer" => {
+            let full = key == "GetGameTime";
+            f!(move |lua, _: Variadic<Value>| {
+                let time = shared(lua).borrow().world.time;
+                let list: Vec<i32> = if full { time.list().to_vec() } else { time.hms().to_vec() };
+                let t = lua.create_table()?;
+                t.set("AsNumList", list)?;
+                Ok(t)
+            })
+        }
+        (Handle::Global(g), "PauseGameTime" | "UnpauseGameTime") if g == "g_ObjContainer" => {
+            let pause = key == "PauseGameTime";
+            f!(move |lua, _: Variadic<Value>| {
+                shared(lua).borrow_mut().world.time_paused = pause;
+                Ok(())
+            })
+        }
         // Менеджер ИИ (`AIManager`): матрицы строит `aireader.lua`.
         (Handle::Global(g), "CreateNewDecisionMatrix") if g == "g_AIManager" => f!(move |lua, _: Value| {
             let s = shared(lua);
@@ -839,6 +861,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             println!("lua: {}", parts.join(" "));
             Ok(())
         }),
+        // Катсцен пока нет (этап 5): запущенная сразу кончается (`GE_END_CINEMATIC`).
+        (Handle::Global(g), "StartCinematic") if g == "Cinematic" => f!(move |lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().cinematic = true;
+            Ok(())
+        }),
         (Handle::Global(g), _) => missing(lua, g, key),
     }
 }
@@ -925,6 +952,7 @@ impl Script {
             enemy_destroyed: Vec::new(),
             caravan_hits: Vec::new(),
             forced_fire: HashMap::new(),
+            weather: Vec::new(),
         }));
         lua.set_app_data(shared.clone());
         {
@@ -938,7 +966,15 @@ impl Script {
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
         script.run_file("data\\scripts\\GuiObjects.lua");
         script.run_file("data\\scripts\\server.lua");
-        script.load_triggers(map_dir);
+        // Триггеры карты и катсцен (`Server::Load`: `LoadTriggersFromXML` дважды), затем игрок
+        // для скриптов (`InitPlayer` из `server.lua` заводит `g_Player`).
+        script.load_triggers(&map_dir.join("triggers.xml"));
+        script.load_triggers(&map_dir.join("cinematriggers.xml"));
+        if let Ok(init) = script.lua.globals().get::<mlua::Function>("InitPlayer") {
+            if let Err(e) = init.call::<()>(()) {
+                script.shared.borrow_mut().report.error("InitPlayer", &e);
+            }
+        }
         // Команды сцены получают ИИ при загрузке (`Team::_InternalPostLoad` → `AIInit`): стоят в
         // «Defend», пока не заметят врага.
         let teams: Vec<i32> = script.shared.borrow().world.entities.iter().filter(|e| e.alive && is_team(&e.class)).map(|e| e.id).collect();
@@ -989,6 +1025,37 @@ impl Script {
                 lua.create_userdata(Handle::Global(name)).map(Value::UserData)
             })?,
         )?;
+        // Погода (`UpdateWeather`, `SetWeather`): её держит `Drive`, сюда приходят просьбы.
+        g.set(
+            "UpdateWeather",
+            lua.create_function(|lua, _: Variadic<Value>| {
+                shared(lua).borrow_mut().weather.push(None);
+                Ok(())
+            })?,
+        )?;
+        g.set(
+            "SetWeather",
+            lua.create_function(|lua, id: Value| {
+                let n = match id {
+                    Value::Integer(i) => i as i64,
+                    Value::Number(f) => f as i64,
+                    _ => -1,
+                };
+                if n >= 0 {
+                    shared(lua).borrow_mut().weather.push(Some(n as usize));
+                }
+                Ok(())
+            })?,
+        )?;
+        // Затемнение и полосы катсцены, режим игры (`SetCinematicFadeParams`, `SetCinematicCinemaPanel`,
+        // `ChangeMode`, `UpdateCinematic`) — пока катсцен нет, ничего не делают.
+        for name in ["SetCinematicFadeParams", "SetCinematicCinemaPanel", "ChangeMode", "UpdateCinematic"] {
+            g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
+        }
+        // Музыка (`PlayCustomMusic`, `StopPlayingCustomMusic`) — звук будет на этапе 6.
+        for name in ["PlayCustomMusic", "StopPlayingCustomMusic"] {
+            g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
+        }
         // Катсцена — глобальный объект; пока её нет, его методы только отмечаются в сводке.
         g.set("GetCinematic", lua.create_function(|lua, _: Variadic<Value>| lua.create_userdata(Handle::Global("Cinematic".into())))?)?;
         // Катсцен пока нет: запущенная катсцена сразу кончается (`GE_END_CINEMATIC`).
@@ -1021,10 +1088,10 @@ impl Script {
         run_file(&self.lua, &self.root, path);
     }
 
-    /// Триггеры карты из `triggers.xml`: каждый скрипт становится функцией `trigger<Имя>`, сам
-    /// триггер — объектом сцены с этим именем.
-    fn load_triggers(&mut self, map_dir: &Path) {
-        let Ok(doc) = xml::load(&map_dir.join("triggers.xml")) else { return };
+    /// Триггеры из файла карты (`triggers.xml`, `cinematriggers.xml`): каждый скрипт становится
+    /// функцией `trigger<Имя>`, сам триггер — объектом сцены с этим именем.
+    fn load_triggers(&mut self, file: &Path) {
+        let Ok(doc) = xml::load(file) else { return };
         for t in doc.children_named("trigger") {
             let Some(name) = t.attr("Name") else { continue };
             let mut trigger = Trigger {
@@ -1097,6 +1164,11 @@ impl Script {
             sh.world.clock += dt as f64;
             let clock = sh.world.clock;
             let cinematic = std::mem::take(&mut sh.cinematic);
+            // Игровое время идёт в `GameTimeMult` раз быстрее, кроме катсцен и паузы (`ObjContainer::Update`).
+            if !cinematic && !sh.world.time_paused {
+                let mult = sh.combat.game_time_mult;
+                sh.world.time.advance(mult * dt);
+            }
             let raised: Vec<(String, String)> = std::mem::take(&mut sh.world.events).into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             let movers: Vec<(i32, Vec3)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos)).collect();

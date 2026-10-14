@@ -19,6 +19,7 @@ mod ai;
 mod combat;
 mod generator;
 mod wanderers;
+mod weather;
 mod zones;
 mod script;
 mod squad;

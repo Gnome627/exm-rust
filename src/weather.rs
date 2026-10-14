@@ -1,0 +1,426 @@
+//! Погода и время суток (`WeatherManager`, `Weather` оригинала, `lib/engine/weather/`). Сутки делят
+//! четыре границы из `weather.xml` (`WeatherCommonSets`: восход, день, закат, ночь, в часах); у
+//! каждой погоды на каждое время суток — свои цвета неба, тумана, рассеянного и прямого света,
+//! солнца, растений и бликов, свои лайтмап и облака (`weatherdetail.xml` карты), видимость и
+//! прозрачность теней, скорость облаков, постэффект. Цвета и текстуры меняются ступенью — когда
+//! вызывают `UpdateDayTime`: при загрузке карты, из скриптов (`UpdateWeather`, `SetWeather`) и при
+//! выезде из города, а не сами по ходу времени. Солнце — по высотам карты на восход, день и закат
+//! (`SUN_*_ASCENTION`), ночью на горизонте.
+//!
+//! Погода карты — случайная из тех, что есть и в `weather.xml`, и в её `weatherdetail.xml`;
+//! гроза (`WeatherThunderstorm`) время от времени вспыхивает молнией: цвета на миг белеют и за
+//! `m_thunderWorktime` мс возвращаются. Ветер раз в `windChangeVelTime` секунд меняет силу, раз в
+//! `windChangeDirTime` — направление. Дождь, частицы молний и звук — забота частиц и звука (этап 6).
+
+use crate::combat::Rand;
+use crate::formats::xml;
+use crate::game::Game;
+use glam::Vec3;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const SUNRISE: usize = 0;
+pub const DAY: usize = 1;
+pub const SUNSET: usize = 2;
+pub const NIGHT: usize = 3;
+const TYPES: [&str; 4] = ["sunrise", "day", "sunset", "night"];
+
+/// Цвета погоды (`ColorItems`).
+pub const SKY: usize = 0;
+pub const FOG: usize = 1;
+pub const AMBIENT: usize = 2;
+pub const DIFFUSE: usize = 3;
+pub const SUN: usize = 4;
+pub const PLANT: usize = 5;
+pub const SPECULAR: usize = 6;
+const ITEMS: [&str; 7] = ["Sky", "Fog", "Ambient", "Diffuse", "Sun", "Plant", "Specular"];
+
+/// Ветер (`WindInfo`).
+#[derive(Clone)]
+pub struct Wind {
+    max: f32,
+    min: f32,
+    change_vel: f32,
+    change_dir: f32,
+    prev: Vec3,
+    pub current: Vec3,
+    pub delta: Vec3,
+    vel_timer: f32,
+    dir_timer: f32,
+}
+
+impl Wind {
+    fn read(el: Option<&xml::Element>) -> Self {
+        let num = |name: &str, d: f32| el.and_then(|e| e.attr_f32(name)).unwrap_or(d);
+        let start = Vec3::new(0.01, 0.0, 0.01);
+        Wind {
+            max: num("windMaxVel", 0.0),
+            min: num("windMinVel", 0.0),
+            change_vel: num("windChangeVelTime", 100_000.0),
+            change_dir: num("windChangeDirTime", 100_000.0),
+            prev: start,
+            current: start,
+            delta: Vec3::ZERO,
+            vel_timer: 0.0,
+            dir_timer: 0.0,
+        }
+    }
+
+    /// `CalculateCurWind`: новая сила в пределах [min, max] шагами 1/10000, направление не
+    /// меняется; поворот вокруг вертикали на случайный угол в [-π/2, π/2).
+    fn update(&mut self, dt: f32, rand: &mut Rand) {
+        let prev = self.prev;
+        self.prev = self.current;
+        self.vel_timer += dt;
+        self.dir_timer += dt;
+        if self.vel_timer > self.change_vel {
+            self.vel_timer -= self.change_vel;
+            let r = (10_000 * rand.next() as i32) / 0x8000;
+            let speed = (self.max - self.min) * r as f32 * 0.000_099_999_997 + self.min;
+            self.current = self.current.normalize_or_zero() * speed;
+        }
+        if self.dir_timer > self.change_dir {
+            self.dir_timer -= self.change_dir;
+            let r = (10_000 * rand.next() as i32) / 0x8000;
+            let angle = r as f64 * 0.000_314_159_26_f32 as f64 - 1.570_796_4_f32 as f64;
+            let (s, c) = (angle.sin() as f32, angle.cos() as f32);
+            let v = self.current;
+            self.current.x = v.x * c + s * v.z;
+            self.current.z = v.x * -s + c * v.z;
+        }
+        self.delta = self.current - prev;
+    }
+}
+
+/// Гроза (`WeatherThunderstorm`): числа в миллисекундах.
+#[derive(Clone)]
+struct Thunder {
+    min_duty: i32,
+    max_duty: i32,
+    min_period: i32,
+    max_period: i32,
+    worktime: i32,
+    timeout: i32,
+    last: i64,
+    started: i64,
+    active: bool,
+    lerp: f32,
+    /// Эффектов молнии: `ET_PS_LIGHT_WEATHER1` и `lightEffectName1…N` из погоды.
+    effects: usize,
+}
+
+impl Thunder {
+    /// `rand() % max`, поднятое до `min` и потом опущенное до `max` (если `min > max`, как бывает
+    /// в данных, верх берёт `max`).
+    fn draw(min: i32, max: i32, rand: &mut Rand) -> i32 {
+        ((rand.next() as i32) % max.max(1)).max(min).min(max)
+    }
+
+    fn redraw(&mut self, rand: &mut Rand) {
+        self.worktime = Self::draw(self.min_duty, self.max_duty, rand);
+        self.timeout = Self::draw(self.min_period, self.max_period, rand);
+    }
+}
+
+/// Одна погода (`Weather` и её классы).
+#[derive(Clone)]
+pub struct Kind {
+    pub name: String,
+    pub class: String,
+    /// Цвета 0…255: [предмет][время суток].
+    colors: [[Vec3; 4]; 7],
+    pub shadow_visible: [bool; 4],
+    pub shadow_transparency: [f32; 4],
+    clouds_speed: [f32; 4],
+    /// Во сколько раз погода сокращает туман (`reduceDistFactor`: ненастье и туман).
+    pub reduce: f32,
+    pub sky_dome_factor: f32,
+    pub post_effects: [String; 4],
+    lightmaps: [String; 4],
+    clouds: [String; 4],
+    pub wind: Wind,
+    thunder: Option<Thunder>,
+}
+
+/// `SafeVectorAttrib`: «r g b».
+fn vector(el: &xml::Element, name: &str) -> Option<Vec3> {
+    el.attr_floats(name).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]))
+}
+
+impl Kind {
+    /// `DefaultInitialize` + `ReadFromXmlNode` своего класса. `rand()` тратится, как в оригинале:
+    /// у грозы по два раза при заведении и при чтении.
+    fn read(item: &xml::Element, rand: &mut Rand) -> Kind {
+        let class = item.attr("class").unwrap_or("WeatherClear").to_string();
+        let (full, half, quarter) = (Vec3::splat(255.0), Vec3::splat(128.0), Vec3::splat(64.0));
+        let init = [half, full, half, quarter];
+        let mut colors = [init; 7];
+        for (i, tag) in ITEMS.iter().enumerate() {
+            if let Some(node) = item.child(tag) {
+                for (j, t) in TYPES.iter().enumerate() {
+                    colors[i][j] = vector(node, &format!("{t}Color")).unwrap_or(init[j]);
+                }
+            }
+        }
+        let per_time = |tag: &str, default: f32| -> [f32; 4] {
+            let mut out = [default; 4];
+            if let Some(node) = item.child(tag) {
+                for (j, t) in TYPES.iter().enumerate() {
+                    out[j] = node.attr_f32(t).unwrap_or(default);
+                }
+            }
+            out
+        };
+        let shadow_visible = per_time("ShadowVisibility", 1.0).map(|v| v != 0.0);
+        let mut post_effects: [String; 4] = std::array::from_fn(|_| "NoEffect".to_string());
+        if let Some(node) = item.child("PostEffect") {
+            for (j, t) in TYPES.iter().enumerate() {
+                if let Some(v) = node.attr(t) {
+                    post_effects[j] = v.to_string();
+                }
+            }
+        }
+        let mut thunder = None;
+        let reduce = match class.as_str() {
+            "WeatherFoggy" => item.attr_f32("reduceDistFactor").unwrap_or(0.5),
+            "WeatherInclement" | "WeatherThunderstorm" => item.attr_f32("reduceDistFactor").unwrap_or(1.0),
+            _ => 1.0,
+        };
+        if class == "WeatherThunderstorm" {
+            let mut t = Thunder { min_duty: 300, max_duty: 600, min_period: 30_000, max_period: 60_000, worktime: 0, timeout: 0, last: 0, started: 0, active: false, lerp: 0.0, effects: 1 };
+            t.redraw(rand);
+            let int = |name: &str, d: i32| item.attr(name).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+            (t.min_duty, t.max_duty, t.min_period, t.max_period) = (int("minThunderDuty", t.min_duty), int("maxThunderDuty", t.max_duty), int("minThunderPeriod", t.min_period), int("maxThunderPeriod", t.max_period));
+            t.redraw(rand);
+            t.effects = 1 + item.attr("lightEffectCount").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
+            thunder = Some(t);
+        }
+        Kind {
+            name: item.attr("name").unwrap_or("").to_string(),
+            class,
+            colors,
+            shadow_visible,
+            shadow_transparency: per_time("ShadowTransparency", 0.5),
+            clouds_speed: per_time("cloudsSpeed", 0.1),
+            reduce,
+            sky_dome_factor: item.attr_f32("skyDomeFactor").unwrap_or(1.0),
+            post_effects,
+            lightmaps: std::array::from_fn(|_| "LoadMe.txt".to_string()),
+            clouds: std::array::from_fn(|_| "LoadMe.txt".to_string()),
+            wind: Wind::read(item.child("WindInfo")),
+            thunder,
+        }
+    }
+}
+
+/// Солнце карты (`SUN_AZIMUTH`, `SUN_*_ASCENTION`), градусы.
+#[derive(Clone, Copy)]
+pub struct Sun {
+    pub azimuth: f32,
+    pub ascention: [f32; 3],
+}
+
+impl Sun {
+    /// Ключи `.ssl` карты; без ключа — как `CLevel::Load` (азимут 45, день 99, восход 53, закат 127).
+    pub fn from_keys(keys: &HashMap<String, String>) -> Self {
+        let num = |k: &str, d: f32| keys.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
+        Sun { azimuth: num("SUN_AZIMUTH", 45.0), ascention: [num("SUN_RISE_ASCENTION", 53.0), num("SUN_DAY_ASCENTION", 99.0), num("SUN_SET_ASCENTION", 127.0)] }
+    }
+
+    /// Направление на солнце (`CWorld::UpdateSun`): x — cos азимута, z — sin; ночью на горизонте.
+    pub fn direction(&self, day_time: usize) -> Vec3 {
+        let asc = self.ascention.get(day_time).copied().unwrap_or(0.0).to_radians();
+        let az = (self.azimuth as f64).to_radians();
+        Vec3::new((az.cos() as f32) * asc.cos(), asc.sin(), (az.sin() as f32) * asc.cos()).normalize()
+    }
+}
+
+pub struct Weather {
+    /// Границы суток в секундах (`m_globalTimeParams`).
+    times: [f32; 4],
+    pub stars: String,
+    pub kinds: Vec<Kind>,
+    pub current: usize,
+    pub day_time: usize,
+    /// Цвета сейчас (0…255), с вспышкой молнии.
+    colors: [Vec3; 7],
+    /// Сдвиг облаков по текстуре.
+    pub clouds_offset: f32,
+    sun: Sun,
+    /// Лайтмап и облака надо перечитать (`m_isWeatherActual`).
+    pub stale: bool,
+}
+
+impl Weather {
+    /// `ReadFromXmlFile`: погоды из `weather.xml`, у которых есть запись в `weatherdetail.xml`
+    /// карты, по порядку файла; активная — `rand() % число`.
+    pub fn load(game: &Game, detail: &Path, sun: Sun, rand: &mut Rand) -> Option<Weather> {
+        let root = xml::load(&game.root.join("data/weather.xml")).ok()?;
+        let common = root.child("WeatherCommonSets");
+        let names = ["sunriseTime", "dayTime", "sunsetTime", "nightTime"];
+        let times = names.map(|n| common.and_then(|c| c.attr_f32(n)).unwrap_or(0.0) * 3600.0);
+        let stars = common.and_then(|c| c.attr("starsTexture")).unwrap_or("").to_string();
+        let detail = xml::load(detail).ok()?;
+        let details: Vec<&xml::Element> = detail.children_named("WeatherItem").collect();
+        let mut kinds = Vec::new();
+        for item in root.children_named("WeatherItem") {
+            let mut kind = Kind::read(item, rand);
+            let Some(d) = details.iter().find(|d| d.attr("name") == Some(kind.name.as_str())) else { continue };
+            for c in d.children_named("ColorType") {
+                if let Some(j) = TYPES.iter().position(|t| Some(*t) == c.attr("name")) {
+                    kind.lightmaps[j] = c.attr("LightmapTexture").unwrap_or("").to_string();
+                    kind.clouds[j] = c.attr("CloudsTexture").unwrap_or("").to_string();
+                }
+            }
+            kinds.push(kind);
+        }
+        if kinds.is_empty() {
+            println!("погода: ни одной погоды карты нет в weather.xml");
+            return None;
+        }
+        let current = rand.next() as usize % kinds.len();
+        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true };
+        w.set_active(current);
+        Some(w)
+    }
+
+    pub fn kind(&self) -> &Kind {
+        &self.kinds[self.current]
+    }
+
+    /// `SetActiveWeather`: у грозы новая молния сразу (`SetUp`).
+    pub fn set_active(&mut self, index: usize) {
+        if index >= self.kinds.len() {
+            println!("погода: нет погоды {index}");
+            return;
+        }
+        if index != self.current {
+            self.stale = true;
+        }
+        self.current = index;
+        if let Some(t) = self.kinds[index].thunder.as_mut() {
+            t.timeout = 0;
+        }
+    }
+
+    /// `UpdateDayTime`: время суток по игровому времени (час, минута, день — третье число списка
+    /// оригинал складывает как секунды) и цвета на него. Возвращает, сменилось ли время суток.
+    pub fn update_day_time(&mut self, time: [i32; 5]) -> bool {
+        let secs = (time[2] + 60 * time[1] + 3600 * time[0]) as f32;
+        let t = &self.times;
+        let old = self.day_time;
+        self.day_time = if secs >= t[0] && secs < t[1] {
+            SUNRISE
+        } else if secs >= t[1] && secs < t[2] {
+            DAY
+        } else if secs >= t[2] && secs < t[3] {
+            SUNSET
+        } else {
+            NIGHT
+        };
+        self.update_colors();
+        if old != self.day_time {
+            self.stale = true;
+        }
+        old != self.day_time
+    }
+
+    /// `UpdateColors`: цвета времени суток; у грозы во вспышке — от белого к своим.
+    fn update_colors(&mut self) {
+        let kind = &self.kinds[self.current];
+        for i in 0..7 {
+            let mut c = kind.colors[i][self.day_time];
+            if let Some(t) = kind.thunder.as_ref().filter(|t| t.active) {
+                c = (c - Vec3::splat(255.0)) * t.lerp + Vec3::splat(255.0);
+            }
+            self.colors[i] = c;
+        }
+    }
+
+    /// Кадр (`UpdateWheatherParticles` и `Render` погоды): ветер, молния по часам `now_ms`, цвета,
+    /// сдвиг облаков. `dt` — секунды кадра.
+    pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
+        let day_time = self.day_time;
+        let kind = &mut self.kinds[self.current];
+        kind.wind.update(dt, rand);
+        if let Some(t) = kind.thunder.as_mut() {
+            if now_ms - t.last > t.timeout as i64 {
+                t.redraw(rand);
+                (t.active, t.started, t.last, t.lerp) = (true, now_ms, now_ms, 1.0);
+                // Частицы молний — этап 6, но `rand()` на них тратится: сколько (`% 4`), какая
+                // (если их больше одной) и куда по ширине экрана.
+                for _ in 0..rand.next() % 4 {
+                    if t.effects > 1 {
+                        rand.next();
+                    }
+                    rand.next();
+                }
+            }
+            let elapsed = now_ms - t.started;
+            if elapsed > t.worktime as i64 {
+                t.active = false;
+            }
+            if t.active {
+                t.lerp = elapsed as f32 / t.worktime.max(1) as f32;
+            }
+        }
+        self.clouds_offset += dt * kind.clouds_speed[day_time];
+        self.update_colors();
+    }
+
+    /// Цвет 0…1.
+    pub fn color(&self, item: usize) -> Vec3 {
+        self.colors[item] / 255.0
+    }
+
+    pub fn sun_dir(&self) -> Vec3 {
+        self.sun.direction(self.day_time)
+    }
+
+    pub fn shadow(&self) -> (bool, f32) {
+        let k = self.kind();
+        (k.shadow_visible[self.day_time], k.shadow_transparency[self.day_time])
+    }
+
+    pub fn lightmap(&self, level_dir: &Path) -> Option<PathBuf> {
+        let name = &self.kind().lightmaps[self.day_time];
+        Some(level_dir.join(name)).filter(|p| !name.is_empty() && p.is_file())
+    }
+
+    pub fn clouds(&self, game: &Game) -> Option<PathBuf> {
+        let name = &self.kind().clouds[self.day_time];
+        Some(game.root.join("data/weathertexs").join(name)).filter(|p| !name.is_empty() && p.is_file())
+    }
+
+    pub fn stars(&self, game: &Game) -> Option<PathBuf> {
+        Some(game.root.join("data/weathertexs").join(&self.stars)).filter(|p| !self.stars.is_empty() && p.is_file())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_time_steps_and_sun() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
+        let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
+        let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).expect("погода r1m1");
+        assert_eq!(w.kinds.len(), 2);
+        // Новая игра: время 0, день месяца 1 — ночь. 10:00 — ещё восход (день с 11:30).
+        assert!(!w.update_day_time([0, 0, 1, 1, 0]));
+        assert_eq!(w.day_time, NIGHT);
+        assert!(w.update_day_time([10, 0, 10, 9, 2234]));
+        assert_eq!(w.day_time, SUNRISE);
+        w.update_day_time([12, 0, 10, 9, 2234]);
+        assert_eq!(w.day_time, DAY);
+        assert!(w.sun_dir().y > 0.8);
+        w.update_day_time([23, 40, 10, 9, 2234]);
+        assert_eq!(w.day_time, NIGHT);
+        assert!(w.sun_dir().y.abs() < 1e-5);
+        assert!(!w.shadow().0);
+        assert!(w.lightmap(&game.root.join("data/maps/r1m1")).is_some());
+    }
+}

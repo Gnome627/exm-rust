@@ -14,6 +14,9 @@ struct Globals {
     // x, y, z — дальние границы каскадов теней по глубине, w — сторона карты теней
     splits: vec4<f32>,
     shadow_vp: array<mat4x4<f32>, 3>,
+    // Погода: x — сдвиг облаков, y — сила тени (`ShadowTransparency` / 128), z — тени есть (1)
+    // или нет (0), w — не занято.
+    weather: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -25,7 +28,7 @@ struct Globals {
 // край тени размывается выборкой 3x3.
 fn sun_visibility(world: vec3<f32>) -> f32 {
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
-    if (depth >= g.splits.z) {
+    if (depth >= g.splits.z || g.weather.z < 0.5) {
         return 1.0;
     }
     var index = 0;
@@ -48,11 +51,10 @@ fn sun_visibility(world: vec3<f32>) -> f32 {
     return mix(sum / 9.0, 1.0, smoothstep(g.splits.z * 0.8, g.splits.z, depth));
 }
 
-// Во сколько раз тень темнее света: остаётся рассеянный свет неба, поэтому тень
-// получает его оттенок.
+// Во сколько раз тень темнее света — как тени на земле у оригинала (`lsdetailedshadows.fx`):
+// `1 - тень * ShadowTransparency / 128` погоды и времени суток.
 fn shade(visibility: f32) -> vec3<f32> {
-    let shadowed = g.ambient.rgb / (g.ambient.rgb + g.diffuse.rgb * 0.75);
-    return mix(shadowed, vec3<f32>(1.0), visibility);
+    return vec3<f32>(1.0 - (1.0 - visibility) * g.weather.y);
 }
 
 // Туман линейный по глубине вдоль взгляда, как VertexFog оригинала.

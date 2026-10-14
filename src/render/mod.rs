@@ -47,6 +47,23 @@ struct Globals {
     params: [f32; 4],
     splits: [f32; 4],
     shadow_vp: [[[f32; 4]; 4]; CASCADES],
+    weather: [f32; 4],
+}
+
+/// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
+pub struct Look {
+    pub sky: Vec3,
+    pub fog: Vec3,
+    pub ambient: Vec3,
+    pub diffuse: Vec3,
+    pub sun: Vec3,
+    pub shadows: bool,
+    /// `ShadowTransparency` погоды (0…128 и больше).
+    pub shadow_transparency: f32,
+    /// Во сколько раз погода сокращает туман (`reduceDistFactor`).
+    pub fog_reduce: f32,
+    pub clouds_offset: f32,
+    pub stars: bool,
 }
 
 #[repr(C)]
@@ -207,7 +224,20 @@ pub struct Renderer {
     cascade_buffers: Vec<wgpu::Buffer>,
     cascade_binds: Vec<wgpu::BindGroup>,
     sky_pipeline: wgpu::RenderPipeline,
+    stars_pipeline: wgpu::RenderPipeline,
+    /// Купол неба: облака, звёзды (если есть текстура), сетка и её сторона.
     sky: Option<(wgpu::BindGroup, wgpu::Buffer, wgpu::Buffer, u32)>,
+    stars: Option<wgpu::BindGroup>,
+    show_stars: bool,
+    sky_width: f32,
+    sky_layout: wgpu::BindGroupLayout,
+    /// Чем перестраивать привязку общих данных при смене лайтмапа.
+    globals_layout: wgpu::BindGroupLayout,
+    shadow_array: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    /// Туман без погоды (начало, конец) и есть ли тени.
+    fog_base: (f32, f32),
+    shadows_on: bool,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_bind: wgpu::BindGroup,
     terrain_vertices: wgpu::Buffer,
@@ -551,6 +581,8 @@ impl Renderer {
             params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
             splits: [SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], SHADOW_SIZE as f32],
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
+            // Без погоды — тени как днём у `Weather_Clear` (23 / 128).
+            weather: [0.0, 23.0 / 128.0, 1.0, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -670,6 +702,20 @@ impl Renderer {
         let sky_pipeline = pipeline(&device, format, PipelineSpec {
             label: "sky",
             source: include_str!("sky.wgsl"),
+            layouts: &[&globals_layout, &sky_layout],
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SkyVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32],
+            }],
+            cull: false,
+            blend: true,
+            bias: false,
+            underlay: false,
+        });
+        let stars_pipeline = pipeline(&device, format, PipelineSpec {
+            label: "stars",
+            source: &include_str!("sky.wgsl").replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs("),
             layouts: &[&globals_layout, &sky_layout],
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<SkyVertex>() as u64,
@@ -971,7 +1017,17 @@ impl Renderer {
             cascade_buffers,
             cascade_binds,
             sky_pipeline,
+            stars_pipeline,
             sky,
+            stars: None,
+            show_stars: false,
+            sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
+            sky_layout,
+            globals_layout,
+            shadow_array,
+            shadow_sampler,
+            fog_base: fog,
+            shadows_on: true,
             terrain_pipeline,
             terrain_bind,
             terrain_vertices,
@@ -1004,6 +1060,72 @@ impl Renderer {
             device,
             queue,
         })
+    }
+
+    /// Свет и туман погоды на время суток (`WeatherManager`): цвета, солнце, тени, туман, облака,
+    /// звёзды. Фон кадра — цвет тумана (`SetFrameClearColor`).
+    pub fn set_look(&mut self, look: &Look) {
+        self.globals.sun = look.sun.extend(0.0).into();
+        self.globals.ambient = look.ambient.extend(1.0).into();
+        self.globals.diffuse = look.diffuse.extend(1.0).into();
+        self.globals.fog = look.fog.extend(1.0).into();
+        self.globals.sky = look.sky.extend(1.0).into();
+        self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
+        self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
+        self.globals.weather = [look.clouds_offset, look.shadow_transparency / 128.0, if look.shadows { 1.0 } else { 0.0 }, 0.0];
+        self.background = wgpu::Color { r: look.fog.x as f64, g: look.fog.y as f64, b: look.fog.z as f64, a: 1.0 };
+        self.sun_dir = look.sun;
+        self.shadows_on = look.shadows;
+        self.show_stars = look.stars;
+    }
+
+    /// Сменить лайтмап земли (`ChangeLightmapTexture`).
+    pub fn set_lightmap(&mut self, path: &std::path::Path) {
+        let tex = match dds::load(path) {
+            Ok(tex) => tex,
+            Err(e) => {
+                eprintln!("лайтмап {}: {e:#}", path.display());
+                return;
+            }
+        };
+        let view = upload_texture(&self.device, &self.queue, &tex);
+        self.globals_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: &self.globals_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.globals_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(&self.device, wgpu::AddressMode::ClampToEdge, 1)) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+            ],
+        });
+    }
+
+    /// Привязка текстуры купола неба (облака или звёзды), повторяющейся по краям.
+    fn sky_bind(&self, path: &std::path::Path) -> Option<wgpu::BindGroup> {
+        let tex = dds::load(path).map_err(|e| eprintln!("небо {}: {e:#}", path.display())).ok()?;
+        let view = upload_texture(&self.device, &self.queue, &tex);
+        Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky"),
+            layout: &self.sky_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler(&self.device, wgpu::AddressMode::Repeat, 1)) },
+            ],
+        }))
+    }
+
+    /// Облака (`ChangeCloudsTexture`) и высота купола погоды (`m_weatherSkyDomeFactor`).
+    pub fn set_clouds(&mut self, path: &std::path::Path, dome_height: f32) {
+        let Some(bind) = self.sky_bind(path) else { return };
+        let (vertices, indices) = sky_dome_mesh(self.sky_width, dome_height);
+        self.sky = Some((bind, vertex_buffer(&self.device, &vertices), index_buffer(&self.device, &indices), indices.len() as u32));
+    }
+
+    /// Звёзды (`starsTexture`).
+    pub fn set_stars(&mut self, path: &std::path::Path) {
+        self.stars = self.sky_bind(path);
     }
 
     /// Завести подвижную модель; возвращает её номер для `set_dynamic`.
@@ -1147,8 +1269,10 @@ impl Renderer {
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
-        // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая.
-        for ((layer, bind), cascade) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades) {
+        // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
+        // каскады не рисуются.
+        let cascade_count = if self.shadows_on { CASCADES } else { 0 };
+        for ((layer, bind), cascade) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).take(cascade_count) {
             let planes = side_planes(*cascade);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
@@ -1210,6 +1334,11 @@ impl Renderer {
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..*count, 0, 0..1);
+                if let (true, Some(stars)) = (self.show_stars, &self.stars) {
+                    pass.set_pipeline(&self.stars_pipeline);
+                    pass.set_bind_group(1, stars, &[]);
+                    pass.draw_indexed(0..*count, 0, 0..1);
+                }
             }
 
             pass.set_pipeline(&self.terrain_pipeline);
@@ -1322,7 +1451,11 @@ impl TextureCache {
 
 /// Купол неба: сетка 20x20, параболоид над камерой, прозрачность спадает к краю.
 fn sky_dome(level: &Level) -> (Vec<SkyVertex>, Vec<u16>) {
-    let w = sky_dome_width(level.terrain.n as f32 / 16.0);
+    sky_dome_mesh(sky_dome_width(level.terrain.n as f32 / 16.0), level.sky_dome_height)
+}
+
+/// Сетка купола (`SetupSkyParams`): сторона `w`, высота в середине `height`.
+fn sky_dome_mesh(w: f32, height: f32) -> (Vec<SkyVertex>, Vec<u16>) {
     let step = w * 0.05;
     let lerp_half = w * 0.3535;
     let (fade_start, fade_length) = (lerp_half * 0.25, lerp_half * 0.75);
@@ -1333,7 +1466,7 @@ fn sky_dome(level: &Level) -> (Vec<SkyVertex>, Vec<u16>) {
             let r2 = dx * dx + dz * dz;
             let alpha = 1.0 - ((r2.sqrt() - fade_start) / fade_length).clamp(0.0, 1.0);
             vertices.push(SkyVertex {
-                pos: [dx, level.sky_dome_height - r2 / ATMO_RADIUS, dz],
+                pos: [dx, height - r2 / ATMO_RADIUS, dz],
                 uv: [col as f32 * 0.25, row as f32 * 0.25],
                 alpha,
             });

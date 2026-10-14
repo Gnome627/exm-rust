@@ -86,6 +86,49 @@ pub enum Command {
     Kill(i32),
 }
 
+/// Игровое время оригинала (`GameTime`): миллисекунды; в году 12 месяцев по 31 дню (но
+/// `SetGameTime` зажимает день в 1…30), год 372 дня.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GameTime {
+    pub ms: i64,
+}
+
+impl GameTime {
+    const YEAR: i64 = 32_140_800_000;
+    const MONTH: i64 = 2_678_400_000;
+    const DAY: i64 = 86_400_000;
+    const HOUR: i64 = 3_600_000;
+    const MINUTE: i64 = 60_000;
+
+    /// `setExpanded`: поля зажимаются в свои пределы, год — нет.
+    pub fn set(&mut self, hour: i32, minute: i32, day: i32, month: i32, year: i32) {
+        let (mth, d, h, min) = (month.clamp(1, 12) as i64, day.clamp(1, 30) as i64, hour.clamp(0, 23) as i64, minute.clamp(0, 59) as i64);
+        self.ms = 60_000 * (min + 60 * (h + 24 * (d + 31 * (mth + 12 * year as i64) - 32)));
+    }
+
+    /// `asAIParam`: час, минута, день, месяц, год.
+    pub fn list(&self) -> [i32; 5] {
+        let year = self.ms / Self::YEAR;
+        let r = self.ms % Self::YEAR;
+        let month = r / Self::MONTH + 1;
+        let r = r % Self::MONTH;
+        let day = r / Self::DAY + 1;
+        let r = r % Self::DAY;
+        [(r / Self::HOUR) as i32, (r % Self::HOUR / Self::MINUTE) as i32, day as i32, month as i32, year as i32]
+    }
+
+    /// `asAIParam24Hour`: час, минута, секунда.
+    pub fn hms(&self) -> [i32; 3] {
+        let r = self.ms % Self::YEAR % Self::MONTH % Self::DAY;
+        [(r / Self::HOUR) as i32, (r % Self::HOUR / Self::MINUTE) as i32, (r % Self::HOUR % Self::MINUTE / 1000) as i32]
+    }
+
+    /// `operator+=`: игровые секунды.
+    pub fn advance(&mut self, seconds: f32) {
+        self.ms += (seconds * 1000.0) as i64;
+    }
+}
+
 #[derive(Default)]
 pub struct World {
     pub entities: Vec<Entity>,
@@ -99,8 +142,9 @@ pub struct World {
     pub level_name: String,
     /// Сторона карты, м.
     pub level_size: f32,
-    /// Игровое время (`SetGameTime`): день, час, минута…, как его задали скрипты.
-    pub game_time: Vec<f32>,
+    /// Игровое время (`ObjContainer::m_GameTime`) и стоит ли оно (`PauseGameTime`).
+    pub time: GameTime,
+    pub time_paused: bool,
     /// Секунд с начала карты.
     pub clock: f64,
     /// События, поднятые объектами (`CauseEvent`): имя события и объект.

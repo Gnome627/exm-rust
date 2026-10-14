@@ -15,6 +15,7 @@ use crate::pilot::{self, force_to_point, passed_point, Pilot};
 use crate::combat::{self, Order};
 use crate::generator;
 use crate::wanderers;
+use crate::weather;
 use crate::zones;
 use crate::script::{Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
@@ -1032,6 +1033,10 @@ pub struct Drive {
     wander_inside: HashSet<(usize, usize, i32)>,
     wander_pending: HashMap<i32, glam::Vec2>,
     moveout: f32,
+    /// Погода и время суток карты (`weather.rs`); `None` — у карты нет погоды из `weather.xml`.
+    /// Высота купола неба без погоды (ширина / делитель карты).
+    pub weather: Option<weather::Weather>,
+    sky_dome_base: f32,
     /// Объекты реестра турелей (по номеру цели уровня) и обратно: турель — такой же объект сцены,
     /// как машина, её видят скрипты, команды бьют её и узнают о её выстрелах.
     turret_ids: Vec<Option<i32>>,
@@ -1163,6 +1168,11 @@ impl Drive {
             zone_seq: 0,
             camera_pos: Vec3::ZERO,
             zone_waves: 0,
+            weather: None,
+            sky_dome_base: {
+                let divider = level.keys.get("SKYDOMEDIVIDER").and_then(|v| v.trim().parse::<f32>().ok()).filter(|d| *d > 0.0).unwrap_or(8.0);
+                crate::level::sky_dome_width(level.terrain.n as f32 / 16.0) / divider
+            },
             turret_ids: Vec::new(),
             turret_of: HashMap::new(),
             wanderers: Vec::new(),
@@ -1880,6 +1890,16 @@ impl Drive {
                     started.elapsed().as_secs_f32()
                 );
                 drop(sh);
+                // Погода (`WeatherManager::ReadFromXmlFile` + `UpdateDayTime` при загрузке мира):
+                // случайная из погод карты, время суток — по игровому времени (у новой игры 0 — ночь).
+                let detail = level.dir.join(level.keys.get("WEATHERDETAIL").filter(|v| !v.is_empty()).map_or("weatherdetail.xml", String::as_str));
+                let mut sh = script.shared.borrow_mut();
+                self.weather = weather::Weather::load(game, &detail, weather::Sun::from_keys(&level.keys), &mut sh.rand);
+                if let Some(w) = self.weather.as_mut() {
+                    w.update_day_time(sh.world.time.list());
+                    println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
+                }
+                drop(sh);
                 self.script = Some(script);
             }
             Err(e) => eprintln!("скрипты не загрузились: {e:#}"),
@@ -2457,6 +2477,54 @@ impl Drive {
         true
     }
 
+    /// Погода за шаг: просьбы скриптов (`UpdateWeather` — время суток заново, `SetWeather` — другая
+    /// погода и время суток) и шаг самой погоды (ветер, молнии, облака; `UpdateWheatherParticles`).
+    fn update_weather(&mut self) {
+        let (Some(w), Some(script)) = (self.weather.as_mut(), self.script.as_ref()) else { return };
+        let mut sh = script.shared.borrow_mut();
+        let sh = &mut *sh;
+        for ask in std::mem::take(&mut sh.weather) {
+            if let Some(i) = ask {
+                w.set_active(i);
+            }
+            let before = w.day_time;
+            w.update_day_time(sh.world.time.list());
+            if w.stale || before != w.day_time {
+                println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
+            }
+        }
+        w.frame(physics::STEP, (self.clock * 1000.0) as i64, &mut sh.rand);
+    }
+
+    /// Погода — рендереру: свет и туман каждый кадр, лайтмап, облака и звёзды — когда сменились.
+    fn sync_weather(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        let Some(w) = self.weather.as_mut() else { return };
+        if std::mem::take(&mut w.stale) {
+            if let Some(path) = w.lightmap(&level.dir) {
+                renderer.set_lightmap(&path);
+            }
+            if let Some(path) = w.clouds(game) {
+                renderer.set_clouds(&path, self.sky_dome_base / w.kind().sky_dome_factor);
+            }
+            if let Some(path) = w.stars(game) {
+                renderer.set_stars(&path);
+            }
+        }
+        let (shadows, shadow_transparency) = w.shadow();
+        renderer.set_look(&render::Look {
+            sky: w.color(weather::SKY),
+            fog: w.color(weather::FOG),
+            ambient: w.color(weather::AMBIENT),
+            diffuse: w.color(weather::DIFFUSE),
+            sun: w.sun_dir(),
+            shadows,
+            shadow_transparency,
+            fog_reduce: w.kind().reduce,
+            clouds_offset: w.clouds_offset,
+            stars: w.day_time == weather::NIGHT,
+        });
+    }
+
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
     /// у них есть место, они встают в мир — пока на тормозе, без водителя.
     fn spawn_scripted(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
@@ -2598,6 +2666,7 @@ impl Drive {
         self.fight(game, level);
         self.infect(game, level);
         self.wander(game, level);
+        self.update_weather();
         lap(7, &mut self.prof);
         for chest in &mut self.chests {
             chest.life -= physics::STEP;
@@ -2658,6 +2727,7 @@ impl Drive {
     /// Передать рендеру всё, что сдвинулось или сменило вид.
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         self.spawn_scripted(game, level, renderer);
+        self.sync_weather(game, level, renderer);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`);
         // разрушаемый объект — своими обломками.
         let hidden = Mat4::from_scale(Vec3::ZERO);
