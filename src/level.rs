@@ -93,6 +93,10 @@ pub struct Placement {
 
 /// Цель со здоровьем, собранная из нескольких расстановок: турель (дот и орудие).
 pub struct Target {
+    /// Имя объекта сцены (у детей заготовок — `<заготовка>_Child<N>`, как в `ObjPrefab::CreateChildren`)
+    /// и прототип.
+    pub name: String,
+    pub prototype: String,
     pub max_health: f32,
     /// Модель обломков и место, где она встаёт.
     pub wreck: Option<String>,
@@ -451,7 +455,8 @@ fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
 
 /// Поставить один объект по прототипу: простую модель, турель из частей (дот и орудие).
 /// Машины здесь не ставятся — у них своя сборка с физикой.
-fn place_prototype(game: &Game, proto: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
+#[allow(clippy::too_many_arguments)]
+fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     let wreck = |attr: &str| game.prototype_attr(proto, attr).filter(|m| game.model_file(m).is_some()).map(|m| m.to_ascii_lowercase());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
     if class == "Vehicle" || class == "RopeObj" {
@@ -469,6 +474,8 @@ fn place_prototype(game: &Game, proto: &str, belong: i32, pos: Vec3, rot: Quat, 
                 let base = glam::Mat4::from_rotation_translation(rot, pos);
                 let first = out.len();
                 targets.push(Target {
+                    name: name.to_string(),
+                    prototype: proto.to_string(),
                     max_health: game.prototype_f32(proto, "MaxHealth").unwrap_or(100.0),
                     wreck: wreck("DestroyedModel"),
                     pos,
@@ -505,7 +512,8 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
         let pos = Vec3::new(p[0], p[1], p[2]);
         let rot = parse_rot(obj.attr_floats("Rot"));
         let belong = obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1);
-        place_prototype(game, proto, belong, pos, rot, out, targets);
+        let name = obj.attr("Name").unwrap_or("");
+        place_prototype(game, proto, name, belong, pos, rot, out, targets);
 
         let Some(infos) = game.prototype_chain(proto).iter().find_map(|p| p.child("ObjInfos")) else { continue };
         // Что из заготовки уже записано в сцену своим объектом — второй раз не ставится.
@@ -514,8 +522,9 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
             .filter(|c| c.attr("Pos").is_some())
             .filter_map(|c| c.attr("Prototype").and_then(|p| game.prototype_attr(p, "Class")))
             .collect();
-        for info in infos.children_named("ObjInfo") {
+        for (n, info) in infos.children_named("ObjInfo").enumerate() {
             let Some(child) = info.attr("Prototype") else { continue };
+            let child_name = format!("{name}_Child{}", n + 1);
             let class = game.prototype_attr(child, "Class").unwrap_or("");
             if saved.contains(&class) {
                 continue;
@@ -541,7 +550,7 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
                     if class == "BreakableObject" || class == "StaticAutoGun" {
                         at.y = terrain.height(at.x, at.z) + rel.y;
                     }
-                    place_prototype(game, child, belong, at, child_rot, out, targets);
+                    place_prototype(game, child, &child_name, belong, at, child_rot, out, targets);
                 }
             }
         }

@@ -775,6 +775,10 @@ impl combat::View for SceneView<'_> {
     }
 
     fn range(&self, id: i32) -> Option<f32> {
+        // Турель — дальность её орудия (`StaticAutoGun::GetMaxFiringRangeAI`).
+        if let Some(Who::Turret(t)) = self.drive.who_of(id) {
+            return self.drive.turrets.iter().find(|x| x.target == t).map(|x| x.gun.spec.firing_range);
+        }
         self.unit(id).and(self.fighters.get(&id)).map(|f| f.range)
     }
 
@@ -1028,6 +1032,10 @@ pub struct Drive {
     wander_inside: HashSet<(usize, usize, i32)>,
     wander_pending: HashMap<i32, glam::Vec2>,
     moveout: f32,
+    /// Объекты реестра турелей (по номеру цели уровня) и обратно: турель — такой же объект сцены,
+    /// как машина, её видят скрипты, команды бьют её и узнают о её выстрелах.
+    turret_ids: Vec<Option<i32>>,
+    turret_of: HashMap<i32, usize>,
     /// Отношения группировок: общая со скриптами таблица, урон от игрока её снижает.
     relations: game::SharedRelations,
     /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
@@ -1155,6 +1163,8 @@ impl Drive {
             zone_seq: 0,
             camera_pos: Vec3::ZERO,
             zone_waves: 0,
+            turret_ids: Vec::new(),
+            turret_of: HashMap::new(),
             wanderers: Vec::new(),
             wander_teams: HashMap::new(),
             wander_gens: HashMap::new(),
@@ -1370,6 +1380,7 @@ impl Drive {
             *health -= raw;
             if *health <= 0.0 {
                 self.kills.push(Kill::Turret(target));
+                self.deaths.push(Who::Turret(target));
             }
         }
     }
@@ -1819,6 +1830,29 @@ impl Drive {
             self.catalog = Some(generator::Catalog::load(game));
             println!("зон заражения: {}", self.zones.len());
         }
+        // Турели и прочие составные объекты сцены — объекты реестра: записанные в сцену уже там,
+        // дети заготовок заводятся, как в `ObjPrefab::CreateChildren`.
+        self.turret_ids = level
+            .targets
+            .iter()
+            .map(|t| {
+                // Безымянная заготовка даёт детям имена `_Child<N>`, одинаковые у всех таких — их не ищем.
+                let named = !t.name.is_empty() && !t.name.starts_with("_Child");
+                let id = w.find(&t.name).filter(|_| named).or_else(|| {
+                    let (class, kind) = w.class_of(&t.prototype);
+                    let parent = t.name.rsplit_once("_Child").and_then(|(p, _)| w.find(p));
+                    let mut e = world::Entity::new(t.name.clone(), t.prototype.clone(), class, kind, t.belong, parent);
+                    (e.pos, e.rot, e.radius) = (t.pos, t.rot, t.intersection);
+                    Some(w.add(e))
+                })?;
+                if let Some(e) = w.get_mut(id) {
+                    (e.pos, e.rot, e.radius, e.belong) = (t.pos, t.rot, t.intersection, t.belong);
+                    e.health = Some((t.max_health, t.max_health));
+                }
+                Some(id)
+            })
+            .collect();
+        self.turret_of = self.turret_ids.iter().enumerate().filter_map(|(t, id)| Some(((*id)?, t))).collect();
         let mut entities = vec![w.player_vehicle()];
         entities.extend(level.vehicles.iter().map(|v| w.find(&v.name).filter(|_| !v.name.is_empty())));
         for (n, id) in entities.iter().enumerate() {
@@ -1883,6 +1917,15 @@ impl Drive {
                 e.size = unit.size;
                 let who = if n == 0 { Who::Player } else { Who::Other(n - 1) };
                 if self.deaths.contains(&who) {
+                    deaths.push(e.name.clone());
+                }
+            }
+            for (t, id) in self.turret_ids.iter().enumerate() {
+                let Some(e) = id.and_then(|id| sh.world.get_mut(id)) else { continue };
+                let health = self.target_health[t];
+                e.health = Some((health.max(0.0), e.health.map_or(health, |h| h.1)));
+                if self.deaths.contains(&Who::Turret(t)) {
+                    e.alive = false;
                     deaths.push(e.name.clone());
                 }
             }
@@ -1996,9 +2039,10 @@ impl Drive {
 
     /// Кто это в бою: машина по номеру реестра.
     fn who_of(&self, entity: i32) -> Option<Who> {
-        match self.entities.iter().position(|e| *e == Some(entity))? {
-            0 => Some(Who::Player),
-            n => Some(Who::Other(n - 1)),
+        match self.entities.iter().position(|e| *e == Some(entity)) {
+            Some(0) => Some(Who::Player),
+            Some(n) => Some(Who::Other(n - 1)),
+            None => self.turret_of.get(&entity).map(|&t| Who::Turret(t)),
         }
     }
 
@@ -2006,7 +2050,7 @@ impl Drive {
         match who {
             Who::Player => self.entities.first().copied().flatten(),
             Who::Other(i) => self.entities.get(i + 1).copied().flatten(),
-            Who::Turret(_) => None,
+            Who::Turret(t) => self.turret_ids.get(t).copied().flatten(),
         }
     }
 
