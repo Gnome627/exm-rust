@@ -306,6 +306,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
+                // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
+                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = v end").set_name("SetVar").eval(),
+                "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return t and t[k] end").set_name("Var").eval(),
                 // Триггер (`Trigger::Activate`, `Deactivate`).
                 "Activate" | "Deactivate" | "IsActivated" | "GetCallObjName" | "IncCount" | "GetCount" => {
                     let index = match s.borrow().world.get(id).map(|e| e.kind) {
@@ -373,6 +376,7 @@ fn activate(t: &mut Trigger, clock: f64) {
 
 /// Векторы — таблицы с полями `x, y, z`, как их читают скрипты (`pos.x`).
 const PRELUDE: &str = r#"
+__TriggerVars = {}
 local VectorMeta = {}
 VectorMeta.__index = VectorMeta
 VectorMeta.__add = function(a, b) return CVector(a.x + b.x, a.y + b.y, a.z + b.z) end
