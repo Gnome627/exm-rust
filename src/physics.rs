@@ -116,6 +116,9 @@ fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
     Isometry3::from_parts(Translation3::new(pos.x, pos.y, pos.z), UnitQuaternion::from_quaternion(Quaternion::new(rot.w, rot.x, rot.y, rot.z)))
 }
 
+/// Через сколько шагов дерево запросов строится заново (раз в секунду).
+const QUERY_REBUILD_STEPS: u64 = 60;
+
 pub struct Physics {
     /// Неподвижное тело, на котором висит вся обстановка.
     world_body: RigidBodyHandle,
@@ -133,6 +136,8 @@ pub struct Physics {
     multibody_joints: MultibodyJointSet,
     ccd: CCDSolver,
     query: QueryPipeline,
+    /// Шагов мира с начала — для перестройки дерева запросов.
+    advances: u64,
     breakables: Vec<BreakableBody>,
     breakable_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
@@ -232,6 +237,7 @@ impl Physics {
             multibody_joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
             query: QueryPipeline::new(),
+            advances: 0,
             breakables: Vec::new(),
             prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
@@ -986,6 +992,14 @@ impl Physics {
             &(),
             &(),
         );
+        // Дерево запросов (лучи, поиск земли колёсами) rapier обновляет по шагам частично, и от
+        // каждой движущейся машины оно портится: запросы дорожают без конца (за полторы минуты
+        // боя шаг вырастал с 0,4 до 3,5 мс, в окне кадр — до десятков мс). Раз в секунду оно
+        // строится заново — это 0,85 мс на `r1m1`.
+        self.advances += 1;
+        if self.advances % QUERY_REBUILD_STEPS == 0 {
+            self.query.update(&self.colliders);
+        }
 
         // Во что машина упёрлась на этом шаге. Удар сильнее порога срывает объект с места, и он
         // падает как обычное тело; машина при этом почти не теряет ход. Слабый удар её останавливает.

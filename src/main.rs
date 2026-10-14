@@ -430,6 +430,20 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
         show_standing(game, level, &mut renderer, true);
     }
     renderer.render(&target.create_view(&Default::default()), &camera);
+    // EXM_PROFILE: сколько стоит кадр отрисовки — подготовка на процессоре и кадр целиком с
+    // ожиданием видеокарты (среднее по 20 кадрам).
+    if std::env::var_os("EXM_PROFILE").is_some() {
+        let view = target.create_view(&Default::default());
+        let (mut cpu, mut all) = (0.0f64, 0.0f64);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            renderer.render(&view, &camera);
+            cpu += t0.elapsed().as_secs_f64();
+            let _ = renderer.device.poll(wgpu::Maintain::Wait);
+            all += t0.elapsed().as_secs_f64();
+        }
+        println!("кадр отрисовки: процессор {:.2} мс, с видеокартой {:.2} мс", cpu / 20.0 * 1000.0, all / 20.0 * 1000.0);
+    }
 
     // Строки в буфере выровнены на 256 байт.
     let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
