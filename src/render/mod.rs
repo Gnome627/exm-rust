@@ -92,6 +92,77 @@ struct ModelGpu {
     instances: wgpu::Buffer,
     instance_count: u32,
     casts_shadow: bool,
+    /// Экземпляры по клеткам земли — для отсечения невидимого; пусто — рисовать все всегда.
+    chunks: Vec<Chunk>,
+}
+
+/// Клетка экземпляров модели: диапазон в буфере экземпляров и описывающий шар.
+struct Chunk {
+    range: std::ops::Range<u32>,
+    center: Vec3,
+    radius: f32,
+}
+
+/// Сторона клетки отсечения, м.
+const CHUNK: f32 = 256.0;
+
+/// Радиус модели по её габаритам из `.gam` (от начала модели).
+fn model_radius(model: &gam::Model) -> f32 {
+    Vec3::from(model.bbox_min).length().max(Vec3::from(model.bbox_max).length())
+}
+
+/// Разложить экземпляры по клеткам земли: отсортировать по клетке и посчитать шар каждой клетки
+/// (`radius` — радиус модели). Возвращает новый порядок (номера прежних экземпляров) и клетки.
+fn chunk_instances(instances: &[[f32; 16]], radius: f32) -> (Vec<usize>, Vec<Chunk>) {
+    let cell = |m: &[f32; 16]| ((m[14] / CHUNK).floor() as i32, (m[12] / CHUNK).floor() as i32);
+    let mut order: Vec<usize> = (0..instances.len()).collect();
+    order.sort_by_key(|&i| cell(&instances[i]));
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let key = cell(&instances[order[start]]);
+        let mut end = start;
+        let (mut lo, mut hi, mut scale) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0.0f32);
+        while end < order.len() && cell(&instances[order[end]]) == key {
+            let m = Mat4::from_cols_array(&instances[order[end]]);
+            let at = m.w_axis.truncate();
+            lo = lo.min(at);
+            hi = hi.max(at);
+            scale = scale.max(m.x_axis.truncate().length()).max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            end += 1;
+        }
+        chunks.push(Chunk { range: start as u32..end as u32, center: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5 + radius * scale });
+        start = end;
+    }
+    (order, chunks)
+}
+
+/// Плоскости отсечения из матрицы «мир -> экран»: левая, правая, нижняя, верхняя (нормаль внутрь).
+fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
+    let (r0, r1, r3) = (m.row(0), m.row(1), m.row(3));
+    [r3 + r0, r3 - r0, r3 + r1, r3 - r1].map(|p| p / p.truncate().length().max(1e-6))
+}
+
+/// Диапазоны экземпляров модели, чьи клетки видны (соседние склеены); у модели без клеток — все.
+/// `eye` — камера, направление взгляда и глубина, дальше которой всё тонет в тумане (туман
+/// считается по глубине вдоль взгляда, а не по расстоянию).
+fn visible_ranges(model: &ModelGpu, planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
+    if model.chunks.is_empty() {
+        return vec![0..model.instance_count];
+    }
+    let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+    for c in &model.chunks {
+        let inside = planes.iter().all(|p| p.truncate().dot(c.center) + p.w >= -c.radius)
+            && eye.is_none_or(|(at, forward, far)| (c.center - at).dot(forward) - c.radius <= far);
+        if !inside {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some(last) if last.end == c.range.start => last.end = c.range.end,
+            _ => ranges.push(c.range.clone()),
+        }
+    }
+    ranges
 }
 
 /// Геометрия в мировых координатах с одним материалом: куски дорог и обрывов.
@@ -750,6 +821,8 @@ impl Renderer {
             list.push(m.to_cols_array());
         }
         let mut model_index: HashMap<&str, usize> = HashMap::new();
+        // Куда переехал каждый экземпляр после сортировки по клеткам.
+        let mut new_slot: HashMap<&str, Vec<u32>> = HashMap::new();
         let mut ids: Vec<_> = by_model.keys().copied().collect();
         ids.sort_unstable();
         let mut models = Vec::new();
@@ -757,43 +830,55 @@ impl Renderer {
             let instances = &by_model[id];
             let Some(path) = game.model_file(id) else { continue };
             let loaded = gam::Model::load(&path).map_err(|e| format!("{e:#}")).and_then(|model| {
-                factory.model(&model, 0, Shading::Lit, &mut stats).ok_or_else(|| "нет скинов".to_string())
+                let radius = model_radius(&model);
+                factory.model(&model, 0, Shading::Lit, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
             });
             match loaded {
-                Ok((meshes, materials)) => {
+                Ok(((meshes, materials), radius)) => {
                     stats.models += 1;
                     stats.instances += instances.len();
+                    let (order, chunks) = chunk_instances(instances, radius);
+                    let sorted: Vec<[f32; 16]> = order.iter().map(|&i| instances[i]).collect();
+                    let mut slot = vec![0u32; order.len()];
+                    for (new, &old) in order.iter().enumerate() {
+                        slot[old] = new as u32;
+                    }
+                    new_slot.insert(id, slot);
                     // Буфер экземпляров можно дописывать: сбитые объекты двигаются.
                     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: None,
-                        contents: bytemuck::cast_slice(instances),
+                        contents: bytemuck::cast_slice(&sorted),
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id) });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id), chunks });
                 }
                 Err(e) => stats.failed_models.push(format!("{id}: {e}")),
             }
         }
 
-        let placement_slots = placement_keys.iter().map(|(id, instance)| model_index.get(id).map(|&m| (m, *instance))).collect();
+        let placement_slots = placement_keys.iter().map(|(id, instance)| model_index.get(id).map(|&m| (m, new_slot[id][*instance as usize]))).collect();
 
         let mut grass_models = Vec::new();
         match grass::load(game, &level.grass) {
             Ok(kinds) => {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|model| {
-                        factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).ok_or_else(|| "нет скинов".to_string())
+                        let radius = model_radius(&model);
+                        factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
                     });
                     match loaded {
-                        Ok((meshes, materials)) => {
+                        Ok(((meshes, materials), radius)) => {
                             stats.grass += kind.instances.len();
+                            let (order, chunks) = chunk_instances(&kind.instances, radius);
+                            let sorted: Vec<[f32; 16]> = order.iter().map(|&i| kind.instances[i]).collect();
                             grass_models.push(ModelGpu {
                                 meshes,
                                 materials,
-                                instances: vertex_buffer(&device, &kind.instances),
+                                instances: vertex_buffer(&device, &sorted),
                                 instance_count: kind.instances.len() as u32,
                                 casts_shadow: false,
+                                chunks,
                             });
                         }
                         Err(e) => stats.failed_models.push(format!("{}: {e}", kind.model.display())),
@@ -928,7 +1013,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 1, casts_shadow: true });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 1, casts_shadow: true, chunks: Vec::new() });
         Some(self.dynamic.len() - 1)
     }
 
@@ -1021,7 +1106,8 @@ impl Renderer {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая.
-        for (layer, bind) in self.shadow_layers.iter().zip(&self.cascade_binds) {
+        for ((layer, bind), cascade) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades) {
+            let planes = side_planes(*cascade);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
@@ -1036,12 +1122,18 @@ impl Renderer {
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, bind, &[]);
             for model in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow) {
+                let ranges = visible_ranges(model, &planes, None);
+                if ranges.is_empty() {
+                    continue;
+                }
                 pass.set_vertex_buffer(1, model.instances.slice(..));
                 for mesh in &model.meshes {
                     pass.set_bind_group(1, &model.materials[mesh.material].bind_group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..model.instance_count);
+                    for r in &ranges {
+                        pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                    }
                 }
             }
             pass.set_vertex_buffer(1, self.identity.slice(..));
@@ -1084,9 +1176,26 @@ impl Renderer {
             pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
 
+            let planes = side_planes(camera.view_proj(aspect));
+            let far = self.globals.params[3];
+            let visible: Vec<Vec<std::ops::Range<u32>>> = self
+                .models
+                .iter()
+                .chain(&self.dynamic)
+                .map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), far))))
+                .chain(self.grass.iter().map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), GRASS_DISTANCE)))))
+                .collect();
+            if std::env::var_os("EXM_PROFILE").is_some() {
+                let all: u32 = self.models.iter().chain(&self.dynamic).chain(&self.grass).map(|m| m.instance_count).sum();
+                let drawn: u32 = visible.iter().flatten().map(|r| r.end - r.start).sum();
+                println!("экземпляров в кадре: {drawn} из {all}");
+            }
             for two_sided in [false, true] {
                 pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
-                for model in self.models.iter().chain(&self.dynamic).chain(&self.grass) {
+                for (model, ranges) in self.models.iter().chain(&self.dynamic).chain(&self.grass).zip(&visible) {
+                    if ranges.is_empty() {
+                        continue;
+                    }
                     pass.set_vertex_buffer(1, model.instances.slice(..));
                     for mesh in &model.meshes {
                         let material = &model.materials[mesh.material];
@@ -1096,7 +1205,9 @@ impl Renderer {
                         pass.set_bind_group(1, &material.bind_group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..model.instance_count);
+                        for r in ranges {
+                            pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                        }
                     }
                 }
             }

@@ -249,7 +249,7 @@ fn main() -> Result<()> {
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = App { args, game, level, state: None, keys: HashSet::new(), looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now() };
+    let mut app = App { args, game, level, state: None, keys: HashSet::new(), looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -466,6 +466,9 @@ struct App {
     captured: bool,
     speed: f32,
     last: Instant,
+    /// Замер для заголовка окна: кадры, время игры (физика, скрипты) и подготовки отрисовки
+    /// на процессоре с прошлого обновления заголовка.
+    meter: (u32, f64, f64, Instant),
 }
 
 impl App {
@@ -673,11 +676,14 @@ impl ApplicationHandler for App {
                 let dt = (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
                 self.update(dt);
+                let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
                 match state.surface.get_current_texture() {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
+                        let drawing = Instant::now();
                         state.renderer.render(&view, &state.camera);
+                        self.meter.2 += drawing.elapsed().as_secs_f64();
                         frame.present();
                     }
                     // Поверхность устарела (свёрнутое окно, смена режима) — пересоздать.
@@ -685,6 +691,23 @@ impl ApplicationHandler for App {
                         state.surface.configure(&state.renderer.device, &state.config);
                     }
                     Err(e) => eprintln!("кадр: {e}"),
+                }
+                // Раз в секунду — частота кадров и куда уходит кадр, в заголовок окна.
+                self.meter.0 += 1;
+                self.meter.1 += (updated - now).as_secs_f64();
+                let since = self.meter.3.elapsed().as_secs_f64();
+                if since >= 1.0 {
+                    let (frames, game, draw, _) = self.meter;
+                    let n = frames.max(1) as f64;
+                    state.window.set_title(&format!(
+                        "exm — {}: {:.0} к/с, кадр {:.1} мс (игра {:.1}, отрисовка {:.1} мс)",
+                        self.level.name,
+                        n / since,
+                        since / n * 1000.0,
+                        game / n * 1000.0,
+                        draw / n * 1000.0
+                    ));
+                    self.meter = (0, 0.0, 0.0, Instant::now());
                 }
                 state.window.request_redraw();
             }
