@@ -23,6 +23,7 @@ mod weather;
 mod zones;
 mod script;
 mod squad;
+mod ui;
 mod world;
 mod vehicle;
 
@@ -422,6 +423,10 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     camera.pos = pos;
                     camera.look_at(target);
                 }
+                // Интерфейс езды поверх кадра.
+                let mut hud = ui::hud::Hud::new(game);
+                hud.update(&drive, game);
+                renderer.ui.sprites = hud.sprites();
             }
             None => {
                 println!("на карте нет машины игрока");
@@ -485,6 +490,8 @@ struct State {
     renderer: Renderer,
     camera: Camera,
     drive: Option<Drive>,
+    /// Интерфейс езды (есть, когда есть машина игрока).
+    hud: Option<ui::hud::Hud>,
     /// Свободная камера вместо вождения.
     free: bool,
     /// Непрожитое физикой время кадра.
@@ -550,7 +557,8 @@ impl App {
             show_standing(&self.game, &self.level, &mut renderer, false);
         }
         let free = drive.is_none() || self.args.cam.is_some();
-        Ok(State { window, surface, config, renderer, camera, drive, free, pending: 0.0 })
+        let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game));
+        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0 })
     }
 
     /// Забрать мышь под камеру или вернуть её системе.
@@ -720,6 +728,10 @@ impl ApplicationHandler for App {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
                         let drawing = Instant::now();
+                        if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
+                            hud.update(drive, &self.game);
+                            state.renderer.ui.sprites = hud.sprites();
+                        }
                         state.renderer.render(&view, &state.camera);
                         self.meter.2 += drawing.elapsed().as_secs_f64();
                         frame.present();

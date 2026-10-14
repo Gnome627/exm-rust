@@ -2,6 +2,7 @@
 //!
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
+pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
 use crate::game::Game;
@@ -276,6 +277,8 @@ pub struct Renderer {
     /// Отрезки трассеров на этот кадр.
     tracers: Vec<(Vec3, Vec3)>,
     pub stats: Stats,
+    /// Интерфейс поверх кадра.
+    pub ui: ui::UiPass,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -1057,6 +1060,7 @@ impl Renderer {
             tracers: Vec::new(),
             water,
             stats,
+            ui: ui::UiPass::new(&device, &queue, format),
             device,
             queue,
         })
@@ -1414,6 +1418,7 @@ impl Renderer {
                 pass.draw(0..tracer_vertices.len() as u32, 0..1);
             }
         }
+        self.ui.draw(&self.device, &self.queue, &mut encoder, target);
         self.queue.submit([encoder.finish()]);
     }
 }

@@ -27,7 +27,9 @@ pub fn load(path: &Path) -> Result<Texture> {
     if bytes.starts_with(b"DDS ") {
         parse_dds(&bytes).with_context(|| format!("DDS {}", path.display()))
     } else {
-        let img = image::load_from_memory(&bytes)
+        // У TGA нет сигнатуры — формат по расширению.
+        let tga = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga"));
+        let img = if tga { image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga) } else { image::load_from_memory(&bytes) }
             .with_context(|| format!("текстура {}", path.display()))?
             .into_rgba8();
         Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))

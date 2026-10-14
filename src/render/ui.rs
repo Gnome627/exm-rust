@@ -1,0 +1,187 @@
+//! Проход интерфейса: спрайты `ui::Sprite` поверх кадра. Пространство интерфейса растягивается
+//! на весь кадр (`ui_stretch` = `STRETCH`), смешивание по альфе, без глубины. Текстуры
+//! читаются по пути один раз; не найденная не рисуется.
+
+use crate::formats::dds;
+use crate::ui::Sprite;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Vertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+pub struct UiPass {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    white: wgpu::BindGroup,
+    textures: HashMap<PathBuf, Option<wgpu::BindGroup>>,
+    /// Спрайты на ближайший кадр и размер пространства интерфейса.
+    pub sprites: Vec<Sprite>,
+    pub space: (f32, f32),
+}
+
+const SHADER: &str = r#"
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var tex_sampler: sampler;
+
+@vertex
+fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VsOut {
+    var out: VsOut;
+    out.clip = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = uv;
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, tex_sampler, in.uv) * in.color;
+}
+"#;
+
+impl UiPass {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ui"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ui"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        // Текстуры интерфейса растягиваются линейно и повторяются (`TM_WRAP` 3).
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
+        let white = Self::bind(device, &layout, &sampler, &white_view);
+        UiPass { pipeline, layout, sampler, white, textures: HashMap::new(), sprites: Vec::new(), space: (1920.0, 1080.0) }
+    }
+
+    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui"),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+        })
+    }
+
+    /// Подготовить текстуры спрайтов (загрузка — один раз на путь).
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for s in &self.sprites {
+            let Some(path) = &s.texture else { continue };
+            if self.textures.contains_key(path) {
+                continue;
+            }
+            let bind = match dds::load(path) {
+                Ok(tex) => Some(Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &tex))),
+                Err(e) => {
+                    eprintln!("интерфейс: {}: {e:#}", path.display());
+                    None
+                }
+            };
+            self.textures.insert(path.clone(), bind);
+        }
+    }
+
+    /// Нарисовать спрайты поверх `target`.
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        if self.sprites.is_empty() {
+            return;
+        }
+        self.prepare(device, queue);
+        let (sw, sh) = self.space;
+        let mut vertices: Vec<Vertex> = Vec::with_capacity(self.sprites.len() * 6);
+        // Подряд идущие спрайты с одной текстурой — одним вызовом.
+        let mut batches: Vec<(Option<&PathBuf>, std::ops::Range<u32>)> = Vec::new();
+        for s in &self.sprites {
+            if s.texture.as_ref().is_some_and(|p| self.textures.get(p).is_none_or(|b| b.is_none())) {
+                continue;
+            }
+            let c = s.color;
+            let color = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, ((c >> 24) & 0xFF) as f32 / 255.0];
+            let x0 = s.rect.x / sw * 2.0 - 1.0;
+            let x1 = (s.rect.x + s.rect.w) / sw * 2.0 - 1.0;
+            let y0 = 1.0 - s.rect.y / sh * 2.0;
+            let y1 = 1.0 - (s.rect.y + s.rect.h) / sh * 2.0;
+            let [u0, v0, u1, v1] = s.uv;
+            let start = vertices.len() as u32;
+            let quad = [([x0, y0], [u0, v0]), ([x1, y0], [u1, v0]), ([x1, y1], [u1, v1]), ([x0, y0], [u0, v0]), ([x1, y1], [u1, v1]), ([x0, y1], [u0, v1])];
+            vertices.extend(quad.iter().map(|&(pos, uv)| Vertex { pos, uv, color }));
+            let end = vertices.len() as u32;
+            match batches.last_mut() {
+                Some((t, r)) if *t == s.texture.as_ref() && r.end == start => r.end = end,
+                _ => batches.push((s.texture.as_ref(), start..end)),
+            }
+        }
+        if vertices.is_empty() {
+            return;
+        }
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ui"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        for (tex, range) in batches {
+            let bind = match tex {
+                Some(p) => self.textures.get(p).and_then(|b| b.as_ref()).unwrap_or(&self.white),
+                None => &self.white,
+            };
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(range, 0..1);
+        }
+    }
+}
