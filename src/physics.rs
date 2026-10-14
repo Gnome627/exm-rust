@@ -23,7 +23,7 @@ const ANGULAR_DAMPING: f32 = 0.3;
 /// Без топлива машина игрока едет не быстрее этого, м/с (`MaxSpeedWithNoFuel`).
 pub const NO_FUEL_SPEED: f32 = 10.0 / 3.6;
 use glam::{Mat4, Quat, Vec3};
-use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
+use crate::wheels::{DynamicRayCastVehicleController, WheelTuning};
 use rapier3d::na::{DMatrix, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::prelude::*;
 
@@ -37,7 +37,6 @@ const MASS_SCALE: f32 = 10.0;
 /// Тормоз стоящей чужой машины: держит её на склоне, но от удара она откатывается.
 /// Длина пружины в покое и её ход на единицу `SuspensionRange`.
 const SUSPENSION_REST: f32 = 0.35;
-const SUSPENSION_TRAVEL: f32 = 0.3;
 /// На столько выше точки крепления начинается луч колеса. Луч, начатый под поверхностью,
 /// её не находит, и колесо проваливается; запас спасает на ударах, ямах и крутых склонах.
 const RAY_HEADROOM: f32 = 0.9;
@@ -601,11 +600,10 @@ impl Physics {
                 suspension_stiffness: stiffness,
                 suspension_compression: damping,
                 suspension_damping: damping,
-                max_suspension_travel: SUSPENSION_TRAVEL * wheel.suspension_range,
                 // Поперёк протектора шина держит в полтора раза сильнее (`mu2 = 1.5`).
                 friction_slip: 1.5,
-                // Потолок силы пружины — с запасом от веса машины: иначе тяжёлые садятся на днище.
-                max_suspension_force: mass * 9.81 * 4.0 / spec.wheels.len() as f32,
+                // Пружина шарнира ODE без потолка силы и без упоров хода (`wheel.cpp`).
+                max_suspension_force: f32::MAX,
                 ..Default::default()
             };
             controller.add_wheel(

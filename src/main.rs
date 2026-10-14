@@ -10,6 +10,7 @@ mod game;
 mod grass;
 mod level;
 mod physics;
+mod wheels;
 mod pilot;
 mod render;
 mod roads;
