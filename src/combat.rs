@@ -652,7 +652,8 @@ pub fn adjust_roles(sh: &mut Shared, team: i32, target: i32) {
             let first = !std::mem::replace(&mut sh.team_state(team).fought, true);
             if first || (std::env::var_os("EXM_DEBUG_AI").is_some() && sh.teams.get(&team).is_none_or(|t| t.tactic != Some(tactic))) {
                 let names: Vec<&str> = roles.iter().map(|&r| sh.tactics.roles[r].name.as_str()).collect();
-                let name = |id: i32| sh.world.get(id).map_or(String::new(), |e| e.name.clone());
+                // Безымянные объекты (команды странников и их охрана) — по прототипу и номеру.
+                let name = |id: i32| sh.world.get(id).map_or(String::new(), |e| if e.name.is_empty() { format!("{} #{id}", e.prototype) } else { e.name.clone() });
                 println!("бой: команда {} против {} — тактика {}, роли {}", name(team), name(target), sh.tactics.tactics[tactic].name, names.join(", "));
             }
             set_tactic(sh, team, Some(tactic));
@@ -673,6 +674,10 @@ pub fn take_notices(sh: &mut Shared) {
     for notice in std::mem::take(&mut sh.notices) {
         match notice {
             Notice::Seen { team, enemy } => {
+                // Караван и бродяга замеченных врагов не трогают (`_DoNoticeEnemy` пустой).
+                if sh.world.get(team).is_some_and(|t| matches!(t.class.as_str(), "CaravanTeam" | "VagabondTeam")) {
+                    continue;
+                }
                 let Some(ai) = sh.ais.get_mut(&team) else { continue };
                 if ai.state_names(&matrices).0 != "Attack" {
                     ai.ins_command(2, vec![Param::Id(enemy)]);
@@ -681,6 +686,11 @@ pub fn take_notices(sh: &mut Shared) {
             }
             Notice::Hit { team, attacker } => {
                 if !sh.ais.contains_key(&team) || !sh.world.enemies(team, attacker) {
+                    continue;
+                }
+                // Подбитый караван решает сам (`CaravanTeam::_DoUnderAttack`, `wanderers.rs`).
+                if sh.world.get(team).is_some_and(|t| t.class == "CaravanTeam") {
+                    sh.caravan_hits.push((team, attacker));
                     continue;
                 }
                 adjust_roles(sh, team, attacker);

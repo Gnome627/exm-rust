@@ -4,6 +4,9 @@
 //! карману в своей группе, орудия — случайные по карману в случайные свободные гнёзда), и остаётся
 //! набор, чья сила ближе всего к заданной.
 //!
+//! Второй генератор — странников (`WanderersGenerator`): машины караванов и бродяг по списку
+//! описаний, без расчёта силы.
+//!
 //! Здесь — только выбор прототипов и частей; машины ставит в мир `drive.rs`.
 
 use crate::combat::Rand;
@@ -303,6 +306,120 @@ fn random_by_money(list: &[PartInfo], money: f32, rand: &mut Rand) -> Option<Str
     }
     let pick = rand.next() as usize % count;
     list[..=pick].iter().rev().find(|p| p.auto).or_else(|| list[..count].iter().find(|p| p.auto)).map(|p| p.proto.clone())
+}
+
+/// Разбить строку на слова по разделителям `m3d::Tokenize` (`"(), ;\t"` у списков прототипов).
+pub fn tokens<'a>(text: &'a str, separators: &'a str) -> impl Iterator<Item = &'a str> {
+    text.split(move |c| separators.contains(c)).filter(|t| !t.is_empty())
+}
+
+/// `SafeBoolAttrib`: `true`/`1` и `false`/`0`, иначе — как было.
+fn bool_attr(el: &xml::Element, name: &str, default: bool) -> bool {
+    match el.attr(name).map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "true" || v == "1" => true,
+        Some(v) if v == "false" || v == "0" => false,
+        _ => default,
+    }
+}
+
+/// `atoi`: число в начале строки, иначе 0.
+fn atoi(text: &str) -> i32 {
+    let t = text.trim_start();
+    let end = t.char_indices().take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+'))).map(|(i, c)| i + c.len_utf8()).last().unwrap_or(0);
+    t[..end].parse().unwrap_or(0)
+}
+
+/// Гнёзда, которые настраивает генератор странников, в его порядке (`_TuneVehicleParts`), и
+/// имена их описаний в XML.
+const WANDERER_PARTS: [(&str, &str); 10] = [
+    ("CABIN", "Cabin"),
+    ("BASKET", "Basket"),
+    ("CABIN_SMALL_GUN", "CabinSmallGun"),
+    ("CABIN_BIG_GUN", "CabinBigGun"),
+    ("CABIN_SPECIAL_WEAPON", "CabinSpecialWeapon"),
+    ("BASKET_SMALL_GUN_0", "BasketSmallGun0"),
+    ("BASKET_SMALL_GUN_1", "BasketSmallGun1"),
+    ("BASKET_BIG_GUN_0", "BasketBigGun0"),
+    ("BASKET_BIG_GUN_1", "BasketBigGun1"),
+    ("BASKET_SIDE_GUN", "BasketSideGun"),
+];
+
+/// Описание части у генератора странников: есть ли она (`Present`) и из чего выбирать (`Prototypes`).
+#[derive(Clone)]
+struct PartChoice {
+    present: bool,
+    prototypes: Vec<String>,
+}
+
+/// Генератор машин караванов и бродяг (`WanderersGenerator`, `wanderersgenerator.cpp`): машины
+/// прототипов из списка, у которых части меняются или снимаются по описанию. Силу не считает.
+pub struct Wanderers {
+    /// `DesiredCount`: «1» или «1-2»; без него — -1.
+    count: (i32, i32),
+    /// Описания машин: прототип и части в порядке `WANDERER_PARTS`.
+    vehicles: Vec<(String, Vec<PartChoice>)>,
+}
+
+impl Wanderers {
+    pub fn load(game: &Game, name: &str) -> Option<Self> {
+        let proto = game.prototype(name)?;
+        // `DesiredCount` режется по «-»: первое число — нижняя граница, последнее — верхняя.
+        let desired = proto.attr("DesiredCount").unwrap_or("");
+        let parts: Vec<&str> = tokens(desired, "-").collect();
+        let low = parts.first().map_or(-1, |t| atoi(t));
+        let high = if parts.len() > 1 { atoi(parts[parts.len() - 1]) } else { low };
+        let vehicles = proto
+            .child("Vehicles")
+            .map(|v| {
+                v.children_named("Vehicle")
+                    .map(|el| {
+                        let parts = WANDERER_PARTS
+                            .iter()
+                            .map(|(_, tag)| match el.child(tag) {
+                                Some(p) => PartChoice { present: bool_attr(p, "Present", true), prototypes: tokens(p.attr("Prototypes").unwrap_or(""), "(), ;\t").map(str::to_string).collect() },
+                                None => PartChoice { present: true, prototypes: Vec::new() },
+                            })
+                            .collect();
+                        (el.attr("Prototype").unwrap_or("").to_string(), parts)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Wanderers { count: (low, high.max(low)), vehicles })
+    }
+
+    /// Машины (`Generate`): прототип и переоснащение — гнездо и новая часть, пустая — часть снята.
+    /// `count` -1 — случайное число в пределах `DesiredCount`. Без `DesiredCount` берётся каждое
+    /// описание по разу, но номера в оригинале начинаются с 1: первое описание не берётся никогда,
+    /// а последний номер выходит за список — такой машины здесь нет.
+    pub fn generate(&self, count: i32, rand: &mut Rand) -> Vec<(String, Vec<(String, String)>)> {
+        let indexes: Vec<usize> = if self.count.0 == -1 {
+            (1..=self.vehicles.len()).collect()
+        } else {
+            let count = if count == -1 { self.count.0 + (rand.next() as i32) % (self.count.1 - self.count.0 + 1) } else { count };
+            let n = self.vehicles.len().max(1) as u32;
+            (0..count.max(0)).map(|_| (rand.next() % n) as usize).collect()
+        };
+        let mut out = Vec::new();
+        for index in indexes {
+            let Some((proto, parts)) = self.vehicles.get(index) else {
+                println!("генератор странников: описания машины {index} нет (так в оригинале при пустом DesiredCount)");
+                continue;
+            };
+            let mut refit = Vec::new();
+            for ((slot, _), part) in WANDERER_PARTS.iter().zip(parts) {
+                if !part.present {
+                    refit.push((slot.to_string(), String::new()));
+                } else if !part.prototypes.is_empty() {
+                    // `GetRandomPrototypeId`: `(count * rand()) >> 15`.
+                    let pick = (part.prototypes.len() as u32 * rand.next()) >> 15;
+                    refit.push((slot.to_string(), part.prototypes[pick as usize].clone()));
+                }
+            }
+            out.push((proto.clone(), refit));
+        }
+        out
+    }
 }
 
 #[cfg(test)]

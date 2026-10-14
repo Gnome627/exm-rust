@@ -14,6 +14,7 @@ use crate::physics;
 use crate::pilot::{self, force_to_point, passed_point, Pilot};
 use crate::combat::{self, Order};
 use crate::generator;
+use crate::wanderers;
 use crate::zones;
 use crate::script::{Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
@@ -1019,6 +1020,14 @@ pub struct Drive {
     zone_seq: u32,
     camera_pos: Vec3,
     pub zone_waves: u32,
+    /// Караваны и бродяги: менеджеры карты, их команды, генераторы машин по имени, какие машины
+    /// стоят в локациях точек (менеджер, точка, машина), дистанция, после которой караван исчезает.
+    wanderers: Vec<wanderers::Manager>,
+    wander_teams: HashMap<i32, wanderers::Team>,
+    wander_gens: HashMap<String, Option<generator::Wanderers>>,
+    wander_inside: HashSet<(usize, usize, i32)>,
+    wander_pending: HashMap<i32, glam::Vec2>,
+    moveout: f32,
     /// Отношения группировок: общая со скриптами таблица, урон от игрока её снижает.
     relations: game::SharedRelations,
     /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
@@ -1146,6 +1155,15 @@ impl Drive {
             zone_seq: 0,
             camera_pos: Vec3::ZERO,
             zone_waves: 0,
+            wanderers: Vec::new(),
+            wander_teams: HashMap::new(),
+            wander_gens: HashMap::new(),
+            wander_inside: HashSet::new(),
+            wander_pending: HashMap::new(),
+            moveout: crate::formats::xml::load(&game.root.join("data/gamedata/globalproperties.xml"))
+                .ok()
+                .and_then(|d| d.child("Caravans").and_then(|c| c.attr_f32("DistanceFromPlayerToMoveout")))
+                .unwrap_or(300.0),
             relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())),
             clock: 0.0,
             under_fire: Vec::new(),
@@ -1780,6 +1798,23 @@ impl Drive {
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         w.relations = self.relations.clone();
         self.zones = zones::load(game, &map_dir);
+        // Странники: у точки без своей локации менеджер заводит `genericLocation` радиусом 30 м
+        // (`_InternalPostLoad`).
+        self.wanderers = wanderers::load(game, &map_dir);
+        for m in &self.wanderers {
+            let mut n = 0;
+            for p in m.points.iter().filter(|p| p.location.is_none()) {
+                n += 1;
+                let (class, kind) = w.class_of("genericLocation");
+                let mut e = world::Entity::new(format!("{}_Location_{n}", m.name), "genericLocation".into(), class, kind, -1, None);
+                e.pos = Vec3::new(p.pos.x, level.terrain.height(p.pos.x, p.pos.y), p.pos.y);
+                e.radius = wanderers::WAYPOINT_RADIUS;
+                w.add(e);
+            }
+        }
+        if !self.wanderers.is_empty() {
+            println!("менеджеров странников: {} (караванов {}, бродяг {})", self.wanderers.len(), self.wanderers.iter().map(|m| m.caravans.len()).sum::<usize>(), self.wanderers.iter().map(|m| m.vagabonds.len()).sum::<usize>());
+        }
         if !self.zones.is_empty() {
             self.catalog = Some(generator::Catalog::load(game));
             println!("зон заражения: {}", self.zones.len());
@@ -2075,8 +2110,11 @@ impl Drive {
             }
             let chassis = self.physics.car_transform(&self.others[i].car);
             let id = self.entity_of(Who::Other(i));
-            let attacking = id.and_then(|id| sh.fighters.get(&id)).is_some_and(|f| f.attacking);
-            let Some(target) = self.others[i].gunner.order.take().filter(|_| attacking) else {
+            // Караван стреляет по обидчику без ролей (`CaravanTeam::_TeamUpdate`).
+            let forced = id.and_then(|id| sh.forced_fire.get(&id).copied());
+            let attacking = forced.is_some() || id.and_then(|id| sh.fighters.get(&id)).is_some_and(|f| f.attacking);
+            let order = self.others[i].gunner.order.take();
+            let Some(target) = forced.map(Some).or(order).filter(|_| attacking) else {
                 self.work_guns(game, level, Who::Other(i), chassis, None, false, None);
                 continue;
             };
@@ -2383,7 +2421,8 @@ impl Drive {
         for id in std::mem::take(&mut self.spawn) {
             let (proto, pos, rot, belong, kind) = {
                 let sh = script.shared.borrow();
-                let Some(e) = sh.world.get(id) else { continue };
+                // Убранное до того, как встало в мир, не ставится.
+                let Some(e) = sh.world.get(id).filter(|e| e.alive) else { continue };
                 (e.prototype.clone(), e.pos, e.rot, e.belong, e.kind)
             };
             if pos == Vec3::ZERO {
@@ -2514,6 +2553,7 @@ impl Drive {
         self.run_scripts();
         self.fight(game, level);
         self.infect(game, level);
+        self.wander(game, level);
         lap(7, &mut self.prof);
         for chest in &mut self.chests {
             chest.life -= physics::STEP;
@@ -2685,5 +2725,428 @@ impl Drive {
         (self.look_from, self.look_dir) = (target, -back);
         self.camera_pos = pos;
         (pos, target)
+    }
+}
+
+/// Мир для менеджера странников (`wanderers::Host`): видимость, постановка команд и их машин,
+/// команды движения.
+struct Wander<'a> {
+    drive: &'a mut Drive,
+    game: &'a Game,
+    level: &'a Level,
+    shared: std::rc::Rc<std::cell::RefCell<Shared>>,
+    /// Группировка и объект реестра менеджера, чьи команды заводятся.
+    belong: i32,
+    parent: Option<i32>,
+    /// Убранные команды: менеджер о них забудет (`GE_OBJECT_DIE`).
+    gone: Vec<i32>,
+}
+
+impl wanderers::Host for Wander<'_> {
+    fn visible(&self, at: glam::Vec2) -> bool {
+        self.drive.cell_visible(self.level, at.x, at.y)
+    }
+
+    fn rand(&mut self) -> u32 {
+        self.shared.borrow_mut().rand.next()
+    }
+
+    fn spawn(&mut self, manager: usize, prototype: &str, kind: wanderers::Kind, at: glam::Vec2) -> Option<i32> {
+        self.drive.spawn_wanderers(self.game, self.level, manager, prototype, kind, at, self.belong, self.parent)
+    }
+
+    fn send(&mut self, team: i32, to: glam::Vec2) {
+        // Машины только что заведённой команды встают в мир при ближайшей синхронизации, а в
+        // оригинале они есть сразу: до тех пор команда ждёт (иначе её ИИ ищет путь без машин).
+        let waiting = Drive::members(&self.shared.borrow(), team).iter().any(|&v| self.shared.borrow().world.get(v).is_some_and(|e| e.kind == Kind::Vehicle(None)));
+        if waiting {
+            self.drive.wander_pending.insert(team, to);
+            return;
+        }
+        self.drive.wander_pending.remove(&team);
+        if let Some(ai) = self.shared.borrow_mut().ais.get_mut(&team) {
+            ai.put_command(1, vec![crate::ai::Param::Vec(Vec3::new(to.x, 0.0, to.y))]);
+        }
+    }
+
+    fn remove(&mut self, team: i32) {
+        self.drive.remove_team(team);
+        self.gone.push(team);
+    }
+
+    fn set_waiting(&mut self, team: i32) {
+        if let Some(t) = self.drive.wander_teams.get_mut(&team) {
+            t.waiting = true;
+        }
+    }
+
+    fn kind(&self, team: i32) -> Option<wanderers::Kind> {
+        self.drive.wander_teams.get(&team).map(|t| t.kind)
+    }
+}
+
+impl Drive {
+    /// Машины команды, которые есть в мире или вот-вот встанут: живые дети-машины (`GetVehicles`).
+    fn members(sh: &Shared, team: i32) -> Vec<i32> {
+        sh.world.get(team).map_or(Vec::new(), |t| t.children.iter().copied().filter(|&c| sh.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect())
+    }
+
+    /// Машина переходит в команду (`RemoveChild` + `AddChild`): берёт её группировку
+    /// (`LinkToParent`), обе команды пересматривают бой.
+    fn join_team(sh: &mut Shared, team: i32, vehicle: i32) {
+        let old = sh.world.get(vehicle).and_then(|e| e.parent);
+        sh.world.adopt(team, vehicle);
+        let belong = sh.world.get(team).map_or(-1, |t| t.belong);
+        if let Some(e) = sh.world.get_mut(vehicle) {
+            e.belong = belong;
+        }
+        for t in old.into_iter().chain([team]) {
+            if crate::script::is_team(&sh.world.get(t).map_or(String::new(), |e| e.class.clone())) {
+                sh.team_state(t).need_adjust = true;
+            }
+        }
+    }
+
+    /// Машины генератора странников у точки (`WanderersGenerator::GenerateAndPlace`): каждая встаёт
+    /// на ближайшее свободное место. Пока без команды и группировки.
+    fn generate_wanderers(&mut self, game: &Game, level: &Level, generator: &str, count: i32, at: Vec3, taken: &mut Vec<(Vec3, f32)>) -> Vec<i32> {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return Vec::new() };
+        let gen = self.wander_gens.entry(generator.to_ascii_lowercase()).or_insert_with(|| {
+            let g = generator::Wanderers::load(game, generator);
+            if g.is_none() {
+                println!("странники: нет генератора {generator}");
+            }
+            g
+        });
+        let Some(gen) = gen.as_ref() else { return Vec::new() };
+        let made = {
+            let mut sh = shared.borrow_mut();
+            gen.generate(count, &mut sh.rand)
+        };
+        let mut ids = Vec::new();
+        for (proto, refit) in made {
+            let radius = game.prototype_f32(&proto, "IntersectionRadius").unwrap_or(3.0);
+            let mut pos = self.valid_position(at, radius, taken).unwrap_or(at);
+            pos.y = level.terrain.height(pos.x, pos.z);
+            taken.push((pos, radius));
+            let mut sh = shared.borrow_mut();
+            let (class, kind) = sh.world.class_of(&proto);
+            let mut e = world::Entity::new("Wanderer".into(), proto, class, kind, -1, None);
+            e.pos = pos;
+            let id = sh.world.add(e);
+            sh.world.created.push(id);
+            if !refit.is_empty() {
+                self.refits.insert(id, refit);
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// Команда странника и её машины (`CreateNewObject` + `CaravanTeam::GenerateAndPlace`,
+    /// `VagabondTeam::GenerateAndPlace`). Караван: торговцы (каждому 1–3 случайного товара), потом
+    /// охрана. Бродяга: одна машина генератора и товар. Товаров пока нет (нет инвентаря), но
+    /// `rand()` на них тратится, как в оригинале; на случайный скин — тоже (скинов пока нет).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_wanderers(&mut self, game: &Game, level: &Level, manager: usize, proto: &str, kind: wanderers::Kind, at: glam::Vec2, belong: i32, parent: Option<i32>) -> Option<i32> {
+        let shared = self.script.as_ref()?.shared.clone();
+        let team = {
+            let mut sh = shared.borrow_mut();
+            let (class, _) = sh.world.class_of(proto);
+            if class.is_empty() {
+                println!("странники: нет прототипа команды {proto}");
+                return None;
+            }
+            sh.world.add(world::Entity::new(String::new(), proto.to_string(), class, Kind::Other, belong, parent))
+        };
+        if let Some(script) = self.script.as_ref() {
+            script.attach_ai(team);
+        }
+        shared.borrow_mut().team_state(team);
+        // Свободное место ищется среди шаров на высоте рельефа: точка выезда — тоже на ней.
+        let start = Vec3::new(at.x, level.terrain.height(at.x, at.y), at.y);
+        let mut taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
+        let wares = generator::tokens(game.prototype_attr(proto, "WaresPrototypes").unwrap_or(""), "(), ;\t").count();
+        let attr = |name: &str| game.prototype_attr(proto, name).map(str::trim).filter(|g| !g.is_empty()).map(str::to_string);
+        let mut members = Vec::new();
+        let mut guards = Vec::new();
+        let ware = |shared: &std::rc::Rc<std::cell::RefCell<Shared>>| {
+            // `rand() % size` — какой товар, `rand() % 3 + 1` — сколько; при пустом списке оригинал
+            // делит на ноль.
+            if wares > 0 {
+                let mut sh = shared.borrow_mut();
+                sh.rand.next();
+                sh.rand.next();
+            }
+        };
+        match kind {
+            wanderers::Kind::Caravan => {
+                if let Some(g) = attr("TradersVehiclesGeneratorName") {
+                    let traders = self.generate_wanderers(game, level, &g, -1, start, &mut taken);
+                    for _ in &traders {
+                        ware(&shared);
+                    }
+                    members.extend(traders);
+                }
+                if let Some(g) = attr("GuardVehiclesGeneratorName") {
+                    guards = self.generate_wanderers(game, level, &g, -1, start, &mut taken);
+                    members.extend(guards.iter().copied());
+                }
+            }
+            wanderers::Kind::Vagabond => {
+                // В команду идёт только первая машина генератора: остальные (если генератор без
+                // `DesiredCount` дал больше одной) остаются стоять без команды.
+                if let Some(g) = attr("VehicleGeneratorPrototype") {
+                    members.extend(self.generate_wanderers(game, level, &g, 1, start, &mut taken).into_iter().take(1));
+                }
+            }
+        }
+        {
+            let mut sh = shared.borrow_mut();
+            for &v in &members {
+                // `SetRandomSkin`: `skins.size() * rand() / 0x8000`.
+                sh.rand.next();
+                Self::join_team(&mut sh, team, v);
+            }
+        }
+        if kind == wanderers::Kind::Vagabond && !members.is_empty() {
+            ware(&shared);
+        }
+        let remove_when_empty = kind == wanderers::Kind::Vagabond && game.prototype_attr(proto, "RemoveWhenChildrenDead").is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
+        self.wander_teams.insert(team, wanderers::Team { kind, manager, remove_when_empty, waiting: false, guard_team: None, guards, attacker: None });
+        Some(team)
+    }
+
+    /// Убрать команду с машинами (`Team::Remove`), у каравана — и его охрану (`CaravanTeam::Remove`).
+    fn remove_team(&mut self, team: i32) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let guard = self.wander_teams.get(&team).and_then(|t| t.guard_team);
+        for t in std::iter::once(team).chain(guard) {
+            let members = Self::members(&shared.borrow(), t);
+            for v in members {
+                match self.who_of(v) {
+                    Some(Who::Other(i)) => self.vanish(i),
+                    _ => {
+                        if let Some(e) = shared.borrow_mut().world.get_mut(v) {
+                            e.alive = false;
+                        }
+                    }
+                }
+                shared.borrow_mut().roles.remove(&v);
+            }
+            let mut sh = shared.borrow_mut();
+            if let Some(e) = sh.world.get_mut(t) {
+                e.alive = false;
+            }
+            sh.ais.remove(&t);
+            sh.teams.remove(&t);
+        }
+        self.wander_teams.remove(&team);
+        self.wander_pending.remove(&team);
+    }
+
+    /// Подбитый караван (`CaravanTeam::_DoUnderAttack`): запоминает обидчика; охрана, что ещё едет
+    /// с ним, уходит отдельной командой (`guardTeam`, заводится один раз) и нападает.
+    fn caravan_under_attack(&mut self, team: i32, attacker: i32) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let Some(t) = self.wander_teams.get_mut(&team) else { return };
+        t.attacker = Some(attacker);
+        let members = Self::members(&shared.borrow(), team);
+        let guards: Vec<i32> = members.iter().copied().filter(|v| t.guards.contains(v)).collect();
+        if guards.is_empty() {
+            return;
+        }
+        let guard = match t.guard_team {
+            Some(g) => g,
+            None => {
+                let g = {
+                    let mut sh = shared.borrow_mut();
+                    let (class, _) = sh.world.class_of("guardTeam");
+                    let belong = sh.world.get(team).map_or(-1, |e| e.belong);
+                    sh.world.add(world::Entity::new(String::new(), "guardTeam".into(), class, Kind::Other, belong, None))
+                };
+                if let Some(script) = self.script.as_ref() {
+                    script.attach_ai(g);
+                }
+                if let Some(t) = self.wander_teams.get_mut(&team) {
+                    t.guard_team = Some(g);
+                }
+                g
+            }
+        };
+        let mut sh = shared.borrow_mut();
+        for v in guards {
+            Self::join_team(&mut sh, guard, v);
+        }
+        // `Team::AttackNow`.
+        combat::adjust_roles(&mut sh, guard, attacker);
+        if let Some(ai) = sh.ais.get_mut(&guard) {
+            ai.ins_command(2, vec![crate::ai::Param::Id(attacker)]);
+        }
+        let who = sh.world.get(attacker).map_or(String::new(), |e| format!("{} ({}, {})", e.name, e.prototype, e.belong));
+        println!("странники: караван {team} подбит, охрана ({guard}) нападает на {attacker} {who}");
+    }
+
+    /// Караваны и бродяги за шаг: события их команд, въезд в локации точек, шаг караванов
+    /// (`CaravanTeam::_TeamUpdate`) и менеджеров (`WanderersManager::Update`).
+    fn wander(&mut self, game: &Game, level: &Level) {
+        if self.wanderers.is_empty() {
+            return;
+        }
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let mut managers = std::mem::take(&mut self.wanderers);
+        let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        let (hits, destroyed, reached) = {
+            let mut sh = shared.borrow_mut();
+            sh.forced_fire.clear();
+            (std::mem::take(&mut sh.caravan_hits), std::mem::take(&mut sh.enemy_destroyed), std::mem::take(&mut sh.reached))
+        };
+        for (team, attacker) in hits {
+            if self.wander_teams.contains_key(&team) {
+                self.caravan_under_attack(team, attacker);
+            }
+        }
+        // Въезд машины в локацию точки (шар 30 м на земле против шара машины): если это конец
+        // пути её команды — команда дошла (`_OnObjectEntersLocation`).
+        let vehicles: Vec<(i32, Vec3, f32)> = (0..self.others.len())
+            .filter(|&i| !self.others[i].dead)
+            .filter_map(|i| Some((self.entity_of(Who::Other(i))?, self.physics.car_transform(&self.others[i].car).w_axis.truncate(), self.others[i].radius)))
+            .collect();
+        let mut entered = Vec::new();
+        for (mi, m) in managers.iter().enumerate() {
+            for (pi, p) in m.points.iter().enumerate() {
+                let center = Vec3::new(p.pos.x, level.terrain.height(p.pos.x, p.pos.y), p.pos.y);
+                for &(v, at, r) in &vehicles {
+                    let key = (mi, pi, v);
+                    if at.distance(center) < wanderers::WAYPOINT_RADIUS + r {
+                        if self.wander_inside.insert(key) {
+                            entered.push(key);
+                        }
+                    } else {
+                        self.wander_inside.remove(&key);
+                    }
+                }
+            }
+        }
+        let mut host = Wander { drive: self, game, level, shared: shared.clone(), belong: -1, parent: None, gone: Vec::new() };
+        let mut pending: Vec<(i32, glam::Vec2)> = host.drive.wander_pending.iter().map(|(&t, &p)| (t, p)).collect();
+        pending.sort_unstable_by_key(|p| p.0);
+        for (team, to) in pending {
+            wanderers::Host::send(&mut host, team, to);
+        }
+        // Охрана покончила с обидчиком (`_OnEnemyDestroyed`): её машины возвращаются в караван; если
+        // торговцев не осталось, менеджер даёт каравану цель (`GE_LOST_GUARDS_NEED_DIRECTION`).
+        for guard in destroyed {
+            let caravans: Vec<i32> = host.drive.wander_teams.iter().filter(|(_, t)| t.guard_team == Some(guard)).map(|(&id, _)| id).collect();
+            for caravan in caravans {
+                let (own, back) = {
+                    let sh = shared.borrow();
+                    (Self::members(&sh, caravan), sh.team_vehicles(guard))
+                };
+                if own.is_empty() && !back.is_empty() {
+                    if let Some(m) = host.drive.wander_teams.get(&caravan).map(|t| t.manager) {
+                        managers[m].lost_guards(caravan, &mut host);
+                    }
+                    if let Some(t) = host.drive.wander_teams.get_mut(&caravan) {
+                        t.waiting = false;
+                    }
+                }
+                println!("странники: охрана {guard} покончила с обидчиком, {} машин вернулись в караван {caravan}", back.len());
+                let mut sh = shared.borrow_mut();
+                for v in back {
+                    sh.roles.remove(&v);
+                    combat::set_attacking(&mut sh, v, false);
+                    Self::join_team(&mut sh, caravan, v);
+                }
+            }
+        }
+        // Команда дошла до точки пути: менеджер подписан на её `GE_TARGET_REACHED` и вдобавок
+        // получает его как родитель — оригинал обрабатывает событие дважды.
+        for team in reached {
+            if let Some(m) = host.drive.wander_teams.get(&team).map(|t| t.manager) {
+                for _ in 0..2 {
+                    managers[m].target_reached(team, None, &mut host);
+                }
+            }
+        }
+        for (mi, pi, v) in entered {
+            let team = shared.borrow().team_of(v);
+            if let Some(team) = team.filter(|&t| managers[mi].end_of(t) == Some(pi)) {
+                managers[mi].target_reached(team, Some(pi), &mut host);
+            }
+        }
+        // Шаг команд: караван ждёт, пока игрок отъедет, потом убирает машины; без машин (и без
+        // охраны) убирается сам; пока обидчик есть — все его машины стреляют по нему. Бродяга без
+        // машин убирается (`RemoveWhenChildrenDead`).
+        let mut teams: Vec<i32> = host.drive.wander_teams.keys().copied().collect();
+        teams.sort_unstable();
+        if debug_ai() && (std::env::var_os("EXM_DEBUG_WANDER").is_some() || (host.drive.clock * 0.5).fract() < physics::STEP as f64 * 0.5) {
+            let sh = shared.borrow();
+            for &team in &teams {
+                let t = &host.drive.wander_teams[&team];
+                let state = sh.ais.get(&team).map(|a| (a.state_names(&sh.matrices), a.commands.iter().map(|c| c.num).collect::<Vec<_>>(), a.cur_command));
+                let form = sh.teams.get(&team).map(|s| (s.formation.pos.x as i32, s.formation.pos.z as i32, s.formation.point, s.formation.path.as_ref().map(|p| p.iter().map(|q| (q.x as i32, q.y as i32)).collect::<Vec<_>>())));
+                println!("  странник {team} ({:?}): машин {} в мире {}, ждёт {}, обидчик {:?}, ИИ {state:?}, строй {form:?}", t.kind, Self::members(&sh, team).len(), sh.team_vehicles(team).len(), t.waiting, t.attacker);
+                if let Some(g) = t.guard_team {
+                    let gs = sh.ais.get(&g).map(|a| (a.state_names(&sh.matrices), a.commands.iter().map(|c| c.num).collect::<Vec<_>>()));
+                    let attacking: Vec<bool> = sh.team_vehicles(g).iter().map(|v| sh.fighters.get(v).is_some_and(|f| f.attacking)).collect();
+                    println!("    охрана {g}: машин {}, ИИ {gs:?}, в бою {attacking:?}", sh.team_vehicles(g).len());
+                }
+            }
+        }
+        for team in teams {
+            let Some(t) = host.drive.wander_teams.get(&team) else { continue };
+            let (kind, waiting, guard, attacker, remove_when_empty) = (t.kind, t.waiting, t.guard_team, t.attacker, t.remove_when_empty);
+            let members = Self::members(&shared.borrow(), team);
+            if kind == wanderers::Kind::Vagabond {
+                if members.is_empty() && remove_when_empty {
+                    wanderers::Host::remove(&mut host, team);
+                }
+                continue;
+            }
+            let near = |v: &i32| shared.borrow().world.get(*v).map_or(f32::MAX, |e| player.map_or(f32::MAX, |p| e.pos.distance(p)));
+            let far = members.iter().map(near).fold(1.0e10f32, f32::min) > host.drive.moveout;
+            if waiting && (player.is_none() || far) {
+                for &v in &members {
+                    match host.drive.who_of(v) {
+                        Some(Who::Other(i)) => host.drive.vanish(i),
+                        _ => {
+                            if let Some(e) = shared.borrow_mut().world.get_mut(v) {
+                                e.alive = false;
+                            }
+                        }
+                    }
+                }
+            }
+            let members = Self::members(&shared.borrow(), team);
+            let guards_left = guard.is_some_and(|g| !Self::members(&shared.borrow(), g).is_empty());
+            if members.is_empty() && !guards_left {
+                wanderers::Host::remove(&mut host, team);
+                continue;
+            }
+            if let Some(a) = attacker {
+                let alive = shared.borrow().world.get(a).is_some_and(|e| e.alive);
+                if alive {
+                    let mut sh = shared.borrow_mut();
+                    for v in sh.team_vehicles(team) {
+                        sh.forced_fire.insert(v, a);
+                    }
+                } else if let Some(t) = host.drive.wander_teams.get_mut(&team) {
+                    t.attacker = None;
+                }
+            }
+        }
+        for (mi, m) in managers.iter_mut().enumerate() {
+            host.belong = m.belong;
+            host.parent = shared.borrow().world.find(&m.name);
+            m.update(mi, physics::STEP, &mut host);
+        }
+        let gone = std::mem::take(&mut host.gone);
+        for team in gone {
+            for m in managers.iter_mut() {
+                m.team_gone(team);
+            }
+        }
+        self.wanderers = managers;
     }
 }

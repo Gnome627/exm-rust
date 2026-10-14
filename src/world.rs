@@ -109,8 +109,10 @@ pub struct World {
     pub classes: HashMap<String, String>,
     /// Матрица решений прототипа (`DecisionMatrix`), если она есть.
     pub matrices: HashMap<String, String>,
-    /// Ломаная строя команды по умолчанию (`caravanFormation`).
+    /// Ломаная строя команды по умолчанию (`caravanFormation`) и строи, которые назначают прототипы
+    /// команд (`<Formation Prototype="…">`), по имени прототипа команды в нижнем регистре.
     pub formation: Vec<glam::Vec2>,
+    pub team_formations: HashMap<String, Vec<glam::Vec2>>,
     /// Ячейка карты проходимости, м (`PASSMAPCELLSIZE`).
     pub pass_cell: f32,
     /// Отношения группировок (`relationship.xml`): общая таблица с боем, её меняют и скрипты.
@@ -122,11 +124,19 @@ impl World {
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
         let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())), ..Default::default() };
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
-        w.formation = game
-            .prototype("caravanFormation")
-            .and_then(|p| p.child("Polyline"))
-            .map(|pl| pl.children_named("Point").filter_map(|pt| pt.attr_floats("Coord").filter(|c| c.len() >= 2).map(|c| glam::Vec2::new(c[0], c[1]))).collect())
-            .unwrap_or_else(|| vec![glam::Vec2::ZERO, glam::Vec2::new(0.0, -4.0)]);
+        let polyline = |name: &str| -> Option<Vec<glam::Vec2>> {
+            game.prototype(name)
+                .and_then(|p| p.child("Polyline"))
+                .map(|pl| pl.children_named("Point").filter_map(|pt| pt.attr_floats("Coord").filter(|c| c.len() >= 2).map(|c| glam::Vec2::new(c[0], c[1]))).collect())
+        };
+        w.formation = polyline("caravanFormation").unwrap_or_else(|| vec![glam::Vec2::ZERO, glam::Vec2::new(0.0, -4.0)]);
+        w.team_formations = game
+            .prototype_names()
+            .filter_map(|n| {
+                let formation = game.prototype_chain(n).iter().find_map(|p| p.child("Formation"))?.attr("Prototype")?.to_string();
+                Some((n.to_ascii_lowercase(), polyline(&formation)?))
+            })
+            .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
         if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
             w.collect(game, &doc, None);

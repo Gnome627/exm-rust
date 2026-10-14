@@ -120,10 +120,17 @@ impl BroadPhase for GridBroadPhase {
             }
         }
 
-        for &(a, b) in current.difference(&self.pairs) {
+        // Пары — по номерам коллайдеров: порядок обхода `HashSet` свой в каждом запуске, а от
+        // порядка пар зависит порядок решения контактов, и прогон бы не повторялся.
+        let order = |(a, b): &(ColliderHandle, ColliderHandle)| (a.into_raw_parts(), b.into_raw_parts());
+        let mut added: Vec<_> = current.difference(&self.pairs).copied().collect();
+        added.sort_unstable_by_key(order);
+        for (a, b) in added {
             events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(a, b)));
         }
-        for &(a, b) in self.pairs.difference(&current) {
+        let mut gone: Vec<_> = self.pairs.difference(&current).copied().collect();
+        gone.sort_unstable_by_key(order);
+        for (a, b) in gone {
             if colliders.contains(a) && colliders.contains(b) {
                 events.push(BroadPhasePairEvent::DeletePair(ColliderPair::new(a, b)));
             }

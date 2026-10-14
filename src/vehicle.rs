@@ -239,9 +239,13 @@ fn assemble(game: &Game, prototype: &str, refit: &[(String, String)]) -> Result<
         }
     }
 
-    // Переоснащение: в гнездо ставится другой прототип (для проверочных прогонов).
+    // Переоснащение: в гнездо ставится другой прототип, пустой — часть снимается.
     for (slot, proto) in refit {
-        slots.insert(slot.clone(), proto.clone());
+        if proto.is_empty() {
+            slots.remove(slot);
+        } else {
+            slots.insert(slot.clone(), proto.clone());
+        }
     }
 
     let layout = chain.iter().find_map(|p| p.child("MainPartDescription")).context("нет MainPartDescription")?;

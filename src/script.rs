@@ -99,6 +99,13 @@ pub struct Shared {
     pub fighters: HashMap<i32, combat::Fighter>,
     pub notices: Vec<Notice>,
     pub rand: combat::Rand,
+    /// Для караванов и бродяг (`wanderers.rs`): команды, дошедшие до цели (`GE_TARGET_REACHED`), и
+    /// закончившие бой (`GE_ENEMY_DESTROYED`); подбитые караваны и обидчики (`GE_UNDER_ATTACK`
+    /// каравана); машины, которые стреляют по цели без роли (`FireFromWeaponAI` каравана).
+    pub reached: Vec<i32>,
+    pub enemy_destroyed: Vec<i32>,
+    pub caravan_hits: Vec<(i32, i32)>,
+    pub forced_fire: HashMap<i32, i32>,
 }
 
 /// Событие боя для команды машины.
@@ -162,9 +169,11 @@ impl Shared {
         self.world.get(vehicle)?.parent.filter(|&p| self.world.get(p).is_some_and(|e| is_team(&e.class)))
     }
 
-    /// Состояние команды, заведённое при первой надобности.
+    /// Состояние команды, заведённое при первой надобности. Строй — из `<Formation Prototype>`
+    /// прототипа команды, без него — `caravanFormation` (`TEAM_DEFAULT_FORMATION_PROTOTYPE`).
     pub fn team_state(&mut self, team: i32) -> &mut TeamState {
-        let polyline = self.world.formation.clone();
+        let proto = self.world.get(team).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
+        let polyline = self.world.team_formations.get(&proto).cloned().unwrap_or_else(|| self.world.formation.clone());
         self.teams.entry(team).or_insert_with(|| TeamState::new(polyline))
     }
 }
@@ -371,6 +380,7 @@ impl WorldActions<'_> {
             "TeamAIOnMoveFinished" | "TeamAIOnIdle" | "TeamAIOnAttack" | "TeamAIOnEnemyDestroyed" => Param::Id(0),
             "TeamAIOnStartDefend" => {
                 sh.world.events.push(("GE_ENEMY_DESTROYED".into(), id));
+                sh.enemy_destroyed.push(id);
                 Param::Id(1)
             }
             // Бой (`team.cpp`): движение бросается, роли раздаются заново.
@@ -429,6 +439,7 @@ impl WorldActions<'_> {
                     team.formation.set_path(None);
                 }
                 sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                sh.reached.push(id);
                 Param::Id(1)
             }
             "TeamAIOnTargetUnreachable" => {
@@ -910,6 +921,10 @@ impl Script {
             fighters: HashMap::new(),
             notices: Vec::new(),
             rand: combat::Rand::new(1),
+            reached: Vec::new(),
+            enemy_destroyed: Vec::new(),
+            caravan_hits: Vec::new(),
+            forced_fire: HashMap::new(),
         }));
         lua.set_app_data(shared.clone());
         {
