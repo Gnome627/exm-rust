@@ -425,7 +425,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 }
                 // Интерфейс езды поверх кадра.
                 let mut hud = ui::hud::Hud::new(game, &level.name);
-                hud.update(&drive, game);
+                hud.update(&drive, game, level);
                 renderer.ui.sprites = hud.sprites();
             }
             None => {
@@ -729,7 +729,7 @@ impl ApplicationHandler for App {
                         let view = frame.texture.create_view(&Default::default());
                         let drawing = Instant::now();
                         if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
-                            hud.update(drive, &self.game);
+                            hud.update(drive, &self.game, &self.level);
                             state.renderer.ui.sprites = hud.sprites();
                         }
                         state.renderer.render(&view, &state.camera);

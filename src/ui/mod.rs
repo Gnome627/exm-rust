@@ -163,6 +163,8 @@ pub struct Wnd {
     pub caption: String,
     pub font: i32,
     pub format: i32,
+    /// Панель окна (`paneName`) и что от неё рисовать (`paneFlags`: 1 — фон, 2 — полосы, 4 — углы).
+    pub pane: String,
     pub pane_flags: i32,
     pub client_edges: [f32; 4],
     /// Фон (`backimage`) и картинка `ImageWnd` (`image`), путь от корня игры.
@@ -178,6 +180,31 @@ pub struct Wnd {
     pub show_anim: Option<Anim>,
     pub hide_anim: Option<Anim>,
     pub progress: Option<Progress>,
+}
+
+/// Фон панели (`BackGround`): текстура и повторяется ли она по ширине и высоте (иначе растянута).
+pub struct Background {
+    name: String,
+    texture: Option<PathBuf>,
+    repeat: (bool, bool),
+}
+
+/// Рамка панели (`Frame`): полосы слева, сверху, справа, снизу и углы (лево-верх, право-верх,
+/// лево-низ, право-низ); толщина полос, размер углов, повторяются ли полосы.
+pub struct Frame {
+    name: String,
+    textures: [Option<PathBuf>; 8],
+    bar_width: f32,
+    corner: f32,
+    bar_repeat: bool,
+}
+
+/// Панель (`Pane`): фон и рамка для состояний окна (обычное, нажатое, под мышью, выключенное);
+/// `inner_bg` — фон не заходит под рамку.
+pub struct Pane {
+    bg: [Option<usize>; 4],
+    frame: [Option<usize>; 4],
+    inner_bg: bool,
 }
 
 /// Анимация окна (`Wnd::AnimationInfo`): включена ли, откуда и куда едет окно (место в родителе).
@@ -255,6 +282,10 @@ fn bounds(text: &str) -> Rect {
 pub struct Ui {
     pub wnds: Vec<Wnd>,
     /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
+    /// Рамки-панели окон (`ui_pathToFrames`): панели по имени, их фоны и рамки.
+    pub panes: HashMap<String, Pane>,
+    pub backgrounds: Vec<Background>,
+    pub frames: Vec<Frame>,
     /// Иконки по имени: `file` и `file1`.
     pub icons: HashMap<String, [Option<PathBuf>; 2]>,
     /// Шрифты (`fonts.xml`) и строки по `id` (`UiStrings.xml` и строки карты).
@@ -293,6 +324,7 @@ impl Ui {
             caption: String::new(),
             font: 0,
             format: 0,
+            pane: "defaultWnd".to_string(),
             pane_flags: 0,
             client_edges: [0.0; 4],
             back: None,
@@ -305,7 +337,9 @@ impl Ui {
             hide_anim: None,
             progress: None,
         };
-        Ui { wnds: vec![root], icons: load_icons(game, level), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), texture_sizes: Default::default(), root: 0, width, height, colors }
+        let mut ui = Ui { wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), texture_sizes: Default::default(), root: 0, width, height, colors };
+        ui.load_frames(game);
+        ui
     }
 
     /// Строка по `id` (`GetStringByStringId`); нет такой — пустая.
@@ -484,6 +518,7 @@ impl Ui {
             caption: a("caption").to_string(),
             font: int("font").unwrap_or(0) as i32,
             format: int("format").unwrap_or(0) as i32,
+            pane: "defaultWnd".to_string(),
             pane_flags: int("paneFlags").unwrap_or(0) as i32,
             client_edges: if edges.len() == 4 { [edges[0], edges[1], edges[2], edges[3]] } else { [0.0; 4] },
             back: node.attr("backimage").and_then(|b| game_path(game, b)),
@@ -508,6 +543,9 @@ impl Ui {
         };
         let mut wnd = wnd;
         wnd.caption = self.init_string(&wnd.caption);
+        if let Some(p) = node.attr("paneName") {
+            wnd.pane = p.to_string();
+        }
         let id = self.wnds.len();
         self.wnds.push(wnd);
         self.wnds[parent].children.push(id);
@@ -660,12 +698,130 @@ impl Ui {
         if w.style & WS_NOFRAME == 0 {
             // Выключенное окно — цвет схемы 3.
             let clr = if w.style & WS_DISABLE != 0 || w.style & WS_GRAYED != 0 { 3 } else { w.color };
-            if let Some(back) = &w.back {
-                let size = Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h);
-                self.imaged(original, clipped, &size, self.resolve(clr), Some(back.clone()), [0.0, 0.0, 1.0, 1.0], out);
+            let size = Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h);
+            match &w.back {
+                Some(back) => self.imaged(original, clipped, &size, self.resolve(clr), Some(back.clone()), [0.0, 0.0, 1.0, 1.0], out),
+                // Окно без фона рисует рамку-панель (`AddFlatAxialPane0`).
+                None => self.paint_pane(&w.pane, w.pane_flags, &size, self.resolve(clr), original, clipped, out),
             }
-            // Окно без фона рисует рамку-панель (`AddFlatAxialPane0`); у окон игры её нет
-            // (`paneFlags` 0 — ни фона, ни краёв).
+        }
+    }
+
+    /// `GfxServer::AddFlatAxialPane0` (состояние «обычное»): фон, полосы краёв и углы. У скина
+    /// достаточно левой и верхней полосы и левого верхнего угла — остальные рисуются ими же
+    /// зеркально. Углы — только у панели больше угла; без углов полосы идут во всю длину.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pane(&self, name: &str, flags: i32, rect: &Rect, clr: u32, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let Some(pane) = self.panes.get(name).or_else(|| self.panes.get("defaultWnd")) else { return };
+        let frame = pane.frame[0].and_then(|f| self.frames.get(f));
+        let mut corner = frame.map_or(0.0, |f| f.corner);
+        let corners = rect.w > corner && rect.h > corner && flags & 4 != 0;
+        if !corners {
+            corner = 0.0;
+        }
+        if flags & 1 != 0 {
+            if let Some(bg) = pane.bg[0].and_then(|b| self.backgrounds.get(b)) {
+                if let Some(tex) = &bg.texture {
+                    let size = self.texture_size(tex);
+                    let tu = if bg.repeat.0 { rect.w / size.0 } else { 1.0 };
+                    let tv = if bg.repeat.1 { rect.h / size.1 } else { 1.0 };
+                    let mut r = *rect;
+                    if pane.inner_bg && flags & 6 != 0 {
+                        let inset = frame.map_or(0.0, |f| f.bar_width);
+                        r = Rect::new(rect.x + inset, rect.y + inset, rect.w - inset * 2.0, rect.h - inset * 2.0);
+                    }
+                    self.imaged(original, clipped, &r, clr, Some(tex.clone()), [0.0, 0.0, tu, tv], out);
+                }
+            }
+        }
+        let Some(f) = frame else { return };
+        let bar = f.bar_width;
+        let along = |tex: &PathBuf, span: f32, vertical: bool| {
+            if !f.bar_repeat {
+                return 1.0;
+            }
+            let size = self.texture_size(tex);
+            span / if vertical { size.1 } else { size.0 }
+        };
+        let t = &f.textures;
+        if flags & 2 != 0 {
+            if let Some(left) = &t[0] {
+                let h = rect.h - corner * 2.0;
+                let r = Rect::new(rect.x, rect.y + corner, bar, h);
+                self.imaged(original, clipped, &r, clr, Some(left.clone()), [0.0, 0.0, 1.0, along(left, h, true)], out);
+                let r = Rect::new(rect.x + rect.w - bar, rect.y + corner, bar, h);
+                match &t[2] {
+                    Some(right) => self.imaged(original, clipped, &r, clr, Some(right.clone()), [0.0, 0.0, 1.0, along(right, h, true)], out),
+                    None => self.imaged(original, clipped, &r, clr, Some(left.clone()), [1.0, 0.0, 0.0, along(left, h, true)], out),
+                }
+            }
+            if let Some(top) = &t[1] {
+                let w = rect.w - corner * 2.0;
+                let r = Rect::new(rect.x + corner, rect.y, w, bar);
+                self.imaged(original, clipped, &r, clr, Some(top.clone()), [0.0, 0.0, along(top, w, false), 1.0], out);
+                let r = Rect::new(rect.x + corner, rect.y + rect.h - bar, w, bar);
+                match &t[3] {
+                    Some(bottom) => self.imaged(original, clipped, &r, clr, Some(bottom.clone()), [0.0, 0.0, along(bottom, w, false), 1.0], out),
+                    None => self.imaged(original, clipped, &r, clr, Some(top.clone()), [0.0, 1.0, along(top, w, false), 0.0], out),
+                }
+            }
+        }
+        if let (true, Some(tl)) = (corners, &t[4]) {
+            let c = corner;
+            let place = |x: f32, y: f32| Rect::new(x, y, c, c);
+            self.imaged(original, clipped, &place(rect.x, rect.y), clr, Some(tl.clone()), [0.0, 0.0, 1.0, 1.0], out);
+            let (br, uv) = match &t[7] {
+                Some(br) => (br, [0.0, 0.0, 1.0, 1.0]),
+                None => (tl, [1.0, 1.0, 0.0, 0.0]),
+            };
+            self.imaged(original, clipped, &place(rect.x + rect.w - c, rect.y + rect.h - c), clr, Some(br.clone()), uv, out);
+            let (bl, uv) = match &t[6] {
+                Some(bl) => (bl, [0.0, 0.0, 1.0, 1.0]),
+                None => (tl, [0.0, 1.0, 1.0, 0.0]),
+            };
+            self.imaged(original, clipped, &place(rect.x, rect.y + rect.h - c), clr, Some(bl.clone()), uv, out);
+            let (tr, uv) = match &t[5] {
+                Some(tr) => (tr, [0.0, 0.0, 1.0, 1.0]),
+                None => (tl, [1.0, 0.0, 0.0, 1.0]),
+            };
+            self.imaged(original, clipped, &place(rect.x + rect.w - c, rect.y), clr, Some(tr.clone()), uv, out);
+        }
+    }
+
+    /// Рамки-панели (`GfxServer`: `Themes` → `Frames`, `Backgrounds`, `Panes`). Панель ссылается
+    /// на фон и рамку по имени; при повторе имени берётся последнее.
+    pub fn load_frames(&mut self, game: &Game) {
+        let path = game.config_str("ui_pathToFrames").unwrap_or("data\\if\\frames\\frames.xml").to_string();
+        let Some(doc) = game_path(game, &path).and_then(|p| xml::load(&p).ok()) else {
+            println!("интерфейс: не прочитан {path}");
+            return;
+        };
+        fn section<'a>(doc: &'a xml::Element, name: &'a str) -> Vec<&'a xml::Element> {
+            doc.children_named(name).flat_map(|s| s.children_named("Item")).collect()
+        }
+        let file = |e: &xml::Element, a: &str| e.attr(a).filter(|v| !v.trim().is_empty()).and_then(|v| game_path(game, v));
+        let num = |e: &xml::Element, a: &str| e.attr(a).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        for e in section(&doc, "Frames") {
+            let Some(name) = e.attr("name").filter(|n| !n.is_empty()) else { continue };
+            let keys = ["bar_l", "bar_t", "bar_r", "bar_b", "corner_tl", "corner_tr", "corner_bl", "corner_br"];
+            self.frames.push(Frame {
+                name: name.to_string(),
+                textures: keys.map(|k| file(e, k)),
+                bar_width: num(e, "barTexWidth").trunc(),
+                corner: num(e, "cornerSize").trunc(),
+                bar_repeat: num(e, "barRepeat") != 0.0,
+            });
+        }
+        for e in section(&doc, "Backgrounds") {
+            let Some(name) = e.attr("name").filter(|n| !n.is_empty()) else { continue };
+            self.backgrounds.push(Background { name: name.to_string(), texture: file(e, "file"), repeat: (num(e, "bgRepeatU") != 0.0, num(e, "bgRepeatV") != 0.0) });
+        }
+        for e in section(&doc, "Panes") {
+            let Some(name) = e.attr("name").filter(|n| !n.is_empty()) else { continue };
+            let bg = ["bgOut", "bgDown", "bgOver", "bgDisable"].map(|k| e.attr(k).and_then(|n| self.backgrounds.iter().rposition(|b| b.name == n)));
+            let frame = ["frameOut", "frameDown", "frameOver", "frameDisable"].map(|k| e.attr(k).and_then(|n| self.frames.iter().rposition(|f| f.name == n)));
+            let inner_bg = e.attr("innerBg").is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
+            self.panes.insert(name.to_string(), Pane { bg, frame, inner_bg });
         }
     }
 

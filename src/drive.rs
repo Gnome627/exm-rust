@@ -381,6 +381,20 @@ pub struct PlayerStatus {
     pub position: Vec3,
 }
 
+/// Сведения о цели (`TargetInfoWnd`): имя объекта сцены и прототип, группировка и отношение
+/// игрока к ней (`CheckTolerance(игрок, цель)`), здоровье, прочность кабины и кузова (у машины),
+/// их стойкость к пулям, взрывам и энергии, расстояние от машины игрока.
+pub struct InfoStatus {
+    pub name: String,
+    pub prototype: String,
+    pub belong: i32,
+    pub tolerance: u8,
+    pub health: (f32, f32),
+    pub durability: Option<(f32, f32)>,
+    pub resist: [f32; 3],
+    pub distance: f32,
+}
+
 /// Машина или турель для радара: где, отношение её группировки к игроку (`CheckTolerance`), на
 /// прицеле ли у игрока (цель ракет или захваченная).
 pub struct RadarObject {
@@ -1033,6 +1047,10 @@ pub struct Drive {
     look_dir: Vec3,
     /// Захват цели ракетами (`_UpdateLockedObj`): кого держим на прицеле и сколько, кто захвачен.
     seen: Option<Who>,
+    /// Объект сведений — то, что игрок видит в прицеле (`Player::m_infoObjId`), и секунд с прошлого
+    /// поиска.
+    info: Option<Who>,
+    info_timer: f32,
     seen_for: f32,
     pub locked: Option<Who>,
     /// Гашетка нажата.
@@ -1250,6 +1268,8 @@ impl Drive {
             look_from: grounded(start_pos),
             look_dir: forward,
             seen: None,
+            info: None,
+            info_timer: 0.0,
             seen_for: 0.0,
             locked: None,
             firing: false,
@@ -1871,6 +1891,92 @@ impl Drive {
                 self.locked = None;
             }
         }
+    }
+
+    /// Объект сведений (`InfoCone`): конус от камеры вдоль взгляда до первой неподвижной преграды
+    /// (не дальше 5 км; в небо — бесконечный) с полушириной `InfoAreaRadius` единиц экрана; из
+    /// машин и турелей, задевших его и видных с камеры, — ближайшая к оси. Машина задевает конус
+    /// своим описанным шаром (в оригинале — коробками корпуса).
+    fn find_info(&self, game: &Game, level: &Level) -> Option<Who> {
+        let (cam, dir) = (self.camera_pos, self.look_dir.normalize_or_zero());
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        // Под прицелом что-то есть — конус до первой неподвижной преграды, иначе — в даль.
+        let anything = self.physics.bullet_ray(Some(&self.player.car), &[], cam, dir, 1.0e5).map(|h| h.0);
+        let reach = match anything {
+            Some(hit) => self.physics.static_ray(cam, dir, 5000.0).unwrap_or(hit),
+            None => 1.0e6,
+        };
+        let length = reach + 10.0;
+        // Полуширина: точка `InfoAreaRadius` правее прицела при угле обзора камеры по высоте 60°.
+        let coef = game.death.info_area_radius * (30.0f32).to_radians().tan() / 540.0;
+        let candidates = (0..self.others.len())
+            .filter(|&i| !self.others[i].gone)
+            .map(|i| (Who::Other(i), self.center(Who::Other(i), level), self.others[i].size.length() * 0.5))
+            .chain(self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0).map(|t| (Who::Turret(t.target), self.center(Who::Turret(t.target), level), level.targets[t.target].intersection.max(1.0))));
+        let mut best: Option<(f32, Who)> = None;
+        for (who, center, radius) in candidates {
+            let to = center - cam;
+            let along = to.dot(dir);
+            if !(0.0..=length).contains(&along) {
+                continue;
+            }
+            let axis = cam + dir * along;
+            let off = center - axis;
+            if off.length() > along * coef + radius {
+                continue;
+            }
+            // Точка касания — на шаре со стороны оси; до неё (без 5 м) не должно быть преград.
+            let contact = center - off.normalize_or_zero() * radius.min(off.length());
+            let ray = contact - cam;
+            let clear = (ray.length() - 5.0).max(1.0);
+            if self.physics.static_ray(cam, ray.normalize_or_zero(), clear).is_some() {
+                continue;
+            }
+            let cos = to.normalize_or_zero().dot(dir);
+            if cos > best.map_or(0.0, |b| b.0) {
+                best = Some((cos, who));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Сведения о цели для интерфейса (`TargetInfoWnd`): только о живой машине или турели.
+    pub fn info_status(&self, level: &Level) -> Option<InfoStatus> {
+        let who = self.info.filter(|&w| self.alive(w))?;
+        let script = self.script.as_ref()?;
+        let sh = script.shared.borrow();
+        let entity = self.entity_of(who).and_then(|id| sh.world.get(id));
+        let (name, prototype) = entity.map_or((String::new(), String::new()), |e| (e.name.clone(), e.prototype.clone()));
+        let (health, durability, resist) = match who {
+            Who::Turret(t) => ((self.target_health[t].max(0.0), level.targets[t].max_health), None, [0.0; 3]),
+            _ => {
+                let u = self.unit(who)?;
+                let armor = u.parts.iter().filter(|p| p.attached() && matches!(p.role, Role::Cabin | Role::Basket));
+                let resist = armor.fold([0.0f32; 3], |mut r, p| {
+                    for (k, c) in r.iter_mut().zip(p.coeffs) {
+                        *k += c;
+                    }
+                    r
+                });
+                ((u.health.max(0.0), u.max_health), Some(u.durability()), resist)
+            }
+        };
+        let belong = match who {
+            Who::Turret(t) => level.targets[t].belong,
+            _ => self.unit(who).map_or(0, |u| u.belong),
+        };
+        Some(InfoStatus {
+            name,
+            prototype,
+            belong,
+            tolerance: self.tolerance(self.player.belong, belong),
+            health,
+            durability,
+            resist,
+            distance: self.center(who, level).distance(self.physics.car_transform(&self.player.car).w_axis.truncate()),
+        })
     }
 
     /// Подключить скрипты: реестр объектов сцены, `core.lua` и `server.lua`, триггеры карты.
@@ -2663,6 +2769,13 @@ impl Drive {
         lap(2, &mut self.prof);
         self.water(game, level);
         self.update_lock(game, level);
+        // `Player::Update`: объект сведений ищется раз в `InfoObjUpdateTimeout`.
+        if self.info_timer >= game.death.info_update_timeout {
+            self.info_timer = 0.0;
+            self.info = self.find_info(game, level);
+        } else {
+            self.info_timer += physics::STEP;
+        }
 
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
         let alive = !self.player.dead;
@@ -2870,7 +2983,7 @@ impl Drive {
     /// Машины и турели для радара. Остов машины в мире остаётся машиной своей группировки (как в
     /// оригинале, пока его не убрали); разнесённая взрывом пропадает.
     pub fn radar_objects(&self) -> Vec<RadarObject> {
-        let aimed = |w: Who| self.seen == Some(w) || self.locked == Some(w);
+        let aimed = |w: Who| self.info == Some(w) || self.seen == Some(w) || self.locked == Some(w);
         let mut out: Vec<RadarObject> = self
             .others
             .iter()

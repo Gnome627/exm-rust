@@ -394,6 +394,15 @@ impl Physics {
             .map(|(_, toi)| toi)
     }
 
+    /// Первая неподвижная преграда на луче (рельеф, дороги, постройки): подвижные тела — машины,
+    /// обломки, сорванные объекты — луч не замечает (`InfoCone::TraceTo`).
+    pub fn static_ray(&self, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        let fixed = |_: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| self.bodies[b].is_dynamic());
+        let filter = QueryFilter::default().groups(InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2))).predicate(&fixed);
+        self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter).map(|(_, toi)| toi)
+    }
+
     /// Путь пули: расстояние до первой преграды и что это. Ломаемые объекты и машины пулю
     /// останавливают; машина стрелка (`shooter`) и его собственные расстановки (`own` — части
     /// стреляющей турели) — нет.

@@ -327,6 +327,10 @@ pub struct DeathProps {
     pub max_grouping_angle: f32,
     /// Сколько секунд держать врага на прицеле, чтобы ракеты его захватили.
     pub lock_timeout: f32,
+    /// Конус сведений о цели: полуширина на экране в единицах интерфейса (`InfoAreaRadius`) и раз
+    /// в сколько секунд ищется объект (`InfoObjUpdateTimeout`).
+    pub info_area_radius: f32,
+    pub info_update_timeout: f32,
 }
 
 impl DeathProps {
@@ -342,6 +346,8 @@ impl DeathProps {
             drop_gun_probability: 0.65,
             max_grouping_angle: 2.5f32.to_radians(),
             lock_timeout: 1.5,
+            info_area_radius: 70.0,
+            info_update_timeout: 0.2,
         };
         // Нужное свойство лежит в одном из разделов файла — ищем по имени атрибута.
         fn attr<'a>(el: &'a xml::Element, name: &str) -> Option<&'a str> {
@@ -367,6 +373,8 @@ impl DeathProps {
             d.drop_gun_probability = number("ProbabilityToDropGunsFromDeadVehicles").unwrap_or(d.drop_gun_probability);
             d.max_grouping_angle = number("MaxGroupingAngle").map_or(d.max_grouping_angle, |full| full.to_radians() * 0.5);
             d.lock_timeout = number("LockTimeout").unwrap_or(d.lock_timeout);
+            d.info_area_radius = number("InfoAreaRadius").map_or(d.info_area_radius, f32::trunc);
+            d.info_update_timeout = number("InfoObjUpdateTimeout").unwrap_or(d.info_update_timeout);
         }
         d
     }

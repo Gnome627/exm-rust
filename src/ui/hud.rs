@@ -5,7 +5,8 @@
 //! класса, нужные дети переезжают под него.
 
 use super::{Rect, Sprite, Ui, WS_IS_VISIBLE};
-use crate::drive::{Drive, GunStatus, PlayerStatus};
+use crate::drive::{Drive, GunStatus, InfoStatus, PlayerStatus};
+use crate::level::Level;
 use crate::formats::xml;
 use crate::game::Game;
 use std::collections::HashMap;
@@ -28,6 +29,131 @@ const CHILDREN: [&str; 11] = [
     "IW_WND_SPEEDOMETER",
     "IW_WND_BOSS_INDICATOR",
 ];
+
+/// Сведения о цели (`TargetInfoWnd`): имя с сокращением группировки, полосы и числа здоровья и
+/// прочности, значки стойкости, расстояние. Цель пропала — окно гаснет за секунду и вынимается.
+struct TargetInfo {
+    wnd: usize,
+    health_bar: usize,
+    health: usize,
+    durability_bar: usize,
+    durability: usize,
+    distance: usize,
+    name: usize,
+    resist: [usize; 3],
+    /// Цвета окон без угасания (`SetAlpha` меняет альфу в них).
+    colors: Vec<(usize, u32, u32)>,
+    /// Цель есть; когда началось угасание (мс).
+    shown: bool,
+    fade: Option<u64>,
+}
+
+impl TargetInfo {
+    fn new(ui: &Ui, wnd: usize) -> Option<TargetInfo> {
+        let f = |n: &str| ui.find(wnd, n);
+        let mut colors = Vec::new();
+        let mut stack = vec![wnd];
+        while let Some(w) = stack.pop() {
+            colors.push((w, ui.wnds[w].color, ui.wnds[w].text_color));
+            stack.extend(ui.wnds[w].children.iter().copied());
+        }
+        Some(TargetInfo {
+            wnd,
+            health_bar: f("pbHealth")?,
+            health: f("lblHealth")?,
+            durability_bar: f("pbDurability")?,
+            durability: f("lblDurability")?,
+            distance: f("wndDistance")?,
+            name: f("wndName")?,
+            resist: [f("wndPiercingIco")?, f("wndBlastIco")?, f("wndEnergyIco")?],
+            colors,
+            shown: false,
+            fade: None,
+        })
+    }
+
+    /// `SetAlpha`: альфа фона и текста окна и всех его детей.
+    fn set_alpha(&self, ui: &mut Ui, alpha: u32) {
+        for &(w, color, text) in &self.colors {
+            ui.wnds[w].color = (alpha << 24) | (ui.resolve(color) & 0xFF_FFFF);
+            ui.wnds[w].text_color = (alpha << 24) | (ui.resolve(text) & 0xFF_FFFF);
+        }
+    }
+
+    /// `UpdateName`: полное имя объекта (`object_names.xml`, иначе прототипа) и « (сокращение)»
+    /// группировки (`Belong_<N>_abb`).
+    fn name(ui: &Ui, st: &InfoStatus) -> String {
+        let full = ui.object_names.get(&st.name.to_ascii_lowercase()).or_else(|| ui.model_names.get(&st.prototype.to_ascii_lowercase())).cloned().unwrap_or_default();
+        let abb = ui.string(&format!("Belong_{}_abb", st.belong));
+        if abb.is_empty() { full } else { format!("{full} ({abb})") }
+    }
+
+    /// `OnNewFrameForce`: цель сменилась — окно встаёт или начинает гаснуть; пока цель есть, каждый
+    /// кадр — здоровье, прочность, расстояние и цвет имени по отношению.
+    fn update(&mut self, ui: &mut Ui, main: usize, st: Option<&InfoStatus>, now: u64) {
+        match st {
+            Some(st) => {
+                if !self.shown || self.fade.is_some() {
+                    // `CheckAndShowTargetInfoWnd`: поверх всех детей главного окна.
+                    if ui.wnds[self.wnd].parent.is_none() {
+                        ui.wnds[self.wnd].parent = Some(main);
+                        ui.wnds[main].children.push(self.wnd);
+                    }
+                    ui.move_first(main, self.wnd);
+                    self.fade = None;
+                    self.set_alpha(ui, 0xFF);
+                    self.shown = true;
+                }
+                ui.wnds[self.name].caption = Self::name(ui, st);
+                // `UpdateResistance`: значок, если кабина и кузов вместе держат вид урона вдесятеро.
+                for (i, &w) in self.resist.iter().enumerate() {
+                    ui.show(w, st.resist[i] >= 10.0);
+                }
+                let round = |v: f32| if v <= 0.0 { 0 } else if v >= 1.0 { v as i32 } else { 1 };
+                ui.show(self.health_bar, true);
+                if let Some(bar) = ui.wnds[self.health_bar].progress.as_mut() {
+                    bar.set_max(st.health.1);
+                    bar.set_cur(st.health.0);
+                }
+                ui.wnds[self.health].caption = round(st.health.0).to_string();
+                ui.show(self.durability_bar, st.durability.is_some());
+                ui.wnds[self.durability].caption = String::new();
+                if let Some((cur, max)) = st.durability {
+                    if let Some(bar) = ui.wnds[self.durability_bar].progress.as_mut() {
+                        bar.set_max(max);
+                        bar.set_cur(cur);
+                    }
+                    ui.wnds[self.durability].caption = round(cur).to_string();
+                }
+                // `UpdateDistance`: до километра — метры, дальше — километры с десятыми.
+                ui.wnds[self.distance].caption = if st.distance < 1000.0 {
+                    format!("{} {}", st.distance as i32, ui.string("m"))
+                } else {
+                    format!("{:.1} {}", st.distance * 0.001, ui.string("Km"))
+                };
+                // `UpdateToleranceColor`: враг — красный, нейтрал, союзник и свой — зелёный.
+                ui.wnds[self.name].text_color = match st.tolerance {
+                    crate::game::ENEMY => 0xFFFF_0000,
+                    t if t > crate::game::ENEMY && t <= crate::game::OWN => 0xFF88_FF00,
+                    _ => 5,
+                };
+            }
+            None if self.shown => {
+                // `OnBeforeRemoveFromWndStation`: окно гаснет за секунду с последними сведениями.
+                let start = *self.fade.get_or_insert(now);
+                if now < start + 1000 {
+                    let alpha = (255.0 - (now - start) as f32 * 0.001 * 254.0).clamp(1.0, 255.0) as u32;
+                    self.set_alpha(ui, alpha);
+                } else {
+                    ui.detach(self.wnd);
+                    self.set_alpha(ui, 0xFF);
+                    (self.shown, self.fade) = (false, None);
+                }
+            }
+            None => {}
+        }
+    }
+}
 
 /// Радар (`RadarWnd`): вверху — куда едет машина игрока; стороны света, конус взгляда камеры,
 /// машины и турели в радиусе обзора по отношению их группировок к игроку.
@@ -743,6 +869,7 @@ impl FadingList {
             caption: text,
             font: font as i32,
             format: if important { super::text::TF_CENTER } else { super::text::TF_LEFT },
+            pane: "defaultWnd".to_string(),
             pane_flags: 0,
             client_edges: [MSG_EDGE.0, MSG_EDGE.1, MSG_EDGE.0, MSG_EDGE.1],
             back: ui.icon("FadingMsgBg"),
@@ -914,6 +1041,7 @@ pub struct Hud {
     basket: Option<usize>,
     speedometer: Option<Speedometer>,
     cursor: Option<Cursor>,
+    target: Option<TargetInfo>,
     radar: Option<Radar>,
     weapons: Option<WeaponList>,
     borders: Option<Borders>,
@@ -980,10 +1108,11 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
         hud.setup_damage_info();
         hud.setup_speedometer();
         // `MainCursorWnd::GameDataSetup`: иконка секторов кольца.
+        hud.target = hud.windows.get("IW_WND_TARGET_INFO_IN_MAIN_INTERFACE").and_then(|&w| TargetInfo::new(&hud.ui, w));
         hud.radar = hud.windows.get("IW_WND_RADAR").map(|&w| Radar::new(game, &mut hud.ui, w, level));
         hud.weapons = hud.windows.get("IW_WND_WEAPON_INFO_LIST").and_then(|&w| {
             let list = WeaponList::new(game, &mut hud.ui, w);
@@ -1036,7 +1165,7 @@ impl Hud {
     }
 
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
-    pub fn update(&mut self, drive: &Drive, game: &Game) {
+    pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
         let st = drive.player_status();
         let now = self.started.elapsed().as_millis() as u64;
         let dt = (now - self.last_ms) as f32;
@@ -1059,6 +1188,9 @@ impl Hud {
         }
         if let Some(w) = self.weapons.as_mut() {
             w.update(&mut self.ui, &drive.player_guns());
+        }
+        if let Some(t) = self.target.as_mut() {
+            t.update(&mut self.ui, self.main, drive.info_status(level).as_ref(), now);
         }
         if let Some(r) = self.radar.as_mut() {
             r.update(&st, &drive.radar_objects(), &drive.radar_settings(), drive.camera_view().1);
