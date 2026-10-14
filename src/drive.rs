@@ -2846,6 +2846,12 @@ impl Drive {
         (self.camera_pos, self.orbit_yaw)
     }
 
+    /// Захват цели ракетами для прицела (`GetToBeLockedObjId`, `GetTimeToLockTarget`): сколько
+    /// секунд игрок держит на прицеле ещё не захваченного врага.
+    pub fn capturing(&self) -> Option<f32> {
+        self.seen.map(|_| self.seen_for)
+    }
+
     /// Мс с начала прогона.
     pub fn clock_ms(&self) -> u64 {
         (self.clock * 1000.0) as u64

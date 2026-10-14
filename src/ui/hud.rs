@@ -481,6 +481,59 @@ struct Speedometer {
     angle: f32,
 }
 
+/// Прицел (`MainCursorWnd`): кольцо захвата цели ракетами — 12 секторов иконки `CursorCapture`
+/// по кругу; все полупрозрачные, а доля захвата — поверх непрозрачными.
+struct Cursor {
+    wnd: usize,
+    texture: Option<PathBuf>,
+    /// Сектора кадра (`AuxDrawInfo`): номер и прозрачен ли.
+    sectors: Vec<(usize, bool)>,
+}
+
+/// Числа кольца для интерфейса CR (`s_uiLayoutWide`): размер сектора, радиус, число секторов.
+const CAPTURING_SIZE: (f32, f32) = (45.0, 22.0);
+const CAPTURING_RADIUS: f32 = 82.0;
+const CAPTURING_SECTORS: usize = 12;
+
+impl Cursor {
+    /// `OnNewFrame` и `UpdateCapturingTex`.
+    fn update(&mut self, capturing: Option<f32>, lock_timeout: f32) {
+        self.sectors.clear();
+        let Some(time) = capturing else { return };
+        self.sectors.extend((0..CAPTURING_SECTORS).map(|i| (i, true)));
+        let filled = (time * (CAPTURING_SECTORS as f32 / lock_timeout)) as i32;
+        self.sectors.extend((0..filled.clamp(0, CAPTURING_SECTORS as i32) as usize).map(|i| (i, false)));
+    }
+
+    /// `SmartCursorWnd::DrawTexture` с `FillCapturingDrawInfo`: сектор `i` повёрнут на `i/12`
+    /// оборота и стоит на круге от середины окна (ноль — сверху, по часовой).
+    fn sprites(&self, original: &Rect, out: &mut Vec<Sprite>) {
+        let (cx, cy) = (original.x + original.w * 0.5, original.y + original.h * 0.5);
+        for &(i, transparent) in &self.sectors {
+            let angle = i as f32 / CAPTURING_SECTORS as f32 * std::f32::consts::TAU;
+            let at = (cx + CAPTURING_RADIUS * angle.sin(), cy - CAPTURING_RADIUS * angle.cos());
+            let color = if transparent { 0x80FF_FFFF } else { 0xFFFF_FFFF };
+            out.push(rotated(self.texture.clone(), at, (CAPTURING_SIZE.0 * 0.5, CAPTURING_SIZE.1 * 0.5), color, angle));
+        }
+    }
+}
+
+/// Спрайт, повёрнутый вокруг своей середины (`PutSpriteRelRot`): середина, половины сторон, угол
+/// по часовой.
+fn rotated(texture: Option<PathBuf>, at: (f32, f32), half: (f32, f32), color: u32, angle: f32) -> Sprite {
+    let (cx, cy) = at;
+    let (hw, hh) = half;
+    let (sn, cs) = angle.sin_cos();
+    let corner = |x: f32, y: f32| [x * cs - y * sn + cx, y * cs + x * sn + cy];
+    Sprite {
+        texture,
+        rect: Rect::new(cx - hw, cy - hh, hw * 2.0, hh * 2.0),
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color,
+        quad: Some([corner(-hw, -hh), corner(hw, -hh), corner(hw, hh), corner(-hw, hh)]),
+    }
+}
+
 /// Числа стрелки для интерфейса CR (`s_uiLayoutWide`): размер, центр, радиус.
 const SPEED_POINTER_SIZE: (f32, f32) = (10.0, 103.0);
 const SPEED_POINTER_CENTER: (f32, f32) = (100.0, 104.0);
@@ -495,6 +548,7 @@ pub struct Hud {
     cabin: Option<usize>,
     basket: Option<usize>,
     speedometer: Option<Speedometer>,
+    cursor: Option<Cursor>,
     borders: Option<Borders>,
     /// Следующий ещё не показанный удар по игроку.
     hits_seen: u64,
@@ -559,9 +613,11 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
         hud.setup_damage_info();
         hud.setup_speedometer();
+        // `MainCursorWnd::GameDataSetup`: иконка секторов кольца.
+        hud.cursor = hud.windows.get("IW_WND_CURSOR_MAIN").map(|&wnd| Cursor { wnd, texture: hud.ui.icon("CursorCapture"), sectors: Vec::new() });
         hud
     }
 
@@ -605,7 +661,7 @@ impl Hud {
     }
 
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
-    pub fn update(&mut self, drive: &Drive, _game: &Game) {
+    pub fn update(&mut self, drive: &Drive, game: &Game) {
         let st = drive.player_status();
         let now = self.started.elapsed().as_millis() as u64;
         let dt = (now - self.last_ms) as f32;
@@ -622,6 +678,9 @@ impl Hud {
         }
         for list in [self.messages.as_mut(), self.important.as_mut()].into_iter().flatten() {
             list.tick(&mut self.ui, dt);
+        }
+        if let Some(c) = self.cursor.as_mut() {
+            c.update(drive.capturing(), game.death.lock_timeout);
         }
         // Индикатор урона живёт по часам прогона: в них отмечены удары.
         if let Some(b) = self.borders.as_mut() {
@@ -697,18 +756,13 @@ impl Hud {
             // под детьми, повёрнута вокруг своей середины.
             if let Some((wnd, tex, at, angle)) = &speed {
                 if *wnd == id && self.ui.wnds[id].style & WS_IS_VISIBLE != 0 {
-                    let (cx, cy) = (at.0 + original.x, at.1 + original.y);
-                    let (hw, hh) = (SPEED_POINTER_SIZE.0 * 0.5, SPEED_POINTER_SIZE.1 * 0.5);
-                    let (sn, cs) = angle.sin_cos();
-                    let corner = |x: f32, y: f32| [x * cs - y * sn + cx, y * cs + x * sn + cy];
-                    out.push(Sprite {
-                        texture: tex.clone(),
-                        rect: Rect::new(cx - hw, cy - hh, hw * 2.0, hh * 2.0),
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        color: 0xFFFF_FFFF,
-                        quad: Some([corner(-hw, -hh), corner(hw, -hh), corner(hw, hh), corner(-hw, hh)]),
-                    });
+                    let half = (SPEED_POINTER_SIZE.0 * 0.5, SPEED_POINTER_SIZE.1 * 0.5);
+                    out.push(rotated(tex.clone(), (at.0 + original.x, at.1 + original.y), half, 0xFFFF_FFFF, *angle));
                 }
+            }
+            // Кольцо захвата поверх креста прицела (`SmartCursorWnd::OnPaint`).
+            if let Some(c) = self.cursor.as_ref().filter(|c| c.wnd == id) {
+                c.sprites(original, out);
             }
         })
     }
