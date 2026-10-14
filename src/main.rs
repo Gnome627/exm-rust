@@ -17,6 +17,8 @@ mod render;
 mod roads;
 mod ai;
 mod combat;
+mod generator;
+mod zones;
 mod script;
 mod squad;
 mod world;

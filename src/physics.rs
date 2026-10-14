@@ -494,6 +494,14 @@ impl Physics {
         }
     }
 
+    /// Убрать машину из мира (`Obj::Remove`): тело и его коллайдеры выключаются — ни шага, ни
+    /// столкновений, ни лучей.
+    pub fn disable_car(&mut self, car: &Car) {
+        if let Some(b) = self.bodies.get_mut(car.body) {
+            b.set_enabled(false);
+        }
+    }
+
     pub fn remove_body(&mut self, body: RigidBodyHandle) {
         self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
     }

@@ -13,6 +13,8 @@ use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATE
 use crate::physics;
 use crate::pilot::{self, force_to_point, passed_point, Pilot};
 use crate::combat::{self, Order};
+use crate::generator;
+use crate::zones;
 use crate::script::{Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
@@ -440,6 +442,19 @@ impl Unit {
             recollection: combat::Recollection::default(),
             gunner: Gunner::default(),
         }
+    }
+
+    /// Сила машины (`Vehicle::GetSchwarz`): цены частей, каждая × доля своей прочности (у части без
+    /// прочности — 0), вместе × доля прочности кабины и кузова.
+    fn schwarz(&self, game: &Game) -> f32 {
+        let parts: f32 = self
+            .parts
+            .iter()
+            .filter(|p| p.attached() && !p.prototype.is_empty())
+            .map(|p| generator::price(game, &p.prototype) * if p.max_durability >= 0.001 { p.durability / p.max_durability } else { 0.0 })
+            .sum();
+        let (now, max) = self.durability();
+        if max >= 0.001 { parts * now / max } else { 0.0 }
     }
 
     /// Оценка урона всех орудий (`EstimateDamageAI`): урон выстрела каждого уцелевшего орудия.
@@ -988,6 +1003,15 @@ pub struct Drive {
     pub spawned_cars: u32,
     /// Сколько секунд ушло на части шага (для `EXM_PROFILE`): см. `PROF_NAMES`.
     pub prof: [f64; PROF_PARTS],
+    /// Зоны заражения карты, их числа, каталог частей для генератора банд; части машин, которые
+    /// встанут в мир (номер реестра → гнездо и прототип); счётчик имён банд; где камера.
+    zones: Vec<zones::Zone>,
+    zone_props: zones::Props,
+    catalog: Option<generator::Catalog>,
+    refits: HashMap<i32, Vec<(String, String)>>,
+    zone_seq: u32,
+    camera_pos: Vec3,
+    pub zone_waves: u32,
     /// Отношения группировок: общая со скриптами таблица, урон от игрока её снижает.
     relations: game::SharedRelations,
     /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
@@ -1108,6 +1132,13 @@ impl Drive {
             chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
             static_obstacles,
             prof: [0.0; PROF_PARTS],
+            zones: Vec::new(),
+            zone_props: zones::Props::load(&game.root.join("data/gamedata/globalproperties.xml")),
+            catalog: None,
+            refits: HashMap::new(),
+            zone_seq: 0,
+            camera_pos: Vec3::ZERO,
+            zone_waves: 0,
             relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())),
             clock: 0.0,
             under_fire: Vec::new(),
@@ -1741,6 +1772,11 @@ impl Drive {
         let mut w = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         w.relations = self.relations.clone();
+        self.zones = zones::load(game, &map_dir);
+        if !self.zones.is_empty() {
+            self.catalog = Some(generator::Catalog::load(game));
+            println!("зон заражения: {}", self.zones.len());
+        }
         let mut entities = vec![w.player_vehicle()];
         entities.extend(level.vehicles.iter().map(|v| w.find(&v.name).filter(|_| !v.name.is_empty())));
         for (n, id) in entities.iter().enumerate() {
@@ -1877,6 +1913,12 @@ impl Drive {
                     if let Some(body) = self.unit_by_link(n).map(|u| u.car.body()) {
                         let at = pos.unwrap_or(self.physics.body_transform(body).w_axis.truncate());
                         self.physics.place_car(body, at, rot);
+                    }
+                }
+                // `Obj::Remove` машины: исчезает без остова.
+                Command::Kill(id) => {
+                    if let Some(Who::Other(i)) = self.who_of(id) {
+                        self.vanish(i);
                     }
                 }
                 _ => {}
@@ -2093,6 +2135,239 @@ impl Drive {
         at
     }
 
+    /// Убрать чужую машину из мира без остова (`Obj::Remove`).
+    fn vanish(&mut self, i: usize) {
+        let Some(unit) = self.others.get_mut(i) else { return };
+        for piece in unit.parts.iter_mut().chain(&mut unit.wheels) {
+            if piece.attached() {
+                piece.fate = Fate::Gone;
+            }
+        }
+        (unit.dead, unit.gone) = (true, true);
+        self.physics.disable_car(&unit.car);
+        if let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) {
+            if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                e.alive = false;
+            }
+        }
+    }
+
+    /// Видна ли игроку клетка 128 м (`SceneGraph::IsCellVisible`): шар клетки в пирамиде камеры
+    /// (вертикальный угол 60°, кадр 16:9) не дальше конца тумана.
+    fn cell_visible(&self, level: &Level, x: f32, z: f32) -> bool {
+        let (cx, cz) = ((x / 128.0).floor() * 128.0 + 64.0, (z / 128.0).floor() * 128.0 + 64.0);
+        let center = Vec3::new(cx, level.terrain.height(cx, cz), cz);
+        let to = center - self.camera_pos;
+        let d = to.length();
+        let radius = 128.0 * 0.75;
+        if d <= radius {
+            return true;
+        }
+        let half = (30f32.to_radians().tan() * 16.0 / 9.0).hypot(30f32.to_radians().tan()).atan();
+        let angle = (to / d).dot(self.look_dir).clamp(-1.0, 1.0).acos();
+        angle - (radius / d).asin() <= half && to.dot(self.look_dir) - radius <= render::FOG_END
+    }
+
+    /// Свободное место для шара (`GetValidPosition`): сама точка или первая свободная из 8 сторон
+    /// на кольцах шагом в радиус, до 100 м; `taken` — шары уже поставленных машин.
+    fn valid_position(&self, pos: Vec3, radius: f32, obstacles: &[(Vec3, f32)]) -> Option<Vec3> {
+        let free = |p: Vec3| obstacles.iter().all(|&(c, r)| c.distance(p) >= r + radius);
+        if free(pos) {
+            return Some(pos);
+        }
+        const D: f32 = 0.707_1;
+        let dirs = [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z, Vec3::new(D, 0.0, D), Vec3::new(-D, 0.0, D), Vec3::new(D, 0.0, -D), Vec3::new(-D, 0.0, -D)];
+        let mut dist = radius.max(0.5);
+        while dist <= 100.0 {
+            if let Some(p) = dirs.iter().map(|d| pos + *d * dist).find(|p| free(*p)) {
+                return Some(p);
+            }
+            dist += radius.max(0.5);
+        }
+        None
+    }
+
+    /// Зоны заражения за шаг (`InfectionZone::Update`, `InfectionTeam::_TeamUpdate`).
+    fn infect(&mut self, game: &Game, level: &Level) {
+        if self.zones.is_empty() || self.player.dead {
+            return;
+        }
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let Some(player_id) = self.entity_of(Who::Player) else { return };
+        let place = self.physics.car_transform(&self.player.car);
+        let (player_pos, player_dir) = (place.w_axis.truncate(), place.z_axis.truncate());
+        let mut zones = std::mem::take(&mut self.zones);
+        for zone in &mut zones {
+            let team_vehicles: Vec<i32> = {
+                let sh = shared.borrow();
+                zone.team.and_then(|t| sh.world.get(t)).map_or(Vec::new(), |t| t.children.iter().copied().filter(|&c| sh.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect())
+            };
+            // Волна встала в мир — нападает (`AttackNow` сразу после `Generate` в оригинале).
+            if let (true, Some(team)) = (zone.pending_attack, zone.team) {
+                let spawned = !team_vehicles.is_empty() && team_vehicles.iter().all(|&v| self.who_of(v).is_some());
+                if spawned {
+                    let mut sh = shared.borrow_mut();
+                    combat::adjust_roles(&mut sh, team, player_id);
+                    if let Some(ai) = sh.ais.get_mut(&team) {
+                        ai.ins_command(2, vec![crate::ai::Param::Id(player_id)]);
+                    }
+                    zone.pending_attack = false;
+                }
+            }
+            if let Some(team) = zone.team {
+                let dist = team_vehicles.iter().filter_map(|&v| shared.borrow().world.get(v).map(|e| e.pos)).map(|p| p.distance(player_pos)).reduce(f32::min);
+                match zone.watch_team(physics::STEP, dist) {
+                    Some(zones::Ask::Stop) => {
+                        if let Some(ai) = shared.borrow_mut().ais.get_mut(&team) {
+                            ai.put_command(3, Vec::new());
+                        }
+                    }
+                    Some(zones::Ask::Remove) => {
+                        for &v in &team_vehicles {
+                            match self.who_of(v) {
+                                Some(Who::Other(i)) => self.vanish(i),
+                                _ => {
+                                    if let Some(e) = shared.borrow_mut().world.get_mut(v) {
+                                        e.alive = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let props = self.zone_props;
+            let ask = {
+                let strength = || {
+                    let money = shared.borrow().world.get(shared.borrow().world.player.unwrap_or(-1)).map_or(0, |e| e.money);
+                    let include_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
+                    let player = self.player.schwarz(game) + if include_money { money.max(0) as f32 } else { 0.0 };
+                    // Враги в шаре обзора игрока (`GetNearbyObstacles`).
+                    let enemies: f32 = (0..self.others.len())
+                        .map(Who::Other)
+                        .filter_map(|w| self.unit(w))
+                        .filter(|u| !u.dead && !u.gone && self.physics.car_transform(&u.car).w_axis.truncate().distance(player_pos) < self.player.look_radius + u.radius && self.tolerance(self.player.belong, u.belong) <= game::ENEMY)
+                        .map(|u| u.schwarz(game))
+                        .sum();
+                    (player, enemies)
+                };
+                if debug_ai() && (self.clock * 0.2).fract() < physics::STEP as f64 * 0.2 && zone.contains(player_pos) {
+                    let (p, e) = strength();
+                    println!("  зона {}: игрок внутри, сила игрока {p:.0}, врагов рядом {e:.0}, банда {:?} ({} машин), {}", zone.name, zone.team, team_vehicles.len(), zone.timer());
+                }
+                let mut rand01 = || shared.borrow_mut().rand.unit();
+                zone.update(physics::STEP, player_pos, team_vehicles.len(), strength, props, &mut rand01)
+            };
+            if let Some(zones::Ask::DropOut { rest }) = ask {
+                if self.drop_out(game, level, zone, rest, player_pos, player_dir) {
+                    zone.dropped(props);
+                    self.zone_waves += 1;
+                }
+            }
+        }
+        self.zones = zones;
+    }
+
+    /// Выпустить банду зоны (`InfectionZone::_TryDropOut`, `InfectionTeam::Generate`): банда
+    /// заводится при первой надобности; если она пуста и группировка зоны враг игроку — из одной-двух
+    /// точек высадки, которые игрок не видит, дальше `MinDistToPlayer` и впереди него, выезжают
+    /// машины прототипа банды и генератора на силу `rest`. Возвращает, вышла ли волна.
+    fn drop_out(&mut self, game: &Game, level: &Level, zone: &mut zones::Zone, rest: f32, player_pos: Vec3, player_dir: Vec3) -> bool {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return false };
+        let team_alive = zone.team.is_some_and(|t| shared.borrow().world.get(t).is_some_and(|e| e.alive));
+        if !team_alive {
+            let id = {
+                let mut sh = shared.borrow_mut();
+                let (class, _) = sh.world.class_of(&zone.team_proto);
+                if class.is_empty() {
+                    return false;
+                }
+                let parent = sh.world.find(&zone.name);
+                self.zone_seq += 1;
+                sh.world.add(world::Entity::new(format!("{}_Team{}", zone.name, self.zone_seq), zone.team_proto.clone(), class, Kind::Other, zone.belong, parent))
+            };
+            if let Some(script) = self.script.as_ref() {
+                script.attach_ai(id);
+            }
+            let mut sh = shared.borrow_mut();
+            let state = sh.team_state(id);
+            state.assign_tactic = true;
+            zone.team = Some(id);
+        }
+        let Some(team) = zone.team else { return false };
+        if shared.borrow().world.get(team).is_some_and(|t| t.children.iter().any(|&c| shared.borrow().world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))))) {
+            return false;
+        }
+        if self.tolerance(zone.belong, self.player.belong) > game::ENEMY {
+            return false;
+        }
+        // `_GetGoodRandomDropOutPoints`: до двух точек, ближние первыми.
+        let mut points: Vec<Vec3> = zone
+            .drops
+            .iter()
+            .map(|d| Vec3::new(d.x, level.terrain.height(d.x, d.y), d.y))
+            .filter(|p| !self.cell_visible(level, p.x, p.z))
+            .filter(|p| {
+                let dist = p.distance(player_pos);
+                dist > zone.min_dist && player_dir.dot(*p - player_pos) / (player_dir.length() * dist) > zone.drop_cos
+            })
+            .collect();
+        points.sort_by(|a, b| a.distance_squared(player_pos).total_cmp(&b.distance_squared(player_pos)));
+        points.truncate(2);
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return false };
+        // Машины: сначала перечисленные в прототипе банды, потом от генератора.
+        let mut rand = std::mem::replace(&mut shared.borrow_mut().rand, combat::Rand::new(0));
+        let chain = game.prototype_chain(&zone.team_proto);
+        let fixed: Vec<String> = chain
+            .iter()
+            .find_map(|p| p.child("Vehicles"))
+            .map_or(Vec::new(), |v| v.children_named("Vehicle").flat_map(|x| std::iter::repeat_n(x.attr("PrototypeName").unwrap_or("").to_string(), x.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0))).collect());
+        let kinds = chain.iter().find_map(|p| p.child("Vehicles")).map_or(0, |v| v.children_named("Vehicle").count());
+        let fixed_split = kinds > 2 && kinds as f32 * 0.25 > rand.unit();
+        let mut wave: Vec<(String, Vec<(String, String)>, Vec3)> = Vec::new();
+        for (n, proto) in fixed.iter().enumerate() {
+            let at = if fixed_split && n + 1 > fixed.len() / 2 { last } else { first };
+            wave.push((proto.clone(), Vec::new(), at));
+        }
+        if let (Some(gen), Some(catalog)) = (game.prototype_attr(&zone.team_proto, "VehiclesGenerator"), self.catalog.as_ref()) {
+            let made = catalog.generate(game, gen, rest, &mut rand);
+            let split = made.len() > 2 && made.len() as f32 * 0.25 > rand.unit();
+            let half = made.len() / 2;
+            for (k, (proto, parts)) in made.into_iter().enumerate() {
+                let defaults = generator::default_parts(game, &proto);
+                let refit: Vec<(String, String)> = parts.into_iter().filter(|(s, p)| defaults.get(s) != Some(p)).collect();
+                wave.push((proto, refit, if split && k > half { last } else { first }));
+            }
+        }
+        shared.borrow_mut().rand = rand;
+        if wave.is_empty() {
+            return false;
+        }
+        let mut taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
+        let mut sh = shared.borrow_mut();
+        let team_name = sh.world.get(team).map_or(String::new(), |e| e.name.clone());
+        for (n, (proto, refit, at)) in wave.into_iter().enumerate() {
+            let radius = game.prototype_f32(&proto, "IntersectionRadius").unwrap_or(3.0);
+            let mut pos = self.valid_position(at, radius, &taken).unwrap_or(at);
+            pos.y = level.terrain.height(pos.x, pos.z);
+            taken.push((pos, radius));
+            let (class, kind) = sh.world.class_of(&proto);
+            let mut e = world::Entity::new(format!("{team_name}{}", n + 1), proto.clone(), class, kind, zone.belong, Some(team));
+            e.pos = pos;
+            let id = sh.world.add(e);
+            sh.world.created.push(id);
+            if !refit.is_empty() {
+                self.refits.insert(id, refit);
+            }
+        }
+        let state = sh.team_state(team);
+        state.need_adjust = true;
+        zone.pending_attack = true;
+        println!("зона {}: волна на силу {rest:.0}, точка {:.0} {:.0}", zone.name, first.x, first.z);
+        true
+    }
+
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
     /// у них есть место, они встают в мир — пока на тормозе, без водителя.
     fn spawn_scripted(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
@@ -2124,7 +2399,8 @@ impl Drive {
                 self.placed += 1;
                 continue;
             }
-            match vehicle::build(game, &proto) {
+            let refit = self.refits.remove(&id).unwrap_or_default();
+            match vehicle::build_with(game, &proto, &refit) {
                 Ok(spec) => {
                     let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
                     let unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
@@ -2230,6 +2506,7 @@ impl Drive {
         }
         self.run_scripts();
         self.fight(game, level);
+        self.infect(game, level);
         lap(7, &mut self.prof);
         for chest in &mut self.chests {
             chest.life -= physics::STEP;
@@ -2399,6 +2676,7 @@ impl Drive {
         let reach = self.physics.ray_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
         self.aim = target - back * reach;
         (self.look_from, self.look_dir) = (target, -back);
+        self.camera_pos = pos;
         (pos, target)
     }
 }

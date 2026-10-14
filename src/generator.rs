@@ -1,0 +1,333 @@
+//! Генератор машин (`VehiclesGenerator` оригинала, `vehiclesgenerator.cpp`): собирает банды зон
+//! заражения и караваны под заданную «силу» (`Schwarz` — цена машины). Каждое описание генератора
+//! даёт свой набор машин; машины набора дооснащаются на долю силы (кабина и кузов — лучшие по
+//! карману в своей группе, орудия — случайные по карману в случайные свободные гнёзда), и остаётся
+//! набор, чья сила ближе всего к заданной.
+//!
+//! Здесь — только выбор прототипов и частей; машины ставит в мир `drive.rs`.
+
+use crate::combat::Rand;
+use crate::formats::xml;
+use crate::game::Game;
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Типы ресурсов (`resourcetypes.xml`): дерево, по которому части подходят гнёздам.
+#[derive(Default)]
+pub struct Resources {
+    /// Родитель каждого типа (имена в нижнем регистре).
+    parent: HashMap<String, Option<String>>,
+}
+
+impl Resources {
+    pub fn load(root: &Path) -> Self {
+        fn walk(el: &xml::Element, parent: Option<&str>, out: &mut HashMap<String, Option<String>>) {
+            for t in el.children_named("Type") {
+                let Some(name) = t.attr("Name") else { continue };
+                let name = name.to_ascii_lowercase();
+                out.insert(name.clone(), parent.map(str::to_string));
+                walk(t, Some(&name), out);
+            }
+        }
+        let mut r = Resources::default();
+        if let Ok(doc) = xml::load(&root.join("data/gamedata/resourcetypes.xml")) {
+            walk(&doc, None, &mut r.parent);
+        }
+        r
+    }
+
+    /// `a` — это `b` или его потомок (`bResourceIsKindOf`).
+    pub fn kind_of(&self, a: &str, b: &str) -> bool {
+        let (mut cur, b) = (Some(a.to_ascii_lowercase()), b.to_ascii_lowercase());
+        for _ in 0..32 {
+            match cur {
+                Some(c) if c == b => return true,
+                Some(c) => cur = self.parent.get(&c).cloned().flatten(),
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
+/// Часть в каталоге: прототип, цена (`Price`), годится ли для автоподбора.
+#[derive(Clone, Debug)]
+struct PartInfo {
+    proto: String,
+    price: f32,
+    auto: bool,
+}
+
+/// Гнездо машины из `MainPartDescription`: имя, родитель, тип ресурса, точки крепления.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub id: String,
+    pub parent: Option<usize>,
+    pub resource: String,
+    pub lps: Vec<String>,
+}
+
+/// Группа машин (корневой прототип, например `Scout`): какие кабины и кузова ей подходят и какие
+/// у неё гнёзда орудий.
+struct Group {
+    cabins: Vec<PartInfo>,
+    baskets: Vec<PartInfo>,
+    gun_slots: Vec<String>,
+}
+
+/// Описание генератора: из каких прототипов брать машины и сколько силы на них тратить.
+struct Description {
+    vehicles: Vec<String>,
+    part_of_schwarz: f32,
+}
+
+struct GeneratorProto {
+    count: Option<(u32, u32)>,
+    descriptions: Vec<Description>,
+    cabin: f32,
+    basket: f32,
+    guns: f32,
+    wares: f32,
+}
+
+/// Каталог частей (`VehiclesGeneratorInfoCache`): группы машин и орудия по типам ресурсов.
+pub struct Catalog {
+    groups: HashMap<String, Group>,
+    guns: HashMap<String, Vec<PartInfo>>,
+}
+
+/// Гнёзда прототипа машины по порядку обхода дерева.
+pub fn slots(game: &Game, vehicle: &str) -> Vec<Slot> {
+    fn walk(el: &xml::Element, parent: Option<usize>, out: &mut Vec<Slot>) {
+        let Some(id) = el.attr("id") else { return };
+        let lps = el.attr("lpName").unwrap_or("").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        out.push(Slot { id: id.to_string(), parent, resource: el.attr("partResourceType").unwrap_or("").to_string(), lps });
+        let me = out.len() - 1;
+        for c in el.children_named("PartDescription") {
+            walk(c, Some(me), out);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(main) = game.prototype_chain(vehicle).iter().find_map(|p| p.child("MainPartDescription")) {
+        walk(main, None, &mut out);
+    }
+    out
+}
+
+/// Части машины по гнёздам: из `Parts` прототипа, потомок перекрывает предка.
+pub fn default_parts(game: &Game, vehicle: &str) -> HashMap<String, String> {
+    let mut parts = HashMap::new();
+    for proto in game.prototype_chain(vehicle).iter().rev() {
+        for list in proto.children_named("Parts") {
+            for part in list.children_named("Part") {
+                if let (Some(id), Some(p)) = (part.attr("id"), part.attr("Prototype")) {
+                    parts.insert(id.to_string(), p.to_string());
+                }
+            }
+        }
+    }
+    parts
+}
+
+/// Цена прототипа (`GetBasePrice`, целая, не меньше 1, как `GetIntPrice`).
+pub fn price(game: &Game, proto: &str) -> f32 {
+    let p = game.prototype_f32(proto, "Price").unwrap_or(0.0);
+    if p >= 1.0 { p.round() } else { 1.0 }
+}
+
+/// Корневой прототип (группа машины).
+fn root(game: &Game, proto: &str) -> String {
+    game.prototype_chain(proto).last().and_then(|p| p.attr("Name")).unwrap_or(proto).to_string()
+}
+
+/// Можно ли поставить часть в гнездо (`ComplexPhysicObj::CanPartBeAttached`): все предки гнезда
+/// заняты, и у каждой части-родителя есть точки крепления, которые нужны ребёнку (`LoadPoints`).
+pub fn can_attach(game: &Game, slots: &[Slot], parts: &HashMap<String, String>, slot: &str) -> bool {
+    let Some(mut cur) = slots.iter().position(|s| s.id == slot) else { return false };
+    while let Some(parent) = slots[cur].parent {
+        let Some(proto) = parts.get(&slots[parent].id) else { return false };
+        let points: Vec<String> = game.prototype_attr(proto, "LoadPoints").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        if !slots[cur].lps.iter().all(|lp| points.iter().any(|p| p == lp)) {
+            return false;
+        }
+        cur = parent;
+    }
+    true
+}
+
+/// Сила новой машины с такими частями (`Vehicle::GetSchwarz`): сумма цен частей, которые на ней
+/// держатся. Цена части умножается на долю её прочности (`VehiclePart::GetPrice`), а у части без
+/// `Durability` эта доля 0 — шасси силы не добавляет, как в оригинале.
+pub fn schwarz(game: &Game, slots: &[Slot], parts: &HashMap<String, String>) -> f32 {
+    slots
+        .iter()
+        .filter(|s| parts.contains_key(&s.id) && can_attach(game, slots, parts, &s.id))
+        .map(|s| &parts[&s.id])
+        .filter(|p| game.prototype_f32(p, "Durability").unwrap_or(0.0) >= 0.001)
+        .map(|p| price(game, p))
+        .sum()
+}
+
+impl Catalog {
+    pub fn load(game: &Game) -> Self {
+        let resources = Resources::load(&game.root);
+        let mut names: Vec<&str> = game.prototype_names().collect();
+        names.sort_unstable();
+        // Прототипы по типу ресурса с потомками (`GetPrototypeIdsByResourceId`), дешёвые первыми.
+        let infos = |resource: &str| -> Vec<PartInfo> {
+            let mut v: Vec<PartInfo> = names
+                .iter()
+                .filter(|n| game.prototype_attr(n, "ResourceType").is_some_and(|r| resources.kind_of(r.trim(), resource)))
+                .map(|n| PartInfo { proto: n.to_string(), price: price(game, n), auto: game.prototype_attr(n, "CanBeUsedInAutogenerating").is_none_or(|v| !v.trim().eq_ignore_ascii_case("false") && v.trim() != "0") })
+                .collect();
+            v.sort_by(|a, b| a.price.total_cmp(&b.price));
+            v
+        };
+        let mut groups = HashMap::new();
+        for n in &names {
+            let Some(p) = game.prototype(n) else { continue };
+            let abstract_ = p.attr("Abstract").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            if !abstract_ || !game.prototype_attr(n, "ResourceType").is_some_and(|r| resources.kind_of(r.trim(), "VEHICLE")) {
+                continue;
+            }
+            let s = slots(game, n);
+            let by = |id: &str| s.iter().find(|x| x.id == id).map_or(Vec::new(), |x| infos(&x.resource));
+            let gun_slots = s.iter().filter(|x| resources.kind_of(&x.resource, "GUN")).map(|x| x.id.clone()).collect();
+            groups.insert(n.to_ascii_lowercase(), Group { cabins: by("CABIN"), baskets: by("BASKET"), gun_slots });
+        }
+        let mut guns = HashMap::new();
+        for r in resources.parent.keys().filter(|r| resources.kind_of(r, "GUN")) {
+            guns.insert(r.clone(), infos(r));
+        }
+        Catalog { groups, guns }
+    }
+
+    fn generator(game: &Game, name: &str) -> Option<GeneratorProto> {
+        let p = game.prototype(name)?;
+        let count = p.attr("DesiredCount").and_then(|c| {
+            let mut it = c.split('-').map(|t| t.trim().parse::<u32>().ok());
+            let low = it.next().flatten()?;
+            let high = it.next().flatten().unwrap_or(low).max(low);
+            Some((low, high))
+        });
+        let num = |a: &str, d: f32| p.attr_f32(a).unwrap_or(d);
+        let descriptions = p
+            .children_named("Description")
+            .map(|d| Description {
+                vehicles: d.attr("VehiclesPrototypes").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                part_of_schwarz: d.attr_f32("PartOfSchwartz").unwrap_or(-1.0),
+            })
+            .filter(|d| !d.vehicles.is_empty())
+            .collect();
+        Some(GeneratorProto { count, descriptions, cabin: num("partOfSchwartzForCabin", 0.25), basket: num("partOfSchwartzForBasket", 0.25), guns: num("partOfSchwartzForGuns", 0.5), wares: num("partOfSchwartzForWares", 0.0) })
+    }
+
+    /// Машины генератора `name` на силу `rest` (`VehiclesGeneratorPrototypeInfo::Generate`):
+    /// прототип и части по гнёздам каждой.
+    pub fn generate(&self, game: &Game, name: &str, rest: f32, rand: &mut Rand) -> Vec<(String, HashMap<String, String>)> {
+        let Some(g) = Self::generator(game, name) else { return Vec::new() };
+        if g.descriptions.is_empty() {
+            return Vec::new();
+        }
+        let size = match g.count {
+            None => g.descriptions[0].vehicles.len() as u32,
+            Some((low, high)) => low + rand.next() % (high - low + 1),
+        };
+        let picks: Vec<Vec<usize>> = g.descriptions.iter().map(|d| (0..size).map(|_| rand.next() as usize % d.vehicles.len()).collect()).collect();
+        let mut best: Option<(f32, Vec<(String, HashMap<String, String>)>)> = None;
+        for (d, pick) in g.descriptions.iter().zip(picks) {
+            let mut set = Vec::new();
+            let mut sum = 0.0;
+            for i in pick {
+                let proto = d.vehicles[i].clone();
+                let mut parts = default_parts(game, &proto);
+                if d.part_of_schwarz > 0.0 && rest > 0.0 {
+                    self.tune(game, &g, &proto, &mut parts, rest * d.part_of_schwarz, rand);
+                }
+                sum += schwarz(game, &slots(game, &proto), &parts);
+                set.push((proto, parts));
+            }
+            // Ближе к заданной силе; при равенстве остаётся прежний.
+            if best.as_ref().is_none_or(|b| (b.0 - rest).abs() > (sum - rest).abs()) {
+                best = Some((sum, set));
+            }
+        }
+        best.map_or(Vec::new(), |b| b.1)
+    }
+
+    /// Дооснастить машину на силу `desired` (`TuneVehicleBySchwarz`). Товары в кузов не кладутся —
+    /// инвентаря пока нет (в оригинале на них уходит доля `partOfSchwartzForWares`).
+    fn tune(&self, game: &Game, g: &GeneratorProto, proto: &str, parts: &mut HashMap<String, String>, desired: f32, rand: &mut Rand) {
+        let mut share = |k: f32| (rand.unit() * 0.4 + 0.8) * k;
+        let (cabin, basket, guns, _wares) = (share(g.cabin), share(g.basket), share(g.guns), share(g.wares));
+        let Some(group) = self.groups.get(&root(game, proto).to_ascii_lowercase()) else {
+            eprintln!("генератор: нет группы для {proto}");
+            return;
+        };
+        if let Some(b) = best_by_money(&group.baskets, basket * desired) {
+            parts.insert("BASKET".into(), b);
+        }
+        if let Some(c) = best_by_money(&group.cabins, cabin * desired) {
+            parts.insert("CABIN".into(), c);
+        }
+        let s = slots(game, proto);
+        let mut free = group.gun_slots.clone();
+        let mut money = guns * desired;
+        while money > 0.0 && !free.is_empty() {
+            let slot = free.remove(rand.next() as usize % free.len());
+            if !can_attach(game, &s, parts, &slot) {
+                continue;
+            }
+            let Some(resource) = s.iter().find(|x| x.id == slot).map(|x| x.resource.to_ascii_lowercase()) else { continue };
+            let Some(list) = self.guns.get(&resource).filter(|l| !l.is_empty()) else { continue };
+            if let Some(gun) = random_by_money(list, money, rand) {
+                money -= price(game, &gun);
+                parts.insert(slot, gun);
+            }
+        }
+    }
+}
+
+/// Самая дорогая годная часть дешевле `money`, иначе самая дешёвая годная (`_GetBestPrototypeByMoney`).
+fn best_by_money(list: &[PartInfo], money: f32) -> Option<String> {
+    let affordable = list.iter().take_while(|p| money > p.price).count();
+    list[..affordable].iter().rev().find(|p| p.auto).or_else(|| list.iter().find(|p| p.auto)).map(|p| p.proto.clone())
+}
+
+/// Случайная годная часть из тех, что дешевле `money` (самая дешёвая — всегда в выборе): выпавшая
+/// или ближайшая годная дешевле её, иначе самая дешёвая годная (`_GetRandomPrototypeByMoney`).
+fn random_by_money(list: &[PartInfo], money: f32, rand: &mut Rand) -> Option<String> {
+    let mut count = 1;
+    while count < list.len() && money > list[count].price {
+        count += 1;
+    }
+    let pick = rand.next() as usize % count;
+    list[..=pick].iter().rev().find(|p| p.auto).or_else(|| list[..count].iter().find(|p| p.auto)).map(|p| p.proto.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gang_generator_arms_vehicles() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let catalog = Catalog::load(&game);
+        let resources = Resources::load(&game.root);
+        assert!(resources.kind_of("SMALL_GUN", "GUN"));
+        let mut rand = Rand::new(7);
+        for rest in [3_000.0, 20_000.0, 80_000.0] {
+            let set = catalog.generate(&game, "FelixsGangSmallGenerator", rest, &mut rand);
+            let total: f32 = set.iter().map(|(p, parts)| schwarz(&game, &slots(&game, p), parts)).sum();
+            eprintln!("сила {rest}: {total} — {:?}", set.iter().map(|(p, parts)| (p, parts.values().collect::<Vec<_>>())).collect::<Vec<_>>());
+        }
+        let set = catalog.generate(&game, "FelixsGangSmallGenerator", 20_000.0, &mut rand);
+        assert!((1..=2).contains(&set.len()), "{}", set.len());
+        for (proto, parts) in &set {
+            let s = slots(&game, proto);
+            let armed = s.iter().any(|x| resources.kind_of(&x.resource, "GUN") && parts.contains_key(&x.id));
+            assert!(armed, "{proto}: {parts:?}");
+        }
+    }
+}

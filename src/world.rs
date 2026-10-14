@@ -50,6 +50,33 @@ pub struct Entity {
     pub moving: bool,
 }
 
+impl Entity {
+    /// Новый объект без места и модели (место задаст тот, кто его создал).
+    pub fn new(name: String, prototype: String, class: String, kind: Kind, belong: i32, parent: Option<i32>) -> Self {
+        Entity {
+            id: 0,
+            name,
+            prototype,
+            class,
+            belong,
+            pos: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            radius: 0.0,
+            parent,
+            children: Vec::new(),
+            kind,
+            alive: true,
+            health: None,
+            money: 0,
+            size: Vec3::new(2.5, 2.5, 6.0),
+            model: None,
+            scale: 1.0,
+            destination: None,
+            moving: false,
+        }
+    }
+}
+
 /// Просьба скрипта к миру, которую исполняет бой и физика.
 #[derive(Debug, Clone)]
 pub enum Command {

@@ -989,6 +989,11 @@ impl Script {
         Ok(())
     }
 
+    /// Дать объекту ИИ по матрице его прототипа (`DecisionMatrix`).
+    pub fn attach_ai(&self, id: i32) {
+        attach_ai(&self.lua, id);
+    }
+
     /// Выполнить строку Lua (текст в UTF-8 переводится в cp1251, как у файлов игры).
     pub fn exec(&self, code: &str) {
         let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();

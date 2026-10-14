@@ -163,6 +163,11 @@ impl Game {
         &self.relations
     }
 
+    /// Строка из `config.cfg`, если она там есть.
+    pub fn config_str(&self, name: &str) -> Option<&str> {
+        self.config.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+
     /// Число из `config.cfg`; `default` — значение, зашитое в оригинал.
     pub fn config_f32(&self, name: &str, default: f32) -> f32 {
         self.config.get(name).and_then(|v| v.parse().ok()).unwrap_or(default)
