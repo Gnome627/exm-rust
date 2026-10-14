@@ -16,6 +16,10 @@ const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 const FULL_STEER: f32 = 0.785_398_2;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
+/// Затухание скорости и вращения всех тел мира, в долях за секунду (`dWorldSetDampingParameters`
+/// оригинала: 0,1 и 0,3).
+const LINEAR_DAMPING: f32 = 0.1;
+const ANGULAR_DAMPING: f32 = 0.3;
 /// Без топлива машина игрока едет не быстрее этого, м/с (`MaxSpeedWithNoFuel`).
 pub const NO_FUEL_SPEED: f32 = 10.0 / 3.6;
 use glam::{Mat4, Quat, Vec3};
@@ -500,7 +504,9 @@ impl Physics {
             RigidBodyBuilder::dynamic()
                 .position(iso(pos, rot))
                 .linvel(Vector3::new(velocity.x, velocity.y, velocity.z))
-                .angvel(Vector3::new(spin.x, spin.y, spin.z)),
+                .angvel(Vector3::new(spin.x, spin.y, spin.z))
+                .linear_damping(LINEAR_DAMPING)
+                .angular_damping(ANGULAR_DAMPING),
         );
         let collider = ColliderBuilder::cuboid(half.x.max(0.1), half.y.max(0.1), half.z.max(0.1))
             .mass(mass.max(1.0))
@@ -541,8 +547,8 @@ impl Physics {
             RigidBodyBuilder::dynamic()
                 .position(position)
                 .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y, o.z), mass, inertia))
-                .linear_damping(0.05)
-                .angular_damping(0.6)
+                .linear_damping(LINEAR_DAMPING)
+                .angular_damping(ANGULAR_DAMPING)
                 .ccd_enabled(true)
                 .can_sleep(false),
         );
@@ -950,6 +956,8 @@ impl Physics {
                 b.broken = true;
                 let body = &mut self.bodies[b.body];
                 body.set_body_type(RigidBodyType::Dynamic, true);
+                body.set_linear_damping(LINEAR_DAMPING);
+                body.set_angular_damping(ANGULAR_DAMPING);
                 // Объект получает толчок по ходу машины.
                 body.set_linvel(velocity * 0.6, true);
             }
