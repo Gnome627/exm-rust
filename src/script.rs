@@ -109,6 +109,24 @@ pub struct Shared {
     /// Просьбы скриптов к погоде (`UpdateWeather`, `SetWeather`): `None` — пересчитать время суток,
     /// номер — сменить погоду и пересчитать.
     pub weather: Vec<Option<usize>>,
+    /// Всплывающие сообщения для интерфейса (`AddFadingMsg…Formatted`).
+    pub messages: Vec<Message>,
+}
+
+/// Параметр сообщения (`AIParam` → `FormatParam`): число или строка.
+#[derive(Clone, Debug)]
+pub enum MsgParam {
+    Num(i64),
+    Str(String),
+}
+
+/// Всплывающее сообщение: важное ли, текст или `id` строки, параметры.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub important: bool,
+    pub by_id: bool,
+    pub text: String,
+    pub params: Vec<MsgParam>,
 }
 
 /// Событие боя для команды машины.
@@ -953,6 +971,7 @@ impl Script {
             caravan_hits: Vec::new(),
             forced_fire: HashMap::new(),
             weather: Vec::new(),
+            messages: Vec::new(),
         }));
         lua.set_app_data(shared.clone());
         {
@@ -1025,6 +1044,35 @@ impl Script {
                 lua.create_userdata(Handle::Global(name)).map(Value::UserData)
             })?,
         )?;
+        // Всплывающие сообщения (`GetFadingMsgParams`): первый параметр — текст или `id` строки,
+        // остальные — параметры; дробное число усекается до целого, логическое — «true»/«false».
+        for (name, important, by_id) in [
+            ("AddFadingMsgFormatted", false, false),
+            ("AddFadingMsgByStrIdFormatted", false, true),
+            ("AddImportantFadingMsgFormatted", true, false),
+            ("AddImportantFadingMsgByStrIdFormatted", true, true),
+        ] {
+            g.set(
+                name,
+                lua.create_function(move |lua, args: Variadic<Value>| {
+                    let Some(Value::String(first)) = args.first() else { return Ok(()) };
+                    let params = args
+                        .iter()
+                        .skip(1)
+                        .filter_map(|a| match a {
+                            Value::Integer(i) => Some(MsgParam::Num(*i as i64)),
+                            Value::Number(f) => Some(MsgParam::Num(*f as i64)),
+                            Value::Boolean(b) => Some(MsgParam::Str(if *b { "true" } else { "false" }.into())),
+                            Value::String(s) => Some(MsgParam::Str(text(&s.as_bytes()))),
+                            _ => None,
+                        })
+                        .collect();
+                    let text = text(&first.as_bytes());
+                    shared(lua).borrow_mut().messages.push(Message { important, by_id, text, params });
+                    Ok(())
+                })?,
+            )?;
+        }
         // Погода (`UpdateWeather`, `SetWeather`): её держит `Drive`, сюда приходят просьбы.
         g.set(
             "UpdateWeather",

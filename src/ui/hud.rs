@@ -229,6 +229,160 @@ fn durability_color(cur: f32, max: f32) -> u32 {
     }
 }
 
+/// Состояние сообщения (`FadingMsgItem`): показ, угасание, скрыто.
+#[derive(Clone, Copy, PartialEq)]
+enum MsgState {
+    Show,
+    Fade,
+    Hide,
+}
+
+struct MsgItem {
+    wnd: usize,
+    state: MsgState,
+    /// Мс в нынешнем состоянии.
+    time: f32,
+    /// Цвета фона и текста без угасания.
+    color: u32,
+    text_color: u32,
+}
+
+/// Список всплывающих сообщений (`FadingMsgList`): обычные — снизу вверх у левого края, до трёх;
+/// важные — сверху вниз по центру, по одному.
+struct FadingList {
+    wnd: usize,
+    important: bool,
+    items: std::collections::VecDeque<MsgItem>,
+    max_h: f32,
+    extra_h: f32,
+}
+
+/// Числа сообщений (`AuxInfo`): промежуток, показ и угасание (мс), поля.
+const MSG_SPACE: f32 = 8.0;
+const MSG_SHOW_MS: f32 = 5000.0;
+const MSG_FADE_MS: f32 = 1500.0;
+const MSG_EDGE: (f32, f32) = (10.0, 5.0);
+
+impl FadingList {
+    /// `GameDataSetup`: обычные — `IW_WND_FADING_MSG_LIST`, важные — `IW_WND_IMPORTANT_FADING_MSG_LIST`.
+    fn new(ui: &Ui, wnd: usize, important: bool) -> FadingList {
+        let extra_h = if important { 46.0 } else { 40.0 };
+        FadingList { wnd, important, items: Default::default(), max_h: ui.wnds[wnd].bounds.h - extra_h, extra_h }
+    }
+
+    fn summary_h(&self, ui: &Ui) -> f32 {
+        if self.items.is_empty() {
+            return 0.0;
+        }
+        self.items.iter().map(|i| ui.wnds[i.wnd].bounds.h).sum::<f32>() + (self.items.len() - 1) as f32 * MSG_SPACE
+    }
+
+    /// `AddMsgT`: `SetupForMsg` и `InsertMsg`.
+    fn add(&mut self, ui: &mut Ui, text: String) {
+        let important = self.important;
+        let w = ui.wnds[self.wnd].bounds.w;
+        // Шрифт: обычные — 1, важные — подобранный под 16 (здесь — 0).
+        let font = if important { 0 } else { 1 };
+        let text_h = ui.fonts.get(font).map_or(0.0, |f| {
+            let lines = super::text::wrap(f, &text, 0.0, 0.0, w - MSG_EDGE.0 * 2.0);
+            lines.last().map_or(0.0, |l| l.y + super::text::extent(f, &l.text).1)
+        });
+        let h = (MSG_EDGE.1 * 2.0 + text_h).max(if important { 38.0 } else { 32.0 });
+        let mut attrs = HashMap::new();
+        attrs.insert("wrap".to_string(), "2".to_string());
+        let item = super::Wnd {
+            name: "FadingMsgItem".into(),
+            class: "FadingMsgItem".into(),
+            bounds: Rect::new(0.0, if important { 0.0 } else { ui.wnds[self.wnd].bounds.h - h }, w, h),
+            style: if important { 3840 } else { 2816 },
+            color: 0,
+            text_color: 0xFFFF_FFFF,
+            caption: text,
+            font: font as i32,
+            format: if important { super::text::TF_CENTER } else { super::text::TF_LEFT },
+            pane_flags: 0,
+            client_edges: [MSG_EDGE.0, MSG_EDGE.1, MSG_EDGE.0, MSG_EDGE.1],
+            back: ui.icon("FadingMsgBg"),
+            image: None,
+            attrs,
+            parent: None,
+            children: Vec::new(),
+            offset: (0.0, 0.0),
+            progress: None,
+        };
+        let id = ui.add(item, self.wnd);
+        let color = ui.resolve(0);
+        let new = MsgItem { wnd: id, state: MsgState::Show, time: 0.0, color, text_color: 0xFFFF_FFFF };
+        // `InsertMsg`: место есть — в конец; список полон, но влезает с запасом — старейшее гаснет;
+        // иначе старые выбрасываются.
+        let max = if important { 1 } else { 3 };
+        while !self.items.is_empty() {
+            let needed = MSG_SPACE + self.summary_h(ui) + h;
+            if self.max_h >= needed && self.items.len() < max {
+                break;
+            }
+            if self.extra_h + self.max_h >= needed && self.items.len() == max {
+                if let Some(old) = self.items.front_mut() {
+                    if old.state != MsgState::Fade {
+                        (old.state, old.time) = (MsgState::Fade, 0.0);
+                    }
+                }
+                self.items.push_back(new);
+                self.layout(ui);
+                return;
+            }
+            self.pop_front(ui);
+        }
+        self.items.push_back(new);
+        self.layout(ui);
+    }
+
+    fn pop_front(&mut self, ui: &mut Ui) {
+        if let Some(i) = self.items.pop_front() {
+            ui.detach(i.wnd);
+        }
+        self.layout(ui);
+    }
+
+    /// `RecalcLayot`: новейшее — у края (обычные — снизу, важные — сверху), старые дальше.
+    fn layout(&self, ui: &mut Ui) {
+        let down = self.important;
+        let mut anchor = if down { 0.0 } else { ui.wnds[self.wnd].bounds.h };
+        for i in self.items.iter().rev() {
+            let b = &mut ui.wnds[i.wnd].bounds;
+            if down {
+                b.y = anchor;
+                anchor += b.h + MSG_SPACE;
+            } else {
+                anchor -= b.h;
+                b.y = anchor;
+                anchor -= MSG_SPACE;
+            }
+        }
+    }
+
+    /// `OnNewFrame`: показ, угасание (альфа фона и текста), скрытые — прочь.
+    fn tick(&mut self, ui: &mut Ui, dt_ms: f32) {
+        for i in self.items.iter_mut() {
+            i.time += dt_ms;
+            match i.state {
+                MsgState::Show if i.time >= MSG_SHOW_MS => (i.state, i.time) = (MsgState::Fade, 0.0),
+                MsgState::Fade if i.time < MSG_FADE_MS => {
+                    let alpha = ((1.0 - i.time / MSG_FADE_MS) * 255.0) as i32;
+                    let a = alpha.clamp(1, 255) as u32;
+                    ui.wnds[i.wnd].color = (a << 24) | (i.color & 0xFF_FFFF);
+                    ui.wnds[i.wnd].text_color = (a << 24) | (i.text_color & 0xFF_FFFF);
+                }
+                MsgState::Fade => i.state = MsgState::Hide,
+                _ => {}
+            }
+        }
+        while self.items.front().is_some_and(|i| i.state == MsgState::Hide) {
+            self.pop_front(ui);
+        }
+    }
+}
+
 /// Спидометр (`SpeedometerWnd`): стрелка и число км/ч, вперёд зелёное, назад красное.
 struct Speedometer {
     wnd: usize,
@@ -253,7 +407,10 @@ pub struct Hud {
     cabin: Option<usize>,
     basket: Option<usize>,
     speedometer: Option<Speedometer>,
+    messages: Option<FadingList>,
+    important: Option<FadingList>,
     started: Instant,
+    last_ms: u64,
 }
 
 impl Hud {
@@ -282,7 +439,9 @@ impl Hud {
                 windows.insert(id.to_string(), w);
             }
         }
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, started: Instant::now() };
+        let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
+        let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, messages, important, started: Instant::now(), last_ms: 0 };
         hud.setup_damage_info();
         hud.setup_speedometer();
         hud
@@ -318,6 +477,21 @@ impl Hud {
     pub fn update(&mut self, drive: &Drive, _game: &Game) {
         let st = drive.player_status();
         let now = self.started.elapsed().as_millis() as u64;
+        let dt = (now - self.last_ms) as f32;
+        self.last_ms = now;
+        // Сообщения скриптов: текст по `id` строки и параметры (`AddMsgByStrId`, `FormatString`).
+        let incoming = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().messages)).unwrap_or_default();
+        for m in incoming {
+            let text = if m.by_id { self.ui.string(&m.text) } else { m.text.clone() };
+            let text = self.ui.format(&text, &m.params);
+            let list = if m.important { self.important.as_mut() } else { self.messages.as_mut() };
+            if let Some(list) = list {
+                list.add(&mut self.ui, text);
+            }
+        }
+        for list in [self.messages.as_mut(), self.important.as_mut()].into_iter().flatten() {
+            list.tick(&mut self.ui, dt);
+        }
         let ui = &mut self.ui;
         if let Some(g) = self.health.as_mut() {
             g.update(ui, st.health.0, st.health.1);

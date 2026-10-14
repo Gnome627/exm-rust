@@ -9,6 +9,7 @@
 //! `ui::hud`.
 
 pub mod hud;
+pub mod text;
 
 use crate::formats::xml;
 use crate::game::Game;
@@ -230,6 +231,12 @@ pub struct Ui {
     pub wnds: Vec<Wnd>,
     /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
     pub icons: HashMap<String, PathBuf>,
+    /// Шрифты (`fonts.xml`) и строки по `id` (`UiStrings.xml` и строки карты).
+    pub fonts: Vec<text::Font>,
+    pub strings: HashMap<String, String>,
+    /// Полные имена объектов карты (`object_names.xml`) и прототипов (`model_names.xml`).
+    pub object_names: HashMap<String, String>,
+    pub model_names: HashMap<String, String>,
     /// Размеры текстур (для полос с повтором).
     pub texture_sizes: std::cell::RefCell<HashMap<PathBuf, (f32, f32)>>,
     pub root: usize,
@@ -270,7 +277,76 @@ impl Ui {
             offset: (0.0, 0.0),
             progress: None,
         };
-        Ui { wnds: vec![root], icons: load_icons(game, level), texture_sizes: Default::default(), root: 0, width, height, colors }
+        Ui { wnds: vec![root], icons: load_icons(game, level), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), texture_sizes: Default::default(), root: 0, width, height, colors }
+    }
+
+    /// Строка по `id` (`GetStringByStringId`); нет такой — пустая.
+    pub fn string(&self, id: &str) -> String {
+        self.strings.get(id).or_else(|| self.strings.get(&id.to_ascii_lowercase())).cloned().unwrap_or_default()
+    }
+
+    /// `^id^` в подписи — строка с этим `id` (`InitializeStringUsingIds`). В оригинале позиция
+    /// второй и следующих меток считается от места поиска, а берётся как от начала строки, так что
+    /// они портятся; так и здесь.
+    pub fn init_string(&self, src: &str) -> String {
+        let s: Vec<char> = src.chars().collect();
+        let find = |from: usize| s.get(from..).and_then(|t| t.iter().position(|&c| c == '^'));
+        let mut out = String::new();
+        let mut pos = 0usize;
+        loop {
+            let Some(pos1) = find(pos) else {
+                out.extend(s.get(pos..).unwrap_or(&[]));
+                break;
+            };
+            let id_start = pos1 + 1;
+            let Some(id_len) = find(id_start) else {
+                out.extend(s.get(pos..).unwrap_or(&[]));
+                break;
+            };
+            let id: String = s.get(id_start..(id_start + id_len).min(s.len())).unwrap_or(&[]).iter().collect();
+            out.extend(s.get(pos..pos1.max(pos)).unwrap_or(&[]));
+            out.push_str(&self.string(&id));
+            pos = pos1 + id_len + 2;
+            if pos >= s.len() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Подстановка параметров (`StringParser::FormatString`): `%<n><тип>` — параметр `n` по типу:
+    /// `d` — число, `s` — строка, `b`/`l` — строка по `id`, `n` — имя объекта, `p` — имя прототипа;
+    /// заменяется только первое вхождение каждого номера.
+    pub fn format(&self, text: &str, params: &[crate::script::MsgParam]) -> String {
+        use crate::script::MsgParam;
+        let mut out = text.to_string();
+        for (i, p) in params.iter().enumerate() {
+            let point = format!("%{}", i + 1);
+            let Some(pos) = out.find(&point) else { continue };
+            let after = pos + point.len();
+            let kind = out[after..].chars().next().unwrap_or(' ');
+            let end = after + kind.len_utf8().min(out.len() - after);
+            let mismatch = || match p {
+                MsgParam::Num(n) => format!("PARAM_MISMATCH_{n}"),
+                MsgParam::Str(s) => format!("PARAM_MISMATCH_{s}"),
+            };
+            let insert = match (kind, p) {
+                ('d', MsgParam::Num(n)) => n.to_string(),
+                ('s', MsgParam::Str(s)) => s.clone(),
+                ('b', MsgParam::Str(s)) => Some(self.string(s)).filter(|v| !v.is_empty()).unwrap_or_else(|| format!("VALUE_NOT_FOUND_{s}")),
+                ('l', MsgParam::Str(s)) => self.string(s),
+                ('n', MsgParam::Str(s)) => self.object_names.get(&s.to_ascii_lowercase()).cloned().unwrap_or_else(|| format!("VALUE_NOT_FOUND_{s}")),
+                ('p', MsgParam::Str(s)) => self.model_names.get(&s.to_ascii_lowercase()).cloned().unwrap_or_else(|| format!("VALUE_NOT_FOUND_{s}")),
+                // Числовых имён (`o` — объект по номеру, `i` — прототип по номеру) и клавиш
+                // действий (`m`) интерфейсу пока взять негде.
+                ('o', MsgParam::Num(n)) => format!("OBJECT_NOT_FOUND_{n}"),
+                ('i', MsgParam::Num(_)) | ('m', MsgParam::Str(_)) => String::from("VALUE_NOT_FOUND_"),
+                ('d' | 's' | 'b' | 'l' | 'n' | 'p' | 'o' | 'i' | 'm', _) => mismatch(),
+                _ => out[pos..end].to_string(),
+            };
+            out = format!("{}{}{}", &out[..pos], insert, &out[end..]);
+        }
+        out
     }
 
     /// Иконка по имени.
@@ -384,6 +460,8 @@ impl Ui {
                 texture_style: int("textureStyle").filter(|v| (0..=1).contains(v)).unwrap_or(0) as i32,
             }),
         };
+        let mut wnd = wnd;
+        wnd.caption = self.init_string(&wnd.caption);
         let id = self.wnds.len();
         self.wnds.push(wnd);
         self.wnds[parent].children.push(id);
@@ -480,6 +558,48 @@ impl Ui {
             return;
         }
         self.paint_frame(w, original, clipped, out);
+        self.draw_wnd_text(w, original, clipped, out);
+    }
+
+    /// `Wnd::DrawWndText`: подпись цветом текста окна по его выравниванию и переносу.
+    pub fn draw_wnd_text(&self, w: &Wnd, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        if w.caption.is_empty() {
+            return;
+        }
+        let Some(font) = self.fonts.get(w.font.max(0) as usize).or(self.fonts.first()) else { return };
+        let color = self.resolve(w.text_color);
+        let c = w.client();
+        let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
+        let wrap = w.attr("wrap").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+        // `MeasureText`: без переноса — одна строка, с переносом — строки по ширине клиента.
+        let lines = if wrap != 0 { text::wrap(font, &w.caption, 0.0, 0.0, c.w) } else { Vec::new() };
+        let measure = if wrap != 0 {
+            let width = lines.iter().map(|l| text::extent(font, &l.text).0).fold(0.0, f32::max);
+            let height = lines.last().map_or(0.0, |l| l.y + text::extent(font, &l.text).1);
+            (width, height)
+        } else {
+            text::extent(font, &w.caption)
+        };
+        let centered_x = w.style & 0x400 != 0;
+        let ox = match w.format {
+            text::TF_CENTER => (c.w * 0.5).clamp(0.0, c.w),
+            text::TF_RIGHT if centered_x => ((c.w + measure.0) * 0.5).clamp(0.0, c.w),
+            text::TF_RIGHT => c.w,
+            _ if centered_x => ((c.w - measure.0) * 0.5).clamp(0.0, c.w),
+            _ => 0.0,
+        };
+        let oy = if w.style & 0x800 != 0 { (c.h - measure.1) * 0.5 } else { 0.0 };
+        let clip = clipped.intersect(&client);
+        // Цвет окна идёт разметкой перед текстом (`m_strTextColor` = «@aarrggbb»).
+        let caption = format!("@{color:08x}{}", w.caption);
+        if wrap != 0 {
+            for l in text::wrap(font, &caption, client.x + ox, client.y + oy, c.w) {
+                text::draw_line(font, &l, w.format, &clip, out);
+            }
+        } else {
+            let line = text::Line { x: client.x + ox, y: client.y + oy, text: caption, color: 0xFFFF_FFFF };
+            text::draw_line(font, &line, w.format, &clip, out);
+        }
     }
 
     /// `Wnd::OnNcPaint`: фон окна.
@@ -535,6 +655,32 @@ impl Ui {
         self.texture_sizes.borrow_mut().insert(path.clone(), size);
         size
     }
+}
+
+/// Имена из файла: `tag` с ключом `key` и значением `value` (ключ в нижнем регистре).
+fn load_names(path: &std::path::Path, tag: &str, key: &str, value: &str) -> HashMap<String, String> {
+    let Ok(doc) = xml::load(path) else { return HashMap::new() };
+    doc.children_named(tag).filter_map(|e| Some((e.attr(key)?.to_ascii_lowercase(), e.attr(value)?.to_string()))).collect()
+}
+
+/// Строки интерфейса: файлы из `UiStrings.xml` (`pathToUiStrings`) и `strings.xml` карты.
+fn load_strings(game: &Game, level: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let list = game.config_str("pathToUiStrings").unwrap_or("data\\if\\strings\\UiStrings.xml").to_string();
+    if let Some(doc) = game_path(game, &list).and_then(|p| xml::load(&p).ok()) {
+        files.extend(doc.children_named("Item").filter_map(|i| i.attr("file")).filter_map(|f| game_path(game, f)));
+    }
+    files.push(game.root.join("data/maps").join(level).join("strings.xml"));
+    for f in files {
+        let Ok(doc) = xml::load(&f) else { continue };
+        for s in doc.children_named("string") {
+            if let (Some(id), Some(v)) = (s.attr("id"), s.attr("value")) {
+                out.insert(id.to_string(), v.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Иконки интерфейса: `uiicons.xml` (`pathToUiIcons`) перечисляет файлы иконок; у файла карты
