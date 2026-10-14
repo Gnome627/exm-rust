@@ -44,6 +44,10 @@ pub struct Entity {
     /// Модель, которую объекту задал скрипт (`SetModelName`, `SetSgNode`), и масштаб.
     pub model: Option<String>,
     pub scale: f32,
+    /// Куда ехать машине (`SetExternalDestination`): точка, направление строя и идёт ли строй.
+    pub destination: Option<(Vec3, Vec3, bool)>,
+    /// Машина едет (`GetMoveStatus`).
+    pub moving: bool,
 }
 
 /// Просьба скрипта к миру, которую исполняет бой и физика.
@@ -72,17 +76,28 @@ pub struct World {
     pub game_time: Vec<f32>,
     /// Секунд с начала карты.
     pub clock: f64,
+    /// События, поднятые объектами (`CauseEvent`): имя события и объект.
+    pub events: Vec<(String, i32)>,
     /// Класс каждого прототипа (с наследованием), по имени в нижнем регистре.
     pub classes: HashMap<String, String>,
     /// Матрица решений прототипа (`DecisionMatrix`), если она есть.
     pub matrices: HashMap<String, String>,
+    /// Ломаная строя команды по умолчанию (`caravanFormation`).
+    pub formation: Vec<glam::Vec2>,
+    /// Ячейка карты проходимости, м (`PASSMAPCELLSIZE`).
+    pub pass_cell: f32,
 }
 
 impl World {
     /// Реестр из `dynamicscene.xml` карты.
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
-        let mut w = World { level_name: level_name.to_string(), level_size, ..Default::default() };
+        let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, ..Default::default() };
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
+        w.formation = game
+            .prototype("caravanFormation")
+            .and_then(|p| p.child("Polyline"))
+            .map(|pl| pl.children_named("Point").filter_map(|pt| pt.attr_floats("Coord").filter(|c| c.len() >= 2).map(|c| glam::Vec2::new(c[0], c[1]))).collect())
+            .unwrap_or_else(|| vec![glam::Vec2::ZERO, glam::Vec2::new(0.0, -4.0)]);
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
         if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
             w.collect(game, &doc, None);
@@ -120,6 +135,8 @@ impl World {
                 size: Vec3::splat(2.0),
                 model: None,
                 scale: 1.0,
+                destination: None,
+                moving: false,
             });
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);

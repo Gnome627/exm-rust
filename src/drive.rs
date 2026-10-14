@@ -303,6 +303,8 @@ pub struct Unit {
     blown: usize,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
+    /// Водитель ИИ: разворот, застревание.
+    pilot: Pilot,
     /// Габариты корпуса; взрывная волна при гибели; число настоящих частей (без стволов и подвески).
     size: Vec3,
     blast: Option<Blast>,
@@ -362,6 +364,7 @@ impl Unit {
             since_blow: 0.0,
             blown: 0,
             gone: false,
+            pilot: Pilot::default(),
             size: spec.size(),
             blast: spec.blast,
         }
@@ -600,6 +603,120 @@ impl Unit {
             renderer.set_dynamic(handle, at);
         }
     }
+}
+
+/// Водитель ИИ (`Vehicle::_DriveBySteeringForce` и проверка застревания в `_CalcSteeringForce`).
+#[derive(Default)]
+struct Pilot {
+    /// Разворот назад: 0 — ещё не решено, 1 — не нужен, 2 — разгон задом, 3 — торможение.
+    turning_back: u8,
+    previous_force: Vec3,
+    stuck_timer: f32,
+    stuck_pos: Vec3,
+    was_stuck: bool,
+}
+
+/// Угол от носа машины на точку, справа — плюс (`Vehicle::_GetAngleTo`).
+fn angle_to(place: Mat4, point: Vec3) -> f32 {
+    let to = point - place.w_axis.truncate();
+    if to.length() < 0.01 {
+        return 0.0;
+    }
+    let local = place.inverse().transform_vector3(to.normalize());
+    let angle = local.z.clamp(-0.999_999, 0.999_999).acos();
+    if local.x < 0.0 { -angle } else { angle }
+}
+
+impl Pilot {
+    /// Газ и руль к силе руления (длина — не больше 1).
+    fn drive(&mut self, place: Mat4, velocity: Vec3, force: Vec3) -> physics::Input {
+        let forward_moving = place.transform_vector3(Vec3::Z).dot(velocity) > 0.0;
+        let angle = angle_to(place, place.w_axis.truncate() + force);
+        let mut steer = angle;
+        let mut throttle = angle.abs();
+        // Разворот: если цель сзади, машина сдаёт назад с вывернутым рулём.
+        if throttle < 2.513_274 && forward_moving && velocity.length() > 8.333_334 {
+            self.turning_back = 1;
+        } else {
+            match self.turning_back {
+                0 => self.turning_back = if throttle >= std::f32::consts::FRAC_PI_2 { 2 } else { 1 },
+                2 if throttle < 0.942_477_9 => self.turning_back = 3,
+                3 if velocity.length_squared() < 1.0 => self.turning_back = 1,
+                1 if throttle > 1.884_955_8 => self.turning_back = 2,
+                _ => {}
+            }
+        }
+        if self.turning_back == 1 {
+            if throttle > 0.523_598_8 {
+                steer = steer.signum() * 0.523_598_8;
+            }
+            steer *= 1.909_859_3;
+            throttle = force.length() * (4.0 - steer.abs() * 2.7) * 0.25;
+        } else if self.turning_back == 2 {
+            steer = -(if steer >= 0.0 { 1.0 } else { -1.0 });
+            throttle = -1.0;
+        } else {
+            steer = 0.0;
+            throttle = 0.0;
+        }
+        // Застряв, машина рулит и едет наоборот.
+        let flip = if self.was_stuck { -1.0 } else { 1.0 };
+        physics::Input { throttle: force.length().clamp(0.0, 1.0) * flip * throttle, steer: steer.clamp(-1.0, 1.0) * flip, handbrake: false }
+    }
+
+    /// Проверка застревания: за секунду ровного руления сдвинулась меньше чем на 0,3 м — 2 секунды
+    /// ехать наоборот.
+    fn check_stuck(&mut self, force: Vec3, pos: Vec3) {
+        self.stuck_timer -= physics::STEP;
+        if !self.was_stuck && force.dot(self.previous_force) < 0.0 {
+            self.stuck_timer = 1.0;
+        }
+        self.previous_force = force;
+        if self.stuck_timer < 0.0 {
+            if self.was_stuck {
+                self.was_stuck = false;
+                self.stuck_timer = 1.0;
+            } else if pos.distance_squared(self.stuck_pos) < 0.1 {
+                self.was_stuck = true;
+                self.stuck_timer = 2.0;
+            } else {
+                self.stuck_pos = pos;
+                self.stuck_timer = 1.0;
+            }
+        }
+    }
+}
+
+/// Сила к точке пути (`_CalcSteeringForceToPathPoint`): единичная по земле, ноль — пока машина
+/// внутри круга торможения перед крутым поворотом в этой точке.
+fn force_to_point(pos: Vec3, speed: f32, point: Vec3, next: Vec3) -> Vec3 {
+    let next_angle = turn_angle(pos, point, next);
+    let to = Vec3::new(point.x - pos.x, 0.0, point.z - pos.z);
+    let braking = next_angle.abs() * speed * speed * 0.025_484_2;
+    let scale = if next_angle.abs() <= 0.157_079_64 || braking <= to.length() { 1.0 } else { 0.0 };
+    to.normalize_or_zero() * scale
+}
+
+/// Угол поворота пути в точке (`GetAngleBetween`): совпадающие точки — разворот (π).
+fn turn_angle(pos: Vec3, point: Vec3, next: Vec3) -> f32 {
+    if point.distance(next) < 0.01 {
+        return std::f32::consts::PI;
+    }
+    let a = Vec3::new(point.x - pos.x, 0.0, point.z - pos.z).normalize_or_zero();
+    let b = Vec3::new(next.x - point.x, 0.0, next.z - point.z).normalize_or_zero();
+    a.dot(b).clamp(-1.0, 1.0).acos()
+}
+
+/// Точка пройдена (`_bPassedPathPoint`): машина в круге проверки и за линией поперёк пути.
+fn passed_point(pos: Vec3, size: Vec3, point: Vec3, next: Vec3, precisely: bool) -> bool {
+    let angle = turn_angle(pos, point, next).abs().min(2.513_274);
+    let mut radius = ((2.2 - angle * 0.795_774_7) * size.x).max(size.length() * 0.5);
+    if !precisely {
+        radius *= 3.0;
+    }
+    let normal = Vec3::new(next.x - point.x, 0.0, next.z - point.z).normalize_or_zero();
+    let origin = point - normal * size.x * 0.2;
+    Vec3::new(point.x - pos.x, 0.0, point.z - pos.z).length() < radius && pos.x * normal.x + pos.z * normal.z > origin.x * normal.x + origin.z * normal.z
 }
 
 /// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
@@ -1419,6 +1536,7 @@ impl Drive {
     pub fn start_scripts(&mut self, game: &Game, level: &Level) {
         let map_dir = game.root.join("data/maps").join(&level.name);
         let mut w = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
+        w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         let mut entities = vec![w.player_vehicle()];
         entities.extend(level.vehicles.iter().map(|v| w.find(&v.name).filter(|_| !v.name.is_empty())));
         for (n, id) in entities.iter().enumerate() {
@@ -1473,6 +1591,32 @@ impl Drive {
         }
         self.deaths.clear();
         script.update(physics::STEP, &deaths, &mut self.inside);
+        // Машины ИИ едут к своему месту назначения (`MOVE_MOVING_BY_STEERING_FORCE`).
+        {
+            let mut sh = script.shared.borrow_mut();
+            for (n, id) in self.entities.iter().enumerate().skip(1) {
+                let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
+                let Some(e) = sh.world.get_mut(id) else { continue };
+                let Some((point, dir, formation_moving)) = e.destination.filter(|_| !unit.dead) else {
+                    unit.car.pilot = None;
+                    continue;
+                };
+                let place = self.physics.car_transform(&unit.car);
+                let pos = place.w_axis.truncate();
+                let velocity = self.physics.car_velocity(&unit.car);
+                // Строй стоит, а машина на месте — ехать некуда.
+                if !formation_moving && passed_point(pos, unit.size, point, point + dir, true) {
+                    e.moving = false;
+                    e.destination = None;
+                    unit.car.pilot = None;
+                    continue;
+                }
+                let force = force_to_point(pos, velocity.length(), point, point).clamp_length_max(1.0);
+                unit.pilot.check_stuck(force, pos);
+                unit.car.pilot = Some(unit.pilot.drive(place, velocity, force));
+                unit.car.cruise = unit.car.cruise.min(13.888_889);
+            }
+        }
         let (commands, created) = {
             let mut sh = script.shared.borrow_mut();
             (std::mem::take(&mut sh.world.commands), std::mem::take(&mut sh.world.created))

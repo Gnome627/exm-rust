@@ -87,6 +87,28 @@ pub struct Shared {
     pub matrix_names: HashMap<String, usize>,
     pub funcs: Vec<String>,
     pub ais: HashMap<i32, Ai>,
+    /// Команды машин: строй, путь и отсчёт до следующего шага их ИИ (раз в 0,3 с).
+    pub teams: HashMap<i32, TeamState>,
+    pub passmap: Option<crate::squad::PassMap>,
+}
+
+pub struct TeamState {
+    pub formation: crate::squad::Formation,
+    pub path: Option<(Vec<glam::Vec2>, bool)>,
+    pub timer: f32,
+}
+
+/// Шаг ИИ команды — раз в столько секунд (`TIMEOUT_FOR_ADJUSTING_VEHICLES`).
+const TEAM_TIMEOUT: f32 = 0.3;
+/// Машины команды идут не быстрее 50 км/ч (`Team::m_maxTeamSpeed`).
+const TEAM_SPEED: f32 = 13.888_889;
+
+impl Shared {
+    /// Машины команды по порядку: дети команды, которые стоят в мире и живы.
+    pub fn team_vehicles(&self, team: i32) -> Vec<i32> {
+        let Some(t) = self.world.get(team) else { return Vec::new() };
+        t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_))))).collect()
+    }
 }
 
 impl Shared {
@@ -251,6 +273,86 @@ struct WorldActions<'a> {
     id: i32,
 }
 
+impl WorldActions<'_> {
+    /// Функции команды (`Team::TeamAIOn…`), движение — по `team.cpp`.
+    fn team_action(&mut self, name: &str, ai: &Ai) -> Param {
+        let id = self.id;
+        let vehicles = self.sh.team_vehicles(id);
+        let sh = &mut *self.sh;
+        if !sh.teams.contains_key(&id) {
+            let formation = crate::squad::Formation::new(sh.world.formation.clone());
+            sh.teams.insert(id, TeamState { formation, path: None, timer: 0.0 });
+        }
+        let first = vehicles.first().and_then(|&v| sh.world.get(v)).map(|e| (e.pos, e.rot));
+        match name {
+            "TeamAIGetCurPos" => Param::Vec(first.map_or(Vec3::ZERO, |f| f.0)),
+            "TeamAIGetCurAngle" => {
+                let d = first.map_or(Vec3::Z, |f| f.1 * Vec3::Z);
+                Param::Float(d.z.atan2(d.x))
+            }
+            // Движение отменяет тактику боя (её ещё нет) и ничего не ждёт.
+            "TeamAIOnMove" | "TeamAIOnDefend" | "TeamAIOnMoveFinished" => Param::Id(0),
+            // Поиск пути от средней машины строя к цели (`TeamAIOnStartSearch`).
+            "TeamAIOnStartSearch" => {
+                if vehicles.is_empty() {
+                    return Param::Id(2);
+                }
+                let Param::Vec(to) = ai.sub_state_param(0) else { return Param::Id(2) };
+                let middle = sh.world.get(vehicles[(vehicles.len() - 1) / 2]).map_or(Vec3::ZERO, |e| e.pos);
+                let found = sh.passmap.as_ref().map(|m| m.find_path(glam::Vec2::new(middle.x, middle.z), glam::Vec2::new(to.x, to.z), 10.0, 0xFA));
+                let team = sh.teams.get_mut(&id).expect("команда");
+                team.formation.pos = Vec3::new(middle.x, 0.0, middle.z);
+                team.formation.set_path(None);
+                team.path = found;
+                Param::Id(1)
+            }
+            "TeamAIOnPathFind" => {
+                let team = sh.teams.get_mut(&id).expect("команда");
+                match team.path.take() {
+                    Some((path, true)) => {
+                        team.formation.set_path(Some(path));
+                        Param::Id(1)
+                    }
+                    _ => Param::Id(3),
+                }
+            }
+            // Машины держат места в строю; когда никто не едет и строй стоит — цель достигнута.
+            "TeamAIOnMoveAlongPath" => {
+                let any_moving = vehicles.iter().any(|&v| sh.world.get(v).is_some_and(|e| e.moving));
+                let team = sh.teams.get_mut(&id).expect("команда");
+                if !any_moving && !team.formation.moving() {
+                    return Param::Id(1);
+                }
+                let (moving, dir) = (team.formation.moving(), team.formation.dir);
+                let total = vehicles.len();
+                let slots: Vec<Vec3> = (0..total).map(|i| team.formation.slot(i, total)).collect();
+                for (&v, slot) in vehicles.iter().zip(slots) {
+                    if let Some(e) = sh.world.get_mut(v) {
+                        e.destination = Some((Vec3::new(slot.x, 0.0, slot.z), dir, moving));
+                        e.moving = true;
+                    }
+                }
+                Param::Id(0)
+            }
+            "TeamAIOnTargetReached" => {
+                if let Some(team) = sh.teams.get_mut(&id) {
+                    team.formation.set_path(None);
+                }
+                sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                Param::Id(1)
+            }
+            "TeamAIOnTargetUnreachable" => {
+                sh.world.events.push(("GE_TARGET_UNREACHED".into(), id));
+                Param::Id(1)
+            }
+            _ => {
+                *sh.report.missing_methods.entry(format!("ИИ:{name}")).or_default() += 1;
+                Param::Id(0)
+            }
+        }
+    }
+}
+
 impl Actions for WorldActions<'_> {
     fn action(&mut self, func: usize, ai: &Ai) -> Param {
         let Some(name) = self.sh.funcs.get(func).cloned() else { return Param::Undefined };
@@ -261,6 +363,7 @@ impl Actions for WorldActions<'_> {
             // Параметры текущего состояния: внешнего уровня (`State2`) и подматрицы (`State1`).
             n if n.starts_with("AIGetState2Param") => ai.state_param(n[16..].parse::<usize>().unwrap_or(1).saturating_sub(1)),
             n if n.starts_with("AIGetState1Param") => ai.sub_state_param(n[16..].parse::<usize>().unwrap_or(1).saturating_sub(1)),
+            n if n.starts_with("TeamAI") => self.team_action(n, ai),
             _ => {
                 let _ = self.id;
                 *self.sh.report.missing_methods.entry(format!("ИИ:{name}")).or_default() += 1;
@@ -364,8 +467,15 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 size: Vec3::new(2.5, 2.5, 6.0),
                 model: None,
                 scale: 1.0,
+                destination: None,
+                moving: false,
             });
             sh.world.created.push(id);
+            let team = sh.world.get(id).is_some_and(|e| e.class == "Team");
+            drop(sh);
+            if team {
+                attach_ai(lua, id);
+            }
             Ok(id)
         }),
         (Handle::Global(g), "SetGameTime") if g == "g_ObjContainer" => f!(move |lua, (_, t): (Value, Variadic<f32>)| {
@@ -643,8 +753,15 @@ impl Script {
             matrix_names: HashMap::new(),
             funcs: Vec::new(),
             ais: HashMap::new(),
+            teams: HashMap::new(),
+            passmap: None,
         }));
         lua.set_app_data(shared.clone());
+        {
+            let mut sh = shared.borrow_mut();
+            let (size, cell) = (sh.world.level_size, sh.world.pass_cell);
+            sh.passmap = crate::squad::PassMap::load(&map_dir.join("passmap.raw"), size, cell);
+        }
         let mut script = Script { lua, root: root.to_path_buf(), shared };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
@@ -774,6 +891,8 @@ impl Script {
                 size: Vec3::ZERO,
                 model: None,
                 scale: 1.0,
+                destination: None,
+                moving: false,
             });
             sh.triggers.push(trigger);
         }
@@ -789,6 +908,7 @@ impl Script {
             sh.world.clock += dt as f64;
             let clock = sh.world.clock;
             let cinematic = std::mem::take(&mut sh.cinematic);
+            let raised: Vec<(String, String)> = std::mem::take(&mut sh.world.events).into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             let movers: Vec<(i32, Vec3)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
@@ -826,6 +946,7 @@ impl Script {
                         "GE_GAME_START" => first,
                         "GE_END_CINEMATIC" | "GE_SKIP_CINEMATIC" => cinematic,
                         "GE_OBJECT_DIE" | "GE_VEHICLE_WITHOUT_HEALTH" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
+                        "GE_TARGET_REACHED" | "GE_TARGET_UNREACHED" => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
                         e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),
                         _ => false,
                     };
@@ -850,11 +971,26 @@ impl Script {
             let mut sh = self.shared.borrow_mut();
             let ids: Vec<i32> = sh.ais.keys().copied().collect();
             for id in ids {
+                if let Some(team) = sh.teams.get_mut(&id) {
+                    team.timer -= dt;
+                    if team.timer > 0.0 {
+                        continue;
+                    }
+                    team.timer = TEAM_TIMEOUT;
+                }
                 let Some(mut a) = sh.ais.remove(&id) else { continue };
                 let matrices = std::mem::take(&mut sh.matrices);
                 a.update(&matrices, &mut WorldActions { sh: &mut sh, id });
                 sh.matrices = matrices;
                 sh.ais.insert(id, a);
+            }
+            // Строй идёт по пути каждый шаг (`Formation::Update`).
+            let teams: Vec<i32> = sh.teams.keys().copied().collect();
+            for id in teams {
+                let vehicles: Vec<(Vec3, f32)> = sh.team_vehicles(id).iter().filter_map(|&v| sh.world.get(v)).map(|e| (e.pos, TEAM_SPEED)).collect();
+                if let Some(team) = sh.teams.get_mut(&id) {
+                    team.formation.update(dt, &vehicles);
+                }
             }
         }
         for (i, name, entity) in due {

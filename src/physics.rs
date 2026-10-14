@@ -165,6 +165,10 @@ pub struct Car {
     pub fuel: f32,
     /// Прицеп: тело тягача. Прицеп катится сам, а передние колёса смотрят на тягач.
     towed_by: Option<RigidBodyHandle>,
+    /// Машиной правит ИИ: газ (`SetThrottle(x, true)`) и руль; без него чужая машина стоит.
+    pub pilot: Option<Input>,
+    /// Крейсерская скорость ИИ, м/с: выше неё мотор не тянет (`m_cruisingSpeed`).
+    pub cruise: f32,
 }
 
 impl Car {
@@ -616,6 +620,8 @@ impl Physics {
             on_ground: 0,
             fuel: spec.engine.max_fuel,
             towed_by: None,
+            pilot: None,
+            cruise: spec.max_speed / 3.6,
         }
     }
 
@@ -747,13 +753,16 @@ impl Physics {
 
         // Педали (`view32.cpp`): газ и тормоз — `SetThrottle(±1, autoBrake)`, отпущены —
         // `ReleaseAllPedals`: двигатель слегка тормозит.
-        let live = player && !car.dead;
+        // Машину ведёт ИИ: его педаль всегда с автотормозом, как `SetThrottle(x, true)`.
+        let piloted = !player && !car.dead && car.pilot.is_some();
+        let input = if piloted { car.pilot.unwrap_or_default() } else { input };
+        let live = (player || piloted) && !car.dead;
         let pedal = if live { input.throttle.clamp(-1.0, 1.0) } else { 0.0 };
         // Прицеп только катится (`SetThrottle(0, false)`): без тормоза, пока его тянут.
         let towed = car.towed_by.is_some() && !car.dead;
         let (mut throttle, mut brake, auto_brake) = if towed {
             (0.0, 0.0, false)
-        } else if !live || pedal != 0.0 {
+        } else if !live || piloted || pedal != 0.0 {
             (pedal, 0.0, true)
         } else {
             (0.0, e.self_braking, false)
@@ -784,7 +793,13 @@ impl Physics {
 
         // `_KeepGearBox`: момент по педали, отсечка на предельной скорости, автомат по оборотам.
         let mut torque = e.max_torque * real_throttle.abs();
-        let top = if player && car.fuel <= 0.0 && e.max_fuel > 0.0 { car.top_speed.min(NO_FUEL_SPEED) } else { car.top_speed };
+        let top = if piloted {
+            car.cruise
+        } else if player && car.fuel <= 0.0 && e.max_fuel > 0.0 {
+            car.top_speed.min(NO_FUEL_SPEED)
+        } else {
+            car.top_speed
+        };
         if wheel_spin.abs() * etalon - top > 0.1 && brake <= e.self_braking + 0.0001 {
             torque = 0.0;
         }

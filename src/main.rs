@@ -14,6 +14,7 @@ mod render;
 mod roads;
 mod ai;
 mod script;
+mod squad;
 mod world;
 mod vehicle;
 
@@ -645,6 +646,7 @@ impl ApplicationHandler for App {
 fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
     let map_dir = game.root.join("data/maps").join(&level.name);
     let mut world = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
+    world.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
     if let Some(v) = world.player_vehicle().and_then(|v| world.get_mut(v)) {
         v.kind = world::Kind::Vehicle(Some(0));
     }
