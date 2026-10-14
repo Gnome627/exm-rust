@@ -290,6 +290,9 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
+                // Время шага за последний промежуток лога: видно, тяжелеет ли игра со временем.
+                let (mut lap_time, mut lap_steps) = (0.0f64, 0usize);
+                let (mut lap_prof, mut lap_phys) = (drive.prof, drive.physics.prof);
                 // EXM_LOG_STEPS — печатать чаще (по умолчанию раз в секунду).
                 let every = std::env::var("EXM_LOG_STEPS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60).max(1);
                 for i in 0..=steps {
@@ -301,7 +304,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         // Высота опоры под машиной: рельеф, дорога или настил моста.
                         let support = drive.physics.ray_distance(&drive.player.car, p.truncate() + Vec3::Y * 3.0, -Vec3::Y, 50.0).map(|d| p.y + 3.0 - d);
                         println!(
-                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}  передача {} обороты {:.0} топливо {:.1}  курс {:.0} тангаж {:.1} крен {:.1}",
+                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}  передача {} обороты {:.0} топливо {:.1}  курс {:.0} тангаж {:.1} крен {:.1}  шаг {:.2} мс",
                             i as f32 * physics::STEP,
                             p.x,
                             p.y,
@@ -314,8 +317,17 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                             drive.player.car.fuel,
                             angles.0,
                             angles.1,
-                            angles.2
+                            angles.2,
+                            lap_time / lap_steps.max(1) as f64 * 1000.0
                         );
+                        // С EXM_PROFILE — раз в 10 с части шага за эти 10 с.
+                        if std::env::var_os("EXM_PROFILE").is_some() && i > 0 && i % (every * 10) == 0 {
+                            let parts: Vec<String> = drive::PROF_NAMES.iter().zip(drive.prof.iter().zip(lap_prof)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / (every * 10) as f64 * 1000.0)).collect();
+                            let wheels: Vec<String> = drive.physics.prof.iter().zip(lap_phys).map(|(t, was)| format!("{:.2}", (t - was) / (every * 10) as f64 * 1000.0)).collect();
+                            println!("    за 10 с, мс: {}; внутри физики {}; {}", parts.join(", "), wheels.join(" / "), drive.physics.counters());
+                            (lap_prof, lap_phys) = (drive.prof, drive.physics.prof);
+                        }
+                        (lap_time, lap_steps) = (0.0, 0);
                         if std::env::var_os("EXM_DEBUG_CAR").is_some() {
                             println!("      колёса {}", drive.physics.wheel_debug(&drive.player.car));
                         }
@@ -341,6 +353,8 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, level, &mut renderer);
                     step_time += (t1 - t0).as_secs_f64();
+                    lap_time += (t1 - t0).as_secs_f64();
+                    lap_steps += 1;
                     sync_time += t1.elapsed().as_secs_f64();
                 }
                 let n = (steps + 1) as f64;
@@ -511,6 +525,7 @@ impl App {
         let mut drive = drive;
         if let Some(drive) = &mut drive {
             drive.start_scripts(&self.game, &self.level);
+            drive.run_lua(&self.args.lua);
             let (pos, target) = drive.chase(0.0, &self.level);
             camera.pos = pos;
             camera.look_at(target);

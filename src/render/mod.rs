@@ -74,6 +74,7 @@ enum Shading {
     Ground { distance: f32 },
 }
 
+#[derive(Clone)]
 struct MeshGpu {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -81,6 +82,7 @@ struct MeshGpu {
     material: usize,
 }
 
+#[derive(Clone)]
 struct MaterialGpu {
     bind_group: wgpu::BindGroup,
     two_sided: bool,
@@ -147,6 +149,9 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// `eye` — камера, направление взгляда и глубина, дальше которой всё тонет в тумане (туман
 /// считается по глубине вдоль взгляда, а не по расстоянию).
 fn visible_ranges(model: &ModelGpu, planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
+    if model.instance_count == 0 {
+        return Vec::new();
+    }
     if model.chunks.is_empty() {
         return vec![0..model.instance_count];
     }
@@ -213,8 +218,16 @@ pub struct Renderer {
     models: Vec<ModelGpu>,
     /// Где лежит матрица каждой расстановки уровня: номер модели и номер её экземпляра.
     placement_slots: Vec<Option<(usize, u32)>>,
-    /// Модели, которые двигаются: у каждой один экземпляр, матрица меняется каждый кадр.
+    /// Модели, которые двигаются: у каждой один экземпляр, матрица меняется каждый кадр. Шар
+    /// единственной клетки идёт за матрицей — подвижные отсекаются, как статика; скрытая (масштаб 0)
+    /// не рисуется вовсе.
     dynamic: Vec<ModelGpu>,
+    /// Модель и скин каждой подвижной и её радиус.
+    dynamic_keys: Vec<((String, usize), f32)>,
+    /// Загруженные модели для подвижных: геометрия и материалы общие у всех экземпляров.
+    dynamic_cache: HashMap<(String, usize), (Vec<MeshGpu>, Vec<MaterialGpu>, f32)>,
+    /// Освобождённые подвижные по модели и скину — их отдают снова, а не заводят новые.
+    dynamic_free: HashMap<(String, usize), Vec<usize>>,
     material_layout: wgpu::BindGroupLayout,
     repeat_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
@@ -969,6 +982,9 @@ impl Renderer {
             models,
             placement_slots,
             dynamic: Vec::new(),
+            dynamic_keys: Vec::new(),
+            dynamic_cache: HashMap::new(),
+            dynamic_free: HashMap::new(),
             material_layout,
             repeat_sampler,
             clamp_sampler,
@@ -995,26 +1011,45 @@ impl Renderer {
         self.add_dynamic_skin(game, model_id, 0)
     }
 
-    /// То же с выбором скина модели (у машин скин 8 — обгоревший остов).
+    /// То же с выбором скина модели (у машин скин 8 — обгоревший остов). Пока ей не задано место
+    /// (`set_dynamic`), она не рисуется. Модель с диска читается один раз; освобождённая подвижная
+    /// той же модели отдаётся снова.
     pub fn add_dynamic_skin(&mut self, game: &Game, model_id: &str, skin: usize) -> Option<usize> {
-        let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
-        let mut factory = MaterialFactory {
-            device: &self.device,
-            queue: &self.queue,
-            game,
-            layout: &self.material_layout,
-            repeat: &self.repeat_sampler,
-            clamp: &self.clamp_sampler,
-            textures: &mut self.textures,
-        };
-        let (meshes, materials) = factory.model(&model, skin, Shading::Lit, &mut self.stats)?;
+        let key = (model_id.to_ascii_lowercase(), skin);
+        if let Some(handle) = self.dynamic_free.get_mut(&key).and_then(Vec::pop) {
+            return Some(handle);
+        }
+        if !self.dynamic_cache.contains_key(&key) {
+            let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
+            let mut factory = MaterialFactory {
+                device: &self.device,
+                queue: &self.queue,
+                game,
+                layout: &self.material_layout,
+                repeat: &self.repeat_sampler,
+                clamp: &self.clamp_sampler,
+                textures: &mut self.textures,
+            };
+            let (meshes, materials) = factory.model(&model, skin, Shading::Lit, &mut self.stats)?;
+            self.dynamic_cache.insert(key.clone(), (meshes, materials, model_radius(&model)));
+        }
+        let (meshes, materials, radius) = self.dynamic_cache[&key].clone();
         let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 1, casts_shadow: true, chunks: Vec::new() });
+        let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks });
+        self.dynamic_keys.push((key, radius));
         Some(self.dynamic.len() - 1)
+    }
+
+    /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
+    pub fn release_dynamic(&mut self, handle: usize) {
+        let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
+        self.dynamic[handle].instance_count = 0;
+        self.dynamic_free.entry(key.clone()).or_default().push(handle);
     }
 
     /// Передвинуть объект уровня (по номеру его расстановки).
@@ -1031,9 +1066,16 @@ impl Renderer {
     }
 
     pub fn set_dynamic(&mut self, handle: usize, transform: Mat4) {
-        if let Some(model) = self.dynamic.get(handle) {
-            self.queue.write_buffer(&model.instances, 0, bytemuck::cast_slice(&[transform.to_cols_array()]));
+        let (Some(model), Some((_, radius))) = (self.dynamic.get_mut(handle), self.dynamic_keys.get(handle)) else { return };
+        let scale = transform.x_axis.truncate().length().max(transform.y_axis.truncate().length()).max(transform.z_axis.truncate().length());
+        if scale < 1e-6 {
+            model.instance_count = 0;
+            return;
         }
+        model.instance_count = 1;
+        model.chunks[0].center = transform.w_axis.truncate();
+        model.chunks[0].radius = radius * scale;
+        self.queue.write_buffer(&model.instances, 0, bytemuck::cast_slice(&[transform.to_cols_array()]));
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

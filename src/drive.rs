@@ -674,9 +674,16 @@ impl Unit {
             // Остов: те же модели с обгоревшим скином. У кого такого скина нет — остаётся прежним.
             for piece in self.parts.iter_mut().chain(&mut self.wheels) {
                 if let Some(old) = piece.handle {
-                    renderer.set_dynamic(old, hidden);
+                    renderer.release_dynamic(old);
                 }
                 piece.handle = renderer.add_dynamic_skin(game, &piece.model, WRECK_SKIN);
+            }
+        }
+        // Пропавшие насовсем части больше не рисуются: их модели уходят другим.
+        for piece in self.parts.iter_mut().chain(&mut self.wheels) {
+            if let (Fate::Gone, Some(handle)) = (&piece.fate, piece.handle) {
+                renderer.release_dynamic(handle);
+                piece.handle = None;
             }
         }
         let chassis = physics.car_transform(&self.car);
@@ -2619,7 +2626,7 @@ impl Drive {
         for chest in &mut self.chests {
             if chest.life <= 0.0 {
                 if let Some(handle) = chest.handle.take() {
-                    renderer.set_dynamic(handle, hidden);
+                    renderer.release_dynamic(handle);
                 }
                 continue;
             }
