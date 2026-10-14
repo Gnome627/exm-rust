@@ -49,9 +49,14 @@ const BROKEN_MASS_SCALE: f32 = 1.5;
 /// Доля скорости, которую машина сохраняет, сбив объект.
 const BREAK_SPEED_KEEP: f32 = 0.88;
 
-/// Ломаемый объект: стоит неподвижно, пока в него не въедут достаточно сильно.
+/// Ломаемый объект: стоит неподвижно, пока в него не въедут достаточно сильно. Целый — это
+/// коллайдер на теле «мир»; сорванный получает своё подвижное тело.
 struct BreakableBody {
-    body: RigidBodyHandle,
+    body: Option<RigidBodyHandle>,
+    collider: ColliderHandle,
+    /// Место расстановки (начало модели — на земле) и половины коробки.
+    place: Isometry3<f32>,
+    half: Vector3<f32>,
     /// Номер расстановки в уровне — по нему рендер двигает модель.
     placement: usize,
     critical_energy: f32,
@@ -112,11 +117,15 @@ fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
 }
 
 pub struct Physics {
+    /// Неподвижное тело, на котором висит вся обстановка.
+    world_body: RigidBodyHandle,
+    /// Замер шага (`EXM_PROFILE`): колёса и управление, шаг мира rapier, разбор ударов, секунды.
+    pub prof: [f64; 3],
     gravity: Vector<Real>,
     params: IntegrationParameters,
     pipeline: PhysicsPipeline,
     islands: IslandManager,
-    broad: DefaultBroadPhase,
+    broad: crate::broad::GridBroadPhase,
     narrow: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -190,14 +199,22 @@ impl Car {
 impl Physics {
     pub fn new(terrain: &Terrain) -> Self {
         let mut colliders = ColliderSet::new();
+        // Вся неподвижная обстановка — коллайдеры одного неподвижного тела «мир»: между
+        // коллайдерами одного тела rapier пар не заводит, а иначе каждое дерево и каждый дом
+        // давали пары с рельефом и дорогами на всю карту (на r1m2 — 135 тысяч), и их перебор
+        // занимал большую часть шага.
+        let mut bodies = RigidBodySet::new();
+        let world_body = bodies.insert(RigidBodyBuilder::fixed());
         // Рельеф: строка матрицы идёт вдоль Z, столбец — вдоль X, как в displace.bin.
         let n = terrain.n;
         let heights = DMatrix::from_fn(n, n, |row, col| terrain.at(col, row));
         let size = (n - 1) as f32 * CELL;
-        let terrain_collider = colliders.insert(
+        let terrain_collider = colliders.insert_with_parent(
             ColliderBuilder::heightfield(heights, Vector3::new(size, 1.0, size))
                 .translation(Vector3::new(size * 0.5, 0.0, size * 0.5))
                 .friction(1.0),
+            world_body,
+            &mut bodies,
         );
         let mut params = IntegrationParameters::default();
         params.dt = STEP;
@@ -206,15 +223,17 @@ impl Physics {
             params,
             pipeline: PhysicsPipeline::new(),
             islands: IslandManager::new(),
-            broad: DefaultBroadPhase::new(),
+            broad: crate::broad::GridBroadPhase::default(),
             narrow: NarrowPhase::new(),
-            bodies: RigidBodySet::new(),
+            bodies,
+            world_body,
             colliders,
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
             query: QueryPipeline::new(),
             breakables: Vec::new(),
+            prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
             solid_colliders: HashMap::new(),
             touching: HashSet::new(),
@@ -273,7 +292,7 @@ impl Physics {
         let place = iso(pos, rot);
         let mut count = 0;
         let insert = |this: &mut Self, collider: ColliderBuilder| {
-            let handle = this.colliders.insert(collider);
+            let handle = this.colliders.insert_with_parent(collider, this.world_body, &mut this.bodies);
             if let Some(index) = index {
                 this.solid_colliders.insert(handle, index);
             }
@@ -323,15 +342,15 @@ impl Physics {
         // чтобы камера не дёргалась от каждого дерева между ней и машиной.
         for (index, p) in level.placements.iter().enumerate() {
             let Some(b) = p.breakable else { continue };
-            let body = self.bodies.insert(RigidBodyBuilder::fixed().position(iso(p.pos, p.rot)));
-            let collider = ColliderBuilder::cuboid(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5)
-                .translation(Vector3::new(0.0, b.size.y * 0.5, 0.0))
-                .mass(b.mass * BROKEN_MASS_SCALE)
+            let place = iso(p.pos, p.rot);
+            let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
+            let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
+                .position(place * Translation3::new(0.0, half.y, 0.0))
                 .friction(0.7)
                 .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
-            let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+            let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
             self.breakable_colliders.insert(handle, self.breakables.len());
-            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection });
+            self.breakables.push(BreakableBody { body: None, collider: handle, place, half, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection });
         }
 
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
@@ -342,7 +361,7 @@ impl Physics {
             }
             let points = batch.vertices.iter().map(|v| Point3::new(v.pos[0], v.pos[1], v.pos[2])).collect();
             let triangles = batch.indices.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
-            let handle = self.colliders.insert(ColliderBuilder::trimesh(points, triangles).friction(1.0));
+            let handle = self.colliders.insert_with_parent(ColliderBuilder::trimesh(points, triangles).friction(1.0), self.world_body, &mut self.bodies);
             self.roads.insert(handle);
             count += 1;
         }
@@ -392,8 +411,14 @@ impl Physics {
     pub fn remove_breakable(&mut self, placement: usize) {
         let Some(b) = self.breakables.iter_mut().find(|b| b.placement == placement && !b.removed) else { return };
         b.removed = true;
-        let body = b.body;
-        self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
+        match b.body {
+            Some(body) => {
+                self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
+            }
+            None => {
+                self.colliders.remove(b.collider, &mut self.islands, &mut self.bodies, true);
+            }
+        }
     }
 
     /// Гибель машины: её подбрасывает силой в `throw_coeff` весов на один шаг
@@ -548,7 +573,7 @@ impl Physics {
                 .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y, o.z), mass, inertia))
                 .linear_damping(LINEAR_DAMPING)
                 .angular_damping(ANGULAR_DAMPING)
-                .ccd_enabled(true)
+                // Без CCD, как в ODE оригинала: он съедал больше половины шага мира.
                 .can_sleep(false),
         );
         // Корпус для столкновений — коробки шасси, кабины и кузова по габаритам моделей. Снизу
@@ -642,12 +667,14 @@ impl Physics {
 
     /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
     pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [&mut Car]) {
+        let t0 = std::time::Instant::now();
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
         self.control(car, input, true);
         for other in parked.iter_mut() {
             self.control(other, Input::default(), false);
         }
+        let t1 = std::time::Instant::now();
         // Скорости тел до шага: по ним считается сила удара.
         let before: HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)> = std::iter::once(&*car)
             .chain(parked.iter().map(|c| &**c))
@@ -656,8 +683,13 @@ impl Physics {
                 (c.body, (*b.linvel(), *b.angvel(), *b.center_of_mass()))
             })
             .collect();
+        let t2 = std::time::Instant::now();
         self.advance(car, velocity, spin);
+        let t3 = std::time::Instant::now();
         self.collect_impacts(car, parked, &before);
+        self.prof[0] += (t1 - t0).as_secs_f64();
+        self.prof[1] += (t3 - t2).as_secs_f64();
+        self.prof[2] += t3.elapsed().as_secs_f64();
     }
 
     /// Новые касания корпусов машин: скорость сближения по нормали берётся до шага.
@@ -679,7 +711,12 @@ impl Physics {
                         continue;
                     }
                     let Some(manifold) = pair.manifolds.iter().find(|m| !m.points.is_empty()) else { continue };
-                    let point = self.colliders[pair.collider1].position() * manifold.points[0].local_p1;
+                    // Коллайдер сорванного на этом шаге объекта уже снят с мира.
+                    let Some(first) = self.colliders.get(pair.collider1) else { continue };
+                    if self.colliders.get(other).is_none() {
+                        continue;
+                    }
+                    let point = first.position() * manifold.points[0].local_p1;
                     let other_body = self.colliders.get(other).and_then(|c| c.parent());
                     let closing = point_velocity(Some(c.body), &point) - point_velocity(other_body, &point);
                     let speed = closing.dot(&manifold.data.normal).abs();
@@ -950,14 +987,7 @@ impl Physics {
         }
         if !hit.is_empty() {
             for index in hit {
-                let b = &mut self.breakables[index];
-                b.broken = true;
-                let body = &mut self.bodies[b.body];
-                body.set_body_type(RigidBodyType::Dynamic, true);
-                body.set_linear_damping(LINEAR_DAMPING);
-                body.set_angular_damping(ANGULAR_DAMPING);
-                // Объект получает толчок по ходу машины.
-                body.set_linvel(velocity * 0.6, true);
+                self.break_loose(index, velocity * 0.6);
             }
             let body = &mut self.bodies[car.body];
             body.set_linvel(velocity * BREAK_SPEED_KEEP, true);
@@ -965,10 +995,43 @@ impl Physics {
         }
     }
 
+    /// Ломаемый объект сорван: его коллайдер уходит с тела «мир» на своё подвижное тело,
+    /// которое получает скорость `velocity`.
+    fn break_loose(&mut self, index: usize, velocity: Vector3<f32>) {
+        let (place, half, mass, old) = {
+            let b = &self.breakables[index];
+            if b.broken || b.removed {
+                return;
+            }
+            (b.place, b.half, b.mass, b.collider)
+        };
+        let group = self.colliders.get(old).map_or(InteractionGroups::new(Group::GROUP_2, Group::ALL), |c| c.collision_groups());
+        self.colliders.remove(old, &mut self.islands, &mut self.bodies, false);
+        self.breakable_colliders.remove(&old);
+        let body = self.bodies.insert(
+            RigidBodyBuilder::dynamic()
+                .position(place)
+                .linvel(velocity)
+                .linear_damping(LINEAR_DAMPING)
+                .angular_damping(ANGULAR_DAMPING),
+        );
+        let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
+            .translation(Vector3::new(0.0, half.y, 0.0))
+            .mass(mass * BROKEN_MASS_SCALE)
+            .friction(0.7)
+            .collision_groups(group);
+        let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        self.breakable_colliders.insert(handle, index);
+        let b = &mut self.breakables[index];
+        b.broken = true;
+        b.body = Some(body);
+        b.collider = handle;
+    }
+
     /// Сорванные объекты, которые ещё двигаются: номер расстановки и положение в мире.
     pub fn moving_breakables(&self) -> impl Iterator<Item = (usize, Mat4)> + '_ {
         self.breakables.iter().filter(|b| b.broken && !b.removed).filter_map(|b| {
-            let body = &self.bodies[b.body];
+            let body = &self.bodies[b.body?];
             if body.is_sleeping() {
                 return None;
             }
@@ -980,8 +1043,10 @@ impl Physics {
     /// Ломаемые объекты, которые ИИ объезжает: место, скорость и радиус.
     pub fn breakable_obstacles(&self) -> impl Iterator<Item = (Vec3, Vec3, f32)> + '_ {
         self.breakables.iter().filter(|b| !b.removed && b.radius > 0.01).map(|b| {
-            let body = &self.bodies[b.body];
-            let (t, v) = (body.translation(), body.linvel());
+            let (t, v) = match b.body {
+                Some(body) => (self.bodies[body].translation().clone(), *self.bodies[body].linvel()),
+                None => (b.place.translation.vector, Vector3::zeros()),
+            };
             (Vec3::new(t.x, t.y, t.z), Vec3::new(v.x, v.y, v.z), b.radius)
         })
     }
@@ -989,6 +1054,16 @@ impl Physics {
     pub fn body_velocity(&self, body: RigidBodyHandle) -> Vec3 {
         let v = self.bodies[body].linvel();
         Vec3::new(v.x, v.y, v.z)
+    }
+
+    /// Сколько в мире коллайдеров, тел и пар столкновений (`EXM_PROFILE`).
+    pub fn counters(&self) -> String {
+        let pairs: Vec<_> = self.narrow.contact_pairs().collect();
+        let big = |h: ColliderHandle| Some(h) == self.terrain || self.colliders.get(h).is_some_and(|c| c.compute_aabb().extents().x > 500.0);
+        let with_big = pairs.iter().filter(|p| big(p.collider1) || big(p.collider2)).count();
+        let fixed = |h: ColliderHandle| self.colliders.get(h).and_then(|c| c.parent()).map_or(true, |b| !self.bodies[b].is_dynamic());
+        let static_static = pairs.iter().filter(|p| fixed(p.collider1) && fixed(p.collider2)).count();
+        format!("коллайдеров {}, тел {}, пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
     }
 
     pub fn broken_count(&self) -> usize {

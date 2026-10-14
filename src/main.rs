@@ -9,6 +9,7 @@ mod formats;
 mod game;
 mod grass;
 mod level;
+mod broad;
 mod physics;
 mod wheels;
 mod pilot;
@@ -30,6 +31,9 @@ use render::Renderer;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Больше стольких шагов физики за кадр не делать (см. `App::update`).
+const MAX_STEPS_PER_FRAME: f32 = 4.0;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -278,6 +282,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 drive.start_scripts(game, level);
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
+                let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
                 // EXM_LOG_STEPS — печатать чаще (по умолчанию раз в секунду).
                 let every = std::env::var("EXM_LOG_STEPS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60).max(1);
                 for i in 0..=steps {
@@ -323,9 +328,24 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.chase(physics::STEP, level);
                     drive.firing = args.fire && now >= args.fire_from;
                     // Первую секунду машина просто садится на подвеску.
+                    let t0 = Instant::now();
                     drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
+                    let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, level, &mut renderer);
+                    step_time += (t1 - t0).as_secs_f64();
+                    sync_time += t1.elapsed().as_secs_f64();
+                }
+                let n = (steps + 1) as f64;
+                println!("шаг: физика и игра {:.2} мс, синхронизация с рендером {:.2} мс", step_time / n * 1000.0, sync_time / n * 1000.0);
+                if std::env::var_os("EXM_PROFILE").is_some() {
+                    for (name, t) in drive::PROF_NAMES.iter().zip(drive.prof) {
+                        println!("  {name}: {:.2} мс", t / n * 1000.0);
+                    }
+                    for (name, t) in ["колёса и управление", "шаг мира rapier", "разбор ударов"].iter().zip(drive.physics.prof) {
+                        println!("    {name}: {:.2} мс", t / n * 1000.0);
+                    }
+                    println!("{}", drive.physics.counters());
                 }
                 println!("сбито объектов: {}", drive.physics.broken_count());
                 if std::env::var_os("EXM_DEBUG_CAR").is_some() {
@@ -525,7 +545,10 @@ impl App {
                     handbrake: self.keys.contains(&KeyCode::Space),
                 }
             };
-            state.pending += dt;
+            // Не больше `MAX_STEPS_PER_FRAME` шагов за кадр: отставшее время отбрасывается, иначе
+            // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
+            // сам становится долгим, и игра застревает на низкой частоте кадров.
+            state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
             drive.firing = self.fire && !state.free;
             while state.pending >= physics::STEP {
                 drive.step(input, &self.game, &self.level);

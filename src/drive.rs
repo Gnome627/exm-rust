@@ -695,6 +695,10 @@ fn collect_obstacles(
     v
 }
 
+pub const PROF_PARTS: usize = 9;
+/// Части шага в замере `EXM_PROFILE`.
+pub const PROF_NAMES: [&str; PROF_PARTS] = ["волны", "физика", "удары", "вода, захват, орудия игрока", "турели", "снаряды", "остовы", "скрипты и ИИ", "остальное"];
+
 /// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
 struct Turret {
     target: usize,
@@ -850,6 +854,8 @@ pub struct Drive {
     /// Сколько построек и машин скрипты поставили в мир.
     pub placed: u32,
     pub spawned_cars: u32,
+    /// Сколько секунд ушло на части шага (для `EXM_PROFILE`): см. `PROF_NAMES`.
+    pub prof: [f64; PROF_PARTS],
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
@@ -962,6 +968,7 @@ impl Drive {
             chest_model: game.prototype_model(CHEST_PROTOTYPE).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
             chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
             static_obstacles,
+            prof: [0.0; PROF_PARTS],
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
             target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
             settlements: Vec::new(),
@@ -1700,8 +1707,16 @@ impl Drive {
             self.blast(game, level, wave);
         }
 
+        let mut clock = std::time::Instant::now();
+        let mut lap = |slot: usize, prof: &mut [f64; PROF_PARTS]| {
+            let now = std::time::Instant::now();
+            prof[slot] += (now - clock).as_secs_f64();
+            clock = now;
+        };
+        lap(0, &mut self.prof);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut self.player.car, input, &mut parked);
+        lap(1, &mut self.prof);
         self.tracers.retain_mut(|t| {
             t.2 -= physics::STEP;
             t.2 > 0.0
@@ -1714,12 +1729,14 @@ impl Drive {
         }
 
         self.crash(game, level);
+        lap(2, &mut self.prof);
         self.water(game, level);
         self.update_lock(game, level);
 
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
         let alive = !self.player.dead;
         self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive);
+        lap(3, &mut self.prof);
 
         // Турели (`StaticAutoGun::Update`): раз в 1–1,5 с высматривают врага в радиусе обзора,
         // между проверками целятся туда, где он был `EnemyShootingDelay` секунд назад, и
@@ -1756,7 +1773,9 @@ impl Drive {
             self.work_guns(game, level, Who::Turret(target), world, clear.then_some(seen_at), clear);
         }
 
+        lap(4, &mut self.prof);
         self.fly(game, level);
+        lap(5, &mut self.prof);
 
         // Остовы и обломки доживают своё; ящики исчезают.
         let mut seed = self.seed;
@@ -1764,7 +1783,9 @@ impl Drive {
             unit.dead_step(game, &mut self.physics, &mut seed);
         }
         self.seed = seed;
+        lap(6, &mut self.prof);
         self.run_scripts();
+        lap(7, &mut self.prof);
         for chest in &mut self.chests {
             chest.life -= physics::STEP;
             if chest.life <= 0.0 && chest.life + physics::STEP > 0.0 {
