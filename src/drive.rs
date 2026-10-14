@@ -366,6 +366,20 @@ pub struct Unit {
     gunner: Gunner,
 }
 
+/// Машина игрока для интерфейса: здоровье, топливо, скорость, прочность кабины и кузова.
+pub struct PlayerStatus {
+    pub alive: bool,
+    pub health: (f32, f32),
+    pub fuel: (f32, f32),
+    /// Скорость и направление хода, м/с; предел скорости кабины, м/с.
+    pub velocity: Vec3,
+    pub forward: Vec3,
+    pub max_speed: f32,
+    /// Прочность кабины и кузова (сейчас, наибольшая); нет части — `None`.
+    pub cabin: Option<(f32, f32)>,
+    pub basket: Option<(f32, f32)>,
+}
+
 /// Стрелок ИИ машины (`Vehicle::FireFromWeaponAI`, `GetSmoothTargetPointForObj`): когда снова
 /// оглядеться, очереди и паузы, точка прицела и приказ роли на этот шаг.
 #[derive(Default)]
@@ -2799,6 +2813,23 @@ impl Drive {
         }
         for (placement, transform) in self.physics.moving_breakables() {
             renderer.set_placement(placement, transform);
+        }
+    }
+
+    /// Машина игрока для интерфейса.
+    pub fn player_status(&self) -> PlayerStatus {
+        let u = &self.player;
+        let part = |role: Role| u.parts.iter().find(|p| p.role == role && p.attached()).map(|p| (p.durability.max(0.0), p.max_durability));
+        let place = self.physics.car_transform(&u.car);
+        PlayerStatus {
+            alive: !u.dead,
+            health: (u.health.max(0.0), u.max_health),
+            fuel: (u.car.fuel, u.car.max_fuel()),
+            velocity: self.physics.car_velocity(&u.car),
+            forward: place.z_axis.truncate(),
+            max_speed: u.max_speed,
+            cabin: part(Role::Cabin),
+            basket: part(Role::Basket),
         }
     }
 

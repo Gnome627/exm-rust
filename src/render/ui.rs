@@ -148,13 +148,12 @@ impl UiPass {
             }
             let c = s.color;
             let color = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, ((c >> 24) & 0xFF) as f32 / 255.0];
-            let x0 = s.rect.x / sw * 2.0 - 1.0;
-            let x1 = (s.rect.x + s.rect.w) / sw * 2.0 - 1.0;
-            let y0 = 1.0 - s.rect.y / sh * 2.0;
-            let y1 = 1.0 - (s.rect.y + s.rect.h) / sh * 2.0;
+            let to_clip = |x: f32, y: f32| [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0];
+            let corners = s.quad.unwrap_or([[s.rect.x, s.rect.y], [s.rect.x + s.rect.w, s.rect.y], [s.rect.x + s.rect.w, s.rect.y + s.rect.h], [s.rect.x, s.rect.y + s.rect.h]]);
+            let [a, b, c2, d] = corners.map(|p| to_clip(p[0], p[1]));
             let [u0, v0, u1, v1] = s.uv;
             let start = vertices.len() as u32;
-            let quad = [([x0, y0], [u0, v0]), ([x1, y0], [u1, v0]), ([x1, y1], [u1, v1]), ([x0, y0], [u0, v0]), ([x1, y1], [u1, v1]), ([x0, y1], [u0, v1])];
+            let quad = [(a, [u0, v0]), (b, [u1, v0]), (c2, [u1, v1]), (a, [u0, v0]), (c2, [u1, v1]), (d, [u0, v1])];
             vertices.extend(quad.iter().map(|&(pos, uv)| Vertex { pos, uv, color }));
             let end = vertices.len() as u32;
             match batches.last_mut() {

@@ -424,7 +424,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     camera.look_at(target);
                 }
                 // Интерфейс езды поверх кадра.
-                let mut hud = ui::hud::Hud::new(game);
+                let mut hud = ui::hud::Hud::new(game, &level.name);
                 hud.update(&drive, game);
                 renderer.ui.sprites = hud.sprites();
             }
@@ -557,7 +557,7 @@ impl App {
             show_standing(&self.game, &self.level, &mut renderer, false);
         }
         let free = drive.is_none() || self.args.cam.is_some();
-        let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game));
+        let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0 })
     }
 

@@ -56,6 +56,97 @@ pub struct Sprite {
     pub rect: Rect,
     pub uv: [f32; 4],
     pub color: u32,
+    /// Повёрнутый спрайт (`PutSpriteRelRot`): углы вместо `rect` — левый верхний, правый верхний,
+    /// правый нижний, левый нижний.
+    pub quad: Option<[[f32; 2]; 4]>,
+}
+
+/// Полоса прогресса (`ProgressBarWnd`).
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub min: f32,
+    pub max: f32,
+    pub cur: f32,
+    pub steps: i32,
+    /// 0 — сверху вниз, 1 — снизу вверх, 2 — слева направо, 3 — справа налево.
+    pub orientation: i32,
+    pub texture: Option<PathBuf>,
+    pub color: u32,
+    /// 0 — растянуть, 1 — обрезать по заполнению, 2 — повторять.
+    pub texture_style: i32,
+}
+
+impl Progress {
+    fn horizontal(&self) -> bool {
+        self.orientation == 2 || self.orientation == 3
+    }
+
+    fn inversed(&self) -> bool {
+        self.orientation == 3 || self.orientation == 1
+    }
+
+    pub fn set_max(&mut self, max: f32) {
+        self.max = max;
+        self.cur = self.cur.max(self.min).min(self.max);
+    }
+
+    pub fn set_cur(&mut self, cur: f32) {
+        self.cur = cur.max(self.min).min(self.max);
+    }
+
+    /// `GetCurNumOfSteps`: значение чуть выше нуля даёт один шаг; округление к ближайшему.
+    fn cur_steps(&self) -> i32 {
+        if self.min == self.max {
+            return 0;
+        }
+        let f = (self.cur - self.min) / ((self.max - self.min) / self.steps as f32);
+        if f <= 0.001 {
+            return 0;
+        }
+        (f.round_ties_even() as i32).max(1)
+    }
+
+    /// Заполненная часть (`GetBarRect`) в клиентской части `client` и координаты текстуры
+    /// (`CalcTexCoordinates`); `tex_len` — длина текстуры вдоль полосы, точек.
+    fn bar(&self, client: Rect, tex_len: f32) -> (Rect, [f32; 4]) {
+        let len = if self.horizontal() { client.w } else { client.h };
+        let value = if self.steps > 1 {
+            len / self.steps as f32 * self.cur_steps() as f32
+        } else if self.min != self.max {
+            ((self.cur - self.min) / (self.max - self.min)).clamp(0.0, 1.0) * len
+        } else {
+            0.0
+        };
+        let mut r = client;
+        let inv = self.inversed();
+        if self.horizontal() {
+            if inv {
+                r.x = r.w - value;
+            }
+            r.w = value;
+        } else {
+            if inv {
+                r.y = r.h - value;
+            }
+            r.h = value;
+        }
+        let mut uv = [0.0, 0.0, 1.0, 1.0];
+        let bar_len = if self.horizontal() { r.w } else { r.h };
+        let end = match self.texture_style {
+            1 if self.steps > 1 => self.cur_steps() as f32 / self.steps as f32,
+            1 => (self.cur - self.min) / (self.max - self.min),
+            2 if self.steps > 1 => self.cur_steps() as f32,
+            2 => bar_len / tex_len.max(1.0),
+            _ => 1.0,
+        };
+        let (s, e) = if inv { (1.0 - end, 1.0) } else { (0.0, end) };
+        if self.horizontal() {
+            (uv[0], uv[2]) = (s, e);
+        } else {
+            (uv[1], uv[3]) = (s, e);
+        }
+        (r, uv)
+    }
 }
 
 /// Окно (`Wnd` и его классы).
@@ -82,6 +173,7 @@ pub struct Wnd {
     pub children: Vec<usize>,
     /// Куда уехало окно анимацией показа или скрытия (пока без анимаций — на месте).
     pub offset: (f32, f32),
+    pub progress: Option<Progress>,
 }
 
 impl Wnd {
@@ -136,6 +228,10 @@ fn bounds(text: &str) -> Rect {
 /// Интерфейс: станция окон (`WndStation`) — корень на весь экран интерфейса.
 pub struct Ui {
     pub wnds: Vec<Wnd>,
+    /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
+    pub icons: HashMap<String, PathBuf>,
+    /// Размеры текстур (для полос с повтором).
+    pub texture_sizes: std::cell::RefCell<HashMap<PathBuf, (f32, f32)>>,
     pub root: usize,
     pub width: f32,
     pub height: f32,
@@ -146,7 +242,7 @@ pub struct Ui {
 
 impl Ui {
     /// Станция и схема (`GfxServer::SetSchema`).
-    pub fn new(game: &Game, width: f32, height: f32) -> Self {
+    pub fn new(game: &Game, level: &str, width: f32, height: f32) -> Self {
         let mut colors = [0x9080_8080, 0x90F0_F0F0, 0x90A0_A0A0, 0x8080_8080, 0xFF7F_7F7F, 0xFFFF_FFFF];
         if let Some(schema) = xml::load(&game.root.join("data/if/frames/uiSchema2.xml")).ok().and_then(|r| r.child("schema").cloned()) {
             // Цвет, которого нет в схеме, становится 0 (`SafeClrAttrib` в обнулённую переменную).
@@ -172,8 +268,61 @@ impl Ui {
             parent: None,
             children: Vec::new(),
             offset: (0.0, 0.0),
+            progress: None,
         };
-        Ui { wnds: vec![root], root: 0, width, height, colors }
+        Ui { wnds: vec![root], icons: load_icons(game, level), texture_sizes: Default::default(), root: 0, width, height, colors }
+    }
+
+    /// Иконка по имени.
+    pub fn icon(&self, name: &str) -> Option<PathBuf> {
+        self.icons.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    /// Новое окно в конце детей `parent` (`AddChild`).
+    pub fn add(&mut self, mut wnd: Wnd, parent: usize) -> usize {
+        let id = self.wnds.len();
+        wnd.parent = Some(parent);
+        self.wnds.push(wnd);
+        self.wnds[parent].children.push(id);
+        id
+    }
+
+    /// Убрать окно из детей родителя (`RemoveChild`); само окно остаётся в списке, но не рисуется.
+    pub fn detach(&mut self, id: usize) {
+        if let Some(p) = self.wnds[id].parent.take() {
+            self.wnds[p].children.retain(|&c| c != id);
+        }
+    }
+
+    /// Перенести окно под `new_parent` в конец детей; место — от левого верха `new_parent`, как
+    /// делают окна игры (`bounds -= parent.bounds`).
+    pub fn reparent(&mut self, id: usize, new_parent: usize) {
+        self.detach(id);
+        let (px, py) = (self.wnds[new_parent].bounds.x, self.wnds[new_parent].bounds.y);
+        self.wnds[id].bounds.x -= px;
+        self.wnds[id].bounds.y -= py;
+        self.wnds[id].parent = Some(new_parent);
+        self.wnds[new_parent].children.push(id);
+    }
+
+    /// Поднять ребёнка первым — над всеми (`MoveChildToFirstPosition`).
+    pub fn move_first(&mut self, parent: usize, child: usize) {
+        let c = &mut self.wnds[parent].children;
+        if let Some(i) = c.iter().position(|&x| x == child) {
+            c.remove(i);
+            c.insert(0, child);
+        }
+    }
+
+    /// Окно класса `class` по образцу (`CreateFromPattern`): те же место, стиль, цвета, фон,
+    /// картинка; встаёт в конец детей родителя образца, образец убирается.
+    pub fn from_pattern(&mut self, pattern: usize, class: &str) -> usize {
+        let mut w = self.wnds[pattern].clone();
+        w.class = class.to_string();
+        w.children = Vec::new();
+        let parent = w.parent.unwrap_or(self.root);
+        self.detach(pattern);
+        self.add(w, parent)
     }
 
     /// Цвет схемы или сам цвет (`_ResolveColor`).
@@ -223,6 +372,17 @@ impl Ui {
             parent: Some(parent),
             children: Vec::new(),
             offset: (0.0, 0.0),
+            // `ProgressBarWnd::ReadFromXmlNode`; цвет полосы по умолчанию — цвет схемы 1.
+            progress: (a("class") == "ProgressBarWnd").then(|| Progress {
+                min: 0.0,
+                max: 100.0,
+                cur: 0.0,
+                steps: (int("numOfSteps").unwrap_or(0) as i32).max(1),
+                orientation: int("orientation").unwrap_or(2) as i32,
+                texture: node.attr("barTexture").and_then(|t| game_path(game, t)),
+                color: node.attr("barColor").and_then(color).unwrap_or(1),
+                texture_style: int("textureStyle").filter(|v| (0..=1).contains(v)).unwrap_or(0) as i32,
+            }),
         };
         let id = self.wnds.len();
         self.wnds.push(wnd);
@@ -297,14 +457,33 @@ impl Ui {
         }
     }
 
-    /// `Wnd::OnPaint` и `ImageWnd::OnPaint`. Текст окон — забота классов (`ui::hud`).
+    /// `Wnd::OnPaint` и `ImageWnd::OnPaint`, полоса `ProgressBarWnd`. Текст окон — забота классов
+    /// (`ui::hud`).
     fn on_paint(&self, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         let w = &self.wnds[id];
+        if let Some(p) = &w.progress {
+            self.paint_frame(w, original, clipped, out);
+            let tex_len = p.texture.as_ref().map_or(1.0, |t| {
+                let size = self.texture_size(t);
+                if p.horizontal() { size.0 } else { size.1 }
+            });
+            let (bar, uv) = p.bar(w.client(), tex_len);
+            match &p.texture {
+                Some(t) => self.imaged(original, clipped, &bar, self.resolve(w.color), Some(t.clone()), uv, out),
+                None => self.imaged(original, clipped, &bar, self.resolve(p.color), None, [0.0, 0.0, 1.0, 1.0], out),
+            }
+            return;
+        }
         if w.class == "ImageWnd" {
             let c = w.client();
             self.imaged(original, clipped, &c, self.resolve(w.color), w.image.clone(), [0.0, 0.0, 1.0, 1.0], out);
             return;
         }
+        self.paint_frame(w, original, clipped, out);
+    }
+
+    /// `Wnd::OnNcPaint`: фон окна.
+    fn paint_frame(&self, w: &Wnd, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         if w.style & WS_NOFRAME == 0 {
             // Выключенное окно — цвет схемы 3.
             let clr = if w.style & WS_DISABLE != 0 || w.style & WS_GRAYED != 0 { 3 } else { w.color };
@@ -344,6 +523,39 @@ impl Ui {
         if v.y + v.h < r.y + r.h {
             v1 = uv[3] - dv * (r.y + r.h - v.y - v.h);
         }
-        out.push(Sprite { texture, rect: v, uv: [u0, v0, u1, v1], color });
+        out.push(Sprite { texture, rect: v, uv: [u0, v0, u1, v1], color, quad: None });
     }
+
+    /// Размер текстуры, точек (`GetDims`).
+    pub fn texture_size(&self, path: &PathBuf) -> (f32, f32) {
+        if let Some(s) = self.texture_sizes.borrow().get(path) {
+            return *s;
+        }
+        let size = crate::formats::dds::load(path).map(|t| (t.width as f32, t.height as f32)).unwrap_or((1.0, 1.0));
+        self.texture_sizes.borrow_mut().insert(path.clone(), size);
+        size
+    }
+}
+
+/// Иконки интерфейса: `uiicons.xml` (`pathToUiIcons`) перечисляет файлы иконок; у файла карты
+/// (`loadType` `AT_LEVEL_START`) — только иконки текущей карты.
+fn load_icons(game: &Game, level: &str) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    let list = game.config_str("pathToUiIcons").unwrap_or("data\\if\\ico_hd\\uiicons.xml").to_string();
+    let Some(doc) = game_path(game, &list).and_then(|p| xml::load(&p).ok()) else { return out };
+    for item in doc.children_named("Item") {
+        if item.attr("loadType") == Some("AT_LEVEL_START") && !item.attr("level").is_some_and(|l| l.eq_ignore_ascii_case(level)) {
+            continue;
+        }
+        let Some(file) = item.attr("file").and_then(|f| game_path(game, f)) else { continue };
+        let Ok(icons) = xml::load(&file) else { continue };
+        for i in icons.children_named("Item") {
+            if let (Some(id), Some(f)) = (i.attr("id"), i.attr("file")) {
+                if let Some(p) = game_path(game, f) {
+                    out.insert(id.to_ascii_lowercase(), p);
+                }
+            }
+        }
+    }
+    out
 }

@@ -191,6 +191,11 @@ pub struct Car {
 }
 
 impl Car {
+    /// Полный бак (`MaxFuel` кабины).
+    pub fn max_fuel(&self) -> f32 {
+        self.engine.max_fuel
+    }
+
     pub fn body(&self) -> RigidBodyHandle {
         self.body
     }
