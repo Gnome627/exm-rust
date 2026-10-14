@@ -5,7 +5,7 @@
 //! класса, нужные дети переезжают под него.
 
 use super::{Rect, Sprite, Ui, WS_IS_VISIBLE};
-use crate::drive::{Drive, PlayerStatus};
+use crate::drive::{Drive, GunStatus, PlayerStatus};
 use crate::formats::xml;
 use crate::game::Game;
 use std::collections::HashMap;
@@ -28,6 +28,192 @@ const CHILDREN: [&str; 11] = [
     "IW_WND_SPEEDOMETER",
     "IW_WND_BOSS_INDICATOR",
 ];
+
+/// Заготовка строки оружия (`WeaponInfoWnd::Pattern`): окно строки и его дети, вынутые из списка;
+/// места детей — от левого верха окна строки.
+struct WeaponPattern {
+    base: usize,
+    ico: usize,
+    charge: usize,
+    ammo: usize,
+    bg: usize,
+    can_shot_bg: usize,
+    group: usize,
+}
+
+/// Строка оружия (`WeaponInfoWnd`): гнездо, группа и её окна.
+struct WeaponItem {
+    slot: String,
+    group: usize,
+    wnd: usize,
+    charge: usize,
+    ammo: usize,
+    can_shot_bg: usize,
+}
+
+/// Список оружия на экране езды (`WeaponInfoList`, вид `TYPE_IN_MAIN_INTERFACE`): по строке на
+/// орудие, строки по группам сверху вниз между украшениями сверху и снизу.
+struct WeaponList {
+    wnd: usize,
+    decor_top: usize,
+    decor_bottom: usize,
+    pattern: WeaponPattern,
+    items: Vec<WeaponItem>,
+    /// Орудия, под которые собраны строки (гнездо и прототип).
+    built: Option<Vec<(String, String)>>,
+    /// Полоса заряда: готово и перезарядка (иконка `ChargeBar`).
+    bar_ready: Option<PathBuf>,
+    bar_recharging: Option<PathBuf>,
+    /// Тип ресурса гнезда (`vehicleparttypes.xml`) и дерево типов — для группы по умолчанию.
+    part_resources: HashMap<String, String>,
+    resources: crate::generator::Resources,
+}
+
+/// Промежуток между группами (`m_bigSpace`), групп всего (`GetNumOfGroups`).
+const WEAPON_BIG_SPACE: f32 = 5.0;
+const WEAPON_GROUPS: usize = 5;
+
+impl WeaponList {
+    /// `GameDataSetup` и `WeaponInfoWnd::LoadPattern`: украшения, заготовка строки и её дети.
+    fn new(game: &Game, ui: &mut Ui, wnd: usize) -> Option<WeaponList> {
+        let decor_top = ui.find(wnd, "wndDecorTop")?;
+        let decor_bottom = ui.find(wnd, "wndDecorBottom")?;
+        let base = ui.find(wnd, "WeaponInfoWnd")?;
+        ui.detach(base);
+        let base_bounds = ui.wnds[base].bounds;
+        let mut take = |name: &str| -> Option<usize> {
+            let c = ui.find(wnd, name)?;
+            ui.detach(c);
+            ui.wnds[c].bounds.x -= base_bounds.x;
+            ui.wnds[c].bounds.y -= base_bounds.y;
+            Some(c)
+        };
+        let pattern = WeaponPattern { ico: take("wndIco")?, charge: take("wndCharge")?, ammo: take("wndAmmo")?, bg: take("wndBg")?, can_shot_bg: take("wndCanShotBg")?, group: take("wndGroup")?, base };
+        let mut part_resources = HashMap::new();
+        if let Ok(doc) = xml::load(&game.root.join("data/gamedata/vehicleparttypes.xml")) {
+            for p in doc.children_named("VehiclePart") {
+                if let (Some(part), Some(res)) = (p.attr("PartName"), p.attr("ResourceName")) {
+                    part_resources.insert(part.trim().to_string(), res.trim().to_string());
+                }
+            }
+        }
+        Some(WeaponList {
+            wnd,
+            decor_top,
+            decor_bottom,
+            pattern,
+            items: Vec::new(),
+            built: None,
+            bar_ready: ui.icon_at("ChargeBar", 0),
+            bar_recharging: ui.icon_at("ChargeBar", 1),
+            part_resources,
+            resources: crate::generator::Resources::load(&game.root),
+        })
+    }
+
+    /// Группа орудия по умолчанию (`GetDefaultWeaponGroupIdForWeapon`): по типу ресурса гнезда —
+    /// малые 1, большие 2, огромные 3, боковые 4, особые 5; орудие без подтипа — во вторую.
+    fn default_group(&self, slot: &str) -> Option<usize> {
+        let res = self.part_resources.get(slot)?;
+        let r = &self.resources;
+        if !r.kind_of(res, "GUN") {
+            return None;
+        }
+        let groups = ["SMALL_GUN", "BIG_GUN", "GIANT_GUN", "SIDE_GUN", "SPECIAL_WEAPON"];
+        Some(groups.iter().position(|g| r.kind_of(res, g)).unwrap_or(1))
+    }
+
+    /// `CreateItems`: строки по орудиям в порядке имён гнёзд (части машины лежат в словаре по
+    /// имени), каждая — поверх прежних; потом раскладка.
+    fn rebuild(&mut self, ui: &mut Ui, guns: &[GunStatus]) {
+        for item in self.items.drain(..) {
+            ui.detach(item.wnd);
+        }
+        let mut order: Vec<&GunStatus> = guns.iter().collect();
+        order.sort_by(|a, b| a.slot.as_bytes().cmp(b.slot.as_bytes()));
+        for g in order {
+            let Some(group) = self.default_group(&g.slot) else { continue };
+            // `SetupForGun` и `CreateChildren`: каждый ребёнок встаёт поверх прежних.
+            let p = &self.pattern;
+            let wnd = ui.clone_under(p.base, "WeaponInfoWnd", self.wnd);
+            let charge = ui.clone_under(p.charge, "ProgressBarWnd", wnd);
+            ui.clone_under(p.bg, "ImageWnd", wnd);
+            let can_shot_bg = ui.clone_under(p.can_shot_bg, "ImageWnd", wnd);
+            let ico = ui.clone_under(p.ico, "ImageWnd", wnd);
+            let ammo = ui.clone_under(p.ammo, "Wnd", wnd);
+            let label = ui.clone_under(p.group, "Wnd", wnd);
+            ui.wnds[ico].image = ui.icon_at(&g.prototype, 1);
+            ui.wnds[label].caption = (group + 1).to_string();
+            if !g.with_charging {
+                if let Some(bar) = ui.wnds[charge].progress.as_mut() {
+                    bar.set_max(100.0);
+                    bar.set_cur(100.0);
+                    bar.texture = self.bar_ready.clone();
+                }
+            }
+            self.items.push(WeaponItem { slot: g.slot.clone(), group, wnd, charge, ammo, can_shot_bg });
+        }
+        self.layout(ui);
+    }
+
+    /// `RecalcLayotInMainInterface`: строки группы — вплотную от низа верхнего украшения, группы —
+    /// через промежуток; нижнее украшение — сразу за последней, список вытягивается до него.
+    fn layout(&self, ui: &mut Ui) {
+        if self.items.is_empty() {
+            ui.wnds[self.wnd].bounds.h = 0.0;
+            return;
+        }
+        let base = ui.wnds[self.pattern.base].bounds;
+        let top = ui.wnds[self.decor_top].bounds;
+        let mut y = top.y + top.h;
+        for group in 0..WEAPON_GROUPS {
+            let items: Vec<&WeaponItem> = self.items.iter().filter(|i| i.group == group).collect();
+            for (i, item) in items.iter().enumerate() {
+                let b = &mut ui.wnds[item.wnd].bounds;
+                b.x = base.x;
+                b.y = i as f32 * base.h + y;
+            }
+            if !items.is_empty() {
+                y += items.len() as f32 * base.h + WEAPON_BIG_SPACE;
+            }
+        }
+        let bottom_h = ui.wnds[self.decor_bottom].bounds.h;
+        let h = y - WEAPON_BIG_SPACE + bottom_h;
+        ui.wnds[self.wnd].bounds.h = h;
+        ui.wnds[self.decor_bottom].bounds.y = h - bottom_h;
+    }
+
+    /// Кадр: строки пересобираются, если сменились орудия (`UpdateOnVehiclePartChanged`); у каждой —
+    /// заряд, запас и подсветка «можно стрелять» (`WeaponInfoWnd::UpdateOnNewFrame`).
+    fn update(&mut self, ui: &mut Ui, guns: &[GunStatus]) {
+        let key: Vec<(String, String)> = guns.iter().map(|g| (g.slot.clone(), g.prototype.clone())).collect();
+        if self.built.as_ref() != Some(&key) {
+            self.rebuild(ui, guns);
+            self.built = Some(key);
+        }
+        for item in &self.items {
+            let Some(g) = guns.iter().find(|g| g.slot == item.slot) else { continue };
+            // `UpdateCharge`: готово — обойма, иначе — ход перезарядки.
+            if let Some(bar) = ui.wnds[item.charge].progress.as_mut() {
+                if g.ready {
+                    bar.set_max(g.charge_size as f32);
+                    bar.set_cur(g.shells as f32);
+                    bar.texture = self.bar_ready.clone();
+                } else {
+                    bar.set_max(g.recharging_time);
+                    bar.set_cur(g.recharging);
+                    bar.texture = self.bar_recharging.clone();
+                }
+            }
+            // `UpdateAmmo`: запас и обойма — только у перезаряжаемых с ограниченным запасом.
+            ui.wnds[item.ammo].caption = match (g.with_charging, g.pool) {
+                (true, Some(pool)) => (pool + g.shells).to_string(),
+                _ => String::new(),
+            };
+            ui.show(item.can_shot_bg, g.can_fire);
+        }
+    }
+}
 
 /// Индикатор урона по краям экрана (`IgrokaMochatWnd`): края слева, сверху, справа, снизу —
 /// картинки и места взяты у детей-заготовок, сами дети убраны.
@@ -549,6 +735,7 @@ pub struct Hud {
     basket: Option<usize>,
     speedometer: Option<Speedometer>,
     cursor: Option<Cursor>,
+    weapons: Option<WeaponList>,
     borders: Option<Borders>,
     /// Следующий ещё не показанный удар по игроку.
     hits_seen: u64,
@@ -613,10 +800,17 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
         hud.setup_damage_info();
         hud.setup_speedometer();
         // `MainCursorWnd::GameDataSetup`: иконка секторов кольца.
+        hud.weapons = hud.windows.get("IW_WND_WEAPON_INFO_LIST").and_then(|&w| {
+            let list = WeaponList::new(game, &mut hud.ui, w);
+            if list.is_none() {
+                println!("интерфейс: в списке оружия нет заготовок");
+            }
+            list
+        });
         hud.cursor = hud.windows.get("IW_WND_CURSOR_MAIN").map(|&wnd| Cursor { wnd, texture: hud.ui.icon("CursorCapture"), sectors: Vec::new() });
         hud
     }
@@ -681,6 +875,9 @@ impl Hud {
         }
         if let Some(c) = self.cursor.as_mut() {
             c.update(drive.capturing(), game.death.lock_timeout);
+        }
+        if let Some(w) = self.weapons.as_mut() {
+            w.update(&mut self.ui, &drive.player_guns());
         }
         // Индикатор урона живёт по часам прогона: в них отмечены удары.
         if let Some(b) = self.borders.as_mut() {

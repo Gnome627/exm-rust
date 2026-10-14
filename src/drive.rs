@@ -966,6 +966,22 @@ pub struct Outfit {
 }
 
 /// Езда и бой на карте: физический мир, игрок, чужие машины, турели и камера следования.
+/// Орудие игрока для интерфейса (`WeaponInfoWnd`): гнездо, прототип, может ли стрелять
+/// (`CanFire`), готово ли (`IsGunReady`: без перезарядки или она не идёт), обойма и сколько в ней,
+/// время перезарядки и сколько её прошло, нужна ли перезарядка, запас (если ограничен).
+pub struct GunStatus {
+    pub slot: String,
+    pub prototype: String,
+    pub can_fire: bool,
+    pub ready: bool,
+    pub charge_size: u32,
+    pub shells: u32,
+    pub recharging_time: f32,
+    pub recharging: f32,
+    pub with_charging: bool,
+    pub pool: Option<u32>,
+}
+
 /// Удар по машине игрока для интерфейса (сообщение 66561 из `Vehicle::InflictDamage`): где
 /// середина обидчика (`None` — обидчика нет, номер −1), вид урона, сколько снято здоровья; номер
 /// удара по счёту и когда он был (мс от начала прогона). Удары держатся секунду.
@@ -2841,6 +2857,31 @@ impl Drive {
     }
 
     /// Машина игрока для интерфейса.
+    /// Орудия игрока, что стоят на машине.
+    pub fn player_guns(&self) -> Vec<GunStatus> {
+        let u = &self.player;
+        u.guns
+            .iter()
+            .filter(|g| u.parts[g.base].attached())
+            .map(|g| {
+                let p = &u.parts[g.base];
+                let durable = p.max_durability <= 0.0 || p.durability > 0.0;
+                GunStatus {
+                    slot: g.spec.slot.clone(),
+                    prototype: g.spec.prototype.clone(),
+                    can_fire: g.can_fire(durable),
+                    ready: !g.spec.with_charging || g.charging.is_none(),
+                    charge_size: g.spec.charge_size,
+                    shells: g.shells,
+                    recharging_time: g.spec.recharging_time,
+                    recharging: g.charging.unwrap_or(0.0),
+                    with_charging: g.spec.with_charging,
+                    pool: g.pool,
+                }
+            })
+            .collect()
+    }
+
     /// Где камера и куда смотрит по рыску (градусы, 0 — север, по часовой).
     pub fn camera_view(&self) -> (Vec3, f32) {
         (self.camera_pos, self.orbit_yaw)

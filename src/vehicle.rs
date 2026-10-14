@@ -84,6 +84,9 @@ pub struct Shell {
 /// Орудие: основание поворачивается вокруг вертикали своего гнезда, ствол — отдельная модель
 /// `<модель>Gun` в точке `LP_GUN` основания — качается вверх-вниз.
 pub struct GunSpec {
+    /// Гнездо (`CABIN_SMALL_GUN`…) и прототип орудия.
+    pub slot: String,
+    pub prototype: String,
     /// Номера основания и ствола в `parts`.
     pub base: usize,
     pub barrel: usize,
@@ -489,6 +492,8 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             },
         };
         spec.guns.push(GunSpec {
+            slot: slot.to_string(),
+            prototype: proto.to_string(),
             base: index,
             barrel: spec.parts.len(),
             mount: local,

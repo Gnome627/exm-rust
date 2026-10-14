@@ -230,7 +230,8 @@ fn bounds(text: &str) -> Rect {
 pub struct Ui {
     pub wnds: Vec<Wnd>,
     /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
-    pub icons: HashMap<String, PathBuf>,
+    /// Иконки по имени: `file` и `file1`.
+    pub icons: HashMap<String, [Option<PathBuf>; 2]>,
     /// Шрифты (`fonts.xml`) и строки по `id` (`UiStrings.xml` и строки карты).
     pub fonts: Vec<text::Font>,
     pub strings: HashMap<String, String>,
@@ -351,7 +352,23 @@ impl Ui {
 
     /// Иконка по имени.
     pub fn icon(&self, name: &str) -> Option<PathBuf> {
-        self.icons.get(&name.to_ascii_lowercase()).cloned()
+        self.icon_at(name, 0)
+    }
+
+    /// Иконка по имени и номеру файла (`GetIcoByName(name, mode)`): 0 — `file`, 1 — `file1`.
+    pub fn icon_at(&self, name: &str, mode: usize) -> Option<PathBuf> {
+        self.icons.get(&name.to_ascii_lowercase()).and_then(|i| i.get(mode).cloned().flatten())
+    }
+
+    /// Новое окно класса `class` по образцу (`CreateChildFromPattern`): свойства образца, без
+    /// детей; встаёт в начало детей `parent` — поверх остальных.
+    pub fn clone_under(&mut self, pattern: usize, class: &str, parent: usize) -> usize {
+        let mut w = self.wnds[pattern].clone();
+        w.class = class.to_string();
+        w.children = Vec::new();
+        let id = self.add(w, parent);
+        self.move_first(parent, id);
+        id
     }
 
     /// Новое окно в конце детей `parent` (`AddChild`).
@@ -685,7 +702,7 @@ fn load_strings(game: &Game, level: &str) -> HashMap<String, String> {
 
 /// Иконки интерфейса: `uiicons.xml` (`pathToUiIcons`) перечисляет файлы иконок; у файла карты
 /// (`loadType` `AT_LEVEL_START`) — только иконки текущей карты.
-fn load_icons(game: &Game, level: &str) -> HashMap<String, PathBuf> {
+fn load_icons(game: &Game, level: &str) -> HashMap<String, [Option<PathBuf>; 2]> {
     let mut out = HashMap::new();
     let list = game.config_str("pathToUiIcons").unwrap_or("data\\if\\ico_hd\\uiicons.xml").to_string();
     let Some(doc) = game_path(game, &list).and_then(|p| xml::load(&p).ok()) else { return out };
@@ -696,10 +713,9 @@ fn load_icons(game: &Game, level: &str) -> HashMap<String, PathBuf> {
         let Some(file) = item.attr("file").and_then(|f| game_path(game, f)) else { continue };
         let Ok(icons) = xml::load(&file) else { continue };
         for i in icons.children_named("Item") {
-            if let (Some(id), Some(f)) = (i.attr("id"), i.attr("file")) {
-                if let Some(p) = game_path(game, f) {
-                    out.insert(id.to_ascii_lowercase(), p);
-                }
+            if let Some(id) = i.attr("id") {
+                let file = |a: &str| i.attr(a).filter(|f| !f.trim().is_empty()).and_then(|f| game_path(game, f));
+                out.insert(id.to_ascii_lowercase(), [file("file"), file("file1")]);
             }
         }
     }
