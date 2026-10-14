@@ -525,11 +525,20 @@ impl Physics {
         let s = spec.mass_size;
         let inertia = Vector3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (mass / 12.0);
         let o = spec.mass_offset;
+        if std::env::var_os("EXM_DEBUG_CAR").is_some() {
+            eprintln!("{}: масса {} центр масс {:?} ящик {:?}", spec.prototype, spec.mass, o, s);
+            for w in &spec.wheels {
+                eprintln!("  колесо {:?} радиус {} руль {:?}", w.mount.w_axis.truncate(), w.radius, w.steering);
+            }
+            for h in &spec.hull {
+                eprintln!("  корпус {:?}", h);
+            }
+        }
         let position = iso(pos, rot);
         let body = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .position(position)
-                .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y + 0.6, o.z), mass, inertia))
+                .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y, o.z), mass, inertia))
                 .linear_damping(0.05)
                 .angular_damping(0.6)
                 .ccd_enabled(true)
@@ -999,5 +1008,15 @@ impl Physics {
 
     pub fn wheels_on_ground(&self, car: &Car) -> usize {
         car.controller.wheels().iter().filter(|w| w.raycast_info().is_in_contact).count()
+    }
+
+    /// Для отладки: касание, длина подвески и сила пружины каждого колеса.
+    pub fn wheel_debug(&self, car: &Car) -> String {
+        car.controller
+            .wheels()
+            .iter()
+            .map(|w| format!("{}{:.2}/{:.0}", if w.raycast_info().is_in_contact { "+" } else { "-" }, w.raycast_info().suspension_length, w.wheel_suspension_force))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }

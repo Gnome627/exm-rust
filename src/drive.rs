@@ -14,7 +14,7 @@ use crate::physics;
 use crate::script::Script;
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
@@ -163,6 +163,18 @@ impl Gun {
         self.barrel(owner).transform_vector3(self.spec.muzzles[self.muzzle].1).normalize_or(Vec3::Z)
     }
 
+    /// Направление отдачи (`Gun::DoRecoil`). Оригинал берёт не направление выстрела, а ось
+    /// поворота кватерниона дула (`ToAxisAngle`): у орудия, повёрнутого по курсу, она почти
+    /// вертикальна, и отдача давит вниз, а не назад. Повторено как есть — от этого зависит, как
+    /// стрельба качает машину.
+    fn recoil_axis(&self, owner: Mat4) -> Vec3 {
+        let barrel = Quat::from_mat4(&self.barrel(owner)).normalize();
+        let muzzle = Quat::from_rotation_arc(Vec3::Z, self.spec.muzzles[self.muzzle].1.normalize_or(Vec3::Z));
+        let q = quat_from_matrix(Mat3::from_quat(barrel * muzzle));
+        let axis = Vec3::new(q[0], q[1], q[2]);
+        if axis.length_squared() <= 0.0 { Vec3::X } else { axis.normalize() }
+    }
+
     /// Течение времени: темп и перезарядка (`Gun::Update`).
     fn step(&mut self) {
         self.since_shot += physics::STEP;
@@ -205,6 +217,35 @@ impl Gun {
         self.muzzle = (self.muzzle + 1) % self.spec.muzzles.len();
         Some(shot)
     }
+}
+
+/// Кватернион (x, y, z, w) из матрицы поворота так, как его считает `Quaternion::FromMatrix`
+/// оригинала: знак результата зависит от ветки, и от него — направление отдачи.
+fn quat_from_matrix(m: Mat3) -> [f32; 4] {
+    // Элемент `_rc` оригинала: строка r — r-я ось базиса.
+    let e = |r: usize, c: usize| m.col(r)[c];
+    let trace = e(0, 0) + e(1, 1) + e(2, 2);
+    let mut q = [0.0f32; 4];
+    if trace <= 0.0 {
+        let mut i = if e(1, 1) > e(0, 0) { 1 } else { 0 };
+        if e(2, 2) > e(i, i) {
+            i = 2;
+        }
+        let next = [1, 2, 0];
+        let (j, k) = (next[i], next[next[i]]);
+        let s = (e(i, i) - (e(k, k) + e(j, j)) + 1.0).sqrt();
+        q[i] = s * 0.5;
+        q[3] = (e(j, k) - e(k, j)) * (0.5 / s);
+        q[j] = (e(j, i) + e(i, j)) * (0.5 / s);
+        q[k] = (e(k, i) + e(i, k)) * (0.5 / s);
+    } else {
+        let s = (trace + 1.0).sqrt();
+        q[3] = s * 0.5;
+        q[0] = (e(1, 2) - e(2, 1)) * (0.5 / s);
+        q[1] = (e(2, 0) - e(0, 2)) * (0.5 / s);
+        q[2] = (e(0, 1) - e(1, 0)) * (0.5 / s);
+    }
+    q
 }
 
 /// Куда смотреть миномёту, чтобы мина со скоростью `speed` упала в `to`
@@ -282,6 +323,8 @@ impl Piece {
 
 /// Машина в мире: тело, модели, орудия, здоровье. Игрок и чужие машины устроены одинаково.
 pub struct Unit {
+    /// Прототип машины.
+    pub prototype: String,
     pub car: physics::Car,
     parts: Vec<Piece>,
     wheels: Vec<Piece>,
@@ -364,6 +407,7 @@ impl Unit {
             since_blow: 0.0,
             blown: 0,
             gone: false,
+            prototype: spec.prototype.clone(),
             pilot: Pilot::default(),
             size: spec.size(),
             blast: spec.blast,
@@ -1293,6 +1337,7 @@ impl Drive {
             if !(trigger && gun.can_fire(durable)) {
                 continue;
             }
+            let recoil_axis = gun.recoil_axis(owner);
             let Some((from, dir)) = gun.fire(owner) else { continue };
             gun.volley = gun.volley.saturating_sub(1);
             gun.tracer += 1;
@@ -1308,9 +1353,9 @@ impl Drive {
                 Who::Turret(_) => self.enemy_shots += 1,
                 _ => {}
             }
-            // Отдача (`Gun::DoRecoil`): сила против выстрела и чуть вниз, в месте орудия.
+            // Отдача (`Gun::DoRecoil`): сила против оси дула и чуть вниз, в месте орудия.
             if let (true, Some(body)) = (spec.recoil > 0.0, self.unit(who).map(|u| u.car.body())) {
-                let force = -dir * spec.recoil - Vec3::Y * spec.recoil * 0.3;
+                let force = -recoil_axis * spec.recoil - Vec3::Y * spec.recoil * 0.3;
                 self.physics.force_car_at(body, force, spec.mount.w_axis.truncate());
             }
             let owner_velocity = self.unit(who).map_or(Vec3::ZERO, |u| self.physics.car_velocity(&u.car));

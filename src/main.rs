@@ -276,13 +276,18 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 drive.start_scripts(game, level);
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
+                // EXM_LOG_STEPS — печатать чаще (по умолчанию раз в секунду).
+                let every = std::env::var("EXM_LOG_STEPS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60).max(1);
                 for i in 0..=steps {
-                    if i % 60 == 0 {
-                        let p = drive.physics.car_transform(&drive.player.car).w_axis;
+                    if i % every == 0 {
+                        let place = drive.physics.car_transform(&drive.player.car);
+                        let p = place.w_axis;
+                        let (fwd, right) = (place.z_axis.truncate(), place.x_axis.truncate());
+                        let angles = (fwd.x.atan2(fwd.z).to_degrees(), fwd.y.asin().to_degrees(), right.y.asin().to_degrees());
                         // Высота опоры под машиной: рельеф, дорога или настил моста.
                         let support = drive.physics.ray_distance(&drive.player.car, p.truncate() + Vec3::Y * 3.0, -Vec3::Y, 50.0).map(|d| p.y + 3.0 - d);
                         println!(
-                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}  передача {} обороты {:.0} топливо {:.1}",
+                            "t={:>4.1} с  x={:.1} y={:.2} z={:.1} (опора {:.2})  скорость {:.1} км/ч  колёс на земле {}  передача {} обороты {:.0} топливо {:.1}  курс {:.0} тангаж {:.1} крен {:.1}",
                             i as f32 * physics::STEP,
                             p.x,
                             p.y,
@@ -292,8 +297,14 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                             drive.physics.wheels_on_ground(&drive.player.car),
                             drive.player.car.gear + 1,
                             drive.player.car.rpm,
-                            drive.player.car.fuel
+                            drive.player.car.fuel,
+                            angles.0,
+                            angles.1,
+                            angles.2
                         );
+                        if std::env::var_os("EXM_DEBUG_CAR").is_some() {
+                            println!("      колёса {}", drive.physics.wheel_debug(&drive.player.car));
+                        }
                     }
                     if args.brake.is_some_and(|t| i as f32 * physics::STEP >= t) {
                         input.throttle = -args.throttle;
@@ -315,6 +326,22 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.sync(game, level, &mut renderer);
                 }
                 println!("сбито объектов: {}", drive.physics.broken_count());
+                if std::env::var_os("EXM_DEBUG_CAR").is_some() {
+                    for u in &drive.others {
+                        let place = drive.physics.car_transform(&u.car);
+                        let (fwd, right) = (place.z_axis.truncate(), place.x_axis.truncate());
+                        println!(
+                            "  чужая {} у {:.0} {:.0}: тангаж {:.1} крен {:.1}, колёс на земле {}, скорость {:.1} км/ч",
+                            u.prototype,
+                            place.w_axis.x,
+                            place.w_axis.z,
+                            fwd.y.asin().to_degrees(),
+                            right.y.asin().to_degrees(),
+                            drive.physics.wheels_on_ground(&u.car),
+                            drive.physics.car_speed(&u.car) * 3.6
+                        );
+                    }
+                }
                 println!(
                     "здоровье игрока {:.0} из {:.0}, прочность {:.1}; по нему стреляли {} раз, попали {}; от ударов потеряно {:.0}, от воды {:.0}",
                     drive.player.health,
