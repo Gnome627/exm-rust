@@ -13,11 +13,11 @@ use std::path::Path;
 #[derive(Default)]
 pub struct Pilot {
     /// Разворот назад: 0 — ещё не решено, 1 — не нужен, 2 — разгон задом, 3 — торможение.
-    turning_back: u8,
+    pub turning_back: u8,
     previous_force: Vec3,
     stuck_timer: f32,
     stuck_pos: Vec3,
-    was_stuck: bool,
+    pub was_stuck: bool,
 }
 
 /// Угол от носа машины на точку, справа — плюс (`Vehicle::_GetAngleTo`).

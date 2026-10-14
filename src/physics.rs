@@ -407,6 +407,16 @@ impl Physics {
         Some((distance, hit))
     }
 
+    /// Луч прицела ИИ (`ai::TraceLine` с исключениями): как `bullet_ray`, но мимо всех тел `except`.
+    pub fn sight_ray(&self, except: &[RigidBodyHandle], own: &[usize], from: Vec3, dir: Vec3, max: f32) -> Option<(f32, Hit)> {
+        let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        let pass = |handle: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| except.contains(&b)) && !self.solid_colliders.get(&handle).is_some_and(|p| own.contains(p));
+        let filter = QueryFilter::default().predicate(&pass);
+        let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter)?;
+        let hit = if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) { Hit::Car(collider) } else { Hit::World };
+        Some((distance, hit))
+    }
+
     /// Убрать из мира ломаемый объект, уничтоженный выстрелом.
     pub fn remove_breakable(&mut self, placement: usize) {
         let Some(b) = self.breakables.iter_mut().find(|b| b.placement == placement && !b.removed) else { return };

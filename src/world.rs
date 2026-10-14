@@ -86,12 +86,14 @@ pub struct World {
     pub formation: Vec<glam::Vec2>,
     /// Ячейка карты проходимости, м (`PASSMAPCELLSIZE`).
     pub pass_cell: f32,
+    /// Отношения группировок (`relationship.xml`).
+    pub relations: crate::game::Relations,
 }
 
 impl World {
     /// Реестр из `dynamicscene.xml` карты.
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
-        let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, ..Default::default() };
+        let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: game.relations().clone(), ..Default::default() };
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
         w.formation = game
             .prototype("caravanFormation")
@@ -198,6 +200,14 @@ impl World {
         }
         if let Some(p) = self.get_mut(parent) {
             p.children.push(child);
+        }
+    }
+
+    /// `a` враждует с `b` (`Obj::bIsEnemyWith`): оба живы и `a` считает `b` врагом.
+    pub fn enemies(&self, a: i32, b: i32) -> bool {
+        match (self.get(a), self.get(b)) {
+            (Some(x), Some(y)) => x.alive && y.alive && self.relations.tolerance(x.belong, y.belong) <= crate::game::ENEMY,
+            _ => false,
         }
     }
 

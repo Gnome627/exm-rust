@@ -227,6 +227,21 @@ impl Ai {
         self.commands.push(Message { num, params, remove_after: false });
     }
 
+    /// Срочная команда движка (`InsCommand`): встаёт перед текущей и снимается, когда исполнена;
+    /// та же команда подряд второй раз не вставляется.
+    pub fn ins_command(&mut self, num: usize, params: Vec<Param>) {
+        let command = Message { num, params, remove_after: true };
+        self.command_processed = false;
+        match self.commands.get(self.cur_command) {
+            Some(c) if c.num == command.num && c.params == command.params && c.remove_after => {}
+            Some(_) => self.commands.insert(self.cur_command, command),
+            None => {
+                self.commands.push(command);
+                self.cur_command = self.commands.len() - 1;
+            }
+        }
+    }
+
     /// Параметр текущей команды (`AIGetCmdParam1` и далее).
     pub fn cmd_param(&self, n: usize) -> Param {
         self.commands.get(self.cur_command).and_then(|c| c.params.get(n)).copied().unwrap_or_default()

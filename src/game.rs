@@ -159,14 +159,12 @@ impl Game {
 
     /// Отношение группировки `a` к группировке `b` (`Relationship::CheckTolerance` оригинала).
     pub fn tolerance(&self, a: i32, b: i32) -> u8 {
-        let r = &self.relations;
-        if a == b {
-            return OWN;
-        }
-        if a < r.min || a > r.max || b < r.min || b > r.max {
-            return r.default;
-        }
-        r.table.get(&(a, b)).copied().unwrap_or(r.default)
+        self.relations.tolerance(a, b)
+    }
+
+    /// Таблица отношений группировок (её копию держит реестр объектов для скриптов и ИИ).
+    pub fn relations(&self) -> &Relations {
+        &self.relations
     }
 
     /// Число из `config.cfg`; `default` — значение, зашитое в оригинал.
@@ -202,7 +200,8 @@ pub const OWN: u8 = 4;
 
 /// Таблица отношений из `relationship.xml`: кто кому враг. Пара без записи — по умолчанию
 /// (`DefaultTolerance`, в игре это «враг»).
-struct Relations {
+#[derive(Clone, Default)]
+pub struct Relations {
     min: i32,
     max: i32,
     default: u8,
@@ -210,6 +209,17 @@ struct Relations {
 }
 
 impl Relations {
+    /// Отношение группировки `a` к группировке `b` (`Relationship::CheckTolerance` оригинала).
+    pub fn tolerance(&self, a: i32, b: i32) -> u8 {
+        if a == b {
+            return OWN;
+        }
+        if a < self.min || a > self.max || b < self.min || b > self.max {
+            return self.default;
+        }
+        self.table.get(&(a, b)).copied().unwrap_or(self.default)
+    }
+
     fn load(path: &Path) -> Self {
         let name = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
             "enemy" => Some(ENEMY),

@@ -11,6 +11,7 @@
 //! выводится через cp1251.
 
 use crate::ai::{self, Actions, Ai, Matrix, Param};
+use crate::combat;
 use crate::formats::xml;
 use crate::world::{Command, Entity, Kind, World};
 use anyhow::Result;
@@ -90,12 +91,58 @@ pub struct Shared {
     /// Команды машин: строй, путь и отсчёт до следующего шага их ИИ (раз в 0,3 с).
     pub teams: HashMap<i32, TeamState>,
     pub passmap: Option<crate::squad::PassMap>,
+    /// Бой ИИ (`combat.rs`): прототипы тактик и ролей, числа боя, роли машин, что известно о
+    /// машинах для боя, события «заметил врага» и «по мне стреляют», `rand()` оригинала.
+    pub tactics: combat::Tactics,
+    pub combat: combat::Props,
+    pub roles: HashMap<i32, combat::Role>,
+    pub fighters: HashMap<i32, combat::Fighter>,
+    pub notices: Vec<Notice>,
+    pub rand: combat::Rand,
+}
+
+/// Событие боя для команды машины.
+#[derive(Clone, Copy, Debug)]
+pub enum Notice {
+    /// Машина команды заметила врага (`GE_NOTICE_ENEMY`).
+    Seen { team: i32, enemy: i32 },
+    /// По машине команды попали (`GE_UNDER_ATTACK`).
+    Hit { team: i32, attacker: i32 },
 }
 
 pub struct TeamState {
     pub formation: crate::squad::Formation,
     pub path: Option<(Vec<glam::Vec2>, bool)>,
     pub timer: f32,
+    /// Тактика боя (номер в `Tactics::tactics`), названная скриптом тактика
+    /// (`TeamTacticPrototype`), можно ли её назначать (`TeamTacticShouldBeAssigned`).
+    pub tactic: Option<usize>,
+    pub tactic_name: String,
+    pub assign_tactic: bool,
+    /// Пересмотреть бой на ближайшем шаге (`m_needAdjustBehaviour`); догнать цели (`m_bMustMoveToTarget`).
+    pub need_adjust: bool,
+    pub must_move: bool,
+    /// Силы ухода с линии огня своих по машинам (`m_steeringForceMap`).
+    pub steering: HashMap<i32, Vec3>,
+    /// Команда уже вступала в бой (для лога).
+    pub fought: bool,
+}
+
+impl TeamState {
+    pub fn new(polyline: Vec<glam::Vec2>) -> Self {
+        TeamState {
+            formation: crate::squad::Formation::new(polyline),
+            path: None,
+            timer: 0.0,
+            tactic: None,
+            tactic_name: String::new(),
+            assign_tactic: true,
+            need_adjust: true,
+            must_move: false,
+            steering: HashMap::new(),
+            fought: false,
+        }
+    }
 }
 
 /// Шаг ИИ команды — раз в столько секунд (`TIMEOUT_FOR_ADJUSTING_VEHICLES`).
@@ -108,6 +155,17 @@ impl Shared {
     pub fn team_vehicles(&self, team: i32) -> Vec<i32> {
         let Some(t) = self.world.get(team) else { return Vec::new() };
         t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_))))).collect()
+    }
+
+    /// Команда машины: родитель, если он команда.
+    pub fn team_of(&self, vehicle: i32) -> Option<i32> {
+        self.world.get(vehicle)?.parent.filter(|&p| self.world.get(p).is_some_and(|e| is_team(&e.class)))
+    }
+
+    /// Состояние команды, заведённое при первой надобности.
+    pub fn team_state(&mut self, team: i32) -> &mut TeamState {
+        let polyline = self.world.formation.clone();
+        self.teams.entry(team).or_insert_with(|| TeamState::new(polyline))
     }
 }
 
@@ -251,6 +309,11 @@ fn load_matrix(lua: &Lua, file: &str) -> Option<usize> {
 }
 
 /// ИИ объекта по матрице его прототипа (`DecisionMatrix`), если она есть.
+/// Класс команды: `Team` и его наследники (`CaravanTeam`, `VagabondTeam`, `InfectionTeam`).
+pub fn is_team(class: &str) -> bool {
+    class.ends_with("Team")
+}
+
 fn attach_ai(lua: &Lua, id: i32) {
     let file = {
         let sh = shared(lua);
@@ -271,6 +334,7 @@ fn attach_ai(lua: &Lua, id: i32) {
 struct WorldActions<'a> {
     sh: &'a mut Shared,
     id: i32,
+    matrices: &'a [Matrix],
 }
 
 impl WorldActions<'_> {
@@ -279,10 +343,7 @@ impl WorldActions<'_> {
         let id = self.id;
         let vehicles = self.sh.team_vehicles(id);
         let sh = &mut *self.sh;
-        if !sh.teams.contains_key(&id) {
-            let formation = crate::squad::Formation::new(sh.world.formation.clone());
-            sh.teams.insert(id, TeamState { formation, path: None, timer: 0.0 });
-        }
+        sh.team_state(id);
         let first = vehicles.first().and_then(|&v| sh.world.get(v)).map(|e| (e.pos, e.rot));
         match name {
             "TeamAIGetCurPos" => Param::Vec(first.map_or(Vec3::ZERO, |f| f.0)),
@@ -290,8 +351,37 @@ impl WorldActions<'_> {
                 let d = first.map_or(Vec3::Z, |f| f.1 * Vec3::Z);
                 Param::Float(d.z.atan2(d.x))
             }
-            // Движение отменяет тактику боя (её ещё нет) и ничего не ждёт.
-            "TeamAIOnMove" | "TeamAIOnDefend" | "TeamAIOnMoveFinished" => Param::Id(0),
+            // Движение отменяет тактику боя.
+            "TeamAIOnMove" => {
+                if sh.teams.get(&id).is_some_and(|t| t.tactic.is_some()) {
+                    combat::set_tactic(sh, id, None);
+                    for v in &vehicles {
+                        combat::set_attacking(sh, *v, false);
+                    }
+                }
+                Param::Id(0)
+            }
+            "TeamAIOnDefend" => {
+                let team = sh.team_state(id);
+                if team.tactic.is_some() {
+                    team.need_adjust = true;
+                }
+                Param::Id(0)
+            }
+            "TeamAIOnMoveFinished" | "TeamAIOnIdle" | "TeamAIOnAttack" | "TeamAIOnEnemyDestroyed" => Param::Id(0),
+            "TeamAIOnStartDefend" => {
+                sh.world.events.push(("GE_ENEMY_DESTROYED".into(), id));
+                Param::Id(1)
+            }
+            // Бой (`team.cpp`): движение бросается, роли раздаются заново.
+            "TeamAIOnStartAttack" => {
+                let team = sh.team_state(id);
+                team.formation.set_path(None);
+                team.path = None;
+                combat::adjust_behaviour(sh, self.matrices, id, ai);
+                Param::Id(1)
+            }
+            "TeamAIOnAttackOrder" => combat::attack_order(sh, id),
             // Поиск пути от средней машины строя к цели (`TeamAIOnStartSearch`).
             "TeamAIOnStartSearch" => {
                 if vehicles.is_empty() {
@@ -364,6 +454,10 @@ impl Actions for WorldActions<'_> {
             n if n.starts_with("AIGetState2Param") => ai.state_param(n[16..].parse::<usize>().unwrap_or(1).saturating_sub(1)),
             n if n.starts_with("AIGetState1Param") => ai.sub_state_param(n[16..].parse::<usize>().unwrap_or(1).saturating_sub(1)),
             n if n.starts_with("TeamAI") => self.team_action(n, ai),
+            // ИИ машины (`vehiclemain.lua`): в оригинале все четыре функции пустые — машина вне
+            // команды сама ничего не делает.
+            "VehicleAIOnDefend" | "VehicleAIOnMove" | "VehicleAIOnAttack" | "VehicleAIOnDead" => Param::Id(0),
+            "AIGetCurPos" => Param::Vec(self.sh.world.get(self.id).map_or(Vec3::ZERO, |e| e.pos)),
             _ => {
                 let _ = self.id;
                 *self.sh.report.missing_methods.entry(format!("ИИ:{name}")).or_default() += 1;
@@ -471,7 +565,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 moving: false,
             });
             sh.world.created.push(id);
-            let team = sh.world.get(id).is_some_and(|e| e.class == "Team");
+            let team = sh.world.get(id).is_some_and(|e| is_team(&e.class));
             drop(sh);
             if team {
                 attach_ai(lua, id);
@@ -676,6 +770,34 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         })
                     })
                 }
+                // Свойства команды (`Team::SetPropertyById`): тактика боя и можно ли её назначать.
+                "SetProperty" if is_team(&class) => f!(move |lua, (_, name, value): (Value, mlua::String, Value)| {
+                    let name = text(&name.as_bytes());
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    match name.as_str() {
+                        "TeamTacticPrototype" => {
+                            sh.team_state(id).tactic_name = match &value {
+                                Value::String(v) => text(&v.as_bytes()),
+                                _ => String::new(),
+                            }
+                        }
+                        "TeamTacticShouldBeAssigned" => sh.team_state(id).assign_tactic = truthy(&value),
+                        _ => *sh.report.missing_methods.entry(format!("Team:SetProperty({name})")).or_default() += 1,
+                    }
+                    Ok(())
+                }),
+                "_AdjustBehaviour" if is_team(&class) => f!(move |lua, _: Value| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let sh = &mut *sh;
+                    let matrices = std::mem::take(&mut sh.matrices);
+                    if let Some(a) = sh.ais.get(&id).cloned() {
+                        combat::adjust_behaviour(sh, &matrices, id, &a);
+                    }
+                    sh.matrices = matrices;
+                    Ok(())
+                }),
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
         }
@@ -691,6 +813,17 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             Ok(())
         }),
         (Handle::Global(g), _) => missing(lua, g, key),
+    }
+}
+
+/// Значение Lua как флаг `AIParam::GetAsID() != 0`.
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Boolean(b) => *b,
+        Value::Integer(i) => *i != 0,
+        Value::Number(n) => *n != 0.0,
+        Value::String(s) => !matches!(text(&s.as_bytes()).trim(), "" | "0" | "false"),
+        _ => false,
     }
 }
 
@@ -755,6 +888,12 @@ impl Script {
             ais: HashMap::new(),
             teams: HashMap::new(),
             passmap: None,
+            tactics: combat::Tactics::load(root),
+            combat: combat::Props::load(&root.join("data/gamedata/globalproperties.xml")),
+            roles: HashMap::new(),
+            fighters: HashMap::new(),
+            notices: Vec::new(),
+            rand: combat::Rand::new(1),
         }));
         lua.set_app_data(shared.clone());
         {
@@ -769,6 +908,12 @@ impl Script {
         script.run_file("data\\scripts\\GuiObjects.lua");
         script.run_file("data\\scripts\\server.lua");
         script.load_triggers(map_dir);
+        // Команды сцены получают ИИ при загрузке (`Team::_InternalPostLoad` → `AIInit`): стоят в
+        // «Defend», пока не заметят врага.
+        let teams: Vec<i32> = script.shared.borrow().world.entities.iter().filter(|e| e.alive && is_team(&e.class)).map(|e| e.id).collect();
+        for id in teams {
+            attach_ai(&script.lua, id);
+        }
         Ok(script)
     }
 
@@ -826,6 +971,14 @@ impl Script {
             )?;
         }
         Ok(())
+    }
+
+    /// Выполнить строку Lua (текст в UTF-8 переводится в cp1251, как у файлов игры).
+    pub fn exec(&self, code: &str) {
+        let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+        if let Err(e) = self.lua.load(&compat50(&bytes)[..]).set_name("--lua").exec() {
+            self.shared.borrow_mut().report.error("--lua", &e);
+        }
     }
 
     pub fn run_file(&self, path: &str) {
@@ -969,8 +1122,21 @@ impl Script {
         // ИИ объектов: шаг двухуровневого автомата каждого (`AI::AIUpdate`).
         {
             let mut sh = self.shared.borrow_mut();
-            let ids: Vec<i32> = sh.ais.keys().copied().collect();
+            let sh = &mut *sh;
+            combat::take_notices(sh);
+            // По номерам объектов: порядок — часть повторяемости прогона (ИИ тянет `rand()`).
+            let mut ids: Vec<i32> = sh.ais.keys().copied().collect();
+            ids.sort_unstable();
             for id in ids {
+                // `Team::_TeamUpdate`: бой пересматривается в тот же шаг, ИИ шагает раз в 0,3 с.
+                if sh.teams.get(&id).is_some_and(|t| t.need_adjust) {
+                    let matrices = std::mem::take(&mut sh.matrices);
+                    if let Some(a) = sh.ais.get(&id).cloned() {
+                        combat::adjust_behaviour(sh, &matrices, id, &a);
+                    }
+                    sh.matrices = matrices;
+                    sh.team_state(id).need_adjust = false;
+                }
                 if let Some(team) = sh.teams.get_mut(&id) {
                     team.timer -= dt;
                     if team.timer > 0.0 {
@@ -980,8 +1146,13 @@ impl Script {
                 }
                 let Some(mut a) = sh.ais.remove(&id) else { continue };
                 let matrices = std::mem::take(&mut sh.matrices);
-                a.update(&matrices, &mut WorldActions { sh: &mut sh, id });
+                a.update(&matrices, &mut WorldActions { sh, id, matrices: &matrices });
                 sh.matrices = matrices;
+                // Ушли от целей — команда сама велит себе ехать к ним.
+                if sh.teams.get(&id).is_some_and(|t| t.must_move) {
+                    sh.team_state(id).must_move = false;
+                    a.ins_command(1, vec![Param::Vec(combat::targets_center(sh, id))]);
+                }
                 sh.ais.insert(id, a);
             }
             // Строй идёт по пути каждый шаг (`Formation::Update`).

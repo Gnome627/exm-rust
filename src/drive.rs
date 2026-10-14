@@ -12,7 +12,8 @@ use crate::render::{self, Renderer};
 use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATER};
 use crate::physics;
 use crate::pilot::{self, force_to_point, passed_point, Pilot};
-use crate::script::Script;
+use crate::combat::{self, Order};
+use crate::script::{Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
 use glam::{Mat3, Mat4, Quat, Vec3};
@@ -355,6 +356,27 @@ pub struct Unit {
     size: Vec3,
     blast: Option<Blast>,
     real_parts: usize,
+    /// Предел скорости кабины, м/с (`GetMaxSpeed`: оригинал переводит `MaxSpeed` из км/ч при
+    /// загрузке); где машина была недавно — по этому целятся
+    /// враги (`VehicleRecollection`); стрелок ИИ.
+    max_speed: f32,
+    recollection: combat::Recollection,
+    gunner: Gunner,
+}
+
+/// Стрелок ИИ машины (`Vehicle::FireFromWeaponAI`, `GetSmoothTargetPointForObj`): когда снова
+/// оглядеться, очереди и паузы, точка прицела и приказ роли на этот шаг.
+#[derive(Default)]
+struct Gunner {
+    look_timer: f32,
+    shooting: bool,
+    change_ms: f64,
+    wait_ms: f64,
+    reaim: f32,
+    aim_target: Option<i32>,
+    aim_point: Vec3,
+    /// Стрелять по цели (`Some(Some)`), не стрелять (`Some(None)`), приказа нет (`None`).
+    order: Option<Option<i32>>,
 }
 
 impl Unit {
@@ -416,7 +438,20 @@ impl Unit {
             look_radius: game.prototype_f32(&spec.prototype, "LookRadius").unwrap_or(0.0),
             size: spec.size(),
             blast: spec.blast,
+            max_speed: spec.max_speed / 3.6,
+            recollection: combat::Recollection::default(),
+            gunner: Gunner::default(),
         }
+    }
+
+    /// Оценка урона всех орудий (`EstimateDamageAI`): урон выстрела каждого уцелевшего орудия.
+    fn estimate_damage(&self) -> f32 {
+        self.guns.iter().filter(|g| self.parts[g.base].attached()).map(|g| g.spec.damage * g.spec.pellets as f32).sum()
+    }
+
+    /// Дальность самого дальнобойного уцелевшего орудия (`WeaponFirer::GetMaxFiringRange`).
+    fn max_range(&self) -> f32 {
+        self.guns.iter().filter(|g| self.parts[g.base].attached()).map(|g| g.spec.firing_range).fold(0.0, f32::max)
     }
 
     /// Прочность кабины и кузова вместе: сейчас и наибольшая (`GetFullDurability`).
@@ -654,6 +689,107 @@ impl Unit {
     }
 }
 
+/// Отладка ИИ (`EXM_DEBUG_AI=1`): дважды в секунду — что делает водитель каждой машины ИИ.
+fn debug_ai() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("EXM_DEBUG_AI").is_ok_and(|v| v != "0"))
+}
+
+/// Взгляд роли на мир (`combat::View`): машины — из боя и физики, остальное — из реестра.
+struct SceneView<'a> {
+    drive: &'a Drive,
+    world: &'a world::World,
+    fighters: &'a HashMap<i32, combat::Fighter>,
+    level: &'a Level,
+    time: f64,
+}
+
+impl SceneView<'_> {
+    fn unit(&self, id: i32) -> Option<(Who, &Unit)> {
+        let who = self.drive.who_of(id)?;
+        Some((who, self.drive.unit(who)?))
+    }
+}
+
+impl combat::View for SceneView<'_> {
+    fn alive(&self, id: i32) -> bool {
+        self.world.get(id).is_some_and(|e| e.alive) && self.unit(id).is_none_or(|(_, u)| !u.dead)
+    }
+
+    fn enemies(&self, a: i32, b: i32) -> bool {
+        self.world.enemies(a, b)
+    }
+
+    fn pos(&self, id: i32) -> Option<Vec3> {
+        match self.unit(id) {
+            Some((_, u)) => Some(self.drive.physics.car_transform(&u.car).w_axis.truncate()),
+            None => self.world.get(id).map(|e| e.pos),
+        }
+    }
+
+    fn center(&self, id: i32) -> Option<Vec3> {
+        match self.unit(id) {
+            Some((who, _)) => Some(self.drive.center(who, self.level)),
+            None => self.pos(id),
+        }
+    }
+
+    fn velocity(&self, id: i32) -> Vec3 {
+        self.unit(id).map_or(Vec3::ZERO, |(_, u)| self.drive.physics.car_velocity(&u.car))
+    }
+
+    fn forward(&self, id: i32) -> Vec3 {
+        match self.unit(id) {
+            Some((_, u)) => self.drive.physics.car_transform(&u.car).z_axis.truncate(),
+            None => self.world.get(id).map_or(Vec3::Z, |e| e.rot * Vec3::Z),
+        }
+    }
+
+    fn size(&self, id: i32) -> Vec3 {
+        self.unit(id).map_or_else(|| self.world.get(id).map_or(Vec3::ONE, |e| e.size), |(_, u)| u.size)
+    }
+
+    fn max_speed(&self, id: i32) -> f32 {
+        self.unit(id).map_or(0.0, |(_, u)| u.max_speed)
+    }
+
+    fn range(&self, id: i32) -> Option<f32> {
+        self.unit(id).and(self.fighters.get(&id)).map(|f| f.range)
+    }
+
+    fn height(&self, x: f32, z: f32) -> f32 {
+        self.level.terrain.height(x, z)
+    }
+
+    fn land(&self) -> f32 {
+        self.level.terrain.world_size()
+    }
+
+    fn game_time(&self) -> f64 {
+        self.time
+    }
+
+    fn damage_at(&self, me: i32, from: Option<Vec3>, at: Vec3, except: &[i32]) -> f32 {
+        let Some((who, u)) = self.unit(me) else { return 0.0 };
+        let owner = self.drive.physics.car_transform(&u.car);
+        let except: Vec<Who> = except.iter().filter_map(|&e| self.drive.who_of(e)).collect();
+        u.guns
+            .iter()
+            .filter(|g| u.parts[g.base].attached())
+            .filter(|g| {
+                let origin = from.unwrap_or_else(|| g.fire_point(owner));
+                origin.distance(at) <= g.spec.firing_range && self.drive.line_clear(who, &except, origin, at)
+            })
+            .map(|g| g.spec.damage * g.spec.pellets as f32)
+            .sum()
+    }
+
+    fn team_of(&self, me: i32) -> Vec<i32> {
+        let Some(team) = self.world.get(me).and_then(|e| e.parent) else { return Vec::new() };
+        self.world.get(team).map_or(Vec::new(), |t| t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_))))).collect())
+    }
+}
+
 /// Препятствия для объезда ИИ на этом шаге: статика карты, машины, ломаемые объекты, турели,
 /// ящики и поселения (`IntersectionManager`: всё, у чего есть шар пересечения).
 #[allow(clippy::too_many_arguments)]
@@ -856,6 +992,11 @@ pub struct Drive {
     pub spawned_cars: u32,
     /// Сколько секунд ушло на части шага (для `EXM_PROFILE`): см. `PROF_NAMES`.
     pub prof: [f64; PROF_PARTS],
+    /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
+    /// `GE_UNDER_ATTACK`; сколько раз машины ИИ заметили врага.
+    clock: f64,
+    under_fire: Vec<(Who, Who)>,
+    pub ai_shots: u32,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
@@ -969,6 +1110,9 @@ impl Drive {
             chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
             static_obstacles,
             prof: [0.0; PROF_PARTS],
+            clock: 0.0,
+            under_fire: Vec::new(),
+            ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
             target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
             settlements: Vec::new(),
@@ -1093,6 +1237,10 @@ impl Drive {
             (Who::Other(_), Agent::Ram) if attacker == Some(Who::Player) => game.config_f32("ai_enemies_ramming_damage_coeff", 1.0),
             _ => 1.0,
         };
+        // Попадание с известным стрелком поднимает команду жертвы (`GE_UNDER_ATTACK`).
+        if let (Who::Other(_), Some(a), Agent::Shell | Agent::Wave) = (victim, attacker, agent) {
+            self.under_fire.push((victim, a));
+        }
         let Some(unit) = self.unit_mut(victim) else { return 0.0 };
         let before = unit.health;
         let died = unit.inflict(part, raw, kind, coeff);
@@ -1196,7 +1344,7 @@ impl Drive {
                 if victim == shot.who || self.belong(victim, level) == shot.belong {
                     return;
                 }
-                if victim == Who::Player && matches!(shot.who, Who::Turret(_)) {
+                if victim == Who::Player && matches!(shot.who, Who::Turret(_) | Who::Other(_)) {
                     self.enemy_hits += 1;
                 }
                 self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false);
@@ -1245,7 +1393,11 @@ impl Drive {
     }
 
     /// Орудия стрелка `who`: доворот к `aim`, перезарядка и, если `firing`, выстрелы.
-    fn work_guns(&mut self, game: &Game, level: &Level, who: Who, owner: Mat4, aim: Option<Vec3>, firing: bool) {
+    /// Орудия носителя: доворот к `aim`, огонь по `firing`. `gate` — для ИИ: точка прицела и цель;
+    /// орудие стреляет, только если точка в его дальности, линию огня ничто не закрывает (кроме
+    /// самой цели) и ствол смотрит на неё (`WeaponFirer::FireFromWeaponsIfPossible`).
+    #[allow(clippy::too_many_arguments)]
+    fn work_guns(&mut self, game: &Game, level: &Level, who: Who, owner: Mat4, aim: Option<Vec3>, firing: bool, gate: Option<(Vec3, Option<Who>)>) {
         let count = match who {
             Who::Turret(_) => 1,
             _ => self.unit(who).map_or(0, |u| u.guns.len()),
@@ -1264,7 +1416,12 @@ impl Drive {
                 GunKind::Rocket { volley: true } | GunKind::Thunderbolt if firing || self.gun(who, index).volley > 0 => self.enemies_near(who, action_dist, game, level),
                 _ => Vec::new(),
             };
-            let locked = if who == Who::Player { self.locked } else { Some(Who::Player).filter(|_| matches!(who, Who::Turret(_))) };
+            let locked = match who {
+                Who::Player => self.locked,
+                Who::Turret(_) => Some(Who::Player),
+                // Цель ИИ (`Gun::SetTargetId`): по ней наводятся ракеты.
+                Who::Other(_) => gate.and_then(|g| g.1),
+            };
             let gun = self.gun_mut(who, index);
             gun.step();
             if let Some(point) = aim {
@@ -1286,6 +1443,10 @@ impl Drive {
                 GunKind::Thunderbolt => trigger = firing && !enemies.is_empty(),
                 _ => {}
             }
+            if let (true, Some((point, target))) = (trigger, gate) {
+                trigger = self.gun_sees(who, index, owner, point, target);
+            }
+            let gun = self.gun_mut(who, index);
             if !(trigger && gun.can_fire(durable)) {
                 continue;
             }
@@ -1303,7 +1464,10 @@ impl Drive {
             match who {
                 Who::Player => self.shots += 1,
                 Who::Turret(_) => self.enemy_shots += 1,
-                _ => {}
+                Who::Other(_) => {
+                    self.enemy_shots += 1;
+                    self.ai_shots += 1;
+                }
             }
             // Отдача (`Gun::DoRecoil`): сила против оси дула и чуть вниз, в месте орудия.
             if let (true, Some(body)) = (spec.recoil > 0.0, self.unit(who).map(|u| u.car.body())) {
@@ -1365,6 +1529,39 @@ impl Drive {
                 }
                 GunKind::Idle => {}
             }
+        }
+    }
+
+    /// Орудие достаёт точку и смотрит на неё (`Gun::PointIsReachable`, `isLookAtPoint`): точка в
+    /// дальности, линия огня от дула свободна (цель не в счёт), синус угла между стволом и
+    /// направлением на точку меньше 0,02 (точка точно позади ствола тоже проходит — как в оригинале).
+    fn gun_sees(&self, who: Who, index: usize, owner: Mat4, point: Vec3, target: Option<Who>) -> bool {
+        let gun = self.gun(who, index);
+        let from = gun.fire_point(owner);
+        if from.distance(point) > gun.spec.firing_range || !self.line_clear(who, &target.into_iter().collect::<Vec<_>>(), from, point) {
+            return false;
+        }
+        let base = gun.barrel(owner).w_axis.truncate();
+        gun.fire_dir(owner).cross((point - base).normalize_or_zero()).length() < 0.02
+    }
+
+    /// Линия от `from` до `to` ничем не закрыта, кроме машин `except` и самого стрелка
+    /// (`ai::PointIsReachable`).
+    fn line_clear(&self, who: Who, except: &[Who], from: Vec3, to: Vec3) -> bool {
+        let d = to - from;
+        let distance = d.length();
+        if distance < 0.001 {
+            return true;
+        }
+        let mut bodies: Vec<physics::RigidBodyHandle> = except.iter().filter_map(|&w| self.unit(w)).map(|u| u.car.body()).collect();
+        bodies.extend(self.unit(who).map(|u| u.car.body()));
+        let own = match who {
+            Who::Turret(t) => self.turrets.iter().find(|x| x.target == t).map_or(&[][..], |x| &x.own[..]),
+            _ => &[][..],
+        };
+        match self.physics.sight_ray(&bodies, own, from, d / distance, distance) {
+            None => true,
+            Some((hit, _)) => hit * hit + 0.01 > distance * distance,
         }
     }
 
@@ -1567,6 +1764,15 @@ impl Drive {
         }
     }
 
+    /// Выполнить строки Lua в скриптах карты (ключ `--lua`, для проверок).
+    pub fn run_lua(&mut self, code: &[String]) {
+        if let Some(script) = &self.script {
+            for c in code {
+                script.exec(c);
+            }
+        }
+    }
+
     /// Машина по номеру связи с реестром: 0 — игрок, `i + 1` — чужая.
     fn unit_by_link(&self, n: usize) -> Option<&Unit> {
         if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }
@@ -1604,6 +1810,7 @@ impl Drive {
             for (n, id) in self.entities.iter().enumerate().skip(1) {
                 let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
                 let Some(e) = sh.world.get_mut(id) else { continue };
+                let e_name = e.name.clone();
                 let Some((point, dir, formation_moving)) = e.destination.filter(|_| !unit.dead) else {
                     unit.car.pilot = None;
                     continue;
@@ -1619,11 +1826,25 @@ impl Drive {
                     continue;
                 }
                 let me = pilot::Me { pos, vel: velocity, forward: place.z_axis.truncate(), size: unit.size, radius: unit.radius, look_radius: unit.look_radius, key: n };
-                let attraction = force_to_point(pos, velocity.length(), point, point);
+                let mut attraction = force_to_point(pos, velocity.length(), point, point);
+                // В бою к силе добавляется уход с линии огня своих (`m_steeringForceMap` команды).
+                if sh.fighters.get(&id).is_some_and(|f| f.attacking) {
+                    if let Some(f) = sh.team_of(id).and_then(|t| sh.teams.get(&t)).and_then(|t| t.steering.get(&id)) {
+                        attraction += *f;
+                    }
+                }
                 let force = pilot::steering_force(&me, &obstacles, attraction, point, &self.avoid);
                 unit.pilot.check_stuck(force, pos);
                 unit.car.pilot = Some(unit.pilot.drive(place, velocity, force));
-                unit.car.cruise = unit.car.cruise.min(13.888_889);
+                if debug_ai() && (self.clock * 2.0).fract() < physics::STEP as f64 * 2.0 {
+                    let input = unit.car.pilot.unwrap_or_default();
+                    println!(
+                        "  ИИ {}: у {:.0} {:.0}, к {:.0} {:.0}, сила {:.2} {:.2} (тяга {:.2} {:.2}), газ {:.2} руль {:.2}, скорость {:.1} км/ч, разворот {}{}",
+                        e_name, pos.x, pos.z, point.x, point.z, force.x, force.z, attraction.x, attraction.z, input.throttle, input.steer, velocity.length() * 3.6, unit.pilot.turning_back, if unit.pilot.was_stuck { ", застрял" } else { "" }
+                    );
+                }
+                // В бою машина ИИ гонит до своего предела, иначе — не быстрее команды (`_KeepGearBox`).
+                unit.car.cruise = if sh.fighters.get(&id).is_some_and(|f| f.attacking) { unit.max_speed } else { unit.max_speed.min(13.888_889) };
             }
         }
         let (commands, created) = {
@@ -1651,6 +1872,189 @@ impl Drive {
                 _ => {}
             }
         }
+    }
+
+    /// Кто это в бою: машина по номеру реестра.
+    fn who_of(&self, entity: i32) -> Option<Who> {
+        match self.entities.iter().position(|e| *e == Some(entity))? {
+            0 => Some(Who::Player),
+            n => Some(Who::Other(n - 1)),
+        }
+    }
+
+    fn entity_of(&self, who: Who) -> Option<i32> {
+        match who {
+            Who::Player => self.entities.first().copied().flatten(),
+            Who::Other(i) => self.entities.get(i + 1).copied().flatten(),
+            Who::Turret(_) => None,
+        }
+    }
+
+    /// Бой ИИ за шаг (`combat.rs`): что известно о машинах, кто попал под огонь, кто заметил врага,
+    /// шаг ролей и стрельба машин ИИ.
+    fn fight(&mut self, game: &Game, level: &Level) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let mut guard = shared.borrow_mut();
+        let sh: &mut Shared = &mut guard;
+        // Оценки для выбора тактики и дальность стрельбы ИИ (с долей роли и `VehicleAIFiringRangeMult`).
+        for (n, id) in self.entities.iter().enumerate() {
+            let (Some(id), Some(unit)) = (*id, self.unit_by_link(n)) else { continue };
+            let coeff = sh.roles.get(&id).map_or(1.0, |r| r.kind(&sh.tactics).range_coeff);
+            let mult = sh.combat.range_mult;
+            let f = sh.fighters.entry(id).or_default();
+            (f.damage, f.max_speed, f.range, f.radius) = (unit.estimate_damage(), unit.max_speed, unit.max_range() * coeff * mult, unit.radius);
+        }
+        // Под огнём (`Chassis::_OnHealthValueBeforeApplyModifier`): стрелок не союзник — команда
+        // жертвы узнаёт, кто бьёт.
+        for (victim, attacker) in std::mem::take(&mut self.under_fire) {
+            let (Some(v), Some(a)) = (self.entity_of(victim), self.entity_of(attacker)) else { continue };
+            let Some(team) = sh.team_of(v) else { continue };
+            if game.tolerance(self.belong(attacker, level), self.belong(victim, level)) <= game::NEUTRAL {
+                sh.notices.push(Notice::Hit { team, attacker: a });
+            }
+        }
+        // Машина команды, ещё не в бою, оглядывается (`IntersectWithWorld`, раз в случайные 0–0,1 с —
+        // так у тел ODE): враг в шаре обзора — `GE_NOTICE_ENEMY` команде.
+        for i in 0..self.others.len() {
+            let Some(id) = self.entity_of(Who::Other(i)) else { continue };
+            let Some(team) = sh.team_of(id).filter(|_| !self.others[i].dead) else { continue };
+            if sh.fighters.get(&id).is_some_and(|f| f.attacking) {
+                continue;
+            }
+            let unit = &mut self.others[i];
+            unit.gunner.look_timer -= physics::STEP;
+            if unit.gunner.look_timer > 0.0 {
+                continue;
+            }
+            unit.gunner.look_timer = sh.rand.unit() * 0.1;
+            let me = self.physics.car_transform(&self.others[i].car).w_axis.truncate();
+            let look = self.others[i].look_radius;
+            for w in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
+                let (Some(u), Some(wid)) = (self.unit(w), self.entity_of(w)) else { continue };
+                if w == Who::Other(i) || u.dead || u.gone {
+                    continue;
+                }
+                let at = self.physics.car_transform(&u.car).w_axis.truncate();
+                if at.distance(me) < look + u.radius && sh.world.enemies(wid, id) {
+                    sh.notices.push(Notice::Seen { team, enemy: wid });
+                }
+            }
+        }
+        // Роли: куда ехать и в кого стрелять.
+        let mut roles: Vec<(i32, combat::Role)> = std::mem::take(&mut sh.roles).into_iter().collect();
+        roles.sort_by_key(|r| r.0);
+        let mut rand = std::mem::replace(&mut sh.rand, combat::Rand::new(0));
+        let mut orders = Vec::new();
+        {
+            let view = SceneView { drive: self, world: &sh.world, fighters: &sh.fighters, level, time: self.clock * sh.combat.game_time_mult as f64 };
+            for (id, role) in &mut roles {
+                let Some(Who::Other(i)) = self.who_of(*id) else { continue };
+                if self.others[i].dead {
+                    continue;
+                }
+                orders.push((*id, i, role.update(*id, &sh.tactics, physics::STEP, &view, &mut rand)));
+            }
+        }
+        sh.rand = rand;
+        let mut dropped = Vec::new();
+        for (id, i, order) in orders {
+            match order {
+                // Цели нет — машина встаёт и выходит из боя, команда бросает тактику.
+                Order::Drop => {
+                    if let Some(e) = sh.world.get_mut(id) {
+                        (e.destination, e.moving) = (None, false);
+                    }
+                    combat::set_attacking(sh, id, false);
+                    self.others[i].gunner.order = None;
+                    dropped.push(id);
+                }
+                Order::Go { to, fire } => {
+                    if let (Some(to), Some(e)) = (to, sh.world.get_mut(id)) {
+                        (e.destination, e.moving) = (Some((to, Vec3::ZERO, false)), true);
+                    }
+                    self.others[i].gunner.order = Some(fire);
+                }
+            }
+        }
+        sh.roles = roles.into_iter().filter(|(id, _)| !dropped.contains(id) && self.who_of(*id).is_some_and(|w| self.unit(w).is_some_and(|u| !u.dead))).collect();
+        for id in dropped {
+            if let Some(team) = sh.team_of(id) {
+                combat::set_tactic(sh, team, None);
+            }
+        }
+        // Стрельба машин ИИ (`FireFromWeaponAI`): очередь — пауза, прицел туда, где цель была
+        // недавно, с разбросом.
+        for i in 0..self.others.len() {
+            if self.others[i].dead {
+                continue;
+            }
+            let chassis = self.physics.car_transform(&self.others[i].car);
+            let id = self.entity_of(Who::Other(i));
+            let attacking = id.and_then(|id| sh.fighters.get(&id)).is_some_and(|f| f.attacking);
+            let Some(target) = self.others[i].gunner.order.take().filter(|_| attacking) else {
+                self.work_guns(game, level, Who::Other(i), chassis, None, false, None);
+                continue;
+            };
+            let mut enable = target.is_some();
+            if enable {
+                let now = self.clock * 1000.0;
+                let p = sh.combat;
+                let g = &mut self.others[i].gunner;
+                if now - g.change_ms > g.wait_ms {
+                    let was = g.shooting;
+                    (g.change_ms, g.shooting) = (now, !was);
+                    g.wait_ms = if was { p.between_bursts as f64 } else { (p.min_burst + sh.rand.next() % (p.max_burst - p.min_burst).max(1)) as f64 };
+                }
+                enable = g.shooting;
+            }
+            let target_who = target.and_then(|t| self.who_of(t)).filter(|&w| self.alive(w));
+            let mut aim = None;
+            let mut point = Vec3::ZERO;
+            if enable {
+                match target_who {
+                    Some(w) => {
+                        point = self.smooth_target(game, level, i, w, target.unwrap_or(-1), &mut sh.rand, sh.combat.reaim);
+                        let range = id.and_then(|id| sh.fighters.get(&id)).map_or(0.0, |f| f.range);
+                        if range > point.distance(chassis.w_axis.truncate()) {
+                            aim = Some(point);
+                        } else {
+                            enable = false;
+                        }
+                    }
+                    None => enable = false,
+                }
+            }
+            self.work_guns(game, level, Who::Other(i), chassis, aim, enable, enable.then_some((point, target_who)));
+        }
+    }
+
+    /// Точка прицела машины ИИ по цели (`GetSmoothTargetPointForObj`): по машине — раз в
+    /// `TimeOutForReAimGuns` заново, туда, где она была случайные 0…`EnemyShootingDelay` секунд
+    /// назад, с разбросом по осям в размер цели; по остальному — середина цели.
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_target(&mut self, game: &Game, level: &Level, i: usize, target: Who, target_id: i32, rand: &mut combat::Rand, reaim: f32) -> Vec3 {
+        let center = self.center(target, level);
+        let Some(t) = self.unit(target) else { return center };
+        let g = &self.others[i].gunner;
+        let mut timer = if g.aim_target == Some(target_id) { g.reaim - physics::STEP } else { -1.0 };
+        if timer >= 0.0 {
+            self.others[i].gunner.reaim = timer;
+            return self.others[i].gunner.aim_point;
+        }
+        timer = reaim;
+        let back = rand.unit() * game.difficulty.enemy_shooting_delay;
+        let mut at = t.recollection.at(self.clock - back as f64, center);
+        let relative = (self.physics.car_velocity(&t.car) - self.physics.car_velocity(&self.others[i].car)).length();
+        let source = self.center(Who::Other(i), level);
+        let spread = combat::aim_spread(relative, (at - source).length());
+        let size = t.size;
+        let flat = size.x.max(size.z);
+        at.y += combat::aim_offset(rand) * spread * size.y;
+        at.x += combat::aim_offset(rand) * spread * flat;
+        at.z += combat::aim_offset(rand) * spread * flat;
+        let g = &mut self.others[i].gunner;
+        (g.reaim, g.aim_target, g.aim_point) = (timer, Some(target_id), at);
+        at
     }
 
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
@@ -1735,7 +2139,7 @@ impl Drive {
 
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
         let alive = !self.player.dead;
-        self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive);
+        self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive, None);
         lap(3, &mut self.prof);
 
         // Турели (`StaticAutoGun::Update`): раз в 1–1,5 с высматривают врага в радиусе обзора,
@@ -1770,7 +2174,7 @@ impl Drive {
                     };
             }
             self.turrets[i].firing = clear;
-            self.work_guns(game, level, Who::Turret(target), world, clear.then_some(seen_at), clear);
+            self.work_guns(game, level, Who::Turret(target), world, clear.then_some(seen_at), clear, None);
         }
 
         lap(4, &mut self.prof);
@@ -1784,7 +2188,16 @@ impl Drive {
         }
         self.seed = seed;
         lap(6, &mut self.prof);
+        self.clock += physics::STEP as f64;
+        let clock = self.clock;
+        for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
+            let center = self.center(who, level);
+            if let Some(u) = self.unit_mut(who).filter(|u| !u.dead) {
+                u.recollection.record(clock, center);
+            }
+        }
         self.run_scripts();
+        self.fight(game, level);
         lap(7, &mut self.prof);
         for chest in &mut self.chests {
             chest.life -= physics::STEP;

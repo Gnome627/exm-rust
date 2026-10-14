@@ -16,6 +16,7 @@ mod pilot;
 mod render;
 mod roads;
 mod ai;
+mod combat;
 mod script;
 mod squad;
 mod world;
@@ -91,10 +92,12 @@ struct Args {
     /// С какой секунды держать гашетку и когда перевести взгляд: секунда, рыск, тангаж.
     fire_from: f32,
     turn: Option<(f32, f32, f32)>,
+    /// Строки Lua, которые выполнить после загрузки скриптов (`--lua`): для проверок.
+    lua: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, lua: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -107,6 +110,7 @@ fn parse_args() -> Result<Args> {
             "--shot" => args.shot = Some(value("--shot")?.into()),
             "--info" => args.info = true,
             "--scripts" => args.scripts = true,
+            "--lua" => args.lua.push(value("--lua")?),
             "--drive" => args.drive = Some(value("--drive")?.parse().context("--drive ждёт число секунд")?),
             "--car" => {
                 let mut car = [0.0; 3];
@@ -280,6 +284,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
         match Drive::new(game, level, &mut renderer, args.car, &args.outfit) {
             Some(mut drive) => {
                 drive.start_scripts(game, level);
+                drive.run_lua(&args.lua);
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
