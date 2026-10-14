@@ -9,21 +9,109 @@ use crate::drive::{Drive, PlayerStatus};
 use crate::formats::xml;
 use crate::game::Game;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
-/// Окна экрана езды: `id` из `uiwindows.xml` и видно ли окно сразу.
-const WINDOWS: [(&str, bool); 10] = [
-    ("IW_WND_MAIN_GAME_INTERFACE", true),
-    ("IW_WND_RADAR", true),
-    ("IW_WND_SPEEDOMETER", true),
-    ("IW_WND_DAMAGEINFO", true),
-    ("IW_WND_WEAPON_INFO_LIST", true),
-    ("IW_WND_CURSOR_MAIN", true),
-    ("IW_WND_TARGET_INFO_IN_MAIN_INTERFACE", false),
-    ("IW_WND_FADING_MSG_LIST", true),
-    ("IW_WND_IMPORTANT_FADING_MSG_LIST", true),
-    ("IW_WND_COUNTER", false),
+/// Главное окно езды (`MainGameInterfaceWnd`) и его дети в порядке вставки (`GameDataSetup`):
+/// первый ребёнок рисуется поверх остальных.
+const MAIN: &str = "IW_WND_MAIN_GAME_INTERFACE";
+const CHILDREN: [&str; 11] = [
+    "IW_WND_RADAR",
+    "IW_WND_DAMAGEINFO",
+    "IW_WND_WEAPON_INFO_LIST",
+    "IW_WND_FADING_MSG_LIST",
+    "IW_WND_IMPORTANT_FADING_MSG_LIST",
+    "IW_WND_COUNTER",
+    "IW_WND_TARGET_INFO_IN_MAIN_INTERFACE",
+    "IW_WND_CURSOR_MAIN",
+    "IW_WND_IGROKA_MOCHAT",
+    "IW_WND_SPEEDOMETER",
+    "IW_WND_BOSS_INDICATOR",
 ];
+
+/// Индикатор урона по краям экрана (`IgrokaMochatWnd`): края слева, сверху, справа, снизу —
+/// картинки и места взяты у детей-заготовок, сами дети убраны.
+struct Borders {
+    wnd: usize,
+    texture: [Option<PathBuf>; 4],
+    bounds: [Rect; 4],
+    /// Альфа края: −1 — непрозрачный, 0 — не рисуется.
+    alpha: [i32; 4],
+    /// Когда край вспыхнул (мс).
+    start: [Option<u64>; 4],
+}
+
+impl Borders {
+    fn new(ui: &mut Ui, wnd: usize) -> Borders {
+        let mut b = Borders { wnd, texture: Default::default(), bounds: [Rect::new(0.0, 0.0, 0.0, 0.0); 4], alpha: [-1; 4], start: [None; 4] };
+        for (i, name) in ["borderLeft", "borderTop", "borderRight", "borderBottom"].into_iter().enumerate() {
+            let Some(c) = ui.find(wnd, name).filter(|&c| ui.wnds[c].class == "ImageWnd") else {
+                println!("интерфейс: нет {name} в индикаторе урона");
+                continue;
+            };
+            b.texture[i] = ui.wnds[c].image.clone();
+            b.bounds[i] = ui.wnds[c].bounds;
+            ui.detach(c);
+        }
+        b
+    }
+
+    /// `OnPlayerVehicleDamaged`: вспыхивают края со стороны обидчика, без обидчика — все.
+    /// Постэффектов урона (`DamageStatic`, `DamageBlast`…) в движке пока нет.
+    fn hit(&mut self, from: Option<glam::Vec3>, camera: (glam::Vec3, f32), now: u64) {
+        for i in Self::sides(from, camera) {
+            self.alpha[i] = 0xFF;
+            self.start[i] = Some(now);
+        }
+    }
+
+    /// `GetBordersByAttackerId`: направление на обидчика от камеры относительно её взгляда —
+    /// восемь секторов по 45°, прямо — верхний край, наискось — два соседних. В восстановленном
+    /// оригинале сектор считается запутанно (ветвление не прочитано дословно); здесь — по его
+    /// очевидному смыслу: сектор «вперёд» — с середины на взгляде.
+    fn sides(from: Option<glam::Vec3>, camera: (glam::Vec3, f32)) -> Vec<usize> {
+        const SECTORS: [[Option<usize>; 2]; 8] = [
+            [Some(1), None],
+            [Some(1), Some(2)],
+            [Some(2), None],
+            [Some(2), Some(3)],
+            [Some(3), None],
+            [Some(3), Some(0)],
+            [Some(0), None],
+            [Some(0), Some(1)],
+        ];
+        let Some(at) = from else { return vec![0, 1, 2, 3] };
+        let d = at - camera.0;
+        let tau = std::f32::consts::TAU;
+        let angle = (d.x.atan2(d.z) - camera.1.to_radians()).rem_euclid(tau);
+        let sector = ((angle + tau / 16.0) / (tau / 8.0)) as usize % 8;
+        SECTORS[sector].iter().flatten().copied().collect()
+    }
+
+    /// `OnNewFrame`: через 310 мс вспышка кончается; первые 10 мс край непрозрачный, дальше гаснет
+    /// за 300 мс.
+    fn tick(&mut self, now: u64) {
+        for i in 0..4 {
+            if self.start[i].is_some_and(|s| now >= s + 310) {
+                self.start[i] = None;
+            }
+            self.alpha[i] = match self.start[i] {
+                None => 0,
+                Some(s) if now >= s + 10 => {
+                    let a = ((1.0 - (now - s - 10) as f64 * 0.003_333_333_4) * 255.0) as i32;
+                    if a < 0 {
+                        0
+                    } else if a > 255 {
+                        -1
+                    } else {
+                        a
+                    }
+                }
+                Some(_) => -1,
+            };
+        }
+    }
+}
 
 /// Символ табло (`ElectronicDigitalWnd::Symbol`): цифры 0…9, двоеточие, «м», «км».
 const SYMBOL_COLON: u8 = 10;
@@ -407,6 +495,14 @@ pub struct Hud {
     cabin: Option<usize>,
     basket: Option<usize>,
     speedometer: Option<Speedometer>,
+    borders: Option<Borders>,
+    /// Следующий ещё не показанный удар по игроку.
+    hits_seen: u64,
+    /// Главное окно и его значки «рядом ящики» и «рядом город» (`wndNearbyChestsIco`,
+    /// `wndNearbyTownIco`): пока не нужны, вынуты.
+    main: usize,
+    nearby_chests: Option<usize>,
+    nearby_town: Option<usize>,
     messages: Option<FadingList>,
     important: Option<FadingList>,
     started: Instant,
@@ -429,19 +525,41 @@ impl Hud {
             _ => println!("интерфейс: не прочитан {list}"),
         }
         let mut windows = HashMap::new();
-        for (id, visible) in WINDOWS {
+        let mut load = |ui: &mut Ui, id: &str, parent: usize| -> Option<usize> {
             let Some(file) = files.get(id) else {
                 println!("интерфейс: в {list} нет {id}");
-                continue;
+                return None;
             };
-            if let Some(w) = ui.load(game, file, ui.root) {
-                ui.show(w, visible);
-                windows.insert(id.to_string(), w);
+            let w = ui.load(game, file, parent)?;
+            windows.insert(id.to_string(), w);
+            Some(w)
+        };
+        let root = ui.root;
+        let main = load(&mut ui, MAIN, root).unwrap_or(root);
+        for id in CHILDREN {
+            load(&mut ui, id, main);
+        }
+        // Окно прячется выниманием из родителя (`RemoveChild`), а не битом видимости: у окна со
+        // снятым битом дети рисуются. Пока не нужны: значки «рядом ящики» и «рядом город»,
+        // окно босса, таймер (`CounterWnd::NeedShow`), сведения о цели (цели нет); индикатор
+        // урона — поверх всех (`OnBeforeAddToWndStation`).
+        let nearby_chests = ui.find(main, "wndNearbyChestsIco");
+        let nearby_town = ui.find(main, "wndNearbyTownIco");
+        for w in [nearby_chests, nearby_town].into_iter().flatten() {
+            ui.detach(w);
+        }
+        for id in ["IW_WND_BOSS_INDICATOR", "IW_WND_COUNTER", "IW_WND_TARGET_INFO_IN_MAIN_INTERFACE"] {
+            if let Some(&w) = windows.get(id) {
+                ui.detach(w);
             }
         }
+        let borders = windows.get("IW_WND_IGROKA_MOCHAT").map(|&w| {
+            ui.move_first(main, w);
+            Borders::new(&mut ui, w)
+        });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, messages, important, started: Instant::now(), last_ms: 0 };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
         hud.setup_damage_info();
         hud.setup_speedometer();
         hud
@@ -473,6 +591,19 @@ impl Hud {
         self.speedometer = Some(Speedometer { wnd, number, pointer, at: (0.0, 0.0), angle: 0.0 });
     }
 
+    /// Показать или спрятать ребёнка главного окна (`CheckAndShow…`): вставить последним
+    /// (`AddChild`) или вынуть (`RemoveChild`).
+    #[allow(dead_code)]
+    fn show_in_main(&mut self, w: usize, show: bool) {
+        let attached = self.ui.wnds[w].parent.is_some();
+        if show && !attached {
+            self.ui.wnds[w].parent = Some(self.main);
+            self.ui.wnds[self.main].children.push(w);
+        } else if !show && attached {
+            self.ui.detach(w);
+        }
+    }
+
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
     pub fn update(&mut self, drive: &Drive, _game: &Game) {
         let st = drive.player_status();
@@ -491,6 +622,15 @@ impl Hud {
         }
         for list in [self.messages.as_mut(), self.important.as_mut()].into_iter().flatten() {
             list.tick(&mut self.ui, dt);
+        }
+        // Индикатор урона живёт по часам прогона: в них отмечены удары.
+        if let Some(b) = self.borders.as_mut() {
+            let seen = self.hits_seen;
+            for hit in drive.player_hits.iter().filter(|h| h.seq >= seen) {
+                b.hit(hit.from, drive.camera_view(), hit.ms);
+                self.hits_seen = hit.seq + 1;
+            }
+            b.tick(drive.clock_ms());
         }
         let ui = &mut self.ui;
         if let Some(g) = self.health.as_mut() {
@@ -543,7 +683,16 @@ impl Hud {
     /// Спрайты кадра.
     pub fn sprites(&self) -> Vec<Sprite> {
         let speed = self.speedometer.as_ref().map(|s| (s.wnd, s.pointer.clone(), s.at, s.angle));
-        self.ui.paint(&|id: usize, original: &Rect, _: &Rect, out: &mut Vec<Sprite>| {
+        self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
+            // Края индикатора урона (`IgrokaMochatWnd::OnPaint`): белые с альфой вспышки.
+            if let Some(b) = self.borders.as_ref().filter(|b| b.wnd == id) {
+                for i in 0..4 {
+                    if b.alpha[i] != 0 {
+                        let color = ((b.alpha[i] as u32) << 24) | 0xFF_FFFF;
+                        self.ui.imaged(original, clipped, &b.bounds[i], color, b.texture[i].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                    }
+                }
+            }
             // Стрелка спидометра (`ArrowPointer::Draw` из `SpeedometerWnd::OnPaint`): поверх фона,
             // под детьми, повёрнута вокруг своей середины.
             if let Some((wnd, tex, at, angle)) = &speed {

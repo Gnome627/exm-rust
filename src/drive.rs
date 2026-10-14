@@ -966,6 +966,17 @@ pub struct Outfit {
 }
 
 /// Езда и бой на карте: физический мир, игрок, чужие машины, турели и камера следования.
+/// Удар по машине игрока для интерфейса (сообщение 66561 из `Vehicle::InflictDamage`): где
+/// середина обидчика (`None` — обидчика нет, номер −1), вид урона, сколько снято здоровья; номер
+/// удара по счёту и когда он был (мс от начала прогона). Удары держатся секунду.
+pub struct PlayerHit {
+    pub seq: u64,
+    pub ms: u64,
+    pub from: Option<Vec3>,
+    pub kind: usize,
+    pub damage: f32,
+}
+
 pub struct Drive {
     pub physics: physics::Physics,
     pub player: Unit,
@@ -1017,6 +1028,9 @@ pub struct Drive {
     pub wave_count: u32,
     /// Машина игрока погибла — игра окончена (в оригинале постэффект `Dead` и скрипт `PlayerDead`).
     pub game_over: bool,
+    /// Удары по игроку с прошлого кадра интерфейса; их забирает интерфейс.
+    pub player_hits: Vec<PlayerHit>,
+    player_hits_total: u64,
     /// Скрипты игры и триггеры карты; объект реестра у игрока (0) и у чужих машин (`i + 1`).
     pub script: Option<Script>,
     entities: Vec<Option<i32>>,
@@ -1225,6 +1239,8 @@ impl Drive {
             water_damage: 0.0,
             wave_count: 0,
             game_over: false,
+            player_hits: Vec::new(),
+            player_hits_total: 0,
             script: None,
             entities: Vec::new(),
             deaths: Vec::new(),
@@ -1335,6 +1351,12 @@ impl Drive {
         let lost = before - unit.health;
         let share = lost / unit.max_health.max(1.0);
         let victim_belong = unit.belong;
+        if victim == Who::Player && lost > 0.0 {
+            let from = attacker.map(|a| self.center(a, level));
+            let seq = self.player_hits.last().map_or(self.player_hits_total, |h| h.seq + 1);
+            self.player_hits_total = seq + 1;
+            self.player_hits.push(PlayerHit { seq, ms: self.clock_ms(), from, kind, damage: lost });
+        }
         // Урон от игрока портит отношение группировки жертвы к нему (`Chassis::_OnHealth…`).
         if attacker == Some(Who::Player) && victim != Who::Player && victim_belong != self.player.belong && lost > 0.0 {
             self.lose_reputation(victim_belong, share);
@@ -2669,6 +2691,8 @@ impl Drive {
         self.seed = seed;
         lap(6, &mut self.prof);
         self.clock += physics::STEP as f64;
+        let ms = self.clock_ms();
+        self.player_hits.retain(|h| ms < h.ms + 1000);
         let clock = self.clock;
         for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
             let center = self.center(who, level);
@@ -2817,6 +2841,16 @@ impl Drive {
     }
 
     /// Машина игрока для интерфейса.
+    /// Где камера и куда смотрит по рыску (градусы, 0 — север, по часовой).
+    pub fn camera_view(&self) -> (Vec3, f32) {
+        (self.camera_pos, self.orbit_yaw)
+    }
+
+    /// Мс с начала прогона.
+    pub fn clock_ms(&self) -> u64 {
+        (self.clock * 1000.0) as u64
+    }
+
     pub fn player_status(&self) -> PlayerStatus {
         let u = &self.player;
         let part = |role: Role| u.parts.iter().find(|p| p.role == role && p.attached()).map(|p| (p.durability.max(0.0), p.max_durability));
