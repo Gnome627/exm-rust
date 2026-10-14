@@ -101,6 +101,8 @@ pub struct Target {
     /// Группировка (`Belong`) и радиус обзора (`LookRadius`).
     pub belong: i32,
     pub look_radius: f32,
+    /// Радиус препятствия для ИИ (`IntersectionRadius`).
+    pub intersection: f32,
     /// Орудие и номера расстановок его основания и ствола.
     pub gun: Option<(vehicle::GunSpec, usize, usize)>,
 }
@@ -115,6 +117,8 @@ pub struct Breakable {
     pub critical_energy: f32,
     /// `Destroyable` прототипа: снаряд уничтожает объект, а не просто попадает в него.
     pub destroyable: bool,
+    /// Радиус препятствия для ИИ (`IntersectionRadius`), 0 — не препятствие.
+    pub intersection: f32,
 }
 
 /// Цвета погоды на одно время суток, 0..1.
@@ -440,6 +444,7 @@ fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
             mass: game.prototype_f32(proto, "Mass").unwrap_or(100.0),
             critical_energy: game.prototype_f32(proto, "CriticalHitEnergy").unwrap_or(0.0),
             destroyable: game.prototype_f32(proto, "Destroyable").unwrap_or(0.0) > 0.0,
+            intersection: game.prototype_f32(proto, "IntersectionRadius").unwrap_or(0.0),
         }
     })
 }
@@ -470,6 +475,7 @@ fn place_prototype(game: &Game, proto: &str, belong: i32, pos: Vec3, rot: Quat, 
                     rot,
                     belong,
                     look_radius: game.prototype_f32(proto, "LookRadius").unwrap_or(0.0),
+                    intersection: game.prototype_f32(proto, "IntersectionRadius").unwrap_or(0.0),
                     gun: spec.guns.into_iter().next().map(|g| {
                         let (b, r) = (first + g.base, first + g.barrel);
                         (g, b, r)

@@ -11,6 +11,7 @@ use crate::level::Level;
 use crate::render::{self, Renderer};
 use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATER};
 use crate::physics;
+use crate::pilot::{self, force_to_point, passed_point, Pilot};
 use crate::script::Script;
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
@@ -346,8 +347,10 @@ pub struct Unit {
     blown: usize,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
-    /// Водитель ИИ: разворот, застревание.
+    /// Водитель ИИ: разворот, застревание; радиусы препятствия и обзора (`IntersectionRadius`, `LookRadius`).
     pilot: Pilot,
+    radius: f32,
+    look_radius: f32,
     /// Габариты корпуса; взрывная волна при гибели; число настоящих частей (без стволов и подвески).
     size: Vec3,
     blast: Option<Blast>,
@@ -409,6 +412,8 @@ impl Unit {
             gone: false,
             prototype: spec.prototype.clone(),
             pilot: Pilot::default(),
+            radius: game.prototype_f32(&spec.prototype, "IntersectionRadius").unwrap_or(0.0),
+            look_radius: game.prototype_f32(&spec.prototype, "LookRadius").unwrap_or(0.0),
             size: spec.size(),
             blast: spec.blast,
         }
@@ -649,118 +654,45 @@ impl Unit {
     }
 }
 
-/// Водитель ИИ (`Vehicle::_DriveBySteeringForce` и проверка застревания в `_CalcSteeringForce`).
-#[derive(Default)]
-struct Pilot {
-    /// Разворот назад: 0 — ещё не решено, 1 — не нужен, 2 — разгон задом, 3 — торможение.
-    turning_back: u8,
-    previous_force: Vec3,
-    stuck_timer: f32,
-    stuck_pos: Vec3,
-    was_stuck: bool,
-}
-
-/// Угол от носа машины на точку, справа — плюс (`Vehicle::_GetAngleTo`).
-fn angle_to(place: Mat4, point: Vec3) -> f32 {
-    let to = point - place.w_axis.truncate();
-    if to.length() < 0.01 {
-        return 0.0;
+/// Препятствия для объезда ИИ на этом шаге: статика карты, машины, ломаемые объекты, турели,
+/// ящики и поселения (`IntersectionManager`: всё, у чего есть шар пересечения).
+#[allow(clippy::too_many_arguments)]
+fn collect_obstacles(
+    physics: &physics::Physics,
+    player: &Unit,
+    others: &[Unit],
+    chests: &[Chest],
+    chest_radius: f32,
+    targets: &[(Vec3, f32)],
+    target_health: &[f32],
+    statics: &[pilot::Obstacle],
+    settlements: &[(i32, f32)],
+    world: &world::World,
+) -> Vec<pilot::Obstacle> {
+    let mut v = statics.to_vec();
+    let units = std::iter::once(player).chain(others.iter()).enumerate();
+    for (key, u) in units.filter(|(_, u)| !u.gone && u.radius > 0.01) {
+        let pos = physics.car_transform(&u.car).w_axis.truncate();
+        v.push(pilot::Obstacle { pos, vel: physics.car_velocity(&u.car), radius: u.radius, cuboid: None, owner: Some(key) });
     }
-    let local = place.inverse().transform_vector3(to.normalize());
-    let angle = local.z.clamp(-0.999_999, 0.999_999).acos();
-    if local.x < 0.0 { -angle } else { angle }
-}
-
-impl Pilot {
-    /// Газ и руль к силе руления (длина — не больше 1).
-    fn drive(&mut self, place: Mat4, velocity: Vec3, force: Vec3) -> physics::Input {
-        let forward_moving = place.transform_vector3(Vec3::Z).dot(velocity) > 0.0;
-        let angle = angle_to(place, place.w_axis.truncate() + force);
-        let mut steer = angle;
-        let mut throttle = angle.abs();
-        // Разворот: если цель сзади, машина сдаёт назад с вывернутым рулём.
-        if throttle < 2.513_274 && forward_moving && velocity.length() > 8.333_334 {
-            self.turning_back = 1;
-        } else {
-            match self.turning_back {
-                0 => self.turning_back = if throttle >= std::f32::consts::FRAC_PI_2 { 2 } else { 1 },
-                2 if throttle < 0.942_477_9 => self.turning_back = 3,
-                3 if velocity.length_squared() < 1.0 => self.turning_back = 1,
-                1 if throttle > 1.884_955_8 => self.turning_back = 2,
-                _ => {}
-            }
-        }
-        if self.turning_back == 1 {
-            if throttle > 0.523_598_8 {
-                steer = steer.signum() * 0.523_598_8;
-            }
-            steer *= 1.909_859_3;
-            throttle = force.length() * (4.0 - steer.abs() * 2.7) * 0.25;
-        } else if self.turning_back == 2 {
-            steer = -(if steer >= 0.0 { 1.0 } else { -1.0 });
-            throttle = -1.0;
-        } else {
-            steer = 0.0;
-            throttle = 0.0;
-        }
-        // Застряв, машина рулит и едет наоборот.
-        let flip = if self.was_stuck { -1.0 } else { 1.0 };
-        physics::Input { throttle: force.length().clamp(0.0, 1.0) * flip * throttle, steer: steer.clamp(-1.0, 1.0) * flip, handbrake: false }
-    }
-
-    /// Проверка застревания: за секунду ровного руления сдвинулась меньше чем на 0,3 м — 2 секунды
-    /// ехать наоборот.
-    fn check_stuck(&mut self, force: Vec3, pos: Vec3) {
-        self.stuck_timer -= physics::STEP;
-        if !self.was_stuck && force.dot(self.previous_force) < 0.0 {
-            self.stuck_timer = 1.0;
-        }
-        self.previous_force = force;
-        if self.stuck_timer < 0.0 {
-            if self.was_stuck {
-                self.was_stuck = false;
-                self.stuck_timer = 1.0;
-            } else if pos.distance_squared(self.stuck_pos) < 0.1 {
-                self.was_stuck = true;
-                self.stuck_timer = 2.0;
-            } else {
-                self.stuck_pos = pos;
-                self.stuck_timer = 1.0;
-            }
+    v.extend(physics.breakable_obstacles().map(|(pos, vel, radius)| pilot::Obstacle { pos, vel, radius, cuboid: None, owner: None }));
+    for (&(pos, radius), &health) in targets.iter().zip(target_health) {
+        if health > 0.0 && radius > 0.01 {
+            v.push(pilot::Obstacle { pos, vel: Vec3::ZERO, radius, cuboid: None, owner: None });
         }
     }
-}
-
-/// Сила к точке пути (`_CalcSteeringForceToPathPoint`): единичная по земле, ноль — пока машина
-/// внутри круга торможения перед крутым поворотом в этой точке.
-fn force_to_point(pos: Vec3, speed: f32, point: Vec3, next: Vec3) -> Vec3 {
-    let next_angle = turn_angle(pos, point, next);
-    let to = Vec3::new(point.x - pos.x, 0.0, point.z - pos.z);
-    let braking = next_angle.abs() * speed * speed * 0.025_484_2;
-    let scale = if next_angle.abs() <= 0.157_079_64 || braking <= to.length() { 1.0 } else { 0.0 };
-    to.normalize_or_zero() * scale
-}
-
-/// Угол поворота пути в точке (`GetAngleBetween`): совпадающие точки — разворот (π).
-fn turn_angle(pos: Vec3, point: Vec3, next: Vec3) -> f32 {
-    if point.distance(next) < 0.01 {
-        return std::f32::consts::PI;
+    if chest_radius > 0.01 {
+        for c in chests {
+            let pos = physics.body_transform(c.body).w_axis.truncate();
+            v.push(pilot::Obstacle { pos, vel: physics.body_velocity(c.body), radius: chest_radius, cuboid: None, owner: None });
+        }
     }
-    let a = Vec3::new(point.x - pos.x, 0.0, point.z - pos.z).normalize_or_zero();
-    let b = Vec3::new(next.x - point.x, 0.0, next.z - point.z).normalize_or_zero();
-    a.dot(b).clamp(-1.0, 1.0).acos()
-}
-
-/// Точка пройдена (`_bPassedPathPoint`): машина в круге проверки и за линией поперёк пути.
-fn passed_point(pos: Vec3, size: Vec3, point: Vec3, next: Vec3, precisely: bool) -> bool {
-    let angle = turn_angle(pos, point, next).abs().min(2.513_274);
-    let mut radius = ((2.2 - angle * 0.795_774_7) * size.x).max(size.length() * 0.5);
-    if !precisely {
-        radius *= 3.0;
+    for &(id, radius) in settlements {
+        if let Some(e) = world.get(id) {
+            v.push(pilot::Obstacle { pos: e.pos, vel: Vec3::ZERO, radius, cuboid: None, owner: None });
+        }
     }
-    let normal = Vec3::new(next.x - point.x, 0.0, next.z - point.z).normalize_or_zero();
-    let origin = point - normal * size.x * 0.2;
-    Vec3::new(point.x - pos.x, 0.0, point.z - pos.z).length() < radius && pos.x * normal.x + pos.z * normal.z > origin.x * normal.x + origin.z * normal.z
+    v
 }
 
 /// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
@@ -871,6 +803,13 @@ pub struct Drive {
     retired: Vec<(String, usize)>,
     chest_model: Option<String>,
     chest_life: f32,
+    /// Препятствия для ИИ: коробки статики, радиус ящика, поселения (объект и радиус), числа объезда.
+    static_obstacles: Vec<pilot::Obstacle>,
+    /// Цели (турели): место и радиус препятствия.
+    target_obstacles: Vec<(Vec3, f32)>,
+    chest_radius: f32,
+    settlements: Vec<(i32, f32)>,
+    avoid: pilot::Avoidance,
     /// Точка в мире, куда смотрит камера (туда наводятся орудия), и сам луч взгляда.
     aim: Vec3,
     look_from: Vec3,
@@ -981,7 +920,8 @@ impl Drive {
                 })
             })
             .collect();
-        println!("твёрдых тел обстановки: {solids}, чужих машин: {}", others.len());
+        let static_obstacles = pilot::load_static(&level.dir.join(level.keys.get("STATICOBSTACLES").map_or("static_obstacles.xml", |s| s.trim())));
+        println!("твёрдых тел обстановки: {solids}, чужих машин: {}, препятствий для ИИ: {}", others.len(), static_obstacles.len());
         println!(
             "машина {}: частей {}, колёс {}, масса {:.0}, предел {:.0} км/ч",
             spec.prototype,
@@ -1021,6 +961,11 @@ impl Drive {
             retired: Vec::new(),
             chest_model: game.prototype_model(CHEST_PROTOTYPE).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
             chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
+            static_obstacles,
+            chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
+            target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
+            settlements: Vec::new(),
+            avoid: pilot::Avoidance::load(&game.root),
             aim: grounded(start_pos) + forward * 300.0,
             look_from: grounded(start_pos),
             look_dir: forward,
@@ -1590,6 +1535,13 @@ impl Drive {
             }
         }
         self.entities = entities;
+        // Поселения — тоже препятствия для ИИ (шар `IntersectionRadius`).
+        self.settlements = w
+            .entities
+            .iter()
+            .filter(|e| matches!(e.class.as_str(), "Town" | "Lair"))
+            .filter_map(|e| Some((e.id, game.prototype_f32(&e.prototype, "IntersectionRadius").filter(|&r| r > 0.01)?)))
+            .collect();
         let started = std::time::Instant::now();
         match Script::new(&game.root, w, &map_dir) {
             Ok(script) => {
@@ -1636,9 +1588,12 @@ impl Drive {
         }
         self.deaths.clear();
         script.update(physics::STEP, &deaths, &mut self.inside);
-        // Машины ИИ едут к своему месту назначения (`MOVE_MOVING_BY_STEERING_FORCE`).
+        // Машины ИИ едут к своему месту назначения (`MOVE_MOVING_BY_STEERING_FORCE`), объезжая
+        // препятствия.
         {
             let mut sh = script.shared.borrow_mut();
+            let driving = self.entities.iter().skip(1).any(|id| id.and_then(|id| sh.world.get(id)).is_some_and(|e| e.destination.is_some()));
+            let obstacles = if driving { collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world) } else { Vec::new() };
             for (n, id) in self.entities.iter().enumerate().skip(1) {
                 let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
                 let Some(e) = sh.world.get_mut(id) else { continue };
@@ -1656,7 +1611,9 @@ impl Drive {
                     unit.car.pilot = None;
                     continue;
                 }
-                let force = force_to_point(pos, velocity.length(), point, point).clamp_length_max(1.0);
+                let me = pilot::Me { pos, vel: velocity, forward: place.z_axis.truncate(), size: unit.size, radius: unit.radius, look_radius: unit.look_radius, key: n };
+                let attraction = force_to_point(pos, velocity.length(), point, point);
+                let force = pilot::steering_force(&me, &obstacles, attraction, point, &self.avoid);
                 unit.pilot.check_stuck(force, pos);
                 unit.car.pilot = Some(unit.pilot.drive(place, velocity, force));
                 unit.car.cruise = unit.car.cruise.min(13.888_889);

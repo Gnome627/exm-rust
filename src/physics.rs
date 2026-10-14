@@ -58,6 +58,8 @@ struct BreakableBody {
     /// Масса в единицах оригинала и разрушаем ли объект — для урона машине от удара о него.
     mass: f32,
     destroyable: bool,
+    /// Радиус препятствия для ИИ.
+    radius: f32,
 }
 
 /// Обо что ударился корпус машины.
@@ -326,7 +328,7 @@ impl Physics {
                 .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
             let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
             self.breakable_colliders.insert(handle, self.breakables.len());
-            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable });
+            self.breakables.push(BreakableBody { body, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection });
         }
 
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
@@ -967,6 +969,20 @@ impl Physics {
             let (t, q) = (body.translation(), body.rotation().coords);
             Some((b.placement, Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x, t.y, t.z))))
         })
+    }
+
+    /// Ломаемые объекты, которые ИИ объезжает: место, скорость и радиус.
+    pub fn breakable_obstacles(&self) -> impl Iterator<Item = (Vec3, Vec3, f32)> + '_ {
+        self.breakables.iter().filter(|b| !b.removed && b.radius > 0.01).map(|b| {
+            let body = &self.bodies[b.body];
+            let (t, v) = (body.translation(), body.linvel());
+            (Vec3::new(t.x, t.y, t.z), Vec3::new(v.x, v.y, v.z), b.radius)
+        })
+    }
+
+    pub fn body_velocity(&self, body: RigidBodyHandle) -> Vec3 {
+        let v = self.bodies[body].linvel();
+        Vec3::new(v.x, v.y, v.z)
     }
 
     pub fn broken_count(&self) -> usize {
