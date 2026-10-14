@@ -11,6 +11,9 @@ use crate::level::Level;
 use crate::render::{self, Renderer};
 use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATER};
 use crate::physics;
+use crate::script::Script;
+use crate::world::{self, Command, Kind};
+use std::collections::HashSet;
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
@@ -736,6 +739,17 @@ pub struct Drive {
     pub wave_count: u32,
     /// Машина игрока погибла — игра окончена (в оригинале постэффект `Dead` и скрипт `PlayerDead`).
     pub game_over: bool,
+    /// Скрипты игры и триггеры карты; объект реестра у игрока (0) и у чужих машин (`i + 1`).
+    pub script: Option<Script>,
+    entities: Vec<Option<i32>>,
+    /// Машины, погибшие на этом шаге, — для событий триггеров.
+    deaths: Vec<Who>,
+    inside: HashSet<(i32, i32)>,
+    /// Машины и постройки, созданные скриптами: появятся в мире при ближайшей синхронизации.
+    spawn: Vec<i32>,
+    /// Сколько построек и машин скрипты поставили в мир.
+    pub placed: u32,
+    pub spawned_cars: u32,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
@@ -866,6 +880,13 @@ impl Drive {
             water_damage: 0.0,
             wave_count: 0,
             game_over: false,
+            script: None,
+            entities: Vec::new(),
+            deaths: Vec::new(),
+            inside: HashSet::new(),
+            spawn: Vec::new(),
+            placed: 0,
+            spawned_cars: 0,
             camera_height: spec.camera_height,
             camera_max_dist: spec.camera_max_dist,
             orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
@@ -1001,6 +1022,7 @@ impl Drive {
         }
         unit.die(game, physics, &mut seed);
         self.seed = seed;
+        self.deaths.push(victim);
         match victim {
             Who::Player => {
                 self.game_over = true;
@@ -1392,6 +1414,140 @@ impl Drive {
         }
     }
 
+    /// Подключить скрипты: реестр объектов сцены, `core.lua` и `server.lua`, триггеры карты.
+    /// Машины мира связываются с объектами реестра по именам из сцены.
+    pub fn start_scripts(&mut self, game: &Game, level: &Level) {
+        let map_dir = game.root.join("data/maps").join(&level.name);
+        let mut w = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
+        let mut entities = vec![w.player_vehicle()];
+        entities.extend(level.vehicles.iter().map(|v| w.find(&v.name).filter(|_| !v.name.is_empty())));
+        for (n, id) in entities.iter().enumerate() {
+            if let Some(e) = id.and_then(|id| w.get_mut(id)) {
+                e.kind = Kind::Vehicle(Some(n));
+            }
+        }
+        self.entities = entities;
+        let started = std::time::Instant::now();
+        match Script::new(&game.root, w, &map_dir) {
+            Ok(script) => {
+                let sh = script.shared.borrow();
+                println!(
+                    "скрипты: файлов {}, триггеров {}, объектов сцены {}, за {:.2} с",
+                    sh.report.files.len(),
+                    sh.triggers.len(),
+                    sh.world.entities.len(),
+                    started.elapsed().as_secs_f32()
+                );
+                drop(sh);
+                self.script = Some(script);
+            }
+            Err(e) => eprintln!("скрипты не загрузились: {e:#}"),
+        }
+    }
+
+    /// Машина по номеру связи с реестром: 0 — игрок, `i + 1` — чужая.
+    fn unit_by_link(&self, n: usize) -> Option<&Unit> {
+        if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }
+    }
+
+    /// Шаг скриптов: реестр узнаёт, где машины и кто погиб, триггеры срабатывают, просьбы
+    /// скриптов исполняются.
+    fn run_scripts(&mut self) {
+        let Some(script) = self.script.as_mut() else { return };
+        let mut deaths = Vec::new();
+        {
+            let mut sh = script.shared.borrow_mut();
+            for (n, id) in self.entities.iter().enumerate() {
+                let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
+                let place = self.physics.car_transform(&unit.car);
+                let Some(e) = sh.world.get_mut(id) else { continue };
+                e.pos = place.w_axis.truncate();
+                e.rot = Quat::from_mat4(&place);
+                e.health = Some((unit.health.max(0.0), unit.max_health));
+                e.size = unit.size;
+                let who = if n == 0 { Who::Player } else { Who::Other(n - 1) };
+                if self.deaths.contains(&who) {
+                    deaths.push(e.name.clone());
+                }
+            }
+        }
+        self.deaths.clear();
+        script.update(physics::STEP, &deaths, &mut self.inside);
+        let (commands, created) = {
+            let mut sh = script.shared.borrow_mut();
+            (std::mem::take(&mut sh.world.commands), std::mem::take(&mut sh.world.created))
+        };
+        self.spawn.extend(created);
+        for command in commands {
+            match command {
+                Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.entities.iter().any(|e| *e == Some(id)) => {
+                    let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
+                    let rot = match command {
+                        Command::SetRotation(_, r) => Some(r),
+                        _ => None,
+                    };
+                    let pos = match command {
+                        Command::SetPosition(_, p) => Some(p),
+                        _ => None,
+                    };
+                    if let Some(body) = self.unit_by_link(n).map(|u| u.car.body()) {
+                        let at = pos.unwrap_or(self.physics.body_transform(body).w_axis.truncate());
+                        self.physics.place_car(body, at, rot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
+    /// у них есть место, они встают в мир — пока на тормозе, без водителя.
+    fn spawn_scripted(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut waiting = Vec::new();
+        for id in std::mem::take(&mut self.spawn) {
+            let (proto, pos, rot, belong, kind) = {
+                let sh = script.shared.borrow();
+                let Some(e) = sh.world.get(id) else { continue };
+                (e.prototype.clone(), e.pos, e.rot, e.belong, e.kind)
+            };
+            if pos == Vec3::ZERO {
+                waiting.push(id);
+                continue;
+            }
+            // Пустышка или узел с моделью (`DummyObject`, `SgNodeObject`) и ломаемый объект из
+            // скрипта: модель встаёт в мир неподвижной и твёрдой.
+            if kind != Kind::Vehicle(None) {
+                let (model, scale) = {
+                    let sh = script.shared.borrow();
+                    let e = sh.world.get(id);
+                    (e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase)), e.map_or(1.0, |e| e.scale))
+                };
+                let Some(model) = model.filter(|m| game.model_file(m).is_some()) else { continue };
+                if let Some(handle) = renderer.add_dynamic(game, &model) {
+                    renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                }
+                self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
+                self.placed += 1;
+                continue;
+            }
+            match vehicle::build(game, &proto) {
+                Ok(spec) => {
+                    let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
+                    let unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    self.others.push(unit);
+                    self.entities.push(Some(id));
+                    self.spawned_cars += 1;
+                    if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                        e.kind = Kind::Vehicle(Some(self.others.len()));
+                    }
+                }
+                Err(e) => eprintln!("машина скрипта {proto}: {e:#}"),
+            }
+        }
+        self.spawn = waiting;
+    }
+
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
         // Волны, поднятые на прошлом шаге.
         for wave in std::mem::take(&mut self.waves) {
@@ -1462,6 +1618,7 @@ impl Drive {
             unit.dead_step(game, &mut self.physics, &mut seed);
         }
         self.seed = seed;
+        self.run_scripts();
         for chest in &mut self.chests {
             chest.life -= physics::STEP;
             if chest.life <= 0.0 && chest.life + physics::STEP > 0.0 {
@@ -1520,6 +1677,7 @@ impl Drive {
 
     /// Передать рендеру всё, что сдвинулось или сменило вид.
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        self.spawn_scripted(game, level, renderer);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`);
         // разрушаемый объект — своими обломками.
         let hidden = Mat4::from_scale(Vec3::ZERO);

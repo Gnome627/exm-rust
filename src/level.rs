@@ -162,6 +162,8 @@ pub struct PlayerStart {
     pub pos: Vec3,
     pub rot: Quat,
     pub belong: i32,
+    /// Имя объекта сцены: по нему его находят скрипты.
+    pub name: String,
 }
 
 impl Level {
@@ -395,6 +397,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
     let p = car.attr_floats("Pos").filter(|p| p.len() >= 3)?;
     Some(PlayerStart {
         prototype: car.attr("Prototype")?.to_string(),
+        name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
         pos: Vec3::new(p[0], p[1], p[2]),
         rot: parse_rot(car.attr_floats("Rot")),
@@ -413,6 +416,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         match pos {
             Some(p) if game.prototype_attr(proto, "Class") == Some("Vehicle") => out.push(PlayerStart {
                 prototype: proto.to_string(),
+                name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),
                 rot: parse_rot(obj.attr_floats("Rot")),

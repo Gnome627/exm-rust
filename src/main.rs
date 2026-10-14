@@ -12,6 +12,8 @@ mod level;
 mod physics;
 mod render;
 mod roads;
+mod script;
+mod world;
 mod vehicle;
 
 use anyhow::{bail, Context, Result};
@@ -49,6 +51,7 @@ exm [карта] [параметры]
   --fire-from сек       с какой секунды держать гашетку (по умолчанию с первой)
   --turn сек рыск тангаж  с этой секунды смотреть в другую сторону
   --trailer прототип    прицепить к машине игрока прицеп (MolokovozTrailer)
+  --scripts             загрузить скрипты игры и триггеры карты, напечатать сводку
   --vehicle прототип    другая машина игрока (проверка: Ural01, Belaz01…)
   --part гнездо прототип  поставить в гнездо другую часть, можно несколько раз
   --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
@@ -75,13 +78,15 @@ struct Args {
     fire: bool,
     steer: f32,
     outfit: drive::Outfit,
+    /// Загрузить скрипты игры и триггеры карты и напечатать сводку.
+    scripts: bool,
     /// С какой секунды держать гашетку и когда перевести взгляд: секунда, рыск, тангаж.
     fire_from: f32,
     turn: Option<(f32, f32, f32)>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), fire_from: 1.0, turn: None };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -93,6 +98,7 @@ fn parse_args() -> Result<Args> {
             "--game" => args.game = Some(value("--game")?.into()),
             "--shot" => args.shot = Some(value("--shot")?.into()),
             "--info" => args.info = true,
+            "--scripts" => args.scripts = true,
             "--drive" => args.drive = Some(value("--drive")?.parse().context("--drive ждёт число секунд")?),
             "--car" => {
                 let mut car = [0.0; 3];
@@ -223,6 +229,9 @@ fn main() -> Result<()> {
     let level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
     println!("уровень прочитан за {:.2} с", started.elapsed().as_secs_f32());
 
+    if args.scripts {
+        return scripts_report(&game, &level, args.drive.unwrap_or(10.0));
+    }
     if args.info && args.shot.is_none() {
         print_info(&level, None);
         return Ok(());
@@ -262,6 +271,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
     if let Some(seconds) = args.drive {
         match Drive::new(game, level, &mut renderer, args.car, &args.outfit) {
             Some(mut drive) => {
+                drive.start_scripts(game, level);
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 for i in 0..=steps {
@@ -313,6 +323,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.crash_damage,
                     drive.water_damage
                 );
+                print_scripts(&drive);
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
                 }
@@ -438,6 +449,7 @@ impl App {
         let mut camera = start_camera(&self.args, &self.level);
         let mut drive = drive;
         if let Some(drive) = &mut drive {
+            drive.start_scripts(&self.game, &self.level);
             let (pos, target) = drive.chase(0.0, &self.level);
             camera.pos = pos;
             camera.look_at(target);
@@ -624,5 +636,59 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+    }
+}
+
+/// Сводка по скриптам: что загрузилось, где ошибки, каких функций движка не хватает. Скрипты
+/// идут `seconds` секунд игрового времени, машина игрока стоит на месте старта.
+fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
+    let map_dir = game.root.join("data/maps").join(&level.name);
+    let mut world = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
+    if let Some(v) = world.player_vehicle().and_then(|v| world.get_mut(v)) {
+        v.kind = world::Kind::Vehicle(Some(0));
+    }
+    let objects = world.entities.len();
+    let mut script = script::Script::new(&game.root, world, &map_dir)?;
+    let mut inside = std::collections::HashSet::new();
+    for _ in 0..(seconds / physics::STEP) as usize {
+        script.update(physics::STEP, &[], &mut inside);
+    }
+    let sh = script.shared.borrow();
+    let r = &sh.report;
+    println!("объектов сцены: {objects}, скриптов загружено: {}", r.files.len());
+    let on = sh.triggers.iter().filter(|t| t.state != script::State::Off).count();
+    println!("триггеров: {}, со скриптом: {}, включены после {seconds} с: {on}", sh.triggers.len(), sh.triggers.iter().filter(|t| t.has_script).count());
+    let fired: Vec<String> = r.fired.iter().map(|(n, c)| format!("{n}×{c}")).collect();
+    println!("сработали: {}", fired.join(", "));
+    println!("ошибок: {}", r.errors.len());
+    for e in r.errors.iter().take(40) {
+        println!("  {e}");
+    }
+    for (title, map) in [("не хватает функций", &r.missing), ("не хватает методов", &r.missing_methods)] {
+        let mut list: Vec<_> = map.iter().collect();
+        list.sort_by(|a, b| b.1.cmp(a.1));
+        println!("{title}: {}", list.len());
+        for (name, n) in list.iter().take(60) {
+            println!("  {name} ×{n}");
+        }
+    }
+    Ok(())
+}
+
+/// Итог скриптов после прогона: что сработало, ошибки, чего не хватило.
+fn print_scripts(drive: &Drive) {
+    let Some(script) = &drive.script else { return };
+    let sh = script.shared.borrow();
+    let r = &sh.report;
+    let fired: Vec<String> = r.fired.iter().map(|(n, c)| format!("{n}×{c}")).collect();
+    println!("триггеры сработали: {}", fired.join(", "));
+    println!("скрипты поставили: построек {}, машин {}", drive.placed, drive.spawned_cars);
+    for e in r.errors.iter().take(10) {
+        println!("  ошибка скрипта: {e}");
+    }
+    let mut missing: Vec<String> = r.missing.iter().map(|(n, c)| format!("{n}×{c}")).collect();
+    missing.extend(r.missing_methods.iter().map(|(n, c)| format!("{n}×{c}")));
+    if !missing.is_empty() {
+        println!("скриптам не хватило ({}): {}", missing.len(), missing.iter().take(20).cloned().collect::<Vec<_>>().join(", "));
     }
 }

@@ -10,6 +10,7 @@ bytemuck = { version = "1", features = ["derive"] }
 encoding_rs = "0.8"
 glam = { version = "0.29", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
+mlua = { version = "0.10", features = ["lua51", "vendored"] }
 pollster = "0.4"
 rapier3d = "0.22"
 wgpu = "24"

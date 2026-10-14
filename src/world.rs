@@ -1,0 +1,193 @@
+//! Объекты сцены как сущности (`ObjContainer` оригинала): у каждого номер, имя, прототип, класс,
+//! группировка, место, родитель и дети. Через этот реестр к объектам обращаются скрипты; бой и
+//! физика (`drive.rs`) отражают в нём положение и гибель машин, а просьбы скриптов к миру
+//! (`commands`) забирают и исполняют.
+
+use crate::formats::xml;
+use crate::game::Game;
+use glam::{Quat, Vec3};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Чем объект является для движка.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// Игрок (`Player`): владелец машины игрока.
+    Player,
+    /// Машина: игрока или чужая (номер в `Drive::others`), пока не известно — `None`.
+    Vehicle(Option<usize>),
+    /// Локация (`Location`): шар, в который въезжают.
+    Location,
+    /// Триггер карты: номер в `Story::triggers`.
+    Trigger(usize),
+    Other,
+}
+
+pub struct Entity {
+    pub id: i32,
+    pub name: String,
+    pub prototype: String,
+    pub class: String,
+    pub belong: i32,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub radius: f32,
+    pub parent: Option<i32>,
+    pub children: Vec<i32>,
+    pub kind: Kind,
+    pub alive: bool,
+    /// Здоровье, если объект его имеет (машины), и деньги игрока.
+    pub health: Option<(f32, f32)>,
+    pub money: i64,
+    /// Габариты (у машин — корпуса), м.
+    pub size: Vec3,
+    /// Модель, которую объекту задал скрипт (`SetModelName`, `SetSgNode`), и масштаб.
+    pub model: Option<String>,
+    pub scale: f32,
+}
+
+/// Просьба скрипта к миру, которую исполняет бой и физика.
+#[derive(Debug, Clone)]
+pub enum Command {
+    SetPosition(i32, Vec3),
+    SetRotation(i32, Quat),
+    SetHealth(i32, f32),
+    Kill(i32),
+}
+
+#[derive(Default)]
+pub struct World {
+    pub entities: Vec<Entity>,
+    by_name: HashMap<String, i32>,
+    /// Прототипы по номеру (`GetPrototypeId`).
+    pub prototypes: Vec<String>,
+    pub commands: Vec<Command>,
+    /// Объекты, созданные скриптами (`CreateNewObject`): бою и физике их ещё предстоит поставить.
+    pub created: Vec<i32>,
+    pub player: Option<i32>,
+    pub level_name: String,
+    /// Сторона карты, м.
+    pub level_size: f32,
+    /// Игровое время (`SetGameTime`): день, час, минута…, как его задали скрипты.
+    pub game_time: Vec<f32>,
+    /// Секунд с начала карты.
+    pub clock: f64,
+    /// Класс каждого прототипа (с наследованием), по имени в нижнем регистре.
+    pub classes: HashMap<String, String>,
+}
+
+impl World {
+    /// Реестр из `dynamicscene.xml` карты.
+    pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
+        let mut w = World { level_name: level_name.to_string(), level_size, ..Default::default() };
+        w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
+        if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
+            w.collect(game, &doc, None);
+        }
+        w
+    }
+
+    fn collect(&mut self, game: &Game, node: &xml::Element, parent: Option<i32>) {
+        for obj in node.children_named("Object") {
+            let prototype = obj.attr("Prototype").unwrap_or("").to_string();
+            let class = game.prototype_attr(&prototype, "Class").unwrap_or("").to_string();
+            let pos = obj.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+            let rot = obj.attr_floats("Rot").filter(|v| v.len() >= 4).map_or(Quat::IDENTITY, |v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
+            let kind = match class.as_str() {
+                "Player" => Kind::Player,
+                "Vehicle" => Kind::Vehicle(None),
+                c if c.contains("Location") => Kind::Location,
+                _ => Kind::Other,
+            };
+            let id = self.add(Entity {
+                id: 0,
+                name: obj.attr("Name").unwrap_or("").to_string(),
+                radius: obj.attr_f32("Radius").or_else(|| game.prototype_f32(&prototype, "Radius")).unwrap_or(0.0),
+                prototype,
+                class,
+                belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
+                pos,
+                rot,
+                parent,
+                children: Vec::new(),
+                kind,
+                alive: true,
+                health: None,
+                money: obj.attr("Money").and_then(|m| m.trim().parse().ok()).unwrap_or(0),
+                size: Vec3::splat(2.0),
+                model: None,
+                scale: 1.0,
+            });
+            if kind == Kind::Player && self.player.is_none() {
+                self.player = Some(id);
+            }
+            self.collect(game, obj, Some(id));
+        }
+    }
+
+    pub fn add(&mut self, mut e: Entity) -> i32 {
+        let id = self.entities.len() as i32;
+        e.id = id;
+        if !e.name.is_empty() {
+            self.by_name.entry(e.name.to_ascii_lowercase()).or_insert(id);
+        }
+        if let Some(p) = e.parent {
+            self.entities[p as usize].children.push(id);
+        }
+        self.entities.push(e);
+        id
+    }
+
+    pub fn find(&self, name: &str) -> Option<i32> {
+        self.by_name.get(&name.to_ascii_lowercase()).copied().filter(|&id| self.entities[id as usize].alive)
+    }
+
+    pub fn get(&self, id: i32) -> Option<&Entity> {
+        self.entities.get(usize::try_from(id).ok()?)
+    }
+
+    pub fn get_mut(&mut self, id: i32) -> Option<&mut Entity> {
+        self.entities.get_mut(usize::try_from(id).ok()?)
+    }
+
+    /// Машина игрока — первая машина среди детей игрока.
+    pub fn player_vehicle(&self) -> Option<i32> {
+        let player = self.get(self.player?)?;
+        player.children.iter().copied().find(|&c| matches!(self.entities[c as usize].kind, Kind::Vehicle(_)))
+    }
+
+    /// Класс прототипа и что он значит для движка.
+    pub fn class_of(&self, prototype: &str) -> (String, Kind) {
+        let class = self.classes.get(&prototype.to_ascii_lowercase()).cloned().unwrap_or_default();
+        let kind = match class.as_str() {
+            "Player" => Kind::Player,
+            "Vehicle" => Kind::Vehicle(None),
+            c if c.contains("Location") => Kind::Location,
+            _ => Kind::Other,
+        };
+        (class, kind)
+    }
+
+    /// Сделать `child` ребёнком `parent` (`AddChild`).
+    pub fn adopt(&mut self, parent: i32, child: i32) {
+        if let Some(old) = self.get(child).and_then(|c| c.parent) {
+            self.entities[old as usize].children.retain(|&c| c != child);
+        }
+        if let Some(c) = self.get_mut(child) {
+            c.parent = Some(parent);
+        }
+        if let Some(p) = self.get_mut(parent) {
+            p.children.push(child);
+        }
+    }
+
+    pub fn prototype_id(&mut self, name: &str) -> i32 {
+        match self.prototypes.iter().position(|p| p.eq_ignore_ascii_case(name)) {
+            Some(i) => i as i32,
+            None => {
+                self.prototypes.push(name.to_string());
+                self.prototypes.len() as i32 - 1
+            }
+        }
+    }
+}

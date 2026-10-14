@@ -258,6 +258,49 @@ impl Physics {
 
     /// Твёрдая обстановка карты: постройки, камни, мосты. Берётся сетка столкновений модели,
     /// а если её нет — примитивы. Возвращает число поставленных тел.
+    /// Твёрдая модель: её сетка столкновений, а если её нет — примитивы. `index` — расстановка
+    /// уровня, за которую коллайдер отвечает (по ней пуля узнаёт, во что попала).
+    fn add_model_solid(&mut self, model: &gam::Model, pos: Vec3, rot: Quat, scale: Vec3, index: Option<usize>) -> usize {
+        let place = iso(pos, rot);
+        let mut count = 0;
+        let mut insert = |this: &mut Self, collider: ColliderBuilder| {
+            let handle = this.colliders.insert(collider);
+            if let Some(index) = index {
+                this.solid_colliders.insert(handle, index);
+            }
+        };
+        if let Some(mesh) = &model.collision {
+            // Масштаб экземпляра запекается в вершины: у коллайдера своего масштаба нет.
+            let points = mesh.points.iter().map(|v| Point3::new(v[0] * scale.x, v[1] * scale.y, v[2] * scale.z)).collect();
+            let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+            insert(self, ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
+            return 1;
+        }
+        for geom in &model.geoms {
+            let [x, y, z, w] = geom.rotation;
+            let r = Quat::from_xyzw(x, y, z, w);
+            let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
+            let local = iso(Vec3::from(geom.translation) * scale, r);
+            let s = Vec3::from(geom.sizes) * scale;
+            let shape = match geom.kind {
+                gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
+                // Ось цилиндра в данных не подписана; берётся вертикальная — так стоят столбы.
+                gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
+                _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
+            };
+            insert(self, shape.position(place * local).friction(0.8));
+            count += 1;
+        }
+        count
+    }
+
+    /// Твёрдая модель, поставленная скриптом (`CreateNewDummyObject`).
+    pub fn add_solid(&mut self, game: &Game, model: &str, pos: Vec3, rot: Quat, scale: Vec3) {
+        if let Some(m) = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()) {
+            self.add_model_solid(&m, pos, rot, scale, None);
+        }
+    }
+
     pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
         self.load_soil(game, level);
         let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();
@@ -265,35 +308,7 @@ impl Physics {
         for (index, p) in level.placements.iter().enumerate().filter(|(_, p)| p.solid) {
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
             let Some(model) = model else { continue };
-            let place = iso(p.pos, p.rot);
-            if let Some(mesh) = &model.collision {
-                // Масштаб экземпляра запекается в вершины: у коллайдера своего масштаба нет.
-                let points = mesh.points.iter().map(|v| Point3::new(v[0] * p.scale.x, v[1] * p.scale.y, v[2] * p.scale.z)).collect();
-                let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
-                let handle = self.colliders.insert(ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
-                self.solid_colliders.insert(handle, index);
-                count += 1;
-                continue;
-            }
-            if model.geoms.is_empty() {
-                continue;
-            }
-            for geom in &model.geoms {
-                let [x, y, z, w] = geom.rotation;
-                let rot = Quat::from_xyzw(x, y, z, w);
-                let rot = if rot.length_squared() > 1e-6 { rot.normalize() } else { Quat::IDENTITY };
-                let local = iso(Vec3::from(geom.translation) * p.scale, rot);
-                let s = Vec3::from(geom.sizes) * p.scale;
-                let shape = match geom.kind {
-                    gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
-                    // Ось цилиндра в данных не подписана; берётся вертикальная — так стоят столбы.
-                    gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
-                    _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
-                };
-                let handle = self.colliders.insert(shape.position(place * local).friction(0.8));
-                self.solid_colliders.insert(handle, index);
-                count += 1;
-            }
+            count += self.add_model_solid(model, p.pos, p.rot, p.scale, Some(index));
         }
         // Ломаемые объекты: коробка из прототипа, стоящая на земле. Отдельная группа столкновений —
         // чтобы камера не дёргалась от каждого дерева между ней и машиной.
@@ -547,6 +562,9 @@ impl Physics {
             colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
         }
 
+        // Масса тела считается лениво, на шаге мира; машине, поставленной между шагами (из скрипта),
+        // колёса иначе посчитают силы с нулевой массой и получат NaN.
+        self.bodies[body].recompute_mass_properties_from_colliders(&self.colliders);
         let mut controller = DynamicRayCastVehicleController::new(body);
         controller.index_up_axis = 1;
         controller.index_forward_axis = 2;
@@ -685,6 +703,18 @@ impl Physics {
             .contacts_enabled(false);
         self.impulse_joints.insert(tractor.body, trailer.body, joint, true);
         trailer.towed_by = Some(tractor.body);
+    }
+
+    /// Переставить машину (`SetPosition` из скриптов): место, поворот, скорость — ноль.
+    pub fn place_car(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Option<Quat>) {
+        let body = &mut self.bodies[body];
+        let rot = rot.unwrap_or_else(|| {
+            let q = body.rotation();
+            Quat::from_xyzw(q.i, q.j, q.k, q.w)
+        });
+        body.set_position(iso(pos, rot), true);
+        body.set_linvel(Vector3::zeros(), true);
+        body.set_angvel(Vector3::zeros(), true);
     }
 
     /// Масса машины в единицах оригинала.

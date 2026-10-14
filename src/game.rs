@@ -184,6 +184,11 @@ impl Game {
         })
     }
 
+    /// Имена всех прототипов.
+    pub fn prototype_names(&self) -> impl Iterator<Item = &str> {
+        self.prototypes.values().filter_map(|p| p.attr("Name"))
+    }
+
     pub fn prototype_model(&self, prototype: &str) -> Option<&str> {
         self.prototype_attr(prototype, "ModelFile").filter(|m| !m.is_empty())
     }
