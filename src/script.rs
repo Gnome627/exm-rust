@@ -377,6 +377,7 @@ fn activate(t: &mut Trigger, clock: f64) {
 /// Векторы — таблицы с полями `x, y, z`, как их читают скрипты (`pos.x`).
 const PRELUDE: &str = r#"
 __TriggerVars = {}
+function __iter(t) if type(t) == "table" then return next, t, nil end return t end
 local VectorMeta = {}
 VectorMeta.__index = VectorMeta
 VectorMeta.__add = function(a, b) return CVector(a.x + b.x, a.y + b.y, a.z + b.z) end
@@ -510,7 +511,7 @@ impl Script {
                 let mut code = format!("function trigger{name}( trigger )\n").into_bytes();
                 code.extend_from_slice(&body);
                 code.extend_from_slice(b"\nend");
-                match self.lua.load(&code[..]).set_name(format!("trigger {name}")).exec() {
+                match self.lua.load(&compat50(&code)[..]).set_name(format!("trigger {name}")).exec() {
                     Ok(()) => trigger.has_script = true,
                     Err(e) => self.shared.borrow_mut().report.error(&format!("триггер {name}"), &e),
                 }
@@ -633,6 +634,15 @@ impl Script {
     }
 }
 
+/// Lua 5.0 обходила таблицу прямо: `for k, v in t do`. В 5.1 так нельзя, поэтому такой обход
+/// (выражение без скобок) оборачивается в `__iter`, которая для таблицы отдаёт `next`, а
+/// итератор возвращает как есть.
+pub fn compat50(code: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::bytes::Regex::new(r#"\bfor(\s+[\w\s,]+\s+in\s+)([\w.]+)(\s+do\b)"#).expect("регулярное выражение"));
+    re.replace_all(code, &b"for${1}__iter(${2})${3}"[..])
+}
+
 fn run_file(lua: &Lua, root: &Path, path: &str) {
     let file = root.join(path.replace('\\', "/"));
     // Имена файлов в скриптах записаны в другом регистре, чем на диске.
@@ -649,7 +659,7 @@ fn run_file(lua: &Lua, root: &Path, path: &str) {
         return;
     };
     s.borrow_mut().report.files.push(path.to_string());
-    if let Err(e) = lua.load(&code[..]).set_name(path).exec() {
+    if let Err(e) = lua.load(&compat50(&code)[..]).set_name(path).exec() {
         s.borrow_mut().report.error(path, &e);
     }
 }

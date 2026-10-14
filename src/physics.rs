@@ -263,7 +263,7 @@ impl Physics {
     fn add_model_solid(&mut self, model: &gam::Model, pos: Vec3, rot: Quat, scale: Vec3, index: Option<usize>) -> usize {
         let place = iso(pos, rot);
         let mut count = 0;
-        let mut insert = |this: &mut Self, collider: ColliderBuilder| {
+        let insert = |this: &mut Self, collider: ColliderBuilder| {
             let handle = this.colliders.insert(collider);
             if let Some(index) = index {
                 this.solid_colliders.insert(handle, index);
