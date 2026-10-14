@@ -1153,7 +1153,6 @@ impl Hud {
 
     /// Показать или спрятать ребёнка главного окна (`CheckAndShow…`): вставить последним
     /// (`AddChild`) или вынуть (`RemoveChild`).
-    #[allow(dead_code)]
     fn show_in_main(&mut self, w: usize, show: bool) {
         let attached = self.ui.wnds[w].parent.is_some();
         if show && !attached {
@@ -1188,6 +1187,10 @@ impl Hud {
         }
         if let Some(w) = self.weapons.as_mut() {
             w.update(&mut self.ui, &drive.player_guns());
+        }
+        // `CheckAndShowNearbyChestsIco`: значок, пока рядом ящик (и нет босса).
+        if let Some(w) = self.nearby_chests {
+            self.show_in_main(w, drive.chests_nearby(game));
         }
         if let Some(t) = self.target.as_mut() {
             t.update(&mut self.ui, self.main, drive.info_status(level).as_ref(), now);

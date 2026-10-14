@@ -3005,6 +3005,16 @@ impl Drive {
         self.script.as_ref().map(|s| s.shared.borrow().radar.clone()).unwrap_or_default()
     }
 
+    /// Рядом с игроком есть ящик (`Vehicle::IntersectWithWorld`): шар подбора машины
+    /// (`TakingRadius` прототипа) задевает шар ящика (`IntersectionRadius` у `vanishingChest`).
+    /// Ящики сцены (тайники, квестовые) пока не заведены — считаются только выпавшие из машин.
+    pub fn chests_nearby(&self, game: &Game) -> bool {
+        let taking = game.prototype_f32(&self.player.prototype, "TakingRadius").unwrap_or(1.0);
+        let chest = game.prototype_f32("vanishingChest", "IntersectionRadius").unwrap_or(0.0);
+        let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        self.chests.iter().any(|c| self.physics.body_transform(c.body).w_axis.truncate().distance(at) <= taking + chest)
+    }
+
     /// Орудия игрока, что стоят на машине.
     pub fn player_guns(&self) -> Vec<GunStatus> {
         let u = &self.player;
