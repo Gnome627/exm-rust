@@ -378,6 +378,16 @@ pub struct PlayerStatus {
     /// Прочность кабины и кузова (сейчас, наибольшая); нет части — `None`.
     pub cabin: Option<(f32, f32)>,
     pub basket: Option<(f32, f32)>,
+    pub position: Vec3,
+}
+
+/// Машина или турель для радара: где, отношение её группировки к игроку (`CheckTolerance`), на
+/// прицеле ли у игрока (цель ракет или захваченная).
+pub struct RadarObject {
+    pub pos: Vec3,
+    pub tolerance: u8,
+    pub turret: bool,
+    pub targeted: bool,
 }
 
 /// Стрелок ИИ машины (`Vehicle::FireFromWeaponAI`, `GetSmoothTargetPointForObj`): когда снова
@@ -2857,6 +2867,31 @@ impl Drive {
     }
 
     /// Машина игрока для интерфейса.
+    /// Машины и турели для радара. Остов машины в мире остаётся машиной своей группировки (как в
+    /// оригинале, пока его не убрали); разнесённая взрывом пропадает.
+    pub fn radar_objects(&self) -> Vec<RadarObject> {
+        let aimed = |w: Who| self.seen == Some(w) || self.locked == Some(w);
+        let mut out: Vec<RadarObject> = self
+            .others
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| !u.gone)
+            .map(|(i, u)| RadarObject { pos: self.physics.car_transform(&u.car).w_axis.truncate(), tolerance: self.tolerance(u.belong, self.player.belong), turret: false, targeted: aimed(Who::Other(i)) })
+            .collect();
+        out.extend(self.turrets.iter().filter(|t| self.target_health.get(t.target).is_some_and(|h| *h > 0.0)).map(|t| RadarObject {
+            pos: t.world.w_axis.truncate(),
+            tolerance: self.tolerance(t.belong, self.player.belong),
+            turret: true,
+            targeted: aimed(Who::Turret(t.target)),
+        }));
+        out
+    }
+
+    /// Настройки радара от скриптов.
+    pub fn radar_settings(&self) -> crate::script::RadarSettings {
+        self.script.as_ref().map(|s| s.shared.borrow().radar.clone()).unwrap_or_default()
+    }
+
     /// Орудия игрока, что стоят на машине.
     pub fn player_guns(&self) -> Vec<GunStatus> {
         let u = &self.player;
@@ -2911,6 +2946,7 @@ impl Drive {
             max_speed: u.max_speed,
             cabin: part(Role::Cabin),
             basket: part(Role::Basket),
+            position: place.w_axis.truncate(),
         }
     }
 

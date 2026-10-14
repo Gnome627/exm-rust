@@ -109,8 +109,28 @@ pub struct Shared {
     /// Просьбы скриптов к погоде (`UpdateWeather`, `SetWeather`): `None` — пересчитать время суток,
     /// номер — сменить погоду и пересчитать.
     pub weather: Vec<Option<usize>>,
+    /// Радар (`Radar:Allow…`, `SetScanRadius`).
+    pub radar: RadarSettings,
     /// Всплывающие сообщения для интерфейса (`AddFadingMsg…Formatted`).
     pub messages: Vec<Message>,
+}
+
+/// Что показывает радар (`RadarWnd`): точки маршрута, машины, турели, расстояния и радиус обзора
+/// (`None` — `defaultRadarScanRadius`, 500 м). Сразу — только точки маршрута; остальное
+/// разрешают скрипты (`SetRadarUpgrade`).
+#[derive(Clone, Debug)]
+pub struct RadarSettings {
+    pub nav_points: bool,
+    pub vehicles: bool,
+    pub turrets: bool,
+    pub distances: bool,
+    pub scan_radius: Option<f32>,
+}
+
+impl Default for RadarSettings {
+    fn default() -> Self {
+        RadarSettings { nav_points: true, vehicles: false, turrets: false, distances: false, scan_radius: None }
+    }
 }
 
 /// Параметр сообщения (`AIParam` → `FormatParam`): число или строка.
@@ -884,6 +904,25 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             shared(lua).borrow_mut().cinematic = true;
             Ok(())
         }),
+        (Handle::Global(g), "AllowNavPoints" | "AllowVehicles" | "AllowTurrets" | "AllowDistances") if g == "Radar" => {
+            let key = key.to_string();
+            f!(move |lua, (_, allow): (Value, Value)| {
+                let allow = truthy(&allow);
+                let sh = shared(lua);
+                let r = &mut sh.borrow_mut().radar;
+                match key.as_str() {
+                    "AllowNavPoints" => r.nav_points = allow,
+                    "AllowVehicles" => r.vehicles = allow,
+                    "AllowTurrets" => r.turrets = allow,
+                    _ => r.distances = allow,
+                }
+                Ok(())
+            })
+        }
+        (Handle::Global(g), "SetScanRadius") if g == "Radar" => f!(move |lua, (_, radius): (Value, f32)| {
+            shared(lua).borrow_mut().radar.scan_radius = Some(radius);
+            Ok(())
+        }),
         (Handle::Global(g), _) => missing(lua, g, key),
     }
 }
@@ -971,6 +1010,7 @@ impl Script {
             caravan_hits: Vec::new(),
             forced_fire: HashMap::new(),
             weather: Vec::new(),
+            radar: RadarSettings::default(),
             messages: Vec::new(),
         }));
         lua.set_app_data(shared.clone());

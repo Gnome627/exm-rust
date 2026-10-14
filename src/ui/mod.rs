@@ -174,7 +174,32 @@ pub struct Wnd {
     pub children: Vec<usize>,
     /// Куда уехало окно анимацией показа или скрытия (пока без анимаций — на месте).
     pub offset: (f32, f32),
+    /// Анимации показа и скрытия (`AnimationOnShow`, `AnimationOnHide`).
+    pub show_anim: Option<Anim>,
+    pub hide_anim: Option<Anim>,
     pub progress: Option<Progress>,
+}
+
+/// Анимация окна (`Wnd::AnimationInfo`): включена ли, откуда и куда едет окно (место в родителе).
+#[derive(Clone, Debug)]
+pub struct Anim {
+    pub enabled: bool,
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+    pub speed: f32,
+    pub accel: f32,
+    pub delay: f32,
+}
+
+impl Anim {
+    fn read(e: &xml::Element) -> Anim {
+        let num = |k: &str| e.attr(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        let pt = |k: &str| {
+            let v: Vec<f32> = e.attr(k).unwrap_or("").split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0))
+        };
+        Anim { enabled: num("animationEnabled") != 0.0, start: pt("animationStartPt"), end: pt("animationEndPt"), speed: num("animationSpeed"), accel: num("animationAccel"), delay: num("animationDelayTime") }
+    }
 }
 
 impl Wnd {
@@ -276,6 +301,8 @@ impl Ui {
             parent: None,
             children: Vec::new(),
             offset: (0.0, 0.0),
+            show_anim: None,
+            hide_anim: None,
             progress: None,
         };
         Ui { wnds: vec![root], icons: load_icons(game, level), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), texture_sizes: Default::default(), root: 0, width, height, colors }
@@ -465,6 +492,8 @@ impl Ui {
             parent: Some(parent),
             children: Vec::new(),
             offset: (0.0, 0.0),
+            show_anim: node.children_named("Animations").flat_map(|a| a.children_named("AnimationOnShow")).next().map(Anim::read),
+            hide_anim: node.children_named("Animations").flat_map(|a| a.children_named("AnimationOnHide")).next().map(Anim::read),
             // `ProgressBarWnd::ReadFromXmlNode`; цвет полосы по умолчанию — цвет схемы 1.
             progress: (a("class") == "ProgressBarWnd").then(|| Progress {
                 min: 0.0,
@@ -527,28 +556,35 @@ impl Ui {
     }
 
     /// Нарисовать всё (`DispatchPaint` от станции).
-    pub fn paint(&self, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>)) -> Vec<Sprite> {
+    /// Спрайты всех окон: `extra` дорисовывает окно своего класса поверх фона (`OnPaint`),
+    /// `over` — поверх его детей (`OnPaintOverChildren`).
+    pub fn paint(&self, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), over: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>)) -> Vec<Sprite> {
         let mut out = Vec::new();
         let full = Rect::new(0.0, 0.0, self.width, self.height);
-        self.dispatch(self.root, &full, extra, &mut out);
+        self.dispatch(self.root, &full, extra, over, &mut out);
         out
     }
 
-    fn dispatch(&self, id: usize, clip: &Rect, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), out: &mut Vec<Sprite>) {
+    fn dispatch(&self, id: usize, clip: &Rect, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), over: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), out: &mut Vec<Sprite>) {
         let w = &self.wnds[id];
         let drawable = !w.bounds.is_empty() && w.style & WS_NODRAW == 0 && w.visible();
         let mut child_clip = *clip;
+        let mut painted = None;
         if drawable {
             let original = self.screen_rect(id);
             let clipped = clip.intersect(&original);
             if !clipped.is_empty() {
                 self.on_paint(id, &original, &clipped, out);
                 extra(id, &original, &clipped, out);
+                painted = Some((original, clipped));
             }
             child_clip = clipped;
         }
         for &c in w.children.iter().rev() {
-            self.dispatch(c, &child_clip, extra, out);
+            self.dispatch(c, &child_clip, extra, over, out);
+        }
+        if let Some((original, clipped)) = painted {
+            over(id, &original, &clipped, out);
         }
     }
 

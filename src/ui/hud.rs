@@ -29,6 +29,175 @@ const CHILDREN: [&str; 11] = [
     "IW_WND_BOSS_INDICATOR",
 ];
 
+/// Радар (`RadarWnd`): вверху — куда едет машина игрока; стороны света, конус взгляда камеры,
+/// машины и турели в радиусе обзора по отношению их группировок к игроку.
+struct Radar {
+    wnd: usize,
+    /// Иконки `RadarVehicleOwnSmall`… по порядку `RadarIco`.
+    icons: Vec<Option<PathBuf>>,
+    camera_sight: Option<PathBuf>,
+    player_vehicle: Option<PathBuf>,
+    highlight: Option<PathBuf>,
+    /// Север карты (`levelinfo.xml`, без него — −Z).
+    north: glam::Vec3,
+    /// Значки кадра: стороны света, турели, машины — текстура, место, размер, угол.
+    worldsides: Vec<RadarItem>,
+    turrets: Vec<RadarItem>,
+    vehicles: Vec<RadarItem>,
+    /// Взгляд камеры относительно курса машины (радианы, по часовой).
+    camera_angle: f32,
+}
+
+struct RadarItem {
+    texture: Option<PathBuf>,
+    at: (f32, f32),
+    size: (f32, f32),
+    angle: f32,
+}
+
+/// Числа радара для интерфейса CR (`s_uiLayoutWide`): середина вращения, радиус, конус камеры,
+/// подсветка; радиус обзора по умолчанию (`defaultRadarScanRadius`).
+const RADAR_CENTER: f32 = 104.0;
+const RADAR_RADIUS: f32 = 79.0;
+const RADAR_CAMERA_SIGHT: (f32, f32) = (205.0, 103.0);
+const RADAR_HIGHLIGHT: (f32, f32) = (6.0, 211.0);
+const RADAR_DEFAULT_SCAN: f32 = 500.0;
+
+const RADAR_ICONS: [&str; 24] = [
+    "RadarVehicleOwnSmall",
+    "RadarVehicleOwnLarge",
+    "RadarVehicleEnemySmall",
+    "RadarVehicleEnemyLarge",
+    "RadarVehicleNeutralSmall",
+    "RadarVehicleNeutralLarge",
+    "RadarVehicleAllySmall",
+    "RadarVehicleAllyLarge",
+    "RadarTurretOwnSmall",
+    "RadarTurretOwnLarge",
+    "RadarTurretEnemySmall",
+    "RadarTurretEnemyLarge",
+    "RadarTurretNeutralSmall",
+    "RadarTurretNeutralLarge",
+    "RadarTurretAllySmall",
+    "RadarTurretAllyLarge",
+    "RadarQuestMainFar",
+    "RadarQuestMainNear",
+    "RadarQuestUserFar",
+    "RadarQuestUserNear",
+    "RadarNavPointFar",
+    "RadarNavPointNear",
+    "RadarWorldsideNord",
+    "RadarWorldsideSouth",
+];
+
+impl Radar {
+    /// `GameDataSetup`: иконки и табло расстояний до точек маршрута (`NpDistance`); табло сразу
+    /// спрятаны (`Show(false)` вне дерева окон — сразу в конечную точку анимации скрытия).
+    fn new(game: &Game, ui: &mut Ui, wnd: usize, level: &str) -> Radar {
+        for name in ["wndDistance_MainQuest", "wndDistance_UserQuest", "wndDistance_UserLocation"] {
+            let Some(pattern) = ui.find(wnd, name) else {
+                println!("интерфейс: в радаре нет {name}");
+                continue;
+            };
+            let digital = Digital::from_pattern(ui, pattern, false);
+            if let Some(end) = ui.wnds[digital.wnd].hide_anim.as_ref().map(|a| a.end) {
+                (ui.wnds[digital.wnd].bounds.x, ui.wnds[digital.wnd].bounds.y) = end;
+            }
+        }
+        let path = game.config_str("pathToLevelInfo").unwrap_or("data\\if\\diz\\levelinfo.xml").to_string();
+        let north = super::game_path(game, &path)
+            .and_then(|p| xml::load(&p).ok())
+            .and_then(|doc| {
+                let info = doc.children_named("LevelInfo").find(|i| i.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(level)))?;
+                let v: Vec<f32> = info.attr("north")?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                (v.len() == 3).then(|| glam::Vec3::new(v[0], v[1], v[2]))
+            })
+            .unwrap_or(glam::Vec3::new(0.0, 0.0, -1.0));
+        Radar {
+            wnd,
+            icons: RADAR_ICONS.iter().map(|n| ui.icon(n)).collect(),
+            camera_sight: ui.icon("CameraSight"),
+            player_vehicle: ui.icon("RadarPlayerVehicle"),
+            highlight: ui.icon("RadarHighlight"),
+            north,
+            worldsides: Vec::new(),
+            turrets: Vec::new(),
+            vehicles: Vec::new(),
+            camera_angle: 0.0,
+        }
+    }
+
+    /// `WorldToRadarCoords`: точка мира в окне радара, повернув по курсу машины. Стороны света
+    /// (и точки маршрута дальше радиуса) прижимаются к краю.
+    fn to_radar(c: glam::Vec3, scan: f32, heading: f32, edge: bool) -> (f32, f32) {
+        let c = if edge { c.normalize_or_zero() * scan } else { c };
+        let (sn, cs) = heading.sin_cos();
+        let forward = c.z * cs + c.x * sn;
+        let x = (c.x * cs - c.z * sn) / scan * RADAR_RADIUS + RADAR_CENTER;
+        let y = -forward / scan * RADAR_RADIUS + RADAR_CENTER;
+        (x, y)
+    }
+
+    /// `UpdateOnNewFrame`: стороны света, машины и турели (если разрешены); высота у всех — как у
+    /// машины игрока (`FixCoord`), в радиусе обзора — по расстоянию на плоскости.
+    fn update(&mut self, st: &PlayerStatus, objects: &[crate::drive::RadarObject], settings: &crate::script::RadarSettings, camera_yaw: f32) {
+        let scan = settings.scan_radius.unwrap_or(RADAR_DEFAULT_SCAN);
+        let heading = st.forward.x.atan2(st.forward.z);
+        self.camera_angle = camera_yaw.to_radians() - heading;
+        let south = glam::Vec3::new(-self.north.x, self.north.y, -self.north.z);
+        self.worldsides = [(self.north, 22), (south, 23)]
+            .into_iter()
+            .map(|(dir, ico)| {
+                let at = Self::to_radar(dir, scan, heading, true);
+                RadarItem { texture: self.icons[ico].clone(), at, size: (8.0, 16.0), angle: -(RADAR_CENTER - at.0).atan2(RADAR_CENTER - at.1) }
+            })
+            .collect();
+        self.vehicles.clear();
+        self.turrets.clear();
+        for o in objects {
+            if o.turret && !settings.turrets || !o.turret && !settings.vehicles {
+                continue;
+            }
+            let mut c = o.pos - st.position;
+            c.y = 0.0;
+            if c.length() > scan {
+                continue;
+            }
+            // `GetIcoForVehicle`/`GetIcoForTurret`: свои, враги, нейтралы, союзники; на прицеле — крупнее.
+            let base = match o.tolerance {
+                crate::game::OWN => 0,
+                crate::game::ENEMY => 2,
+                crate::game::NEUTRAL => 4,
+                crate::game::ALLY => 6,
+                _ => continue,
+            };
+            let (ico, size) = match (o.turret, o.targeted) {
+                (false, false) => (base, (12.0, 12.0)),
+                (false, true) => (base + 1, (16.0, 16.0)),
+                (true, t) => (base + 8 + t as usize, (14.0, 14.0)),
+            };
+            let item = RadarItem { texture: self.icons[ico].clone(), at: Self::to_radar(c, scan, heading, false), size, angle: 0.0 };
+            if o.turret { &mut self.turrets } else { &mut self.vehicles }.push(item);
+        }
+    }
+
+    /// `OnPaintOverChildren`: конус камеры, стороны света, машина игрока, турели, машины, подсветка.
+    fn sprites(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let (hw, hh) = (RADAR_CAMERA_SIGHT.0 * 0.5, RADAR_CAMERA_SIGHT.1 * 0.5);
+        out.push(rotated_about(self.camera_sight.clone(), (RADAR_CENTER + original.x, RADAR_CENTER + original.y - hh), (hw, hh), 0xFFFF_FFFF, self.camera_angle, (0.0, hh)));
+        for item in &self.worldsides {
+            out.push(rotated(item.texture.clone(), (item.at.0 + original.x, item.at.1 + original.y), (item.size.0 * 0.5, item.size.1 * 0.5), 0xFFFF_FFFF, item.angle));
+        }
+        let me = Rect::new(RADAR_CENTER - 8.0, RADAR_CENTER - 8.0, 16.0, 16.0);
+        ui.imaged(original, clipped, &me, 0xFFFF_FFFF, self.player_vehicle.clone(), [0.0, 0.0, 1.0, 1.0], out);
+        for item in self.turrets.iter().chain(&self.vehicles) {
+            out.push(rotated(item.texture.clone(), (item.at.0 + original.x, item.at.1 + original.y), (item.size.0 * 0.5, item.size.1 * 0.5), 0xFFFF_FFFF, item.angle));
+        }
+        let hl = Rect::new(RADAR_HIGHLIGHT.0, RADAR_HIGHLIGHT.0, RADAR_HIGHLIGHT.1, RADAR_HIGHLIGHT.1);
+        ui.imaged(original, clipped, &hl, 0xFFFF_FFFF, self.highlight.clone(), [0.0, 0.0, 1.0, 1.0], out);
+    }
+}
+
 /// Заготовка строки оружия (`WeaponInfoWnd::Pattern`): окно строки и его дети, вынутые из списка;
 /// места детей — от левого верха окна строки.
 struct WeaponPattern {
@@ -582,6 +751,8 @@ impl FadingList {
             parent: None,
             children: Vec::new(),
             offset: (0.0, 0.0),
+            show_anim: None,
+            hide_anim: None,
             progress: None,
         };
         let id = ui.add(item, self.wnd);
@@ -707,10 +878,18 @@ impl Cursor {
 /// Спрайт, повёрнутый вокруг своей середины (`PutSpriteRelRot`): середина, половины сторон, угол
 /// по часовой.
 fn rotated(texture: Option<PathBuf>, at: (f32, f32), half: (f32, f32), color: u32, angle: f32) -> Sprite {
+    rotated_about(texture, at, half, color, angle, (0.0, 0.0))
+}
+
+/// Спрайт, повёрнутый вокруг точки `pivot` (от его середины).
+fn rotated_about(texture: Option<PathBuf>, at: (f32, f32), half: (f32, f32), color: u32, angle: f32, pivot: (f32, f32)) -> Sprite {
     let (cx, cy) = at;
     let (hw, hh) = half;
     let (sn, cs) = angle.sin_cos();
-    let corner = |x: f32, y: f32| [x * cs - y * sn + cx, y * cs + x * sn + cy];
+    let corner = |x: f32, y: f32| {
+        let (dx, dy) = (x - pivot.0, y - pivot.1);
+        [dx * cs - dy * sn + pivot.0 + cx, dy * cs + dx * sn + pivot.1 + cy]
+    };
     Sprite {
         texture,
         rect: Rect::new(cx - hw, cy - hh, hw * 2.0, hh * 2.0),
@@ -735,6 +914,7 @@ pub struct Hud {
     basket: Option<usize>,
     speedometer: Option<Speedometer>,
     cursor: Option<Cursor>,
+    radar: Option<Radar>,
     weapons: Option<WeaponList>,
     borders: Option<Borders>,
     /// Следующий ещё не показанный удар по игроку.
@@ -800,10 +980,11 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
         hud.setup_damage_info();
         hud.setup_speedometer();
         // `MainCursorWnd::GameDataSetup`: иконка секторов кольца.
+        hud.radar = hud.windows.get("IW_WND_RADAR").map(|&w| Radar::new(game, &mut hud.ui, w, level));
         hud.weapons = hud.windows.get("IW_WND_WEAPON_INFO_LIST").and_then(|&w| {
             let list = WeaponList::new(game, &mut hud.ui, w);
             if list.is_none() {
@@ -878,6 +1059,9 @@ impl Hud {
         }
         if let Some(w) = self.weapons.as_mut() {
             w.update(&mut self.ui, &drive.player_guns());
+        }
+        if let Some(r) = self.radar.as_mut() {
+            r.update(&st, &drive.radar_objects(), &drive.radar_settings(), drive.camera_view().1);
         }
         // Индикатор урона живёт по часам прогона: в них отмечены удары.
         if let Some(b) = self.borders.as_mut() {
@@ -960,6 +1144,10 @@ impl Hud {
             // Кольцо захвата поверх креста прицела (`SmartCursorWnd::OnPaint`).
             if let Some(c) = self.cursor.as_ref().filter(|c| c.wnd == id) {
                 c.sprites(original, out);
+            }
+        }, &|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
+            if let Some(r) = self.radar.as_ref().filter(|r| r.wnd == id) {
+                r.sprites(&self.ui, original, clipped, out);
             }
         })
     }
