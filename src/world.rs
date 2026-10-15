@@ -173,6 +173,10 @@ pub struct World {
     /// ящиков по номеру владельца.
     pub items: Rc<Catalog>,
     pub repos: HashMap<i32, Repository>,
+    /// «Земля» открытого окна снаряжения (`Vehicle::m_groundRepository`; склад — `repos[GROUND]`):
+    /// ящики, из которых она собрана, и из какого ящика каждый предмет.
+    pub ground_chests: Vec<i32>,
+    pub ground_origin: HashMap<i32, i32>,
     /// Квестовые предметы игрока (`Player::m_questItemPrototypeNames`).
     pub quest_items: Vec<String>,
     /// Машин, уничтоженных игроком на этой карте (статистика `VehiclesKilled<карта>`): от неё зависит,
@@ -510,6 +514,103 @@ impl World {
         (items.len(), added)
     }
 
+    /// Собрать «землю» из ящиков рядом (`CollectNearbyObjectsToGroundRepository`): предметы ящиков
+    /// по очереди переезжают на «землю», ящик помнит, что было его.
+    pub fn open_ground(&mut self, chests: &[i32]) {
+        self.close_ground_silently();
+        self.repos.insert(GROUND, Repository::plain(self.items.ground_size));
+        self.ground_chests = chests.to_vec();
+        for &chest in chests {
+            for it in self.repos.get(&chest).map_or(Vec::new(), |r| r.items.clone()) {
+                if self.repos[&GROUND].can_place(it.size, 1) {
+                    self.repo_take(chest, it.obj);
+                    self.repo_add_object(GROUND, it.obj);
+                    self.ground_origin.insert(it.obj, chest);
+                }
+            }
+        }
+    }
+
+    fn close_ground_silently(&mut self) {
+        self.repos.remove(&GROUND);
+        self.ground_chests.clear();
+        self.ground_origin.clear();
+    }
+
+    /// Разобрать «землю» (`FlushInReferenceChests` при закрытии окна): каждый предмет — в свой
+    /// ящик, ничейный (выложенный из кузова) — в первый из ящиков (`FillFromGroundRepository` с
+    /// `takeDroppedObjects`), остальное — в новый ящик у машины; опустевшие ящики исчезают.
+    pub fn close_ground(&mut self, vehicle: i32) {
+        let Some(ground) = self.repos.get(&GROUND).cloned() else { return };
+        let mut chests = self.ground_chests.clone();
+        chests.sort_unstable();
+        let first = chests.iter().copied().find(|&c| self.get(c).is_some_and(|e| e.alive));
+        let mut left = Vec::new();
+        for it in ground.items {
+            self.repo_take(GROUND, it.obj);
+            let to = self.ground_origin.get(&it.obj).copied().filter(|&c| self.get(c).is_some_and(|e| e.alive)).or(first);
+            if !to.is_some_and(|c| self.repo_add_object(c, it.obj)) {
+                left.push(it.obj);
+            }
+        }
+        for c in chests {
+            if self.repos.get(&c).is_some_and(|r| r.items.is_empty()) {
+                self.remove(c);
+            }
+        }
+        self.close_ground_silently();
+        self.to_ground(vehicle, left);
+    }
+
+    /// «Взять всё» (`GroundWnd::PickUpAll` → `PickUpNearbyObjects` без пересбора «земли»): всё, что
+    /// влезает, — с «земли» в кузов. Возвращает, сколько было и сколько взято.
+    pub fn ground_pick_all(&mut self, vehicle: i32) -> (usize, usize) {
+        let items = self.repos.get(&GROUND).map_or(Vec::new(), |r| r.items.clone());
+        let mut added = 0;
+        if self.repos.contains_key(&vehicle) {
+            for it in &items {
+                if !self.repos[&vehicle].can_place(it.size, 1) {
+                    continue;
+                }
+                self.repo_take(GROUND, it.obj);
+                if self.repo_add_object(vehicle, it.obj) {
+                    added += 1;
+                } else {
+                    self.repo_add_object(GROUND, it.obj);
+                }
+            }
+        }
+        (items.len(), added)
+    }
+
+    /// Переложить предмет на клетку `origin` склада `to` (перетаскивание в окне: `GiveUpItem` у
+    /// источника, `AddThingToPlace` у цели). Не встал — остаётся, где был.
+    pub fn move_item(&mut self, from: i32, obj: i32, to: i32, origin: (i32, i32)) -> bool {
+        let Some(old) = self.repos.get(&from).and_then(|r| r.items.iter().find(|it| it.obj == obj)).copied() else { return false };
+        self.repo_take(from, obj);
+        let placed = self.repos.get_mut(&to).is_some_and(|r| r.add_at(obj, old.size, origin));
+        if placed {
+            // Ящик помнит свой предмет, даже если тот побывал в кузове (`RemoveChildUnsafe`
+            // оставляет предмету родителя-ящик).
+            self.claim(to, obj);
+            return true;
+        }
+        if self.repos.get_mut(&from).is_some_and(|r| r.add_at(obj, old.size, old.origin)) {
+            self.claim(from, obj);
+        }
+        false
+    }
+
+    /// Предмет теперь лежит на складе `owner` (уже положен туда).
+    fn claim(&mut self, owner: i32, obj: i32) {
+        if let Some(e) = self.get_mut(obj) {
+            e.holder = Some(owner);
+        }
+        if self.get(owner).is_some_and(|e| e.kind == Kind::Chest) && self.get(obj).and_then(|e| e.parent) != Some(owner) {
+            self.adopt(owner, obj);
+        }
+    }
+
     /// Предметы — на «землю» у машины (`FlushInReferenceChests`): новый ящик `someChest` на месте
     /// машины забирает их всех (`FillFromGroundRepository`).
     fn to_ground(&mut self, vehicle: i32, objs: Vec<i32>) {
@@ -562,6 +663,9 @@ impl World {
         }
     }
 }
+
+/// Склад «земли» открытого окна снаряжения в `World::repos`.
+pub const GROUND: i32 = -100;
 
 /// Ящик, который ставится на землю для того, что не влезло в машину.
 pub const GROUND_CHEST: &str = "someChest";

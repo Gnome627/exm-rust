@@ -3182,6 +3182,11 @@ impl Drive {
         !self.chests_in_reach(game).is_empty()
     }
 
+    /// Машина игрока — номер объекта в реестре.
+    pub fn player_entity(&self) -> Option<i32> {
+        self.entities.first().copied().flatten()
+    }
+
     /// Ящики, которые задевает шар подбора машины игрока (`TakingRadius` прототипа против
     /// `IntersectionRadius` ящика), по номерам объектов.
     pub fn chests_in_reach(&self, game: &Game) -> Vec<i32> {

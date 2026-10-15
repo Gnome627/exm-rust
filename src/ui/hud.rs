@@ -1058,6 +1058,8 @@ pub struct Hud {
     important: Option<FadingList>,
     started: Instant,
     last_ms: u64,
+    /// Окно снаряжения (`MotherPanel`, вкладка «Инвентарь»).
+    pub inventory: Option<super::inventory::Inventory>,
 }
 
 impl Hud {
@@ -1110,7 +1112,8 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0 };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None };
+        hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
         // `MainCursorWnd::GameDataSetup`: иконка секторов кольца.
@@ -1167,6 +1170,9 @@ impl Hud {
 
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
     pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
+        if let Some(inv) = self.inventory.as_mut() {
+            inv.refresh(&mut self.ui, drive);
+        }
         let st = drive.player_status();
         let now = self.started.elapsed().as_millis() as u64;
         let dt = (now - self.last_ms) as f32;
@@ -1282,10 +1288,76 @@ impl Hud {
             if let Some(c) = self.cursor.as_ref().filter(|c| c.wnd == id) {
                 c.sprites(original, out);
             }
+            if let Some(inv) = self.inventory.as_ref() {
+                inv.paint(&self.ui, id, original, clipped, out);
+            }
         }, &|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
             if let Some(r) = self.radar.as_ref().filter(|r| r.wnd == id) {
                 r.sprites(&self.ui, original, clipped, out);
             }
+            if let Some(inv) = self.inventory.as_ref() {
+                inv.paint_over(&self.ui, id, out);
+            }
         })
+    }
+}
+
+impl Hud {
+    /// Открыто ли окно снаряжения.
+    pub fn inventory_open(&self) -> bool {
+        self.inventory.as_ref().is_some_and(|i| i.open)
+    }
+
+    /// Импульс интерфейса (`MotherPanel::GameDataUpdate`): `IM_UI_INVENTORY` закрывает открытое
+    /// окно, а у закрытого сначала поднимает груз рядом (`PickUpItemsFromGround`) и открывает окно,
+    /// только если поднимать нечего; `IM_UI_PICKUP_ALL` — «Взять всё» в открытом окне.
+    pub fn impulse(&mut self, name: &str, drive: &mut Drive, game: &Game) {
+        let Some(inv) = self.inventory.as_mut() else {
+            if name == "IM_UI_INVENTORY" {
+                drive.pick_up(game);
+            }
+            return;
+        };
+        match name {
+            "IM_UI_INVENTORY" if inv.open => inv.hide(&mut self.ui, drive),
+            "IM_UI_INVENTORY" => {
+                if !drive.pick_up(game) {
+                    inv.show(&mut self.ui, drive, game);
+                    println!("окно снаряжения открыто");
+                }
+            }
+            "IM_UI_PICKUP_ALL" if inv.open => inv.pick_up_all(&mut self.ui, drive),
+            _ => {}
+        }
+    }
+
+    /// Закрыть окно снаряжения (`Esc`, кнопка выхода).
+    pub fn close_inventory(&mut self, drive: &Drive) {
+        if let Some(inv) = self.inventory.as_mut() {
+            inv.hide(&mut self.ui, drive);
+        }
+    }
+
+    /// Мышь в окне снаряжения (координаты интерфейса 1920×1080): `move`, `down`, `up`, `right`,
+    /// `wheel` (на `steps` щелчков).
+    pub fn inventory_mouse(&mut self, drive: &Drive, x: f32, y: f32, action: &str, steps: f32) {
+        let Some(inv) = self.inventory.as_mut().filter(|i| i.open) else { return };
+        inv.mouse_move(&self.ui, x, y);
+        let close = match action {
+            "down" => inv.mouse_button(&mut self.ui, drive, true),
+            "up" => inv.mouse_button(&mut self.ui, drive, false),
+            "right" => {
+                inv.quick_move(&mut self.ui, drive);
+                false
+            }
+            "wheel" => {
+                inv.wheel(&self.ui, steps);
+                false
+            }
+            _ => false,
+        };
+        if close {
+            inv.hide(&mut self.ui, drive);
+        }
     }
 }

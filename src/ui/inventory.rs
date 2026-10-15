@@ -1,0 +1,720 @@
+//! Окно снаряжения — вкладка «Инвентарь» панели персонажа (`MotherPanel::OnInventory`): слева
+//! кабина и кузов машины игрока (`InventoryWnd`: `CabinWnd`, `BasketWnd`), справа «земля» —
+//! предметы ящиков вокруг (`GroundWnd`). Окно модальное и ставит игру на паузу.
+//!
+//! Сетки — по `RepositoryWnd` и `IzvratRepositoryWnd`: клетка `repositoryCellSz` (45 в раскладке
+//! HD); сетка кузова стоит посередине своей заготовки по размеру поля, клетки вне поля не рисуются,
+//! поле обведено рамкой панели `PaneInventory` по контуру (`CalculateSegmentsBounds`); сетка
+//! «земли» занимает заготовку по ширине (18 клеток) и прокручивается колесом. Предмет — иконка
+//! прототипа на своих клетках. Перетаскивание — по `DragDropItemsWnd`: нажатие на предмет берёт
+//! его, сдвиг больше 10 точек или отпускание кнопки — предмет едет за курсором, а его место пустеет;
+//! отпускание над сеткой кладёт его на клетки под ним (зелёные — встанет, красные — нет), где-то ещё —
+//! возвращает. Правая кнопка (`OnMouseButton1`, быстрый перенос) перекладывает предмет в другую
+//! сетку на первое свободное место.
+
+use super::{Rect, Sprite, Ui};
+use crate::drive::Drive;
+use crate::game::Game;
+use crate::repository::{Bounds, Item, Repository};
+use crate::world::GROUND;
+use std::path::PathBuf;
+
+/// Размер клетки склада в раскладке HD (`UiLayout::repositoryCellSz`).
+const CELL: f32 = 45.0;
+/// Сдвиг мыши, после которого нажатый предмет едет за курсором (`DragDropItemsWnd::OnMouseMove`).
+const DRAG_START: f32 = 10.0;
+
+/// Состояние клеток под предметом (`SlotState`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bunch {
+    Selected,
+    Suitable,
+    Unsuitable,
+    OwnPlace,
+}
+
+/// Сетка склада на экране.
+struct Grid {
+    /// Окно сетки (бывшая заготовка) и место заготовки в родителе (`m_maxBounds`).
+    wnd: usize,
+    max: Rect,
+    /// Склад кузова (с клетками поля) или обычный.
+    izvrat: bool,
+    /// Отступы клиента (`clientEdges`), ширина полосы прокрутки (`Scroll1`) — у «земли».
+    edges: [f32; 4],
+    scrollbar: f32,
+    cell: f32,
+    scroll: f32,
+    /// Снимок склада: поле, клетки сетки наибольшего размера, предметы с иконками.
+    size: (i32, i32),
+    max_grid: (i32, i32),
+    offset: (i32, i32),
+    cells: Vec<i32>,
+    items: Vec<(Item, Option<PathBuf>)>,
+    bunch: Option<(Bounds, Bunch)>,
+    /// Рамка поля кузова: номер текстуры рамки (0–3 полосы, 4–7 углы) и место в окне сетки.
+    frame: Vec<(usize, Rect)>,
+}
+
+impl Grid {
+    fn new(ui: &mut Ui, pattern: usize, izvrat: bool) -> Grid {
+        let w = &ui.wnds[pattern];
+        let edges = w.client_edges;
+        let max = w.bounds;
+        // `CreateFromPattern`: окно класса вместо заготовки, стиль 512, первым ребёнком.
+        let wnd = ui.from_pattern(pattern, "RepositoryWnd");
+        ui.wnds[wnd].style = super::WS_IS_VISIBLE;
+        if let Some(p) = ui.wnds[wnd].parent {
+            ui.move_first(p, wnd);
+        }
+        Grid { wnd, max, izvrat, edges, scrollbar: if izvrat { 0.0 } else { 35.0 }, cell: CELL, scroll: 0.0, size: (1, 1), max_grid: (1, 1), offset: (0, 0), cells: Vec::new(), items: Vec::new(), bunch: None, frame: Vec::new() }
+    }
+
+    /// Снимок склада и раскладка окна под него (`SetRepository`, `AdjustWndToCells`): новое место
+    /// окна сетки.
+    fn set(&mut self, game: &Ui, repo: Option<&Repository>, protos: &dyn Fn(i32) -> String) -> Rect {
+        let Some(repo) = repo else {
+            self.items.clear();
+            self.cells.clear();
+            self.size = (0, 0);
+            return Rect::new(self.max.x, self.max.y, 0.0, 0.0);
+        };
+        let changed = self.size != repo.size || self.cells.as_slice() != repo.cells().unwrap_or(&[]);
+        self.size = repo.size;
+        self.max_grid = repo.max_size();
+        self.offset = repo.offset();
+        self.cells = repo.cells().map(<[i32]>::to_vec).unwrap_or_default();
+        self.items = repo.items.iter().map(|it| (*it, game.icon(&protos(it.obj)))).collect();
+        // `AdjustWndToCells`: поле посередине заготовки; не влезло по ширине — клетки ужимаются
+        // под ширину окна (`AdjustCellsToWnd`).
+        let scroll_edge = if self.scrollbar > 0.0 { self.edges[2] } else { 0.0 };
+        let want_w = self.size.0 as f32 * CELL + self.edges[0] * 2.0 + scroll_edge + self.scrollbar;
+        let mut b = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.cell = CELL;
+        if self.max.w <= want_w {
+            (b.x, b.w) = (self.max.x, self.max.w);
+            self.cell = (self.max.w - self.edges[0] * 2.0 - (self.scrollbar + scroll_edge)) / self.size.0.max(1) as f32;
+        } else {
+            (b.x, b.w) = ((self.max.w - want_w) * 0.5 + self.max.x, want_w);
+        }
+        let want_h = self.size.1 as f32 * self.cell + self.edges[1] + self.edges[3];
+        if self.max.h < want_h {
+            (b.y, b.h) = (self.max.y, self.max.h);
+        } else {
+            (b.y, b.h) = ((self.max.h - want_h) * 0.5 + self.max.y, want_h);
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll(b.h));
+        if self.izvrat && changed {
+            self.frame = self.frame_segments(game);
+        }
+        b
+    }
+
+    /// Наибольшая прокрутка (`UpdateScrollWnd`): всё содержимое, а если оно больше трёх окон —
+    /// два окна.
+    fn max_scroll(&self, height: f32) -> f32 {
+        if self.scrollbar == 0.0 {
+            return 0.0;
+        }
+        let client = height - self.edges[1] - self.edges[3];
+        let content = self.size.1 as f32 * self.cell;
+        let extent = if content - client <= client * 2.0 { content } else { client * 3.0 };
+        (extent - client).max(0.0)
+    }
+
+    /// Клетки склада в окне сетки (`GeomToWndBounds`).
+    fn to_wnd(&self, b: Bounds) -> Rect {
+        Rect::new(self.edges[0] + b.x0 as f32 * self.cell, self.edges[1] + b.y0 as f32 * self.cell - self.scroll, b.w as f32 * self.cell, b.h as f32 * self.cell)
+    }
+
+    /// Клетка под точкой окна сетки (`WndToGeomPt`).
+    fn to_cell(&self, x: f32, y: f32) -> (i32, i32) {
+        (((x - self.edges[0]) / self.cell).floor() as i32, ((y - self.edges[1] + self.scroll) / self.cell).floor() as i32)
+    }
+
+    /// Клетка поля — не «вне поля» (у обычного склада — любая в его пределах).
+    fn cell_open(&self, x: i32, y: i32) -> bool {
+        if !self.izvrat {
+            return x >= 0 && y >= 0 && x < self.size.0 && y < self.size.1;
+        }
+        let (mx, my) = (x + self.offset.0, y + self.offset.1);
+        mx >= 0 && my >= 0 && mx < self.max_grid.0 && my < self.max_grid.1 && self.cells[(mx + my * self.max_grid.0) as usize] != -2
+    }
+
+    /// Предмет под клеткой (`GetSlotByPlace`).
+    fn item_at(&self, cell: (i32, i32)) -> Option<Item> {
+        self.items.iter().map(|(it, _)| *it).find(|it| cell.0 >= it.origin.0 && cell.0 < it.origin.0 + it.size.0 && cell.1 >= it.origin.1 && cell.1 < it.origin.1 + it.size.1)
+    }
+
+    /// Рамка поля кузова по контуру (`FindPerimeter`, `CalculateSegmentsBounds`).
+    fn frame_segments(&self, ui: &Ui) -> Vec<(usize, Rect)> {
+        let Some(frame) = ui.panes.get("PaneInventory").and_then(|p| p.frame[0]).map(|f| &ui.frames[f]) else { return Vec::new() };
+        let (fw, used, corner) = (frame.bar_width, frame.bar_used, frame.corner);
+        let (mx, my) = self.max_grid;
+        let dirs = [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)];
+        let mut out: Vec<(usize, Rect)> = Vec::new();
+        for id in 0..self.cells.len() as i32 {
+            if self.cells[id as usize] == -2 {
+                continue;
+            }
+            let (cx, cy) = (id % mx, id / mx);
+            let mut side = 0u32;
+            for (d, (dx, dy)) in dirs.iter().enumerate() {
+                let (nx, ny) = (cx + dx, cy + dy);
+                if nx < 0 || nx >= mx || ny < 0 || ny >= my || self.cells[(nx + ny * mx) as usize] == -2 {
+                    side |= 1 << d;
+                }
+            }
+            if side == 0 {
+                continue;
+            }
+            let c = self.to_wnd(Bounds::new(cx - self.offset.0, cy - self.offset.1, 1, 1));
+            let (right, bottom) = (c.x + c.w, c.y + c.h);
+            let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::new(x0, y0, x1 - x0, y1 - y0);
+            match side {
+                7 => out.push((1, r(c.x, c.y - used, right, c.y - used + fw))),
+                0x1C => out.push((2, r(right + used - fw, c.y, right + used, bottom))),
+                0x70 => out.push((3, r(c.x, bottom + used - fw, right, bottom + used))),
+                0xC1 => out.push((0, r(c.x - used, c.y, c.x - used + fw, bottom))),
+                0x10 => {
+                    out.push((4, r(right, bottom, right + corner, bottom + corner)));
+                    out.push((3, r(right + corner, bottom, right + c.w, bottom + fw)));
+                    out.push((2, r(right, bottom + corner, right + fw, bottom + c.h)));
+                }
+                0x40 => {
+                    let x0 = c.x - corner;
+                    out.push((5, r(x0, bottom, c.x, bottom + corner)));
+                    out.push((3, r(c.x - c.w, bottom, x0, bottom + fw)));
+                    // В оригинале эта полоса удлинена на ширину клетки, а не высоту — клетки
+                    // квадратные, разницы нет.
+                    out.push((0, r(c.x - used, bottom + corner, c.x - used + fw, bottom + c.w)));
+                }
+                1 => {
+                    let (x0, y0) = (c.x - corner, c.y - corner);
+                    out.push((7, r(x0, y0, c.x, c.y)));
+                    out.push((0, r(c.x - fw, c.y - c.h, c.x, y0)));
+                    out.push((1, r(c.x - c.w, c.y - fw, x0, c.y)));
+                }
+                4 => {
+                    let y0 = c.y - corner;
+                    out.push((6, r(right, y0, right + corner, c.y)));
+                    out.push((1, r(right + corner, c.y - fw, c.x + c.w * 2.0, c.y)));
+                    out.push((2, r(right, c.y - c.h, right + fw, y0)));
+                }
+                s if s & 0x83 == 0x83 => {
+                    let (x0, y0) = (c.x - used, c.y - used);
+                    out.push((4, r(x0, y0, x0 + corner, y0 + corner)));
+                    out.push((0, r(x0, y0 + corner, x0 + fw, y0 + corner + c.h)));
+                    out.push((1, r(x0 + corner, y0, x0 + corner + c.w, y0 + fw)));
+                }
+                s if s & 0x0E == 0x0E => {
+                    let (x0, y0) = (right + used - corner, c.y - used);
+                    out.push((5, r(x0, y0, x0 + corner, y0 + corner)));
+                    out.push((1, r(c.x, y0, x0, y0 + fw)));
+                    out.push((2, r(right + used - fw, y0 + corner, right + used, bottom)));
+                }
+                s if s & 0x38 == 0x38 => {
+                    let (x0, y0) = (right + used - corner, bottom + used - corner);
+                    out.push((7, r(x0, y0, x0 + corner, y0 + corner)));
+                    out.push((2, r(right + used - fw, c.y, right + used, y0)));
+                    out.push((3, r(c.x, bottom + used - fw, x0, bottom + used)));
+                }
+                s if s & 0xE0 == 0xE0 => {
+                    let (x0, y0) = (c.x - used, bottom + used - corner);
+                    out.push((6, r(x0, y0, x0 + corner, y0 + corner)));
+                    out.push((3, r(x0 + corner, bottom + used - fw, right, bottom + used)));
+                    out.push((0, r(x0, c.y, x0 + fw, y0)));
+                }
+                _ => {}
+            }
+        }
+        // Полосы сначала, углы — поверх (`std::partition`).
+        out.sort_by_key(|(t, _)| *t >= 4);
+        out
+    }
+}
+
+/// Предмет в руке (`DragSlot`): откуда, сам предмет и иконка; едет ли уже за курсором.
+#[derive(Clone)]
+struct Held {
+    from: i32,
+    item: Item,
+    icon: Option<PathBuf>,
+    started: bool,
+    /// Где нажали — для порога сдвига.
+    press: (f32, f32),
+}
+
+pub struct Inventory {
+    pub open: bool,
+    panel: usize,
+    basket: Option<Grid>,
+    ground: Option<Grid>,
+    pick_all: Option<usize>,
+    exit: Option<usize>,
+    /// Надпись с деньгами игрока (`PlayerMoneyWnd::wndValue`).
+    money: Option<usize>,
+    /// Машина игрока (номер объекта) на время открытого окна.
+    vehicle: Option<i32>,
+    held: Option<Held>,
+    mouse: (f32, f32),
+    pressed: Option<usize>,
+    /// Иконки клеток (`Cell`, `CellSelected`, `CellSuitable`, `CellUnsuitable`) и красный фон
+    /// чужих предметов при переносе (`BgUnsuitable`).
+    cell_tex: [Option<PathBuf>; 5],
+    /// Картинки кнопок: обычная, нажатая, под мышью, выключенная.
+    buttons: std::collections::HashMap<usize, [Option<PathBuf>; 4]>,
+}
+
+impl Inventory {
+    /// Собрать окна (`MotherPanel` и её дети) — спрятанными.
+    pub fn new(game: &Game, ui: &mut Ui) -> Option<Inventory> {
+        let root = ui.root;
+        let panel = ui.load(game, "data\\if\\dialogs_16_9\\motherpanel.xml", root)?;
+        let inventory = ui.load(game, "data\\if\\dialogs_16_9\\inventorywnd.xml", panel);
+        let cabin = inventory.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\cabinwnd.xml", i));
+        let basket = inventory.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\basketwnd.xml", i));
+        let ground = ui.load(game, "data\\if\\dialogs_16_9\\groundwnd.xml", panel);
+        // Картинка-заглушка и тёмный фон кабины и кузова (`wndDisabledBg`, `wndHidePictureBg`)
+        // нужны, когда кабины или кузова нет; у нас они всегда есть.
+        for w in [cabin, basket].into_iter().flatten() {
+            for name in ["wndDisabledBg", "wndHidePictureBg"] {
+                if let Some(x) = ui.find(w, name) {
+                    ui.detach(x);
+                }
+            }
+        }
+        // Гнёзда гаджетов (`CabinWnd::CreateGadgetWnd`): окна `GadgetWnd`, пустое ничего не
+        // рисует, а гаджетов пока нет.
+        if let Some(c) = cabin {
+            for kind in ["Common", "Weapon"] {
+                for n in 0..5 {
+                    if let Some(w) = ui.find(c, &format!("wndGadget{kind}Ico{n:02}")) {
+                        ui.detach(w);
+                    }
+                }
+            }
+        }
+        // Картинка «земли» (`UpdateGroundPicture`): иконка `InventoryGround`.
+        if let Some(p) = ground.and_then(|g| ui.find(g, "wndGroundPicture")) {
+            ui.wnds[p].image = ui.icon("InventoryGround");
+        }
+        let basket_grid = basket.and_then(|b| ui.find(b, "wndInventory")).map(|p| Grid::new(ui, p, true));
+        let ground_grid = ground.and_then(|g| ui.find(g, "wndRepository")).map(|p| Grid::new(ui, p, false));
+        let pick_all = ground.and_then(|g| ui.find(g, "btnPickUpAll"));
+        let exit = ui.find(panel, "btnExit");
+        // Деньги игрока (`PlayerMoneyWnd`) — отдельное окно, панель берёт его к себе.
+        let money = ui.load(game, "data\\if\\dialogs_16_9\\playermoneywnd.xml", panel).and_then(|m| ui.find(m, "wndValue"));
+        // `AdjustChildOrder`: рамки панели и кнопки — поверх вкладок.
+        for name in ["wndTopPanel", "wndPlayerMoney", "btnExit", "wndDecor", "wndDecorBar"] {
+            if let Some(w) = ui.find(panel, name).filter(|&w| ui.wnds[w].parent == Some(panel)) {
+                ui.move_first(panel, w);
+            }
+        }
+        for w in ui.wnds[panel].children.clone() {
+            if ui.wnds[w].name.starts_with("tabBtn_") {
+                ui.move_first(panel, w);
+            }
+        }
+        // Фон-подложка (`wndDecorBg`) и полоса (`wndDecorBar`) — для бара и других зданий.
+        for name in ["wndDecorBg", "wndDecorBar"] {
+            if let Some(w) = ui.find(panel, name) {
+                ui.detach(w);
+            }
+        }
+        ui.detach(panel);
+        let cell_tex = ["Cell", "CellSelected", "CellSuitable", "CellUnsuitable", "BgUnsuitable"].map(|n| ui.icon(n));
+        let mut buttons = std::collections::HashMap::new();
+        for b in [pick_all, exit].into_iter().flatten() {
+            let w = &ui.wnds[b];
+            let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
+            buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
+        }
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons })
+    }
+
+    /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
+    pub fn show(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        if self.open {
+            return;
+        }
+        let Some(script) = drive.script.as_ref() else { return };
+        self.vehicle = drive.player_entity();
+        let chests = drive.chests_in_reach(game);
+        script.shared.borrow_mut().world.open_ground(&chests);
+        let root = ui.root;
+        ui.wnds[self.panel].parent = Some(root);
+        ui.wnds[root].children.insert(0, self.panel);
+        self.open = true;
+        self.held = None;
+        if let Some(g) = self.ground.as_mut() {
+            g.scroll = 0.0;
+        }
+        self.refresh(ui, drive);
+    }
+
+    /// Закрыть: «земля» разбирается по ящикам (`GroundWnd::OnAfterRemoveFromWndStation`).
+    pub fn hide(&mut self, ui: &mut Ui, drive: &Drive) {
+        if !self.open {
+            return;
+        }
+        self.held = None;
+        if let (Some(script), Some(v)) = (drive.script.as_ref(), self.vehicle) {
+            script.shared.borrow_mut().world.close_ground(v);
+        }
+        ui.detach(self.panel);
+        self.open = false;
+    }
+
+    /// Снимки складов под окна.
+    pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
+        if !self.open {
+            return;
+        }
+        let Some(script) = drive.script.as_ref() else { return };
+        let sh = script.shared.borrow();
+        let protos = |obj: i32| sh.world.get(obj).map_or(String::new(), |e| e.prototype.clone());
+        if let Some(g) = self.basket.as_mut() {
+            let b = g.set(ui, self.vehicle.and_then(|v| sh.world.repos.get(&v)), &protos);
+            ui.wnds[g.wnd].bounds = b;
+        }
+        if let Some(g) = self.ground.as_mut() {
+            let b = g.set(ui, sh.world.repos.get(&GROUND), &protos);
+            ui.wnds[g.wnd].bounds = b;
+        }
+        if let Some(m) = self.money {
+            // `PlayerMoneyWnd::UpdateValue`: строка `Money` и деньги игрока.
+            let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+            ui.wnds[m].caption = format!("{}: {money}", ui.string("Money"));
+        }
+        if let Some(b) = self.pick_all {
+            // `UpdatePickupButtonState`: есть что взять и есть куда.
+            let enabled = sh.world.repos.get(&GROUND).is_some_and(|r| !r.items.is_empty()) && self.vehicle.is_some_and(|v| sh.world.repos.contains_key(&v));
+            if enabled {
+                ui.wnds[b].style &= !super::WS_DISABLE;
+            } else {
+                ui.wnds[b].style |= super::WS_DISABLE;
+            }
+        }
+    }
+
+    fn grids(&self) -> impl Iterator<Item = (i32, &Grid)> {
+        let v = self.vehicle.unwrap_or(-1);
+        self.basket.iter().map(move |g| (v, g)).chain(self.ground.iter().map(|g| (GROUND, g)))
+    }
+
+    /// Сетка под курсором и точка в её окне.
+    fn grid_at(&self, ui: &Ui, x: f32, y: f32) -> Option<(i32, f32, f32)> {
+        self.grids().find_map(|(owner, g)| {
+            let r = ui.screen_rect(g.wnd);
+            (g.size.0 > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h).then_some((owner, x - r.x, y - r.y))
+        })
+    }
+
+    fn grid_mut(&mut self, owner: i32) -> Option<&mut Grid> {
+        if owner == GROUND { self.ground.as_mut() } else { self.basket.as_mut() }
+    }
+
+    /// Кнопка под курсором.
+    fn button_at(&self, ui: &Ui, x: f32, y: f32) -> Option<usize> {
+        [self.pick_all, self.exit].into_iter().flatten().find(|&b| {
+            let r = ui.screen_rect(b);
+            ui.wnds[b].style & super::WS_DISABLE == 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+        })
+    }
+
+    /// Мышь сдвинулась (координаты интерфейса 1920×1080).
+    pub fn mouse_move(&mut self, ui: &Ui, x: f32, y: f32) {
+        self.mouse = (x, y);
+        if let Some(h) = self.held.as_mut() {
+            if !h.started && ((x - h.press.0).abs() > DRAG_START || (y - h.press.1).abs() > DRAG_START) {
+                h.started = true;
+            }
+        }
+        self.update_bunches(ui);
+    }
+
+    /// Клетки под предметом в руке или под курсором (`UpdateCellBunchWhileDrag`,
+    /// `UpdateCellBunchWhileNoDrag`).
+    fn update_bunches(&mut self, ui: &Ui) {
+        let (x, y) = self.mouse;
+        let under = self.grid_at(ui, x, y).map(|(o, _, _)| o);
+        let held = self.held.clone().filter(|h| h.started);
+        for owner in [self.vehicle.unwrap_or(-1), GROUND] {
+            let Some(screen) = self.grid_mut(owner).map(|g| ui.screen_rect(g.wnd)) else { continue };
+            let g = self.grid_mut(owner).unwrap();
+            g.bunch = None;
+            if under != Some(owner) {
+                continue;
+            }
+            match &held {
+                Some(h) => {
+                    // Левый верх предмета в руке — курсор минус половина размера; клетка —
+                    // ближайшая, в пределах поля.
+                    let (w, hh) = (h.item.size.0 as f32 * g.cell, h.item.size.1 as f32 * g.cell);
+                    let lx = x - w * 0.5 - screen.x - g.edges[0];
+                    let ly = y - hh * 0.5 - screen.y - g.edges[1] + g.scroll;
+                    let round = |v: f32| if v - v.floor() >= 0.5 { v.floor() as i32 + 1 } else { v.floor() as i32 };
+                    let ox = round(lx / g.cell).clamp(0, (g.size.0 - h.item.size.0).max(0));
+                    let oy = round(ly / g.cell).clamp(0, (g.size.1 - h.item.size.1).max(0));
+                    let b = Bounds::new(ox, oy, h.item.size.0, h.item.size.1);
+                    let state = if fits(g, h, owner, (ox, oy)) {
+                        Bunch::Suitable
+                    } else if h.from == owner && h.item.origin == (ox, oy) {
+                        Bunch::OwnPlace
+                    } else {
+                        Bunch::Unsuitable
+                    };
+                    g.bunch = Some((b, state));
+                }
+                None => {
+                    let cell = g.to_cell(x - screen.x, y - screen.y);
+                    if let Some(it) = g.item_at(cell) {
+                        g.bunch = Some((Bounds::new(it.origin.0, it.origin.1, it.size.0, it.size.1), Bunch::Selected));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Левая кнопка мыши. Возвращает `true`, если окно надо закрыть.
+    pub fn mouse_button(&mut self, ui: &mut Ui, drive: &Drive, down: bool) -> bool {
+        let (x, y) = self.mouse;
+        if down {
+            self.pressed = self.button_at(ui, x, y);
+            if self.held.is_none() {
+                if let Some((owner, gx, gy)) = self.grid_at(ui, x, y) {
+                    let g = self.grid_mut(owner).unwrap();
+                    let cell = g.to_cell(gx, gy);
+                    if let Some(item) = g.item_at(cell) {
+                        let icon = g.items.iter().find(|(it, _)| it.obj == item.obj).and_then(|(_, i)| i.clone());
+                        self.held = Some(Held { from: owner, item, icon, started: false, press: (x, y) });
+                    }
+                }
+            }
+            return false;
+        }
+        // Отпущена.
+        let button = self.button_at(ui, x, y).filter(|&b| self.pressed == Some(b));
+        self.pressed = None;
+        if let Some(h) = self.held.clone() {
+            if !h.started {
+                // Щелчок по предмету: он едет за курсором до следующего щелчка.
+                self.held.as_mut().unwrap().started = true;
+            } else {
+                self.drop_held(ui, drive);
+            }
+            self.update_bunches(ui);
+            return false;
+        }
+        if button.is_some() && button == self.exit {
+            return true;
+        }
+        if button.is_some() && button == self.pick_all {
+            self.pick_up_all(ui, drive);
+        }
+        false
+    }
+
+    /// Положить предмет из руки (`DragDropItemsWnd::Drop`): на клетки под ним, если встанет;
+    /// иначе он возвращается на место.
+    fn drop_held(&mut self, ui: &mut Ui, drive: &Drive) {
+        let Some(h) = self.held.take() else { return };
+        let target = self.grid_at(ui, self.mouse.0, self.mouse.1).map(|(o, _, _)| o);
+        let place = target.and_then(|o| self.grid_mut(o).and_then(|g| g.bunch).filter(|(_, s)| *s == Bunch::Suitable).map(|(b, _)| (o, (b.x0, b.y0))));
+        if let (Some((to, origin)), Some(script)) = (place, drive.script.as_ref()) {
+            script.shared.borrow_mut().world.move_item(h.from, h.item.obj, to, origin);
+        }
+        self.refresh(ui, drive);
+    }
+
+    /// Правая кнопка (`RepositoryWnd::OnMouseButton1` → быстрый перенос): предмет — в другую
+    /// сетку, на первое свободное место.
+    pub fn quick_move(&mut self, ui: &mut Ui, drive: &Drive) {
+        if self.held.is_some() {
+            return;
+        }
+        let (x, y) = self.mouse;
+        let Some((owner, gx, gy)) = self.grid_at(ui, x, y) else { return };
+        let g = self.grid_mut(owner).unwrap();
+        let Some(item) = g.item_at(g.to_cell(gx, gy)) else { return };
+        let to = if owner == GROUND { self.vehicle.unwrap_or(-1) } else { GROUND };
+        if let Some(script) = drive.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            let spot = w.repos.get(&to).and_then(|r| {
+                let mut probe = r.clone();
+                probe.add(i32::MAX, item.size, 0).then(|| probe.items.last().map(|it| it.origin)).flatten()
+            });
+            if let Some(origin) = spot {
+                w.move_item(owner, item.obj, to, origin);
+            }
+        }
+        self.refresh(ui, drive);
+        self.update_bunches(ui);
+    }
+
+    /// «Взять всё» (`GroundWnd::PickUpAll`): не всё влезло — «Недостаточно места в кузове».
+    pub fn pick_up_all(&mut self, ui: &mut Ui, drive: &Drive) {
+        let (Some(script), Some(v)) = (drive.script.as_ref(), self.vehicle) else { return };
+        if self.pick_all.is_some_and(|b| ui.wnds[b].style & super::WS_DISABLE != 0) {
+            return;
+        }
+        let (all, added) = script.shared.borrow_mut().world.ground_pick_all(v);
+        if all != added {
+            let text = ui.string("NotEnoughSpace");
+            script.shared.borrow_mut().messages.push(crate::script::Message { important: true, by_id: false, text, params: Vec::new() });
+        }
+        self.refresh(ui, drive);
+    }
+
+    /// Колесо мыши над «землёй» — прокрутка (`OnMouseWheel`), по клетке за щелчок.
+    pub fn wheel(&mut self, ui: &Ui, steps: f32) {
+        let (x, y) = self.mouse;
+        if self.grid_at(ui, x, y).is_some_and(|(o, _, _)| o == GROUND) {
+            if let Some(g) = self.ground.as_mut() {
+                let h = ui.wnds[g.wnd].bounds.h;
+                g.scroll = (g.scroll - steps * g.cell).clamp(0.0, g.max_scroll(h));
+            }
+        }
+        self.update_bunches(ui);
+    }
+
+    /// Свои рисунки окна поверх фона (`OnPaint` сеток и кнопок).
+    pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        if !self.open {
+            return;
+        }
+        if let Some((owner, g)) = self.grids().find(|(_, g)| g.wnd == id) {
+            self.paint_grid(ui, owner, g, original, clipped, out);
+        }
+        if let Some(images) = self.buttons.get(&id) {
+            // `ButtonWnd` с картинками: обычная, нажатая, под мышью, выключенная.
+            let w = &ui.wnds[id];
+            let r = ui.screen_rect(id);
+            let inside = self.mouse.0 >= r.x && self.mouse.1 >= r.y && self.mouse.0 < r.x + r.w && self.mouse.1 < r.y + r.h;
+            let state = if w.style & super::WS_DISABLE != 0 {
+                3
+            } else if inside && self.pressed == Some(id) {
+                1
+            } else if inside {
+                2
+            } else {
+                0
+            };
+            let tex = images[state].clone().or_else(|| images[0].clone());
+            if tex.is_some() {
+                ui.imaged(original, clipped, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), 0xFFFF_FFFF, tex, [0.0, 0.0, 1.0, 1.0], out);
+            }
+        }
+    }
+
+    fn paint_grid(&self, ui: &Ui, owner: i32, g: &Grid, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let white = 0xFFFF_FFFF;
+        // `DrawGrid`: у кузова — клетки поля по одной, у «земли» — одна плитка с повтором.
+        if g.izvrat {
+            for y in 0..g.size.1 {
+                for x in 0..g.size.0 {
+                    if g.cell_open(x, y) {
+                        ui.imaged(original, clipped, &g.to_wnd(Bounds::new(x, y, 1, 1)), white, self.cell_tex[0].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                    }
+                }
+            }
+        } else {
+            let h = ui.wnds[g.wnd].bounds.h - g.edges[1] - g.edges[3];
+            let frac = (g.scroll / g.cell).fract();
+            let tiles = h / g.cell + frac;
+            let r = Rect::new(g.edges[0], g.edges[1], ui.wnds[g.wnd].bounds.w - (g.edges[0] * 2.0 + g.scrollbar + g.edges[2]), h);
+            ui.imaged(original, clipped, &r, white, self.cell_tex[0].clone(), [0.0, frac, g.size.0 as f32, tiles], out);
+        }
+        // `DrawUnsuitableBg`: при переносе чужие предметы под красным, кроме клеток под рукой.
+        if let Some(h) = self.held.as_ref().filter(|h| h.started) {
+            let bunch = g.bunch.map(|(b, _)| g.to_wnd(b));
+            for (it, _) in &g.items {
+                if it.obj == h.item.obj && owner == h.from {
+                    continue;
+                }
+                for cx in 0..it.size.0 {
+                    for cy in 0..it.size.1 {
+                        let c = g.to_wnd(Bounds::new(it.origin.0 + cx, it.origin.1 + cy, 1, 1));
+                        let hit = bunch.is_some_and(|b| overlap(&b, &c));
+                        if !hit {
+                            ui.imaged(original, clipped, &c, white, self.cell_tex[4].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                        }
+                    }
+                }
+            }
+        }
+        // `DrawBunch`: под курсором — подсветка предмета, при переносе — зелёные или красные клетки.
+        if let Some((b, state)) = g.bunch {
+            match state {
+                Bunch::Selected => ui.imaged(original, clipped, &g.to_wnd(b), white, self.cell_tex[1].clone(), [0.0, 0.0, b.w as f32, b.h as f32], out),
+                _ => {
+                    let tex = match state {
+                        Bunch::Suitable | Bunch::OwnPlace => &self.cell_tex[2],
+                        _ => &self.cell_tex[3],
+                    };
+                    for x in b.x0..b.x0 + b.w {
+                        for y in b.y0..b.y0 + b.h {
+                            if g.cell_open(x, y) {
+                                ui.imaged(original, clipped, &g.to_wnd(Bounds::new(x, y, 1, 1)), white, tex.clone(), [0.0, 0.0, 1.0, 1.0], out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Рамка поля кузова: полосы и углы рамки `PaneInventory`.
+        if g.izvrat {
+            if let Some(frame) = ui.panes.get("PaneInventory").and_then(|p| p.frame[0]).map(|f| &ui.frames[f]) {
+                for (t, r) in &g.frame {
+                    ui.imaged(original, &Rect::new(0.0, 0.0, ui.width, ui.height), r, white, frame.textures[*t].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                }
+            }
+        }
+        // Предметы (`GeomSlot`): иконка прототипа на своих клетках; взятый в руку — пусто.
+        for (it, icon) in &g.items {
+            if self.held.as_ref().is_some_and(|h| h.started && h.item.obj == it.obj && h.from == owner) {
+                continue;
+            }
+            let r = g.to_wnd(Bounds::new(it.origin.0, it.origin.1, it.size.0, it.size.1));
+            ui.imaged(original, clipped, &r, white, icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
+        }
+    }
+
+    /// Поверх всего — предмет в руке, серединой у курсора.
+    pub fn paint_over(&self, ui: &Ui, id: usize, out: &mut Vec<Sprite>) {
+        if !self.open || id != self.panel {
+            return;
+        }
+        let Some(h) = self.held.as_ref().filter(|h| h.started) else { return };
+        let cell = self.grids().find(|(o, _)| *o == h.from).map_or(CELL, |(_, g)| g.cell);
+        let (w, hh) = (h.item.size.0 as f32 * cell, h.item.size.1 as f32 * cell);
+        let full = Rect::new(0.0, 0.0, ui.width, ui.height);
+        ui.imaged(&full, &full, &Rect::new(self.mouse.0 - w * 0.5, self.mouse.1 - hh * 0.5, w, hh), 0xFFFF_FFFF, h.icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
+    }
+}
+
+/// Встанет ли предмет из руки на клетки `origin` склада `owner` (`CanAddThingToPlace`).
+fn fits(g: &Grid, h: &Held, owner: i32, origin: (i32, i32)) -> bool {
+    let (w, hh) = h.item.size;
+    for x in origin.0..origin.0 + w {
+        for y in origin.1..origin.1 + hh {
+            if !g.cell_open(x, y) {
+                return false;
+            }
+            if let Some(it) = g.item_at((x, y)) {
+                if !(owner == h.from && it.obj == h.item.obj) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    w > 0.001 && h > 0.001
+}

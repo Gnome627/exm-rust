@@ -101,12 +101,14 @@ struct Args {
     turn: Option<(f32, f32, f32)>,
     /// Нажать импульс на такой секунде прогона (`--press сек импульс`).
     press: Vec<(f32, String)>,
+    /// Мышь в окне интерфейса на такой секунде (`--mouse сек x y действие`; координаты 1920×1080).
+    mouse: Vec<(f32, f32, f32, String)>,
     /// Строки Lua, которые выполнить после загрузки скриптов (`--lua`): для проверок.
     lua: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), lua: Vec::new() };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -132,6 +134,12 @@ fn parse_args() -> Result<Args> {
             "--brake" => args.brake = Some(value("--brake")?.parse().context("--brake ждёт секунды")?),
             "--fire" => args.fire = true,
             "--fire-from" => args.fire_from = value("--fire-from")?.parse().context("--fire-from ждёт секунды")?,
+            "--mouse" => {
+                let at = value("--mouse")?.parse().context("--mouse ждёт секунды, x, y и действие")?;
+                let x = value("--mouse")?.parse().context("--mouse ждёт x")?;
+                let y = value("--mouse")?.parse().context("--mouse ждёт y")?;
+                args.mouse.push((at, x, y, value("--mouse")?));
+            }
             "--press" => {
                 let at = value("--press")?.parse().context("--press ждёт секунды и импульс")?;
                 args.press.push((at, value("--press")?));
@@ -267,7 +275,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, state: None, keys: HashSet::new(), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let mut app = App { args, game, level, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -299,6 +307,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
             Some(mut drive) => {
                 drive.start_scripts(game, level);
                 drive.run_lua(&args.lua);
+                let mut hud = ui::hud::Hud::new(game, &level.name);
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
@@ -360,13 +369,18 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.firing = args.fire && now >= args.fire_from;
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
-                        if imp == "IM_UI_INVENTORY" {
-                            drive.pick_up(game);
-                        }
+                        hud.impulse(imp, &mut drive, game);
+                    }
+                    for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
+                        println!("t={now:.1} с: мышь {action} {x} {y}");
+                        hud.inventory_mouse(&drive, *x, *y, action, -1.0);
                     }
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
-                    drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
+                    // Окно снаряжения ставит игру на паузу.
+                    if !hud.inventory_open() {
+                        drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
+                    }
                     let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, level, &mut renderer);
@@ -444,7 +458,6 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     camera.look_at(target);
                 }
                 // Интерфейс езды поверх кадра.
-                let mut hud = ui::hud::Hud::new(game, &level.name);
                 hud.update(&drive, game, level);
                 renderer.ui.sprites = hud.sprites();
             }
@@ -524,6 +537,8 @@ struct App {
     level: Level,
     state: Option<State>,
     keys: HashSet<KeyCode>,
+    /// Где курсор в окне, точки.
+    cursor: (f32, f32),
     /// Раскладка клавиш профиля игрока (`keybindings.lua`).
     bindings: input::Bindings,
     looking: bool,
@@ -588,13 +603,37 @@ impl App {
     /// снаряжения (`OnPickUpAll`), в езде — ничего.
     fn impulse(&mut self, name: &str) {
         let Some(state) = &mut self.state else { return };
-        let Some(drive) = &mut state.drive else { return };
+        let (Some(drive), Some(hud)) = (state.drive.as_mut(), state.hud.as_mut()) else { return };
         if state.free {
             return;
         }
-        if name == "IM_UI_INVENTORY" {
-            drive.pick_up(&self.game);
+        hud.impulse(name, drive, &self.game);
+        // Окно снаряжения модальное: игра стоит, мышь — системе, нажатое сбрасывается
+        // (`GUI_BeginModalDlg`: `ResetAllImpulses`).
+        if hud.inventory_open() {
+            self.keys.clear();
+            self.fire = false;
+            self.capture(false);
         }
+    }
+
+    /// Окно снаряжения открыто.
+    fn inventory_open(&self) -> bool {
+        self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.inventory_open())
+    }
+
+    /// Мышь — окну снаряжения, если оно открыто.
+    fn inventory_mouse(&mut self, action: &str, steps: f32) -> bool {
+        if !self.inventory_open() {
+            return false;
+        }
+        let (x, y) = self.cursor;
+        let Some(state) = &mut self.state else { return false };
+        let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
+        if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
+            hud.inventory_mouse(drive, x * 1920.0 / w, y * 1080.0 / h, action, steps);
+        }
+        true
     }
 
     /// Забрать мышь под камеру или вернуть её системе.
@@ -636,6 +675,10 @@ impl App {
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
             drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free;
+            // Окно снаряжения ставит игру на паузу.
+            if state.hud.as_ref().is_some_and(|h| h.inventory_open()) {
+                state.pending = 0.0;
+            }
             while state.pending >= physics::STEP {
                 drive.step(input, &self.game, &self.level);
                 state.pending -= physics::STEP;
@@ -702,7 +745,15 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if code == KeyCode::Escape {
+                    if code == KeyCode::Escape && self.inventory_open() {
+                        if event.state == ElementState::Pressed {
+                            if let Some(state) = &mut self.state {
+                                if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
+                                    hud.close_inventory(drive);
+                                }
+                            }
+                        }
+                    } else if code == KeyCode::Escape {
                         event_loop.exit();
                     } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
                         self.capture(false);
@@ -730,6 +781,17 @@ impl ApplicationHandler for App {
             }
             // Щелчок в окне забирает мышь под управление камерой, как в игре; Tab отпускает.
             // Пока мышь захвачена, левая кнопка — гашетка.
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+                self.inventory_mouse("move", 0.0);
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state, .. } if self.inventory_open() => {
+                let action = if state == ElementState::Pressed { "down" } else { "up" };
+                self.inventory_mouse(action, 0.0);
+            }
+            WindowEvent::MouseInput { button: MouseButton::Right, state: ElementState::Pressed, .. } if self.inventory_open() => {
+                self.inventory_mouse("right", 0.0);
+            }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 let pressed = state == ElementState::Pressed;
                 self.fire = pressed && self.captured;
@@ -745,6 +807,9 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
                 };
+                if self.inventory_mouse("wheel", steps) {
+                    return;
+                }
                 match self.state.as_mut().and_then(|s| if s.free { None } else { s.drive.as_mut() }) {
                     Some(drive) => drive.zoom_camera(steps),
                     None => self.speed = (self.speed * 1.25f32.powf(steps)).clamp(5.0, 2000.0),

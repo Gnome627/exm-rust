@@ -9,6 +9,7 @@
 //! `ui::hud`.
 
 pub mod hud;
+pub mod inventory;
 pub mod text;
 
 use crate::formats::xml;
@@ -195,6 +196,8 @@ pub struct Frame {
     name: String,
     textures: [Option<PathBuf>; 8],
     bar_width: f32,
+    /// Сколько полосы заходит на окно (`m_barUsedWidth`: ширина × `barUsedWidthRatio`).
+    bar_used: f32,
     corner: f32,
     bar_repeat: bool,
 }
@@ -822,6 +825,7 @@ impl Ui {
                 name: name.to_string(),
                 textures: keys.map(|k| file(e, k)),
                 bar_width: num(e, "barTexWidth").trunc(),
+                bar_used: (num(e, "barTexWidth") * e.attr("barUsedWidthRatio").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0)).trunc(),
                 corner: num(e, "cornerSize").trunc(),
                 bar_repeat: num(e, "barRepeat") != 0.0,
             });
