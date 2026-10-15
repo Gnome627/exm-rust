@@ -16,12 +16,14 @@ use crate::formats::xml;
 use crate::game::Game;
 use std::collections::{BTreeMap, HashMap};
 
-/// Предмет на складе: объект реестра, его размер и левый верхний угол.
+/// Предмет на складе: объект реестра, его размер, левый верхний угол и номер типа ресурса
+/// (`m_resourceId`: по нему склад с сортировкой раскладывает предметы; −1 — не задан).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Item {
     pub obj: i32,
     pub size: (i32, i32),
     pub origin: (i32, i32),
+    pub res: i32,
 }
 
 /// Прямоугольник клеток (`BoundsBase<int>`).
@@ -111,18 +113,21 @@ pub struct Repository {
     izvrat: Option<Izvrat>,
     /// Содержимое менялось (`m_Changed`): интерфейсу и массе машины пора обновиться.
     pub changed: bool,
+    /// Сортировка по типу ресурса (`SORT_BY_RESOURCE`): после каждого добавления и изъятия всё
+    /// перекладывается заново, тип за типом.
+    pub sorted: bool,
 }
 
 impl Repository {
     /// Обычный склад (`GeomRepository`) заданного размера.
     pub fn plain(size: (i32, i32)) -> Self {
-        Repository { size, items: Vec::new(), izvrat: None, changed: false }
+        Repository { size, items: Vec::new(), izvrat: None, changed: false, sorted: false }
     }
 
     /// Склад кузова (`IzvratRepository`): сетка `max`, поле — `SetMaxGeomSize` (1×1 до первого
     /// `SetGeomSize`).
     pub fn izvrat(max: (i32, i32)) -> Self {
-        let mut r = Repository { size: (1, 1), items: Vec::new(), izvrat: Some(Izvrat { max, cells: Vec::new() }), changed: false };
+        let mut r = Repository { size: (1, 1), items: Vec::new(), izvrat: Some(Izvrat { max, cells: Vec::new() }), changed: false, sorted: false };
         r.set_size((1, 1));
         r
     }
@@ -172,33 +177,52 @@ impl Repository {
 
     /// Положить предмет углом в `origin` (`AddThingToPlace`).
     pub fn add_at(&mut self, obj: i32, size: (i32, i32), origin: (i32, i32)) -> bool {
-        if obj < 0 || !self.fits(size, origin, None) {
+        self.put_at(Item { obj, size, origin, res: -1 })
+    }
+
+    /// Положить предмет на первое свободное место, ряд за рядом начиная с `min_y` (`AddThing`).
+    pub fn add(&mut self, obj: i32, size: (i32, i32), min_y: i32) -> bool {
+        self.put(Item { obj, size, origin: (0, 0), res: -1 }, min_y)
+    }
+
+    /// `AddThingToPlace` с типом ресурса. Склад с сортировкой после этого перекладывается весь,
+    /// так что место, куда предмет положили, ничего не значит.
+    pub fn put_at(&mut self, item: Item) -> bool {
+        if item.obj < 0 || !self.fits(item.size, item.origin, None) {
             return false;
         }
-        let item = Item { obj, size, origin };
         self.items.push(item);
         let n = self.items.len() as i32 - 1;
         let offset = self.offset();
         if let Some(z) = &mut self.izvrat {
-            z.mark(n, Bounds::new(origin.0 + offset.0, origin.1 + offset.1, size.0, size.1), None);
+            z.mark(n, Bounds::new(item.origin.0 + offset.0, item.origin.1 + offset.1, item.size.0, item.size.1), None);
+        }
+        if self.sorted {
+            self.repack();
         }
         self.changed = true;
         true
     }
 
-    /// Положить предмет на первое свободное место, ряд за рядом начиная с `min_y` (`AddThing`).
-    pub fn add(&mut self, obj: i32, size: (i32, i32), min_y: i32) -> bool {
+    /// `AddThing` с типом ресурса.
+    pub fn put(&mut self, item: Item, min_y: i32) -> bool {
         if min_y < 0 {
             return false;
         }
-        for y in min_y..self.size.1 - size.1 + 1 {
-            for x in 0..self.size.0 - size.0 + 1 {
-                if self.add_at(obj, size, (x, y)) {
+        for y in min_y..self.size.1 - item.size.1 + 1 {
+            for x in 0..self.size.0 - item.size.0 + 1 {
+                if self.put_at(Item { origin: (x, y), ..item }) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Первый ряд под всеми предметами (`_GetMinEmptyY`); склад заполнен до низа — −1.
+    fn min_empty_y(&self) -> i32 {
+        let y = self.items.iter().map(|it| it.origin.1 + it.size.1).max().unwrap_or(0).max(0);
+        if y < self.size.1 { y } else { -1 }
     }
 
     /// Поместятся ли `count` предметов такого размера (`CanPlaceItems`: оригинал кладёт их по-настоящему
@@ -215,7 +239,8 @@ impl Repository {
         true
     }
 
-    /// Вынуть предмет по номеру и уплотнить список (`GiveUpThingFromSlot` и `Purge`).
+    /// Вынуть предмет по номеру и уплотнить список (`GiveUpThingFromSlot` и `Purge`; склад с
+    /// сортировкой после `Purge` перекладывается).
     pub fn remove_at(&mut self, i: usize) -> Item {
         let item = self.items.remove(i);
         let offset = self.offset();
@@ -228,8 +253,22 @@ impl Repository {
                 z.mark(n as i32, Bounds::new(b.x0 + offset.0, b.y0 + offset.1, b.w, b.h), None);
             }
         }
+        if self.sorted && !self.items.is_empty() {
+            self.repack();
+        }
         self.changed = true;
         item
+    }
+
+    /// Включить или выключить сортировку (`SetSortStyle(…, bRepackImmediate = true)`): включённая
+    /// сразу перекладывает склад.
+    pub fn set_sorted(&mut self, sorted: bool) -> bool {
+        let was = self.sorted;
+        self.sorted = sorted;
+        if sorted && !was {
+            return self.repack();
+        }
+        true
     }
 
     /// Опустошить склад (`Clear`): у кузова свободными становятся все клетки поля.
@@ -243,13 +282,31 @@ impl Repository {
         items
     }
 
-    /// Переложить всё заново (`_RepackItems` без сортировки): `false`, если что-то не встало.
+    /// Переложить всё заново (`_RepackItems`): `false`, если что-то не встало. Без сортировки —
+    /// по порядку на первые свободные места. С сортировкой — по возрастанию номера типа ресурса
+    /// (`std::sort` оригинала на списке короче 32 — вставками, то есть с сохранением порядка), и
+    /// каждый новый тип начинается с ряда под всем уже уложенным (`_AddThingUnsorted`).
     fn repack(&mut self) -> bool {
-        let items = self.clear();
+        let mut items = self.clear();
         let mut ok = true;
-        for it in items {
-            ok &= self.add(it.obj, it.size, 0);
+        let sorted = std::mem::replace(&mut self.sorted, false);
+        if sorted {
+            items.sort_by_key(|it| it.res);
+            let mut cur = None;
+            let mut min_y = 0;
+            for it in items {
+                if cur != Some(it.res) {
+                    min_y = self.min_empty_y();
+                    cur = Some(it.res);
+                }
+                ok &= self.put(it, min_y);
+            }
+        } else {
+            for it in items {
+                ok &= self.put(it, 0);
+            }
         }
+        self.sorted = sorted;
         ok
     }
 

@@ -21,23 +21,35 @@ use std::path::Path;
 pub struct Resources {
     /// Родитель каждого типа (имена в нижнем регистре).
     parent: HashMap<String, Option<String>>,
+    /// Номер типа (`Resource::m_id`): порядок обхода файла, родитель раньше детей.
+    ids: HashMap<String, i32>,
 }
 
 impl Resources {
     pub fn load(root: &Path) -> Self {
-        fn walk(el: &xml::Element, parent: Option<&str>, out: &mut HashMap<String, Option<String>>) {
+        fn walk(el: &xml::Element, parent: Option<&str>, r: &mut Resources) {
             for t in el.children_named("Type") {
                 let Some(name) = t.attr("Name") else { continue };
                 let name = name.to_ascii_lowercase();
-                out.insert(name.clone(), parent.map(str::to_string));
-                walk(t, Some(&name), out);
+                // Повтор имени оригинал отбрасывает целиком, с детьми (`_ReadResourceFromXml`).
+                if r.parent.contains_key(&name) {
+                    continue;
+                }
+                r.parent.insert(name.clone(), parent.map(str::to_string));
+                r.ids.insert(name.clone(), r.ids.len() as i32);
+                walk(t, Some(&name), r);
             }
         }
         let mut r = Resources::default();
         if let Ok(doc) = xml::load(&root.join("data/gamedata/resourcetypes.xml")) {
-            walk(&doc, None, &mut r.parent);
+            walk(&doc, None, &mut r);
         }
         r
+    }
+
+    /// Номер типа (`GetResourceId`); неизвестный — −1.
+    pub fn id(&self, name: &str) -> i32 {
+        self.ids.get(&name.to_ascii_lowercase()).copied().unwrap_or(-1)
     }
 
     /// `a` — это `b` или его потомок (`bResourceIsKindOf`).

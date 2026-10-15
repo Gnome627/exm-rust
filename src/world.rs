@@ -186,12 +186,43 @@ pub struct World {
     /// (`TownPrototypeInfo::m_Articles`, случайный множитель цены у них общий).
     pub shops: HashMap<i32, crate::shop::Shop>,
     pub town_articles: HashMap<String, Vec<crate::shop::Article>>,
+    /// Прилавки зданий (`Workshop::m_repositories`): по зданию и виду прилавка — объект-склад,
+    /// чей склад лежит в `repos`. Множители цены города по типам ресурсов (`m_resourceIdToCoeff`)
+    /// — у каждого его здания.
+    pub counters: HashMap<(i32, Counter), i32>,
+    pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
+    /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
+    pub affixes: Rc<crate::affix::Affixes>,
+    pub props: HashMap<i32, crate::affix::Props>,
+}
+
+/// Прилавок здания (`WorkshopRepositoryType`) и имя его узла в сцене карты.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Counter {
+    Goods,
+    CabinsAndBaskets,
+    Vehicles,
+    GunsAndGadgets,
+}
+
+impl Counter {
+    pub const ALL: [Counter; 4] = [Counter::Goods, Counter::CabinsAndBaskets, Counter::Vehicles, Counter::GunsAndGadgets];
+
+    pub fn node(self) -> &'static str {
+        match self {
+            Counter::Goods => "Goods",
+            Counter::CabinsAndBaskets => "CabinsAndBaskets",
+            Counter::Vehicles => "Vehicles",
+            Counter::GunsAndGadgets => "GunsAndGadgets",
+        }
+    }
 }
 
 impl World {
     /// Реестр из `dynamicscene.xml` карты.
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
         let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())), items: Rc::new(Catalog::load(game)), ..Default::default() };
+        w.affixes = Rc::new(crate::affix::Affixes::load(game, &w.items.resources));
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
         let polyline = |name: &str| -> Option<Vec<glam::Vec2>> {
             game.prototype(name)
@@ -252,8 +283,61 @@ impl World {
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
             }
+            if self.entities[id as usize].class == "Workshop" {
+                self.load_counters(game, obj, id);
+            }
             self.collect(game, obj, Some(id));
         }
+    }
+
+    /// Прилавки здания из сцены (`Workshop::LoadFromXML`): узел на каждый вид, предметы — на свои
+    /// клетки, а если место занято — на первое свободное (сцена карты это разрешает); не влезший
+    /// пропадает. Прилавок орудий сортируется по типу ресурса, и у магазина он есть всегда.
+    /// Машины на продажу (`Vehicles`) пока не читаются — для них нужна мастерская.
+    fn load_counters(&mut self, game: &Game, node: &xml::Element, building: i32) {
+        for counter in Counter::ALL {
+            let Some(n) = node.child(counter.node()) else { continue };
+            if counter == Counter::Vehicles {
+                continue;
+            }
+            let id = self.new_counter(building, counter);
+            for item in n.children_named("Item") {
+                let Some(proto) = item.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { continue };
+                let obj = self.create(proto);
+                let Some(it) = self.repo_item(obj) else { continue };
+                let at = (item.attr_f32("PosX").map_or(-1, |v| v as i32), item.attr_f32("PosY").map_or(-1, |v| v as i32));
+                let repo = self.repos.get_mut(&id).unwrap();
+                let placed = (at.0 != -1 && at.1 != -1 && repo.put_at(crate::repository::Item { origin: at, ..it })) || repo.put(it, 0);
+                if placed {
+                    self.claim(id, obj);
+                } else {
+                    eprintln!("прилавок {}: {proto} не влез", counter.node());
+                    self.remove(obj);
+                }
+            }
+            if counter == Counter::GunsAndGadgets {
+                self.repos.get_mut(&id).unwrap().set_sorted(true);
+            }
+        }
+        let proto = &self.entities[building as usize].prototype;
+        let shop = node.attr("BuildingType").or_else(|| game.prototype_attr(proto, "BuildingType")).is_some_and(|t| t.trim().eq_ignore_ascii_case("shop"));
+        if shop && !self.counters.contains_key(&(building, Counter::GunsAndGadgets)) {
+            let id = self.new_counter(building, Counter::GunsAndGadgets);
+            self.repos.get_mut(&id).unwrap().set_sorted(true);
+        }
+    }
+
+    /// Новый прилавок: объект-склад размером с «землю» (`m_groundRepositorySize`).
+    fn new_counter(&mut self, building: i32, counter: Counter) -> i32 {
+        let id = self.add(Entity::new(String::new(), String::new(), "GeomRepository".into(), Kind::Other, -1, None));
+        self.repos.insert(id, Repository::plain(self.items.ground_size));
+        self.counters.insert((building, counter), id);
+        id
+    }
+
+    /// Прилавок здания.
+    pub fn counter(&self, building: i32, counter: Counter) -> Option<i32> {
+        self.counters.get(&(building, counter)).copied()
     }
 
     pub fn add(&mut self, mut e: Entity) -> i32 {
@@ -348,10 +432,9 @@ impl World {
 
     /// Положить объект на склад владельца (`GeomRepository::AddThing` с объектом).
     pub fn repo_add_object(&mut self, owner: i32, obj: i32) -> bool {
-        let Some(proto) = self.get(obj).filter(|e| e.alive).map(|e| e.prototype.clone()) else { return false };
-        let size = self.items.size_of(&proto);
+        let Some(item) = self.repo_item(obj) else { return false };
         let Some(repo) = self.repos.get_mut(&owner) else { return false };
-        if !repo.add(obj, size, 0) {
+        if !repo.put(item, 0) {
             return false;
         }
         if let Some(old) = self.get(obj).and_then(|e| e.holder).filter(|&h| h != owner) {
@@ -367,6 +450,14 @@ impl World {
             self.adopt(owner, obj);
         }
         true
+    }
+
+    /// Живой объект как предмет склада (`GeomRepositoryItem(objId)`): размер и номер типа ресурса
+    /// его прототипа, место ещё не задано.
+    pub fn repo_item(&self, obj: i32) -> Option<crate::repository::Item> {
+        let e = self.get(obj).filter(|e| e.alive)?;
+        let res = self.items.resource_of(&e.prototype).map_or(-1, |r| self.items.resources.id(r));
+        Some(crate::repository::Item { obj, size: self.items.size_of(&e.prototype), origin: (0, 0), res })
     }
 
     /// Вынуть предмет со склада: он остаётся объектом без склада (`GiveUpThingByObjId`).
@@ -592,14 +683,14 @@ impl World {
     pub fn move_item(&mut self, from: i32, obj: i32, to: i32, origin: (i32, i32)) -> bool {
         let Some(old) = self.repos.get(&from).and_then(|r| r.items.iter().find(|it| it.obj == obj)).copied() else { return false };
         self.repo_take(from, obj);
-        let placed = self.repos.get_mut(&to).is_some_and(|r| r.add_at(obj, old.size, origin));
+        let placed = self.repos.get_mut(&to).is_some_and(|r| r.put_at(crate::repository::Item { origin, ..old }));
         if placed {
             // Ящик помнит свой предмет, даже если тот побывал в кузове (`RemoveChildUnsafe`
             // оставляет предмету родителя-ящик).
             self.claim(to, obj);
             return true;
         }
-        if self.repos.get_mut(&from).is_some_and(|r| r.add_at(obj, old.size, old.origin)) {
+        if self.repos.get_mut(&from).is_some_and(|r| r.put_at(old)) {
             self.claim(from, obj);
         }
         false

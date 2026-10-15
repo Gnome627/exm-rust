@@ -785,6 +785,13 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(())
                     })
                 }
+                // `Obj::ApplyAffixByName`: аффикс с таким именем для типа ресурса объекта.
+                "ApplyAffixByName" => f!(move |lua, (_, name): (Value, mlua::String)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let sh = &mut *sh;
+                    Ok(flag(crate::affix::apply_by_name(&mut sh.world, id, &text(&name.as_bytes()), &mut sh.rand)))
+                }),
                 "GetRadius" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.radius))),
                 "IsAlive" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).is_some_and(|e| e.alive))),
                 "GetParent" => f!(move |lua, _: Value| {

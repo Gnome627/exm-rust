@@ -17,6 +17,7 @@ mod pilot;
 mod render;
 mod repository;
 mod roads;
+mod affix;
 mod ai;
 mod combat;
 mod generator;

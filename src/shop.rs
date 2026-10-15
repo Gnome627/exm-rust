@@ -15,7 +15,7 @@
 use crate::combat::Rand;
 use crate::formats::xml;
 use crate::game::Game;
-use crate::world::World;
+use crate::world::{Counter, World};
 use std::collections::BTreeMap;
 
 /// Цена не продаётся городом (`PRICE_NOT_SELLED_BY_TOWN`) и не покупается им (`PRICE_NOT_BUYED_BY_TOWN`).
@@ -308,6 +308,126 @@ pub fn init_town(game: &Game, world: &mut World, rand: &mut Rand, town_proto: &s
             }
         }
     }
+    // Множители цены по типам ресурсов (`CreateResourceIdToCoeffMap`): `<ResourceCoeff>` самого
+    // прототипа города, у каждого типа — случайный в пределах разброса, по возрастанию номеров.
+    let mut wanted: BTreeMap<i32, (String, f32, f32)> = BTreeMap::new();
+    for rc in game.prototype(town_proto).into_iter().flat_map(|p| p.children_named("ResourceCoeff")) {
+        let res = rc.attr("Resource").unwrap_or("").to_ascii_lowercase();
+        let id = world.items.resources.id(&res);
+        if id < 0 {
+            eprintln!("город {town_proto}: неизвестный тип ресурса «{res}»");
+            continue;
+        }
+        wanted.insert(id, (res, rc.attr_f32("Coeff").unwrap_or(1.0), rc.attr_f32("Dispersion").unwrap_or(0.0)));
+    }
+    let coeffs: Vec<(String, f32)> = wanted
+        .into_values()
+        .map(|(res, coeff, disp)| {
+            let d = disp * 0.009_999_999_8;
+            let (lo, hi) = (1.0 - d, 1.0 + d);
+            (res, (rand.next() as f32 * 0.000_030_518_509 * (hi - lo) + lo) * coeff)
+        })
+        .collect();
+    // Склад орудий магазина и мастерской — генератором города, потом аффиксы на орудия и на
+    // кабины с кузовами (`GenerateGunRepository`, `ApplyAffixGeneratorToRepository`).
+    let attr = |k: &str| game.prototype_attr(town_proto, k).map(str::trim).filter(|v| !v.is_empty());
+    let count = |k: &str| attr(k).and_then(|v| v.parse::<i32>().ok()).filter(|&v| v >= 0).unwrap_or(0) as u32;
+    let known = |k: &str| attr(k).filter(|v| game.prototype(v).is_some()).map(str::to_string);
+    let (gun_gen, gun_affix, cb_affix) = (known("GunGenerator"), known("GunAffixGenerator"), known("CabinsAndBasketsAffixGenerator"));
+    for b in [shop, workshop].into_iter().flatten() {
+        world.town_coeffs.insert(b, coeffs.clone());
+        if let Some(g) = &gun_gen {
+            if let Some(c) = world.counter(b, Counter::GunsAndGadgets) {
+                generate_items(game, world, rand, g, count("DesiredGunsInWorkshop"), c);
+            }
+        }
+        if let Some(g) = &gun_affix {
+            affixes_on_counter(world, rand, b, Counter::GunsAndGadgets, g, count("GunAffixesCount"), "gun");
+        }
+        if let Some(g) = &cb_affix {
+            affixes_on_counter(world, rand, b, Counter::CabinsAndBaskets, g, count("CabinsAndBasketsAffixesCount"), "vehicle_part");
+        }
+    }
+}
+
+/// Заполнить прилавок генератором (`RepositoryObjectsGenerator::Generate`): случайные прототипы
+/// из списка, пока предметов меньше `count` или пока очередной не перестанет влезать.
+fn generate_items(game: &Game, world: &mut World, rand: &mut Rand, generator: &str, count: u32, counter: i32) {
+    let objects: Vec<String> = game.prototype(generator).into_iter().flat_map(|p| p.children_named("Object")).filter_map(|o| o.attr("PrototypeName")).filter(|n| !n.is_empty()).map(str::to_string).collect();
+    if objects.is_empty() {
+        return;
+    }
+    while world.repos.get(&counter).map_or(0, |r| r.items.len()) < count as usize {
+        let i = (objects.len() as u32 * rand.next()) / 0x8000;
+        if !world.repo_add_items(counter, &objects[i as usize], 1) {
+            break;
+        }
+    }
+}
+
+/// Аффиксы генератором на каждый предмет прилавка с типом ресурса `resource` или его потомком.
+#[allow(clippy::too_many_arguments)]
+fn affixes_on_counter(world: &mut World, rand: &mut Rand, building: i32, counter: Counter, generator: &str, count: u32, resource: &str) {
+    let Some(c) = world.counter(building, counter) else { return };
+    let objs: Vec<i32> = world.repos[&c].items.iter().map(|it| it.obj).collect();
+    for obj in objs {
+        let fits = world.get(obj).and_then(|e| world.items.resource_of(&e.prototype)).is_some_and(|r| world.items.resources.kind_of(r, resource));
+        if fits {
+            crate::affix::generate(world, generator, obj, count, rand);
+        }
+    }
+}
+
+/// Множитель цены города для объекта (`Town::GetObjResourceCoeff`): первый тип по номерам, чей
+/// потомок — тип объекта; иначе 1.
+pub fn town_coeff(world: &World, building: i32, obj: i32) -> f32 {
+    let Some(res) = world.get(obj).and_then(|e| world.items.resource_of(&e.prototype)) else { return 1.0 };
+    world.town_coeffs.get(&building).and_then(|c| c.iter().find(|(r, _)| world.items.resources.kind_of(res, r))).map_or(1.0, |c| c.1)
+}
+
+/// Цена объекта с множителем (`Obj::GetPrice` и переопределения): товар — цена прототипа × доля
+/// прочности; часть машины — её цена (с аффиксами) × доля прочности (без прочности — 0); орудие
+/// с ограниченным запасом — ещё и снаряды в обойме и запасе; остальное (гаджеты) — цена прототипа.
+pub fn object_price(game: &Game, world: &World, obj: i32, coeff: f32) -> i32 {
+    let Some(e) = world.get(obj) else { return 0 };
+    let class = e.class.as_str();
+    let dur = |none: f32| match e.health {
+        Some((cur, max)) if max >= 0.001 => cur / max,
+        Some(_) => 0.0,
+        None => none,
+    };
+    let base = price_of(game, &e.prototype) as f32;
+    if class == "Ware" {
+        return int_price((base as f64 * (coeff * dur(1.0)) as f64) as f32);
+    }
+    let gun = crate::affix::GUN_CLASSES.contains(&class);
+    if !gun && !matches!(class, "CompoundGun" | "Cabin" | "Basket" | "Chassis" | "Wheel" | "VehiclePart") {
+        return int_price(base * coeff);
+    }
+    let own = crate::affix::get(world, obj, crate::affix::PRICE);
+    let mut price = int_price(coeff * dur(0.0) * own);
+    if gun {
+        let flag = |k: &str| !matches!(game.prototype_attr(&e.prototype, k).map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("false" | "0"));
+        let pool_size = game.prototype_f32(&e.prototype, "ShellsPoolSize").unwrap_or(0.0).max(0.0) as u32;
+        let shell = game.prototype_attr(&e.prototype, "BulletPrototype").filter(|s| game.prototype(s).is_some());
+        if let (true, true, true, Some(shell)) = (flag("WithCharging"), pool_size > 0, flag("WithShellsPoolLimit"), shell) {
+            let charge = game.prototype_f32(&e.prototype, "ChargeSize").unwrap_or(20.0).max(0.0) as u32;
+            let (pool, cur) = world.props.get(&obj).and_then(|p| p.shells).unwrap_or((pool_size, charge));
+            price += ((((pool + cur) * price_of(game, shell) as u32) as f64) * coeff as f64) as i32;
+        }
+    }
+    price
+}
+
+/// Почём город продаёт предмет (`Workshop::GetObjectSellPrice`): товар списка — по цене товара,
+/// прочее — по своей цене с множителем города.
+pub fn object_sell_price(game: &Game, world: &World, building: i32, obj: i32) -> i32 {
+    let Some(e) = world.get(obj) else { return -1 };
+    let Some(s) = world.shops.get(&building) else { return -3 };
+    match s.article(game, &e.prototype) {
+        Some(a) => a.sell_price(),
+        None => object_price(game, world, obj, town_coeff(world, building, obj)),
+    }
 }
 
 /// Почём город продаёт прототип (`GetBuyPriceByPrototypeId`): `NOT_SELLED`, если не вывозит.
@@ -346,9 +466,115 @@ pub fn object_buy_price(game: &Game, world: &World, shop: i32, obj: i32) -> i32 
             };
             coeff * a.buy_price() as f32
         }
-        None => price_of(game, &e.prototype) as f32 * game.config_f32("cp_sellPriceCoeff", 0.5),
+        None => object_price(game, world, obj, town_coeff(world, shop, obj)) as f32 * game.config_f32("cp_sellPriceCoeff", 0.5),
     };
     int_price(price)
+}
+
+/// Берёт ли прилавок орудий предмет (`SaleWnd::GetResourceIdsForTabItem`: `GUN` и `GADGET`).
+pub fn fits_gun_counter(world: &World, obj: i32) -> bool {
+    world.get(obj).and_then(|e| world.items.resource_of(&e.prototype)).is_some_and(|r| world.items.resources.kind_of(r, "gun") || world.items.resources.kind_of(r, "gadget"))
+}
+
+/// Игрок покупает предмет с прилавка (`RepositoryWnd::GiveUpItem` прилавка, затем `AddItem`
+/// кузова): цена — `GetBuyPriceByObjId`; денег не хватает — «NotEnoughGold». Место в кузове —
+/// клетка `origin` или первое свободное.
+pub fn buy_from_counter(game: &Game, world: &mut World, building: i32, counter: i32, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) -> Result<(), Refusal> {
+    let Some(item) = world.repos.get(&counter).and_then(|r| r.items.iter().find(|it| it.obj == obj)).copied() else { return Err("") };
+    let fits = world.repos.get(&vehicle).is_some_and(|r| match origin {
+        Some(o) => r.fits(item.size, o, None),
+        None => r.can_place(item.size, 1),
+    });
+    if !fits {
+        return Err("NotEnoughSpace");
+    }
+    let price = object_sell_price(game, world, building, obj);
+    if price < 0 {
+        return Err("");
+    }
+    let Some(player) = world.player else { return Err("") };
+    if (price as i64) > world.get(player).map_or(0, |e| e.money) {
+        return Err("NotEnoughGold");
+    }
+    if let Some(p) = world.get_mut(player) {
+        p.money -= price as i64;
+    }
+    match origin {
+        Some(o) => {
+            world.move_item(counter, obj, vehicle, o);
+        }
+        None => {
+            world.repo_take(counter, obj);
+            world.repo_add_object(vehicle, obj);
+        }
+    }
+    Ok(())
+}
+
+/// Игрок продаёт предмет кузова на прилавок (`GiveUpItem` кузова к прилавку, `AddItem`
+/// прилавка): деньги — `GetSellPriceByObjId`, предмет ложится на первое свободное место (прилавок
+/// сам сортируется), чинится и заряжается (`help::RepairObj`).
+pub fn sell_to_counter(game: &Game, world: &mut World, building: i32, counter: i32, vehicle: i32, obj: i32) -> bool {
+    if !fits_gun_counter(world, obj) {
+        return false;
+    }
+    let Some(item) = world.repo_item(obj) else { return false };
+    if !world.repos.get(&counter).is_some_and(|r| r.can_place(item.size, 1)) {
+        return false;
+    }
+    let price = object_buy_price(game, world, building, obj);
+    if !world.repo_take(vehicle, obj) {
+        return false;
+    }
+    if price >= 0 {
+        if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
+            p.money += price as i64;
+        }
+    }
+    world.repo_add_object(counter, obj);
+    repair(world, obj);
+    true
+}
+
+/// `help::RepairObj` части машины: прочность — наибольшая, у орудия — полная обойма и запас.
+pub fn repair(world: &mut World, obj: i32) {
+    if let Some(e) = world.get_mut(obj) {
+        if let Some((_, max)) = e.health {
+            e.health = Some((max, max));
+        }
+    }
+    if let Some(p) = world.props.get_mut(&obj) {
+        p.shells = None;
+    }
+}
+
+/// Подходит ли предмет машине (`help::IsChildObjCompatibleWithVehicle`): у части есть гнездо её
+/// типа, куда её можно поставить сейчас; у гаджета — место в кабине (`GetMaxGadgets`).
+pub fn fits_vehicle(game: &Game, world: &World, obj: i32, vehicle: &str, parts: &std::collections::HashMap<String, String>) -> bool {
+    let Some(e) = world.get(obj) else { return false };
+    let Some(res) = world.items.resource_of(&e.prototype) else { return false };
+    let r = &world.items.resources;
+    if e.class == "Gadget" {
+        let Some(cabin) = parts.values().find(|p| game.prototype_attr(p, "Class") == Some("Cabin")) else { return false };
+        // Места гаджетов кабины — по имени типа (`std::map`), без `MaxAmount` — как у прошлого.
+        let mut slots: BTreeMap<String, i32> = BTreeMap::new();
+        let mut amount = -1;
+        if let Some(d) = game.prototype_chain(cabin).into_iter().find_map(|p| p.child("GadgetDescription")) {
+            for s in d.children_named("Slot") {
+                if let Some(a) = s.attr("MaxAmount").and_then(|v| v.trim().parse().ok()) {
+                    amount = a;
+                }
+                slots.entry(s.attr("ResourceType").unwrap_or("").to_string()).or_insert(amount);
+            }
+        }
+        return slots.iter().find(|(t, _)| r.kind_of(res, t)).is_some_and(|(_, &n)| n > 0);
+    }
+    let gun = crate::affix::GUN_CLASSES.contains(&e.class.as_str());
+    if !gun && !matches!(e.class.as_str(), "CompoundGun" | "Cabin" | "Basket" | "Chassis" | "Wheel" | "VehiclePart") {
+        return false;
+    }
+    let slots = crate::generator::slots(game, vehicle);
+    slots.iter().any(|s| crate::generator::can_attach(game, &slots, parts, &s.id) && r.kind_of(res, &s.resource))
 }
 
 /// Почему покупка не вышла — имя строки сообщения.
@@ -481,5 +707,44 @@ mod tests {
         assert!(town_sells_for(&game, &world, shop, "firewood") > 0);
         assert_eq!(town_sells_for(&game, &world, shop, "potato"), NOT_SELLED);
         assert!(town_buys_for(&game, &world, shop, "potato") > 0);
+    }
+
+    /// Прилавок орудий Южного: три гаджета из сцены, орудия генератора `gunTownSouthGenerator` до
+    /// 15 предметов, гаджеты — после орудий (сортировка по типу ресурса); на части орудий —
+    /// аффиксы `townaffixGenerator`, и цена у них своя.
+    #[test]
+    fn south_town_guns() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let dir = game.root.join("data/maps/r1m1");
+        let mut world = World::load(&game, &dir, "r1m1", 4096.0);
+        let towns = crate::towns::load(&game, &dir, &mut world, &mut Rand::new(1));
+        let south = towns.iter().find(|t| t.name == "TheTown").expect("Южный");
+        let shop = south.shop.expect("магазин");
+        let counter = world.counter(shop, Counter::GunsAndGadgets).expect("прилавок орудий");
+        let items = world.repos[&counter].items.clone();
+        assert!(items.len() >= 15, "предметов {}", items.len());
+        let mut with_affixes = 0;
+        for it in &items {
+            let e = world.get(it.obj).unwrap();
+            let names = crate::affix::names(&world, it.obj);
+            with_affixes += usize::from(!names.is_empty());
+            println!(
+                "{:>2},{:<2} {} [{}] цена {} (прототип {}), продаёт {}, купит {}",
+                it.origin.0,
+                it.origin.1,
+                e.prototype,
+                names.join(" "),
+                crate::affix::get(&world, it.obj, crate::affix::PRICE),
+                price_of(&game, &e.prototype),
+                object_sell_price(&game, &world, shop, it.obj),
+                object_buy_price(&game, &world, shop, it.obj)
+            );
+        }
+        // Типы ресурсов идут по возрастанию номеров: каждый следующий — ниже всех прежних.
+        let ranks: Vec<i32> = items.iter().map(|it| it.res).collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "порядок {ranks:?}");
+        assert!(items.iter().any(|it| world.get(it.obj).unwrap().class == "Gadget"));
+        assert!(with_affixes > 0, "ни одного аффикса");
     }
 }

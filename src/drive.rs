@@ -3419,6 +3419,13 @@ impl Drive {
         self.entities.first().copied().flatten()
     }
 
+    /// Прототип машины игрока и её стоящие части по гнёздам (`m_vehicleParts`) — для проверки,
+    /// подходит ли ей предмет (`help::IsChildObjCompatibleWithVehicle`).
+    pub fn player_parts(&self) -> (String, HashMap<String, String>) {
+        let parts = self.player.parts.iter().filter(|p| p.attached() && !p.slot.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+        (self.player.prototype.clone(), parts)
+    }
+
     /// Ящики, которые задевает шар подбора машины игрока (`TakingRadius` прототипа против
     /// `IntersectionRadius` ящика), по номерам объектов.
     pub fn chests_in_reach(&self, game: &Game) -> Vec<i32> {

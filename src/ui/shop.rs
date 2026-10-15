@@ -2,8 +2,11 @@
 //! половина панели на вкладке «Инвентарь» в городе, слева — кабина и кузов игрока.
 //!
 //! Окно — `WorkshopWnd.xml`: картинка города, вкладки (`TabWnd` с кнопками-картинками 149×70 через
-//! 17, `saleTabBtnSz`/`saleTabBtnSpace` раскладки HD) — «Товары» первой и выбрана; «Оружие и
-//! гаджеты» появится, когда у магазина будет свой склад орудий. Вкладка товаров — список строк
+//! 17, `saleTabBtnSz`/`saleTabBtnSpace` раскладки HD) — «Товары» первой и выбрана при входе, за ней
+//! «Оружие и гаджеты», если у магазина есть прилавок орудий (`SaleWnd::AddTabItem`). Выбранная
+//! вкладка рисуется своей картинкой, прочие — «выключенной» (`AddTabWndPaneIzvrat`). Вкладка
+//! орудий — сетка прилавка (`RepositoryWnd` типа «магазин»), её ведёт окно снаряжения
+//! (`inventory.rs`). Вкладка товаров — список строк
 //! по заготовке `wndItemPattern`: иконка, название, цена продажи городом, цена покупки, сколько
 //! есть. Строк не больше 10 — все прототипы `GOODS` по номерам; в режиме «только продаваемое»
 //! (`MODE_ONLY_SELLED`) — лишь то, что город вывозит и имеет. Режим переключает кнопка `btnMode`
@@ -24,6 +27,7 @@ const MAX_ROWS: usize = 10;
 const ROW_SPACE: f32 = 2.0;
 /// Кнопки вкладок (`saleTabBtnSz`, `saleTabBtnSpace` раскладки HD).
 const TAB_BTN: (f32, f32) = (149.0, 70.0);
+const TAB_SPACE: f32 = 17.0;
 /// Подсветка строки прототипа под мышью (`m_markByPrototypeColor`).
 const MARK_COLOR: u32 = 0x5500_7700;
 
@@ -41,10 +45,26 @@ struct Row {
     active: bool,
 }
 
+/// Вкладка магазина (`WorkshopTabType`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Goods,
+    Guns,
+}
+
 pub struct ShopView {
     /// `wndWorkshop`, вкладки, окно товаров (`WareWnd`), список, кнопка режима, картинка города.
     pub wnd: usize,
-    tab: Option<usize>,
+    pub tab: Option<usize>,
+    /// Заготовка сетки прилавка орудий (уже под `TabWnd`) и окно сетки, которое из неё сделало
+    /// окно снаряжения.
+    pub gun_pattern: Option<usize>,
+    pub gun_wnd: Option<usize>,
+    /// Вкладки этого магазина по порядку и выбранная.
+    tabs: Vec<Tab>,
+    pub cur: usize,
+    /// Иконки вкладки орудий: выбрана и нет.
+    guns_tab: [Option<PathBuf>; 2],
     ware: usize,
     list: usize,
     mode_btn: Option<usize>,
@@ -67,9 +87,10 @@ impl ShopView {
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<ShopView> {
         let wnd = ui.load(game, "data\\if\\dialogs_16_9\\workshopwnd.xml", panel)?;
         let tab = ui.find(wnd, "wndTab");
-        // Склад орудий магазина ещё не сделан — его вкладки нет (`AddTabItem`).
-        if let Some(r) = ui.find(wnd, "wndRepositoryTabItem") {
-            ui.detach(r);
+        // Заготовка сетки орудий — под `TabWnd` на то же место экрана (`CreateTabItem`).
+        let gun_pattern = ui.find(wnd, "wndRepositoryTabItem");
+        if let (Some(r), Some(t)) = (gun_pattern, tab) {
+            ui.reparent(r, t);
         }
         let pattern = ui.find(wnd, "wndGoodsTabItem")?;
         let ware = ui.from_pattern(pattern, "WareWnd");
@@ -127,9 +148,10 @@ impl ShopView {
         }
         let town_picture = ui.find(wnd, "wndTownPicture");
         let goods_tab = [ui.icon_at("Goods", 0), ui.icon_at("Goods", 1)];
+        let guns_tab = [ui.icon_at("GunsAndGadgets", 0), ui.icon_at("GunsAndGadgets", 1)];
         let full = profile_full(game);
         ui.detach(wnd);
-        let mut view = ShopView { wnd, tab, ware, list, mode_btn, town_picture, rows, row_images, goods_tab, full, building: None, mark: None };
+        let mut view = ShopView { wnd, tab, gun_pattern, gun_wnd: None, tabs: vec![Tab::Goods], cur: 0, guns_tab, ware, list, mode_btn, town_picture, rows, row_images, goods_tab, full, building: None, mark: None };
         view.update_mode_button(ui);
         Some(view)
     }
@@ -138,6 +160,12 @@ impl ShopView {
     /// имени здания, города или `InventoryTown`) и строки.
     pub fn setup(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, town_name: &str) {
         self.building = Some(building);
+        // Вкладки (`CreateTabItems`): товары всегда, орудия — если есть прилавок; выбрана первая.
+        self.tabs = vec![Tab::Goods];
+        if world.counter(building, crate::world::Counter::GunsAndGadgets).is_some() && self.gun_wnd.is_some() {
+            self.tabs.push(Tab::Guns);
+        }
+        self.select(ui, 0);
         if let Some(p) = self.town_picture {
             let name = world.get(building).map(|e| e.name.clone()).unwrap_or_default();
             ui.wnds[p].image = ui.icon(&name).or_else(|| ui.icon(town_name)).or_else(|| ui.icon("InventoryTown"));
@@ -231,8 +259,56 @@ impl ShopView {
         self.rebuild(ui, game, world);
     }
 
+    /// Выбрать вкладку (`TabWnd::SetCurSel`): под `TabWnd` — только её рабочее окно.
+    pub fn select(&mut self, ui: &mut Ui, i: usize) {
+        let Some(t) = self.tab else { return };
+        self.cur = i.min(self.tabs.len().saturating_sub(1));
+        let cur = self.tabs[self.cur];
+        for (w, on) in [(Some(self.ware), cur == Tab::Goods), (self.gun_wnd, cur == Tab::Guns)] {
+            let Some(w) = w else { continue };
+            let here = ui.wnds[w].parent == Some(t);
+            if on && !here {
+                ui.wnds[w].parent = Some(t);
+                ui.wnds[t].children.push(w);
+            } else if !on && here {
+                ui.detach(w);
+            }
+        }
+    }
+
+    /// Выбранная вкладка.
+    pub fn current(&self) -> Tab {
+        self.tabs.get(self.cur).copied().unwrap_or(Tab::Goods)
+    }
+
+    /// Номер вкладки по виду, если она у этого магазина есть.
+    pub fn tab_index(&self, tab: Tab) -> Option<usize> {
+        self.tabs.iter().position(|&t| t == tab)
+    }
+
+    /// Кнопка вкладки в окне `TabWnd` (`GetButtonOrigin`: слева направо через промежуток).
+    fn tab_rect(i: usize) -> Rect {
+        Rect::new(i as f32 * (TAB_BTN.0 + TAB_SPACE), 0.0, TAB_BTN.0, TAB_BTN.1)
+    }
+
+    /// Кнопка вкладки под точкой экрана.
+    pub fn tab_at(&self, ui: &Ui, x: f32, y: f32) -> Option<usize> {
+        let t = self.tab?;
+        if ui.wnds[self.wnd].parent.is_none() {
+            return None;
+        }
+        let o = ui.screen_rect(t);
+        (0..self.tabs.len()).find(|&i| {
+            let r = Self::tab_rect(i);
+            inside(&Rect::new(o.x + r.x, o.y + r.y, r.w, r.h), x, y)
+        })
+    }
+
     /// Строка под точкой экрана интерфейса и её прототип.
     pub fn row_at(&self, ui: &Ui, x: f32, y: f32) -> Option<(usize, String)> {
+        if !self.wares_shown(ui) {
+            return None;
+        }
         self.rows.iter().enumerate().find_map(|(i, r)| {
             let proto = r.proto.clone()?;
             (ui.wnds[r.wnd].parent.is_some() && inside(&ui.screen_rect(r.wnd), x, y)).then_some((i, proto))
@@ -240,12 +316,17 @@ impl ShopView {
     }
 
     pub fn mode_at(&self, ui: &Ui, x: f32, y: f32) -> bool {
-        self.mode_btn.is_some_and(|b| inside(&ui.screen_rect(b), x, y))
+        self.wares_shown(ui) && self.mode_btn.is_some_and(|b| inside(&ui.screen_rect(b), x, y))
+    }
+
+    /// Окно товаров на экране: магазин открыт и выбрана вкладка товаров.
+    fn wares_shown(&self, ui: &Ui) -> bool {
+        ui.wnds[self.wnd].parent.is_some() && ui.wnds[self.ware].parent.is_some()
     }
 
     /// Над окном товаров (сюда бросают товар на продажу).
     pub fn over_wares(&self, ui: &Ui, x: f32, y: f32) -> bool {
-        ui.wnds[self.wnd].parent.is_some() && inside(&ui.screen_rect(self.ware), x, y)
+        self.wares_shown(ui) && inside(&ui.screen_rect(self.ware), x, y)
     }
 
     /// Свои рисунки: картинки строк по состоянию (`WareItem::GetBtnImages`), подсветка строки
@@ -268,8 +349,17 @@ impl ShopView {
             ui.imaged(original, clipped, &local, white, tex, [0.0, 0.0, 1.0, 1.0], out);
         }
         if Some(id) == self.tab {
-            let r = Rect::new(0.0, 0.0, TAB_BTN.0, TAB_BTN.1);
-            ui.imaged(original, clipped, &r, white, self.goods_tab[0].clone(), [0.0, 0.0, 1.0, 1.0], out);
+            // Невыбранные — «выключенной» картинкой, выбранная — своей и поверх.
+            let image = |t: Tab, sel: bool| {
+                let set = if t == Tab::Goods { &self.goods_tab } else { &self.guns_tab };
+                set[if sel { 0 } else { 1 }].clone()
+            };
+            for (i, &t) in self.tabs.iter().enumerate().filter(|(i, _)| *i != self.cur) {
+                ui.imaged(original, clipped, &Self::tab_rect(i), white, image(t, false), [0.0, 0.0, 1.0, 1.0], out);
+            }
+            if let Some(&t) = self.tabs.get(self.cur) {
+                ui.imaged(original, clipped, &Self::tab_rect(self.cur), white, image(t, true), [0.0, 0.0, 1.0, 1.0], out);
+            }
         }
     }
 
