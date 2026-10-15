@@ -1259,12 +1259,22 @@ impl Script {
             }
             let raised: Vec<(String, String)> = std::mem::take(&mut sh.world.events).into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
-            let movers: Vec<(i32, Vec3)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos)).collect();
+            let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos, e.belong)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
             let locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).collect();
             for &loc in &locations {
-                let (center, radius) = sh.world.get(loc).map(|e| (e.pos, e.radius)).unwrap_or_default();
-                for &(who, at) in &movers {
+                let (center, radius, belong, name) = sh.world.get(loc).map(|e| (e.pos, e.radius, e.belong, e.name.clone())).unwrap_or_default();
+                // `Location::_MustCheckObject`: локация с группировкой замечает только машины, чья
+                // группировка ей «своя»; у локаций войск (`_enter`, `_defend`, `_attack`, `_deploy`,
+                // `_caravan` в имени — `_InternalPostLoad`) годится любое отношение. Иначе выезд с
+                // карты (`ToR1M2`, группировка игрока) срабатывал бы на караван и ставил игрока к выезду.
+                let troops = ["_enter", "_defend", "_attack", "_deploy", "_caravan"].iter().any(|k| name.contains(k));
+                let relations = sh.world.relations.clone();
+                let checks = |b: i32| belong == -1 || troops || relations.borrow().tolerance(b, belong) == crate::game::OWN;
+                for &(who, at, mover_belong) in &movers {
+                    if !checks(mover_belong) {
+                        continue;
+                    }
                     let now_in = at.distance(center) <= radius;
                     let was_in = inside.contains(&(loc, who));
                     let list = location_events.entry(loc).or_default();
