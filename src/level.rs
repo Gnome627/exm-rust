@@ -454,12 +454,13 @@ fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
 }
 
 /// Поставить один объект по прототипу: простую модель, турель из частей (дот и орудие).
-/// Машины здесь не ставятся — у них своя сборка с физикой.
+/// Машины и ящики здесь не ставятся — у них своя сборка с физикой.
 #[allow(clippy::too_many_arguments)]
 fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     let wreck = |attr: &str| game.prototype_attr(proto, attr).filter(|m| game.model_file(m).is_some()).map(|m| m.to_ascii_lowercase());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
-    if class == "Vehicle" || class == "RopeObj" {
+    // Ящики — подвижные тела со складом, их ставит `Drive`.
+    if class == "Vehicle" || class == "RopeObj" || class == "Chest" {
         return;
     }
     if let Some(model) = game.prototype_model(proto) {

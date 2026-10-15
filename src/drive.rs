@@ -17,7 +17,7 @@ use crate::generator;
 use crate::wanderers;
 use crate::weather;
 use crate::zones;
-use crate::script::{Notice, Script, Shared};
+use crate::script::{Message, MsgParam, Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
 use glam::{Mat3, Mat4, Quat, Vec3};
@@ -1055,6 +1055,8 @@ pub struct Drive {
     /// Цели (турели): место и радиус препятствия.
     target_obstacles: Vec<(Vec3, f32)>,
     chest_radius: f32,
+    /// Сколько ящиков было в досягаемости на прошлом шаге (для подсказки о грузе).
+    nearby_chests: usize,
     settlements: Vec<(i32, f32)>,
     avoid: pilot::Avoidance,
     /// Точка в мире, куда смотрит камера (туда наводятся орудия), и сам луч взгляда.
@@ -1276,6 +1278,7 @@ impl Drive {
             under_fire: Vec::new(),
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
+            nearby_chests: 0,
             target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
             settlements: Vec::new(),
             avoid: pilot::Avoidance::load(&game.root),
@@ -2982,6 +2985,7 @@ impl Drive {
         self.update_weather();
         lap(7, &mut self.prof);
         self.update_chests(level);
+        self.chest_hint(game);
     }
 
     /// Ящики за шаг (`Chest::Update`): реестр узнаёт, где они; выпавший из машины, отживший своё,
@@ -3173,13 +3177,69 @@ impl Drive {
         self.script.as_ref().map(|s| s.shared.borrow().radar.clone()).unwrap_or_default()
     }
 
-    /// Рядом с игроком есть ящик (`Vehicle::IntersectWithWorld`): шар подбора машины
-    /// (`TakingRadius` прототипа) задевает шар ящика (`IntersectionRadius` у `vanishingChest`).
+    /// Рядом с игроком есть ящик (`Vehicle::IntersectWithWorld`).
     pub fn chests_nearby(&self, game: &Game) -> bool {
+        !self.chests_in_reach(game).is_empty()
+    }
+
+    /// Ящики, которые задевает шар подбора машины игрока (`TakingRadius` прототипа против
+    /// `IntersectionRadius` ящика), по номерам объектов.
+    pub fn chests_in_reach(&self, game: &Game) -> Vec<i32> {
+        if self.player.dead {
+            return Vec::new();
+        }
         let taking = game.prototype_f32(&self.player.prototype, "TakingRadius").unwrap_or(1.0);
-        let chest = game.prototype_f32("vanishingChest", "IntersectionRadius").unwrap_or(0.0);
         let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
-        self.chests.iter().filter(|c| !c.gone).any(|c| self.physics.body_transform(c.body).w_axis.truncate().distance(at) <= taking + chest)
+        let sh = self.script.as_ref().map(|s| s.shared.borrow());
+        let mut out: Vec<i32> = self
+            .chests
+            .iter()
+            .filter(|c| !c.gone)
+            .filter(|c| {
+                let radius = sh.as_ref().and_then(|sh| sh.world.get(c.entity)).and_then(|e| game.prototype_f32(&e.prototype, "IntersectionRadius")).unwrap_or(self.chest_radius);
+                self.physics.body_transform(c.body).w_axis.truncate().distance(at) <= taking + radius
+            })
+            .map(|c| c.entity)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Подобрать груз из ящиков рядом (`MotherPanel::PickUpItemsFromGround`): всё, что влезло, — в
+    /// кузов, о каждом предмете — сообщение; не влезло что-то — подсказка, какой клавишей открыть
+    /// окно снаряжения. `false` — поднимать нечего или ничего не влезло: тогда клавиша открывает окно.
+    pub fn pick_up(&mut self, game: &Game) -> bool {
+        let chests = self.chests_in_reach(game);
+        let (Some(script), Some(&Some(vehicle))) = (self.script.as_ref(), self.entities.first()) else { return false };
+        if chests.is_empty() {
+            return false;
+        }
+        let mut sh = script.shared.borrow_mut();
+        let (original, added) = sh.world.pick_up(vehicle, &chests);
+        if original == 0 || added.is_empty() {
+            return false;
+        }
+        for obj in &added {
+            let proto = sh.world.get(*obj).map_or(String::new(), |e| e.prototype.clone());
+            sh.messages.push(Message { important: false, by_id: true, text: "fm_item_pickup".into(), params: vec![MsgParam::Proto(proto)] });
+        }
+        if original != added.len() {
+            sh.messages.push(Message { important: false, by_id: true, text: "fm_items_remained_on_ground".into(), params: vec![MsgParam::Str("IM_UI_INVENTORY".into())] });
+        }
+        println!("подобрано {} из {}", added.len(), original);
+        true
+    }
+
+    /// Подсказка о грузе (`_CheckForNearbyChests`): когда рядом впервые появился ящик —
+    /// «Нажмите (клавиша), чтобы поднять груз.».
+    fn chest_hint(&mut self, game: &Game) {
+        let count = self.chests_in_reach(game).len();
+        if count > 0 && self.nearby_chests == 0 {
+            if let Some(script) = self.script.as_ref() {
+                script.shared.borrow_mut().messages.push(Message { important: false, by_id: true, text: "fm_take_chest_hint".into(), params: vec![MsgParam::Str("IM_UI_INVENTORY".into())] });
+            }
+        }
+        self.nearby_chests = count;
     }
 
     /// Орудия игрока, что стоят на машине.

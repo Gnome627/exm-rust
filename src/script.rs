@@ -138,6 +138,8 @@ impl Default for RadarSettings {
 pub enum MsgParam {
     Num(i64),
     Str(String),
+    /// Предмет для `%s`: полное имя прототипа (`GetFullDescriptionWithAffixes`).
+    Proto(String),
 }
 
 /// Всплывающее сообщение: важное ли, текст или `id` строки, параметры.

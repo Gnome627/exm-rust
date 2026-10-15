@@ -294,6 +294,8 @@ pub struct Ui {
     /// Полные имена объектов карты (`object_names.xml`) и прототипов (`model_names.xml`).
     pub object_names: HashMap<String, String>,
     pub model_names: HashMap<String, String>,
+    /// Клавиши импульсов режима игры (`GetKeysForImpulse`) — для `%m` в строках.
+    pub impulse_keys: HashMap<String, Vec<Vec<String>>>,
     /// Размеры текстур (для полос с повтором).
     pub texture_sizes: std::cell::RefCell<HashMap<PathBuf, (f32, f32)>>,
     pub root: usize,
@@ -337,7 +339,7 @@ impl Ui {
             hide_anim: None,
             progress: None,
         };
-        let mut ui = Ui { wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), texture_sizes: Default::default(), root: 0, width, height, colors };
+        let mut ui = Ui { wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
         ui.load_frames(game);
         ui
     }
@@ -390,19 +392,31 @@ impl Ui {
             let end = after + kind.len_utf8().min(out.len() - after);
             let mismatch = || match p {
                 MsgParam::Num(n) => format!("PARAM_MISMATCH_{n}"),
-                MsgParam::Str(s) => format!("PARAM_MISMATCH_{s}"),
+                MsgParam::Str(s) | MsgParam::Proto(s) => format!("PARAM_MISMATCH_{s}"),
             };
             let insert = match (kind, p) {
                 ('d', MsgParam::Num(n)) => n.to_string(),
                 ('s', MsgParam::Str(s)) => s.clone(),
+                // Имя предмета (`GetFullDescriptionWithAffixes`): полное имя прототипа с заглавной.
+                ('s', MsgParam::Proto(s)) => {
+                    let name = self.model_names.get(&s.to_ascii_lowercase()).cloned().unwrap_or_default();
+                    let mut c = name.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+                }
+                // Клавиши действия (`GetKeysForImpulse`): «"I", "E"», сочетание — через « + ».
+                ('m', MsgParam::Str(s)) => {
+                    let keys = self.impulse_keys.get(s).cloned().unwrap_or_default();
+                    let text = keys.iter().map(|set| set.iter().map(|k| format!("\"{}\"", self.string(k))).collect::<Vec<_>>().join(" + ")).collect::<Vec<_>>().join(", ");
+                    if text.is_empty() { String::from("VALUE_NOT_FOUND_") } else { text }
+                }
                 ('b', MsgParam::Str(s)) => Some(self.string(s)).filter(|v| !v.is_empty()).unwrap_or_else(|| format!("VALUE_NOT_FOUND_{s}")),
                 ('l', MsgParam::Str(s)) => self.string(s),
                 ('n', MsgParam::Str(s)) => self.object_names.get(&s.to_ascii_lowercase()).cloned().unwrap_or_else(|| format!("VALUE_NOT_FOUND_{s}")),
                 ('p', MsgParam::Str(s)) => self.model_names.get(&s.to_ascii_lowercase()).cloned().unwrap_or_else(|| format!("VALUE_NOT_FOUND_{s}")),
-                // Числовых имён (`o` — объект по номеру, `i` — прототип по номеру) и клавиш
-                // действий (`m`) интерфейсу пока взять негде.
+                // Числовых имён (`o` — объект по номеру, `i` — прототип по номеру) интерфейсу пока
+                // взять негде.
                 ('o', MsgParam::Num(n)) => format!("OBJECT_NOT_FOUND_{n}"),
-                ('i', MsgParam::Num(_)) | ('m', MsgParam::Str(_)) => String::from("VALUE_NOT_FOUND_"),
+                ('i', MsgParam::Num(_)) => String::from("VALUE_NOT_FOUND_"),
                 ('d' | 's' | 'b' | 'l' | 'n' | 'p' | 'o' | 'i' | 'm', _) => mismatch(),
                 _ => out[pos..end].to_string(),
             };
@@ -910,6 +924,16 @@ fn load_icons(game: &Game, level: &str) -> HashMap<String, [Option<PathBuf>; 2]>
                 out.insert(id.to_ascii_lowercase(), [file("file"), file("file1")]);
             }
         }
+    }
+    out
+}
+
+/// Клавиши всех импульсов режима игры из раскладки профиля.
+fn impulse_keys(game: &Game) -> HashMap<String, Vec<Vec<String>>> {
+    let b = crate::input::Bindings::load(game);
+    let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    for x in b.list.iter().filter(|x| x.mode == "GS_GAME") {
+        out.entry(x.impulse.clone()).or_default().push(x.keys.clone());
     }
     out
 }

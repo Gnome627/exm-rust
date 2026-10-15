@@ -472,6 +472,44 @@ impl World {
         true
     }
 
+    /// Подобрать из ящиков в машину (`Vehicle::PickUpNearbyObjects` со сбором «земли»): предметы
+    /// всех ящиков по очереди ложатся в кузов, если влезают; не влезшее остаётся в своём ящике
+    /// (`FillFromGroundRepository`), опустевший ящик исчезает. Возвращает, сколько предметов было на
+    /// «земле», и подобранные. Части машины в пустые гнёзда и гаджеты в гнёзда гаджетов оригинал ставит
+    /// сразу — здесь они пока идут в кузов, как всё остальное.
+    pub fn pick_up(&mut self, vehicle: i32, chests: &[i32]) -> (usize, Vec<i32>) {
+        let mut ground = Repository::plain(self.items.ground_size);
+        let mut items: Vec<(i32, i32)> = Vec::new();
+        for &chest in chests {
+            for it in self.repos.get(&chest).map_or(Vec::new(), |r| r.items.clone()) {
+                if ground.add(it.obj, it.size, 0) {
+                    items.push((chest, it.obj));
+                }
+            }
+        }
+        let mut added = Vec::new();
+        if self.repos.contains_key(&vehicle) {
+            for &(chest, obj) in &items {
+                let size = self.get(obj).map_or((0, 0), |e| self.items.size_of(&e.prototype));
+                if !self.repos[&vehicle].can_place(size, 1) {
+                    continue;
+                }
+                self.repo_take(chest, obj);
+                if self.repo_add_object(vehicle, obj) {
+                    added.push(obj);
+                } else {
+                    self.repo_add_object(chest, obj);
+                }
+            }
+        }
+        for &chest in chests {
+            if self.repos.get(&chest).is_some_and(|r| r.items.is_empty()) {
+                self.remove(chest);
+            }
+        }
+        (items.len(), added)
+    }
+
     /// Предметы — на «землю» у машины (`FlushInReferenceChests`): новый ящик `someChest` на месте
     /// машины забирает их всех (`FillFromGroundRepository`).
     fn to_ground(&mut self, vehicle: i32, objs: Vec<i32>) {

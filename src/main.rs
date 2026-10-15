@@ -8,6 +8,7 @@ mod drive;
 mod formats;
 mod game;
 mod grass;
+mod input;
 mod level;
 mod broad;
 mod physics;
@@ -98,12 +99,14 @@ struct Args {
     /// С какой секунды держать гашетку и когда перевести взгляд: секунда, рыск, тангаж.
     fire_from: f32,
     turn: Option<(f32, f32, f32)>,
+    /// Нажать импульс на такой секунде прогона (`--press сек импульс`).
+    press: Vec<(f32, String)>,
     /// Строки Lua, которые выполнить после загрузки скриптов (`--lua`): для проверок.
     lua: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, lua: Vec::new() };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), lua: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -129,6 +132,10 @@ fn parse_args() -> Result<Args> {
             "--brake" => args.brake = Some(value("--brake")?.parse().context("--brake ждёт секунды")?),
             "--fire" => args.fire = true,
             "--fire-from" => args.fire_from = value("--fire-from")?.parse().context("--fire-from ждёт секунды")?,
+            "--press" => {
+                let at = value("--press")?.parse().context("--press ждёт секунды и импульс")?;
+                args.press.push((at, value("--press")?));
+            }
             "--turn" => {
                 let mut v = [0.0f32; 3];
                 for c in &mut v {
@@ -259,7 +266,8 @@ fn main() -> Result<()> {
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = App { args, game, level, state: None, keys: HashSet::new(), looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let bindings = input::Bindings::load(&game);
+    let mut app = App { args, game, level, state: None, keys: HashSet::new(), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -350,6 +358,12 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     }
                     drive.chase(physics::STEP, level);
                     drive.firing = args.fire && now >= args.fire_from;
+                    for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
+                        println!("t={now:.1} с: нажат {imp}");
+                        if imp == "IM_UI_INVENTORY" {
+                            drive.pick_up(game);
+                        }
+                    }
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
                     drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
@@ -510,6 +524,8 @@ struct App {
     level: Level,
     state: Option<State>,
     keys: HashSet<KeyCode>,
+    /// Раскладка клавиш профиля игрока (`keybindings.lua`).
+    bindings: input::Bindings,
     looking: bool,
     fire: bool,
     /// Мышь захвачена окном: её движение вращает камеру без зажатой кнопки.
@@ -567,6 +583,20 @@ impl App {
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0 })
     }
 
+    /// Нажатый импульс интерфейса. `IM_UI_INVENTORY` у ящиков сначала поднимает груз в кузов
+    /// (`MotherPanel::PickUpItemsFromGround`); `IM_UI_PICKUP_ALL` работает только в открытом окне
+    /// снаряжения (`OnPickUpAll`), в езде — ничего.
+    fn impulse(&mut self, name: &str) {
+        let Some(state) = &mut self.state else { return };
+        let Some(drive) = &mut state.drive else { return };
+        if state.free {
+            return;
+        }
+        if name == "IM_UI_INVENTORY" {
+            drive.pick_up(&self.game);
+        }
+    }
+
     /// Забрать мышь под камеру или вернуть её системе.
     fn capture(&mut self, on: bool) {
         let Some(state) = &self.state else { return };
@@ -588,23 +618,24 @@ impl App {
 
     fn update(&mut self, dt: f32) {
         let Some(state) = &mut self.state else { return };
-        let held = |key: KeyCode| self.keys.contains(&key) as u8 as f32;
         if let Some(drive) = &mut state.drive {
-            // Физика идёт своим ровным шагом, сколько бы ни длился кадр.
+            // Физика идёт своим ровным шагом, сколько бы ни длился кадр. Педали и руль — по
+            // импульсам раскладки, как `View32`: газ важнее тормоза, влево важнее вправо.
+            let imp = |name: &str| self.bindings.held(name, &self.keys);
             let input = if state.free {
                 physics::Input::default()
             } else {
                 physics::Input {
-                    throttle: held(KeyCode::KeyW) - held(KeyCode::KeyS),
-                    steer: held(KeyCode::KeyD) - held(KeyCode::KeyA),
-                    handbrake: self.keys.contains(&KeyCode::Space),
+                    throttle: if imp("IM_CAR_ACC") { 1.0 } else if imp("IM_CAR_BREAK") { -1.0 } else { 0.0 },
+                    steer: if imp("IM_CAR_LEFT") { -1.0 } else if imp("IM_CAR_RIGHT") { 1.0 } else { 0.0 },
+                    handbrake: imp("IM_CAR_HAND_BREAK"),
                 }
             };
             // Не больше `MAX_STEPS_PER_FRAME` шагов за кадр: отставшее время отбрасывается, иначе
             // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
-            drive.firing = self.fire && !state.free;
+            drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free;
             while state.pending >= physics::STEP {
                 drive.step(input, &self.game, &self.level);
                 state.pending -= physics::STEP;
@@ -680,6 +711,12 @@ impl ApplicationHandler for App {
                             state.free = !state.free || state.drive.is_none();
                         }
                     } else if event.state == ElementState::Pressed {
+                        if !event.repeat {
+                            let impulses: Vec<String> = self.bindings.impulses(code).map(str::to_string).collect();
+                            for imp in impulses {
+                                self.impulse(&imp);
+                            }
+                        }
                         self.keys.insert(code);
                     } else {
                         self.keys.remove(&code);

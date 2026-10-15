@@ -104,7 +104,8 @@ impl Game {
         let death = DeathProps::load(&root.join("data/gamedata/globalproperties.xml"));
         let mut config = HashMap::new();
         if let Ok(bytes) = std::fs::read(root.join("data/config.cfg")) {
-            for line in String::from_utf8_lossy(&bytes).lines() {
+            // Файл в cp1251, как все данные игры (имя профиля бывает русским).
+            for line in encoding_rs::WINDOWS_1251.decode(&bytes).0.lines() {
                 if let Some((name, value)) = line.split_once('=') {
                     config.insert(name.trim().to_ascii_lowercase(), value.trim().trim_matches('"').to_string());
                 }
