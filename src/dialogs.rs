@@ -276,6 +276,25 @@ mod tests {
         assert_eq!(c.flags & TALK_EXIT, TALK_END);
     }
 
+    /// Серго в Южном (`Buyer_Quest1`): с взятым квестом — приветствие о посылке, три ответа,
+    /// квест выполнен, взят `TalkWithFather_Quest`, разговор кончается.
+    #[test]
+    fn south_sergo() {
+        let (game, script, _) = south();
+        let replies = Replies::load(&game);
+        let buyer = script.shared.borrow().world.find("Buyer").unwrap();
+        assert_eq!(Conversation::begin(&replies, &script, buyer).1, Outcome::NotStarted, "без квеста Серго молчит");
+        script.exec("TakeQuest('Buyer_Quest1')");
+        let (mut c, out) = Conversation::begin(&replies, &script, buyer);
+        assert_eq!(out, Outcome::Going);
+        assert!(c.npc_text.starts_with("Кто здесь у нас?"), "{}", c.npc_text);
+        assert_eq!(c.select(&replies, &script, 0), Outcome::Going);
+        assert_eq!(c.select(&replies, &script, 0), Outcome::Going);
+        assert_eq!(c.select(&replies, &script, 0), Outcome::Exit);
+        assert!(script.quests.is_complete("Buyer_Quest1"));
+        assert!(script.quests.is_taken("TalkWithFather_Quest"));
+    }
+
     /// Условия с `GetCurNpc()`, счётчик разговоров из скрипта ответа, ответ без условия и с
     /// ложным условием, `LeaveTown` из скрипта, ошибка в условии (реплика проходит).
     #[test]

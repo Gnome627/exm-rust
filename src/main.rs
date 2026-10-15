@@ -21,6 +21,7 @@ mod affix;
 mod ai;
 mod combat;
 mod dialogs;
+mod quests;
 mod garage;
 mod generator;
 mod wanderers;

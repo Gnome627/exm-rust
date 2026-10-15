@@ -1004,6 +1004,36 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
         }
+        // Квесты (`QuestStateManager`): ответы «да/нет» — 1 или nil.
+        (Handle::Global(g), "TakeQuest" | "CompleteQuest" | "CompleteQuestIfTaken" | "FailQuest" | "FailQuestIfTaken") if g == "g_QuestStateManager" => {
+            let key = key.to_string();
+            f!(move |lua, (_, name): (Value, mlua::String)| {
+                let name = text(&name.as_bytes());
+                let q = quest_states(lua);
+                let env = LuaEnv(lua);
+                match key.as_str() {
+                    "TakeQuest" => q.take(&env, &name),
+                    "CompleteQuest" => q.complete(&env, &name, false),
+                    "CompleteQuestIfTaken" => q.complete(&env, &name, true),
+                    "FailQuest" => q.fail(&env, &name, false),
+                    _ => q.fail(&env, &name, true),
+                }
+                Ok(())
+            })
+        }
+        (Handle::Global(g), "IsQuestTaken" | "IsQuestComplete" | "IsQuestFailed" | "CanQuestBeGiven") if g == "g_QuestStateManager" => {
+            let key = key.to_string();
+            f!(move |lua, (_, name): (Value, mlua::String)| {
+                let name = text(&name.as_bytes());
+                let q = quest_states(lua);
+                Ok(flag(match key.as_str() {
+                    "IsQuestTaken" => q.is_taken(&name),
+                    "IsQuestComplete" => q.is_complete(&name),
+                    "IsQuestFailed" => q.is_failed(&name),
+                    _ => q.can_be_given(&name),
+                }))
+            })
+        }
         // Разговор (`RepliesManager`, `ConversationWnd`, `TalkWithNpcDlg`, `MotherPanel`): окна
         // разговора — у интерфейса, сюда приходят просьбы скриптов реплик.
         (Handle::Global(g), "SetConditionValue") if g == "RepliesManager" => f!(move |lua, (_, v): (Value, Value)| {
@@ -1146,6 +1176,40 @@ pub struct Script {
     pub lua: Lua,
     root: PathBuf,
     pub shared: Rcs,
+    /// Квесты и их состояния (`g_QuestStateManager`): отдельно от `Shared`, потому что их
+    /// обработчики исполняют Lua посреди пересчёта.
+    pub quests: Rc<crate::quests::QuestStates>,
+}
+
+/// Квестам — Lua для обработчиков и игровое время.
+struct LuaEnv<'a>(&'a Lua);
+
+impl crate::quests::Env for LuaEnv<'_> {
+    /// `_ExecuteFunctionCode`: имя без знаков ` :.;,(){}[]` — вызов функции, иначе — кусок кода.
+    fn exec(&self, code: &str, chunk: &str) {
+        let lua = self.0;
+        let r = if !code.contains(|c: char| " :.;,(){}[]".contains(c)) {
+            match lua.globals().get::<Function>(code) {
+                Ok(f) => f.call::<()>(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+            lua.load(&compat50(&bytes)[..]).set_name(chunk).exec()
+        };
+        if let Err(e) = r {
+            println!("квесты: ошибка в {chunk}: {}", e.to_string().lines().next().unwrap_or(""));
+            shared(lua).borrow_mut().report.error(chunk, &e);
+        }
+    }
+
+    fn game_time(&self) -> i64 {
+        shared(self.0).borrow().world.time.ms
+    }
+}
+
+fn quest_states(lua: &Lua) -> Rc<crate::quests::QuestStates> {
+    lua.app_data_ref::<Rc<crate::quests::QuestStates>>().expect("квесты").clone()
 }
 
 impl Script {
@@ -1184,12 +1248,30 @@ impl Script {
             let (size, cell) = (sh.world.level_size, sh.world.pass_cell);
             sh.passmap = crate::squad::PassMap::load(&map_dir.join("passmap.raw"), size, cell);
         }
-        let mut script = Script { lua, root: root.to_path_buf(), shared };
+        // Квесты (`Server::Init`): описания из `Quests` в `globalproperties.xml`.
+        let quests_path = xml::load(&root.join("data/gamedata/globalproperties.xml"))
+            .ok()
+            .and_then(|d| find_attr(&d, "Quests"))
+            .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
+        let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
+        lua.set_app_data(quests.clone());
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
         script.run_file("data\\scripts\\GuiObjects.lua");
         script.run_file("data\\scripts\\server.lua");
+        // Состояния квестов карты (`Server::Load`, до сцены и триггеров): обработчики «можно дать»
+        // квестов без предшественников исполняются уже здесь.
+        let states = xml::load(&map_dir.join("QuestStates.xml")).ok();
+        script.quests.load(&LuaEnv(&script.lua), states.as_ref());
+        {
+            let q = &script.quests;
+            let n = q.quests.list.len() as i32;
+            let given = (0..n).filter(|&i| q.state(i).is_some_and(|s| s.can_be_given)).count();
+            let taken = (0..n).filter(|&i| q.state(i).is_some_and(|s| s.taken)).count();
+            println!("квесты: {n}, дают {given}, взято {taken}");
+        }
         // Триггеры карты и катсцен (`Server::Load`: `LoadTriggersFromXML` дважды), затем игрок
         // для скриптов (`InitPlayer` из `server.lua` заводит `g_Player`).
         script.load_triggers(&map_dir.join("triggers.xml"));
@@ -1451,6 +1533,8 @@ impl Script {
     /// Шаг скриптов: время, события, срабатывание триггеров (`Trigger::OnEvent`, `Update`).
     /// `deaths` — имена объектов, погибших на этом шаге.
     pub fn update(&mut self, dt: f32, deaths: &[String], inside: &mut HashSet<(i32, i32)>) {
+        // Сроки взятых квестов (`QuestStateManager::Update` из `ObjContainer::Update`).
+        self.quests.update(&LuaEnv(&self.lua));
         let mut due = Vec::new();
         {
             let mut sh = self.shared.borrow_mut();
@@ -1626,4 +1710,9 @@ fn run_file(lua: &Lua, root: &Path, path: &str) {
     if let Err(e) = lua.load(&compat50(&code)[..]).set_name(path).exec() {
         s.borrow_mut().report.error(path, &e);
     }
+}
+
+/// Первое значение атрибута `name` в дереве XML.
+fn find_attr(e: &xml::Element, name: &str) -> Option<String> {
+    e.attr(name).map(str::to_string).or_else(|| e.children.iter().find_map(|c| find_attr(c, name)))
 }
