@@ -369,8 +369,7 @@ pub struct Unit {
     look_radius: f32,
     /// Габариты корпуса; взрывная волна при гибели; число настоящих частей (без стволов и подвески).
     size: Vec3,
-    /// Точка бамперной камеры (`m_bumperPoint`): от начала модели 0,2 высоты вверх и полдлины
-    /// плюс 0,1 м вперёд по размеру машины оригинала (коробка частей).
+    /// Точка бамперной камеры: передний край машины.
     bumper: Vec3,
     blast: Option<Blast>,
     real_parts: usize,
@@ -495,9 +494,18 @@ impl Unit {
             radius: game.prototype_f32(&spec.prototype, "IntersectionRadius").unwrap_or(0.0),
             look_radius: game.prototype_f32(&spec.prototype, "LookRadius").unwrap_or(0.0),
             size: spec.size(),
-            bumper: {
-                let size = spec.parts_box.1 - spec.parts_box.0;
-                Vec3::new(0.0, size.y * 0.2, size.z * 0.5 + 0.1)
+            // Камера бампера — на переднем краю машины (по просьбе пользователя: в оригинале
+            // `m_bumperPoint` — полдлины коробки частей от начала модели, и у машин, чья модель
+            // начинается не посередине, камера оказывается внутри капота): посередине по ширине, на
+            // середине высоты самой выступающей вперёд коробки корпуса столкновений, на 0,1 м впереди
+            // того, что торчит дальше, — корпуса или видимых частей (бампер Жука, поручни и лестница
+            // Белаза стоят впереди корпуса).
+            bumper: match spec.hull.iter().max_by(|a, b| (a.1.z + a.2.z).total_cmp(&(b.1.z + b.2.z))) {
+                Some(&(_, center, half)) => Vec3::new(0.0, center.y, (center.z + half.z).max(spec.front) + 0.1),
+                None => {
+                    let size = spec.parts_box.1 - spec.parts_box.0;
+                    Vec3::new(0.0, size.y * 0.2, size.z * 0.5 + 0.1)
+                }
             },
             blast: spec.blast,
             max_speed: spec.max_speed / 3.6,

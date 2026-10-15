@@ -603,6 +603,7 @@ impl Physics {
             for h in &spec.hull {
                 eprintln!("  корпус {:?}", h);
             }
+            eprintln!("  перед видимых частей {:.2}, коробка частей {:?}", spec.front, spec.parts_box);
         }
         let position = iso(pos, rot);
         let body = self.bodies.insert(

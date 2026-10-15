@@ -193,6 +193,9 @@ pub struct VehicleSpec {
     /// половина размера её модели, начало координат — всегда внутри. Из неё — размер машины
     /// оригинала и точка бамперной камеры.
     pub parts_box: (Vec3, Vec3),
+    /// Самая передняя точка видимых частей машины (по +Z): бампер, поручни, лестницы торчат за
+    /// корпус столкновений.
+    pub front: f32,
     /// Шары орудий: номер части, центр, радиус. Корпусу они не мешают, но пули в них попадают.
     pub gun_balls: Vec<(usize, Vec3, f32)>,
     pub guns: Vec<GunSpec>,
@@ -265,6 +268,7 @@ fn assemble(game: &Game, prototype: &str, refit: &[(String, String)]) -> Result<
         mass: 0.0,
         mass_size: vec3(game.prototype_attr(prototype, "MassSize")).unwrap_or(Vec3::new(3.0, 2.0, 8.0)),
         parts_box: (Vec3::ZERO, Vec3::ZERO),
+        front: f32::MIN,
         mass_offset: vec3(game.prototype_attr(prototype, "MassTranslation")).unwrap_or(Vec3::ZERO),
         max_speed: 80.0,
         steering_speed: game.prototype_f32(prototype, "SteeringSpeed").unwrap_or(1.0),
@@ -455,6 +459,10 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
     }
     let (lo, hi) = model.visible_bounds().unwrap_or((model.bbox_min, model.bbox_max));
     let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+    for i in 0..8 {
+        let corner = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+        spec.front = spec.front.max(local.transform_point3(corner).z);
+    }
     if kind.is_some() {
         spec.gun_balls.push((index, local.transform_point3((lo + hi) * 0.5), ((hi - lo).max_element() * 0.5).clamp(0.3, 2.0)));
     } else if depth <= 1 {
