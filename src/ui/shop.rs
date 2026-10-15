@@ -1,0 +1,299 @@
+//! Магазин города (`ShopWnd`, `SaleWnd`, `WareWnd`, `WareList`, `WareItem` оригинала): правая
+//! половина панели на вкладке «Инвентарь» в городе, слева — кабина и кузов игрока.
+//!
+//! Окно — `WorkshopWnd.xml`: картинка города, вкладки (`TabWnd` с кнопками-картинками 149×70 через
+//! 17, `saleTabBtnSz`/`saleTabBtnSpace` раскладки HD) — «Товары» первой и выбрана; «Оружие и
+//! гаджеты» появится, когда у магазина будет свой склад орудий. Вкладка товаров — список строк
+//! по заготовке `wndItemPattern`: иконка, название, цена продажи городом, цена покупки, сколько
+//! есть. Строк не больше 10 — все прототипы `GOODS` по номерам; в режиме «только продаваемое»
+//! (`MODE_ONLY_SELLED`) — лишь то, что город вывозит и имеет. Режим переключает кнопка `btnMode`
+//! и хранит профиль (`PP_WARELIST_MODE`: 0 — все, 1 — продаваемое).
+//!
+//! Строка активна (обычные картинки кнопки), если город товар продаёт и он есть; иначе все
+//! состояния — картинка «выключено», но щелчок всё равно доходит: игрок покупает штуку, а отказ
+//! объясняет окно сообщения. Продать — бросить товар из кузова на окно товаров или щёлкнуть по нему
+//! правой кнопкой. Предмет кузова под мышью подсвечивает строку своего прототипа.
+
+use super::{Rect, Sprite, Ui};
+use crate::game::Game;
+use crate::world::World;
+use std::path::PathBuf;
+
+/// Строк в списке не больше (`MAX_WARE_ITEMS`) и промежуток между ними (`WareList::AuxInfo::m_space`).
+const MAX_ROWS: usize = 10;
+const ROW_SPACE: f32 = 2.0;
+/// Кнопки вкладок (`saleTabBtnSz`, `saleTabBtnSpace` раскладки HD).
+const TAB_BTN: (f32, f32) = (149.0, 70.0);
+/// Подсветка строки прототипа под мышью (`m_markByPrototypeColor`).
+const MARK_COLOR: u32 = 0x5500_7700;
+
+/// Строка товара (`WareItem`): окна и прототип.
+struct Row {
+    wnd: usize,
+    name: Option<usize>,
+    ico: Option<usize>,
+    cannot_sell: Option<usize>,
+    cannot_buy: Option<usize>,
+    buy: Option<usize>,
+    sell: Option<usize>,
+    amount: Option<usize>,
+    proto: Option<String>,
+    active: bool,
+}
+
+pub struct ShopView {
+    /// `wndWorkshop`, вкладки, окно товаров (`WareWnd`), список, кнопка режима, картинка города.
+    pub wnd: usize,
+    tab: Option<usize>,
+    ware: usize,
+    list: usize,
+    mode_btn: Option<usize>,
+    town_picture: Option<usize>,
+    rows: Vec<Row>,
+    /// Картинки строки: обычная, нажатая, под мышью, выключенная.
+    row_images: [Option<PathBuf>; 4],
+    /// Иконки вкладки «Товары»: выбрана и нет.
+    goods_tab: [Option<PathBuf>; 2],
+    /// Все товары (`MODE_FULL`) или только продаваемые.
+    pub full: bool,
+    /// Магазин (номер здания) и прототип, строку которого подсветить.
+    pub building: Option<i32>,
+    pub mark: Option<String>,
+}
+
+impl ShopView {
+    /// Собрать окно из `WorkshopWnd.xml` (`SaleWnd::GameDataSetup`, `CreateTabItem`,
+    /// `WareWnd::CreateFromPattern`, `WareItem::LoadPattern`) — отцепленным.
+    pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<ShopView> {
+        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\workshopwnd.xml", panel)?;
+        let tab = ui.find(wnd, "wndTab");
+        // Склад орудий магазина ещё не сделан — его вкладки нет (`AddTabItem`).
+        if let Some(r) = ui.find(wnd, "wndRepositoryTabItem") {
+            ui.detach(r);
+        }
+        let pattern = ui.find(wnd, "wndGoodsTabItem")?;
+        let ware = ui.from_pattern(pattern, "WareWnd");
+        ui.wnds[ware].style |= super::WS_IS_VISIBLE;
+        // Список и подписи столбцов переезжают в окно товаров на те же места экрана.
+        let list_pattern = ui.find(wnd, "wndWareList")?;
+        let list = ui.from_pattern(list_pattern, "WareList");
+        ui.reparent(list, ware);
+        for name in ["btnMode", "wndSellPricesIco", "wndBuyPricesIco", "wndAmountsIco", "emboss_btnMode"] {
+            if let Some(w) = ui.find(wnd, name).filter(|&w| ui.wnds[w].parent == Some(wnd)) {
+                ui.reparent(w, ware);
+            }
+        }
+        let mode_btn = ui.find(ware, "btnMode");
+        // Окно товаров — рабочее окно вкладки: под `TabWnd`, на том же месте экрана.
+        if let Some(t) = tab {
+            ui.reparent(ware, t);
+        }
+        // Заготовка строки: кнопка и её семь окон, место кнопки — 0,0.
+        let item = ui.find(wnd, "wndItemPattern")?;
+        let parts = ["wndWareName", "wndWareIco", "wndCannotBuyIco", "wndCannotSellIco", "wndWareBuyPrice", "wndWareSellPrice", "wndWareAmount"];
+        for name in parts {
+            if let Some(w) = ui.find(wnd, name).filter(|&w| ui.wnds[w].parent == Some(wnd)) {
+                ui.reparent(w, item);
+            }
+        }
+        ui.detach(item);
+        ui.wnds[item].bounds.x = 0.0;
+        ui.wnds[item].bounds.y = 0.0;
+        let row_images = {
+            let w = &ui.wnds[item];
+            ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(|k| w.attr(k).and_then(|p| super::game_path(game, p)))
+        };
+        let mut rows = Vec::new();
+        for _ in 0..MAX_ROWS {
+            let r = ui.clone_under(item, "WareItem", list);
+            ui.wnds[r].style |= super::WS_NOFRAME;
+            for &c in ui.wnds[item].children.clone().iter().rev() {
+                let class = ui.wnds[c].class.clone();
+                ui.clone_under(c, &class, r);
+            }
+            ui.detach(r);
+            rows.push(Row {
+                wnd: r,
+                name: ui.find(r, "wndWareName"),
+                ico: ui.find(r, "wndWareIco"),
+                cannot_sell: ui.find(r, "wndCannotSellIco"),
+                cannot_buy: ui.find(r, "wndCannotBuyIco"),
+                buy: ui.find(r, "wndWareBuyPrice"),
+                sell: ui.find(r, "wndWareSellPrice"),
+                amount: ui.find(r, "wndWareAmount"),
+                proto: None,
+                active: false,
+            });
+        }
+        let town_picture = ui.find(wnd, "wndTownPicture");
+        let goods_tab = [ui.icon_at("Goods", 0), ui.icon_at("Goods", 1)];
+        let full = profile_full(game);
+        ui.detach(wnd);
+        let mut view = ShopView { wnd, tab, ware, list, mode_btn, town_picture, rows, row_images, goods_tab, full, building: None, mark: None };
+        view.update_mode_button(ui);
+        Some(view)
+    }
+
+    /// Открыть магазин здания (`SetUpForWorkshop`): картинка города (`UpdateTownPicture`: по
+    /// имени здания, города или `InventoryTown`) и строки.
+    pub fn setup(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, town_name: &str) {
+        self.building = Some(building);
+        if let Some(p) = self.town_picture {
+            let name = world.get(building).map(|e| e.name.clone()).unwrap_or_default();
+            ui.wnds[p].image = ui.icon(&name).or_else(|| ui.icon(town_name)).or_else(|| ui.icon("InventoryTown"));
+        }
+        self.rebuild(ui, game, world);
+    }
+
+    /// Строки заново (`WareList::CreateItems`, `RecalcLayot`): по одной на прототип `GOODS`, первые
+    /// 10; в режиме продаваемого — только вывозимое и имеющееся. Строки встают сверху вниз через 2
+    /// точки, список растёт под последнюю.
+    pub fn rebuild(&mut self, ui: &mut Ui, game: &Game, world: &World) {
+        let Some(shop) = self.building.and_then(|b| world.shops.get(&b)) else { return };
+        let goods: Vec<String> = crate::shop::goods(game, world).into_iter().take(MAX_ROWS).collect();
+        let shown: Vec<String> = goods.into_iter().filter(|g| self.full || shop.article(game, g).is_some_and(|a| a.sellable && a.amount > 0)).collect();
+        let mut top = 0.0;
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            let here = ui.wnds[row.wnd].parent == Some(self.list);
+            match shown.get(i) {
+                Some(proto) => {
+                    if !here {
+                        ui.wnds[row.wnd].parent = Some(self.list);
+                        ui.wnds[self.list].children.push(row.wnd);
+                    }
+                    row.proto = Some(proto.clone());
+                    ui.wnds[row.wnd].bounds.y = top;
+                    top += ui.wnds[row.wnd].bounds.h + ROW_SPACE;
+                    // `UpdateName`, `UpdateIco`: полное имя прототипа (`GetPrototypeFullName`: без
+                    // него — само имя прототипа) и его иконка (номер 1).
+                    if let Some(n) = row.name {
+                        ui.wnds[n].caption = ui.model_names.get(proto).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| proto.clone());
+                    }
+                    if let Some(c) = row.ico {
+                        ui.wnds[c].image = ui.icon_at(proto, 1);
+                    }
+                }
+                None => {
+                    row.proto = None;
+                    if here {
+                        ui.detach(row.wnd);
+                    }
+                }
+            }
+        }
+        if !shown.is_empty() {
+            ui.wnds[self.list].bounds.h = top - ROW_SPACE;
+        }
+        self.update(ui, game, world);
+    }
+
+    /// Цены и запасы строк (`WareItem::OnNewFrame`): «продаёт» — цена города или пусто со значком
+    /// «не продаёт», «покупает» — цена или пусто со значком, запас — число или «-»; строка активна,
+    /// если город продаёт и товар есть.
+    pub fn update(&mut self, ui: &mut Ui, game: &Game, world: &World) {
+        let Some(b) = self.building else { return };
+        for row in &mut self.rows {
+            let Some(proto) = row.proto.as_deref() else { continue };
+            let sell = crate::shop::town_sells_for(game, world, b, proto);
+            let buy = crate::shop::town_buys_for(game, world, b, proto);
+            let amount = world.shops.get(&b).map_or(0, |s| s.amount(game, proto));
+            let price = |p: i32| if p >= 0 { p.to_string() } else { "-".into() };
+            if let Some(w) = row.sell {
+                ui.wnds[w].caption = if sell == crate::shop::NOT_SELLED { String::new() } else { price(sell) };
+            }
+            if let Some(w) = row.cannot_sell {
+                ui.show(w, sell == crate::shop::NOT_SELLED);
+            }
+            if let Some(w) = row.buy {
+                ui.wnds[w].caption = if buy == crate::shop::NOT_BUYED { String::new() } else { price(buy) };
+            }
+            if let Some(w) = row.cannot_buy {
+                ui.show(w, buy == crate::shop::NOT_BUYED);
+            }
+            if let Some(w) = row.amount {
+                ui.wnds[w].caption = if amount > 0 { amount.to_string() } else { "-".into() };
+            }
+            row.active = sell >= 0 && amount > 0;
+        }
+    }
+
+    /// Кнопка режима (`UpdateModeButtonState`): «плюс» — показать все, «минус» — только продаваемые.
+    fn update_mode_button(&self, ui: &mut Ui) {
+        if let Some(b) = self.mode_btn {
+            ui.wnds[b].pane = if self.full { "PaneMinusArrow1" } else { "PanePlusArrow1" }.to_string();
+        }
+    }
+
+    /// Щелчок по кнопке режима (`OnModeBtnClicked`).
+    pub fn toggle_mode(&mut self, ui: &mut Ui, game: &Game, world: &World) {
+        self.full = !self.full;
+        self.update_mode_button(ui);
+        self.rebuild(ui, game, world);
+    }
+
+    /// Строка под точкой экрана интерфейса и её прототип.
+    pub fn row_at(&self, ui: &Ui, x: f32, y: f32) -> Option<(usize, String)> {
+        self.rows.iter().enumerate().find_map(|(i, r)| {
+            let proto = r.proto.clone()?;
+            (ui.wnds[r.wnd].parent.is_some() && inside(&ui.screen_rect(r.wnd), x, y)).then_some((i, proto))
+        })
+    }
+
+    pub fn mode_at(&self, ui: &Ui, x: f32, y: f32) -> bool {
+        self.mode_btn.is_some_and(|b| inside(&ui.screen_rect(b), x, y))
+    }
+
+    /// Над окном товаров (сюда бросают товар на продажу).
+    pub fn over_wares(&self, ui: &Ui, x: f32, y: f32) -> bool {
+        ui.wnds[self.wnd].parent.is_some() && inside(&ui.screen_rect(self.ware), x, y)
+    }
+
+    /// Свои рисунки: картинки строк по состоянию (`WareItem::GetBtnImages`), подсветка строки
+    /// прототипа (`OnPaintOverChildren`) и кнопка вкладки «Товары» (`AddTabWndPaneIzvrat`).
+    pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), pressed: Option<usize>, out: &mut Vec<Sprite>) {
+        let white = 0xFFFF_FFFF;
+        if let Some((i, row)) = self.rows.iter().enumerate().find(|(_, r)| r.wnd == id) {
+            let w = &ui.wnds[id];
+            let local = Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h);
+            let state = if !row.active {
+                3
+            } else if inside(original, mouse.0, mouse.1) && pressed == Some(i) {
+                1
+            } else if inside(original, mouse.0, mouse.1) {
+                2
+            } else {
+                0
+            };
+            let tex = self.row_images[state].clone().or_else(|| self.row_images[0].clone());
+            ui.imaged(original, clipped, &local, white, tex, [0.0, 0.0, 1.0, 1.0], out);
+        }
+        if Some(id) == self.tab {
+            let r = Rect::new(0.0, 0.0, TAB_BTN.0, TAB_BTN.1);
+            ui.imaged(original, clipped, &r, white, self.goods_tab[0].clone(), [0.0, 0.0, 1.0, 1.0], out);
+        }
+    }
+
+    pub fn paint_over(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let Some(mark) = self.mark.as_deref() else { return };
+        if let Some(row) = self.rows.iter().find(|r| r.wnd == id && r.proto.as_deref() == Some(mark)) {
+            let w = &ui.wnds[row.wnd];
+            ui.imaged(original, clipped, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), MARK_COLOR, None, [0.0, 0.0, 1.0, 1.0], out);
+        }
+    }
+}
+
+fn inside(r: &Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// Режим списка из профиля игрока (`PP_WARELIST_MODE`): 0 — все товары. Без записи — только
+/// продаваемые (`WareList::m_curMode` по умолчанию).
+fn profile_full(game: &Game) -> bool {
+    let profiles = game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/");
+    let Some(profile) = game.config_str("profile").filter(|p| !p.trim().is_empty()) else { return false };
+    let path = game.root.join(profiles).join(profile.trim()).join("profile.xml");
+    let Ok(doc) = crate::formats::xml::load(&path) else { return false };
+    let params = doc.child("Params");
+    let value = params.into_iter().flat_map(|p| p.children_named("Param")).find(|p| p.attr("Id") == Some("PP_WARELIST_MODE")).and_then(|p| p.child("Value")).and_then(|v| v.attr("GAIParam_Value"));
+    value.is_some_and(|v| v.trim() == "0")
+}

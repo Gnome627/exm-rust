@@ -2406,7 +2406,11 @@ impl Drive {
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
                 drop(sh);
-                self.towns = crate::towns::load(game, &map_dir, &script.shared.borrow().world);
+                self.towns = {
+                    let mut sh = script.shared.borrow_mut();
+                    let sh = &mut *sh;
+                    crate::towns::load(game, &map_dir, &mut sh.world, &mut sh.rand)
+                };
                 if !self.towns.is_empty() {
                     println!("городов: {}", self.towns.len());
                 }
@@ -3206,6 +3210,14 @@ impl Drive {
         self.update_chests(level);
         self.chest_hint(game);
         self.update_towns();
+        // Товары городов пополняются и расходуются (`Workshop::Update`).
+        if let Some(script) = self.script.as_ref() {
+            for shop in script.shared.borrow_mut().world.shops.values_mut() {
+                for a in shop.articles.values_mut() {
+                    a.update(physics::STEP);
+                }
+            }
+        }
     }
 
     /// Ящики за шаг (`Chest::Update`): реестр узнаёт, где они; выпавший из машины, отживший своё,

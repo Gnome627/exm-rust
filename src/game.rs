@@ -12,6 +12,10 @@ pub struct Game {
     models: HashMap<String, String>,
     /// Имя прототипа (в нижнем регистре) -> его описание из `gamedata/gameobjects`.
     prototypes: HashMap<String, xml::Element>,
+    /// Имена прототипов (в нижнем регистре) по их номерам: в порядке загрузки из `gameobjects.xml`
+    /// с вложенными по `<Folder File=…>` (`PrototypeManager::_LoadFromFolder`).
+    order: Vec<String>,
+    order_ids: HashMap<String, usize>,
     /// Имя общей текстуры (в нижнем регистре) -> путь от корня игры, из `ModelTextures.xml`.
     textures: HashMap<String, String>,
     relations: Relations,
@@ -19,6 +23,8 @@ pub struct Game {
     pub difficulty: Difficulty,
     /// `DeathProperties` из `globalproperties.xml`: как разлетается убитая машина.
     pub death: DeathProps,
+    /// `Articles DefaultRegenerationTime` из `globalproperties.xml`: период пополнения товара города.
+    pub article_period: f32,
     /// Настройки движка из `data/config.cfg` (`ai_clash_coeff` и прочие).
     config: HashMap<String, String>,
 }
@@ -89,6 +95,8 @@ impl Game {
                 }
             }
         }
+        let mut order = Vec::new();
+        prototype_order(&root.join("data/gamedata/gameobjects/gameobjects.xml"), &mut order);
         // Общие текстуры лежат не рядом с моделью, а по адресу из этого списка; повтор имени
         // перекрывает предыдущую запись.
         let mut textures = HashMap::new();
@@ -102,6 +110,10 @@ impl Game {
         let relations = Relations::load(&root.join("data/gamedata/relationship.xml"));
         let difficulty = Difficulty::load(&root.join("data/gamedata/globalproperties.xml"), "MediumLevel");
         let death = DeathProps::load(&root.join("data/gamedata/globalproperties.xml"));
+        let article_period = xml::load(&root.join("data/gamedata/globalproperties.xml"))
+            .ok()
+            .and_then(|d| d.child("Articles").and_then(|a| a.attr("DefaultRegenerationTime")).and_then(|v| v.trim().parse().ok()))
+            .unwrap_or(100.0);
         let mut config = HashMap::new();
         if let Ok(bytes) = std::fs::read(root.join("data/config.cfg")) {
             // Файл в cp1251, как все данные игры (имя профиля бывает русским).
@@ -111,7 +123,8 @@ impl Game {
                 }
             }
         }
-        Ok(Self { root, models, prototypes, textures, relations, difficulty, death, config })
+        let order_ids = order.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        Ok(Self { root, models, prototypes, order, order_ids, textures, relations, difficulty, death, article_period, config })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
@@ -129,6 +142,16 @@ impl Game {
             Some(path) => self.resolve(path),
             None => model_dir.join(file),
         }
+    }
+
+    /// Номер прототипа (`GetPrototypeId`) и прототипы по номерам.
+    pub fn prototype_id(&self, name: &str) -> Option<usize> {
+        let name = name.to_ascii_lowercase();
+        self.order_ids.get(&name).copied()
+    }
+
+    pub fn prototype_order(&self) -> &[String] {
+        &self.order
     }
 
     pub fn prototype(&self, name: &str) -> Option<&xml::Element> {
@@ -408,6 +431,32 @@ impl Difficulty {
             }
         }
         d
+    }
+}
+
+/// Порядок прототипов: элементы `<Prototypes>` по порядку, `<Folder>` с `File` — файл рядом, без
+/// него — его дети; повтор имени не регистрируется (оригинал на нём падает).
+fn prototype_order(path: &Path, out: &mut Vec<String>) {
+    let Ok(doc) = xml::load(path) else { return };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fn walk(el: &xml::Element, dir: &Path, out: &mut Vec<String>) {
+        for child in &el.children {
+            if child.name.eq_ignore_ascii_case("Folder") {
+                match child.attr("File") {
+                    Some(f) if !f.is_empty() => prototype_order(&dir.join(f), out),
+                    _ => walk(child, dir, out),
+                }
+            } else if let Some(name) = child.attr("Name") {
+                let name = name.to_ascii_lowercase();
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    let root = if doc.name.eq_ignore_ascii_case("Prototypes") { Some(&doc) } else { doc.child("Prototypes") };
+    if let Some(root) = root {
+        walk(root, dir, out);
     }
 }
 

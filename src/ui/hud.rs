@@ -1173,7 +1173,7 @@ impl Hud {
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
     pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
         if let Some(inv) = self.inventory.as_mut() {
-            inv.refresh(&mut self.ui, drive);
+            inv.refresh(&mut self.ui, drive, game);
         }
         // В городе и в катсцене въезда/выезда главного окна нет (`ShowWindow(155, false)`).
         let town_mode = drive.in_town.is_some() || drive.riding();
@@ -1312,7 +1312,7 @@ impl Hud {
                 r.sprites(&self.ui, original, clipped, out);
             }
             if let Some(inv) = self.inventory.as_ref() {
-                inv.paint_over(&self.ui, id, out);
+                inv.paint_over(&self.ui, id, original, clipped, out);
             }
         })
     }
@@ -1344,7 +1344,7 @@ impl Hud {
                     println!("окно снаряжения открыто");
                 }
             }
-            "IM_UI_PICKUP_ALL" if inv.open && self.msgbox.is_none() => inv.pick_up_all(&mut self.ui, drive),
+            "IM_UI_PICKUP_ALL" if inv.open && self.msgbox.is_none() => inv.pick_up_all(&mut self.ui, drive, game),
             _ => {}
         }
         self.show_message(game);
@@ -1406,17 +1406,17 @@ impl Hud {
             return;
         }
         let Some(inv) = self.inventory.as_mut().filter(|i| i.open) else { return };
-        inv.mouse_move(&self.ui, x, y);
+        inv.mouse_move(&self.ui, drive, x, y);
         let close = match action {
             // Крестик и выход из города решает сама панель (`escape`).
-            "down" => inv.mouse_button(&mut self.ui, drive, true),
-            "up" => inv.mouse_button(&mut self.ui, drive, false),
+            "down" => inv.mouse_button(&mut self.ui, drive, game, true),
+            "up" => inv.mouse_button(&mut self.ui, drive, game, false),
             "right" => {
-                inv.quick_move(&mut self.ui, drive);
+                inv.quick_move(&mut self.ui, drive, game);
                 false
             }
             "wheel" => {
-                inv.wheel(&self.ui, steps);
+                inv.wheel(&self.ui, drive, steps);
                 false
             }
             _ => false,

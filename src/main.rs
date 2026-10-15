@@ -24,6 +24,7 @@ mod wanderers;
 mod weather;
 mod zones;
 mod script;
+mod shop;
 mod squad;
 mod towns;
 mod ui;

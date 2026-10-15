@@ -70,11 +70,15 @@ pub struct Town {
     pub workshop: Option<i32>,
 }
 
-/// Города карты из `dynamicscene.xml` (в реестре они уже есть — здесь их пути и здания).
-pub fn load(game: &Game, map_dir: &Path, world: &World) -> Vec<Town> {
+/// Города карты из `dynamicscene.xml` (в реестре они уже есть — здесь их пути и здания) и
+/// товары их зданий (`_InitializeWorkshops`; в оригинале — на первом шаге города).
+pub fn load(game: &Game, map_dir: &Path, world: &mut World, rand: &mut crate::combat::Rand) -> Vec<Town> {
     let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) else { return Vec::new() };
     let mut out = Vec::new();
     collect(game, &doc, world, &mut out);
+    for t in &out {
+        crate::shop::init_town(game, world, rand, &t.prototype, t.shop, t.workshop);
+    }
     out
 }
 
@@ -140,8 +144,8 @@ mod tests {
         let root = Game::locate(None).expect("папка игры");
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
-        let world = World::load(&game, &dir, "r1m1", 4096.0);
-        let towns = load(&game, &dir, &world);
+        let mut world = World::load(&game, &dir, "r1m1", 4096.0);
+        let towns = load(&game, &dir, &mut world, &mut crate::combat::Rand::new(1));
         let south = towns.iter().find(|t| t.name == "TheTown").expect("Южный");
         assert_eq!(south.entry.vehicle.len(), 2);
         assert_eq!(south.exit.camera.len(), 2);

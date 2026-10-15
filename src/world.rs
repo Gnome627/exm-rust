@@ -182,6 +182,10 @@ pub struct World {
     /// Машин, уничтоженных игроком на этой карте (статистика `VehiclesKilled<карта>`): от неё зависит,
     /// выпадает ли груз из остова.
     pub vehicles_killed: i32,
+    /// Товары зданий города (`Workshop::m_articles`) по номеру здания и товары прототипов городов
+    /// (`TownPrototypeInfo::m_Articles`, случайный множитель цены у них общий).
+    pub shops: HashMap<i32, crate::shop::Shop>,
+    pub town_articles: HashMap<String, Vec<crate::shop::Article>>,
 }
 
 impl World {

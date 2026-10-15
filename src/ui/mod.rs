@@ -11,6 +11,7 @@
 pub mod hud;
 pub mod inventory;
 pub mod msgbox;
+pub mod shop;
 pub mod text;
 
 use crate::formats::xml;
