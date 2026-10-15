@@ -25,6 +25,7 @@ mod weather;
 mod zones;
 mod script;
 mod squad;
+mod towns;
 mod ui;
 mod world;
 mod vehicle;
@@ -73,10 +74,11 @@ exm [карта] [параметры]
   --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
   --steer <-1..1>       руль для --drive (по умолчанию 0)
 
-Управление машиной: W/S — газ и тормоз/задний ход, A/D — руль, пробел — ручной тормоз.
+Управление машиной — по раскладке профиля (`keybindings.lua`): газ, тормоз, руль, ручной тормоз,
+гудок, снаряжение.
 Камера как в игре: щелчок в окне забирает мышь, она вращает камеру вокруг машины, колесо
-меняет дистанцию; Tab отпускает мышь. F — свободная камера и обратно. Свободная камера: WASD — движение, Q/E — вниз/вверх,
-правая кнопка мыши — обзор, Shift — быстрее, колесо — скорость. Esc — выход.";
+меняет дистанцию; Tab отпускает мышь. F12 — свободная камера и обратно. Свободная камера: WASD — движение, Q/E — вниз/вверх,
+правая кнопка мыши — обзор, Shift — быстрее, колесо — скорость. Esc закрывает окна.";
 
 struct Args {
     map: String,
@@ -275,7 +277,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let mut app = App { args, game, level, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -369,7 +371,18 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.firing = args.fire && now >= args.fire_from;
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
+                        if imp == "IM_CAR_HORN" {
+                            drive.horn(level);
+                        }
                         hud.impulse(imp, &mut drive, game);
+                    }
+                    if std::mem::take(&mut drive.town_entered) {
+                        if let Some(t) = drive.in_town {
+                            hud.show_town(&drive, t);
+                        }
+                    }
+                    if hud.take_leave_town() {
+                        drive.leave_town(level, false);
                     }
                     for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: мышь {action} {x} {y}");
@@ -377,7 +390,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     }
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
-                    // Окно снаряжения ставит игру на паузу.
+                    // Окно снаряжения и город ставят игру на паузу.
                     if !hud.inventory_open() {
                         drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
                     }
@@ -539,6 +552,8 @@ struct App {
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
     cursor: (f32, f32),
+    /// Отпустить мышь (открылась панель города) — после кадра.
+    release: bool,
     /// Раскладка клавиш профиля игрока (`keybindings.lua`).
     bindings: input::Bindings,
     looking: bool,
@@ -606,6 +621,9 @@ impl App {
         let (Some(drive), Some(hud)) = (state.drive.as_mut(), state.hud.as_mut()) else { return };
         if state.free {
             return;
+        }
+        if name == "IM_CAR_HORN" {
+            drive.horn(&self.level);
         }
         hud.impulse(name, drive, &self.game);
         // Окно снаряжения модальное: игра стоит, мышь — системе, нажатое сбрасывается
@@ -684,6 +702,20 @@ impl App {
                 state.pending -= physics::STEP;
             }
             drive.sync(&self.game, &self.level, &mut state.renderer);
+            // Въехал в город — панель города; панель велела выехать — выезд.
+            if let Some(hud) = state.hud.as_mut() {
+                if std::mem::take(&mut drive.town_entered) {
+                    if let Some(t) = drive.in_town {
+                        hud.show_town(drive, t);
+                        self.keys.clear();
+                        self.fire = false;
+                        self.release = true;
+                    }
+                }
+                if hud.take_leave_town() {
+                    drive.leave_town(&self.level, false);
+                }
+            }
             if !state.free {
                 let (pos, target) = drive.chase(dt, &self.level);
                 state.camera.pos = pos;
@@ -780,7 +812,8 @@ impl App {
                         // `Esc` в оригинале открывает меню игры (`IM_MODE_GAME_MENU`); меню пока нет.
                     } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
                         self.capture(false);
-                    } else if code == KeyCode::KeyF && event.state == ElementState::Pressed && !event.repeat {
+                    } else if code == KeyCode::F12 && event.state == ElementState::Pressed && !event.repeat {
+                        // Свободная камера (своя отладочная клавиша; `F` в раскладке — гудок).
                         if let Some(state) = &mut self.state {
                             state.free = !state.free || state.drive.is_none();
                         }
@@ -853,6 +886,9 @@ impl App {
                 let dt = (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
                 self.update(dt);
+                if std::mem::take(&mut self.release) {
+                    self.capture(false);
+                }
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
                 match state.surface.get_current_texture() {

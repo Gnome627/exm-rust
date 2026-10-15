@@ -996,6 +996,18 @@ pub struct Chest {
     gone: bool,
 }
 
+/// Поездка машины игрока по пути въезда или выезда города (`Vehicle::SetExternalPath` + катсцена
+/// `Town::_StartCinematic`): точки пути, следующая, въезд ли это; камера летит по своим точкам
+/// за 7 секунд (`Cinematic::Play(7.0)`), глядя на машину.
+struct TownRide {
+    town: usize,
+    points: Vec<Vec3>,
+    next: usize,
+    entering: bool,
+    camera: Vec<Vec3>,
+    time: f32,
+}
+
 /// Чем заменить машину игрока и её части в проверочном прогоне (`--vehicle`, `--part`).
 #[derive(Default, Clone)]
 pub struct Outfit {
@@ -1057,6 +1069,13 @@ pub struct Drive {
     chest_radius: f32,
     /// Сколько ящиков было в досягаемости на прошлом шаге (для подсказки о грузе).
     nearby_chests: usize,
+    /// Города карты (`towns.rs`); в локации въезда какого из них машина игрока; едет ли она по пути
+    /// въезда или выезда; в каком городе игрок; только что въехал (для интерфейса).
+    pub towns: Vec<crate::towns::Town>,
+    near_town: Option<usize>,
+    town_ride: Option<TownRide>,
+    pub in_town: Option<usize>,
+    pub town_entered: bool,
     settlements: Vec<(i32, f32)>,
     avoid: pilot::Avoidance,
     /// Точка в мире, куда смотрит камера (туда наводятся орудия), и сам луч взгляда.
@@ -1279,6 +1298,11 @@ impl Drive {
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
             nearby_chests: 0,
+            towns: Vec::new(),
+            near_town: None,
+            town_ride: None,
+            in_town: None,
+            town_entered: false,
             target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
             settlements: Vec::new(),
             avoid: pilot::Avoidance::load(&game.root),
@@ -1395,6 +1419,10 @@ impl Drive {
     /// «бьёт всех» (`friends`); по игроку снаряды и волны бьют с коэффициентом сложности, таран
     /// игрока по чужим — со своим.
     fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool) -> f32 {
+        // На пути въезда машина игрока неуязвима (`setGodMode(true)` в `SendVehicleIn`).
+        if victim == Who::Player && self.town_ride.as_ref().is_some_and(|r| r.entering) {
+            return 0.0;
+        }
         if let (false, Some(a)) = (friends, attacker) {
             if self.relations.borrow().value(self.belong(a, level), self.belong(victim, level)) >= 3.0 {
                 return 0.0;
@@ -1560,6 +1588,150 @@ impl Drive {
             out.push((name, r.items.iter().filter_map(|it| sh.world.get(it.obj)).map(|e| e.prototype.clone()).collect()));
         }
         out
+    }
+
+    /// Локация въезда города (`Town::_OnObjectEntersLocation` с типом 1): машина игрока въехала —
+    /// подсказка «Нажмите гудок…» (город свой и открыт), «закрыт» или «вражеский»; значок «рядом
+    /// город» — пока она там и город её пускает.
+    fn update_towns(&mut self) {
+        if self.in_town.is_some() || self.town_ride.is_some() || self.player.dead {
+            return;
+        }
+        let Some(script) = self.script.as_ref() else { return };
+        let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        let now = {
+            let sh = script.shared.borrow();
+            self.towns.iter().position(|t| t.enter.and_then(|l| sh.world.get(l)).is_some_and(|l| l.alive && at.distance(l.pos) <= l.radius))
+        };
+        if now != self.near_town {
+            if let Some(t) = now.map(|i| &self.towns[i]).filter(|t| !t.ruined) {
+                let text = if self.tolerance(t.belong, self.player.belong) <= game::ENEMY {
+                    "fm_town_cant_enter_enemy"
+                } else if t.open_gate {
+                    "fm_town_enter"
+                } else {
+                    "fm_town_cant_enter_locked"
+                };
+                let params = if text == "fm_town_enter" { vec![MsgParam::Str("IM_CAR_HORN".into())] } else { Vec::new() };
+                script.shared.borrow_mut().messages.push(Message { important: false, by_id: true, text: text.into(), params });
+            }
+            self.near_town = now;
+        }
+    }
+
+    /// Машина игрока едет по пути въезда или выезда.
+    pub fn riding(&self) -> bool {
+        self.town_ride.is_some()
+    }
+
+    /// Горит ли значок «рядом город» (сообщение 66568 из `_OnObjectEntersLocation`).
+    pub fn town_nearby(&self) -> bool {
+        self.in_town.is_none() && self.town_ride.is_none() && self.near_town.map(|i| &self.towns[i]).is_some_and(|t| !t.ruined && t.open_gate && self.tolerance(t.belong, self.player.belong) > game::ENEMY)
+    }
+
+    /// Гудок (`IM_CAR_HORN` → `Town::_OnPlayerVehicleHorn`): машина в локации въезда, город её
+    /// пускает — въезд (`SendVehicleIn`).
+    pub fn horn(&mut self, level: &Level) {
+        if self.town_nearby() && !self.player.dead {
+            if let Some(t) = self.near_town {
+                self.send_in(t, level);
+            }
+        }
+    }
+
+    /// Въезд (`Town::SendVehicleIn`): без пути — сразу интерфейс города и камера в его точке; с
+    /// путём — машина встаёт на начало пути носом к концу и едет по нему под катсцену, интерфейс
+    /// откроется, когда она доедет.
+    fn send_in(&mut self, t: usize, level: &Level) {
+        let town = self.towns[t].clone();
+        if town.entry.vehicle.is_empty() {
+            self.enter_town(t);
+            return;
+        }
+        self.put_on_path(&town.entry.vehicle, level);
+        self.town_ride = Some(TownRide { town: t, points: self.path_points(&town.entry.vehicle, level), next: 0, entering: true, camera: town.entry.camera.iter().map(|c| *c + town.pos).collect(), time: 0.0 });
+        println!("въезд в {}", town.name);
+    }
+
+    /// Машина доехала до конца пути въезда (или пути нет): игрок в городе.
+    fn enter_town(&mut self, t: usize) {
+        self.town_ride = None;
+        self.in_town = Some(t);
+        self.town_entered = true;
+        self.near_town = None;
+        let body = self.player.car.body();
+        let place = self.physics.car_transform(&self.player.car);
+        self.physics.place_car(body, place.w_axis.truncate(), None);
+        println!("в городе {}", self.towns[t].name);
+    }
+
+    /// Выезд (`MotherPanel::LeaveTown` → `Town::SendVehicleOff`): машина встаёт на начало пути
+    /// выезда и едет по нему под катсцену (`quick` — сразу в его конец); после города время суток
+    /// пересчитывается (`UpdateDayTime` в `OnLeaveTown`).
+    pub fn leave_town(&mut self, level: &Level, quick: bool) {
+        let Some(t) = self.in_town.take() else { return };
+        let town = self.towns[t].clone();
+        if let Some(script) = self.script.as_ref() {
+            script.shared.borrow_mut().weather.push(None);
+        }
+        if town.exit.vehicle.is_empty() {
+            return;
+        }
+        self.put_on_path(&town.exit.vehicle, level);
+        if quick {
+            let end = *town.exit.vehicle.last().unwrap();
+            let body = self.player.car.body();
+            self.physics.place_car(body, Vec3::new(end.x, level.terrain.height(end.x, end.y) + 1.2, end.y), None);
+            return;
+        }
+        self.town_ride = Some(TownRide { town: t, points: self.path_points(&town.exit.vehicle, level), next: 0, entering: false, camera: town.exit.camera.iter().map(|c| *c + town.pos).collect(), time: 0.0 });
+        println!("выезд из {}", town.name);
+    }
+
+    /// Точки пути на земле.
+    fn path_points(&self, path: &[glam::Vec2], level: &Level) -> Vec<Vec3> {
+        path.iter().map(|p| Vec3::new(p.x, level.terrain.height(p.x, p.y), p.y)).collect()
+    }
+
+    /// `Town::PrepareVehicleForPath`: на первую точку, носом к последней, без скорости.
+    fn put_on_path(&mut self, path: &[glam::Vec2], level: &Level) {
+        let (Some(first), Some(last)) = (path.first(), path.last()) else { return };
+        let dir = (*last - *first).normalize_or_zero();
+        let rot = (dir.length() > 0.1).then(|| glam::Quat::from_rotation_y(dir.x.atan2(dir.y)));
+        let body = self.player.car.body();
+        self.physics.place_car(body, Vec3::new(first.x, level.terrain.height(first.x, first.y) + 1.2, first.y), rot);
+    }
+
+    /// Газ и руль на пути въезда или выезда (водитель ИИ к следующей точке); доехала — въезд или
+    /// выезд кончился.
+    fn town_ride_input(&mut self) -> Option<physics::Input> {
+        let place = self.physics.car_transform(&self.player.car);
+        let velocity = self.physics.car_velocity(&self.player.car);
+        let pos = place.w_axis.truncate();
+        let r = self.town_ride.as_mut()?;
+        while r.next < r.points.len() {
+            let point = r.points[r.next];
+            let after = next_path_point(&r.points, r.next);
+            // Последняя точка — точно (`isLastPoint`), остальные — с запасом.
+            if !pilot::passed_point(pos, self.player.size, point, after, r.next + 1 == r.points.len()) {
+                break;
+            }
+            r.next += 1;
+        }
+        // Застряла дольше полуминуты — встаёт в конец пути (как пропуск катсцены).
+        if r.next >= r.points.len() || r.time > 30.0 {
+            let (t, entering) = (r.town, r.entering);
+            if entering {
+                self.enter_town(t);
+            } else {
+                self.town_ride = None;
+            }
+            return Some(physics::Input { throttle: 0.0, steer: 0.0, handbrake: true });
+        }
+        let point = r.points[r.next];
+        let after = next_path_point(&r.points, r.next);
+        let force = force_to_point(pos, velocity.length(), point, after);
+        Some(self.player.pilot.drive(place, velocity, force))
     }
 
     /// Содержимое ящиков для итога прогона: прототипы предметов каждого.
@@ -2197,6 +2369,10 @@ impl Drive {
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
                 drop(sh);
+                self.towns = crate::towns::load(game, &map_dir, &script.shared.borrow().world);
+                if !self.towns.is_empty() {
+                    println!("городов: {}", self.towns.len());
+                }
                 self.script = Some(script);
             }
             Err(e) => eprintln!("скрипты не загрузились: {e:#}"),
@@ -2895,6 +3071,12 @@ impl Drive {
             clock = now;
         };
         lap(0, &mut self.prof);
+        // По пути въезда или выезда машину ведёт ИИ, а в городе она стоит.
+        let input = match (self.town_ride_input(), self.in_town) {
+            (Some(i), _) => i,
+            (None, Some(_)) => physics::Input { throttle: 0.0, steer: 0.0, handbrake: true },
+            _ => input,
+        };
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut self.player.car, input, &mut parked);
         lap(1, &mut self.prof);
@@ -2986,6 +3168,7 @@ impl Drive {
         lap(7, &mut self.prof);
         self.update_chests(level);
         self.chest_hint(game);
+        self.update_towns();
     }
 
     /// Ящики за шаг (`Chest::Update`): реестр узнаёт, где они; выпавший из машины, отживший своё,
@@ -3323,6 +3506,17 @@ impl Drive {
     /// точки над машиной; если между ними преграда — подтягивается к машине, в воду не уходит.
     pub fn chase(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
         let car = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        // В городе камера стоит в его точке и смотрит на машину (`CM_CONST`); на пути въезда и
+        // выезда — летит по точкам катсцены.
+        if let Some(t) = self.in_town.and_then(|t| self.towns.get(t)) {
+            return (t.pos + t.pov, car);
+        }
+        if let Some(r) = self.town_ride.as_mut() {
+            r.time += dt;
+            if let Some(pos) = along(&r.camera, (r.time / 7.0).min(1.0)) {
+                return (pos, car);
+            }
+        }
         let target = car + Vec3::Y * self.camera_height;
         let step = CAMERA_DISTANCE_SPEED * dt;
         self.rho += (self.desired - self.rho).clamp(-step, step);
@@ -3768,6 +3962,36 @@ impl Drive {
         }
         self.wanderers = managers;
     }
+}
+
+/// Следующая точка пути (`Vehicle::_GetNextPathPoint`): за последней — на единицу *позади* неё
+/// вдоль последнего отрезка (в оригинале вычитание вместо сложения — так и оставлено: с ним
+/// последняя точка считается пройденной, только когда машина рядом с ней, а не проехала далеко).
+fn next_path_point(points: &[Vec3], i: usize) -> Vec3 {
+    let cur = points[i];
+    let next = match (points.get(i + 1), i.checked_sub(1).map(|p| points[p])) {
+        (Some(&n), _) => n,
+        (None, Some(prev)) => cur - (cur - prev).normalize_or_zero(),
+        (None, None) => cur,
+    };
+    if cur.distance(next) < 0.01 { cur + Vec3::ONE } else { next }
+}
+
+/// Точка ломаной на доле `f` её длины (камера катсцены идёт с постоянной скоростью).
+fn along(points: &[Vec3], f: f32) -> Option<Vec3> {
+    let (first, rest) = points.split_first()?;
+    let total: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total * f;
+    let mut at = *first;
+    for &p in rest {
+        let d = at.distance(p);
+        if d >= left && d > 0.0 {
+            return Some(at.lerp(p, left / d));
+        }
+        left -= d;
+        at = p;
+    }
+    Some(at)
 }
 
 /// Генератор сменил машине кузов — склад меняет поле (`_UpdateRepositoryOnChangeBasket`); пустой

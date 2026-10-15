@@ -234,6 +234,19 @@ impl Grid {
     }
 }
 
+/// Вкладки панели (`MotherPanel::Tab`) в порядке оригинала; кнопка `tabBtn_<имя>`.
+const TABS: [&str; 7] = ["Questlog", "Map", "Journal", "Inventory", "Characteristic", "Bar", "AdditionalBuilding"];
+
+/// Кнопка вкладки (`MotherPanelTabButton`): окно и картинки для пути и для города (выбранная и
+/// нет: иконка `TabBtn_<вкладка>_<InField|InTown>`, номер 0 и 1). Вкладки журнала, карты и заданий
+/// есть только в пути, бара и второго здания — только в городе (`HasMode`).
+struct TabButton {
+    wnd: usize,
+    tab: &'static str,
+    field: Option<[Option<PathBuf>; 2]>,
+    town: Option<[Option<PathBuf>; 2]>,
+}
+
 /// Предмет в руке (`DragSlot`): откуда, сам предмет и иконка; едет ли уже за курсором.
 #[derive(Clone)]
 struct Held {
@@ -266,6 +279,19 @@ pub struct Inventory {
     buttons: std::collections::HashMap<usize, [Option<PathBuf>; 4]>,
     /// Текст для окна сообщения (`RunMsgBoxDlg`), которое окну нужно показать.
     pub message: Option<String>,
+    /// Окна вкладки снаряжения (`InventoryWnd`, `GroundWnd`) и площади города (`TownDlg`: название и
+    /// герб группировки).
+    inv_wnd: Option<usize>,
+    ground_wnd: Option<usize>,
+    town_dlg: Option<usize>,
+    town_name: Option<usize>,
+    clan: Option<usize>,
+    tabs: Vec<TabButton>,
+    /// Город, в котором игрок (номер в `Drive::towns`), и открытая вкладка (`None` — площадь города).
+    pub town: Option<usize>,
+    cur_tab: Option<&'static str>,
+    /// Игрок уезжает из города (`MotherPanel::LeaveTown`) — это сделает `Drive::leave_town`.
+    pub leave_town: bool,
 }
 
 impl Inventory {
@@ -305,6 +331,20 @@ impl Inventory {
         let ground_grid = ground.and_then(|g| ui.find(g, "wndRepository")).map(|p| Grid::new(ui, p, false));
         let pick_all = ground.and_then(|g| ui.find(g, "btnPickUpAll"));
         let exit = ui.find(panel, "btnExit");
+        // Площадь города (`TownDlg`): картинка города, название и герб.
+        let town_dlg = ui.load(game, "data\\if\\dialogs_16_9\\towndlg.xml", panel);
+        let town_name = town_dlg.and_then(|t| ui.find(t, "lblTownName"));
+        let clan = town_dlg.and_then(|t| ui.find(t, "wndClanPicture"));
+        // Кнопки вкладок (`MotherPanelTabButton::InitInfo`): картинки вместо рамки.
+        let mode_icons = |ui: &Ui, tab: &str, mode: &str| -> [Option<PathBuf>; 2] { [ui.icon_at(&format!("TabBtn_{tab}_{mode}"), 0), ui.icon_at(&format!("TabBtn_{tab}_{mode}"), 1)] };
+        let mut tabs = Vec::new();
+        for tab in TABS {
+            let Some(w) = ui.find(panel, &format!("tabBtn_{tab}")) else { continue };
+            ui.wnds[w].style |= super::WS_NOFRAME;
+            let field = (!matches!(tab, "Bar" | "AdditionalBuilding")).then(|| mode_icons(ui, tab, "InField"));
+            let town = (!matches!(tab, "Questlog" | "Map" | "Journal")).then(|| mode_icons(ui, tab, "InTown"));
+            tabs.push(TabButton { wnd: w, tab, field, town });
+        }
         // Деньги игрока (`PlayerMoneyWnd`) — отдельное окно, панель берёт его к себе.
         let money = ui.load(game, "data\\if\\dialogs_16_9\\playermoneywnd.xml", panel).and_then(|m| ui.find(m, "wndValue"));
         // `AdjustChildOrder`: рамки панели и кнопки — поверх вкладок.
@@ -324,15 +364,23 @@ impl Inventory {
                 ui.detach(w);
             }
         }
+        // Вкладки бара и второго здания — только в городе (`UpdateTabButtonsOnLeaveTown`).
+        for t in tabs.iter().filter(|t| t.field.is_none()) {
+            ui.detach(t.wnd);
+        }
+        if let Some(t) = town_dlg {
+            ui.detach(t);
+        }
         ui.detach(panel);
         let cell_tex = ["Cell", "CellSelected", "CellSuitable", "CellUnsuitable", "BgUnsuitable"].map(|n| ui.icon(n));
         let mut buttons = std::collections::HashMap::new();
         for b in [pick_all, exit].into_iter().flatten() {
+            ui.wnds[b].style |= super::WS_NOFRAME;
             let w = &ui.wnds[b];
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: false })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -344,9 +392,8 @@ impl Inventory {
         self.vehicle = drive.player_entity();
         let chests = drive.chests_in_reach(game);
         script.shared.borrow_mut().world.open_ground(&chests);
-        let root = ui.root;
-        ui.wnds[self.panel].parent = Some(root);
-        ui.wnds[root].children.insert(0, self.panel);
+        self.attach_panel(ui);
+        self.set_view(ui, Some("Inventory"));
         self.open = true;
         self.held = None;
         if let Some(g) = self.ground.as_mut() {
@@ -361,16 +408,117 @@ impl Inventory {
             return;
         }
         self.held = None;
-        if let (Some(script), Some(v)) = (drive.script.as_ref(), self.vehicle) {
-            script.shared.borrow_mut().world.close_ground(v);
+        if self.cur_tab == Some("Inventory") && self.town.is_none() {
+            if let (Some(script), Some(v)) = (drive.script.as_ref(), self.vehicle) {
+                script.shared.borrow_mut().world.close_ground(v);
+            }
         }
         ui.detach(self.panel);
         self.open = false;
     }
 
+    /// Панель — поверх всего (`ShowWindow(IW_DLG_MOTHER_PANEL)`).
+    fn attach_panel(&self, ui: &mut Ui) {
+        if ui.wnds[self.panel].parent.is_none() {
+            let root = ui.root;
+            ui.wnds[self.panel].parent = Some(root);
+            ui.wnds[root].children.insert(0, self.panel);
+        }
+    }
+
+    /// Показать вкладку (`ShowPanels`): снаряжение — кузов и «землю», `None` — площадь города.
+    fn set_view(&mut self, ui: &mut Ui, tab: Option<&'static str>) {
+        let attach = |ui: &mut Ui, w: Option<usize>, on: bool, panel: usize| {
+            let Some(w) = w else { return };
+            let here = ui.wnds[w].parent == Some(panel);
+            if on && !here {
+                ui.wnds[w].parent = Some(panel);
+                // Вкладки — под рамками и кнопками панели: в конец списка детей.
+                ui.wnds[panel].children.push(w);
+            } else if !on && here {
+                ui.detach(w);
+            }
+        };
+        let inventory = tab == Some("Inventory") && self.town.is_none();
+        attach(ui, self.inv_wnd, inventory, self.panel);
+        attach(ui, self.ground_wnd, inventory, self.panel);
+        attach(ui, self.town_dlg, tab.is_none(), self.panel);
+        self.cur_tab = tab;
+    }
+
+    /// Въезд в город (`MotherPanel::OnEnterTown` + `OnTown`): площадь города, вкладки зданий,
+    /// название и герб группировки (иконка `Belong_<группировка>`).
+    pub fn show_town(&mut self, ui: &mut Ui, drive: &Drive, t: usize) {
+        let Some(town) = drive.towns.get(t) else { return };
+        self.town = Some(t);
+        self.vehicle = drive.player_entity();
+        self.held = None;
+        self.attach_panel(ui);
+        self.set_view(ui, None);
+        // `UpdateTabButtonsOnEnterTown`: бар и второе здание — если они есть.
+        for tab in &self.tabs {
+            let show = match tab.tab {
+                "Bar" => town.bar.is_some(),
+                "AdditionalBuilding" => town.other_bar.is_some(),
+                _ => true,
+            };
+            let here = ui.wnds[tab.wnd].parent == Some(self.panel);
+            if show && !here {
+                ui.wnds[tab.wnd].parent = Some(self.panel);
+                ui.wnds[self.panel].children.insert(0, tab.wnd);
+            } else if !show && here {
+                ui.detach(tab.wnd);
+            }
+        }
+        if let Some(l) = self.town_name {
+            ui.wnds[l].caption = ui.object_names.get(&town.name.to_ascii_lowercase()).cloned().unwrap_or_default();
+        }
+        if let Some(c) = self.clan {
+            ui.wnds[c].image = ui.icon_at(&format!("Belong_{}", town.belong), 1);
+        }
+        self.open = true;
+    }
+
+    /// Крестик и `Esc` (`MotherPanel::OnEscape`): в здании города — на площадь, на площади —
+    /// выезд из города; в пути — закрыть панель. `true` — панель закрылась.
+    pub fn escape(&mut self, ui: &mut Ui, drive: &Drive) -> bool {
+        if self.town.is_some() {
+            if self.cur_tab.is_some() {
+                self.set_view(ui, None);
+                return false;
+            }
+            self.leave(ui);
+            return true;
+        }
+        self.hide(ui, drive);
+        true
+    }
+
+    /// Выезд из города (`LeaveTown` → `Hide`): панель закрывается, вкладки — снова для пути.
+    fn leave(&mut self, ui: &mut Ui) {
+        ui.detach(self.panel);
+        self.open = false;
+        self.town = None;
+        self.leave_town = true;
+        for t in self.tabs.iter().filter(|t| t.field.is_none()) {
+            ui.detach(t.wnd);
+        }
+        self.cur_tab = Some("Inventory");
+    }
+
     /// Снимки складов под окна.
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
         if !self.open {
+            return;
+        }
+        if let Some(m) = self.money {
+            let money = drive.script.as_ref().and_then(|s| {
+                let sh = s.shared.borrow();
+                sh.world.player.and_then(|p| sh.world.get(p)).map(|e| e.money)
+            });
+            ui.wnds[m].caption = format!("{}: {}", ui.string("Money"), money.unwrap_or(0));
+        }
+        if self.cur_tab != Some("Inventory") || self.town.is_some() {
             return;
         }
         let Some(script) = drive.script.as_ref() else { return };
@@ -383,11 +531,6 @@ impl Inventory {
         if let Some(g) = self.ground.as_mut() {
             let b = g.set(ui, sh.world.repos.get(&GROUND), &protos);
             ui.wnds[g.wnd].bounds = b;
-        }
-        if let Some(m) = self.money {
-            // `PlayerMoneyWnd::UpdateValue`: строка `Money` и деньги игрока.
-            let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
-            ui.wnds[m].caption = format!("{}: {money}", ui.string("Money"));
         }
         if let Some(b) = self.pick_all {
             // `UpdatePickupButtonState`: есть что взять и есть куда.
@@ -415,6 +558,14 @@ impl Inventory {
 
     fn grid_mut(&mut self, owner: i32) -> Option<&mut Grid> {
         if owner == GROUND { self.ground.as_mut() } else { self.basket.as_mut() }
+    }
+
+    /// Вкладка под курсором.
+    fn tab_at(&self, ui: &Ui, x: f32, y: f32) -> Option<&'static str> {
+        self.tabs.iter().find(|t| {
+            let r = ui.screen_rect(t.wnd);
+            ui.wnds[t.wnd].parent == Some(self.panel) && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+        }).map(|t| t.tab)
     }
 
     /// Кнопка под курсором.
@@ -510,7 +661,13 @@ impl Inventory {
             return false;
         }
         if button.is_some() && button == self.exit {
-            return true;
+            return self.escape(ui, drive);
+        }
+        // Вкладка (`OnTabBtnClick`): в пути — снаряжение; здания города пока не сделаны.
+        if let Some(tab) = self.tab_at(ui, x, y) {
+            if tab == "Inventory" && self.town.is_none() {
+                self.set_view(ui, Some("Inventory"));
+            }
         }
         if button.is_some() && button == self.pick_all {
             self.pick_up_all(ui, drive);
@@ -589,6 +746,19 @@ impl Inventory {
         }
         if let Some((owner, g)) = self.grids().find(|(_, g)| g.wnd == id) {
             self.paint_grid(ui, owner, g, original, clipped, out);
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.wnd == id) {
+            // `MotherPanelTabButton::UpdateTex`: картинка режима (город или путь), выбранная или нет.
+            let in_town = self.town.is_some() && tab.town.is_some() && match tab.tab {
+                "Inventory" | "Characteristic" | "Bar" | "AdditionalBuilding" => true,
+                _ => false,
+            };
+            let images = if in_town { tab.town.as_ref() } else { tab.field.as_ref().or(tab.town.as_ref()) };
+            let selected = self.cur_tab == Some(tab.tab);
+            if let Some(tex) = images.and_then(|i| i[if selected { 0 } else { 1 }].clone()) {
+                let w = &ui.wnds[id];
+                ui.imaged(original, clipped, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), 0xFFFF_FFFF, Some(tex), [0.0, 0.0, 1.0, 1.0], out);
+            }
         }
         if let Some(images) = self.buttons.get(&id) {
             // `ButtonWnd` с картинками: обычная, нажатая, под мышью, выключенная.

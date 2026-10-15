@@ -1175,6 +1175,20 @@ impl Hud {
         if let Some(inv) = self.inventory.as_mut() {
             inv.refresh(&mut self.ui, drive);
         }
+        // В городе и в катсцене въезда/выезда главного окна нет (`ShowWindow(155, false)`).
+        let town_mode = drive.in_town.is_some() || drive.riding();
+        let attached = self.ui.wnds[self.main].parent.is_some();
+        if town_mode && attached {
+            self.ui.detach(self.main);
+        } else if !town_mode && !attached {
+            let root = self.ui.root;
+            self.ui.wnds[self.main].parent = Some(root);
+            self.ui.wnds[root].children.push(self.main);
+        }
+        // Значок «рядом город» (`CheckAndShowNearbyTownIco`).
+        if let Some(w) = self.nearby_town {
+            self.show_in_main(w, drive.town_nearby());
+        }
         let st = drive.player_status();
         let now = self.started.elapsed().as_millis() as u64;
         let dt = (now - self.last_ms) as f32;
@@ -1321,6 +1335,8 @@ impl Hud {
             return;
         };
         match name {
+            // В городе вкладка снаряжения — магазин (`ToggleTab`), его пока нет.
+            "IM_UI_INVENTORY" if inv.town.is_some() => {}
             "IM_UI_INVENTORY" if inv.open => inv.hide(&mut self.ui, drive),
             "IM_UI_INVENTORY" => {
                 if !drive.pick_up(game) {
@@ -1355,11 +1371,23 @@ impl Hud {
         }
     }
 
-    /// Закрыть окно снаряжения (`Esc`, кнопка выхода).
+    /// `Esc` в панели (`MotherPanel::OnEscape`): в пути — закрыть, в городе — на площадь или выезд.
     pub fn close_inventory(&mut self, drive: &Drive) {
         if let Some(inv) = self.inventory.as_mut() {
-            inv.hide(&mut self.ui, drive);
+            inv.escape(&mut self.ui, drive);
         }
+    }
+
+    /// Игрок въехал в город: панель на площади города (`MotherPanel::OnTown`).
+    pub fn show_town(&mut self, drive: &Drive, t: usize) {
+        if let Some(inv) = self.inventory.as_mut() {
+            inv.show_town(&mut self.ui, drive, t);
+        }
+    }
+
+    /// Панель просит выехать из города (один раз).
+    pub fn take_leave_town(&mut self) -> bool {
+        self.inventory.as_mut().is_some_and(|i| std::mem::take(&mut i.leave_town))
     }
 
     /// Мышь в окне снаряжения (координаты интерфейса 1920×1080): `move`, `down`, `up`, `right`,
@@ -1380,6 +1408,7 @@ impl Hud {
         let Some(inv) = self.inventory.as_mut().filter(|i| i.open) else { return };
         inv.mouse_move(&self.ui, x, y);
         let close = match action {
+            // Крестик и выход из города решает сама панель (`escape`).
             "down" => inv.mouse_button(&mut self.ui, drive, true),
             "up" => inv.mouse_button(&mut self.ui, drive, false),
             "right" => {
@@ -1392,7 +1421,7 @@ impl Hud {
             }
             _ => false,
         };
-        if close {
+        if close && inv.open {
             inv.hide(&mut self.ui, drive);
         }
         self.show_message(game);
