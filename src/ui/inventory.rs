@@ -533,6 +533,10 @@ impl Inventory {
         attach(ui, self.ws_inv, trade, self.panel);
         self.bags_shown = field || shop || trade;
         if let Some(g) = self.garage.as_mut() {
+            // Мастерская снова открывается с `GarageWnd` (`OnWorkshop`), а не с окна машин.
+            if !workshop {
+                g.showroom_open = false;
+            }
             g.show(ui, self.panel, workshop && !trade);
             g.show_trade(ui, self.panel, trade);
         }
@@ -1131,7 +1135,11 @@ impl Inventory {
                 match crate::garage::trade_cost(game, &sh.world, t) {
                     Some(c) if c as i64 > money => self.message = Some(ui.string("NotEnoughGold")),
                     Some(_) if crate::garage::trade_left_items(game, &sh.world, t) => {
-                        let id = if t.kind == crate::garage::TradeKind::Cabin { "LeftItemsInCabin" } else { "LeftItemsInBasket" };
+                        let id = match t.kind {
+                            crate::garage::TradeKind::Vehicle => "LeftItemsInVehicle",
+                            crate::garage::TradeKind::Cabin => "LeftItemsInCabin",
+                            crate::garage::TradeKind::Basket => "LeftItemsInBasket",
+                        };
                         self.question = Some(ui.string(id));
                     }
                     Some(_) => {
@@ -1158,7 +1166,17 @@ impl Inventory {
         let (Some(script), Some(t)) = (drive.script.as_ref(), self.trade.take()) else { return };
         let done = crate::garage::trade_buy(game, &mut script.shared.borrow_mut().world, &t);
         match done {
-            Ok(()) => println!("мастерская: куплено"),
+            Ok(()) => {
+                println!("мастерская: куплено");
+                // Купленная машина — теперь машина игрока, окно машин закрывается
+                // (`WorkshopVehicleWnd::OnFinishTrade`); бой пересоберёт её на следующем кадре.
+                if t.kind == crate::garage::TradeKind::Vehicle {
+                    self.vehicle = script.shared.borrow().world.player_vehicle();
+                    if let Some(g) = self.garage.as_mut() {
+                        g.showroom_open = false;
+                    }
+                }
+            }
             Err(why) => {
                 if !why.is_empty() {
                     self.message = Some(ui.string(why));

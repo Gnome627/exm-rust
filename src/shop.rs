@@ -426,8 +426,21 @@ pub fn object_sell_price(game: &Game, world: &World, building: i32, obj: i32) ->
     let Some(s) = world.shops.get(&building) else { return -3 };
     match s.article(game, &e.prototype) {
         Some(a) => a.sell_price(),
-        None => object_price(game, world, obj, town_coeff(world, building, obj)),
+        None => own_price(game, world, building, obj),
     }
+}
+
+/// Своя цена объекта в городе (`Obj::GetPrice` с множителем города на каждый объект): у машины —
+/// сумма её частей и груза кузова (`Vehicle::GetPrice`, `ComplexPhysicObj::GetPrice`: сама машина
+/// ничего не стоит), у прочего — `object_price`.
+pub fn own_price(game: &Game, world: &World, building: i32, obj: i32) -> i32 {
+    let one = |o: i32| object_price(game, world, o, town_coeff(world, building, o));
+    if world.get(obj).is_some_and(|e| e.class == "Vehicle") {
+        let parts: i32 = world.parts_of(obj).values().map(|&o| one(o)).sum();
+        let cargo: i32 = world.repos.get(&obj).map_or(0, |r| r.items.iter().map(|it| one(it.obj)).sum());
+        return parts + cargo;
+    }
+    one(obj)
 }
 
 /// Почём город продаёт прототип (`GetBuyPriceByPrototypeId`): `NOT_SELLED`, если не вывозит.
@@ -466,7 +479,7 @@ pub fn object_buy_price(game: &Game, world: &World, shop: i32, obj: i32) -> i32 
             };
             coeff * a.buy_price() as f32
         }
-        None => object_price(game, world, obj, town_coeff(world, shop, obj)) as f32 * game.config_f32("cp_sellPriceCoeff", 0.5),
+        None => own_price(game, world, shop, obj) as f32 * game.config_f32("cp_sellPriceCoeff", 0.5),
     };
     int_price(price)
 }

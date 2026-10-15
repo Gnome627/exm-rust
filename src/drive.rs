@@ -3507,27 +3507,31 @@ fn store_parts(unit: &Unit, w: &mut world::World, vehicle: i32) {
 
 impl Drive {
     /// Пересобрать машину игрока по реестру, если её части сменились (`SetPartByName` →
-    /// `_Construct`): гнёзда — по объектам-частям, числа частей — по их свойствам (аффиксы), прочность
-    /// частей и патроны — по объектам, здоровье — по машине. Тело встаёт на прежнее место.
+    /// `_Construct`) или игрок пересел на другую машину (`ChangeVehicleByExisting` при покупке в
+    /// мастерской): прототип — машины игрока в реестре, гнёзда — по объектам-частям, числа частей — по
+    /// их свойствам (аффиксы), прочность частей и патроны — по объектам, здоровье и бак — по машине.
+    /// Тело встаёт на прежнее место.
     fn rebuild_player(&mut self, game: &Game, renderer: &mut Renderer) {
-        let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
+        let (Some(script), Some(&Some(old))) = (self.script.as_ref(), self.entities.first()) else { return };
         let shared = script.shared.clone();
-        let parts = {
+        let (v, parts) = {
             let mut sh = shared.borrow_mut();
-            if !sh.world.parts_changed.remove(&v) {
+            let v = sh.world.player_vehicle().unwrap_or(old);
+            if !sh.world.parts_changed.remove(&v) && v == old {
                 return;
             }
             sh.world.parts_changed.clear();
-            sh.world.parts_of(v)
+            (v, sh.world.parts_of(v))
         };
         let sh = shared.borrow();
         let w = &sh.world;
-        let refit: Vec<(String, String)> = generator::slots(game, &self.player.prototype)
+        let proto = w.get(v).map_or_else(|| self.player.prototype.clone(), |e| e.prototype.clone());
+        let refit: Vec<(String, String)> = generator::slots(game, &proto)
             .iter()
             .filter(|s| s.parent.is_some())
             .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| w.get(o)).map_or(String::new(), |e| e.prototype.clone())))
             .collect();
-        let mut spec = match vehicle::build_with(game, &self.player.prototype, &refit) {
+        let mut spec = match vehicle::build_with(game, &proto, &refit) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("машина игрока не пересобралась: {e:#}");
@@ -3566,6 +3570,11 @@ impl Drive {
             }
         }
         self.player = unit;
+        if v != old {
+            // Новая машина игрока — первая в бою; прежняя стоит на прилавке мастерской.
+            self.entities[0] = Some(v);
+            println!("игрок пересел: {proto}");
+        }
         println!("машина игрока пересобрана: частей {}, орудий {}", spec.parts.len(), spec.guns.len());
         for g in &spec.guns {
             let affixes = parts.get(&g.slot).map(|&o| crate::affix::names(w, o).join(" ")).unwrap_or_default();

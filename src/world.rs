@@ -304,17 +304,22 @@ impl World {
     /// Прилавки здания из сцены (`Workshop::LoadFromXML`): узел на каждый вид, предметы — на свои
     /// клетки, а если место занято — на первое свободное (сцена карты это разрешает); не влезший
     /// пропадает. Прилавок орудий сортируется по типу ресурса, и у магазина он есть всегда.
-    /// Машины на продажу (`Vehicles`) пока не читаются — для них нужна мастерская.
+    /// Машина на продажу (`Vehicles`) — объект машины с частями прототипа, поверх — части из её
+    /// `<Parts>` в сцене (`Vehicle::LoadFromXML`), с полным здоровьем и баком; в мир она не ставится.
     fn load_counters(&mut self, game: &Game, node: &xml::Element, building: i32) {
         for counter in Counter::ALL {
             let Some(n) = node.child(counter.node()) else { continue };
-            if counter == Counter::Vehicles {
-                continue;
-            }
             let id = self.new_counter(building, counter);
             for item in n.children_named("Item") {
                 let Some(proto) = item.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { continue };
-                let obj = self.create(proto);
+                let obj = if counter == Counter::Vehicles {
+                    let over: Vec<(String, String)> = item
+                        .child("Parts")
+                        .map_or(Vec::new(), |ps| ps.children_named("Part").filter_map(|p| Some((p.attr("id")?.to_string(), p.attr("Prototype")?.to_string()))).collect());
+                    crate::garage::create_vehicle(game, self, proto, &over)
+                } else {
+                    self.create(proto)
+                };
                 let Some(it) = self.repo_item(obj) else { continue };
                 let at = (item.attr_f32("PosX").map_or(-1, |v| v as i32), item.attr_f32("PosY").map_or(-1, |v| v as i32));
                 let repo = self.repos.get_mut(&id).unwrap();
@@ -789,6 +794,32 @@ impl World {
             self.set_basket(vehicle, basket.as_deref());
         }
         self.parts_changed.insert(vehicle);
+        old
+    }
+
+    /// Пересадить игрока на другую машину (`Player::ChangeVehicleByExisting` без удаления прежней):
+    /// прежняя перестаёт быть ребёнком игрока, новая встаёт на её место с её поворотом и
+    /// группировкой. Бой пересоберёт машину игрока по новой (`Drive::rebuild_player`). Возвращает
+    /// прежнюю машину.
+    pub fn change_player_vehicle(&mut self, new: i32) -> Option<i32> {
+        let player = self.player?;
+        self.get(new)?;
+        let old = self.player_vehicle();
+        if let Some(o) = old {
+            self.entities[player as usize].children.retain(|&c| c != o);
+            let e = &mut self.entities[o as usize];
+            e.parent = None;
+            e.kind = Kind::Vehicle(None);
+        }
+        self.adopt(player, new);
+        let place = old.and_then(|o| self.get(o)).map(|e| (e.pos, e.rot, e.belong));
+        let e = &mut self.entities[new as usize];
+        if let Some((pos, rot, belong)) = place {
+            (e.pos, e.rot, e.belong) = (pos, rot, belong);
+        }
+        e.kind = Kind::Vehicle(Some(0));
+        e.holder = None;
+        self.parts_changed.insert(new);
         old
     }
 
