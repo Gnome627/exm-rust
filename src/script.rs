@@ -615,6 +615,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 scale: 1.0,
                 destination: None,
                 moving: false,
+                holder: None,
             });
             sh.world.created.push(id);
             let team = sh.world.get(id).is_some_and(|e| is_team(&e.class));
@@ -797,6 +798,10 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 "Remove" => f!(move |lua, _: Value| {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
+                    // Предмет уходит и со склада, ящик — со всем содержимым.
+                    if sh.world.get(id).is_some_and(|e| e.holder.is_some() || e.kind == Kind::Chest) {
+                        sh.world.remove(id);
+                    }
                     if let Some(e) = sh.world.get_mut(id) {
                         e.alive = false;
                     }
@@ -885,6 +890,72 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     sh.matrices = matrices;
                     Ok(())
                 }),
+                // Склад машины (`Vehicle::AddItemsToRepository` и прочие); у игрока — склад его
+                // машины (`Player::…`). Ответ — `pushBool`: 1 или nil.
+                "AddItemsToRepository" | "RemoveItemsFromRepository" | "HasAmountOfItemsInRepository" | "CanPlaceItemsToRepository" if class == "Vehicle" || class == "Player" => {
+                    let key = key.to_string();
+                    let player = class == "Player";
+                    f!(move |lua, (_, name, amount): (Value, mlua::String, f64)| {
+                        let (name, amount) = (text(&name.as_bytes()), amount as i32);
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let w = &mut sh.world;
+                        let vehicle = if player { w.player_vehicle() } else { Some(id) };
+                        let Some(v) = vehicle else { return Ok(flag(false)) };
+                        Ok(flag(match key.as_str() {
+                            "AddItemsToRepository" => w.vehicle_add_items(v, &name, amount),
+                            "RemoveItemsFromRepository" => w.repos.contains_key(&v) && w.repo_remove_items(v, &name, amount),
+                            "HasAmountOfItemsInRepository" => w.repos.contains_key(&v) && w.repo_amount(v, &name) >= amount,
+                            _ => w.repo_can_place(v, &name, amount),
+                        }))
+                    })
+                }
+                "AddObjectToRepository" if class == "Vehicle" => f!(move |lua, (_, obj): (Value, Option<AnyUserData>)| {
+                    let obj = obj.and_then(|o| match &*o.borrow::<Handle>().ok()? {
+                        Handle::Entity(e) => Some(*e),
+                        _ => None,
+                    });
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    Ok(flag(obj.is_some_and(|o| sh.world.vehicle_add_object(id, o))))
+                }),
+                // Квестовые предметы игрока (`Player::AddQuestItem`): список имён прототипов типа
+                // `QUEST_ITEM`, отдельно от склада.
+                "IsQuestItemPresent" if class == "Player" => f!(move |lua, (_, name): (Value, mlua::String)| {
+                    let name = text(&name.as_bytes());
+                    Ok(flag(shared(lua).borrow().world.quest_items.iter().any(|q| *q == name)))
+                }),
+                "AddQuestItem" | "RemoveQuestItem" if class == "Player" => {
+                    let add = key == "AddQuestItem";
+                    f!(move |lua, (_, name): (Value, mlua::String)| {
+                        let name = text(&name.as_bytes());
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let w = &mut sh.world;
+                        if add {
+                            let Some(proto) = w.prototype_name(&name) else {
+                                eprintln!("Player::AddQuestItem: нет прототипа {name}");
+                                return Ok(0);
+                            };
+                            if !w.items.resource_of(&proto).is_some_and(|r| w.items.resources.kind_of(r, "QUEST_ITEM")) {
+                                eprintln!("Player::AddQuestItem: {name} — не квестовый предмет");
+                                return Ok(0);
+                            }
+                            w.quest_items.push(name);
+                            return Ok(1);
+                        }
+                        match w.quest_items.iter().position(|q| *q == name) {
+                            Some(i) => {
+                                w.quest_items.remove(i);
+                                Ok(1)
+                            }
+                            None => {
+                                eprintln!("Player::RemoveQuestItem: квестового предмета {name} нет");
+                                Ok(0)
+                            }
+                        }
+                    })
+                }
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
         }
@@ -925,6 +996,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
         }),
         (Handle::Global(g), _) => missing(lua, g, key),
     }
+}
+
+/// Да или нет для Lua, как `LuaContext::pushBool`: 1 или nil.
+fn flag(yes: bool) -> Value {
+    if yes { Value::Integer(1) } else { Value::Nil }
 }
 
 /// Значение Lua как флаг `AIParam::GetAsID() != 0`.
@@ -1237,6 +1313,7 @@ impl Script {
                 scale: 1.0,
                 destination: None,
                 moving: false,
+                holder: None,
             });
             sh.triggers.push(trigger);
         }

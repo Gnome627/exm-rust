@@ -34,6 +34,8 @@ const WRECK_SKIN: usize = 8;
 const DEBRIS_LIFE: f32 = 60.0;
 /// Ящик из убитой машины лежит две минуты (`LifeTime` прототипа `vanishingChest`).
 const CHEST_PROTOTYPE: &str = "vanishingChest";
+/// Полуразмеры коробки ящика (модель `cargo`).
+const CHEST_HALF: Vec3 = Vec3::new(0.6, 0.6, 0.6);
 /// Ракета, у которой кончилось топливо, падает не дольше этого (`SetDeadTimer(100000)`).
 const SHELL_LIFE: f32 = 100.0;
 /// Захват цели ракетами срывается, когда цель уходит от прицела дальше этого угла. В оригинале
@@ -69,6 +71,15 @@ fn coin(seed: &mut u32) -> bool {
 /// отклонения и поворот вокруг оси равномерны.
 fn deviate(axis: Vec3, max_angle: f32, seed: &mut u32) -> Vec3 {
     let (angle, roll) = (uniform(seed) * max_angle, uniform(seed) * TAU);
+    let across = axis.any_orthonormal_vector();
+    let side = across * roll.cos() + axis.cross(across) * roll.sin();
+    (axis * angle.cos() + side * angle.sin()).normalize_or(axis)
+}
+
+/// То же, что `deviate`, но на `rand()` оригинала: угол отклонения, потом поворот вокруг оси.
+fn deviate_rand(axis: Vec3, max_angle: f32, rand: &mut combat::Rand) -> Vec3 {
+    let angle = rand.unit() * max_angle;
+    let roll = rand.next() as f32 * 0.000_191_753_45;
     let across = axis.any_orthonormal_vector();
     let side = across * roll.cos() + axis.cross(across) * roll.sin();
     (axis * angle.cos() + side * angle.sin()).normalize_or(axis)
@@ -314,6 +325,8 @@ struct Piece {
     coeffs: [f32; 4],
     mass: f32,
     droppable: bool,
+    /// Гнездо части (`m_vehicleParts`); у деталей и колёс — пусто.
+    slot: String,
     /// Полуразмеры коробки для обломка.
     half: Vec3,
     fate: Fate,
@@ -435,6 +448,7 @@ impl Unit {
             coeffs: [0.0; 4],
             mass: 10.0,
             droppable: false,
+            slot: String::new(),
             half,
             fate: Fate::Attached,
         };
@@ -451,6 +465,7 @@ impl Unit {
                 coeffs: p.coeffs,
                 mass: p.mass.max(1.0),
                 droppable: p.droppable,
+                slot: p.slot.clone(),
                 ..piece(&p.model, renderer.add_dynamic(game, &p.model), p.local, half_of(i))
             })
             .collect();
@@ -971,12 +986,14 @@ struct Wave {
     attacker: Option<Who>,
 }
 
-/// Ящик, выпавший из убитой машины: в нём уцелевшие орудия (прототип и остаток прочности).
+/// Ящик (`Chest`): объект реестра со складом (содержимое — в `World::repos`), тело и модель.
+/// Выпавший из машины (`vanishingChest`) живёт `LifeTime` секунд, ящики сцены — всегда.
 pub struct Chest {
+    pub entity: i32,
     body: physics::RigidBodyHandle,
     handle: Option<usize>,
-    life: f32,
-    pub guns: Vec<(String, f32)>,
+    life: Option<f32>,
+    gone: bool,
 }
 
 /// Чем заменить машину игрока и её части в проверочном прогоне (`--vehicle`, `--part`).
@@ -1033,7 +1050,6 @@ pub struct Drive {
     spare: HashMap<String, Vec<usize>>,
     retired: Vec<(String, usize)>,
     chest_model: Option<String>,
-    chest_life: f32,
     /// Препятствия для ИИ: коробки статики, радиус ящика, поселения (объект и радиус), числа объезда.
     static_obstacles: Vec<pilot::Obstacle>,
     /// Цели (турели): место и радиус препятствия.
@@ -1230,7 +1246,6 @@ impl Drive {
             spare: HashMap::new(),
             retired: Vec::new(),
             chest_model: game.prototype_model(CHEST_PROTOTYPE).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
-            chest_life: game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").unwrap_or(120.0),
             static_obstacles,
             prof: [0.0; PROF_PARTS],
             zones: Vec::new(),
@@ -1408,13 +1423,27 @@ impl Drive {
             self.lose_reputation(victim_belong, share);
         }
         if died {
-            self.kill_unit(game, victim);
+            self.kill_unit(game, victim, attacker);
         }
         lost
     }
 
-    /// Гибель машины: взрывная волна, ящик с уцелевшими орудиями, разлёт частей.
-    fn kill_unit(&mut self, game: &Game, victim: Who) {
+    /// Гибель машины: взрывная волна, ящик с грузом и уцелевшими орудиями, разлёт частей.
+    fn kill_unit(&mut self, game: &Game, victim: Who, killer: Option<Who>) {
+        if matches!(victim, Who::Turret(_)) {
+            return;
+        }
+        // `_EvaluateToDead`: убитая игроком машина идёт в статистику карты — до ящика.
+        if let (Some(Who::Player), Some(script)) = (killer, self.script.as_ref()) {
+            if victim != Who::Player {
+                script.shared.borrow_mut().world.vehicles_killed += 1;
+            }
+        }
+        if let Some(script) = self.script.as_ref() {
+            // Вариант эффекта взрыва — `3 * rand() / 0x8000` до ящика.
+            script.shared.borrow_mut().rand.next();
+        }
+        self.drop_chest(game, victim);
         let mut seed = self.seed;
         let (physics, unit) = match victim {
             Who::Player => (&mut self.physics, &mut self.player),
@@ -1424,24 +1453,6 @@ impl Drive {
         let chassis = physics.car_transform(&unit.car);
         if let Some(blast) = unit.blast {
             self.waves.push(Wave { at: chassis.w_axis.truncate(), blast, attacker: None });
-        }
-        // `_DropChests`: каждое орудие из энциклопедии с шансом попадает в ящик, потрёпанное до
-        // 20–50% прочности; ящик вылетает позади остова. Груза у машин пока нет.
-        if game.death.drop_chests {
-            let mut guns = Vec::new();
-            for i in 0..unit.parts.len() {
-                if unit.parts[i].droppable && unit.parts[i].attached() && game.death.drop_gun_probability > uniform(&mut seed) * 0.99 {
-                    guns.push((unit.parts[i].prototype.clone(), (uniform(&mut seed) * 0.3 + 0.2) * unit.parts[i].max_durability));
-                    unit.shed(physics, i, None, chassis, &mut seed);
-                }
-            }
-            if !guns.is_empty() {
-                let back = chassis.transform_vector3(Vec3::Z) * (unit.size.z * 0.6 + 1.0);
-                let at = Mat4::from_translation(chassis.w_axis.truncate() - back + Vec3::Y);
-                let velocity = deviate(Vec3::Y, PI * 0.5, &mut seed) * (uniform(&mut seed) * 5.0 + 2.0);
-                let body = physics.spawn_debris(at, Vec3::splat(0.6), velocity, Vec3::ZERO, 15.0);
-                self.chests.push(Chest { body, handle: None, life: self.chest_life, guns });
-            }
         }
         unit.die(game, physics, &mut seed);
         self.seed = seed;
@@ -1453,6 +1464,116 @@ impl Drive {
             }
             _ => self.destroyed[1] += 1,
         }
+    }
+
+    /// Ящик из остова (`Vehicle::_DropChests`): позади машины, подброшен вверх; в него с шансом
+    /// `ProbabilityToDropArticlesFromDeadVehicles` (× 0,2, пока игрок на карте никого не убил)
+    /// попадает каждый предмет кузова и с шансом `ProbabilityToDropGunsFromDeadVehicles` — каждое
+    /// орудие из энциклопедии, потрёпанное до 20–50% прочности. Пустой ящик не остаётся.
+    /// Случайности — `rand()` в порядке оригинала: скорость, направление, по одной на предмет, по
+    /// одной на каждую часть (по именам гнёзд), по одной на прочность выпавшего орудия.
+    fn drop_chest(&mut self, game: &Game, victim: Who) {
+        let link = match victim {
+            Who::Player => 0,
+            Who::Other(i) => i + 1,
+            Who::Turret(_) => return,
+        };
+        let (Some(shared), Some(&Some(entity))) = (self.script.as_ref().map(|s| s.shared.clone()), self.entities.get(link)) else { return };
+        if !game.death.drop_chests {
+            return;
+        }
+        let mut sh = shared.borrow_mut();
+        let sh = &mut *sh;
+        let w = &mut sh.world;
+        let rand = &mut sh.rand;
+        let chest = w.create(CHEST_PROTOTYPE);
+        let speed = rand.next() as f32 * 0.000_152_592_55 + 2.0;
+        let dir = deviate_rand(Vec3::Y, PI * 0.5, rand);
+        let mut added = false;
+        // Груз.
+        let kills = w.vehicles_killed as f32;
+        let factor = if kills > 0.0 { kills.clamp(0.2, 1.0) } else { 0.2 };
+        let cargo: Vec<i32> = w.repos.get(&entity).map_or(Vec::new(), |r| r.items.iter().map(|it| it.obj).collect());
+        for obj in cargo {
+            if game.death.drop_article_probability * factor > rand.unit() * 0.99 {
+                w.repo_take(entity, obj);
+                added |= w.repo_add_object(chest, obj);
+            }
+        }
+        // Орудия.
+        let unit = match victim {
+            Who::Player => &mut self.player,
+            Who::Other(i) => &mut self.others[i],
+            Who::Turret(_) => return,
+        };
+        let mut order: Vec<usize> = (0..unit.parts.len()).filter(|&i| !unit.parts[i].slot.is_empty() && unit.parts[i].attached()).collect();
+        order.sort_by(|&a, &b| unit.parts[a].slot.cmp(&unit.parts[b].slot));
+        let chosen: Vec<usize> = order.into_iter().filter(|&i| game.death.drop_gun_probability > rand.unit() * 0.99 && unit.parts[i].droppable).collect();
+        let chassis = self.physics.car_transform(&unit.car);
+        for &i in &chosen {
+            let gun = w.create(&unit.parts[i].prototype);
+            added |= w.repo_add_object(chest, gun);
+            let left = (rand.unit() * 0.3 + 0.2) * unit.parts[i].max_durability;
+            if let Some(e) = w.get_mut(gun) {
+                e.health = Some((left, unit.parts[i].max_durability));
+            }
+        }
+        let mut seed = self.seed;
+        for &i in &chosen {
+            unit.shed(&mut self.physics, i, None, chassis, &mut seed);
+        }
+        self.seed = seed;
+        if !added {
+            w.remove(chest);
+            return;
+        }
+        let back = chassis.transform_vector3(Vec3::Z) * (unit.size.z * 0.6 + 1.0);
+        let at = chassis.w_axis.truncate() - back + Vec3::Y * CHEST_HALF.y * 2.0;
+        if let Some(e) = w.get_mut(chest) {
+            e.pos = at;
+        }
+        let life = game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").filter(|&l| l > 0.0);
+        let body = self.physics.spawn_debris(Mat4::from_translation(at), CHEST_HALF, dir * speed, Vec3::ZERO, 15.0);
+        self.chests.push(Chest { entity: chest, body, handle: None, life, gone: false });
+    }
+
+    /// Поставить в мир ящик-объект (ящики сцены, ящик с тем, что не влезло в машину): на землю.
+    fn add_chest(&mut self, game: &Game, level: &Level, entity: i32, prototype: &str, pos: Vec3) {
+        let ground = level.terrain.height(pos.x, pos.z);
+        let at = Vec3::new(pos.x, pos.y.max(ground) + CHEST_HALF.y, pos.z);
+        let life = game.prototype_f32(prototype, "LifeTime").filter(|&l| l > 0.0);
+        let body = self.physics.spawn_debris(Mat4::from_translation(at), CHEST_HALF, Vec3::ZERO, Vec3::ZERO, 15.0);
+        self.chests.push(Chest { entity, body, handle: None, life, gone: false });
+    }
+
+    /// Груз машин для итога прогона: имя машины и прототипы предметов в её кузове (только непустые).
+    pub fn cargo(&self) -> Vec<(String, Vec<String>)> {
+        let Some(script) = self.script.as_ref() else { return Vec::new() };
+        let sh = script.shared.borrow();
+        let mut out = Vec::new();
+        for id in self.entities.iter().flatten() {
+            let Some(r) = sh.world.repos.get(id).filter(|r| !r.items.is_empty()) else { continue };
+            let name = sh.world.get(*id).map_or(String::new(), |e| format!("{} {}", e.prototype, e.name));
+            out.push((name, r.items.iter().filter_map(|it| sh.world.get(it.obj)).map(|e| e.prototype.clone()).collect()));
+        }
+        out
+    }
+
+    /// Содержимое ящиков для итога прогона: прототипы предметов каждого.
+    pub fn chest_contents(&self) -> Vec<Vec<String>> {
+        let Some(script) = self.script.as_ref() else { return Vec::new() };
+        let sh = script.shared.borrow();
+        if std::env::var_os("EXM_DEBUG_CHESTS").is_some() {
+            for c in self.chests.iter().filter(|c| !c.gone) {
+                let at = self.physics.body_transform(c.body).w_axis.truncate();
+                println!("ящик {} {}: {:.1} {:.1} {:.1}", c.entity, sh.world.get(c.entity).map_or("", |e| e.name.as_str()), at.x, at.y, at.z);
+            }
+        }
+        self.chests
+            .iter()
+            .filter(|c| !c.gone)
+            .map(|c| sh.world.repos.get(&c.entity).map_or(Vec::new(), |r| r.items.iter().filter_map(|it| sh.world.get(it.obj)).map(|e| e.prototype.clone()).collect()))
+            .collect()
     }
 
     /// Урон турели (`StaticAutoGun::InflictDamage`): весь идёт в здоровье.
@@ -2046,6 +2167,11 @@ impl Drive {
             .filter(|e| matches!(e.class.as_str(), "Town" | "Lair"))
             .filter_map(|e| Some((e.id, game.prototype_f32(&e.prototype, "IntersectionRadius").filter(|&r| r > 0.01)?)))
             .collect();
+        // Ящики сцены (тайники, грузы): тела на земле, содержимое — уже на их складах.
+        let scene_chests: Vec<(i32, String, Vec3)> = w.entities.iter().filter(|e| e.kind == Kind::Chest && e.alive && e.holder.is_none()).map(|e| (e.id, e.prototype.clone(), e.pos)).collect();
+        for (id, proto, pos) in scene_chests {
+            self.add_chest(game, level, id, &proto, pos);
+        }
         let started = std::time::Instant::now();
         match Script::new(&game.root, w, &map_dir) {
             Ok(script) => {
@@ -2602,19 +2728,20 @@ impl Drive {
             .map_or(Vec::new(), |v| v.children_named("Vehicle").flat_map(|x| std::iter::repeat_n(x.attr("PrototypeName").unwrap_or("").to_string(), x.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0))).collect());
         let kinds = chain.iter().find_map(|p| p.child("Vehicles")).map_or(0, |v| v.children_named("Vehicle").count());
         let fixed_split = kinds > 2 && kinds as f32 * 0.25 > rand.unit();
-        let mut wave: Vec<(String, Vec<(String, String)>, Vec3)> = Vec::new();
+        let mut wave: Vec<(String, Vec<(String, String)>, Vec<String>, Vec3)> = Vec::new();
         for (n, proto) in fixed.iter().enumerate() {
             let at = if fixed_split && n + 1 > fixed.len() / 2 { last } else { first };
-            wave.push((proto.clone(), Vec::new(), at));
+            wave.push((proto.clone(), Vec::new(), Vec::new(), at));
         }
         if let (Some(gen), Some(catalog)) = (game.prototype_attr(&zone.team_proto, "VehiclesGenerator"), self.catalog.as_ref()) {
-            let made = catalog.generate(game, gen, rest, &mut rand);
+            let items = shared.borrow().world.items.clone();
+            let made = catalog.generate(game, &items, gen, rest, &mut rand);
             let split = made.len() > 2 && made.len() as f32 * 0.25 > rand.unit();
             let half = made.len() / 2;
-            for (k, (proto, parts)) in made.into_iter().enumerate() {
-                let defaults = generator::default_parts(game, &proto);
-                let refit: Vec<(String, String)> = parts.into_iter().filter(|(s, p)| defaults.get(s) != Some(p)).collect();
-                wave.push((proto, refit, if split && k > half { last } else { first }));
+            for (k, m) in made.into_iter().enumerate() {
+                let defaults = generator::default_parts(game, &m.proto);
+                let refit: Vec<(String, String)> = m.parts.into_iter().filter(|(s, p)| defaults.get(s) != Some(p)).collect();
+                wave.push((m.proto, refit, m.wares, if split && k > half { last } else { first }));
             }
         }
         shared.borrow_mut().rand = rand;
@@ -2624,7 +2751,7 @@ impl Drive {
         let mut taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
         let mut sh = shared.borrow_mut();
         let team_name = sh.world.get(team).map_or(String::new(), |e| e.name.clone());
-        for (n, (proto, refit, at)) in wave.into_iter().enumerate() {
+        for (n, (proto, refit, wares, at)) in wave.into_iter().enumerate() {
             let radius = game.prototype_f32(&proto, "IntersectionRadius").unwrap_or(3.0);
             let mut pos = self.valid_position(at, radius, &taken).unwrap_or(at);
             pos.y = level.terrain.height(pos.x, pos.z);
@@ -2634,6 +2761,10 @@ impl Drive {
             e.pos = pos;
             let id = sh.world.add(e);
             sh.world.created.push(id);
+            refit_basket(&mut sh.world, id, &refit);
+            for ware in wares {
+                sh.world.repo_add_items(id, &ware, 1);
+            }
             if !refit.is_empty() {
                 self.refits.insert(id, refit);
             }
@@ -2696,11 +2827,11 @@ impl Drive {
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
     /// у них есть место, они встают в мир — пока на тормозе, без водителя.
     fn spawn_scripted(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
-        let Some(script) = self.script.as_ref() else { return };
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let mut waiting = Vec::new();
         for id in std::mem::take(&mut self.spawn) {
             let (proto, pos, rot, belong, kind) = {
-                let sh = script.shared.borrow();
+                let sh = shared.borrow();
                 // Убранное до того, как встало в мир, не ставится.
                 let Some(e) = sh.world.get(id).filter(|e| e.alive) else { continue };
                 (e.prototype.clone(), e.pos, e.rot, e.belong, e.kind)
@@ -2709,11 +2840,16 @@ impl Drive {
                 waiting.push(id);
                 continue;
             }
+            // Ящик (в том числе с тем, что не влезло в машину) — подвижное тело.
+            if kind == Kind::Chest {
+                self.add_chest(game, level, id, &proto, pos);
+                continue;
+            }
             // Пустышка или узел с моделью (`DummyObject`, `SgNodeObject`) и ломаемый объект из
             // скрипта: модель встаёт в мир неподвижной и твёрдой.
             if kind != Kind::Vehicle(None) {
                 let (model, scale) = {
-                    let sh = script.shared.borrow();
+                    let sh = shared.borrow();
                     let e = sh.world.get(id);
                     (e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase)), e.map_or(1.0, |e| e.scale))
                 };
@@ -2733,7 +2869,7 @@ impl Drive {
                     self.others.push(unit);
                     self.entities.push(Some(id));
                     self.spawned_cars += 1;
-                    if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                    if let Some(e) = shared.borrow_mut().world.get_mut(id) {
                         e.kind = Kind::Vehicle(Some(self.others.len()));
                     }
                 }
@@ -2845,10 +2981,40 @@ impl Drive {
         self.wander(game, level);
         self.update_weather();
         lap(7, &mut self.prof);
-        for chest in &mut self.chests {
-            chest.life -= physics::STEP;
-            if chest.life <= 0.0 && chest.life + physics::STEP > 0.0 {
-                self.physics.remove_body(chest.body);
+        self.update_chests(level);
+    }
+
+    /// Ящики за шаг (`Chest::Update`): реестр узнаёт, где они; выпавший из машины, отживший своё,
+    /// исчезает, когда его не видно (клетка вне кадра), — как в оригинале, где ящик в кадре не
+    /// пропадает. Ящик, убранный из реестра (скриптом или опустевший), уходит из мира.
+    fn update_chests(&mut self, level: &Level) {
+        let shared = self.script.as_ref().map(|s| s.shared.clone());
+        for i in 0..self.chests.len() {
+            if self.chests[i].gone {
+                continue;
+            }
+            if let Some(life) = self.chests[i].life.as_mut() {
+                *life -= physics::STEP;
+            }
+            let at = self.physics.body_transform(self.chests[i].body).w_axis.truncate();
+            let expired = self.chests[i].life.is_some_and(|l| l < 0.0) && !self.cell_visible(level, at.x, at.z);
+            let entity = self.chests[i].entity;
+            let mut alive = true;
+            if let Some(shared) = &shared {
+                let mut sh = shared.borrow_mut();
+                if expired {
+                    sh.world.remove(entity);
+                }
+                match sh.world.get_mut(entity) {
+                    Some(e) if e.alive => e.pos = at,
+                    _ => alive = false,
+                }
+            } else if expired {
+                alive = false;
+            }
+            if !alive {
+                self.chests[i].gone = true;
+                self.physics.remove_body(self.chests[i].body);
             }
         }
     }
@@ -2955,7 +3121,7 @@ impl Drive {
             }
         }
         for chest in &mut self.chests {
-            if chest.life <= 0.0 {
+            if chest.gone {
                 if let Some(handle) = chest.handle.take() {
                     renderer.release_dynamic(handle);
                 }
@@ -2968,7 +3134,7 @@ impl Drive {
                 renderer.set_dynamic(handle, self.physics.body_transform(chest.body));
             }
         }
-        self.chests.retain(|c| c.life > 0.0);
+        self.chests.retain(|c| !c.gone);
         renderer.set_tracers(self.tracers.iter().map(|t| (t.0, t.1)));
         for turret in self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0) {
             renderer.set_placement(turret.gun.base, turret.gun.base_matrix(turret.world));
@@ -3009,12 +3175,11 @@ impl Drive {
 
     /// Рядом с игроком есть ящик (`Vehicle::IntersectWithWorld`): шар подбора машины
     /// (`TakingRadius` прототипа) задевает шар ящика (`IntersectionRadius` у `vanishingChest`).
-    /// Ящики сцены (тайники, квестовые) пока не заведены — считаются только выпавшие из машин.
     pub fn chests_nearby(&self, game: &Game) -> bool {
         let taking = game.prototype_f32(&self.player.prototype, "TakingRadius").unwrap_or(1.0);
         let chest = game.prototype_f32("vanishingChest", "IntersectionRadius").unwrap_or(0.0);
         let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
-        self.chests.iter().any(|c| self.physics.body_transform(c.body).w_axis.truncate().distance(at) <= taking + chest)
+        self.chests.iter().filter(|c| !c.gone).any(|c| self.physics.body_transform(c.body).w_axis.truncate().distance(at) <= taking + chest)
     }
 
     /// Орудия игрока, что стоят на машине.
@@ -3222,6 +3387,7 @@ impl Drive {
             e.pos = pos;
             let id = sh.world.add(e);
             sh.world.created.push(id);
+            refit_basket(&mut sh.world, id, &refit);
             if !refit.is_empty() {
                 self.refits.insert(id, refit);
             }
@@ -3231,9 +3397,9 @@ impl Drive {
     }
 
     /// Команда странника и её машины (`CreateNewObject` + `CaravanTeam::GenerateAndPlace`,
-    /// `VagabondTeam::GenerateAndPlace`). Караван: торговцы (каждому 1–3 случайного товара), потом
-    /// охрана. Бродяга: одна машина генератора и товар. Товаров пока нет (нет инвентаря), но
-    /// `rand()` на них тратится, как в оригинале; на случайный скин — тоже (скинов пока нет).
+    /// `VagabondTeam::GenerateAndPlace`). Караван: торговцы (каждому 1–3 случайного товара из
+    /// `WaresPrototypes` команды), потом охрана. Бродяга: одна машина генератора и товар. На
+    /// случайный скин `rand()` тратится, как в оригинале (скинов пока нет).
     #[allow(clippy::too_many_arguments)]
     fn spawn_wanderers(&mut self, game: &Game, level: &Level, manager: usize, proto: &str, kind: wanderers::Kind, at: glam::Vec2, belong: i32, parent: Option<i32>) -> Option<i32> {
         let shared = self.script.as_ref()?.shared.clone();
@@ -3253,25 +3419,26 @@ impl Drive {
         // Свободное место ищется среди шаров на высоте рельефа: точка выезда — тоже на ней.
         let start = Vec3::new(at.x, level.terrain.height(at.x, at.y), at.y);
         let mut taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
-        let wares = generator::tokens(game.prototype_attr(proto, "WaresPrototypes").unwrap_or(""), "(), ;\t").count();
+        let wares: Vec<String> = generator::tokens(game.prototype_attr(proto, "WaresPrototypes").unwrap_or(""), "(), ;\t").map(str::to_string).collect();
         let attr = |name: &str| game.prototype_attr(proto, name).map(str::trim).filter(|g| !g.is_empty()).map(str::to_string);
         let mut members = Vec::new();
         let mut guards = Vec::new();
-        let ware = |shared: &std::rc::Rc<std::cell::RefCell<Shared>>| {
+        let ware = |shared: &std::rc::Rc<std::cell::RefCell<Shared>>, vehicle: i32| {
             // `rand() % size` — какой товар, `rand() % 3 + 1` — сколько; при пустом списке оригинал
             // делит на ноль.
-            if wares > 0 {
+            if !wares.is_empty() {
                 let mut sh = shared.borrow_mut();
-                sh.rand.next();
-                sh.rand.next();
+                let which = sh.rand.next() as usize % wares.len();
+                let amount = (sh.rand.next() % 3 + 1) as i32;
+                sh.world.vehicle_add_items(vehicle, &wares[which], amount);
             }
         };
         match kind {
             wanderers::Kind::Caravan => {
                 if let Some(g) = attr("TradersVehiclesGeneratorName") {
                     let traders = self.generate_wanderers(game, level, &g, -1, start, &mut taken);
-                    for _ in &traders {
-                        ware(&shared);
+                    for &t in &traders {
+                        ware(&shared, t);
                     }
                     members.extend(traders);
                 }
@@ -3297,7 +3464,7 @@ impl Drive {
             }
         }
         if kind == wanderers::Kind::Vagabond && !members.is_empty() {
-            ware(&shared);
+            ware(&shared, members[0]);
         }
         let remove_when_empty = kind == wanderers::Kind::Vagabond && game.prototype_attr(proto, "RemoveWhenChildrenDead").is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
         self.wander_teams.insert(team, wanderers::Team { kind, manager, remove_when_empty, waiting: false, guard_team: None, guards, attacker: None });
@@ -3535,5 +3702,13 @@ impl Drive {
             }
         }
         self.wanderers = managers;
+    }
+}
+
+/// Генератор сменил машине кузов — склад меняет поле (`_UpdateRepositoryOnChangeBasket`); пустой
+/// прототип — кузов снят.
+fn refit_basket(world: &mut world::World, id: i32, refit: &[(String, String)]) {
+    if let Some((_, basket)) = refit.iter().find(|(slot, _)| slot == "BASKET") {
+        world.set_basket(id, Some(basket.as_str()).filter(|b| !b.is_empty()));
     }
 }

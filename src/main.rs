@@ -14,6 +14,7 @@ mod physics;
 mod wheels;
 mod pilot;
 mod render;
+mod repository;
 mod roads;
 mod ai;
 mod combat;
@@ -402,9 +403,14 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
                 }
+                let cargo = drive.cargo();
+                if !cargo.is_empty() {
+                    println!("груз машин ({}): {}", cargo.len(), cargo.iter().take(8).map(|(n, c)| format!("{n}: {}", c.join(" "))).collect::<Vec<_>>().join("; "));
+                }
                 if drive.wave_count > 0 || !drive.chests.is_empty() {
-                    let guns: Vec<&str> = drive.chests.iter().flat_map(|c| c.guns.iter().map(|g| g.0.as_str())).collect();
-                    println!("взрывных волн: {}, ящиков: {} (орудия: {})", drive.wave_count, drive.chests.len(), guns.join(", "));
+                    let contents = drive.chest_contents();
+                    let full: Vec<String> = contents.iter().filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect();
+                    println!("взрывных волн: {}, ящиков: {} (не пустых {}: {})", drive.wave_count, contents.len(), full.len(), full.iter().take(12).cloned().collect::<Vec<_>>().join("; "));
                 }
                 if args.fire {
                     println!("выстрелов: {}, попаданий: {}", drive.shots, drive.hits);

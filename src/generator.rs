@@ -12,6 +12,7 @@
 use crate::combat::Rand;
 use crate::formats::xml;
 use crate::game::Game;
+use crate::repository::Catalog as Catalog2;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -78,10 +79,20 @@ struct Group {
     gun_slots: Vec<String>,
 }
 
-/// Описание генератора: из каких прототипов брать машины и сколько силы на них тратить.
+/// Описание генератора: из каких прототипов брать машины, сколько силы на них тратить и какие
+/// товары класть в кузов (`WaresPrototypes`).
 struct Description {
     vehicles: Vec<String>,
     part_of_schwarz: f32,
+    wares: Vec<String>,
+}
+
+/// Машина генератора: прототип, части по гнёздам, товары в кузове по порядку укладки.
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub proto: String,
+    pub parts: HashMap<String, String>,
+    pub wares: Vec<String>,
 }
 
 struct GeneratorProto {
@@ -97,6 +108,9 @@ struct GeneratorProto {
 pub struct Catalog {
     groups: HashMap<String, Group>,
     guns: HashMap<String, Vec<PartInfo>>,
+    /// Товары (`_InitializeWares`): единственный прототип каждого конечного типа под `GOODS`,
+    /// дешёвые первыми.
+    wares: Vec<PartInfo>,
 }
 
 /// Гнёзда прототипа машины по порядку обхода дерева.
@@ -202,7 +216,17 @@ impl Catalog {
         for r in resources.parent.keys().filter(|r| resources.kind_of(r, "GUN")) {
             guns.insert(r.clone(), infos(r));
         }
-        Catalog { groups, guns }
+        let mut wares: Vec<PartInfo> = Vec::new();
+        let mut leaves: Vec<&String> = resources.parent.keys().filter(|r| resources.kind_of(r, "GOODS") && !resources.parent.values().any(|p| p.as_ref() == Some(*r))).collect();
+        leaves.sort();
+        for leaf in leaves {
+            let exact: Vec<&&str> = names.iter().filter(|n| game.prototype_attr(n, "ResourceType").is_some_and(|r| r.trim().eq_ignore_ascii_case(leaf))).collect();
+            if let [only] = exact[..] {
+                wares.push(PartInfo { proto: only.to_string(), price: price(game, only), auto: true });
+            }
+        }
+        wares.sort_by(|a, b| a.price.total_cmp(&b.price));
+        Catalog { groups, guns, wares }
     }
 
     fn generator(game: &Game, name: &str) -> Option<GeneratorProto> {
@@ -219,6 +243,7 @@ impl Catalog {
             .map(|d| Description {
                 vehicles: d.attr("VehiclesPrototypes").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect(),
                 part_of_schwarz: d.attr_f32("PartOfSchwartz").unwrap_or(-1.0),
+                wares: tokens(d.attr("WaresPrototypes").unwrap_or(""), "(), ;\t").map(str::to_string).collect(),
             })
             .filter(|d| !d.vehicles.is_empty())
             .collect();
@@ -226,8 +251,8 @@ impl Catalog {
     }
 
     /// Машины генератора `name` на силу `rest` (`VehiclesGeneratorPrototypeInfo::Generate`):
-    /// прототип и части по гнёздам каждой.
-    pub fn generate(&self, game: &Game, name: &str, rest: f32, rand: &mut Rand) -> Vec<(String, HashMap<String, String>)> {
+    /// прототип, части по гнёздам и товары каждой.
+    pub fn generate(&self, game: &Game, items: &Catalog2, name: &str, rest: f32, rand: &mut Rand) -> Vec<Made> {
         let Some(g) = Self::generator(game, name) else { return Vec::new() };
         if g.descriptions.is_empty() {
             return Vec::new();
@@ -237,18 +262,19 @@ impl Catalog {
             Some((low, high)) => low + rand.next() % (high - low + 1),
         };
         let picks: Vec<Vec<usize>> = g.descriptions.iter().map(|d| (0..size).map(|_| rand.next() as usize % d.vehicles.len()).collect()).collect();
-        let mut best: Option<(f32, Vec<(String, HashMap<String, String>)>)> = None;
+        let mut best: Option<(f32, Vec<Made>)> = None;
         for (d, pick) in g.descriptions.iter().zip(picks) {
             let mut set = Vec::new();
             let mut sum = 0.0;
             for i in pick {
                 let proto = d.vehicles[i].clone();
                 let mut parts = default_parts(game, &proto);
+                let mut wares = Vec::new();
                 if d.part_of_schwarz > 0.0 && rest > 0.0 {
-                    self.tune(game, &g, &proto, &mut parts, rest * d.part_of_schwarz, rand);
+                    wares = self.tune(game, items, &g, d, &proto, &mut parts, rest * d.part_of_schwarz, rand);
                 }
                 sum += schwarz(game, &slots(game, &proto), &parts);
-                set.push((proto, parts));
+                set.push(Made { proto, parts, wares });
             }
             // Ближе к заданной силе; при равенстве остаётся прежний.
             if best.as_ref().is_none_or(|b| (b.0 - rest).abs() > (sum - rest).abs()) {
@@ -258,14 +284,16 @@ impl Catalog {
         best.map_or(Vec::new(), |b| b.1)
     }
 
-    /// Дооснастить машину на силу `desired` (`TuneVehicleBySchwarz`). Товары в кузов не кладутся —
-    /// инвентаря пока нет (в оригинале на них уходит доля `partOfSchwartzForWares`).
-    fn tune(&self, game: &Game, g: &GeneratorProto, proto: &str, parts: &mut HashMap<String, String>, desired: f32, rand: &mut Rand) {
+    /// Дооснастить машину на силу `desired` (`TuneVehicleBySchwarz`): кабина, кузов, орудия и товары
+    /// в кузов на долю `partOfSchwartzForWares` — случайные из товаров описания по карману, пока
+    /// влезают. Возвращает товары по порядку укладки.
+    #[allow(clippy::too_many_arguments)]
+    fn tune(&self, game: &Game, items: &Catalog2, g: &GeneratorProto, d: &Description, proto: &str, parts: &mut HashMap<String, String>, desired: f32, rand: &mut Rand) -> Vec<String> {
         let mut share = |k: f32| (rand.unit() * 0.4 + 0.8) * k;
-        let (cabin, basket, guns, _wares) = (share(g.cabin), share(g.basket), share(g.guns), share(g.wares));
+        let (cabin, basket, guns, wares) = (share(g.cabin), share(g.basket), share(g.guns), share(g.wares));
         let Some(group) = self.groups.get(&root(game, proto).to_ascii_lowercase()) else {
             eprintln!("генератор: нет группы для {proto}");
-            return;
+            return Vec::new();
         };
         if let Some(b) = best_by_money(&group.baskets, basket * desired) {
             parts.insert("BASKET".into(), b);
@@ -288,6 +316,27 @@ impl Catalog {
                 parts.insert(slot, gun);
             }
         }
+        // Товары: из общего списка — только названные в описании.
+        let Some(mut repo) = items.basket_repository(parts.get("BASKET").map(String::as_str), None) else { return Vec::new() };
+        let list: Vec<&PartInfo> = self.wares.iter().filter(|w| d.wares.iter().any(|n| n.eq_ignore_ascii_case(&w.proto))).collect();
+        let mut money = wares * desired;
+        let mut placed = Vec::new();
+        while money > 0.1 && !list.is_empty() {
+            // `_GetRandomPrototypeByMoney`: самый дешёвый товар в выборе всегда.
+            let mut count = 1;
+            while count < list.len() && money > list[count].price {
+                count += 1;
+            }
+            let ware = list[rand.next() as usize % count];
+            let size = items.size_of(&ware.proto);
+            if !repo.can_place(size, 1) || money <= ware.price {
+                break;
+            }
+            repo.add(i32::MAX, size, 0);
+            money -= ware.price;
+            placed.push(ware.proto.clone());
+        }
+        placed
     }
 }
 
@@ -433,18 +482,25 @@ mod tests {
         let catalog = Catalog::load(&game);
         let resources = Resources::load(&game.root);
         assert!(resources.kind_of("SMALL_GUN", "GUN"));
+        let items = Catalog2::load(&game);
         let mut rand = Rand::new(7);
+        let mut wares = 0;
         for rest in [3_000.0, 20_000.0, 80_000.0] {
-            let set = catalog.generate(&game, "FelixsGangSmallGenerator", rest, &mut rand);
-            let total: f32 = set.iter().map(|(p, parts)| schwarz(&game, &slots(&game, p), parts)).sum();
-            eprintln!("сила {rest}: {total} — {:?}", set.iter().map(|(p, parts)| (p, parts.values().collect::<Vec<_>>())).collect::<Vec<_>>());
+            let set = catalog.generate(&game, &items, "FelixsGangSmallGenerator", rest, &mut rand);
+            let total: f32 = set.iter().map(|m| schwarz(&game, &slots(&game, &m.proto), &m.parts)).sum();
+            eprintln!("сила {rest}: {total} — {:?}", set.iter().map(|m| (&m.proto, m.parts.values().collect::<Vec<_>>(), &m.wares)).collect::<Vec<_>>());
+            wares += set.iter().map(|m| m.wares.len()).sum::<usize>();
         }
-        let set = catalog.generate(&game, "FelixsGangSmallGenerator", 20_000.0, &mut rand);
+        assert!(wares > 0, "на 80 000 банда везёт товары");
+        let set = catalog.generate(&game, &items, "FelixsGangSmallGenerator", 20_000.0, &mut rand);
         assert!((1..=2).contains(&set.len()), "{}", set.len());
-        for (proto, parts) in &set {
-            let s = slots(&game, proto);
-            let armed = s.iter().any(|x| resources.kind_of(&x.resource, "GUN") && parts.contains_key(&x.id));
-            assert!(armed, "{proto}: {parts:?}");
+        for m in &set {
+            let s = slots(&game, &m.proto);
+            let armed = s.iter().any(|x| resources.kind_of(&x.resource, "GUN") && m.parts.contains_key(&x.id));
+            assert!(armed, "{}: {:?}", m.proto, m.parts);
         }
+        // Товары — только из описания и только конечные типы с единственным прототипом.
+        assert!(catalog.wares.iter().any(|w| w.proto.eq_ignore_ascii_case("potato")));
+        assert!(catalog.wares.windows(2).all(|w| w[0].price <= w[1].price));
     }
 }

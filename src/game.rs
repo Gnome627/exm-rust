@@ -323,6 +323,8 @@ pub struct DeathProps {
     /// Из убитой машины выпадает ящик; шанс каждого орудия попасть в него.
     pub drop_chests: bool,
     pub drop_gun_probability: f32,
+    /// Шанс каждого предмета кузова попасть в этот ящик (`ProbabilityToDropArticlesFromDeadVehicles`).
+    pub drop_article_probability: f32,
     /// Наибольший разброс пуль (половина угла конуса), радианы.
     pub max_grouping_angle: f32,
     /// Сколько секунд держать врага на прицеле, чтобы ракеты его захватили.
@@ -344,6 +346,7 @@ impl DeathProps {
             energy_wheel_chance: 2.0,
             drop_chests: true,
             drop_gun_probability: 0.65,
+            drop_article_probability: 0.8,
             max_grouping_angle: 2.5f32.to_radians(),
             lock_timeout: 1.5,
             info_area_radius: 70.0,
@@ -371,6 +374,7 @@ impl DeathProps {
             let number = |name: &str| attr(&doc, name).and_then(|v| v.trim().parse::<f32>().ok());
             d.drop_chests = attr(&doc, "VehiclesDropChests").map_or(d.drop_chests, |v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
             d.drop_gun_probability = number("ProbabilityToDropGunsFromDeadVehicles").unwrap_or(d.drop_gun_probability);
+            d.drop_article_probability = number("ProbabilityToDropArticlesFromDeadVehicles").unwrap_or(d.drop_article_probability);
             d.max_grouping_angle = number("MaxGroupingAngle").map_or(d.max_grouping_angle, |full| full.to_radians() * 0.5);
             d.lock_timeout = number("LockTimeout").unwrap_or(d.lock_timeout);
             d.info_area_radius = number("InfoAreaRadius").map_or(d.info_area_radius, f32::trunc);

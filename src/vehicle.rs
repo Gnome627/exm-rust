@@ -46,6 +46,8 @@ pub struct Part {
     pub mass: f32,
     /// Орудие, которое может выпасть из убитой машины (`VisibleInEncyclopedia`).
     pub droppable: bool,
+    /// Гнездо, в котором стоит часть (`m_vehicleParts`); у деталей — пусто.
+    pub slot: String,
 }
 
 /// Как орудие стреляет.
@@ -339,7 +341,7 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
 }
 
 fn detail(model: &str, local: Mat4, parent: usize) -> Part {
-    Part { model: model.to_ascii_lowercase(), prototype: String::new(), local, parent: Some(parent), role: Role::Detail, durability: 0.0, coeffs: [0.0; 4], mass: 0.0, droppable: false }
+    Part { model: model.to_ascii_lowercase(), prototype: String::new(), local, parent: Some(parent), role: Role::Detail, durability: 0.0, coeffs: [0.0; 4], mass: 0.0, droppable: false, slot: String::new() }
 }
 
 /// Поставить часть из описания `desc` и все вложенные в неё; возвращает модель этой части.
@@ -437,6 +439,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         coeffs,
         mass,
         droppable: kind.is_some() && flag(game.prototype_attr(proto, "VisibleInEncyclopedia")).unwrap_or(true),
+        slot: slot.to_string(),
     });
     let index = spec.parts.len() - 1;
 

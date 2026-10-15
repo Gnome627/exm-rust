@@ -6,8 +6,10 @@
 use crate::formats::xml;
 use crate::game::Game;
 use glam::{Quat, Vec3};
+use crate::repository::{Catalog, Repository};
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Чем объект является для движка.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -20,6 +22,8 @@ pub enum Kind {
     Location,
     /// Триггер карты: номер в `Story::triggers`.
     Trigger(usize),
+    /// Ящик (`Chest`): у него свой склад.
+    Chest,
     Other,
 }
 
@@ -48,6 +52,9 @@ pub struct Entity {
     pub destination: Option<(Vec3, Vec3, bool)>,
     /// Машина едет (`GetMoveStatus`).
     pub moving: bool,
+    /// Склад, в котором лежит предмет (`m_parentRepository`): владелец склада — машина или ящик.
+    /// Лежащий на складе предмет в мире не виден.
+    pub holder: Option<i32>,
 }
 
 impl Entity {
@@ -73,6 +80,7 @@ impl Entity {
             scale: 1.0,
             destination: None,
             moving: false,
+            holder: None,
         }
     }
 }
@@ -161,12 +169,21 @@ pub struct World {
     pub pass_cell: f32,
     /// Отношения группировок (`relationship.xml`): общая таблица с боем, её меняют и скрипты.
     pub relations: crate::game::SharedRelations,
+    /// Предметы и склады (`repository.rs`): размеры по типам ресурсов, кузова; склады машин и
+    /// ящиков по номеру владельца.
+    pub items: Rc<Catalog>,
+    pub repos: HashMap<i32, Repository>,
+    /// Квестовые предметы игрока (`Player::m_questItemPrototypeNames`).
+    pub quest_items: Vec<String>,
+    /// Машин, уничтоженных игроком на этой карте (статистика `VehiclesKilled<карта>`): от неё зависит,
+    /// выпадает ли груз из остова.
+    pub vehicles_killed: i32,
 }
 
 impl World {
     /// Реестр из `dynamicscene.xml` карты.
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
-        let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())), ..Default::default() };
+        let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())), items: Rc::new(Catalog::load(game)), ..Default::default() };
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
         let polyline = |name: &str| -> Option<Vec<glam::Vec2>> {
             game.prototype(name)
@@ -185,6 +202,13 @@ impl World {
         if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
             w.collect(game, &doc, None);
         }
+        // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
+        let chests: Vec<i32> = w.entities.iter().filter(|e| e.kind == Kind::Chest).map(|e| e.id).collect();
+        for chest in chests {
+            for child in w.entities[chest as usize].children.clone() {
+                w.repo_add_object(chest, child);
+            }
+        }
         w
     }
 
@@ -194,12 +218,7 @@ impl World {
             let class = game.prototype_attr(&prototype, "Class").unwrap_or("").to_string();
             let pos = obj.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
             let rot = obj.attr_floats("Rot").filter(|v| v.len() >= 4).map_or(Quat::IDENTITY, |v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
-            let kind = match class.as_str() {
-                "Player" => Kind::Player,
-                "Vehicle" => Kind::Vehicle(None),
-                c if c.contains("Location") => Kind::Location,
-                _ => Kind::Other,
-            };
+            let kind = kind_of_class(&class);
             let id = self.add(Entity {
                 id: 0,
                 name: obj.attr("Name").unwrap_or("").to_string(),
@@ -220,6 +239,7 @@ impl World {
                 scale: 1.0,
                 destination: None,
                 moving: false,
+                holder: None,
             });
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
@@ -231,6 +251,24 @@ impl World {
     pub fn add(&mut self, mut e: Entity) -> i32 {
         let id = self.entities.len() as i32;
         e.id = id;
+        // Предмет получает прочность прототипа; машина — склад своего кузова, ящик — свой склад.
+        if e.health.is_none() {
+            if let Some(d) = self.items.durability_of(&e.prototype) {
+                e.health = Some((d, d));
+            }
+        }
+        match e.kind {
+            Kind::Vehicle(_) => {
+                let basket = self.items.vehicle_basket(&e.prototype).map(str::to_string);
+                if let Some(repo) = self.items.basket_repository(basket.as_deref(), None) {
+                    self.repos.insert(id, repo);
+                }
+            }
+            Kind::Chest => {
+                self.repos.insert(id, Repository::plain(crate::repository::CHEST_SIZE));
+            }
+            _ => {}
+        }
         if !e.name.is_empty() {
             self.by_name.entry(e.name.to_ascii_lowercase()).or_insert(id);
         }
@@ -262,13 +300,196 @@ impl World {
     /// Класс прототипа и что он значит для движка.
     pub fn class_of(&self, prototype: &str) -> (String, Kind) {
         let class = self.classes.get(&prototype.to_ascii_lowercase()).cloned().unwrap_or_default();
-        let kind = match class.as_str() {
-            "Player" => Kind::Player,
-            "Vehicle" => Kind::Vehicle(None),
-            c if c.contains("Location") => Kind::Location,
-            _ => Kind::Other,
-        };
+        let kind = kind_of_class(&class);
         (class, kind)
+    }
+
+    /// Имя прототипа, как оно записано в данных (`GetPrototypeId` без учёта регистра).
+    pub fn prototype_name(&self, name: &str) -> Option<String> {
+        self.classes.contains_key(&name.to_ascii_lowercase()).then(|| name.to_string())
+    }
+
+    /// Новый объект прототипа без места (`CreateNewObject` для предметов).
+    pub fn create(&mut self, prototype: &str) -> i32 {
+        let (class, kind) = self.class_of(prototype);
+        self.add(Entity::new(String::new(), prototype.to_string(), class, kind, -1, None))
+    }
+
+    /// Убрать объект из мира вместе с детьми (`Obj::Remove`); предмет уходит и со склада.
+    pub fn remove(&mut self, id: i32) {
+        let Some(e) = self.get_mut(id) else { return };
+        if !e.alive {
+            return;
+        }
+        e.alive = false;
+        let (holder, children) = (e.holder.take(), e.children.clone());
+        if let Some(h) = holder {
+            if let Some(r) = self.repos.get_mut(&h) {
+                r.give_up(id);
+            }
+        }
+        for c in children {
+            self.remove(c);
+        }
+        if let Some(r) = self.repos.remove(&id) {
+            for it in r.items {
+                self.remove(it.obj);
+            }
+        }
+    }
+
+    /// Положить объект на склад владельца (`GeomRepository::AddThing` с объектом).
+    pub fn repo_add_object(&mut self, owner: i32, obj: i32) -> bool {
+        let Some(proto) = self.get(obj).filter(|e| e.alive).map(|e| e.prototype.clone()) else { return false };
+        let size = self.items.size_of(&proto);
+        let Some(repo) = self.repos.get_mut(&owner) else { return false };
+        if !repo.add(obj, size, 0) {
+            return false;
+        }
+        if let Some(old) = self.get(obj).and_then(|e| e.holder).filter(|&h| h != owner) {
+            if let Some(r) = self.repos.get_mut(&old) {
+                r.give_up(obj);
+            }
+        }
+        if let Some(e) = self.get_mut(obj) {
+            e.holder = Some(owner);
+        }
+        // Ящик держит свои предметы и детьми (`Chest::AddChild`).
+        if self.get(owner).is_some_and(|e| e.kind == Kind::Chest) && self.get(obj).and_then(|e| e.parent) != Some(owner) {
+            self.adopt(owner, obj);
+        }
+        true
+    }
+
+    /// Вынуть предмет со склада: он остаётся объектом без склада (`GiveUpThingByObjId`).
+    pub fn repo_take(&mut self, owner: i32, obj: i32) -> bool {
+        let taken = self.repos.get_mut(&owner).is_some_and(|r| r.give_up(obj));
+        if taken {
+            if let Some(e) = self.get_mut(obj) {
+                e.holder = None;
+            }
+            if let Some(p) = self.get(obj).and_then(|e| e.parent).filter(|&p| p == owner) {
+                self.entities[p as usize].children.retain(|&c| c != obj);
+                self.entities[obj as usize].parent = None;
+            }
+        }
+        taken
+    }
+
+    /// Сколько на складе предметов прототипа (`GetAmountByPrototypeId`).
+    pub fn repo_amount(&self, owner: i32, prototype: &str) -> i32 {
+        self.repos.get(&owner).map_or(0, |r| r.items.iter().filter(|it| self.get(it.obj).is_some_and(|e| e.prototype.eq_ignore_ascii_case(prototype))).count() as i32)
+    }
+
+    /// Поместятся ли `count` предметов прототипа (`CanPlaceItems`); неизвестный прототип — нет.
+    pub fn repo_can_place(&self, owner: i32, prototype: &str, count: i32) -> bool {
+        if !self.classes.contains_key(&prototype.to_ascii_lowercase()) {
+            return false;
+        }
+        let size = self.items.size_of(prototype);
+        self.repos.get(&owner).is_some_and(|r| r.can_place(size, count))
+    }
+
+    /// Положить `count` новых предметов прототипа (`GeomRepository::AddItems`): все или ни одного.
+    pub fn repo_add_items(&mut self, owner: i32, prototype: &str, count: i32) -> bool {
+        if !self.repo_can_place(owner, prototype, count) {
+            return false;
+        }
+        for _ in 0..count {
+            let obj = self.create(prototype);
+            if !self.repo_add_object(owner, obj) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Убрать `count` предметов прототипа (`RemoveItems`): только если их столько есть. В оригинале
+    /// вынутые объекты остаются в мире ничьими — здесь они убираются.
+    pub fn repo_remove_items(&mut self, owner: i32, prototype: &str, count: i32) -> bool {
+        if self.repo_amount(owner, prototype) < count {
+            return false;
+        }
+        let objs: Vec<i32> = self.repos[&owner].items.iter().map(|it| it.obj).filter(|&o| self.get(o).is_some_and(|e| e.prototype.eq_ignore_ascii_case(prototype))).take(count.max(0) as usize).collect();
+        for o in objs {
+            self.repo_take(owner, o);
+            self.remove(o);
+        }
+        true
+    }
+
+    /// Масса предметов на складе (`GeomRepository::GetMass`): товары физики не имеют, части машин — да.
+    pub fn repo_mass(&self, owner: i32) -> f32 {
+        self.repos.get(&owner).map_or(0.0, |r| r.items.iter().filter_map(|it| self.get(it.obj)).map(|e| self.items.mass_of(&e.prototype)).sum())
+    }
+
+    /// Машине — новый кузов (`_UpdateRepositoryOnChangeBasket`): склад меняет поле; без кузова
+    /// склада нет, а его предметы уходят на землю.
+    pub fn set_basket(&mut self, vehicle: i32, basket: Option<&str>) {
+        let old = self.repos.remove(&vehicle);
+        match self.items.basket_repository(basket, old.clone()) {
+            Some(repo) => {
+                self.repos.insert(vehicle, repo);
+            }
+            None => {
+                if let Some(old) = old {
+                    let objs: Vec<i32> = old.items.iter().map(|it| it.obj).collect();
+                    self.to_ground(vehicle, objs);
+                }
+            }
+        }
+    }
+
+    /// Положить предметы в машину (`Vehicle::AddItemsToRepository`): в кузов, а если не влезли —
+    /// на землю рядом, в новый ящик.
+    pub fn vehicle_add_items(&mut self, vehicle: i32, prototype: &str, count: i32) -> bool {
+        if self.repo_add_items(vehicle, prototype, count) {
+            return true;
+        }
+        let mut ground = Repository::plain(self.items.ground_size);
+        let size = self.items.size_of(prototype);
+        if !self.classes.contains_key(&prototype.to_ascii_lowercase()) || !ground.can_place(size, count) {
+            return false;
+        }
+        let objs: Vec<i32> = (0..count).map(|_| self.create(prototype)).collect();
+        for &o in &objs {
+            ground.add(o, size, 0);
+        }
+        self.to_ground(vehicle, objs);
+        true
+    }
+
+    /// Положить объект в машину (`Vehicle::AddObjectToRepository`): в кузов или на землю рядом.
+    pub fn vehicle_add_object(&mut self, vehicle: i32, obj: i32) -> bool {
+        if self.repo_add_object(vehicle, obj) {
+            return true;
+        }
+        let size = self.get(obj).map_or((0, 0), |e| self.items.size_of(&e.prototype));
+        if !Repository::plain(self.items.ground_size).can_place(size, 1) {
+            return false;
+        }
+        self.to_ground(vehicle, vec![obj]);
+        true
+    }
+
+    /// Предметы — на «землю» у машины (`FlushInReferenceChests`): новый ящик `someChest` на месте
+    /// машины забирает их всех (`FillFromGroundRepository`).
+    fn to_ground(&mut self, vehicle: i32, objs: Vec<i32>) {
+        if objs.is_empty() {
+            return;
+        }
+        let pos = self.get(vehicle).map_or(Vec3::ZERO, |e| e.pos);
+        let chest = self.create(GROUND_CHEST);
+        if let Some(e) = self.get_mut(chest) {
+            e.pos = pos;
+        }
+        for o in objs {
+            if let Some(h) = self.get(o).and_then(|e| e.holder) {
+                self.repo_take(h, o);
+            }
+            self.repo_add_object(chest, o);
+        }
+        self.created.push(chest);
     }
 
     /// Сделать `child` ребёнком `parent` (`AddChild`).
@@ -292,6 +513,7 @@ impl World {
         }
     }
 
+    /// Номер прототипа по имени (`GetPrototypeId`); неизвестный заводится.
     pub fn prototype_id(&mut self, name: &str) -> i32 {
         match self.prototypes.iter().position(|p| p.eq_ignore_ascii_case(name)) {
             Some(i) => i as i32,
@@ -300,5 +522,19 @@ impl World {
                 self.prototypes.len() as i32 - 1
             }
         }
+    }
+}
+
+/// Ящик, который ставится на землю для того, что не влезло в машину.
+pub const GROUND_CHEST: &str = "someChest";
+
+/// Что класс объекта значит для движка.
+fn kind_of_class(class: &str) -> Kind {
+    match class {
+        "Player" => Kind::Player,
+        "Vehicle" => Kind::Vehicle(None),
+        "Chest" => Kind::Chest,
+        c if c.contains("Location") => Kind::Location,
+        _ => Kind::Other,
     }
 }
