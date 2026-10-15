@@ -313,6 +313,12 @@ pub struct Inventory {
     counter: Option<Grid>,
     counter_owner: Option<i32>,
     badge_tex: [Option<PathBuf>; 2],
+    /// Мастерская города (для цен частей машины в окне сведений).
+    workshop_building: Option<i32>,
+    /// Окно сведений (`ItemInfoWnd`): предмет под курсором, его строки, высота курсора.
+    hover: Option<i32>,
+    info: Vec<super::iteminfo::Row>,
+    cursor_h: f32,
 }
 
 /// Размер значка на предмете прилавка (`GeomSlot::AuxInfo::m_icoSz`).
@@ -413,7 +419,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: false, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: false, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game) })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -529,6 +535,7 @@ impl Inventory {
         let Some(town) = drive.towns.get(t) else { return };
         self.town = Some(t);
         self.shop_building = town.shop;
+        self.workshop_building = town.workshop;
         self.vehicle = drive.player_entity();
         self.held = None;
         self.attach_panel(ui);
@@ -704,6 +711,7 @@ impl Inventory {
     /// `UpdateCellBunchWhileNoDrag`).
     fn update_bunches(&mut self, ui: &Ui, drive: &Drive) {
         self.update_mark(ui, drive);
+        self.hover = None;
         let (x, y) = self.mouse;
         let under = self.grid_at(ui, x, y).map(|(o, _, _)| o);
         let held = self.held.clone().filter(|h| h.started);
@@ -743,10 +751,34 @@ impl Inventory {
                     let cell = g.to_cell(x - screen.x, y - screen.y);
                     if let Some(it) = g.item_at(cell) {
                         g.bunch = Some((Bounds::new(it.origin.0, it.origin.1, it.size.0, it.size.1), Bunch::Selected));
+                        // `ShowInfo`: сведения о предмете под курсором, пока ничего не взято в руку
+                        // (`StartDrag` их убирает).
+                        if self.held.is_none() {
+                            self.hover = Some(it.obj);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// Окно сведений о предмете под курсором (`RepositoryWnd::ShowInfo`, `ItemInfoWnd::Update`) —
+    /// каждый кадр, как `UpdateCellBunchWhileNoDrag` из `OnUpdateWhileNoDrag`: после покупки или
+    /// продажи под курсором уже другой предмет или ничего.
+    pub fn update_info(&mut self, ui: &Ui, drive: &Drive, game: &Game) {
+        self.info.clear();
+        if !self.open {
+            self.hover = None;
+            return;
+        }
+        self.update_bunches(ui, drive);
+        let Some(obj) = self.hover else { return };
+        let Some(script) = drive.script.as_ref() else { return };
+        let sh = script.shared.borrow();
+        let (vehicle_proto, parts) = drive.player_parts();
+        let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+        let ctx = super::iteminfo::Context { town: self.town.map(|_| (self.shop_building, self.workshop_building)), vehicle: self.vehicle, vehicle_proto: &vehicle_proto, parts: &parts, money };
+        self.info = super::iteminfo::rows(ui, game, &sh.world, &ctx, obj);
     }
 
     /// Строка магазина с прототипом предмета под мышью или в руке (`OnDistantMouseIn`).
@@ -1133,6 +1165,9 @@ impl Inventory {
         }
         if id != self.panel {
             return;
+        }
+        if self.held.is_none() {
+            super::iteminfo::paint(ui, &self.info, self.mouse, self.cursor_h, out);
         }
         let Some(h) = self.held.as_ref().filter(|h| h.started) else { return };
         let cell = self.grids().find(|(o, _)| *o == h.from).map_or(CELL, |(_, g)| g.cell);

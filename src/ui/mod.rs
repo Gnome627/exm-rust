@@ -10,6 +10,7 @@
 
 pub mod hud;
 pub mod inventory;
+pub mod iteminfo;
 pub mod msgbox;
 pub mod shop;
 pub mod text;
@@ -299,6 +300,8 @@ pub struct Ui {
     /// Полные имена объектов карты (`object_names.xml`) и прототипов (`model_names.xml`).
     pub object_names: HashMap<String, String>,
     pub model_names: HashMap<String, String>,
+    /// Форма имени прототипа (`locForm` в `model_names.xml`): какую форму аффикса ставить перед ним.
+    pub model_forms: HashMap<String, u32>,
     /// Клавиши импульсов режима игры (`GetKeysForImpulse`) — для `%m` в строках.
     pub impulse_keys: HashMap<String, Vec<Vec<String>>>,
     /// Размеры текстур (для полос с повтором).
@@ -344,7 +347,7 @@ impl Ui {
             hide_anim: None,
             progress: None,
         };
-        let mut ui = Ui { wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
+        let mut ui = Ui { wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
         ui.load_frames(game);
         ui
     }
@@ -730,7 +733,7 @@ impl Ui {
     /// достаточно левой и верхней полосы и левого верхнего угла — остальные рисуются ими же
     /// зеркально. Углы — только у панели больше угла; без углов полосы идут во всю длину.
     #[allow(clippy::too_many_arguments)]
-    fn paint_pane(&self, name: &str, flags: i32, rect: &Rect, clr: u32, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+    pub(super) fn paint_pane(&self, name: &str, flags: i32, rect: &Rect, clr: u32, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         let Some(pane) = self.panes.get(name).or_else(|| self.panes.get("defaultWnd")) else { return };
         let frame = pane.frame[0].and_then(|f| self.frames.get(f));
         let mut corner = frame.map_or(0.0, |f| f.corner);
@@ -890,6 +893,12 @@ impl Ui {
 fn load_names(path: &std::path::Path, tag: &str, key: &str, value: &str) -> HashMap<String, String> {
     let Ok(doc) = xml::load(path) else { return HashMap::new() };
     doc.children_named(tag).filter_map(|e| Some((e.attr(key)?.to_ascii_lowercase(), e.attr(value)?.to_string()))).collect()
+}
+
+/// Формы имён прототипов (`CServer::LoadModelNamesFromXML`: `locForm`, отрицательная — 0).
+fn load_forms(path: &std::path::Path) -> HashMap<String, u32> {
+    let Ok(doc) = xml::load(path) else { return HashMap::new() };
+    doc.children_named("Item").filter_map(|e| Some((e.attr("id")?.to_ascii_lowercase(), e.attr("locForm").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).max(0) as u32))).collect()
 }
 
 /// Строки интерфейса: файлы из `UiStrings.xml` (`pathToUiStrings`) и `strings.xml` карты.

@@ -1174,6 +1174,7 @@ impl Hud {
     pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
         if let Some(inv) = self.inventory.as_mut() {
             inv.refresh(&mut self.ui, drive, game);
+            inv.update_info(&self.ui, drive, game);
         }
         // В городе и в катсцене въезда/выезда главного окна нет (`ShowWindow(155, false)`).
         let town_mode = drive.in_town.is_some() || drive.riding();

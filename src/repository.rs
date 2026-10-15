@@ -380,7 +380,8 @@ const ITEMS: &[&str] = &["Ware", "Gadget", "QuestItem"];
 /// идёт в массу склада.
 const PHYSICAL: &[&str] = &[
     "BulletLauncher", "RocketLauncher", "RocketVolleyLauncher", "PlasmaBunchLauncher", "ThunderboltLauncher", "Mortar",
-    "MortarVolleyLauncher", "CompoundGun", "Cabin", "Basket", "Chassis", "Wheel", "VehiclePart",
+    "MortarVolleyLauncher", "MinePusher", "TurboAccelerationPusher", "LocationPusher", "CompoundGun", "Cabin", "Basket", "Chassis",
+    "Wheel", "VehiclePart",
 ];
 
 impl Catalog {
@@ -491,6 +492,28 @@ impl Catalog {
             return Bounds::new(0, 0, 0, 0);
         };
         Bounds::new(x - 1, y - 1, w + 2, h + 2)
+    }
+
+    /// Вместимость кузова в клетках (`BasketPrototypeInfo::GetRepositoryCapacity`): поле кузова
+    /// посередине сетки наибольшего размера за вычетом того, что на него заходят места орудий с
+    /// рамкой (перекрытия мест вычитаются дважды, как в оригинале); больше сетки — 0.
+    pub fn basket_capacity(&self, basket: &str) -> i32 {
+        let Some(b) = self.basket(basket) else { return 0 };
+        let (x, y) = b.size;
+        if x > self.max_size.0 || y > self.max_size.1 {
+            return 0;
+        }
+        let field = Bounds::new((self.max_size.0 - x) / 2, (self.max_size.1 - y) / 2, x, y);
+        let mut capacity = x * y;
+        for slot in b.slots.keys() {
+            let s = self.slot_bounds(b, slot);
+            let w = (field.x0 + field.w).min(s.x0 + s.w) - field.x0.max(s.x0);
+            let h = (field.y0 + field.h).min(s.y0 + s.h) - field.y0.max(s.y0);
+            if w > 0 && h > 0 {
+                capacity -= w * h;
+            }
+        }
+        capacity
     }
 
     /// Склад машины с этим кузовом (`Vehicle::_UpdateRepositoryOnChangeBasket`): поле кузова и

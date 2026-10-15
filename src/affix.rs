@@ -27,7 +27,7 @@ pub const DURABILITY: u8 = 19;
 pub const MAX_DURABILITY: u8 = 20;
 pub const PRICE: u8 = 21;
 const MAX_TORQUE: u8 = 22;
-const MAX_SPEED: u8 = 23;
+pub const MAX_SPEED: u8 = 23;
 const FUEL_CONSUMPTION: u8 = 24;
 const CONTROL: u8 = 25;
 const HEALTH: u8 = 26;
@@ -36,14 +36,15 @@ pub const DAMAGE: u8 = 28;
 pub const FIRING_RATE: u8 = 29;
 pub const FIRING_RANGE: u8 = 30;
 pub const ACCURACY: u8 = 31;
-const CHARGE_SIZE: u8 = 34;
+pub const CHARGE_SIZE: u8 = 34;
 pub const RECHARGING_TIME: u8 = 35;
 const SHELLS_IN_POOL: u8 = 36;
 const FUEL: u8 = 9;
 const MAX_FUEL: u8 = 10;
 
-/// Классы орудий (`Gun` и потомки). `CompoundGun` — составная часть, а не `Gun`.
-pub const GUN_CLASSES: &[&str] = &["BulletLauncher", "RocketLauncher", "RocketVolleyLauncher", "PlasmaBunchLauncher", "ThunderboltLauncher", "Mortar", "MortarVolleyLauncher"];
+/// Классы орудий (`Gun` и потомки, в том числе минный трал, ускоритель и «толкатели» локаций —
+/// дым и масло). `CompoundGun` — составная часть, а не `Gun`.
+pub const GUN_CLASSES: &[&str] = &["BulletLauncher", "RocketLauncher", "RocketVolleyLauncher", "PlasmaBunchLauncher", "ThunderboltLauncher", "Mortar", "MortarVolleyLauncher", "MinePusher", "TurboAccelerationPusher", "LocationPusher"];
 /// Классы частей машины (`VehiclePart` и потомки).
 const PART_CLASSES: &[&str] = &["CompoundGun", "Cabin", "Basket", "Chassis", "Wheel", "VehiclePart"];
 

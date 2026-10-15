@@ -23,20 +23,23 @@ pub struct Resources {
     parent: HashMap<String, Option<String>>,
     /// Номер типа (`Resource::m_id`): порядок обхода файла, родитель раньше детей.
     ids: HashMap<String, i32>,
+    /// Имя типа, как в файле (`GetResourceName`): по нему ищутся строки интерфейса.
+    names: HashMap<String, String>,
 }
 
 impl Resources {
     pub fn load(root: &Path) -> Self {
         fn walk(el: &xml::Element, parent: Option<&str>, r: &mut Resources) {
             for t in el.children_named("Type") {
-                let Some(name) = t.attr("Name") else { continue };
-                let name = name.to_ascii_lowercase();
+                let Some(original) = t.attr("Name") else { continue };
+                let name = original.to_ascii_lowercase();
                 // Повтор имени оригинал отбрасывает целиком, с детьми (`_ReadResourceFromXml`).
                 if r.parent.contains_key(&name) {
                     continue;
                 }
                 r.parent.insert(name.clone(), parent.map(str::to_string));
                 r.ids.insert(name.clone(), r.ids.len() as i32);
+                r.names.insert(name.clone(), original.to_string());
                 walk(t, Some(&name), r);
             }
         }
@@ -50,6 +53,11 @@ impl Resources {
     /// Номер типа (`GetResourceId`); неизвестный — −1.
     pub fn id(&self, name: &str) -> i32 {
         self.ids.get(&name.to_ascii_lowercase()).copied().unwrap_or(-1)
+    }
+
+    /// Имя типа, как в файле (`GetResourceName`); неизвестный — пустое.
+    pub fn name(&self, name: &str) -> &str {
+        self.names.get(&name.to_ascii_lowercase()).map_or("", String::as_str)
     }
 
     /// `a` — это `b` или его потомок (`bResourceIsKindOf`).
