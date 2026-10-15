@@ -2461,6 +2461,7 @@ impl Drive {
                 }
                 if n == 0 && !pending {
                     store_parts(unit, &mut sh.world, id);
+                    sh.world.fuel.insert(id, (unit.car.fuel, unit.car.max_fuel()));
                 }
             }
             for (t, id) in self.turret_ids.iter().enumerate() {
@@ -2541,6 +2542,18 @@ impl Drive {
                     if let Some(body) = self.unit_by_link(n).map(|u| u.car.body()) {
                         let at = pos.unwrap_or(self.physics.body_transform(body).w_axis.truncate());
                         self.physics.place_car(body, at, rot);
+                    }
+                }
+                // Здоровье машины от скрипта (`Vehicle::SetHealth`): не больше наибольшего.
+                Command::SetHealth(id, h) => {
+                    let n = self.entities.iter().position(|e| *e == Some(id));
+                    let unit = match n {
+                        Some(0) => Some(&mut self.player),
+                        Some(n) => self.others.get_mut(n - 1),
+                        None => None,
+                    };
+                    if let Some(u) = unit.filter(|u| !u.dead) {
+                        u.health = h.clamp(0.0, u.max_health);
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
@@ -3524,7 +3537,7 @@ impl Drive {
         apply_part_props(game, &mut spec, w, &parts);
         let place = self.physics.car_transform(&self.player.car);
         let (_, rot, pos) = place.to_scale_rotation_translation();
-        let fuel = self.player.car.fuel;
+        let fuel = w.fuel.get(&v).map_or(self.player.car.fuel, |f| f.0);
         let health = w.get(v).and_then(|e| e.health);
         self.physics.remove_car(&self.player.car);
         for piece in self.player.parts.iter().chain(&self.player.wheels) {

@@ -9,7 +9,7 @@ use crate::game::Game;
 use crate::generator::{self, Slot};
 use crate::shop::{self, Refusal};
 use crate::world::World;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Гнёзда кабины и кузова, которые меняются только в мастерской (`VehiclePartWnd::CanChangeItem`).
 pub fn is_main_part(slot: &str) -> bool {
@@ -316,6 +316,557 @@ pub fn max_repair(game: &Game, world: &mut World, building: i32, vehicle: i32) {
     }
 }
 
+/// Сколько не хватает топлива (`GarageWnd::GetUnitsToRefuel`).
+pub fn units_to_refuel(world: &World, vehicle: i32) -> i32 {
+    missing(world.fuel.get(&vehicle).copied())
+}
+
+/// Сколько топлива можно купить и почём (`GetPossibleRefuel`): единица — 1 (`help::GetFuelPriceForOneUnit`).
+pub fn possible_refuel(world: &World, vehicle: i32) -> (i32, i32) {
+    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+    let per_unit = 1;
+    let mut units = units_to_refuel(world, vehicle);
+    let mut price = 0;
+    if units != 0 {
+        price = per_unit * units;
+        if money < price {
+            units = money / per_unit;
+            price = per_unit * units;
+        }
+    }
+    finish_price(money, units, price)
+}
+
+/// Без денег — ничего, а ненулевое — хотя бы за 1 (общий хвост `GetPossible*`).
+fn finish_price(money: i32, units: i32, price: i32) -> (i32, i32) {
+    if money == 0 {
+        (0, 0)
+    } else if units != 0 && price == 0 {
+        (units, 1)
+    } else {
+        (units, price)
+    }
+}
+
+/// Заправить всё, на что хватит денег (`MaxRefuel`).
+pub fn max_refuel(world: &mut World, vehicle: i32) {
+    let (units, price) = possible_refuel(world, vehicle);
+    if units == 0 {
+        return;
+    }
+    if let Some(f) = world.fuel.get_mut(&vehicle) {
+        f.0 += units as f32;
+    }
+    world.parts_changed.insert(vehicle);
+    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
+        p.money -= price as i64;
+    }
+}
+
+/// Орудие машины, которое можно перезарядить (`CanGunBeReloaded`): с перезарядкой и ограниченным
+/// запасом. Обойма и запас: размер и сколько сейчас.
+fn gun_ammo(game: &Game, world: &World, obj: i32) -> Option<(i32, i32, i32, i32)> {
+    let e = world.get(obj)?;
+    if !crate::affix::GUN_CLASSES.contains(&e.class.as_str()) {
+        return None;
+    }
+    let flag = |k: &str| !matches!(game.prototype_attr(&e.prototype, k).map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("false" | "0"));
+    if !flag("WithCharging") || !flag("WithShellsPoolLimit") {
+        return None;
+    }
+    let charge = crate::affix::get(world, obj, crate::affix::CHARGE_SIZE) as i32;
+    let pool = game.prototype_f32(&e.prototype, "ShellsPoolSize").unwrap_or(0.0).max(0.0) as i32;
+    let (in_pool, in_charge) = world.props.get(&obj).and_then(|p| p.shells).map_or((pool, charge), |(p, c)| (p as i32, c as i32));
+    Some((charge, in_charge, pool, in_pool))
+}
+
+/// Сколько снарядов не хватает всем орудиям (`GetUnitsToRecharge`).
+pub fn units_to_recharge(game: &Game, world: &World, vehicle: i32) -> i32 {
+    world.parts_of(vehicle).values().filter_map(|&o| gun_ammo(game, world, o)).map(|(c, ic, p, ip)| p + c - ip - ic).sum()
+}
+
+/// Цена снаряда орудия (`GetShellPrice`: цена прототипа снаряда).
+fn shell_price(game: &Game, world: &World, obj: i32) -> i32 {
+    let Some(e) = world.get(obj) else { return 0 };
+    let Some(shell) = game.prototype_attr(&e.prototype, "BulletPrototype") else { return 0 };
+    generator::price(game, shell).max(0.0) as i32
+}
+
+/// Сколько снарядов можно купить и почём (`GetPossibleRecharge`): орудие за орудием; на каком
+/// деньги кончились — за него берётся цена всего набранного (причуда оригинала).
+pub fn possible_recharge(game: &Game, world: &World, vehicle: i32) -> (i32, i32) {
+    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+    let (mut units, mut price) = (0, 0);
+    for (_, &o) in &world.parts_of(vehicle) {
+        let Some((c, ic, p, ip)) = gun_ammo(game, world, o) else { continue };
+        let needed = c - ic + p - ip;
+        if needed == 0 {
+            continue;
+        }
+        let each = shell_price(game, world, o);
+        if each <= 0 {
+            units += needed;
+            continue;
+        }
+        let left = money - price;
+        if left < needed * each {
+            units += left / each;
+            price += each * units;
+            break;
+        }
+        units += needed;
+        price += needed * each;
+    }
+    finish_price(money, units, price)
+}
+
+/// Перезарядить `units` снарядов (`GarageWnd::Recharge`): сначала обойма, потом запас, орудие за
+/// орудием.
+pub fn recharge(game: &Game, world: &mut World, vehicle: i32, units: i32) {
+    let mut left = units;
+    for (_, o) in world.parts_of(vehicle) {
+        if left <= 0 {
+            break;
+        }
+        let Some((c, ic, p, ip)) = gun_ammo(game, world, o) else { continue };
+        let into_charge = (c - ic).min(left).max(0);
+        left -= into_charge;
+        let into_pool = (p - ip).min(left).max(0);
+        left -= into_pool;
+        let (ip, ic) = (ip + into_pool, ic + into_charge);
+        world.props.entry(o).or_default().shells = if ip == p && ic == c { None } else { Some((ip as u32, ic as u32)) };
+    }
+    world.parts_changed.insert(vehicle);
+}
+
+/// Перезарядить всё, на что хватит денег (`MaxRecharge`).
+pub fn max_recharge(game: &Game, world: &mut World, vehicle: i32) {
+    let (units, price) = possible_recharge(game, world, vehicle);
+    if units == 0 {
+        return;
+    }
+    recharge(game, world, vehicle, units);
+    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
+        p.money -= price as i64;
+    }
+}
+
+/// Цвет цены службы (`GarageWnd::GetValueColor` → `EnumColor2Color`): нечего — обычный (0), можно
+/// меньше половины — красный, меньше всего — жёлтый, всё — зелёный.
+pub fn value_color(possible: i32, needed: i32) -> u32 {
+    if needed == 0 {
+        return 0;
+    }
+    let percent = (possible as f32 / needed as f32 * 100.0) as i32;
+    if percent < 50 {
+        0xFFFF_0000
+    } else if percent < 100 {
+        0xFFFF_FF00
+    } else {
+        0xFF00_FF00
+    }
+}
+
+/// Характеристики машины для окна характеристик (`VehicleCharacteristicsWnd::UpdateCharacteristics`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub max_health: i32,
+    pub max_fuel: i32,
+    pub piercing: i32,
+    pub blast: i32,
+    pub energy: i32,
+    pub max_durability: i32,
+    pub basket_capacity: i32,
+    /// км/ч.
+    pub max_speed: i32,
+    pub torque: i32,
+    pub weight: i32,
+    pub control: i32,
+}
+
+/// Коэффициенты прочности части против видов урона (`DurCoeffsForDamageTypes`).
+fn dur_coeffs(game: &Game, proto: &str) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    if let Some(text) = game.prototype_attr(proto, "DurCoeffsForDamageTypes") {
+        for (c, t) in out.iter_mut().zip(text.split(|ch: char| "(), ;\t".contains(ch)).filter(|t| !t.is_empty())) {
+            *c = t.parse().unwrap_or(0.0);
+        }
+    }
+    out
+}
+
+/// Характеристики машины по реестру: здоровье (`MaxHealth` шасси), бак, стойкость и прочность кабины
+/// с кузовом (`GetFullDurabilityCoeffForDamageType`, `GetMaxFullDurability`), вместимость кузова,
+/// скорость, мощность и управление кабины, масса (части, груз, колёса — `Vehicle::GetMass`).
+pub fn vehicle_stats(game: &Game, world: &World, vehicle: i32) -> Stats {
+    use crate::affix::{CONTROL, MAX_DURABILITY, MAX_SPEED, MAX_TORQUE};
+    let Some(v) = world.get(vehicle) else { return Stats::default() };
+    let cabin = world.part_in(vehicle, "CABIN");
+    let basket = world.part_in(vehicle, "BASKET");
+    let mut s = Stats {
+        max_health: v.health.map_or(0.0, |h| h.1) as i32,
+        max_fuel: world.fuel.get(&vehicle).map_or_else(|| world.part_in(vehicle, "CHASSIS").and_then(|c| world.get(c)).and_then(|e| game.prototype_f32(&e.prototype, "MaxFuel")).unwrap_or(0.0), |f| f.1) as i32,
+        ..Default::default()
+    };
+    let mut coeffs = [0.0f32; 4];
+    let mut durability = 0.0;
+    for o in [cabin, basket].into_iter().flatten() {
+        let Some(e) = world.get(o) else { continue };
+        for (c, d) in coeffs.iter_mut().zip(dur_coeffs(game, &e.prototype)) {
+            *c += d;
+        }
+        durability += crate::affix::get(world, o, MAX_DURABILITY);
+    }
+    (s.piercing, s.blast, s.energy) = (coeffs[0] as i32, coeffs[1] as i32, coeffs[2] as i32);
+    s.max_durability = durability as i32;
+    s.basket_capacity = basket.and_then(|b| world.get(b)).map_or(0, |e| world.items.basket_capacity(&e.prototype));
+    if let Some(c) = cabin {
+        s.max_speed = (crate::affix::get(world, c, MAX_SPEED) * 3.6) as i32;
+        s.torque = crate::affix::get(world, c, MAX_TORQUE) as i32;
+        s.control = (crate::affix::get(world, c, CONTROL) as i32).clamp(0, 100);
+    }
+    let parts: f32 = world.parts_of(vehicle).values().filter_map(|&o| world.get(o)).map(|e| game.prototype_f32(&e.prototype, "Mass").unwrap_or(0.0)).sum();
+    let wheels: f32 = game
+        .prototype_chain(&v.prototype)
+        .iter()
+        .find_map(|p| p.child("Wheels"))
+        .map_or(0.0, |w| w.children_named("Wheel").filter_map(|w| w.attr("Prototype")).map(|p| game.prototype_f32(p, "Mass").unwrap_or(0.0)).sum());
+    s.weight = (parts + world.repo_mass(vehicle) + wheels) as i32;
+    s
+}
+
+/// Встанет ли часть машине (`help::IsVehiclePartCompatibleWithVehicle`): у машины есть гнездо, которое
+/// можно занять сейчас и чей тип ресурса — предок типа части.
+pub fn part_fits_vehicle(game: &Game, world: &World, obj: i32, vehicle: i32) -> bool {
+    let (Some(v), Some(e)) = (world.get(vehicle), world.get(obj)) else { return false };
+    let Some(res) = world.items.resource_of(&e.prototype) else { return false };
+    let slots = generator::slots(game, &v.prototype);
+    let protos = part_protos(world, vehicle);
+    slots.iter().any(|s| generator::can_attach(game, &slots, &protos, &s.id) && world.items.resources.kind_of(res, &s.resource))
+}
+
+/// Кабины или кузова на прилавке мастерской, которые встанут машине, в порядке склада
+/// (`help::GetCompatibleVehiclePartsFromWorkshop`).
+pub fn compatible_parts(game: &Game, world: &World, building: i32, vehicle: i32, resource: &str) -> Vec<i32> {
+    let Some(repo) = world.counter(building, crate::world::Counter::CabinsAndBaskets).and_then(|c| world.repos.get(&c)) else { return Vec::new() };
+    repo.items
+        .iter()
+        .map(|it| it.obj)
+        .filter(|&o| world.get(o).and_then(|e| world.items.resource_of(&e.prototype)).is_some_and(|r| world.items.resources.kind_of(r, resource)))
+        .filter(|&o| part_fits_vehicle(game, world, o, vehicle))
+        .collect()
+}
+
+/// Что продаётся в мастерской (`ZnayuKakProdatWnd::TradeType`): машина целиком пока не продаётся.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TradeKind {
+    Cabin,
+    Basket,
+}
+
+impl TradeKind {
+    pub fn slot(self) -> &'static str {
+        match self {
+            TradeKind::Cabin => "CABIN",
+            TradeKind::Basket => "BASKET",
+        }
+    }
+}
+
+/// Где предмет стоял в начале сделки (`ItemSaveInfo`): главная часть, часть под кабиной или
+/// кузовом (гнездо), предмет склада (клетка).
+#[derive(Clone, Debug, PartialEq)]
+enum Spot {
+    Main,
+    Cabin(String),
+    Basket(String),
+    Repo((i32, i32)),
+}
+
+/// Сделка мастерской (`ZnayuKakProdatWnd`): слева машина игрока, справа «машина мастерской» —
+/// копия прототипа машины игрока с одним шасси и купленной частью (`CreateHackedWorkshopVehicle`,
+/// `RemoveAllPartsFromVehicle`). Игрок переносит предметы между ними; цена — то, что мастерская
+/// продаёт из оставшегося на её машине на своих местах, минус то, что она покупает из оставшегося
+/// на машине игрока на своих местах (`CalcItemsCostByBelong`).
+pub struct Trade {
+    pub kind: TradeKind,
+    pub building: i32,
+    /// Прилавок кабин и кузовов и клетка, на которой лежала купленная часть.
+    pub counter: i32,
+    pub obj: i32,
+    origin: (i32, i32),
+    pub player: i32,
+    pub hacked: i32,
+    original_player: BTreeMap<i32, Spot>,
+    original_workshop: BTreeMap<i32, Spot>,
+}
+
+/// Гнездо-родитель гнезда (`GetPartDescriptionByName(…)->GetParent()`).
+fn parent_slot(game: &Game, world: &World, vehicle: i32, slot: &str) -> Option<String> {
+    let proto = world.get(vehicle)?.prototype.clone();
+    let tree = generator::slots(game, &proto);
+    let s = tree.iter().find(|s| s.id.eq_ignore_ascii_case(slot))?;
+    Some(tree[s.parent?].id.clone())
+}
+
+/// Части под гнездом `parent` (`GetChildVehiclePartNamesByParentPart`).
+fn child_parts(game: &Game, world: &World, vehicle: i32, parent: &str) -> Vec<(String, i32)> {
+    world.parts_of(vehicle).into_iter().filter(|(s, _)| parent_slot(game, world, vehicle, s).is_some_and(|p| p.eq_ignore_ascii_case(parent))).collect()
+}
+
+/// Состояние сделки одной стороны (`SaveVehicleItemsState`, `SaveCabinItemsState`,
+/// `SaveBasketItemsState`): у игрока — всё, у мастерской — только сторона сделки.
+fn save_state(game: &Game, world: &World, vehicle: i32, whole: bool, kind: TradeKind) -> BTreeMap<i32, Spot> {
+    let mut out = BTreeMap::new();
+    if whole {
+        if let Some(c) = world.part_in(vehicle, "CHASSIS") {
+            out.insert(c, Spot::Main);
+        }
+    }
+    let cabin = whole || kind == TradeKind::Cabin;
+    let basket = whole || kind == TradeKind::Basket;
+    if let (true, Some(c)) = (cabin, world.part_in(vehicle, "CABIN")) {
+        out.insert(c, Spot::Main);
+        for (s, o) in child_parts(game, world, vehicle, "CABIN") {
+            out.insert(o, Spot::Cabin(s));
+        }
+    }
+    if let (true, Some(b)) = (basket, world.part_in(vehicle, "BASKET")) {
+        out.insert(b, Spot::Main);
+        for (s, o) in child_parts(game, world, vehicle, "BASKET") {
+            out.insert(o, Spot::Basket(s));
+        }
+        for it in world.repos.get(&vehicle).map_or(Vec::new(), |r| r.items.clone()) {
+            out.insert(it.obj, Spot::Repo(it.origin));
+        }
+    }
+    out
+}
+
+/// Начать сделку за кабину или кузов с прилавка мастерской (`CBList::OnBuyCB` →
+/// `MotherPanel::OnStartTrade`).
+pub fn start_trade(game: &Game, world: &mut World, building: i32, obj: i32, player: i32) -> Option<Trade> {
+    let class = world.get(obj)?.class.clone();
+    let kind = match class.as_str() {
+        "Cabin" => TradeKind::Cabin,
+        "Basket" => TradeKind::Basket,
+        _ => return None,
+    };
+    let counter = world.counter(building, crate::world::Counter::CabinsAndBaskets)?;
+    let origin = world.repos.get(&counter)?.items.iter().find(|it| it.obj == obj)?.origin;
+    // «Машина мастерской»: прототип машины игрока, одно шасси (как у игрока) и купленная часть.
+    let proto = world.get(player)?.prototype.clone();
+    let hacked = world.create(&proto);
+    world.set_basket(hacked, None);
+    if let Some(chassis) = world.part_in(player, "CHASSIS").and_then(|c| world.get(c)).map(|e| e.prototype.clone()) {
+        let c = world.create(&chassis);
+        world.set_part(hacked, "CHASSIS", Some(c));
+    }
+    let original_player = save_state(game, world, player, true, kind);
+    world.set_part(hacked, kind.slot(), Some(obj));
+    world.parts_changed.remove(&hacked);
+    let original_workshop = save_state(game, world, hacked, false, kind);
+    Some(Trade { kind, building, counter, obj, origin, player, hacked, original_player, original_workshop })
+}
+
+/// Подходит ли предмет сделке (`IsItemRelevantForCurTradeState`): при сделке за кабину — кабина и
+/// её части, за кузов — кузов, его части и склад.
+fn relevant(world: &World, kind: TradeKind, obj: i32, spot: &Spot) -> bool {
+    match spot {
+        Spot::Cabin(_) => kind != TradeKind::Basket,
+        Spot::Basket(_) | Spot::Repo(_) => kind != TradeKind::Cabin,
+        Spot::Main => match world.get(obj).map(|e| e.class.as_str()) {
+            Some("Cabin") => kind != TradeKind::Basket,
+            Some("Basket") => kind != TradeKind::Cabin,
+            _ => false,
+        },
+    }
+}
+
+/// Стоимость сделки по сторонам (`CalcItemsCostByBelong`): что мастерская купит у игрока
+/// (`GetSellPriceByObjId`) и почём продаст своё (`GetBuyPriceByObjId`) — из того, что стоит там же,
+/// где было в начале; −1 — цену не узнать.
+pub fn trade_costs(game: &Game, world: &World, t: &Trade) -> (i32, i32) {
+    let side = |vehicle: i32, whole: bool, original: &BTreeMap<i32, Spot>, player: bool| -> i32 {
+        let mut cost = 0;
+        for (obj, spot) in save_state(game, world, vehicle, whole, t.kind) {
+            if !original.contains_key(&obj) || !relevant(world, t.kind, obj, &spot) {
+                continue;
+            }
+            let price = if player { shop::object_buy_price(game, world, t.building, obj) } else { shop::object_sell_price(game, world, t.building, obj) };
+            if price < 0 {
+                return -1;
+            }
+            cost += price;
+        }
+        cost
+    };
+    (side(t.player, true, &t.original_player, true), side(t.hacked, false, &t.original_workshop, false))
+}
+
+/// Итог сделки для игрока (`GetCurTradeCost`): сколько он платит (меньше нуля — получает).
+pub fn trade_cost(game: &Game, world: &World, t: &Trade) -> Option<i32> {
+    match trade_costs(game, world, t) {
+        (-1, _) | (_, -1) => None,
+        (sell, buy) => Some(buy - sell),
+    }
+}
+
+/// Осталось ли что-то на продаваемой части игрока (`CabinHasItems`, `BasketHasItems`) — об этом
+/// спрашивают перед покупкой.
+pub fn trade_left_items(game: &Game, world: &World, t: &Trade) -> bool {
+    !child_parts(game, world, t.player, t.kind.slot()).is_empty() || (t.kind == TradeKind::Basket && world.repos.get(&t.player).is_some_and(|r| !r.items.is_empty()))
+}
+
+/// «Перенести всё» (`TransferCabinItems`, `TransferBasketItems`): части под стороной сделки — в те
+/// же гнёзда другой машины, если они там свободны и держатся; у кузова не вставшее — на склад, и
+/// склад переезжает целиком (`TransferToRepository`).
+pub fn transfer_all(game: &Game, world: &mut World, t: &Trade, to_workshop: bool) {
+    let (src, dst) = if to_workshop { (t.player, t.hacked) } else { (t.hacked, t.player) };
+    for (slot, obj) in child_parts(game, world, src, t.kind.slot()) {
+        if attachable(game, world, dst, &slot) && world.part_in(dst, &slot).is_none() {
+            world.set_part(src, &slot, None);
+            world.set_part(dst, &slot, Some(obj));
+        } else if t.kind != TradeKind::Cabin && world.repos.contains_key(&dst) {
+            world.set_part(src, &slot, None);
+            if !world.repo_add_object(dst, obj) {
+                world.set_part(src, &slot, Some(obj));
+            }
+        }
+    }
+    if t.kind == TradeKind::Basket {
+        let items = world.repos.get(&src).map_or(Vec::new(), |r| r.items.clone());
+        for it in items {
+            let fits = world.repos.get(&dst).is_some_and(|r| r.can_place(it.size, 1));
+            if fits {
+                world.repo_take(src, it.obj);
+                world.repo_add_object(dst, it.obj);
+            }
+        }
+    }
+}
+
+/// Предмет — мастерской (`AddItemToWorkshop`): на свой прилавок, починенным; без прилавка — пропадает.
+fn add_to_workshop(world: &mut World, building: i32, obj: i32) {
+    let counter = match world.get(obj).map(|e| e.class.clone()).as_deref() {
+        Some("Cabin" | "Basket") => world.counter(building, crate::world::Counter::CabinsAndBaskets),
+        _ if shop::fits_gun_counter(world, obj) => world.counter(building, crate::world::Counter::GunsAndGadgets),
+        _ => None,
+    };
+    if let Some(h) = world.get(obj).and_then(|e| e.holder) {
+        world.repo_take(h, obj);
+    }
+    match counter {
+        Some(c) if world.repo_add_object(c, obj) => shop::repair(world, obj),
+        _ => world.remove(obj),
+    }
+}
+
+/// Купить (`ZnayuKakProdatWnd::Buy` → `ReplaceParentPart`): денег мало — «NotEnoughGold». Части
+/// игрока под стороной сделки и сама его часть уходят мастерской (у кузова — и склад, кроме
+/// перенесённого на новый кузов), части с машины мастерской встают игроку на те же гнёзда.
+pub fn trade_buy(game: &Game, world: &mut World, t: &Trade) -> Result<(), Refusal> {
+    let Some(cost) = trade_cost(game, world, t) else { return Err("") };
+    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money);
+    if cost as i64 > money {
+        return Err("NotEnoughGold");
+    }
+    let slot = t.kind.slot();
+    let (Some(new_part), Some(old_part)) = (world.part_in(t.hacked, slot), world.part_in(t.player, slot)) else { return Err("") };
+    let new_guns = child_parts(game, world, t.hacked, slot);
+    for (s, _) in &new_guns {
+        world.set_part(t.hacked, s, None);
+    }
+    for (s, o) in child_parts(game, world, t.player, slot) {
+        world.set_part(t.player, &s, None);
+        add_to_workshop(world, t.building, o);
+    }
+    let mut moved = Vec::new();
+    if t.kind == TradeKind::Basket {
+        // `SellRepository`: своё — мастерской, прочее пропадает со склада (`Clear`).
+        for it in world.repos.get(&t.player).map_or(Vec::new(), |r| r.items.clone()) {
+            world.repo_take(t.player, it.obj);
+            if t.original_player.contains_key(&it.obj) {
+                add_to_workshop(world, t.building, it.obj);
+            } else {
+                world.remove(it.obj);
+            }
+        }
+        for it in world.repos.get(&t.hacked).map_or(Vec::new(), |r| r.items.clone()) {
+            world.repo_take(t.hacked, it.obj);
+            moved.push(it);
+        }
+    }
+    world.set_part(t.hacked, slot, None);
+    world.set_part(t.player, slot, Some(new_part));
+    for (s, o) in new_guns {
+        world.set_part(t.player, &s, Some(o));
+    }
+    // Склад «машины мастерской» — на новый кузов игрока, на те же клетки, а нет — куда влезет.
+    for it in moved {
+        let placed = world.repos.get_mut(&t.player).is_some_and(|r| r.put_at(it));
+        if placed {
+            if let Some(e) = world.get_mut(it.obj) {
+                e.holder = Some(t.player);
+            }
+        } else {
+            world.repo_add_object(t.player, it.obj);
+        }
+    }
+    validate_parts(game, world, t.player);
+    add_to_workshop(world, t.building, old_part);
+    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
+        p.money -= cost as i64;
+    }
+    world.remove(t.hacked);
+    Ok(())
+}
+
+/// Отменить (`ZnayuKakProdatWnd::Cancel`): всё — на свои места начала сделки, часть — обратно на
+/// прилавок, «машина мастерской» — прочь.
+pub fn trade_cancel(world: &mut World, t: &Trade) {
+    for v in [t.player, t.hacked] {
+        for (s, _) in world.parts_of(v) {
+            if !is_main_part(&s) {
+                world.set_part(v, &s, None);
+            }
+        }
+        for it in world.repos.get(&v).map_or(Vec::new(), |r| r.items.clone()) {
+            world.repo_take(v, it.obj);
+        }
+    }
+    for (v, original) in [(t.player, &t.original_player), (t.hacked, &t.original_workshop)] {
+        for (&obj, spot) in original {
+            match spot {
+                Spot::Cabin(s) | Spot::Basket(s) => {
+                    world.set_part(v, s, Some(obj));
+                }
+                Spot::Repo(at) => {
+                    if let Some(item) = world.repo_item(obj) {
+                        if world.repos.get_mut(&v).is_some_and(|r| r.put_at(crate::repository::Item { origin: *at, ..item })) {
+                            if let Some(e) = world.get_mut(obj) {
+                                e.holder = Some(v);
+                            }
+                        }
+                    }
+                }
+                Spot::Main => {}
+            }
+        }
+    }
+    // Часть — на свою клетку прилавка.
+    world.set_part(t.hacked, t.kind.slot(), None);
+    if let Some(item) = world.repo_item(t.obj) {
+        let placed = world.repos.get_mut(&t.counter).is_some_and(|r| r.put_at(crate::repository::Item { origin: t.origin, ..item }) || r.put(item, 0));
+        if placed {
+            if let Some(e) = world.get_mut(t.obj) {
+                e.holder = Some(t.counter);
+            }
+        }
+    }
+    world.remove(t.hacked);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +935,57 @@ mod tests {
         max_repair(&game, &mut world, ws, v);
         assert_eq!(units_to_repair(&world, v), 0);
         assert_eq!(world.get(player).unwrap().money, 100_000 - price as i64);
+    }
+
+    /// Сделка за кабину в мастерской Южного: орудие игрока переезжает на новую кабину и не
+    /// продаётся, старая кабина — на прилавок, деньги — разница цен.
+    #[test]
+    fn cabin_trade_in_south_workshop() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).expect("мастерская Южного");
+        let counter = world.counter(ws, crate::world::Counter::CabinsAndBaskets).expect("прилавок кабин");
+        let all: Vec<String> = world.repos[&counter].items.iter().map(|it| world.get(it.obj).unwrap().prototype.clone()).collect();
+        let cabins = compatible_parts(&game, &world, ws, v, "CABIN");
+        println!("прилавок кабин и кузовов: {all:?}; кабины машине: {:?}", cabins.iter().map(|&o| world.get(o).unwrap().prototype.clone()).collect::<Vec<_>>());
+        let Some(&cabin) = cabins.first() else { panic!("нет кабины для машины игрока") };
+        let player = world.player.unwrap();
+        world.get_mut(player).unwrap().money = 100_000;
+        let old_cabin = world.part_in(v, "CABIN").unwrap();
+        let t = start_trade(&game, &mut world, ws, cabin, v).expect("сделка");
+        assert_eq!(world.part_in(t.hacked, "CABIN"), Some(cabin));
+        assert!(world.part_in(t.hacked, "CHASSIS").is_some());
+        let before = trade_costs(&game, &world, &t);
+        // Орудие кабины игрока — на новую кабину.
+        let (slot, gun) = child_parts(&game, &world, v, "CABIN").into_iter().next().expect("орудие кабины");
+        install(&game, &mut world, t.hacked, &slot, gun, true).expect("перенести орудие");
+        let after = trade_costs(&game, &world, &t);
+        println!("до переноса: игроку {} / мастерской {}; после: {} / {}", before.0, before.1, after.0, after.1);
+        assert!(after.0 < before.0, "перенесённое орудие не продаётся");
+        assert_eq!(after.1, before.1);
+        let cost = trade_cost(&game, &world, &t).unwrap();
+        trade_buy(&game, &mut world, &t).expect("купить");
+        assert_eq!(world.part_in(v, "CABIN"), Some(cabin));
+        assert_eq!(world.part_in(v, &slot), Some(gun), "орудие на новой кабине");
+        assert_eq!(world.get(old_cabin).unwrap().holder, Some(counter), "старая кабина — на прилавке");
+        assert_eq!(world.get(player).unwrap().money, 100_000 - cost as i64);
+        assert!(!world.get(t.hacked).unwrap().alive);
+    }
+
+    /// Отмена сделки возвращает всё на места.
+    #[test]
+    fn cabin_trade_cancel() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).unwrap();
+        let Some(&cabin) = compatible_parts(&game, &world, ws, v, "CABIN").first() else { panic!("нет кабины") };
+        let counter = world.counter(ws, crate::world::Counter::CabinsAndBaskets).unwrap();
+        let origin = world.repos[&counter].items.iter().find(|it| it.obj == cabin).unwrap().origin;
+        let t = start_trade(&game, &mut world, ws, cabin, v).unwrap();
+        let (slot, gun) = child_parts(&game, &world, v, "CABIN").into_iter().next().unwrap();
+        install(&game, &mut world, t.hacked, &slot, gun, true).unwrap();
+        trade_cancel(&mut world, &t);
+        assert_eq!(world.part_in(v, &slot), Some(gun));
+        assert_eq!(world.repos[&counter].items.iter().find(|it| it.obj == cabin).map(|it| it.origin), Some(origin));
     }
 }

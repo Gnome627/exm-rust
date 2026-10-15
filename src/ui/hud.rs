@@ -1062,6 +1062,8 @@ pub struct Hud {
     pub inventory: Option<super::inventory::Inventory>,
     /// Открытое окно сообщения (`MsgBox`): модальное, поверх всего.
     msgbox: Option<super::msgbox::MsgBox>,
+    /// Открытое окно сообщения — вопрос панели.
+    asking: bool,
 }
 
 impl Hud {
@@ -1114,7 +1116,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, asking: false };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1173,9 +1175,13 @@ impl Hud {
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
     pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
         if let Some(inv) = self.inventory.as_mut() {
+            if let Some(yes) = inv.answered.take() {
+                inv.answer(&mut self.ui, drive, game, yes);
+            }
             inv.refresh(&mut self.ui, drive, game);
             inv.update_info(&self.ui, drive, game);
         }
+        self.show_message(game);
         // В городе и в катсцене въезда/выезда главного окна нет (`ShowWindow(155, false)`).
         let town_mode = drive.in_town.is_some() || drive.riding();
         let attached = self.ui.wnds[self.main].parent.is_some();
@@ -1353,9 +1359,25 @@ impl Hud {
 
     /// Окно сообщения, о котором попросило окно снаряжения (`RunMsgBoxDlg` с кнопкой «ОК»).
     fn show_message(&mut self, game: &Game) {
+        if self.msgbox.is_some() {
+            return;
+        }
+        // Вопрос «Да/Нет» (`RunMsgBoxDlg(…, 2)`): ответ получит панель.
+        if let Some(text) = self.inventory.as_mut().and_then(|i| i.question.take()) {
+            self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &text, 2);
+            self.asking = self.msgbox.is_some();
+            return;
+        }
         let Some(text) = self.inventory.as_mut().and_then(|i| i.message.take()) else { return };
-        if self.msgbox.is_none() {
-            self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &text, super::msgbox::MB_OK);
+        self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &text, super::msgbox::MB_OK);
+    }
+
+    /// Окно сообщения закрылось ответом `r` (номер кнопки): ответ на вопрос — панели.
+    fn msgbox_closed(&mut self, r: i32) {
+        if std::mem::take(&mut self.asking) {
+            if let Some(inv) = self.inventory.as_mut() {
+                inv.answered = Some(r == 1);
+            }
         }
     }
 
@@ -1367,8 +1389,9 @@ impl Hud {
     /// `Enter` или `Esc` в окне сообщения: оно закрывается (ответ — кнопка по умолчанию).
     pub fn msgbox_key(&mut self, enter: bool) {
         if let Some(m) = self.msgbox.take() {
-            let _ = m.key(enter);
+            let r = m.key(enter);
             m.close(&mut self.ui);
+            self.msgbox_closed(r);
         }
     }
 
@@ -1401,8 +1424,9 @@ impl Hud {
                 "up" => Some(false),
                 _ => None,
             };
-            if m.mouse(&self.ui, x, y, down).is_some() {
+            if let Some(r) = m.mouse(&self.ui, x, y, down) {
                 self.msgbox.take().unwrap().close(&mut self.ui);
+                self.msgbox_closed(r);
             }
             return;
         }
@@ -1417,7 +1441,7 @@ impl Hud {
                 false
             }
             "wheel" => {
-                inv.wheel(&self.ui, drive, game, steps);
+                inv.wheel(&mut self.ui, drive, game, steps);
                 false
             }
             _ => false,

@@ -83,10 +83,18 @@ impl Slots {
 
     /// Разложить гнёзда машины (`SetupChildVehicleParts` кабины и кузова). Состояния — с прошлого
     /// раза, если гнездо осталось.
-    pub fn layout(&mut self, ui: &mut Ui, game: &Game, world: &World, vehicle: Option<i32>, cabin: Option<usize>, basket: Option<BasketGeom>) {
-        let old: HashMap<String, State> = self.list.iter().map(|s| (s.slot.clone(), s.state)).collect();
+    pub fn layout(&mut self, ui: &mut Ui, game: &Game, world: &World, vehicles: &[(Option<i32>, Option<usize>, Option<BasketGeom>)]) {
+        let old: HashMap<(i32, String), State> = self.list.iter().map(|s| ((s.vehicle, s.slot.clone()), s.state)).collect();
         self.clear(ui);
-        let Some(v) = vehicle else { return };
+        let mut n = 0;
+        for (vehicle, cabin, basket) in vehicles {
+            let Some(v) = *vehicle else { continue };
+            n = self.layout_one(ui, game, world, v, *cabin, basket.as_ref(), &old, n);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_one(&mut self, ui: &mut Ui, game: &Game, world: &World, v: i32, cabin: Option<usize>, basket: Option<&BasketGeom>, old: &HashMap<(i32, String), State>, mut n: usize) -> usize {
         let cell = basket.as_ref().map_or(45.0, |b| b.cell);
         let mut want: Vec<(usize, String, (f32, f32))> = Vec::new();
         if let Some(c) = cabin {
@@ -94,7 +102,7 @@ impl Slots {
                 want.push((c, s.id, if first { CABIN_FIRST_GUN } else { CABIN_SECOND_GUN }));
             }
         }
-        if let Some(b) = basket.as_ref() {
+        if let Some(b) = basket {
             // `GetMaxRepositoryBounds`: левый верх сетки наибольшего размера (поле кузова — посередине).
             let x0 = b.grid.x - ((b.max.0 - b.size.0) / 2) as f32 * cell;
             let y0 = b.grid.y - ((b.max.1 - b.size.1) / 2) as f32 * cell;
@@ -104,7 +112,7 @@ impl Slots {
         }
         let proto = world.get(v).map_or(String::new(), |e| e.prototype.clone());
         let tree = crate::generator::slots(game, &proto);
-        for (n, (parent, slot, at)) in want.into_iter().enumerate() {
+        for (parent, slot, at) in want {
             let Some(desc) = tree.iter().find(|s| s.id.eq_ignore_ascii_case(&slot)) else { continue };
             let size = world.items.resource_size(&desc.resource);
             let bounds = Rect::new(at.0, at.1, size.0 as f32 * cell, size.1 as f32 * cell);
@@ -142,9 +150,11 @@ impl Slots {
                     e
                 }
             };
-            let state = old.get(&slot).copied().unwrap_or(State::Unselected);
+            let state = old.get(&(v, slot.clone())).copied().unwrap_or(State::Unselected);
             self.list.push(PartSlot { wnd, vehicle: v, bg: ui.icon(&desc.resource), slot, obj, icon, edges, state });
+            n += 1;
         }
+        n
     }
 
     /// Гнездо под точкой экрана.
