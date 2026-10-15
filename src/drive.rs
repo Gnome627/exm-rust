@@ -2988,7 +2988,9 @@ impl Drive {
             .others
             .iter()
             .enumerate()
-            .filter(|(_, u)| !u.gone)
+            // Остов на радаре не виден: гибель (`Obj::_SetDeadStatus`) шлёт интерфейсу «объект
+            // уничтожен» (66542), и он вычёркивает машину из набора, по которому рисует радар.
+            .filter(|(_, u)| !u.gone && !u.dead)
             .map(|(i, u)| RadarObject { pos: self.physics.car_transform(&u.car).w_axis.truncate(), tolerance: self.tolerance(u.belong, self.player.belong), turret: false, targeted: aimed(Who::Other(i)) })
             .collect();
         out.extend(self.turrets.iter().filter(|t| self.target_health.get(t.target).is_some_and(|h| *h > 0.0)).map(|t| RadarObject {
