@@ -113,6 +113,31 @@ pub struct Shared {
     pub radar: RadarSettings,
     /// Всплывающие сообщения для интерфейса (`AddFadingMsg…Formatted`).
     pub messages: Vec<Message>,
+    /// Разговор с человеком: что скрипты реплик велели окну разговора.
+    pub talk: Talk,
+}
+
+/// Флаги скрипта реплики (`ConversationWnd::m_scriptFlags`): конец разговора, начало нового,
+/// меню динамических квестов, выезд из города; конец, начало и выезд — разговор уходит.
+pub const TALK_END: u32 = 1;
+pub const TALK_START: u32 = 2;
+pub const TALK_QUESTS: u32 = 4;
+pub const TALK_LEAVE_TOWN: u32 = 8;
+pub const TALK_EXIT: u32 = TALK_END | TALK_START | TALK_LEAVE_TOWN;
+
+/// Разговор для скриптов реплик.
+#[derive(Default, Debug)]
+pub struct Talk {
+    /// Человек на время скрипта реплики (`Npc::SetCurrentNpc`, `g_CurrentNpc`).
+    pub npc: Option<i32>,
+    /// Итог условия (`RepliesManager:SetConditionValue`).
+    pub cond: i32,
+    pub flags: u32,
+    /// `TalkWithNpcDlg:Show(id)` — разговор с этим человеком; `Hide(выезд)`.
+    pub show: Option<i32>,
+    pub hide: Option<bool>,
+    /// `MotherPanel:LeaveTown(быстро)`.
+    pub leave_town: Option<bool>,
 }
 
 /// Что показывает радар (`RadarWnd`): точки маршрута, машины, турели, расстояния и радиус обзора
@@ -966,9 +991,62 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         }
                     })
                 }
+                // Человек (`Npc`): счётчик разговоров ведут скрипты реплик; динамические квесты
+                // бармена — у города, а их пока нет.
+                "GetSpokenCount" if class == "Npc" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.npcs.get(&id).map_or(0, |n| n.spoken))),
+                "SetSpokenCount" if class == "Npc" => f!(move |lua, (_, n): (Value, f64)| {
+                    if let Some(npc) = shared(lua).borrow_mut().world.npcs.get_mut(&id) {
+                        npc.spoken = n as i32;
+                    }
+                    Ok(())
+                }),
+                "HasDynamicQuests" | "HasNotTakenDynamicQuests" if class == "Npc" => f!(move |_, _: Value| Ok(flag(false))),
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
         }
+        // Разговор (`RepliesManager`, `ConversationWnd`, `TalkWithNpcDlg`, `MotherPanel`): окна
+        // разговора — у интерфейса, сюда приходят просьбы скриптов реплик.
+        (Handle::Global(g), "SetConditionValue") if g == "RepliesManager" => f!(move |lua, (_, v): (Value, Value)| {
+            shared(lua).borrow_mut().talk.cond = match v {
+                Value::Integer(i) => i as i32,
+                Value::Number(f) => f as i32,
+                _ => 0,
+            };
+            Ok(())
+        }),
+        (Handle::Global(g), "Init") if g == "RepliesManager" => f!(move |_, _: Value| Ok(1)),
+        (Handle::Global(g), "EndConversation") if g == "ConversationWnd" => f!(move |lua, _: Value| {
+            shared(lua).borrow_mut().talk.flags |= TALK_END;
+            Ok(())
+        }),
+        // `ShowDynamicQuestsMenu`: список тем динамических квестов бармена (квестов пока нет — тем
+        // нет); 0 — человек не бармен.
+        (Handle::Global(g), "ShowDynamicQuestsMenu") if g == "ConversationWnd" => f!(move |lua, _: Value| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let barman = sh.talk.npc.is_some_and(|n| sh.world.npcs.get(&n).is_some_and(|n| n.barman));
+            sh.talk.flags |= TALK_QUESTS;
+            Ok(barman as i32)
+        }),
+        (Handle::Global(g), "GetCurrentDynamicQuest") if g == "ConversationWnd" => f!(move |_, _: Value| Ok(Value::Nil)),
+        (Handle::Global(g), "Show") if g == "TalkWithNpcDlg" => f!(move |lua, (_, npc): (Value, i32)| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let ok = sh.world.get(npc).is_some_and(|e| e.alive) && sh.world.npcs.contains_key(&npc);
+            if ok {
+                sh.talk.flags |= TALK_START;
+                sh.talk.show = Some(npc);
+            }
+            Ok(ok as i32)
+        }),
+        (Handle::Global(g), "Hide") if g == "TalkWithNpcDlg" => f!(move |lua, (_, leave): (Value, Value)| {
+            shared(lua).borrow_mut().talk.hide = Some(truthy(&leave));
+            Ok(())
+        }),
+        (Handle::Global(g), "LeaveTown") if g == "MotherPanel" => f!(move |lua, (_, quick): (Value, Value)| {
+            shared(lua).borrow_mut().talk.leave_town = Some(truthy(&quick));
+            Ok(())
+        }),
         (Handle::Global(g), "PrintF" | "Print") if g == "console" => f!(move |_, (_, args): (Value, Variadic<Value>)| {
             let parts: Vec<String> = args
                 .iter()
@@ -1098,6 +1176,7 @@ impl Script {
             weather: Vec::new(),
             radar: RadarSettings::default(),
             messages: Vec::new(),
+            talk: Talk::default(),
         }));
         lua.set_app_data(shared.clone());
         {
@@ -1166,6 +1245,10 @@ impl Script {
                 if name == "g_Player" {
                     let player = shared(lua).borrow().world.player;
                     return object(lua, player);
+                }
+                if name == "g_CurrentNpc" {
+                    let npc = shared(lua).borrow().talk.npc;
+                    return object(lua, npc);
                 }
                 lua.create_userdata(Handle::Global(name)).map(Value::UserData)
             })?,
@@ -1260,6 +1343,41 @@ impl Script {
 
     pub fn run_file(&self, path: &str) {
         run_file(&self.lua, &self.root, path);
+    }
+
+    /// Скрипт реплики с человеком `npc` (`RepliesManager::ExecuteScript`): `g_CurrentNpc` на время
+    /// скрипта; ошибка — в сводку. `false` — скрипт не выполнился.
+    pub fn reply_script(&self, code: &str, npc: i32) -> bool {
+        if code.is_empty() {
+            return true;
+        }
+        self.shared.borrow_mut().talk.npc = Some(npc);
+        let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+        let r = self.lua.load(&compat50(&bytes)[..]).set_name("ConversationWnd").exec();
+        let mut sh = self.shared.borrow_mut();
+        sh.talk.npc = None;
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                println!("реплика: ошибка скрипта: {}", e.to_string().lines().next().unwrap_or(""));
+                sh.report.error("ConversationWnd", &e);
+                false
+            }
+        }
+    }
+
+    /// Условие реплики (`GetFirstFitReply`): выражение оборачивается в
+    /// `if (…) then RepliesManager:SetConditionValue(1) else … (0) end` (`FixScriptCondition`); до
+    /// скрипта итог — 1, поэтому условие с ошибкой проходит, как в оригинале.
+    pub fn reply_condition(&self, cond: &str, npc: i32) -> bool {
+        self.shared.borrow_mut().talk.cond = 1;
+        if !cond.is_empty() {
+            let code = format!("if ({cond}) then RepliesManager:SetConditionValue( 1 ) else RepliesManager:SetConditionValue( 0 ) end");
+            if !self.reply_script(&code, npc) {
+                println!("реплика: не выполнилось условие");
+            }
+        }
+        self.shared.borrow().talk.cond != 0
     }
 
     /// Триггеры из файла карты (`triggers.xml`, `cinematriggers.xml`): каждый скрипт становится

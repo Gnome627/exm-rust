@@ -1409,9 +1409,22 @@ impl Hud {
         }
     }
 
-    /// Панель просит выехать из города (один раз).
-    pub fn take_leave_town(&mut self) -> bool {
-        self.inventory.as_mut().is_some_and(|i| std::mem::take(&mut i.leave_town))
+    /// Панель просит выехать из города (один раз): `Some(быстро)`.
+    pub fn take_leave_town(&mut self) -> Option<bool> {
+        self.inventory.as_mut().and_then(|i| i.leave_town.take())
+    }
+
+    /// Клавиша 1…0 в разговоре (`PlayerRepliesListBoxWnd::OnKey`, при отпускании): ответ с этим
+    /// номером, если он есть. `true` — клавиша ушла разговору.
+    pub fn talk_digit(&mut self, drive: &Drive, idx: usize) -> bool {
+        let Some(inv) = self.inventory.as_mut().filter(|i| i.talking()) else { return false };
+        inv.select_answer(&mut self.ui, drive, idx);
+        true
+    }
+
+    /// Идёт разговор.
+    pub fn talking(&self) -> bool {
+        self.inventory.as_ref().is_some_and(|i| i.talking())
     }
 
     /// Мышь в окне снаряжения (координаты интерфейса 1920×1080): `move`, `down`, `up`, `right`,
@@ -1431,7 +1444,7 @@ impl Hud {
             return;
         }
         let Some(inv) = self.inventory.as_mut().filter(|i| i.open) else { return };
-        inv.mouse_move(&self.ui, drive, game, x, y);
+        inv.mouse_move(&mut self.ui, drive, game, x, y);
         let close = match action {
             // Крестик и выход из города решает сама панель (`escape`).
             "down" => inv.mouse_button(&mut self.ui, drive, game, true),

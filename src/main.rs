@@ -20,6 +20,7 @@ mod roads;
 mod affix;
 mod ai;
 mod combat;
+mod dialogs;
 mod garage;
 mod generator;
 mod wanderers;
@@ -388,8 +389,8 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                             hud.show_town(&drive, t);
                         }
                     }
-                    if hud.take_leave_town() {
-                        drive.leave_town(level, false);
+                    if let Some(quick) = hud.take_leave_town() {
+                        drive.leave_town(level, quick);
                     }
                     for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: мышь {action} {x} {y}");
@@ -653,6 +654,11 @@ impl App {
         self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.inventory_open())
     }
 
+    /// Идёт разговор с человеком.
+    fn talking(&self) -> bool {
+        self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.talking())
+    }
+
     /// Мышь — окну снаряжения, если оно открыто.
     fn inventory_mouse(&mut self, action: &str, steps: f32) -> bool {
         if !self.inventory_open() {
@@ -728,8 +734,8 @@ impl App {
                         self.release = true;
                     }
                 }
-                if hud.take_leave_town() {
-                    drive.leave_town(&self.level, false);
+                if let Some(quick) = hud.take_leave_town() {
+                    drive.leave_town(&self.level, quick);
                 }
             }
             if !state.free {
@@ -816,6 +822,15 @@ impl App {
                         }
                     } else if msgbox {
                         // Пока открыто окно сообщения, клавиши игре не идут.
+                    } else if let Some(idx) = digit(code).filter(|_| self.talking()) {
+                        // Разговор: 1…0 выбирают ответ при отпускании клавиши.
+                        if event.state == ElementState::Released {
+                            if let Some(state) = &mut self.state {
+                                if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
+                                    hud.talk_digit(drive, idx);
+                                }
+                            }
+                        }
                     } else if code == KeyCode::Escape && self.inventory_open() {
                         if event.state == ElementState::Pressed {
                             if let Some(state) = &mut self.state {
@@ -997,4 +1012,10 @@ fn print_scripts(drive: &Drive) {
     if !missing.is_empty() {
         println!("скриптам не хватило ({}): {}", missing.len(), missing.iter().take(20).cloned().collect::<Vec<_>>().join(", "));
     }
+}
+
+/// Номер ответа по клавише ряда цифр (`OnKey`: сканкоды 2…11 — клавиши 1…9 и 0).
+fn digit(code: KeyCode) -> Option<usize> {
+    let keys = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9, KeyCode::Digit0];
+    keys.iter().position(|&k| k == code)
 }

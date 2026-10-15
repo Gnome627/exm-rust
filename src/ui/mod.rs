@@ -8,6 +8,7 @@
 //! Здесь — окна и их рисование списком спрайтов; что показывать и как обновлять окна игры —
 //! `ui::hud`.
 
+pub mod bar;
 pub mod garage;
 pub mod hud;
 pub mod inventory;

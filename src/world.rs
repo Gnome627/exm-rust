@@ -204,6 +204,22 @@ pub struct World {
     /// Топливо машин, которое видят окна (сейчас и бак): бой пишет его каждый шаг, мастерская
     /// доливает.
     pub fuel: HashMap<i32, (f32, f32)>,
+    /// Люди (`Npc`) по номеру объекта: бармен или посетитель, приветствия, счётчик разговоров.
+    pub npcs: HashMap<i32, Npc>,
+}
+
+/// Человек (`ai::Npc`): свойства из сцены (`SetPropertyById`: `ModelName`, `skin`, `cfg`,
+/// `helloReplyNames`, `NpcType`) и счётчик разговоров `SpokenCount`, который ведут скрипты реплик.
+#[derive(Clone, Debug, Default)]
+pub struct Npc {
+    /// `NpcType="BARMAN"`; любое другое значение — посетитель (`Str2NpcType`).
+    pub barman: bool,
+    /// Имена первых реплик (`m_helloReplyNames`): из них разговор выбирает начало.
+    pub hello: Vec<String>,
+    pub spoken: i32,
+    pub model: String,
+    pub skin: u32,
+    pub cfg: u32,
 }
 
 /// Прилавок здания (`WorkshopRepositoryType`) и имя его узла в сцене карты.
@@ -251,6 +267,7 @@ impl World {
         if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
             w.collect(game, &doc, None);
         }
+        w.hire_barmen(game);
         // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
         let chests: Vec<i32> = w.entities.iter().filter(|e| e.kind == Kind::Chest).map(|e| e.id).collect();
         for chest in chests {
@@ -296,6 +313,18 @@ impl World {
             }
             if self.entities[id as usize].class == "Workshop" {
                 self.load_counters(game, obj, id);
+            }
+            if self.entities[id as usize].class == "Npc" {
+                let num = |a: &str| obj.attr(a).and_then(|v| v.trim().parse::<i64>().ok());
+                let npc = Npc {
+                    barman: obj.attr("NpcType").is_some_and(|t| t == "BARMAN"),
+                    hello: obj.attr("helloReplyNames").map_or(Vec::new(), |s| s.split_whitespace().map(str::to_string).collect()),
+                    spoken: num("SpokenCount").unwrap_or(0) as i32,
+                    model: obj.attr("ModelName").unwrap_or("").to_string(),
+                    skin: num("skin").unwrap_or(0) as u32,
+                    cfg: num("cfg").unwrap_or(0) as u32,
+                };
+                self.npcs.insert(id, npc);
             }
             self.collect(game, obj, Some(id));
         }
@@ -349,6 +378,40 @@ impl World {
         self.repos.insert(id, Repository::plain(self.items.ground_size));
         self.counters.insert((building, counter), id);
         id
+    }
+
+    /// Бармены баров (`Bar::AddChild`, `Bar::CreateBarman` на первом шаге): второй бармен из сцены
+    /// удаляется, бар с барменом по прототипу (`WithBarman`, по умолчанию да) и без него нанимает
+    /// `<бар>_Barman`.
+    fn hire_barmen(&mut self, game: &Game) {
+        let bars: Vec<i32> = self.entities.iter().filter(|e| e.alive && e.class == "Bar").map(|e| e.id).collect();
+        for bar in bars {
+            let mut barman = None;
+            for c in self.entities[bar as usize].children.clone() {
+                if !self.npcs.get(&c).is_some_and(|n| n.barman) {
+                    continue;
+                }
+                if barman.is_none() {
+                    barman = Some(c);
+                } else {
+                    eprintln!("бар {}: второй бармен {} удалён", self.entities[bar as usize].name, self.entities[c as usize].name);
+                    self.remove(c);
+                    self.entities[bar as usize].children.retain(|&x| x != c);
+                }
+            }
+            let with_barman = game.prototype_attr(&self.entities[bar as usize].prototype, "WithBarman").is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+            if barman.is_none() && with_barman {
+                let name = format!("{}_Barman", self.entities[bar as usize].name);
+                // `CreateNewObject(…, -1, -1)`: без группировки.
+                let id = self.add(Entity::new(name, "NPC".into(), "Npc".into(), Kind::Other, -1, Some(bar)));
+                self.npcs.insert(id, Npc { barman: true, ..Default::default() });
+            }
+        }
+    }
+
+    /// Люди бара (`Building::GetNpcs`): дети-люди по порядку.
+    pub fn bar_npcs(&self, bar: i32) -> Vec<i32> {
+        self.get(bar).map_or(Vec::new(), |b| b.children.iter().copied().filter(|c| self.npcs.contains_key(c) && self.entities[*c as usize].alive).collect())
     }
 
     /// Прилавок здания.
