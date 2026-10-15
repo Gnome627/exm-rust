@@ -740,7 +740,20 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Окно снаряжения закрылось (клавишей, `Esc`, крестиком) — мышь снова у камеры, как после
+        // модального окна в оригинале.
+        let was_open = self.inventory_open();
+        self.handle_window_event(event_loop, id, event);
+        if was_open && !self.inventory_open() {
+            self.keys.clear();
+            self.capture(true);
+        }
+    }
+}
+
+impl App {
+    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -764,7 +777,7 @@ impl ApplicationHandler for App {
                             }
                         }
                     } else if code == KeyCode::Escape {
-                        event_loop.exit();
+                        // `Esc` в оригинале открывает меню игры (`IM_MODE_GAME_MENU`); меню пока нет.
                     } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
                         self.capture(false);
                     } else if code == KeyCode::KeyF && event.state == ElementState::Pressed && !event.repeat {
