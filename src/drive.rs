@@ -2415,6 +2415,7 @@ impl Drive {
                     println!("городов: {}", self.towns.len());
                 }
                 self.script = Some(script);
+                self.register_player_parts();
             }
             Err(e) => eprintln!("скрипты не загрузились: {e:#}"),
         }
@@ -2447,11 +2448,19 @@ impl Drive {
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 e.pos = place.w_axis.truncate();
                 e.rot = Quat::from_mat4(&place);
-                e.health = Some((unit.health.max(0.0), unit.max_health));
+                // Ждущая пересборки машина игрока (сменили части, починили) берёт числа из реестра.
+                let pending = n == 0 && sh.world.parts_changed.contains(&id);
+                let Some(e) = sh.world.get_mut(id) else { continue };
+                if !pending {
+                    e.health = Some((unit.health.max(0.0), unit.max_health));
+                }
                 e.size = unit.size;
                 let who = if n == 0 { Who::Player } else { Who::Other(n - 1) };
                 if self.deaths.contains(&who) {
                     deaths.push(e.name.clone());
+                }
+                if n == 0 && !pending {
+                    store_parts(unit, &mut sh.world, id);
                 }
             }
             for (t, id) in self.turret_ids.iter().enumerate() {
@@ -3305,6 +3314,7 @@ impl Drive {
 
     /// Передать рендеру всё, что сдвинулось или сменило вид.
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        self.rebuild_player(game, renderer);
         self.spawn_scripted(game, level, renderer);
         self.sync_weather(game, level, renderer);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`);
@@ -3424,6 +3434,130 @@ impl Drive {
     pub fn player_parts(&self) -> (String, HashMap<String, String>) {
         let parts = self.player.parts.iter().filter(|p| p.attached() && !p.slot.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
         (self.player.prototype.clone(), parts)
+    }
+
+    /// Орудия машины игрока строкой для итога прогона: прототип, гнездо и числа, по которым они
+    /// стреляют (с аффиксами).
+    pub fn player_gun_summary(&self) -> Vec<String> {
+        self.player.guns.iter().filter(|g| self.player.parts[g.base].attached()).map(|g| {
+            let s = &g.spec;
+            format!("{} в {}: урон {:.1}, темп {:.1}/мин, дальность {:.0}, разброс {:.3}°, обойма {}, перезарядка {:.2} с", s.prototype, s.slot, s.damage * s.pellets as f32, s.firing_rate, s.firing_range, s.grouping_angle.to_degrees(), s.charge_size, s.recharging_time)
+        }).collect()
+    }
+
+    /// Части машины игрока — объекты реестра, как `m_vehicleParts` оригинала: каждая часть в
+    /// гнезде — объект своего прототипа, ребёнок машины, с прочностью части; склад машины — по её
+    /// кузову. Через них части видят и меняют окна (гнёзда, сведения, мастерская).
+    fn register_player_parts(&mut self) {
+        let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
+        let mut sh = script.shared.borrow_mut();
+        let w = &mut sh.world;
+        if let Some(e) = w.get_mut(v) {
+            e.prototype = self.player.prototype.clone();
+        }
+        let mut seen = HashSet::new();
+        for p in &self.player.parts {
+            if p.slot.is_empty() || p.prototype.is_empty() || !seen.insert(p.slot.to_ascii_uppercase()) {
+                continue;
+            }
+            let obj = w.create(&p.prototype);
+            if p.max_durability > 0.0 {
+                if let Some(e) = w.get_mut(obj) {
+                    e.health = Some((p.durability, p.max_durability));
+                }
+            }
+            w.set_part(v, &p.slot, Some(obj));
+        }
+        // Склад уже по кузову, а машина собрана такой — пересобирать нечего.
+        w.parts_changed.remove(&v);
+    }
+
+}
+
+/// Прочность частей и патроны орудий машины — в их объекты (окна читают их оттуда).
+fn store_parts(unit: &Unit, w: &mut world::World, vehicle: i32) {
+    let parts = w.parts_of(vehicle);
+    for p in unit.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.max_durability > 0.0) {
+        if let Some(e) = parts.get(&p.slot).and_then(|&o| w.get_mut(o)) {
+            e.health = Some((p.durability.max(0.0), p.max_durability));
+        }
+    }
+    for g in &unit.guns {
+        let Some(&obj) = parts.get(&g.spec.slot) else { continue };
+        let full = g.shells == g.spec.charge_size && g.pool == g.spec.pool;
+        let shells = (!full).then(|| (g.pool.unwrap_or(0), g.shells));
+        if shells.is_some() || w.props.contains_key(&obj) {
+            w.props.entry(obj).or_default().shells = shells;
+        }
+    }
+}
+
+impl Drive {
+    /// Пересобрать машину игрока по реестру, если её части сменились (`SetPartByName` →
+    /// `_Construct`): гнёзда — по объектам-частям, числа частей — по их свойствам (аффиксы), прочность
+    /// частей и патроны — по объектам, здоровье — по машине. Тело встаёт на прежнее место.
+    fn rebuild_player(&mut self, game: &Game, renderer: &mut Renderer) {
+        let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
+        let shared = script.shared.clone();
+        let parts = {
+            let mut sh = shared.borrow_mut();
+            if !sh.world.parts_changed.remove(&v) {
+                return;
+            }
+            sh.world.parts_changed.clear();
+            sh.world.parts_of(v)
+        };
+        let sh = shared.borrow();
+        let w = &sh.world;
+        let refit: Vec<(String, String)> = generator::slots(game, &self.player.prototype)
+            .iter()
+            .filter(|s| s.parent.is_some())
+            .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| w.get(o)).map_or(String::new(), |e| e.prototype.clone())))
+            .collect();
+        let mut spec = match vehicle::build_with(game, &self.player.prototype, &refit) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("машина игрока не пересобралась: {e:#}");
+                return;
+            }
+        };
+        apply_part_props(game, &mut spec, w, &parts);
+        let place = self.physics.car_transform(&self.player.car);
+        let (_, rot, pos) = place.to_scale_rotation_translation();
+        let fuel = self.player.car.fuel;
+        let health = w.get(v).and_then(|e| e.health);
+        self.physics.remove_car(&self.player.car);
+        for piece in self.player.parts.iter().chain(&self.player.wheels) {
+            if let Some(h) = piece.handle {
+                renderer.release_dynamic(h);
+            }
+        }
+        let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, self.player.belong);
+        unit.car.fuel = if spec.engine.max_fuel > 0.0 { fuel.min(spec.engine.max_fuel) } else { fuel };
+        if let Some((now, max)) = health {
+            unit.health = now;
+            unit.max_health = max.max(1.0);
+        }
+        for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty() && p.role != Role::Detail) {
+            if let Some((now, max)) = parts.get(&piece.slot).and_then(|&o| w.get(o)).and_then(|e| e.health) {
+                piece.durability = now;
+                piece.max_durability = max;
+            }
+        }
+        for g in &mut unit.guns {
+            if let Some((pool, shells)) = parts.get(&g.spec.slot).and_then(|o| w.props.get(o)).and_then(|p| p.shells) {
+                g.shells = shells.min(g.spec.charge_size);
+                if g.pool.is_some() {
+                    g.pool = Some(pool);
+                }
+            }
+        }
+        self.player = unit;
+        println!("машина игрока пересобрана: частей {}, орудий {}", spec.parts.len(), spec.guns.len());
+        for g in &spec.guns {
+            let affixes = parts.get(&g.slot).map(|&o| crate::affix::names(w, o).join(" ")).unwrap_or_default();
+            println!("  орудие {} [{affixes}] в {}: урон {:.1}, темп {:.1}/мин, дальность {:.0}, разброс {:.3}°, обойма {}, перезарядка {:.2} с", g.prototype, g.slot, g.damage * g.pellets as f32, g.firing_rate, g.firing_range, g.grouping_angle.to_degrees(), g.charge_size, g.recharging_time);
+        }
     }
 
     /// Ящики, которые задевает шар подбора машины игрока (`TakingRadius` прототипа против
@@ -4122,5 +4256,53 @@ fn along(points: &[Vec3], f: f32) -> Option<Vec3> {
 fn refit_basket(world: &mut world::World, id: i32, refit: &[(String, String)]) {
     if let Some((_, basket)) = refit.iter().find(|(slot, _)| slot == "BASKET") {
         world.set_basket(id, Some(basket.as_str()).filter(|b| !b.is_empty()));
+    }
+}
+
+/// Числа частей машины — по свойствам их объектов (`GetPropertyById`): у орудий урон (у дроби — на
+/// пулю, `BulletLauncher::GetDamage`), темп, дальность, разброс по точности (только у пулемётов,
+/// `BulletLauncher::SetPropertyById`), обойма, перезарядка; у кабины — мощность, скорость,
+/// управление, расход. Меняются только изменённые свойства (аффиксы): прочие уже посчитаны по
+/// прототипу при сборке.
+fn apply_part_props(game: &Game, spec: &mut vehicle::VehicleSpec, w: &world::World, parts: &std::collections::BTreeMap<String, i32>) {
+    use crate::affix::{ACCURACY, CHARGE_SIZE, CONTROL, DAMAGE, FIRING_RANGE, FIRING_RATE, FUEL_CONSUMPTION, MAX_SPEED, MAX_TORQUE, RECHARGING_TIME};
+    let changed = |obj: i32, id: u8| w.props.get(&obj).and_then(|p| p.values.get(&id)).copied();
+    for g in &mut spec.guns {
+        let Some(&obj) = parts.get(&g.slot) else { continue };
+        if let Some(v) = changed(obj, DAMAGE) {
+            g.damage = v / if g.kind == GunKind::Bullet { g.pellets.max(1) as f32 } else { 1.0 };
+        }
+        if let Some(v) = changed(obj, FIRING_RATE) {
+            g.firing_rate = v.max(0.01);
+        }
+        if let Some(v) = changed(obj, FIRING_RANGE) {
+            g.firing_range = v;
+        }
+        if let (Some(v), GunKind::Bullet) = (changed(obj, ACCURACY), g.kind) {
+            let max = game.death.max_grouping_angle;
+            g.grouping_angle = (max - max * v * 0.009_999_999_8).clamp(0.0, max);
+        }
+        if let Some(v) = changed(obj, CHARGE_SIZE) {
+            g.charge_size = (v as u32).max(1);
+        }
+        if let Some(v) = changed(obj, RECHARGING_TIME) {
+            g.recharging_time = v;
+        }
+    }
+    let cabin = spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| parts.get(&p.slot)).copied();
+    if let Some(obj) = cabin {
+        if let Some(v) = changed(obj, MAX_TORQUE) {
+            spec.engine.max_torque = v;
+        }
+        if let Some(v) = changed(obj, CONTROL) {
+            spec.engine.control = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = changed(obj, FUEL_CONSUMPTION) {
+            spec.engine.fuel_consumption = v;
+        }
+        // Свойство — в м/с, как `GetMaxSpeed`; у машины предел — в км/ч.
+        if let Some(v) = changed(obj, MAX_SPEED) {
+            spec.max_speed = v / 0.277_777_8;
+        }
     }
 }

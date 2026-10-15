@@ -55,6 +55,9 @@ pub struct Entity {
     /// Склад, в котором лежит предмет (`m_parentRepository`): владелец склада — машина или ящик.
     /// Лежащий на складе предмет в мире не виден.
     pub holder: Option<i32>,
+    /// Гнездо машины, в котором стоит часть (`VehiclePart::m_partName`): тогда родитель — машина
+    /// (`ComplexPhysicObj::m_vehicleParts`).
+    pub slot: Option<String>,
 }
 
 impl Entity {
@@ -81,6 +84,7 @@ impl Entity {
             destination: None,
             moving: false,
             holder: None,
+            slot: None,
         }
     }
 }
@@ -194,6 +198,9 @@ pub struct World {
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
     pub affixes: Rc<crate::affix::Affixes>,
     pub props: HashMap<i32, crate::affix::Props>,
+    /// Машины, у которых сменились части или их прочность (`SetPartByName`, ремонт): бой
+    /// пересоберёт их по реестру (`Drive::sync`).
+    pub parts_changed: std::collections::BTreeSet<i32>,
 }
 
 /// Прилавок здания (`WorkshopRepositoryType`) и имя его узла в сцене карты.
@@ -279,6 +286,7 @@ impl World {
                 destination: None,
                 moving: false,
                 holder: None,
+                slot: None,
             });
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
@@ -737,6 +745,65 @@ impl World {
         if let Some(p) = self.get_mut(parent) {
             p.children.push(child);
         }
+    }
+
+    /// Части машины по гнёздам (`m_vehicleParts`): живые дети машины, стоящие в гнезде.
+    pub fn parts_of(&self, vehicle: i32) -> std::collections::BTreeMap<String, i32> {
+        let Some(v) = self.get(vehicle) else { return Default::default() };
+        v.children.iter().filter_map(|&c| self.get(c)).filter(|e| e.alive).filter_map(|e| Some((e.slot.clone()?, e.id))).collect()
+    }
+
+    /// Часть в гнезде (`GetPartByName`).
+    pub fn part_in(&self, vehicle: i32, slot: &str) -> Option<i32> {
+        let v = self.get(vehicle)?;
+        v.children.iter().copied().find(|&c| self.get(c).is_some_and(|e| e.alive && e.slot.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(slot))))
+    }
+
+    /// Поставить часть в гнездо или снять (`Vehicle::SetPartByName`): новая уходит со склада, где
+    /// лежала, и становится ребёнком машины; прежняя часть гнезда остаётся ничьей — её номер
+    /// возвращается, а куда её деть, решает тот, кто менял (`AddThing`, продажа). Смена кузова меняет
+    /// поле склада машины (`_UpdateRepositoryOnChangeBasket`).
+    pub fn set_part(&mut self, vehicle: i32, slot: &str, obj: Option<i32>) -> Option<i32> {
+        let old = self.part_in(vehicle, slot);
+        if let Some(o) = old {
+            self.entities[vehicle as usize].children.retain(|&c| c != o);
+            let e = &mut self.entities[o as usize];
+            e.parent = None;
+            e.slot = None;
+        }
+        if let Some(n) = obj {
+            if let Some(h) = self.get(n).and_then(|e| e.holder) {
+                self.repo_take(h, n);
+            }
+            self.adopt(vehicle, n);
+            if let Some(e) = self.get_mut(n) {
+                e.slot = Some(slot.to_string());
+                e.holder = None;
+            }
+        }
+        if slot.eq_ignore_ascii_case("BASKET") {
+            let basket = obj.and_then(|o| self.get(o)).map(|e| e.prototype.clone());
+            self.set_basket(vehicle, basket.as_deref());
+        }
+        self.parts_changed.insert(vehicle);
+        old
+    }
+
+    /// Положить предмет в машину (`Vehicle::AddThing`): в кузов, а не влез — на «землю»: при открытой
+    /// «земле» — на её склад, иначе в новый ящик у машины (`FlushInReferenceChests`).
+    pub fn add_thing(&mut self, vehicle: i32, obj: i32) -> bool {
+        if self.repo_add_object(vehicle, obj) {
+            return true;
+        }
+        if self.repos.contains_key(&GROUND) {
+            return self.repo_add_object(GROUND, obj);
+        }
+        let size = self.get(obj).map_or((0, 0), |e| self.items.size_of(&e.prototype));
+        if !Repository::plain(self.items.ground_size).can_place(size, 1) {
+            return false;
+        }
+        self.to_ground(vehicle, vec![obj]);
+        true
     }
 
     /// `a` враждует с `b` (`Obj::bIsEnemyWith`): оба живы и `a` считает `b` врагом.

@@ -13,6 +13,7 @@ pub mod inventory;
 pub mod iteminfo;
 pub mod msgbox;
 pub mod shop;
+pub mod slots;
 pub mod text;
 
 use crate::formats::xml;
@@ -734,15 +735,28 @@ impl Ui {
     /// зеркально. Углы — только у панели больше угла; без углов полосы идут во всю длину.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_pane(&self, name: &str, flags: i32, rect: &Rect, clr: u32, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        self.paint_pane_state(name, flags, 0, rect, clr, original, clipped, out);
+    }
+
+    /// Ширина полосы рамки панели, которая заходит на окно (`m_barUsedWidth`), в состоянии `state`.
+    pub(super) fn pane_bar_used(&self, name: &str, state: usize) -> f32 {
+        let Some(pane) = self.panes.get(name) else { return 0.0 };
+        pane.frame[state].or(pane.frame[0]).and_then(|f| self.frames.get(f)).map_or(0.0, |f| f.bar_used)
+    }
+
+    /// То же в состоянии `state` (`PaneFlagBg`: 0 — обычное, 1 — нажатое, 2 — под мышью, 3 —
+    /// выключенное); чего у панели для состояния нет — берётся обычное.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_pane_state(&self, name: &str, flags: i32, state: usize, rect: &Rect, clr: u32, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         let Some(pane) = self.panes.get(name).or_else(|| self.panes.get("defaultWnd")) else { return };
-        let frame = pane.frame[0].and_then(|f| self.frames.get(f));
+        let frame = pane.frame[state].or(pane.frame[0]).and_then(|f| self.frames.get(f));
         let mut corner = frame.map_or(0.0, |f| f.corner);
         let corners = rect.w > corner && rect.h > corner && flags & 4 != 0;
         if !corners {
             corner = 0.0;
         }
         if flags & 1 != 0 {
-            if let Some(bg) = pane.bg[0].and_then(|b| self.backgrounds.get(b)) {
+            if let Some(bg) = pane.bg[state].or(pane.bg[0]).and_then(|b| self.backgrounds.get(b)) {
                 if let Some(tex) = &bg.texture {
                     let size = self.texture_size(tex);
                     let tu = if bg.repeat.0 { rect.w / size.0 } else { 1.0 };

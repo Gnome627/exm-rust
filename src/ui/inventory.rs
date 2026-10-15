@@ -259,10 +259,12 @@ struct TabButton {
     town: Option<[Option<PathBuf>; 2]>,
 }
 
-/// Предмет в руке (`DragSlot`): откуда, сам предмет и иконка; едет ли уже за курсором.
+/// Предмет в руке (`DragSlot`): откуда (склад или гнездо машины `from`), сам предмет и иконка;
+/// едет ли уже за курсором.
 #[derive(Clone)]
 struct Held {
     from: i32,
+    slot: Option<String>,
     item: Item,
     icon: Option<PathBuf>,
     started: bool,
@@ -319,6 +321,10 @@ pub struct Inventory {
     hover: Option<i32>,
     info: Vec<super::iteminfo::Row>,
     cursor_h: f32,
+    /// Окна кабины и кузова (`CabinWnd`, `BasketWnd`) и гнёзда частей на них (`VehiclePartWnd`).
+    cabin_wnd: Option<usize>,
+    basket_wnd: Option<usize>,
+    slots: super::slots::Slots,
 }
 
 /// Размер значка на предмете прилавка (`GeomSlot::AuxInfo::m_icoSz`).
@@ -419,7 +425,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: false, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game) })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: false, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui) })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -618,6 +624,9 @@ impl Inventory {
             let b = g.set(ui, self.vehicle.and_then(|v| sh.world.repos.get(&v)), &protos);
             ui.wnds[g.wnd].bounds = b;
         }
+        // Гнёзда частей на кабине и кузове (`CBWnd::FullUpdate`).
+        let basket = self.basket.as_ref().filter(|g| g.size.0 > 0).zip(self.basket_wnd).map(|(g, wnd)| super::slots::BasketGeom { wnd, grid: ui.wnds[g.wnd].bounds, max: g.max_grid, size: g.size, cell: g.cell });
+        self.slots.layout(ui, game, &sh.world, self.vehicle, self.cabin_wnd, basket);
         if let Some(g) = self.ground.as_mut().filter(|_| self.town.is_none()) {
             let b = g.set(ui, sh.world.repos.get(&GROUND), &protos);
             ui.wnds[g.wnd].bounds = b;
@@ -697,19 +706,19 @@ impl Inventory {
     }
 
     /// Мышь сдвинулась (координаты интерфейса 1920×1080).
-    pub fn mouse_move(&mut self, ui: &Ui, drive: &Drive, x: f32, y: f32) {
+    pub fn mouse_move(&mut self, ui: &Ui, drive: &Drive, game: &Game, x: f32, y: f32) {
         self.mouse = (x, y);
         if let Some(h) = self.held.as_mut() {
             if !h.started && ((x - h.press.0).abs() > DRAG_START || (y - h.press.1).abs() > DRAG_START) {
                 h.started = true;
             }
         }
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
     }
 
     /// Клетки под предметом в руке или под курсором (`UpdateCellBunchWhileDrag`,
     /// `UpdateCellBunchWhileNoDrag`).
-    fn update_bunches(&mut self, ui: &Ui, drive: &Drive) {
+    fn update_bunches(&mut self, ui: &Ui, drive: &Drive, game: &Game) {
         self.update_mark(ui, drive);
         self.hover = None;
         let (x, y) = self.mouse;
@@ -760,6 +769,50 @@ impl Inventory {
                 }
             }
         }
+        self.update_slots(ui, drive, game, held.as_ref());
+    }
+
+    /// Состояния гнёзд (`ItemWnd::OnUpdateWhileDrag`, `OnUpdateWhileNoDrag`, `OnDistantMouseIn`):
+    /// под курсором без переноса — выделено (и сведения о части), при переносе — встанет ли сюда
+    /// предмет; прочие гнёзда, куда он встанет, подсвечены рамкой.
+    fn update_slots(&mut self, ui: &Ui, drive: &Drive, game: &Game, held: Option<&Held>) {
+        use super::slots::State;
+        let under = self.slots.at(ui, self.mouse.0, self.mouse.1);
+        let Some(script) = drive.script.as_ref() else { return };
+        let sh = script.shared.borrow();
+        let w = &sh.world;
+        let sale = self.town.is_some();
+        for i in 0..self.slots.list.len() {
+            let s = &self.slots.list[i];
+            let state = match held {
+                Some(h) => {
+                    let own = h.from == s.vehicle && h.slot.as_deref() == Some(s.slot.as_str());
+                    let fits = !own && crate::garage::fits_slot(game, w, s.vehicle, &s.slot, h.item.obj);
+                    if under == Some(i) {
+                        // `CanAddDragItem`: в торговле прежней части нужно место в кузове.
+                        let room = !sale || s.obj.is_none_or(|o| o == h.item.obj || w.repos.get(&s.vehicle).is_some_and(|r| r.can_place(w.items.size_of(&w.get(o).map_or(String::new(), |e| e.prototype.clone())), 1)));
+                        if fits && room {
+                            State::Suitable
+                        } else if own {
+                            State::OwnPlace
+                        } else {
+                            State::Unsuitable
+                        }
+                    } else if fits {
+                        State::SuitableDistant
+                    } else {
+                        State::Unselected
+                    }
+                }
+                None if under == Some(i) && s.obj.is_some() => State::Selected,
+                None => State::Unselected,
+            };
+            let obj = s.obj;
+            self.slots.list[i].state = state;
+            if state == State::Selected && self.held.is_none() {
+                self.hover = obj;
+            }
+        }
     }
 
     /// Окно сведений о предмете под курсором (`RepositoryWnd::ShowInfo`, `ItemInfoWnd::Update`) —
@@ -771,7 +824,7 @@ impl Inventory {
             self.hover = None;
             return;
         }
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
         let Some(obj) = self.hover else { return };
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
@@ -814,7 +867,21 @@ impl Inventory {
                     let cell = g.to_cell(gx, gy);
                     if let Some(item) = g.item_at(cell) {
                         let icon = g.items.iter().find(|(it, _)| it.obj == item.obj).and_then(|(_, i)| i.clone());
-                        self.held = Some(Held { from: owner, item, icon, started: false, press: (x, y) });
+                        self.held = Some(Held { from: owner, slot: None, item, icon, started: false, press: (x, y) });
+                    }
+                }
+            }
+            // Гнездо с частью (`DragDropItemsWnd::OnMouseButton0` → `CreateDragSlotFromWndPt`): кабину и
+            // кузов так не снять (`CanChangeItem`).
+            if self.held.is_none() {
+                if let Some(i) = self.slots.at(ui, x, y) {
+                    let s = &self.slots.list[i];
+                    if let (Some(obj), false) = (s.obj, crate::garage::is_main_part(&s.slot)) {
+                        let item = drive.script.as_ref().and_then(|sc| sc.shared.borrow().world.repo_item(obj));
+                        if let Some(item) = item {
+                            let icon = drive.script.as_ref().and_then(|sc| sc.shared.borrow().world.get(obj).and_then(|e| ui.icon(&e.prototype)));
+                            self.held = Some(Held { from: s.vehicle, slot: Some(s.slot.clone()), item, icon, started: false, press: (x, y) });
+                        }
                     }
                 }
             }
@@ -832,7 +899,7 @@ impl Inventory {
             } else {
                 self.drop_held(ui, drive, game);
             }
-            self.update_bunches(ui, drive);
+            self.update_bunches(ui, drive, game);
             return false;
         }
         if self.in_shop() {
@@ -842,7 +909,7 @@ impl Inventory {
                     s.select(ui, i);
                 }
                 self.refresh(ui, drive, game);
-                self.update_bunches(ui, drive);
+                self.update_bunches(ui, drive, game);
                 return false;
             }
             let hit = self.shop.as_ref().map(|s| (s.row_at(ui, x, y), s.mode_at(ui, x, y)));
@@ -879,6 +946,35 @@ impl Inventory {
     /// иначе он возвращается на место.
     fn drop_held(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let Some(h) = self.held.take() else { return };
+        // На гнездо машины (`ItemWnd::AddItem` после `GiveUpItem` источника).
+        if let Some(i) = self.slots.at(ui, self.mouse.0, self.mouse.1) {
+            let (vehicle, slot) = (self.slots.list[i].vehicle, self.slots.list[i].slot.clone());
+            if self.slots.list[i].state == super::slots::State::Suitable {
+                self.install(ui, drive, game, &h, vehicle, &slot);
+            }
+            self.refresh(ui, drive, game);
+            return;
+        }
+        // Из гнезда — на склад (`ItemWnd::GiveUpItem`): на клетку кузова или «земли», или на прилавок —
+        // продажа.
+        if let Some(slot) = h.slot.clone() {
+            let target = self.grid_at(ui, self.mouse.0, self.mouse.1).map(|(o, _, _)| o);
+            let place = target.and_then(|o| self.grid_mut(o).and_then(|g| g.bunch).filter(|(_, s)| *s == Bunch::Suitable).map(|(b, _)| (o, (b.x0, b.y0))));
+            let counter = self.counter_owner.filter(|_| self.counter_shown());
+            if let (Some((to, origin)), Some(script)) = (place, drive.script.as_ref()) {
+                let mut sh = script.shared.borrow_mut();
+                if Some(to) == counter {
+                    if let Some(b) = self.shop_building {
+                        crate::garage::sell_from_slot(game, &mut sh.world, b, to, h.from, &slot);
+                    }
+                } else {
+                    crate::garage::uninstall_to(&mut sh.world, h.from, &slot, to, origin);
+                }
+            }
+            self.refresh(ui, drive, game);
+            self.update_bunches(ui, drive, game);
+            return;
+        }
         // Брошен на окно товаров — продажа (`WareWnd::AddItem`); не товар окно не берёт.
         if self.in_shop() && Some(h.from) == self.vehicle && self.shop.as_ref().is_some_and(|s| s.over_wares(ui, self.mouse.0, self.mouse.1)) {
             self.sell(ui, drive, game, h.item.obj);
@@ -902,6 +998,25 @@ impl Inventory {
         self.refresh(ui, drive, game);
     }
 
+    /// Поставить предмет из руки в гнездо: со склада или другого гнезда — `garage::install`, с
+    /// прилавка — покупка прямо в гнездо; отказ — окно сообщения.
+    fn install(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, h: &Held, vehicle: i32, slot: &str) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let counter = self.counter_owner.filter(|_| self.counter_shown());
+        let done = {
+            let mut sh = script.shared.borrow_mut();
+            match (Some(h.from) == counter && h.slot.is_none(), self.shop_building) {
+                (true, Some(b)) => crate::garage::buy_into_slot(game, &mut sh.world, b, h.from, h.item.obj, vehicle, slot),
+                _ => crate::garage::install(game, &mut sh.world, vehicle, slot, h.item.obj, self.town.is_some()),
+            }
+        };
+        if let Err(why) = done {
+            if !why.is_empty() {
+                self.message = Some(ui.string(why));
+            }
+        }
+    }
+
     /// Купить предмет прилавка в кузов (на клетку или на первое свободное место); отказ — окно
     /// сообщения.
     fn buy_from_counter(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) {
@@ -913,7 +1028,7 @@ impl Inventory {
             }
         }
         self.refresh(ui, drive, game);
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
     }
 
     /// Продать орудие или гаджет из кузова на прилавок; места на прилавке нет — «NotEnoughSpace».
@@ -924,7 +1039,7 @@ impl Inventory {
             self.message = Some(ui.string("NotEnoughSpace"));
         }
         self.refresh(ui, drive, game);
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
     }
 
     /// Правая кнопка (`RepositoryWnd::OnMouseButton1` → быстрый перенос): предмет — в другую
@@ -969,7 +1084,7 @@ impl Inventory {
             }
         }
         self.refresh(ui, drive, game);
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
     }
 
     /// Купить штуку товара строки (`WareList::SellWare`): отказ — окно сообщения.
@@ -999,7 +1114,7 @@ impl Inventory {
             s.rebuild(ui, game, &script.shared.borrow().world);
         }
         self.refresh(ui, drive, game);
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
     }
 
     /// «Взять всё» (`GroundWnd::PickUpAll`): не всё влезло — окно сообщения «Недостаточно места
@@ -1017,7 +1132,7 @@ impl Inventory {
     }
 
     /// Колесо мыши над «землёй» — прокрутка (`OnMouseWheel`), по клетке за щелчок.
-    pub fn wheel(&mut self, ui: &Ui, drive: &Drive, steps: f32) {
+    pub fn wheel(&mut self, ui: &Ui, drive: &Drive, game: &Game, steps: f32) {
         let (x, y) = self.mouse;
         if let Some((o, _, _)) = self.grid_at(ui, x, y).filter(|(o, _, _)| *o == GROUND || Some(*o) == self.counter_owner) {
             if let Some(g) = self.grid_mut(o) {
@@ -1025,7 +1140,7 @@ impl Inventory {
                 g.scroll = (g.scroll - steps * g.cell).clamp(0.0, g.max_scroll(h));
             }
         }
-        self.update_bunches(ui, drive);
+        self.update_bunches(ui, drive, game);
     }
 
     /// Свои рисунки окна поверх фона (`OnPaint` сеток и кнопок).
@@ -1036,6 +1151,8 @@ impl Inventory {
         if let Some((owner, g)) = self.grids().find(|(_, g)| g.wnd == id) {
             self.paint_grid(ui, owner, g, original, clipped, out);
         }
+        let hidden = self.held.as_ref().filter(|h| h.started).and_then(|h| Some((h.from, h.slot.as_deref()?)));
+        self.slots.paint(ui, id, original, clipped, hidden, out);
         if let Some(s) = self.shop.as_ref().filter(|_| self.in_shop()) {
             s.paint(ui, id, original, clipped, self.mouse, self.row_pressed, out);
         }

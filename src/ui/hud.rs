@@ -1011,7 +1011,7 @@ fn rotated(texture: Option<PathBuf>, at: (f32, f32), half: (f32, f32), color: u3
 }
 
 /// Спрайт, повёрнутый вокруг точки `pivot` (от его середины).
-fn rotated_about(texture: Option<PathBuf>, at: (f32, f32), half: (f32, f32), color: u32, angle: f32, pivot: (f32, f32)) -> Sprite {
+pub(super) fn rotated_about(texture: Option<PathBuf>, at: (f32, f32), half: (f32, f32), color: u32, angle: f32, pivot: (f32, f32)) -> Sprite {
     let (cx, cy) = at;
     let (hw, hh) = half;
     let (sn, cs) = angle.sin_cos();
@@ -1407,7 +1407,7 @@ impl Hud {
             return;
         }
         let Some(inv) = self.inventory.as_mut().filter(|i| i.open) else { return };
-        inv.mouse_move(&self.ui, drive, x, y);
+        inv.mouse_move(&self.ui, drive, game, x, y);
         let close = match action {
             // Крестик и выход из города решает сама панель (`escape`).
             "down" => inv.mouse_button(&mut self.ui, drive, game, true),
@@ -1417,7 +1417,7 @@ impl Hud {
                 false
             }
             "wheel" => {
-                inv.wheel(&self.ui, drive, steps);
+                inv.wheel(&self.ui, drive, game, steps);
                 false
             }
             _ => false,

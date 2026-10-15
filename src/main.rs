@@ -20,6 +20,7 @@ mod roads;
 mod affix;
 mod ai;
 mod combat;
+mod garage;
 mod generator;
 mod wanderers;
 mod weather;
@@ -460,6 +461,9 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     println!("взрывных волн: {}, ящиков: {} (не пустых {}: {})", drive.wave_count, contents.len(), full.len(), full.iter().take(12).cloned().collect::<Vec<_>>().join("; "));
                 }
                 if args.fire {
+                    for g in drive.player_gun_summary() {
+                        println!("орудие игрока {g}");
+                    }
                     println!("выстрелов: {}, попаданий: {}", drive.shots, drive.hits);
                     println!("уничтожено: турелей {}, машин {}, объектов {}", drive.destroyed[0], drive.destroyed[1], drive.destroyed[2]);
                     let k = drive.hit_kinds;

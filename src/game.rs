@@ -357,6 +357,8 @@ pub struct DeathProps {
     /// в сколько секунд ищется объект (`InfoObjUpdateTimeout`).
     pub info_area_radius: f32,
     pub info_update_timeout: f32,
+    /// Цена единицы здоровья машины в мастерской (`HealthUnitPrice`).
+    pub health_unit_price: f32,
 }
 
 impl DeathProps {
@@ -375,6 +377,7 @@ impl DeathProps {
             lock_timeout: 1.5,
             info_area_radius: 70.0,
             info_update_timeout: 0.2,
+            health_unit_price: 1.0,
         };
         // Нужное свойство лежит в одном из разделов файла — ищем по имени атрибута.
         fn attr<'a>(el: &'a xml::Element, name: &str) -> Option<&'a str> {
@@ -403,6 +406,7 @@ impl DeathProps {
             d.lock_timeout = number("LockTimeout").unwrap_or(d.lock_timeout);
             d.info_area_radius = number("InfoAreaRadius").map_or(d.info_area_radius, f32::trunc);
             d.info_update_timeout = number("InfoObjUpdateTimeout").unwrap_or(d.info_update_timeout);
+            d.health_unit_price = number("HealthUnitPrice").unwrap_or(d.health_unit_price);
         }
         d
     }

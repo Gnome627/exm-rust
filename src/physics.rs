@@ -522,6 +522,11 @@ impl Physics {
         }
     }
 
+    /// Убрать машину из мира насовсем: тело с коллайдерами корпуса (машину пересобирают).
+    pub fn remove_car(&mut self, car: &Car) {
+        self.remove_body(car.body);
+    }
+
     pub fn remove_body(&mut self, body: RigidBodyHandle) {
         self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
     }

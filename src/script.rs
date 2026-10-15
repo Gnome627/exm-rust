@@ -618,6 +618,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 destination: None,
                 moving: false,
                 holder: None,
+                slot: None,
             });
             sh.world.created.push(id);
             let team = sh.world.get(id).is_some_and(|e| is_team(&e.class));
@@ -1323,6 +1324,7 @@ impl Script {
                 destination: None,
                 moving: false,
                 holder: None,
+                slot: None,
             });
             sh.triggers.push(trigger);
         }

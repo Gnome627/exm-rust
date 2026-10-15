@@ -459,6 +459,11 @@ impl Catalog {
         self.resource.get(&prototype.to_ascii_lowercase()).and_then(|r| self.geom.get(r)).copied().unwrap_or((0, 0))
     }
 
+    /// Размер типа ресурса в клетках (`Resource::GetGeomSize`).
+    pub fn resource_size(&self, resource: &str) -> (i32, i32) {
+        self.geom.get(&resource.to_ascii_lowercase()).copied().unwrap_or((1, 1))
+    }
+
     /// Масса предмета для массы склада.
     pub fn mass_of(&self, prototype: &str) -> f32 {
         self.mass.get(&prototype.to_ascii_lowercase()).copied().unwrap_or(0.0)
