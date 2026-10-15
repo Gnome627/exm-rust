@@ -373,7 +373,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     }
                     for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: мышь {action} {x} {y}");
-                        hud.inventory_mouse(&drive, *x, *y, action, -1.0);
+                        hud.inventory_mouse(&drive, game, *x, *y, action, -1.0);
                     }
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
@@ -631,7 +631,7 @@ impl App {
         let Some(state) = &mut self.state else { return false };
         let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
         if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
-            hud.inventory_mouse(drive, x * 1920.0 / w, y * 1080.0 / h, action, steps);
+            hud.inventory_mouse(drive, &self.game, x * 1920.0 / w, y * 1080.0 / h, action, steps);
         }
         true
     }
@@ -745,7 +745,17 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if code == KeyCode::Escape && self.inventory_open() {
+                    let msgbox = self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.msgbox_open());
+                    if msgbox && matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter) {
+                        // Окно сообщения: `Enter` — первая кнопка, `Esc` — отмена.
+                        if event.state == ElementState::Pressed {
+                            if let Some(hud) = self.state.as_mut().and_then(|s| s.hud.as_mut()) {
+                                hud.msgbox_key(code != KeyCode::Escape);
+                            }
+                        }
+                    } else if msgbox {
+                        // Пока открыто окно сообщения, клавиши игре не идут.
+                    } else if code == KeyCode::Escape && self.inventory_open() {
                         if event.state == ElementState::Pressed {
                             if let Some(state) = &mut self.state {
                                 if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {

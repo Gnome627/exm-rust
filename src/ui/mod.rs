@@ -10,6 +10,7 @@
 
 pub mod hud;
 pub mod inventory;
+pub mod msgbox;
 pub mod text;
 
 use crate::formats::xml;
@@ -893,7 +894,8 @@ fn load_names(path: &std::path::Path, tag: &str, key: &str, value: &str) -> Hash
 /// Строки интерфейса: файлы из `UiStrings.xml` (`pathToUiStrings`) и `strings.xml` карты.
 fn load_strings(game: &Game, level: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let mut files: Vec<PathBuf> = Vec::new();
+    // Строки самой станции окон (`ui_pathToResource`: «OK», «Да», «Нет» у кнопок), потом игры.
+    let mut files: Vec<PathBuf> = game_path(game, game.config_str("ui_pathToResource").unwrap_or("data\\if\\strings\\uiEditStrings.xml")).into_iter().collect();
     let list = game.config_str("pathToUiStrings").unwrap_or("data\\if\\strings\\UiStrings.xml").to_string();
     if let Some(doc) = game_path(game, &list).and_then(|p| xml::load(&p).ok()) {
         files.extend(doc.children_named("Item").filter_map(|i| i.attr("file")).filter_map(|f| game_path(game, f)));

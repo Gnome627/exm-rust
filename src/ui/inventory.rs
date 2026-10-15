@@ -264,6 +264,8 @@ pub struct Inventory {
     cell_tex: [Option<PathBuf>; 5],
     /// Картинки кнопок: обычная, нажатая, под мышью, выключенная.
     buttons: std::collections::HashMap<usize, [Option<PathBuf>; 4]>,
+    /// Текст для окна сообщения (`RunMsgBoxDlg`), которое окну нужно показать.
+    pub message: Option<String>,
 }
 
 impl Inventory {
@@ -330,7 +332,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -554,7 +556,8 @@ impl Inventory {
         self.update_bunches(ui);
     }
 
-    /// «Взять всё» (`GroundWnd::PickUpAll`): не всё влезло — «Недостаточно места в кузове».
+    /// «Взять всё» (`GroundWnd::PickUpAll`): не всё влезло — окно сообщения «Недостаточно места
+    /// в кузове» (`RunMsgBoxDlg` с кнопкой «ОК»).
     pub fn pick_up_all(&mut self, ui: &mut Ui, drive: &Drive) {
         let (Some(script), Some(v)) = (drive.script.as_ref(), self.vehicle) else { return };
         if self.pick_all.is_some_and(|b| ui.wnds[b].style & super::WS_DISABLE != 0) {
@@ -562,8 +565,7 @@ impl Inventory {
         }
         let (all, added) = script.shared.borrow_mut().world.ground_pick_all(v);
         if all != added {
-            let text = ui.string("NotEnoughSpace");
-            script.shared.borrow_mut().messages.push(crate::script::Message { important: true, by_id: false, text, params: Vec::new() });
+            self.message = Some(ui.string("NotEnoughSpace"));
         }
         self.refresh(ui, drive);
     }

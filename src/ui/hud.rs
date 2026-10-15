@@ -1060,6 +1060,8 @@ pub struct Hud {
     last_ms: u64,
     /// Окно снаряжения (`MotherPanel`, вкладка «Инвентарь»).
     pub inventory: Option<super::inventory::Inventory>,
+    /// Открытое окно сообщения (`MsgBox`): модальное, поверх всего.
+    msgbox: Option<super::msgbox::MsgBox>,
 }
 
 impl Hud {
@@ -1112,7 +1114,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1326,8 +1328,30 @@ impl Hud {
                     println!("окно снаряжения открыто");
                 }
             }
-            "IM_UI_PICKUP_ALL" if inv.open => inv.pick_up_all(&mut self.ui, drive),
+            "IM_UI_PICKUP_ALL" if inv.open && self.msgbox.is_none() => inv.pick_up_all(&mut self.ui, drive),
             _ => {}
+        }
+        self.show_message(game);
+    }
+
+    /// Окно сообщения, о котором попросило окно снаряжения (`RunMsgBoxDlg` с кнопкой «ОК»).
+    fn show_message(&mut self, game: &Game) {
+        let Some(text) = self.inventory.as_mut().and_then(|i| i.message.take()) else { return };
+        if self.msgbox.is_none() {
+            self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &text, super::msgbox::MB_OK);
+        }
+    }
+
+    /// Открыто ли окно сообщения.
+    pub fn msgbox_open(&self) -> bool {
+        self.msgbox.is_some()
+    }
+
+    /// `Enter` или `Esc` в окне сообщения: оно закрывается (ответ — кнопка по умолчанию).
+    pub fn msgbox_key(&mut self, enter: bool) {
+        if let Some(m) = self.msgbox.take() {
+            let _ = m.key(enter);
+            m.close(&mut self.ui);
         }
     }
 
@@ -1340,7 +1364,19 @@ impl Hud {
 
     /// Мышь в окне снаряжения (координаты интерфейса 1920×1080): `move`, `down`, `up`, `right`,
     /// `wheel` (на `steps` щелчков).
-    pub fn inventory_mouse(&mut self, drive: &Drive, x: f32, y: f32, action: &str, steps: f32) {
+    pub fn inventory_mouse(&mut self, drive: &Drive, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
+        // Окно сообщения модальное: мышь — только ему.
+        if let Some(m) = self.msgbox.as_mut() {
+            let down = match action {
+                "down" => Some(true),
+                "up" => Some(false),
+                _ => None,
+            };
+            if m.mouse(&self.ui, x, y, down).is_some() {
+                self.msgbox.take().unwrap().close(&mut self.ui);
+            }
+            return;
+        }
         let Some(inv) = self.inventory.as_mut().filter(|i| i.open) else { return };
         inv.mouse_move(&self.ui, x, y);
         let close = match action {
@@ -1359,5 +1395,6 @@ impl Hud {
         if close {
             inv.hide(&mut self.ui, drive);
         }
+        self.show_message(game);
     }
 }
