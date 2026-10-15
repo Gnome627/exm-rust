@@ -41,8 +41,8 @@ struct TargetInfo {
     distance: usize,
     name: usize,
     resist: [usize; 3],
-    /// Цвета окон без угасания (`SetAlpha` меняет альфу в них).
-    colors: Vec<(usize, u32, u32)>,
+    /// Окно и все его потомки — им `SetAlpha` меняет альфу.
+    subtree: Vec<usize>,
     /// Цель есть; когда началось угасание (мс).
     shown: bool,
     fade: Option<u64>,
@@ -51,10 +51,10 @@ struct TargetInfo {
 impl TargetInfo {
     fn new(ui: &Ui, wnd: usize) -> Option<TargetInfo> {
         let f = |n: &str| ui.find(wnd, n);
-        let mut colors = Vec::new();
+        let mut subtree = Vec::new();
         let mut stack = vec![wnd];
         while let Some(w) = stack.pop() {
-            colors.push((w, ui.wnds[w].color, ui.wnds[w].text_color));
+            subtree.push(w);
             stack.extend(ui.wnds[w].children.iter().copied());
         }
         Some(TargetInfo {
@@ -66,17 +66,19 @@ impl TargetInfo {
             distance: f("wndDistance")?,
             name: f("wndName")?,
             resist: [f("wndPiercingIco")?, f("wndBlastIco")?, f("wndEnergyIco")?],
-            colors,
+            subtree,
             shown: false,
             fade: None,
         })
     }
 
-    /// `SetAlpha`: альфа фона и текста окна и всех его детей.
+    /// `SetAlpha`: альфа фона и текста окна и всех его детей поверх их нынешних цветов — имя
+    /// гаснет тем цветом, каким его окрасило отношение к цели.
     fn set_alpha(&self, ui: &mut Ui, alpha: u32) {
-        for &(w, color, text) in &self.colors {
-            ui.wnds[w].color = (alpha << 24) | (ui.resolve(color) & 0xFF_FFFF);
-            ui.wnds[w].text_color = (alpha << 24) | (ui.resolve(text) & 0xFF_FFFF);
+        for &w in &self.subtree {
+            let (color, text) = (ui.resolve(ui.wnds[w].color), ui.resolve(ui.wnds[w].text_color));
+            ui.wnds[w].color = (alpha << 24) | (color & 0xFF_FFFF);
+            ui.wnds[w].text_color = (alpha << 24) | (text & 0xFF_FFFF);
         }
     }
 

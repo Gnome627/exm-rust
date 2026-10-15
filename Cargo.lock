@@ -542,6 +542,7 @@ dependencies = [
  "rapier3d",
  "regex",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

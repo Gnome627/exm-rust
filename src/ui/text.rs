@@ -3,8 +3,11 @@
 //! цвет, `#` экранирует следующий знак, `$` и `&` не рисуются, `|` вне пары `&…|` — разрыв строки.
 //! Ширина знака — A+B+C из `fonts.xml`, рисуется он с отступом A своим прямоугольником текстуры.
 //!
-//! Шрифт окна — номер в `fonts.xml`. Оригинал подбирает растр под масштаб экрана; здесь знаки
-//! рисуются растром для масштаба 1 (пространство 1920×1080) и растягиваются вместе с интерфейсом.
+//! Шрифт окна — номер в списке шрифтов, как его раскладывает `GfxServer`: сперва растры
+//! `fonts.xml`, потом четыре шрифта схемы (`uiSchema2.xml`: заголовок, окно, подсказка, прочее —
+//! Arial 16 и 14) встают на места 0–3 (`RearrangeFonts`). Шрифты схемы — TTF, их знаки рисует
+//! Windows (GDI), как `Font::CreateFromTtf`. Растр готовится для пространства 1920×1080 и
+//! растягивается вместе с интерфейсом (оригинал растеризует под размер экрана).
 
 use super::{Rect, Sprite};
 use crate::formats::xml;
@@ -21,7 +24,10 @@ struct Glyph {
     uv: [f32; 4],
 }
 
+#[derive(Clone)]
 pub struct Font {
+    /// Шрифт Windows: имя, начертание, высота в единицах интерфейса (для `GetFontId`).
+    ttf: Option<(String, u32, u32)>,
     /// Страницы текстуры (`_00.dds`, `_01.dds`…) и их размер.
     pages: Vec<PathBuf>,
     size: (f32, f32),
@@ -70,9 +76,174 @@ pub fn load_fonts(game: &Game) -> Vec<Font> {
         // Страницы — тот же файл с номером `_NN` в конце имени.
         let name = file.to_string_lossy().to_string();
         let pages = (0..pages).map(|p| PathBuf::from(name.replace("_00.", &format!("_{p:02}.")))).collect();
-        out.push(Font { pages, size, glyphs });
+        out.push(Font { ttf: None, pages, size, glyphs });
     }
+    schema_fonts(game, &mut out);
     out
+}
+
+/// Шрифты схемы (`GfxServer::ReadSchema`): для заголовка, окна, подсказки и прочего — имя, размер
+/// (целое: «16.9» читается как 16) и начертание; найденный или созданный шрифт переезжает на
+/// место 0–3 (`RearrangeFonts`: если он стоит раньше места, на место встаёт его копия, а бывший там
+/// шрифт уходит в конец).
+fn schema_fonts(game: &Game, fonts: &mut Vec<Font>) {
+    let path = game.config_str("ui_pathToSchema").unwrap_or("data\\if\\frames\\uiSchema2.xml").to_string();
+    let Some(schema) = super::game_path(game, &path).and_then(|p| xml::load(&p).ok()).and_then(|r| r.child("schema").cloned()) else {
+        println!("интерфейс: не прочитана схема {path}");
+        return;
+    };
+    for (i, kind) in ["title", "wnd", "tooltip", "misc"].into_iter().enumerate() {
+        let face = schema.attr(&format!("{kind}FontFace")).unwrap_or("Arial").to_string();
+        let size: u32 = schema.attr(&format!("{kind}FontSize")).map(|v| v.trim().chars().take_while(char::is_ascii_digit).collect::<String>()).and_then(|v| v.parse().ok()).unwrap_or(12);
+        let style = match schema.attr(&format!("{kind}FontFlag")).map(|f| f.trim().to_ascii_lowercase()) {
+            None => 0,
+            Some(f) if f == "normal" => 0,
+            Some(f) if f == "bold" => 1,
+            Some(f) if f == "italic" => 2,
+            Some(_) => 3,
+        };
+        let key = (face.clone(), style, size);
+        let id = match fonts.iter().position(|f| f.ttf.as_ref() == Some(&key)) {
+            Some(id) => id,
+            None => match ttf(&face, size as f32, style) {
+                Some(f) => {
+                    fonts.push(Font { ttf: Some(key), ..f });
+                    fonts.len() - 1
+                }
+                None => {
+                    println!("интерфейс: не создан шрифт {face} {size}");
+                    continue;
+                }
+            },
+        };
+        if id < i {
+            fonts.push(fonts[id].clone());
+            let last = fonts.len() - 1;
+            fonts.swap(last, i);
+        } else if id > i {
+            fonts.swap(id, i);
+        }
+    }
+}
+
+/// Шрифт Windows (`Font::CreateFromTtf`): кегль — высота × 96/72 пикселей (высота знака, не
+/// ячейки; оригинал не знает о масштабе Windows и видит 96 точек на дюйм), знаки — белым на чёрном
+/// в 24-битную картинку слева направо рядами в пиксель зазором; в текстуре все четыре канала —
+/// синий байт. Знаки — всё, что есть в кодировке 1251.
+#[cfg(windows)]
+fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
+    use windows_sys::Win32::Foundation::SIZE;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let y = height;
+    let tex = if y <= 19.0 {
+        if y <= 13.0 {
+            (256, if y <= 8.0 { 128 } else { 256 })
+        } else {
+            (512, 256)
+        }
+    } else {
+        (512, 512)
+    };
+    let pixel = (96.0 * y * 0.013_888_889f32).round_ties_even() as i32;
+    let name = std::ffi::CString::new(face).ok()?;
+    let mut chars: Vec<char> = (0x20u8..=0xFF).filter_map(|b| encoding_rs::WINDOWS_1251.decode_without_bom_handling(&[b]).0.chars().next()).collect();
+    chars.dedup();
+    let key = format!("mem:font/{face}_{style}_{height}");
+    let mut font = Font { ttf: None, pages: Vec::new(), size: (tex.0 as f32, tex.1 as f32), glyphs: HashMap::new() };
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        SetMapMode(dc, MM_TEXT);
+        let hfont = CreateFontA(-pixel, 0, 0, 0, if style & 1 != 0 { 700 } else { 400 }, (style >> 1) & 1, 0, 0, RUSSIAN_CHARSET as u32, 0, 0, 0, 2, name.as_ptr() as *const u8);
+        if hfont.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        SelectObject(dc, hfont);
+        SetTextColor(dc, 0xFF_FFFF);
+        SetBkColor(dc, 0);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = tex.0;
+        info.bmiHeader.biHeight = -tex.1;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 24;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut page: HBITMAP = std::ptr::null_mut();
+        let (mut pen_x, mut pen_y, mut row_h) = (0i32, 0i32, 0i32);
+        // `UploadAtlasPage`: синий байт каждой точки — во все четыре канала.
+        let mut flush = |page: HBITMAP, bits: *mut std::ffi::c_void, font: &mut Font| {
+            if page.is_null() {
+                return;
+            }
+            GdiFlush();
+            let n = (tex.0 * tex.1) as usize;
+            let src = std::slice::from_raw_parts(bits as *const u8, n * 3);
+            let mut rgba = vec![0u8; n * 4];
+            for i in 0..n {
+                rgba[i * 4..i * 4 + 4].fill(src[i * 3]);
+            }
+            let path = PathBuf::from(format!("{key}_{:02}", font.pages.len()));
+            crate::render::ui::register_memory_texture(path.clone(), crate::formats::dds::Texture::from_rgba(tex.0 as u32, tex.1 as u32, rgba));
+            font.pages.push(path);
+            DeleteObject(page);
+        };
+        let mut open = |page: &mut HBITMAP, bits: &mut *mut std::ffi::c_void| -> bool {
+            *page = CreateDIBSection(dc, &info, DIB_RGB_COLORS, bits, std::ptr::null_mut(), 0);
+            if page.is_null() {
+                return false;
+            }
+            SelectObject(dc, *page);
+            true
+        };
+        if !open(&mut page, &mut bits) {
+            DeleteObject(hfont);
+            DeleteDC(dc);
+            return None;
+        }
+        for c in chars {
+            let mut wide = [0u16; 2];
+            let units = c.encode_utf16(&mut wide).len();
+            let mut sz: SIZE = std::mem::zeroed();
+            GetTextExtentPoint32W(dc, wide.as_ptr(), units as i32, &mut sz);
+            sz.cy += 1;
+            let mut abc: ABC = std::mem::zeroed();
+            if GetCharABCWidthsW(dc, c as u32, c as u32, &mut abc) == 0 {
+                abc = ABC { abcA: 0, abcB: sz.cx as u32, abcC: 0 };
+            }
+            let width = abc.abcA + abc.abcB as i32 + 2;
+            if width + pen_x + 1 > tex.0 {
+                pen_y += row_h + 1;
+                pen_x = 0;
+                row_h = 0;
+            }
+            if pen_y + sz.cy > tex.1 {
+                flush(page, bits, &mut font);
+                if !open(&mut page, &mut bits) {
+                    break;
+                }
+                (pen_x, pen_y, row_h) = (0, 0, 0);
+            }
+            row_h = row_h.max(sz.cy);
+            let xa = if abc.abcA < 0 { pen_x - abc.abcA } else { pen_x };
+            ExtTextOutW(dc, xa, pen_y, ETO_OPAQUE, std::ptr::null(), wide.as_ptr(), units as u32, std::ptr::null());
+            let (iw, ih) = (1.0 / tex.0 as f32, 1.0 / tex.1 as f32);
+            let uv = [pen_x as f32 * iw, pen_y as f32 * ih, (pen_x + width) as f32 * iw, (pen_y + sz.cy) as f32 * ih];
+            font.glyphs.insert(c, Glyph { a: abc.abcA as f32, b: width as f32 - 2.0, c: abc.abcC as f32, page: font.pages.len(), uv });
+            pen_x += width + 1;
+        }
+        flush(page, bits, &mut font);
+        DeleteObject(hfont);
+        DeleteDC(dc);
+    }
+    Some(font)
+}
+
+#[cfg(not(windows))]
+fn ttf(_face: &str, _height: f32, _style: u32) -> Option<Font> {
+    None
 }
 
 /// Знаки строки, которые рисуются, с цветом каждого (разметка `GetTextExtent`/`DrawStringRelClip`).
@@ -296,7 +467,7 @@ mod tests {
         for c in "abcd ".chars() {
             glyphs.insert(c, Glyph { a: 0.0, b: 10.0, c: 0.0, page: 0, uv: [0.0, 0.0, 0.1, 0.1] });
         }
-        let font = Font { pages: vec![PathBuf::new()], size: (100.0, 100.0), glyphs };
+        let font = Font { ttf: None, pages: vec![PathBuf::new()], size: (100.0, 100.0), glyphs };
         let lines = wrap(&font, "ab cd|ab", 0.0, 0.0, 45.0);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["ab ", "cd", "ab"]);

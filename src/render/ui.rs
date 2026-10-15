@@ -16,6 +16,20 @@ struct Vertex {
     color: [f32; 4],
 }
 
+/// Текстуры, собранные в памяти (страницы шрифтов Windows): путь-имя `mem:…` и картинка.
+static MEMORY: std::sync::Mutex<Option<HashMap<PathBuf, std::sync::Arc<dds::Texture>>>> = std::sync::Mutex::new(None);
+
+/// Отдать проходу интерфейса текстуру из памяти под именем `path`.
+pub fn register_memory_texture(path: PathBuf, texture: dds::Texture) {
+    if let Ok(mut m) = MEMORY.lock() {
+        m.get_or_insert_with(HashMap::new).insert(path, std::sync::Arc::new(texture));
+    }
+}
+
+fn memory_texture(path: &std::path::Path) -> Option<std::sync::Arc<dds::Texture>> {
+    MEMORY.lock().ok()?.as_ref()?.get(path).cloned()
+}
+
 pub struct UiPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -119,6 +133,11 @@ impl UiPass {
         for s in &self.sprites {
             let Some(path) = &s.texture else { continue };
             if self.textures.contains_key(path) {
+                continue;
+            }
+            if let Some(tex) = memory_texture(path) {
+                let bind = Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &tex));
+                self.textures.insert(path.clone(), Some(bind));
                 continue;
             }
             let bind = match dds::load(path) {

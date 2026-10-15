@@ -17,6 +17,10 @@ regex = "1"
 wgpu = "24"
 winit = "0.30"
 
+# Шрифты окон — растеризация TTF средствами Windows (GDI), как в `Font::CreateFromTtf` оригинала.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
+
 [profile.dev]
 opt-level = 1
 
