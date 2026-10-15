@@ -77,8 +77,9 @@ exm [карта] [параметры]
 Управление машиной — по раскладке профиля (`keybindings.lua`): газ, тормоз, руль, ручной тормоз,
 гудок, снаряжение.
 Камера как в игре: щелчок в окне забирает мышь, она вращает камеру вокруг машины, колесо
-меняет дистанцию; Tab отпускает мышь. F12 — свободная камера и обратно. Свободная камера: WASD — движение, Q/E — вниз/вверх,
-правая кнопка мыши — обзор, Shift — быстрее, колесо — скорость. Esc закрывает окна.";
+меняет дистанцию; Tab отпускает мышь; C — камеры по кругу (за машиной, с бампера, свободная — стрелки).
+Без машины: WASD — движение, Q/E — вниз/вверх, правая кнопка мыши — обзор, Shift — быстрее, колесо —
+скорость. Esc закрывает окна.";
 
 struct Args {
     map: String,
@@ -374,6 +375,9 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         if imp == "IM_CAR_HORN" {
                             drive.horn(level);
                         }
+                        if imp == "IM_CAR_SWITCHCAMERA" {
+                            drive.switch_camera(game);
+                        }
                         hud.impulse(imp, &mut drive, game);
                     }
                     if std::mem::take(&mut drive.town_entered) {
@@ -625,6 +629,9 @@ impl App {
         if name == "IM_CAR_HORN" {
             drive.horn(&self.level);
         }
+        if name == "IM_CAR_SWITCHCAMERA" {
+            drive.switch_camera(&self.game);
+        }
         hud.impulse(name, drive, &self.game);
         // Окно снаряжения модальное: игра стоит, мышь — системе, нажатое сбрасывается
         // (`GUI_BeginModalDlg`: `ResetAllImpulses`).
@@ -693,6 +700,9 @@ impl App {
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
             drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free;
+            // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
+            let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;
+            drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
             // Окно снаряжения ставит игру на паузу.
             if state.hud.as_ref().is_some_and(|h| h.inventory_open()) {
                 state.pending = 0.0;
@@ -812,11 +822,6 @@ impl App {
                         // `Esc` в оригинале открывает меню игры (`IM_MODE_GAME_MENU`); меню пока нет.
                     } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
                         self.capture(false);
-                    } else if code == KeyCode::F12 && event.state == ElementState::Pressed && !event.repeat {
-                        // Свободная камера (своя отладочная клавиша; `F` в раскладке — гудок).
-                        if let Some(state) = &mut self.state {
-                            state.free = !state.free || state.drive.is_none();
-                        }
                     } else if event.state == ElementState::Pressed {
                         if !event.repeat {
                             let impulses: Vec<String> = self.bindings.impulses(code).map(str::to_string).collect();

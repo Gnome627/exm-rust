@@ -369,6 +369,9 @@ pub struct Unit {
     look_radius: f32,
     /// Габариты корпуса; взрывная волна при гибели; число настоящих частей (без стволов и подвески).
     size: Vec3,
+    /// Точка бамперной камеры (`m_bumperPoint`): от начала модели 0,2 высоты вверх и полдлины
+    /// плюс 0,1 м вперёд по размеру машины оригинала (коробка частей).
+    bumper: Vec3,
     blast: Option<Blast>,
     real_parts: usize,
     /// Предел скорости кабины, м/с (`GetMaxSpeed`: оригинал переводит `MaxSpeed` из км/ч при
@@ -492,6 +495,10 @@ impl Unit {
             radius: game.prototype_f32(&spec.prototype, "IntersectionRadius").unwrap_or(0.0),
             look_radius: game.prototype_f32(&spec.prototype, "LookRadius").unwrap_or(0.0),
             size: spec.size(),
+            bumper: {
+                let size = spec.parts_box.1 - spec.parts_box.0;
+                Vec3::new(0.0, size.y * 0.2, size.z * 0.5 + 0.1)
+            },
             blast: spec.blast,
             max_speed: spec.max_speed / 3.6,
             recollection: combat::Recollection::default(),
@@ -996,6 +1003,17 @@ pub struct Chest {
     gone: bool,
 }
 
+/// Режимы камеры (`CameraModes`): по `IM_CAR_SWITCHCAMERA` они идут по кругу (`OnGameSwitchCamera`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CameraMode {
+    Follow,
+    Bumper,
+    Fly,
+}
+
+/// Скорость свободной камеры, м/с (`camSpeed`).
+const FLY_SPEED: f32 = 200.0;
+
 /// Поездка машины игрока по пути въезда или выезда города (`Vehicle::SetExternalPath` + катсцена
 /// `Town::_StartCinematic`): точки пути, следующая, въезд ли это; камера летит по своим точкам
 /// за 7 секунд (`Cinematic::Play(7.0)`), глядя на машину.
@@ -1163,6 +1181,13 @@ pub struct Drive {
     camera_max_dist: f32,
     pub orbit_yaw: f32,
     pub orbit_pitch: f32,
+    /// Режим камеры (`m_player.m_cameraMode`): за машиной, с бампера, свободная; у бамперной —
+    /// место и поворот, догоняющие машину; у свободной — место, поворот и куда её ведут стрелки
+    /// (`m_flyCamMove`, в осях взгляда).
+    pub camera_mode: CameraMode,
+    bumper: Option<(Vec3, Quat)>,
+    fly: (Vec3, f32, f32),
+    pub fly_move: Vec3,
     /// Текущая дистанция и та, к которой она идёт.
     rho: f32,
     desired: f32,
@@ -1298,6 +1323,10 @@ impl Drive {
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
             nearby_chests: 0,
+            camera_mode: CameraMode::Follow,
+            bumper: None,
+            fly: (Vec3::ZERO, 0.0, 0.0),
+            fly_move: Vec3::ZERO,
             towns: Vec::new(),
             near_town: None,
             town_ride: None,
@@ -3493,13 +3522,52 @@ impl Drive {
         self.projectiles.len()
     }
 
+    /// Следующий режим камеры (`OnGameSwitchCamera`, если в `config.cfg` `g_switchCameraAllow`):
+    /// за машиной → с бампера → свободная (смотрит на восток, `lookAt(origin + x)`) → за машиной.
+    pub fn switch_camera(&mut self, game: &Game) {
+        if !game.config_str("g_switchCameraAllow").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")) {
+            return;
+        }
+        self.camera_mode = match self.camera_mode {
+            CameraMode::Follow => {
+                self.bumper = None;
+                CameraMode::Bumper
+            }
+            CameraMode::Bumper => {
+                self.fly = (self.camera_pos, 90.0, 0.0);
+                CameraMode::Fly
+            }
+            CameraMode::Fly => CameraMode::Follow,
+        };
+        println!("камера: {:?}", self.camera_mode);
+    }
+
     pub fn turn_camera(&mut self, dx: f32, dy: f32) {
+        // Бамперную камеру мышь не вращает, свободную — вращает сама по себе.
+        match self.camera_mode {
+            CameraMode::Bumper => return,
+            CameraMode::Fly => {
+                self.fly.1 = (self.fly.1 + dx * MOUSE_SENSITIVITY).rem_euclid(360.0);
+                self.fly.2 = (self.fly.2 - dy * MOUSE_SENSITIVITY).clamp(-89.0, 89.0);
+                return;
+            }
+            CameraMode::Follow => {}
+        }
         self.orbit_yaw = (self.orbit_yaw + dx * MOUSE_SENSITIVITY).rem_euclid(360.0);
         self.orbit_pitch = (self.orbit_pitch - dy * MOUSE_SENSITIVITY).clamp(-80.0, 35.0);
     }
 
     pub fn zoom_camera(&mut self, steps: f32) {
         self.desired = (self.desired - steps * 2.0).clamp(3.0, self.camera_max_dist);
+    }
+
+    /// Камера не за машиной: прицел — по её же лучу взгляда.
+    fn camera_at(&mut self, pos: Vec3, dir: Vec3) -> (Vec3, Vec3) {
+        let reach = self.physics.ray_distance(&self.player.car, pos, dir, AIM_REACH).unwrap_or(AIM_REACH);
+        self.aim = pos + dir * reach;
+        (self.look_from, self.look_dir) = (pos, dir);
+        self.camera_pos = pos;
+        (pos, pos + dir)
     }
 
     /// Куда встать камере следования и куда смотреть. Камера стоит на луче взгляда позади
@@ -3516,6 +3584,34 @@ impl Drive {
             if let Some(pos) = along(&r.camera, (r.time / 7.0).min(1.0)) {
                 return (pos, car);
             }
+        }
+        match self.camera_mode {
+            // С бампера (`CM_BUMPER`): точка бампера (`Unit::bumper`); место догоняет её с
+            // отставанием не больше 2 м,
+            // поворот — так же (`SLerp` на 5 × время кадра).
+            CameraMode::Bumper => {
+                let place = self.physics.car_transform(&self.player.car);
+                let (_, rot, _) = place.to_scale_rotation_translation();
+                let org = place.transform_point3(self.player.bumper);
+                let k = (dt * 5.0).min(1.0);
+                let (old, old_rot) = self.bumper.unwrap_or((org, rot));
+                let lag = ((org - old) * k + old - org).clamp_length_max(2.0);
+                let pos = org + lag;
+                let r = old_rot.slerp(rot, k);
+                self.bumper = Some((pos, r));
+                let dir = r * Vec3::Z;
+                return self.camera_at(pos, dir);
+            }
+            // Свободная (`CM_FLYCAMERA`): стрелки ведут её со скоростью `camSpeed` в осях взгляда.
+            CameraMode::Fly => {
+                let dir = render::look_dir(self.fly.1, self.fly.2);
+                let right = Vec3::Y.cross(dir).normalize_or_zero();
+                let up = dir.cross(right);
+                let m = self.fly_move;
+                self.fly.0 += (right * m.x + up * m.y + dir * m.z) * FLY_SPEED * dt;
+                return self.camera_at(self.fly.0, dir);
+            }
+            CameraMode::Follow => {}
         }
         let target = car + Vec3::Y * self.camera_height;
         let step = CAMERA_DISTANCE_SPEED * dt;

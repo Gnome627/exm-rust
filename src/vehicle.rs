@@ -189,6 +189,10 @@ pub struct VehicleSpec {
     pub camera_max_dist: f32,
     /// Коробки корпуса в осях машины: номер части, центр и полуразмеры (шасси, кабина, кузов).
     pub hull: Vec<(usize, Vec3, Vec3)>,
+    /// Коробка машины по частям, как `Vehicle::_AdjustSizeAndBumperPoint`: место каждой части ±
+    /// половина размера её модели, начало координат — всегда внутри. Из неё — размер машины
+    /// оригинала и точка бамперной камеры.
+    pub parts_box: (Vec3, Vec3),
     /// Шары орудий: номер части, центр, радиус. Корпусу они не мешают, но пули в них попадают.
     pub gun_balls: Vec<(usize, Vec3, f32)>,
     pub guns: Vec<GunSpec>,
@@ -260,6 +264,7 @@ fn assemble(game: &Game, prototype: &str, refit: &[(String, String)]) -> Result<
         wheels: Vec::new(),
         mass: 0.0,
         mass_size: vec3(game.prototype_attr(prototype, "MassSize")).unwrap_or(Vec3::new(3.0, 2.0, 8.0)),
+        parts_box: (Vec3::ZERO, Vec3::ZERO),
         mass_offset: vec3(game.prototype_attr(prototype, "MassTranslation")).unwrap_or(Vec3::ZERO),
         max_speed: 80.0,
         steering_speed: game.prototype_f32(prototype, "SteeringSpeed").unwrap_or(1.0),
@@ -443,6 +448,11 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
     });
     let index = spec.parts.len() - 1;
 
+    {
+        let half = (Vec3::from(model.bbox_max) - Vec3::from(model.bbox_min)) * 0.5;
+        let at = local.w_axis.truncate();
+        spec.parts_box = (spec.parts_box.0.min(at - half), spec.parts_box.1.max(at + half));
+    }
     let (lo, hi) = model.visible_bounds().unwrap_or((model.bbox_min, model.bbox_max));
     let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
     if kind.is_some() {
