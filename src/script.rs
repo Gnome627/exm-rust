@@ -71,6 +71,10 @@ pub struct Trigger {
     /// События с объектом: `GE_OBJECT_ENTERS_LOCATION` и прочие.
     pub events: Vec<(String, String)>,
     pub has_script: bool,
+    /// Путь ролика для `GE_START_CINEMATIC_FLY` (`flypath`) и сообщение для
+    /// `GE_START_CINEMATIC_MSG` (`msgid`).
+    pub fly_path: String,
+    pub msg_id: i32,
     /// Чем вызван (`GetCallObjName`) и счётчик (`IncCount`).
     pub call_obj: String,
     pub count: i32,
@@ -81,8 +85,16 @@ pub struct Shared {
     pub world: World,
     pub triggers: Vec<Trigger>,
     pub report: Report,
-    /// Скрипт запустил катсцену: её пока нет, поэтому она сразу «кончается».
-    pub cinematic: bool,
+    /// Катсцена (`cinematic.rs`): пути камеры, очередь роликов, ход, панель катсцены. События
+    /// катсцены последнего шага скриптов (их же разбирают триггеры) — для боя: въезд в город.
+    pub cine: crate::cinematic::Cinematic,
+    pub cine_events: Vec<crate::cinematic::Event>,
+    /// Просьбы скриптов к камере игры: развернуть за машину игрока
+    /// (`SetCameraBehindPlayerVehicle`), повернуть к объекту (`SetCameraDirectionToObj`).
+    pub camera_behind: bool,
+    pub camera_to: Option<i32>,
+    /// Корень игры: катсцена ищет файлы путей и от него.
+    pub cine_root: PathBuf,
     /// Матрицы решений ИИ, их имена, реестр функций ИИ по именам и ИИ объектов.
     pub matrices: Vec<Matrix>,
     pub matrix_names: HashMap<String, usize>,
@@ -1022,6 +1034,37 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
+                // Езда машины по внешнему пути и её управление из скриптов (`Vehicle::SetExternalPathByName`,
+                // `PlaceToEndOfPath`, `SetThrottle`, `SetCustomLinearVelocity`, `SetCustomControlEnabled`);
+                // пути нет — путь пуст. Ответ — номер пути (`m_pathIndex`).
+                "SetExternalPathByName" if class == "Vehicle" => f!(move |lua, (_, name): (Value, mlua::String)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let path = sh.world.external_paths.get(&text(&name.as_bytes())).cloned().unwrap_or_default();
+                    sh.world.commands.push(Command::ExternalPath(id, path));
+                    sh.world.path_index += 1;
+                    Ok(sh.world.path_index)
+                }),
+                "PlaceToEndOfPath" if class == "Vehicle" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::PlaceToEndOfPath(id));
+                    Ok(())
+                }),
+                "SetThrottle" | "SetCustomLinearVelocity" if class == "Vehicle" => {
+                    let throttle = key == "SetThrottle";
+                    f!(move |lua, (_, v): (Value, Value)| {
+                        let v = num(&v);
+                        let c = if throttle { Command::Throttle(id, v) } else { Command::LinearVelocity(id, v) };
+                        shared(lua).borrow_mut().world.commands.push(c);
+                        Ok(())
+                    })
+                }
+                "SetCustomControlEnabled" if class == "Vehicle" => f!(move |lua, (_, v): (Value, Value)| {
+                    shared(lua).borrow_mut().world.commands.push(Command::CustomControl(id, truthy(&v)));
+                    Ok(())
+                }),
+                // Анимация моделей (`AnimatedModel::SetNodeAction`, `SetNextForAnimation`) — этап 6:
+                // модели пока стоят без анимации.
+                "SetNodeAction" | "SetNextForAnimation" => f!(move |_, _: Variadic<Value>| Ok(())),
                 "GetReward" if class.starts_with("DynamicQuest") => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.dynamic.get(id).map_or(0, |q| q.reward))),
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
@@ -1113,9 +1156,14 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             println!("lua: {}", parts.join(" "));
             Ok(())
         }),
-        // Катсцен пока нет (этап 5): запущенная сразу кончается (`GE_END_CINEMATIC`).
-        (Handle::Global(g), "StartCinematic") if g == "Cinematic" => f!(move |lua, _: Variadic<Value>| {
-            shared(lua).borrow_mut().cinematic = true;
+        (Handle::Global(g), _) if g == "Cinematic" => cinematic_method(lua, key),
+        // Панель катсцены (`CinemaPanel::AddMessage`, `ClearMessages`).
+        (Handle::Global(g), "AddMessage") if g == "g_CinemaPanel" => f!(move |lua, (_, id, delay): (Value, Value, Value)| {
+            shared(lua).borrow_mut().cine.panel.add(num(&id) as i32, num(&delay));
+            Ok(())
+        }),
+        (Handle::Global(g), "ClearMessages") if g == "g_CinemaPanel" => f!(move |lua, _: Value| {
+            shared(lua).borrow_mut().cine.panel.clear_messages();
             Ok(())
         }),
         (Handle::Global(g), "AllowNavPoints" | "AllowVehicles" | "AllowTurrets" | "AllowDistances") if g == "Radar" => {
@@ -1215,6 +1263,279 @@ fn activate(t: &mut Trigger, clock: f64) {
         t.state = State::Wait;
         t.due = clock + t.period.unwrap_or(0.0) as f64;
     }
+}
+
+/// Число из значения Lua (`asFloat`): не число — 0.
+fn num(v: &Value) -> f32 {
+    match v {
+        Value::Integer(i) => *i as f32,
+        Value::Number(n) => *n as f32,
+        _ => 0.0,
+    }
+}
+
+/// Катсцена карты (`Cinematic` при загрузке уровня): затемнение и пружина камеры из `config.cfg`,
+/// папка путей — карта, сообщения панели — строки карты (`strings.xml`) и общие
+/// (`ui_pathToStrings`).
+fn new_cinematic(root: &Path, map_dir: &Path) -> crate::cinematic::Cinematic {
+    let config = crate::game::read_config(root);
+    let f = |k: &str, d: f32| config.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
+    let global = config.get("ui_pathtostrings").map_or_else(|| root.join("data/if/diz/strings.xml"), |p| root.join(p.replace('\\', "/")));
+    let panel = crate::cinematic::Panel::load(&[global, map_dir.join("strings.xml")]);
+    let mut c = crate::cinematic::Cinematic::new(f("cinematicfadeperiod", 1.0), f("cinematic_spring_coeff", 0.7), panel);
+    c.set_folder(map_dir);
+    c
+}
+
+/// Цели катсцены — куда смотреть и от чего считать точки (`_GetPointToLookAt`, `_GetBasePoint`):
+/// места живых объектов реестра.
+fn cine_objects(sh: &mut Shared) {
+    let ids = [sh.cine.cur.look_at_id, sh.cine.cur.base_id];
+    let objects = ids.iter().filter(|&&id| id != -1).filter_map(|&id| sh.world.get(id).filter(|e| e.alive).map(|e| (id, (e.pos, e.rot)))).collect();
+    sh.cine.set_objects(objects);
+}
+
+/// Ход катсцены (`HandleCinematic`) с местами целей.
+fn cine_handle(sh: &mut Shared, dt: f32) {
+    cine_objects(sh);
+    sh.cine.handle(dt);
+}
+
+/// Методы катсцены (`GetCinematic()`, `RT_CLASS_EXPORTS(Cinematic)`): флаги — `asBool`, числа —
+/// `asFloat`.
+fn cinematic_method(lua: &Lua, key: &str) -> mlua::Result<Function> {
+    macro_rules! f {
+        ($body:expr) => {
+            lua.create_function($body)
+        };
+    }
+    let root = shared(lua).borrow().cine_root.clone();
+    match key {
+        "Load" => f!(move |lua, (_, file): (Value, mlua::String)| Ok(flag(shared(lua).borrow_mut().cine.load(&text(&file.as_bytes()), &root)))),
+        "SetPath" => f!(move |lua, (_, name): (Value, mlua::String)| Ok(flag(shared(lua).borrow_mut().cine.set_path(&text(&name.as_bytes()))))),
+        "SetPathFromPos" => f!(move |lua, (_, pos, rot, name): (Value, Value, Value, mlua::String)| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            sh.cine.set_path(&text(&name.as_bytes()));
+            sh.cine.set_from_pos(read_vector(&pos).unwrap_or(Vec3::ZERO), read_quat(&rot));
+            Ok(())
+        }),
+        "Play" => f!(move |lua, (_, t): (Value, Value)| {
+            shared(lua).borrow_mut().cine.play(num(&t));
+            Ok(())
+        }),
+        // В оригинале и время, и номер точки читаются из первого аргумента.
+        "PlayFromPoint" => f!(move |lua, (_, t): (Value, Value)| {
+            shared(lua).borrow_mut().cine.play_from_point(num(&t), num(&t) as i32);
+            Ok(())
+        }),
+        "Stop" => f!(move |lua, _: Value| {
+            shared(lua).borrow_mut().cine.stop();
+            Ok(())
+        }),
+        "InPlay" => f!(move |lua, _: Value| Ok(flag(shared(lua).borrow().cine.in_play()))),
+        "StartCinematic" => f!(move |lua, _: Value| {
+            shared(lua).borrow_mut().cine.start();
+            Ok(())
+        }),
+        "LoadDefaults" => f!(move |lua, _: Value| {
+            shared(lua).borrow_mut().cine.load_defaults();
+            Ok(())
+        }),
+        "SetAim" => f!(move |lua, (_, at): (Value, Value)| {
+            shared(lua).borrow_mut().cine.set_aim(read_vector(&at).unwrap_or(Vec3::ZERO));
+            Ok(())
+        }),
+        "SetAimToID" | "SetBaseToId" => {
+            let aim = key == "SetAimToID";
+            f!(move |lua, (_, id): (Value, Value)| {
+                let id = num(&id) as i32;
+                let s = shared(lua);
+                let cur = &mut s.borrow_mut().cine.cur;
+                if aim {
+                    cur.look_at_id = id;
+                } else {
+                    cur.base_id = id;
+                }
+                Ok(())
+            })
+        }
+        "SetRelativePoints" | "SetRelativeRotations" | "SetLookTo" | "SetWaitWhenStop" | "SetLerpFromPreviousItem" => {
+            let key = key.to_string();
+            f!(move |lua, (_, v): (Value, Value)| {
+                let v = truthy(&v);
+                let s = shared(lua);
+                let cur = &mut s.borrow_mut().cine.cur;
+                match key.as_str() {
+                    "SetRelativePoints" => cur.relative_points = v,
+                    "SetRelativeRotations" => cur.relative_rotations = v,
+                    "SetLookTo" => cur.look_to = v,
+                    "SetWaitWhenStop" => cur.wait_when_stop = v,
+                    _ => cur.lerp_from_previous = v,
+                }
+                Ok(())
+            })
+        }
+        "SetFolder" => f!(move |lua, (_, folder): (Value, mlua::String)| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let folder = sh.cine_root.join(text(&folder.as_bytes()).replace('\\', "/"));
+            sh.cine.set_folder(&folder);
+            Ok(())
+        }),
+        // Облёт: фи, тэта, радиус, время, откуда, имя пути.
+        "FlyAround" => f!(move |lua, (_, phi, theta, radius, time, from, name): (Value, Value, Value, Value, Value, Value, Value)| {
+            let name = match &name {
+                Value::String(n) => text(&n.as_bytes()),
+                _ => String::new(),
+            };
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            cine_objects(&mut sh);
+            sh.cine.fly_around(num(&phi), num(&theta), num(&radius), num(&time), read_vector(&from).unwrap_or(Vec3::ZERO), &name);
+            Ok(())
+        }),
+        _ => missing(lua, "Cinematic", key),
+    }
+}
+
+/// Кватернион из таблицы Lua (`Quaternion`): `x, y, z, w` или `[1]…[4]`.
+fn read_quat(v: &Value) -> Quat {
+    let Value::Table(t) = v else { return Quat::IDENTITY };
+    let get = |k: &str, i: i64, d: f32| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).unwrap_or(d);
+    Quat::from_xyzw(get("x", 1, 0.0), get("y", 2, 0.0), get("z", 3, 0.0), get("w", 4, 1.0))
+}
+
+/// Глобальные функции катсцен (`globalscriptfuncs.cpp`, `server.cpp`).
+fn install_cinematic(lua: &Lua, g: &Table) -> mlua::Result<()> {
+    g.set("GetCinematic", lua.create_function(|lua, _: Variadic<Value>| lua.create_userdata(Handle::Global("Cinematic".into())))?)?;
+    // `SetCinematicFadeParams(вход, выход)`: оба — числа (логическое значение — ошибка, флаг не
+    // меняется), флаги 1 и 2 текущего ролика.
+    g.set(
+        "SetCinematicFadeParams",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            if args.len() != 2 {
+                return Ok(());
+            }
+            for (i, bit) in [(0, 1), (1, 2)] {
+                let (Value::Integer(_) | Value::Number(_)) = &args[i] else { return Ok(()) };
+                if num(&args[i]).abs() > 0.000_01 {
+                    sh.cine.cur.flags |= bit;
+                } else {
+                    sh.cine.cur.flags &= !bit;
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    // `SetCinematicCinemaPanel(видна)`: флаг 4 — ролик без панели (полос и сообщений).
+    g.set(
+        "SetCinematicCinemaPanel",
+        lua.create_function(|lua, v: Value| {
+            let visible = match &v {
+                Value::Boolean(b) => *b,
+                Value::Integer(_) | Value::Number(_) => num(&v) != 0.0,
+                Value::Nil => false,
+                _ => return Ok(()),
+            };
+            let s = shared(lua);
+            let cur = &mut s.borrow_mut().cine.cur;
+            if visible {
+                cur.flags &= 0xFB;
+            } else {
+                cur.flags |= 4;
+            }
+            Ok(())
+        })?,
+    )?;
+    // `ChangeMode`: 0 или «GS_GAME» — в игру, 1 или «GS_CINEMATIC» — катсцена.
+    g.set(
+        "ChangeMode",
+        lua.create_function(|lua, v: Value| {
+            let state = match &v {
+                Value::Integer(_) | Value::Number(_) => num(&v) as i32,
+                Value::String(s) => match text(&s.as_bytes()).as_str() {
+                    "GS_GAME" => 0,
+                    "GS_CINEMATIC" => 1,
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
+            };
+            if matches!(state, 0 | 1) {
+                let s = shared(lua);
+                let mut sh = s.borrow_mut();
+                cine_objects(&mut sh);
+                sh.cine.change_mode(state == 1);
+            }
+            Ok(())
+        })?,
+    )?;
+    // `UpdateCinematic(время)` — ход катсцены на это время (`HandleCinematic`).
+    g.set(
+        "UpdateCinematic",
+        lua.create_function(|lua, v: Value| {
+            let s = shared(lua);
+            cine_handle(&mut s.borrow_mut(), num(&v));
+            Ok(())
+        })?,
+    )?;
+    // `EndCinematic()` (`n_EndCinematic`): только снимает признак катсцены на сервере.
+    g.set(
+        "EndCinematic",
+        lua.create_function(|lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().cine.in_cinematic = false;
+            Ok(())
+        })?,
+    )?;
+    // Все объекты и так идут в катсцене (`m_flags` объекта с рождения 17, бит 0x10 — «в катсцене»).
+    g.set("AddToCinematic", lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
+    g.set(
+        "SetCameraBehindPlayerVehicle",
+        lua.create_function(|lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().camera_behind = true;
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "SetCameraDirectionToObj",
+        lua.create_function(|lua, v: Value| {
+            if let Value::Integer(_) | Value::Number(_) = v {
+                shared(lua).borrow_mut().camera_to = Some(num(&v) as i32);
+            }
+            Ok(())
+        })?,
+    )?;
+    // `GetCameraPos()`: место камеры, её поворот (вида) и точка, куда она смотрит.
+    g.set(
+        "GetCameraPos",
+        lua.create_function(|lua, _: Variadic<Value>| {
+            let cam = shared(lua).borrow().cine.cam;
+            let (forward, _) = crate::cinematic::view_dirs(cam.rot);
+            let q: Function = lua.globals().get("Quaternion")?;
+            let rot: Value = q.call((cam.rot.x, cam.rot.y, cam.rot.z, cam.rot.w))?;
+            Ok((vector(lua, cam.pos)?, rot, vector(lua, cam.pos + forward * 100.0)?))
+        })?,
+    )?;
+    // `RuleConsole("имя значение")`: переменные консоли катсцены; прочие — в сводку.
+    g.set(
+        "RuleConsole",
+        lua.create_function(|lua, cmd: mlua::String| {
+            let cmd = text(&cmd.as_bytes());
+            let mut parts = cmd.split_whitespace();
+            let (Some(name), value) = (parts.next(), parts.next().and_then(|v| v.parse::<f32>().ok())) else { return Ok(()) };
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            match (name.to_ascii_lowercase().as_str(), value) {
+                ("cinematic_spring_coeff", Some(v)) => sh.cine.spring = v,
+                ("cinematicfadeperiod", Some(v)) => sh.cine.fade_period = v,
+                _ => *sh.report.missing.entry(format!("RuleConsole({name})")).or_default() += 1,
+            }
+            Ok(())
+        })?,
+    )?;
+    Ok(())
 }
 
 /// Векторы — таблицы с полями `x, y, z`, как их читают скрипты (`pos.x`).
@@ -1326,7 +1647,11 @@ impl Script {
             world,
             triggers: Vec::new(),
             report: Report::default(),
-            cinematic: false,
+            cine: new_cinematic(root, map_dir),
+            cine_events: Vec::new(),
+            camera_behind: false,
+            camera_to: None,
+            cine_root: root.to_path_buf(),
             matrices: Vec::new(),
             matrix_names: HashMap::new(),
             funcs: Vec::new(),
@@ -1508,26 +1833,10 @@ impl Script {
                 Ok(())
             })?,
         )?;
-        // Затемнение и полосы катсцены, режим игры (`SetCinematicFadeParams`, `SetCinematicCinemaPanel`,
-        // `ChangeMode`, `UpdateCinematic`) — пока катсцен нет, ничего не делают.
-        for name in ["SetCinematicFadeParams", "SetCinematicCinemaPanel", "ChangeMode", "UpdateCinematic"] {
-            g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
-        }
+        install_cinematic(lua, &g)?;
         // Музыка (`PlayCustomMusic`, `StopPlayingCustomMusic`) — звук будет на этапе 6.
         for name in ["PlayCustomMusic", "StopPlayingCustomMusic"] {
             g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
-        }
-        // Катсцена — глобальный объект; пока её нет, его методы только отмечаются в сводке.
-        g.set("GetCinematic", lua.create_function(|lua, _: Variadic<Value>| lua.create_userdata(Handle::Global("Cinematic".into())))?)?;
-        // Катсцен пока нет: запущенная катсцена сразу кончается (`GE_END_CINEMATIC`).
-        for name in ["StartCinematic", "Fly", "FlyAround", "FlyLinked"] {
-            g.set(
-                name,
-                lua.create_function(|lua, _: Variadic<Value>| {
-                    shared(lua).borrow_mut().cinematic = true;
-                    Ok(())
-                })?,
-            )?;
         }
         Ok(())
     }
@@ -1535,6 +1844,23 @@ impl Script {
     /// Дать объекту ИИ по матрице его прототипа (`DecisionMatrix`).
     pub fn attach_ai(&self, id: i32) {
         attach_ai(&self.lua, id);
+    }
+
+    /// Ход катсцены перед шагом мира (`HandleCinematic(dt)` в `FrameMove` до `Client::Update`).
+    pub fn cinematic(&self, dt: f32) {
+        cine_handle(&mut self.shared.borrow_mut(), dt);
+    }
+
+    /// После шага мира: ход без времени, снова взгляд на цель (`HandleCinematic(0)`,
+    /// `UpdateCameraRotation`), кадр панели катсцены (её `OnPaint`, часы — `dt`).
+    pub fn cinematic_after(&self, dt: f32) {
+        let mut sh = self.shared.borrow_mut();
+        let sh = &mut *sh;
+        cine_handle(sh, 0.0);
+        if sh.cine.state != crate::cinematic::State::NotInited {
+            sh.cine.update_camera_rotation();
+        }
+        sh.cine.panel_frame(dt);
     }
 
     /// Выполнить строку Lua (текст в UTF-8 переводится в cp1251, как у файлов игры).
@@ -1598,11 +1924,19 @@ impl Script {
                 due: 0.0,
                 events: Vec::new(),
                 has_script: false,
+                fly_path: String::new(),
+                msg_id: -1,
                 call_obj: String::new(),
                 count: 0,
             };
             for e in t.children_named("event") {
                 let id = e.attr("eventid").unwrap_or("").trim().to_string();
+                if id == "GE_START_CINEMATIC_FLY" {
+                    trigger.fly_path = e.attr("flypath").unwrap_or("").to_string();
+                }
+                if id == "GE_START_CINEMATIC_MSG" {
+                    trigger.msg_id = e.attr("msgid").and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
+                }
                 if id == "GE_TIME_PERIOD" {
                     trigger.period = Some(e.attr_f32("timeout").unwrap_or(0.0));
                 } else {
@@ -1663,9 +1997,15 @@ impl Script {
             let first = sh.world.clock == 0.0;
             sh.world.clock += dt as f64;
             let clock = sh.world.clock;
-            let cinematic = std::mem::take(&mut sh.cinematic);
-            // Игровое время идёт в `GameTimeMult` раз быстрее, кроме катсцен и паузы (`ObjContainer::Update`).
-            if !cinematic && !sh.world.time_paused {
+            // События катсцены (`PostPlayerEvent`) — триггерам и бою.
+            let cine = std::mem::take(&mut sh.cine.events);
+            for e in cine.iter().filter(|e| !matches!(e, crate::cinematic::Event::In)) {
+                println!("t={:.1} с: катсцена: {e:?}", clock);
+            }
+            sh.cine_events = cine.clone();
+            // Игровое время идёт в `GameTimeMult` раз быстрее, кроме катсцен (`m_InCinematic`) и
+            // паузы (`ObjContainer::Update`).
+            if !sh.cine.in_cinematic && !sh.world.time_paused {
                 let mult = sh.combat.game_time_mult;
                 sh.world.time.advance(mult * dt);
             }
@@ -1718,7 +2058,9 @@ impl Script {
                 for (event, obj) in &t.events {
                     let hit = match event.as_str() {
                         "GE_GAME_START" => first,
-                        "GE_END_CINEMATIC" | "GE_SKIP_CINEMATIC" => cinematic,
+                        "GE_START_CINEMATIC_FLY" => cine.iter().any(|c| matches!(c, crate::cinematic::Event::StartFly(p) if *p == t.fly_path)),
+                        "GE_START_CINEMATIC_MSG" => cine.iter().any(|c| matches!(c, crate::cinematic::Event::StartMsg(m) if *m == t.msg_id)),
+                        e if e.contains("CINEMATIC") => cine.iter().any(|c| c.name() == e),
                         "GE_OBJECT_DIE" | "GE_VEHICLE_WITHOUT_HEALTH" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
                         "GE_TARGET_REACHED" | "GE_TARGET_UNREACHED" => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
                         e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),

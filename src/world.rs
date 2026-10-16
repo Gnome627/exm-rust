@@ -96,6 +96,14 @@ pub enum Command {
     SetRotation(i32, Quat),
     SetHealth(i32, f32),
     Kill(i32),
+    /// Машина едет по внешнему пути (`Vehicle::SetExternalPath`): точки на земле.
+    ExternalPath(i32, Vec<glam::Vec2>),
+    /// `Vehicle::PlaceToEndOfPath`: на последнюю точку пути носом вдоль последнего отрезка.
+    PlaceToEndOfPath(i32),
+    /// `Vehicle::SetThrottle`, `SetCustomLinearVelocity`, `SetCustomControlEnabled`.
+    Throttle(i32, f32),
+    LinearVelocity(i32, f32),
+    CustomControl(i32, bool),
 }
 
 /// Игровое время оригинала (`GameTime`): миллисекунды; в году 12 месяцев по 31 дню (но
@@ -212,6 +220,10 @@ pub struct World {
     pub schwarz: HashMap<i32, u32>,
     /// Сила игрока включает его деньги (`cp_schwarzIncludesMoney`, по умолчанию да).
     pub schwarz_money: bool,
+    /// Внешние пути карты (`ExternalPaths`, `external_paths.xml`): точки на земле по имени.
+    pub external_paths: HashMap<String, Vec<glam::Vec2>>,
+    /// Счётчик путей машин (`Vehicle::m_pathIndex`).
+    pub path_index: i32,
 }
 
 /// Человек (`ai::Npc`): свойства из сцены (`SetPropertyById`: `ModelName`, `skin`, `cfg`,
@@ -277,6 +289,14 @@ impl World {
             w.collect(game, doc, None);
         }
         w.hire_barmen(game);
+        // `ExternalPaths::Load`: путь без имени и повтор имени пропускаются.
+        if let Ok(doc) = xml::load(&map_dir.join("external_paths.xml")) {
+            for p in doc.children_named("Path") {
+                let Some(name) = p.attr("Name").map(str::trim).filter(|n| !n.is_empty()) else { continue };
+                let points = p.children_named("Point").filter_map(|pt| pt.attr_floats("coord").filter(|c| c.len() >= 2).map(|c| glam::Vec2::new(c[0], c[1]))).collect();
+                w.external_paths.entry(name.to_string()).or_insert(points);
+            }
+        }
         // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
         let chests: Vec<i32> = w.entities.iter().filter(|e| e.kind == Kind::Chest).map(|e| e.id).collect();
         for chest in chests {

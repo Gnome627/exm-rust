@@ -1149,6 +1149,8 @@ pub struct Hud {
     asking: bool,
     /// Таймер охоты (`CounterWnd`): окно и табло минут и секунд.
     counter: Option<(usize, Digital)>,
+    /// Окна катсцены: панель с полосами и сообщениями, затемнение.
+    cinema: Option<super::cinema::Cinema>,
 }
 
 impl Hud {
@@ -1181,6 +1183,7 @@ impl Hud {
         for id in CHILDREN {
             load(&mut ui, id, main);
         }
+        let cinema = load(&mut ui, "IW_WND_CINEMA_PANEL", root).map(|w| super::cinema::Cinema::new(&mut ui, w));
         // Окно прячется выниманием из родителя (`RemoveChild`), а не битом видимости: у окна со
         // снятым битом дети рисуются. Пока не нужны: значки «рядом ящики» и «рядом город»,
         // окно босса, таймер охоты (`CounterWnd::NeedShow`), сведения о цели (цели нет); индикатор
@@ -1201,7 +1204,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, asking: false, counter: None };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, asking: false, counter: None, cinema };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1276,8 +1279,23 @@ impl Hud {
             inv.update_info(&self.ui, drive, game);
         }
         self.show_message(game);
-        // В городе и в катсцене въезда/выезда главного окна нет (`ShowWindow(155, false)`).
-        let town_mode = drive.in_town.is_some() || drive.riding();
+        // Катсцена: панель и затемнение; интерфейс игры она прячет (`InterfaceManager::Show(false)`)
+        // и закрывает модальные окна (`CloseAllModalWithCancelRet`).
+        let cine = drive.cinema_view();
+        if let Some(c) = self.cinema.as_mut() {
+            c.update(&mut self.ui, game, &cine);
+        }
+        if drive.take_close_modals() && drive.in_town.is_none() {
+            if let Some(m) = self.msgbox.take() {
+                m.close(&mut self.ui);
+                self.msgbox_closed(0);
+            }
+            if let Some(inv) = self.inventory.as_mut().filter(|i| i.open) {
+                inv.hide(&mut self.ui, drive);
+            }
+        }
+        // В городе и в катсцене главного окна нет (`ShowWindow(155, false)`).
+        let town_mode = drive.in_town.is_some() || cine.gui_hidden;
         let attached = self.ui.wnds[self.main].parent.is_some();
         if town_mode && attached {
             self.ui.detach(self.main);
@@ -1412,7 +1430,7 @@ impl Hud {
     /// Спрайты кадра.
     pub fn sprites(&self) -> Vec<Sprite> {
         let speed = self.speedometer.as_ref().map(|s| (s.wnd, s.pointer.clone(), s.at, s.angle));
-        self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
+        let mut out = self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
             // Края индикатора урона (`IgrokaMochatWnd::OnPaint`): белые с альфой вспышки.
             if let Some(b) = self.borders.as_ref().filter(|b| b.wnd == id) {
                 for i in 0..4 {
@@ -1437,6 +1455,9 @@ impl Hud {
             if let Some(inv) = self.inventory.as_ref() {
                 inv.paint(&self.ui, id, original, clipped, out);
             }
+            if let Some(c) = self.cinema.as_ref() {
+                c.paint(&self.ui, id, original, clipped, out);
+            }
         }, &|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
             if let Some(r) = self.radar.as_ref().filter(|r| r.wnd == id) {
                 r.sprites(&self.ui, original, clipped, out);
@@ -1444,7 +1465,10 @@ impl Hud {
             if let Some(inv) = self.inventory.as_ref() {
                 inv.paint_over(&self.ui, id, original, clipped, out);
             }
-        })
+        });
+        // Затемнение катсцены — над всеми окнами (`MoveChildToFirstPosition`).
+        out.extend(self.cinema.as_ref().and_then(|c| c.fade_sprite(&self.ui)));
+        out
     }
 }
 

@@ -49,7 +49,12 @@ impl Bindings {
 
     /// Импульсы режима `GS_GAME`, которые даёт нажатая клавиша без модификатора.
     pub fn impulses(&self, key: KeyCode) -> impl Iterator<Item = &str> {
-        self.list.iter().filter(move |b| b.mode == "GS_GAME" && b.keys.len() == 1 && key_code(&b.keys[0]) == Some(key)).map(|b| b.impulse.as_str())
+        self.impulses_in("GS_GAME", key)
+    }
+
+    /// Импульсы режима `mode` (`GS_GAME`, `GS_CINEMATIC`…) от клавиши без модификатора.
+    pub fn impulses_in<'a>(&'a self, mode: &'a str, key: KeyCode) -> impl Iterator<Item = &'a str> {
+        self.list.iter().filter(move |b| b.mode == mode && b.keys.len() == 1 && key_code(&b.keys[0]) == Some(key)).map(|b| b.impulse.as_str())
     }
 
     /// Нажат ли импульс (`GetImpulseState`): держится хоть одна его клавиша.

@@ -819,6 +819,14 @@ impl Physics {
         body.set_angvel(Vector3::zeros(), true);
     }
 
+    /// Скорость машины по её курсу (`Vehicle::SetCustomLinearVelocity`): вращение — ноль.
+    pub fn set_car_velocity(&mut self, body: RigidBodyHandle, speed: f32) {
+        let body = &mut self.bodies[body];
+        let forward = body.rotation() * Vector3::z();
+        body.set_linvel(forward * speed, true);
+        body.set_angvel(Vector3::zeros(), true);
+    }
+
     /// Масса машины в единицах оригинала.
     pub fn car_mass(&self, car: &Car) -> f32 {
         car.game_mass

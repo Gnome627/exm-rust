@@ -9,6 +9,7 @@
 //! `ui::hud`.
 
 pub mod bar;
+pub mod cinema;
 pub mod garage;
 pub mod hud;
 pub mod inventory;

@@ -1022,16 +1022,23 @@ pub enum CameraMode {
 /// Скорость свободной камеры, м/с (`camSpeed`).
 const FLY_SPEED: f32 = 200.0;
 
-/// Поездка машины игрока по пути въезда или выезда города (`Vehicle::SetExternalPath` + катсцена
-/// `Town::_StartCinematic`): точки пути, следующая, въезд ли это; камера летит по своим точкам
-/// за 7 секунд (`Cinematic::Play(7.0)`), глядя на машину.
+/// Поездка машины игрока по пути въезда или выезда города (`Town::SendVehicleIn`,
+/// `SendVehicleOff`): город, въезд ли это, номер пути машины (`m_PlayerPathIndex`), отложенная
+/// постановка на начало пути (`m_VehicleShouldBeMoved`: первая и последняя точки) — её делает
+/// проявление катсцены (`_OnInCinematic`).
 struct TownRide {
     town: usize,
+    entering: bool,
+    index: i32,
+    placement: Option<Vec<glam::Vec2>>,
+}
+
+/// Внешний путь машины (`Vehicle::SetExternalPath`, `m_pPath`, `m_pathNum`): точки на земле,
+/// следующая, номер пути.
+struct ExtPath {
     points: Vec<Vec3>,
     next: usize,
-    entering: bool,
-    camera: Vec<Vec3>,
-    time: f32,
+    index: i32,
 }
 
 /// Чем заменить машину игрока и её части в проверочном прогоне (`--vehicle`, `--part`).
@@ -1101,6 +1108,26 @@ pub struct Drive {
     near_town: Option<usize>,
     town_ride: Option<TownRide>,
     pub in_town: Option<usize>,
+    /// Внешние пути машин по номеру объекта, счётчик путей; машины на своём управлении
+    /// (`SetCustomControlEnabled`) и их газ (`SetThrottle`).
+    ext_paths: HashMap<i32, ExtPath>,
+    path_index: i32,
+    custom: std::collections::HashSet<i32>,
+    throttles: HashMap<i32, f32>,
+    /// Педали игрока, которые держит машина, пока идёт катсцена: `Controls` в ней не зовётся, и у
+    /// машины остаётся последнее (`SetThrottle` скриптов его меняет).
+    held: physics::Input,
+    /// Камера была у катсцены на прошлом кадре; верх и увеличение камеры кадра.
+    cine_owned: bool,
+    /// Проверочный ключ `--skip-intro` и место `--car`: катсцены первой секунды карты кончаются
+    /// сразу, машина через секунду встаёт в точку снова (конец вступления r1m1 ставит её на старт).
+    pub skip_intro: Option<Option<[f32; 3]>>,
+    /// Модели пустышек скриптов (`DummyObject`) по номеру объекта и убранные (`Remove`) — их
+    /// модели снимет `sync`.
+    placed_models: HashMap<i32, usize>,
+    unplaced: Vec<usize>,
+    pub camera_up: Vec3,
+    pub camera_zoom: f32,
     pub town_entered: bool,
     settlements: Vec<(i32, f32)>,
     avoid: pilot::Avoidance,
@@ -1343,6 +1370,17 @@ impl Drive {
             near_town: None,
             town_ride: None,
             in_town: None,
+            ext_paths: HashMap::new(),
+            path_index: 0,
+            custom: Default::default(),
+            throttles: HashMap::new(),
+            held: physics::Input::default(),
+            cine_owned: false,
+            skip_intro: None,
+            placed_models: HashMap::new(),
+            unplaced: Vec::new(),
+            camera_up: Vec3::Y,
+            camera_zoom: 1.0,
             town_entered: false,
             target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
             settlements: Vec::new(),
@@ -1665,11 +1703,6 @@ impl Drive {
         }
     }
 
-    /// Машина игрока едет по пути въезда или выезда.
-    pub fn riding(&self) -> bool {
-        self.town_ride.is_some()
-    }
-
     /// Горит ли значок «рядом город» (сообщение 66568 из `_OnObjectEntersLocation`).
     pub fn town_nearby(&self) -> bool {
         self.in_town.is_none() && self.town_ride.is_none() && self.near_town.map(|i| &self.towns[i]).is_some_and(|t| !t.ruined && t.open_gate && self.tolerance(t.belong, self.player.belong) > game::ENEMY)
@@ -1678,7 +1711,7 @@ impl Drive {
     /// Гудок (`IM_CAR_HORN` → `Town::_OnPlayerVehicleHorn`): машина в локации въезда, город её
     /// пускает — въезд (`SendVehicleIn`).
     pub fn horn(&mut self, level: &Level) {
-        if self.town_nearby() && !self.player.dead {
+        if self.town_nearby() && !self.player.dead && !self.cinematic_mode() {
             if let Some(t) = self.near_town {
                 self.send_in(t, level);
             }
@@ -1686,20 +1719,53 @@ impl Drive {
     }
 
     /// Въезд (`Town::SendVehicleIn`): без пути — сразу интерфейс города и камера в его точке; с
-    /// путём — машина встаёт на начало пути носом к концу и едет по нему под катсцену, интерфейс
-    /// откроется, когда она доедет.
+    /// путём — машина неуязвима, едет по пути (на его начало её поставит проявление катсцены, а до
+    /// того она едет туда, где стоит), камера — катсцена города.
     fn send_in(&mut self, t: usize, level: &Level) {
         let town = self.towns[t].clone();
         if town.entry.vehicle.is_empty() {
             self.enter_town(t);
             return;
         }
-        self.put_on_path(&town.entry.vehicle, level);
-        self.town_ride = Some(TownRide { town: t, points: self.path_points(&town.entry.vehicle, level), next: 0, entering: true, camera: town.entry.camera.iter().map(|c| *c + town.pos).collect(), time: 0.0 });
+        let index = self.set_ext_path(Who::Player, &town.entry.vehicle, level);
+        self.town_ride = Some(TownRide { town: t, entering: true, index, placement: Some(town.entry.vehicle.clone()) });
+        self.start_town_cinematic(town.entry.camera.iter().map(|c| *c + town.pos).collect(), false);
         println!("въезд в {}", town.name);
     }
 
-    /// Машина доехала до конца пути въезда (или пути нет): игрок в городе.
+    /// Катсцена въезда и выезда (`Town::_StartCinematic`): затемнения на входе и выходе, камера
+    /// летит по точкам пути города за 7 с (`Play(7.0)`), смотрит на машину игрока и ждёт в конце
+    /// (`SetWaitWhenStop`), пока машина не доедет. На выезде затемнение входа пропускается
+    /// (`HandleCinematic(cinematicFadePeriod)` в `SendVehicleOff`).
+    fn start_town_cinematic(&mut self, points: Vec<Vec3>, exit: bool) {
+        let vehicle = self.entities.first().copied().flatten().unwrap_or(-1);
+        let Some(script) = self.script.as_ref() else { return };
+        let period = {
+            let mut sh = script.shared.borrow_mut();
+            let at = sh.cine.cam.pos;
+            let c = &mut sh.cine;
+            c.load_defaults();
+            c.cur.flags = 3;
+            c.change_mode(true);
+            let mut states: Vec<crate::cinematic::PathState> = points.iter().map(|&p| crate::cinematic::PathState { point: p, ..Default::default() }).collect();
+            if states.is_empty() {
+                states.push(crate::cinematic::PathState { point: at, ..Default::default() });
+            }
+            c.set_camera_states(states);
+            c.cur.look_to = true;
+            c.cur.look_at_id = vehicle;
+            c.cur.wait_when_stop = true;
+            c.play(7.0);
+            c.start();
+            c.fade_period
+        };
+        if exit {
+            script.cinematic(period);
+        }
+    }
+
+    /// Машина доехала до конца пути въезда (или пути нет): игрок в городе, камера — в точке
+    /// города (`66540`, `CM_CONST`).
     fn enter_town(&mut self, t: usize) {
         self.town_ride = None;
         self.in_town = Some(t);
@@ -1724,14 +1790,39 @@ impl Drive {
             return;
         }
         self.put_on_path(&town.exit.vehicle, level);
+        let index = self.set_ext_path(Who::Player, &town.exit.vehicle, level);
         if quick {
-            let end = *town.exit.vehicle.last().unwrap();
-            let body = self.player.car.body();
-            self.physics.place_car(body, Vec3::new(end.x, level.terrain.height(end.x, end.y) + 1.2, end.y), None);
+            self.place_to_end_of_path(Who::Player, level);
             return;
         }
-        self.town_ride = Some(TownRide { town: t, points: self.path_points(&town.exit.vehicle, level), next: 0, entering: false, camera: town.exit.camera.iter().map(|c| *c + town.pos).collect(), time: 0.0 });
+        self.town_ride = Some(TownRide { town: t, entering: false, index, placement: None });
+        self.start_town_cinematic(town.exit.camera.iter().map(|c| *c + town.pos).collect(), true);
         println!("выезд из {}", town.name);
+    }
+
+    /// События катсцены для поездки по городу (`Town::_OnInCinematic`, `_OnSkipCinematic`):
+    /// проявление ставит машину на начало пути; конец или пропуск — машина в конец пути, после
+    /// въезда — интерфейс города.
+    fn town_cinematic_events(&mut self, level: &Level) {
+        let Some(events) = self.script.as_ref().map(|s| s.shared.borrow().cine_events.clone()) else { return };
+        use crate::cinematic::Event;
+        for e in events {
+            match e {
+                Event::EnterFadeIn | Event::In => {
+                    if let Some(path) = self.town_ride.as_mut().and_then(|r| r.placement.take()) {
+                        self.put_on_path(&path, level);
+                    }
+                }
+                Event::End | Event::Skip => {
+                    let Some(r) = self.town_ride.take() else { continue };
+                    self.place_to_end_of_path(Who::Player, level);
+                    if r.entering {
+                        self.enter_town(r.town);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Точки пути на земле.
@@ -1748,36 +1839,148 @@ impl Drive {
         self.physics.place_car(body, Vec3::new(first.x, level.terrain.height(first.x, first.y) + 1.2, first.y), rot);
     }
 
-    /// Газ и руль на пути въезда или выезда (водитель ИИ к следующей точке); доехала — въезд или
-    /// выезд кончился.
-    fn town_ride_input(&mut self) -> Option<physics::Input> {
-        let place = self.physics.car_transform(&self.player.car);
-        let velocity = self.physics.car_velocity(&self.player.car);
-        let pos = place.w_axis.truncate();
-        let r = self.town_ride.as_mut()?;
-        while r.next < r.points.len() {
-            let point = r.points[r.next];
-            let after = next_path_point(&r.points, r.next);
-            // Последняя точка — точно (`isLastPoint`), остальные — с запасом.
-            if !pilot::passed_point(pos, self.player.size, point, after, r.next + 1 == r.points.len()) {
+    /// `Vehicle::SetExternalPath`: машина едет по точкам; номер пути.
+    fn set_ext_path(&mut self, who: Who, path: &[glam::Vec2], level: &Level) -> i32 {
+        self.path_index += 1;
+        let points = self.path_points(path, level);
+        if let Some(id) = self.entity_of(who) {
+            self.ext_paths.insert(id, ExtPath { points, next: 0, index: self.path_index });
+        }
+        self.path_index
+    }
+
+    /// `Vehicle::PlaceToEndOfPath`: на последнюю точку пути носом вдоль последнего отрезка; путь
+    /// пройден (`GE_TARGET_REACHED`).
+    fn place_to_end_of_path(&mut self, who: Who, level: &Level) {
+        let Some(id) = self.entity_of(who) else { return };
+        let Some(path) = self.ext_paths.get(&id) else { return };
+        let Some(&end) = path.points.last() else {
+            self.path_done(id);
+            return;
+        };
+        let rot = path.points.len().checked_sub(2).map(|i| path.points[i]).map(|prev| end - prev).filter(|d| d.length() > 0.01).map(|d| glam::Quat::from_rotation_y(d.x.atan2(d.z)));
+        if let Some(body) = self.unit(who).map(|u| u.car.body()) {
+            self.physics.place_car(body, Vec3::new(end.x, level.terrain.height(end.x, end.z) + 1.2, end.z), rot);
+        }
+        self.path_done(id);
+    }
+
+    /// Путь пройден (`_SetIdleMoveStatusAndCauseTargetReached`): машина встаёт, событие объекту;
+    /// машина игрока на пути въезда или выезда — катсцена города уходит в затемнение
+    /// (`Town::_OnTargetReached` → `OnChangeMode(GS_GAME)`).
+    fn path_done(&mut self, id: i32) {
+        let Some(path) = self.ext_paths.remove(&id) else { return };
+        if Some(id) == self.entities.first().copied().flatten() {
+            self.held = physics::Input::default();
+            if let Some(script) = self.script.as_ref() {
+                let mut sh = script.shared.borrow_mut();
+                sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                if self.town_ride.as_ref().is_some_and(|r| r.index == path.index) {
+                    sh.cine.change_mode(false);
+                }
+            }
+        } else if let Some(script) = self.script.as_ref() {
+            script.shared.borrow_mut().world.events.push(("GE_TARGET_REACHED".into(), id));
+        }
+    }
+
+    /// Газ и руль машины на внешнем пути (`Vehicle::Update`: точка за точкой, последняя — точно);
+    /// дошла — путь пройден.
+    fn ext_path_input(&mut self, who: Who) -> Option<physics::Input> {
+        let id = self.entity_of(who)?;
+        let unit = self.unit(who)?;
+        let place = self.physics.car_transform(&unit.car);
+        let velocity = self.physics.car_velocity(&unit.car);
+        let (pos, size) = (place.w_axis.truncate(), unit.size);
+        let path = self.ext_paths.get_mut(&id)?;
+        while path.next < path.points.len() {
+            let point = path.points[path.next];
+            let after = next_path_point(&path.points, path.next);
+            if !pilot::passed_point(pos, size, point, after, path.next + 1 == path.points.len()) {
                 break;
             }
-            r.next += 1;
+            path.next += 1;
         }
-        // Застряла дольше полуминуты — встаёт в конец пути (как пропуск катсцены).
-        if r.next >= r.points.len() || r.time > 30.0 {
-            let (t, entering) = (r.town, r.entering);
-            if entering {
-                self.enter_town(t);
-            } else {
-                self.town_ride = None;
-            }
-            return Some(physics::Input { throttle: 0.0, steer: 0.0, handbrake: true });
+        if path.next >= path.points.len() {
+            self.path_done(id);
+            return None;
         }
-        let point = r.points[r.next];
-        let after = next_path_point(&r.points, r.next);
+        let point = path.points[path.next];
+        let after = next_path_point(&path.points, path.next);
         let force = force_to_point(pos, velocity.length(), point, after);
-        Some(self.player.pilot.drive(place, velocity, force))
+        let unit = self.unit_mut(who)?;
+        Some(unit.pilot.drive(place, velocity, force))
+    }
+
+    /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
+    /// что держала машина, иначе — клавиши.
+    fn player_input(&mut self, keys: physics::Input) -> physics::Input {
+        let cinematic = self.cinematic_mode();
+        if !cinematic {
+            self.held = keys;
+        }
+        if self.ext_paths.contains_key(&self.entities.first().copied().flatten().unwrap_or(-1)) {
+            if let Some(i) = self.ext_path_input(Who::Player) {
+                return i;
+            }
+        }
+        if self.in_town.is_some() {
+            return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true };
+        }
+        if cinematic { self.held } else { keys }
+    }
+
+    /// Идёт катсцена (`GS_CINEMATIC`): клавиши игры не действуют.
+    pub fn cinematic_mode(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.mode == crate::cinematic::Mode::Cinematic)
+    }
+
+    /// Катсцена для интерфейса: панель, затемнение, спрятан ли интерфейс игры.
+    pub fn cinema_view(&self) -> crate::cinematic::View {
+        self.script.as_ref().map(|s| s.shared.borrow().cine.view()).unwrap_or_default()
+    }
+
+    /// Катсцена просит закрыть модальные окна (`CloseAllModalWithCancelRet`) — один раз.
+    pub fn take_close_modals(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| std::mem::take(&mut s.shared.borrow_mut().cine.close_modals))
+    }
+
+    /// Ход катсцены за кадр: до шага мира (`after == false`) и после него (`HandleCinematic(0)`,
+    /// поворот камеры, панель катсцены).
+    pub fn cinematic_frame(&mut self, dt: f32, after: bool) {
+        let Some(script) = self.script.as_ref() else { return };
+        if after {
+            script.cinematic_after(dt);
+        } else {
+            script.cinematic(dt);
+        }
+        // Проверочный `--skip-intro`: катсцены первой секунды карты (вступление) кончаются сразу.
+        if self.skip_intro.is_some() && self.clock < 1.0 {
+            script.shared.borrow_mut().cine.finish_now();
+        }
+    }
+
+    /// Поставить машину игрока в точку (`--car x z рыск`): над землёй, без скорости, без пути.
+    pub fn place_player(&mut self, level: &Level, [x, z, yaw]: [f32; 3]) {
+        if let Some(id) = self.entities.first().copied().flatten() {
+            self.ext_paths.remove(&id);
+        }
+        let body = self.player.car.body();
+        self.physics.place_car(body, Vec3::new(x, level.terrain.height(x, z) + 1.2, z), Some(Quat::from_rotation_y(yaw.to_radians())));
+    }
+
+    /// `IM_CINEMATIC_SKIP` (Esc в катсцене) и `IM_CINEMATIC_SKIP_MSG` (пробел — следующее сообщение).
+    pub fn skip_cinematic(&mut self, message: bool) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        if sh.cine.mode != crate::cinematic::Mode::Cinematic {
+            return;
+        }
+        if message {
+            sh.cine.panel.skip_message();
+        } else {
+            sh.cine.skip();
+        }
     }
 
     /// Содержимое ящиков для итога прогона: прототипы предметов каждого.
@@ -2447,7 +2650,7 @@ impl Drive {
 
     /// Шаг скриптов: реестр узнаёт, где машины и кто погиб, триггеры срабатывают, просьбы
     /// скриптов исполняются.
-    fn run_scripts(&mut self, game: &Game) {
+    fn run_scripts(&mut self, game: &Game, level: &Level) {
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
         {
@@ -2542,6 +2745,25 @@ impl Drive {
                 unit.car.cruise = if sh.fighters.get(&id).is_some_and(|f| f.attacking) { unit.max_speed } else { unit.max_speed.min(13.888_889) };
             }
         }
+        // Машины на внешних путях (`MOVE_MOVING_ALONG_PATH`) и на своём управлении с газом скрипта.
+        for n in 1..self.entities.len() {
+            let (Some(id), who) = (self.entities[n], Who::Other(n - 1)) else { continue };
+            if self.unit(who).is_none_or(|u| u.dead) {
+                continue;
+            }
+            let input = if self.ext_paths.contains_key(&id) {
+                self.ext_path_input(who)
+            } else if self.custom.contains(&id) {
+                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: 0.0, handbrake: false })
+            } else {
+                continue;
+            };
+            if let Some(u) = self.unit_mut(who) {
+                u.car.pilot = input;
+                u.car.cruise = u.max_speed;
+            }
+        }
+        let Some(script) = self.script.as_mut() else { return };
         let (commands, created) = {
             let mut sh = script.shared.borrow_mut();
             (std::mem::take(&mut sh.world.commands), std::mem::take(&mut sh.world.created))
@@ -2580,6 +2802,46 @@ impl Drive {
                 Command::Kill(id) => {
                     if let Some(Who::Other(i)) = self.who_of(id) {
                         self.vanish(i);
+                    }
+                    // Убранная пустышка пропадает с глаз.
+                    if let Some(h) = self.placed_models.remove(&id) {
+                        self.unplaced.push(h);
+                    }
+                }
+                Command::ExternalPath(id, path) => {
+                    if let Some(who) = self.who_of(id).filter(|w| matches!(w, Who::Player | Who::Other(_))) {
+                        self.set_ext_path(who, &path, level);
+                    }
+                }
+                Command::PlaceToEndOfPath(id) => {
+                    if let Some(who) = self.who_of(id) {
+                        self.place_to_end_of_path(who, level);
+                    }
+                }
+                // `SetThrottle` игрока — педаль, которую машина держит в катсцене (вне её педали —
+                // клавиши); газ отпускает ручной тормоз.
+                Command::Throttle(id, t) => match self.who_of(id) {
+                    Some(Who::Player) => {
+                        self.held.throttle = t;
+                        if t.abs() > 0.001 {
+                            self.held.handbrake = false;
+                        }
+                    }
+                    Some(Who::Other(_)) => {
+                        self.throttles.insert(id, t);
+                    }
+                    _ => {}
+                },
+                Command::LinearVelocity(id, v) => {
+                    if let Some(body) = self.who_of(id).and_then(|w| self.unit(w)).map(|u| u.car.body()) {
+                        self.physics.set_car_velocity(body, v);
+                    }
+                }
+                Command::CustomControl(id, on) => {
+                    if on {
+                        self.custom.insert(id);
+                    } else {
+                        self.custom.remove(&id);
                     }
                 }
                 _ => {}
@@ -3123,6 +3385,7 @@ impl Drive {
                 let Some(model) = model.filter(|m| game.model_file(m).is_some()) else { continue };
                 if let Some(handle) = renderer.add_dynamic(game, &model) {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    self.placed_models.insert(id, handle);
                 }
                 self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
                 self.placed += 1;
@@ -3159,12 +3422,8 @@ impl Drive {
             clock = now;
         };
         lap(0, &mut self.prof);
-        // По пути въезда или выезда машину ведёт ИИ, а в городе она стоит.
-        let input = match (self.town_ride_input(), self.in_town) {
-            (Some(i), _) => i,
-            (None, Some(_)) => physics::Input { throttle: 0.0, steer: 0.0, handbrake: true },
-            _ => input,
-        };
+        // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
+        let input = self.player_input(input);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut self.player.car, input, &mut parked);
         lap(1, &mut self.prof);
@@ -3239,6 +3498,9 @@ impl Drive {
         self.seed = seed;
         lap(6, &mut self.prof);
         self.clock += physics::STEP as f64;
+        if let Some(Some(car)) = self.skip_intro.filter(|_| self.clock >= 1.0 && self.clock - (physics::STEP as f64) < 1.0) {
+            self.place_player(level, car);
+        }
         let ms = self.clock_ms();
         self.player_hits.retain(|h| ms < h.ms + 1000);
         let clock = self.clock;
@@ -3248,7 +3510,8 @@ impl Drive {
                 u.recollection.record(clock, center);
             }
         }
-        self.run_scripts(game);
+        self.run_scripts(game, level);
+        self.town_cinematic_events(level);
         self.spawn_convoys(game, level);
         self.fight(game, level);
         self.infect(game, level);
@@ -3355,6 +3618,10 @@ impl Drive {
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         self.rebuild_player(game, renderer);
         self.spawn_scripted(game, level, renderer);
+        for h in self.unplaced.drain(..) {
+            renderer.set_dynamic(h, Mat4::from_scale(Vec3::ZERO));
+            renderer.release_dynamic(h);
+        }
         self.sync_weather(game, level, renderer);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`);
         // разрушаемый объект — своими обломками.
@@ -3789,17 +4056,66 @@ impl Drive {
     /// Куда встать камере следования и куда смотреть. Камера стоит на луче взгляда позади
     /// точки над машиной; если между ними преграда — подтягивается к машине, в воду не уходит.
     pub fn chase(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
+        // Катсцена ведёт камеру (или держит её на месте, пока ролик не начался).
+        if let Some(view) = self.cinematic_camera() {
+            return view;
+        }
+        let (pos, target) = self.game_camera(dt, level);
+        // Катсцена начинается с той камеры, что была (`m_curCamera`).
+        if let Some(script) = self.script.as_ref() {
+            let rot = crate::cinematic::view_rotation(target - pos, Vec3::Y);
+            script.shared.borrow_mut().cine.cam = crate::cinematic::Cam { pos, rot, zoom: 1.0 };
+        }
+        (pos, target)
+    }
+
+    /// Камера катсцены: место и точка взгляда; верх и увеличение — в `camera_up`, `camera_zoom`.
+    /// Кончилась — камера игры смотрит туда же, куда смотрела катсцена (поза камеры у оригинала
+    /// одна), и скрипты могут развернуть её за машину (`SetCameraBehindPlayerVehicle`) или к объекту
+    /// (`SetCameraDirectionToObj`).
+    fn cinematic_camera(&mut self) -> Option<(Vec3, Vec3)> {
+        let script = self.script.as_ref()?;
+        let (owned, cam, behind, to) = {
+            let mut sh = script.shared.borrow_mut();
+            let owned = sh.cine.owns_camera();
+            let to = sh.camera_to.take().and_then(|id| sh.world.get(id).filter(|e| e.alive).map(|e| e.pos));
+            (owned, sh.cine.cam, std::mem::take(&mut sh.camera_behind), to)
+        };
+        let (forward, up) = crate::cinematic::view_dirs(cam.rot);
+        if owned {
+            self.cine_owned = true;
+            self.camera_up = up;
+            self.camera_zoom = cam.zoom;
+            let (pos, target) = self.camera_at(cam.pos, forward);
+            return Some((pos, target));
+        }
+        if std::mem::take(&mut self.cine_owned) {
+            self.orbit_yaw = forward.x.atan2(forward.z).to_degrees().rem_euclid(360.0);
+            self.orbit_pitch = forward.y.clamp(-1.0, 1.0).asin().to_degrees().clamp(-80.0, 35.0);
+        }
+        self.camera_up = Vec3::Y;
+        self.camera_zoom = 1.0;
+        if self.camera_mode == CameraMode::Follow {
+            let car = self.physics.car_transform(&self.player.car);
+            if behind {
+                let d = car.z_axis.truncate();
+                self.orbit_yaw = d.x.atan2(d.z).to_degrees().rem_euclid(360.0);
+            }
+            if let Some(at) = to {
+                let d = at - car.w_axis.truncate();
+                self.orbit_yaw = d.x.atan2(d.z).to_degrees().rem_euclid(360.0);
+            }
+        }
+        None
+    }
+
+    /// Камера игры: в городе, с бампера, свободная или за машиной.
+    fn game_camera(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
         let car = self.physics.car_transform(&self.player.car).w_axis.truncate();
         // В городе камера стоит в его точке и смотрит на машину (`CM_CONST`); на пути въезда и
         // выезда — летит по точкам катсцены.
         if let Some(t) = self.in_town.and_then(|t| self.towns.get(t)) {
             return (t.pos + t.pov, car);
-        }
-        if let Some(r) = self.town_ride.as_mut() {
-            r.time += dt;
-            if let Some(pos) = along(&r.camera, (r.time / 7.0).min(1.0)) {
-                return (pos, car);
-            }
         }
         match self.camera_mode {
             // С бампера (`CM_BUMPER`): точка бампера (`Unit::bumper`); место догоняет её с
@@ -4337,22 +4653,6 @@ fn next_path_point(points: &[Vec3], i: usize) -> Vec3 {
     if cur.distance(next) < 0.01 { cur + Vec3::ONE } else { next }
 }
 
-/// Точка ломаной на доле `f` её длины (камера катсцены идёт с постоянной скоростью).
-fn along(points: &[Vec3], f: f32) -> Option<Vec3> {
-    let (first, rest) = points.split_first()?;
-    let total: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
-    let mut left = total * f;
-    let mut at = *first;
-    for &p in rest {
-        let d = at.distance(p);
-        if d >= left && d > 0.0 {
-            return Some(at.lerp(p, left / d));
-        }
-        left -= d;
-        at = p;
-    }
-    Some(at)
-}
 
 /// Генератор сменил машине кузов — склад меняет поле (`_UpdateRepositoryOnChangeBasket`); пустой
 /// прототип — кузов снят.

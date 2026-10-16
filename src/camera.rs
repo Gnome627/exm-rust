@@ -10,11 +10,14 @@ pub struct Camera {
     pub pitch: f32,
     pub fov: f32,
     pub far: f32,
+    /// Верх камеры (катсцена кренит камеру) и увеличение (`CCamera::SetZoom`: делит угол обзора).
+    pub up: Vec3,
+    pub zoom: f32,
 }
 
 impl Camera {
     pub fn new(pos: Vec3, yaw: f32, pitch: f32) -> Self {
-        Self { pos, yaw, pitch, fov: 60.0, far: 8000.0 }
+        Self { pos, yaw, pitch, fov: 60.0, far: 8000.0, up: Vec3::Y, zoom: 1.0 }
     }
 
     pub fn forward(&self) -> Vec3 {
@@ -22,12 +25,18 @@ impl Camera {
     }
 
     pub fn right(&self) -> Vec3 {
-        Vec3::Y.cross(self.forward()).normalize_or_zero()
+        let r = self.up.cross(self.forward()).normalize_or_zero();
+        if r == Vec3::ZERO { Vec3::Y.cross(self.forward()).normalize_or_zero() } else { r }
+    }
+
+    /// Угол обзора по вертикали с увеличением, градусы.
+    pub fn fov_y(&self) -> f32 {
+        self.fov / self.zoom.max(0.01)
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_to_lh(self.pos, self.forward(), Vec3::Y);
-        Mat4::perspective_lh(self.fov.to_radians(), aspect, 1.0, self.far) * view
+        let view = Mat4::look_to_lh(self.pos, self.forward(), self.forward().cross(self.right()));
+        Mat4::perspective_lh(self.fov_y().to_radians(), aspect, 1.0, self.far) * view
     }
 
     /// Направить камеру из её позиции в точку.

@@ -1218,7 +1218,7 @@ impl Renderer {
         let forward = camera.forward();
         let right = camera.right();
         let up = forward.cross(right);
-        let tan = (camera.fov.to_radians() * 0.5).tan();
+        let tan = (camera.fov_y().to_radians() * 0.5).tan();
         // Оси карты теней: солнце почти никогда не в зените, но на всякий случай есть запасная.
         let dir = -self.sun_dir;
         let axis = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };

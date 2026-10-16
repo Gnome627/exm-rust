@@ -82,6 +82,23 @@ pub fn load_fonts(game: &Game) -> Vec<Font> {
     out
 }
 
+/// Шрифт того же начертания, что `pattern`, другого кегля (`help::GetScaledFontId`): найденный
+/// среди созданных или новый. Шрифт без имени Windows (растровый) — сам образец.
+pub fn scaled_font(fonts: &mut Vec<Font>, pattern: usize, size: f32) -> usize {
+    let Some((face, style, _)) = fonts.get(pattern).and_then(|f| f.ttf.clone()) else { return pattern };
+    let key = (face.clone(), style, size as u32);
+    if let Some(i) = fonts.iter().position(|f| f.ttf.as_ref() == Some(&key)) {
+        return i;
+    }
+    match ttf(&face, size, style) {
+        Some(f) => {
+            fonts.push(Font { ttf: Some(key), ..f });
+            fonts.len() - 1
+        }
+        None => pattern,
+    }
+}
+
 /// Шрифты схемы (`GfxServer::ReadSchema`): для заголовка, окна, подсказки и прочего — имя, размер
 /// (целое: «16.9» читается как 16) и начертание; найденный или созданный шрифт переезжает на
 /// место 0–3 (`RearrangeFonts`: если он стоит раньше места, на место встаёт его копия, а бывший там

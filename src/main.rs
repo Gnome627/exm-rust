@@ -4,6 +4,7 @@
 //! ландшафт, воду и расставленные модели со свободной камерой.
 
 mod camera;
+mod cinematic;
 mod drive;
 mod formats;
 mod game;
@@ -82,13 +83,15 @@ exm [карта] [параметры]
   --steer <-1..1>       руль для --drive (по умолчанию 0)
   --lua 'код'           выполнить строку Lua после загрузки скриптов, можно несколько раз
   --lua-at сек 'код'    выполнить строку Lua на этой секунде --drive (телепорт, проверки)
+  --skip-intro          катсцены первой секунды карты (вступление r1m1) кончаются сразу; с --car машина
+                        через секунду встаёт в точку снова (конец вступления ставит её на старт)
 
 Управление машиной — по раскладке профиля (`keybindings.lua`): газ, тормоз, руль, ручной тормоз,
 гудок, снаряжение.
 Камера как в игре: щелчок в окне забирает мышь, она вращает камеру вокруг машины, колесо
 меняет дистанцию; Tab отпускает мышь; C — камеры по кругу (за машиной, с бампера, свободная — стрелки).
 Без машины: WASD — движение, Q/E — вниз/вверх, правая кнопка мыши — обзор, Shift — быстрее, колесо —
-скорость. Esc закрывает окна.";
+скорость. Esc закрывает окна, в катсцене — пропускает её; пробел — следующее сообщение катсцены.";
 
 struct Args {
     map: String,
@@ -119,10 +122,12 @@ struct Args {
     lua: Vec<String>,
     /// Строки Lua на такой секунде прогона (`--lua-at сек 'код'`).
     lua_at: Vec<(f32, String)>,
+    /// Катсцены первой секунды карты кончаются сразу (`--skip-intro`).
+    skip_intro: bool,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new() };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -135,6 +140,7 @@ fn parse_args() -> Result<Args> {
             "--shot" => args.shot = Some(value("--shot")?.into()),
             "--info" => args.info = true,
             "--scripts" => args.scripts = true,
+            "--skip-intro" => args.skip_intro = true,
             "--lua" => args.lua.push(value("--lua")?),
             "--lua-at" => {
                 let at = value("--lua-at")?.parse().context("--lua-at ждёт секунды и код")?;
@@ -323,6 +329,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
     if let Some(seconds) = args.drive {
         match Drive::new(game, level, &mut renderer, args.car, &args.outfit) {
             Some(mut drive) => {
+                drive.skip_intro = args.skip_intro.then_some(args.car);
                 drive.start_scripts(game, level);
                 drive.run_lua(&args.lua);
                 let mut hud = ui::hud::Hud::new(game, &level.name);
@@ -387,6 +394,14 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.firing = args.fire && now >= args.fire_from;
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
+                        // Клавиши режима катсцены (`GS_CINEMATIC`): Esc — пропуск, пробел — сообщение.
+                        if imp == "IM_CINEMATIC_SKIP" || imp == "IM_CINEMATIC_SKIP_MSG" {
+                            drive.skip_cinematic(imp == "IM_CINEMATIC_SKIP_MSG");
+                            continue;
+                        }
+                        if drive.cinematic_mode() {
+                            continue;
+                        }
                         if imp == "IM_CAR_HORN" {
                             drive.horn(level);
                         }
@@ -417,10 +432,14 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     }
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
-                    // Окно снаряжения и город ставят игру на паузу.
+                    // Окно снаряжения и город ставят игру на паузу; катсцена идёт и в городе
+                    // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит.
+                    let paused = hud.inventory_open() && drive.in_town.is_none();
+                    drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if !hud.inventory_open() {
                         drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
                     }
+                    drive.cinematic_frame(physics::STEP, true);
                     let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, level, &mut renderer);
@@ -499,6 +518,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     let (pos, target) = drive.chase(0.0, level);
                     camera.pos = pos;
                     camera.look_at(target);
+                    (camera.up, camera.zoom) = (drive.camera_up, drive.camera_zoom);
                 }
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, level);
@@ -630,11 +650,13 @@ impl App {
         let mut camera = start_camera(&self.args, &self.level);
         let mut drive = drive;
         if let Some(drive) = &mut drive {
+            drive.skip_intro = self.args.skip_intro.then_some(self.args.car);
             drive.start_scripts(&self.game, &self.level);
             drive.run_lua(&self.args.lua);
             let (pos, target) = drive.chase(0.0, &self.level);
             camera.pos = pos;
             camera.look_at(target);
+            (camera.up, camera.zoom) = (drive.camera_up, drive.camera_zoom);
         }
         if drive.is_none() {
             show_standing(&self.game, &self.level, &mut renderer, false);
@@ -731,18 +753,22 @@ impl App {
             // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
-            drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free;
+            drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free && !drive.cinematic_mode();
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
             // Окно снаряжения ставит игру на паузу.
-            if state.hud.as_ref().is_some_and(|h| h.inventory_open()) {
+            let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open());
+            if modal {
                 state.pending = 0.0;
             }
+            // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
+            drive.cinematic_frame(if modal && drive.in_town.is_none() { 0.0 } else { dt }, false);
             while state.pending >= physics::STEP {
                 drive.step(input, &self.game, &self.level);
                 state.pending -= physics::STEP;
             }
+            drive.cinematic_frame(dt, true);
             drive.sync(&self.game, &self.level, &mut state.renderer);
             // Въехал в город — панель города; панель велела выехать — выезд.
             if let Some(hud) = state.hud.as_mut() {
@@ -762,6 +788,7 @@ impl App {
                 let (pos, target) = drive.chase(dt, &self.level);
                 state.camera.pos = pos;
                 state.camera.look_at(target);
+                (state.camera.up, state.camera.zoom) = (drive.camera_up, drive.camera_zoom);
                 return;
             }
         }
@@ -851,6 +878,20 @@ impl App {
                                 }
                             }
                         }
+                    } else if self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.cinematic_mode()) {
+                        // Катсцена (`GS_CINEMATIC`): действуют только её клавиши — пропуск при нажатии,
+                        // следующее сообщение при отпускании (`OnSkipCinematicMessage`).
+                        let impulses: Vec<String> = self.bindings.impulses_in("GS_CINEMATIC", code).map(str::to_string).collect();
+                        if let Some(drive) = self.state.as_mut().and_then(|s| s.drive.as_mut()) {
+                            for imp in impulses {
+                                match (imp.as_str(), event.state) {
+                                    ("IM_CINEMATIC_SKIP", ElementState::Pressed) if !event.repeat => drive.skip_cinematic(false),
+                                    ("IM_CINEMATIC_SKIP_MSG", ElementState::Released) => drive.skip_cinematic(true),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        self.keys.remove(&code);
                     } else if code == KeyCode::Escape && self.inventory_open() {
                         if event.state == ElementState::Pressed {
                             if let Some(state) = &mut self.state {
@@ -992,7 +1033,9 @@ fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
     let mut script = script::Script::new(&game.root, world, &map_dir)?;
     let mut inside = std::collections::HashSet::new();
     for _ in 0..(seconds / physics::STEP) as usize {
+        script.cinematic(physics::STEP);
         script.update(physics::STEP, &[], &mut inside);
+        script.cinematic_after(physics::STEP);
     }
     let sh = script.shared.borrow();
     let r = &sh.report;
