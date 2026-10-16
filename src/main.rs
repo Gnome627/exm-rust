@@ -9,6 +9,7 @@ mod formats;
 mod game;
 mod grass;
 mod input;
+mod journal;
 mod level;
 mod broad;
 mod physics;
@@ -397,6 +398,10 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         println!("t={now:.1} с: мышь {action} {x} {y}");
                         hud.inventory_mouse(&drive, game, *x, *y, action, -1.0);
                     }
+                    // События квестов — журналу (в окне это делает кадр интерфейса).
+                    if let Some(sc) = drive.script.as_ref() {
+                        sc.pump_journal();
+                    }
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
                     // Окно снаряжения и город ставят игру на паузу.
@@ -484,6 +489,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                 }
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, level);
+                print_journal(&drive, &hud);
                 renderer.ui.sprites = hud.sprites();
             }
             None => {
@@ -1012,6 +1018,30 @@ fn print_scripts(drive: &Drive) {
     missing.extend(r.missing_methods.iter().map(|(n, c)| format!("{n}×{c}")));
     if !missing.is_empty() {
         println!("скриптам не хватило ({}): {}", missing.len(), missing.iter().take(20).cloned().collect::<Vec<_>>().join(", "));
+    }
+}
+
+/// Журнал после прогона: взятые квесты, точки маршрута, история, книги; открытые окна журнала.
+fn print_journal(drive: &Drive, hud: &ui::hud::Hud) {
+    let Some(script) = &drive.script else { return };
+    script.with_journal(|j, ctx| {
+        let name = |id: i32| ctx.quests.quests.list.get(id as usize).map_or(String::new(), |q| q.name.clone());
+        let taken: Vec<String> = j.taken.iter().map(|&id| format!("{}{}", name(id), match journal::unify(ctx.quests, id) {
+            Some(journal::Unify::Complete) => " (выполнен)",
+            Some(journal::Unify::Failed) => " (провален)",
+            _ => "",
+        })).collect();
+        println!("журнал: взято {}: {}", taken.len(), taken.join(", "));
+        for np in j.points.values() {
+            let at = j.point_coordinate(ctx, np).map_or("нет места".to_string(), |p| format!("{:.0} {:.0} {:.0}", p.x, p.y, p.z));
+            println!("  метка {:?} на {}: {} — {at}", np.kind, np.level, np.quest.map_or("своя".to_string(), name));
+        }
+        if !j.history.is_empty() || !j.books.is_empty() {
+            println!("  история: {:?}; книги: {:?}", j.history.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), j.books.iter().map(|b| b.0.as_str()).collect::<Vec<_>>());
+        }
+    });
+    if let Some(d) = hud.inventory.as_ref().map(|i| i.journal_dump()).filter(|_| hud.inventory_open()) {
+        print!("{d}");
     }
 }
 

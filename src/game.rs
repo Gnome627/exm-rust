@@ -53,6 +53,20 @@ impl Blast {
     }
 }
 
+/// Настройки `data/config.cfg`: имя (строчными) → значение без кавычек. Файл в cp1251, как все
+/// данные игры (имя профиля бывает русским).
+pub fn read_config(root: &std::path::Path) -> HashMap<String, String> {
+    let mut config = HashMap::new();
+    if let Ok(bytes) = std::fs::read(root.join("data/config.cfg")) {
+        for line in encoding_rs::WINDOWS_1251.decode(&bytes).0.lines() {
+            if let Some((name, value)) = line.split_once('=') {
+                config.insert(name.trim().to_ascii_lowercase(), value.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    config
+}
+
 impl Game {
     /// Найти корень: явный путь, иначе текущая папка и папка exe с их родителями.
     pub fn locate(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -114,15 +128,7 @@ impl Game {
             .ok()
             .and_then(|d| d.child("Articles").and_then(|a| a.attr("DefaultRegenerationTime")).and_then(|v| v.trim().parse().ok()))
             .unwrap_or(100.0);
-        let mut config = HashMap::new();
-        if let Ok(bytes) = std::fs::read(root.join("data/config.cfg")) {
-            // Файл в cp1251, как все данные игры (имя профиля бывает русским).
-            for line in encoding_rs::WINDOWS_1251.decode(&bytes).0.lines() {
-                if let Some((name, value)) = line.split_once('=') {
-                    config.insert(name.trim().to_ascii_lowercase(), value.trim().trim_matches('"').to_string());
-                }
-            }
-        }
+        let config = read_config(&root);
         let order_ids = order.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
         Ok(Self { root, models, prototypes, order, order_ids, textures, relations, difficulty, death, article_period, config })
     }

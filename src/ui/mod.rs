@@ -13,6 +13,7 @@ pub mod garage;
 pub mod hud;
 pub mod inventory;
 pub mod iteminfo;
+pub mod journal;
 pub mod msgbox;
 pub mod shop;
 pub mod slots;

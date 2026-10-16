@@ -341,6 +341,7 @@ fn last_color(line: &str) -> u32 {
 }
 
 /// Строка текста, разложенная по ширине: начало, текст, цвет, с которого она начинается.
+#[derive(Clone, Debug)]
 pub struct Line {
     pub x: f32,
     pub y: f32,

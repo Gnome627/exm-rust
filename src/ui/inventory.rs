@@ -350,6 +350,9 @@ pub struct Inventory {
     bar_building: Option<i32>,
     other_bar: Option<i32>,
     decor_bar: Option<usize>,
+    /// Журнал заданий (`TakSebeQuestLogWnd`) и журнал игрока (`JournalWnd`).
+    questlog: Option<super::journal::QuestLogView>,
+    journal: Option<super::journal::JournalView>,
 }
 
 /// Размер значка на предмете прилавка (`GeomSlot::AuxInfo::m_icoSz`).
@@ -471,6 +474,8 @@ impl Inventory {
         let talk = super::bar::TalkView::new(game, ui, panel);
         let replies = crate::dialogs::Replies::load(game);
         println!("реплики: {}", replies.len());
+        let questlog = super::journal::QuestLogView::new(game, ui, panel);
+        let journal = super::journal::JournalView::new(game, ui, panel);
         ui.detach(panel);
         let cell_tex = ["Cell", "CellSelected", "CellSuitable", "CellUnsuitable", "BgUnsuitable"].map(|n| ui.icon(n));
         let mut buttons = std::collections::HashMap::new();
@@ -480,7 +485,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -559,6 +564,9 @@ impl Inventory {
         }
         attach(ui, self.ground_wnd, field, self.panel);
         attach(ui, self.shop.as_ref().map(|s| s.wnd), shop, self.panel);
+        // Журнал заданий и журнал (`OnQuestLog`, `OnJournal`: панель `PANEL_PALM`).
+        attach(ui, self.questlog.as_ref().map(|q| q.wnd), tab == Some("Questlog"), self.panel);
+        attach(ui, self.journal.as_ref().map(|j| j.wnd), tab == Some("Journal"), self.panel);
         // Бар и второе здание (`OnBar`, `OnAdditionalBuilding`): один и тот же `BarDlg` справа; пока
         // идёт разговор, его нет (`ShowPanels` разговора оставляет только площадь).
         let bar = self.town.is_some() && !self.talking && match tab {
@@ -596,6 +604,95 @@ impl Inventory {
             c.push(t);
         }
         self.cur_tab = tab;
+    }
+
+    /// Открыта вкладка панели.
+    pub fn current_tab(&self) -> Option<&'static str> {
+        self.cur_tab.filter(|_| self.open)
+    }
+
+    /// `SetCurTab` для вкладок «Задания» и «Журнал» (и «Инвентарь» в пути): панель открывается,
+    /// если была закрыта; «земля» собирается, когда показывается снаряжение, и разбирается, когда
+    /// оно уходит (`GroundWnd::OnAfterRemoveFromWndStation`).
+    pub fn open_tab(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, tab: &'static str) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let was_field_inv = self.open && self.town.is_none() && self.cur_tab == Some("Inventory");
+        let field_inv = self.town.is_none() && tab == "Inventory";
+        if !self.open {
+            self.vehicle = drive.player_entity();
+            self.attach_panel(ui);
+            self.open = true;
+            self.held = None;
+        }
+        if was_field_inv && !field_inv {
+            if let Some(v) = self.vehicle {
+                script.shared.borrow_mut().world.close_ground(v);
+            }
+        } else if field_inv && !was_field_inv {
+            let chests = drive.chests_in_reach(game);
+            script.shared.borrow_mut().world.open_ground(&chests);
+            if let Some(g) = self.ground.as_mut() {
+                g.scroll = 0.0;
+            }
+        }
+        self.held = None;
+        self.set_view(ui, Some(tab));
+        match tab {
+            "Questlog" => {
+                if let Some(q) = self.questlog.as_mut() {
+                    q.shown(ui, drive, game);
+                }
+            }
+            "Journal" => {
+                if let Some(j) = self.journal.as_mut() {
+                    j.shown(ui, drive);
+                }
+            }
+            _ => {}
+        }
+        self.refresh(ui, drive, game);
+    }
+
+    /// `MotherPanel::ToggleTab`: открытая вкладка закрывается (в городе — на площадь), другая
+    /// открывается. `true` — панель закрылась.
+    pub fn toggle_tab(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, tab: &'static str) -> bool {
+        if self.talking {
+            return false;
+        }
+        if self.open && self.cur_tab == Some(tab) {
+            if self.town.is_some() {
+                self.set_view(ui, None);
+                return false;
+            }
+            self.hide(ui, drive);
+            return true;
+        }
+        if self.town.is_some() {
+            // В городе вкладок журнала нет, но клавиши их открывают поверх площади (`OnQuestLog`).
+            self.set_view(ui, Some(tab));
+            if tab == "Questlog" {
+                if let Some(q) = self.questlog.as_mut() {
+                    q.shown(ui, drive, game);
+                }
+            } else if let Some(j) = self.journal.as_mut().filter(|_| tab == "Journal") {
+                j.shown(ui, drive);
+            }
+            return false;
+        }
+        self.open_tab(ui, drive, game, tab);
+        false
+    }
+
+    /// Строки журнала заданий и журнала — для проверки без окна.
+    pub fn journal_dump(&self) -> String {
+        let mut s = String::new();
+        if let Some(q) = self.questlog.as_ref() {
+            s += &q.dump();
+        }
+        if let Some(j) = self.journal.as_ref() {
+            s += &j.dump();
+        }
+        s
     }
 
     /// Вкладка «Инвентарь» в городе (`SetCurTab` → `OnShop`): магазин, если он есть.
@@ -713,6 +810,19 @@ impl Inventory {
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         if !self.open {
             return;
+        }
+        match self.cur_tab {
+            Some("Questlog") => {
+                if let Some(q) = self.questlog.as_mut() {
+                    q.refresh(ui, drive, game);
+                }
+            }
+            Some("Journal") => {
+                if let Some(j) = self.journal.as_mut() {
+                    j.refresh(ui, drive);
+                }
+            }
+            _ => {}
         }
         if let Some(m) = self.money {
             let money = drive.script.as_ref().and_then(|s| {
@@ -1138,6 +1248,12 @@ impl Inventory {
             if self.bar.as_mut().is_some_and(|b| ui.wnds[b.wnd].parent.is_some() && b.press(ui, x, y)) {
                 return false;
             }
+            if self.cur_tab == Some("Questlog") && self.questlog.as_mut().is_some_and(|q| q.press(ui, x, y)) {
+                return false;
+            }
+            if self.cur_tab == Some("Journal") && self.journal.as_mut().is_some_and(|j| j.press(ui, drive, x, y)) {
+                return false;
+            }
             if self.held.is_none() && self.garage.as_mut().is_some_and(|g| g.press(ui, x, y)) {
                 return false;
             }
@@ -1178,6 +1294,27 @@ impl Inventory {
         if let Some(npc) = self.bar.as_mut().filter(|b| ui.wnds[b.wnd].parent.is_some()).and_then(|b| b.release(ui, x, y)) {
             self.begin_talk(ui, drive, npc);
             return false;
+        }
+        if self.cur_tab == Some("Journal") {
+            if let Some(j) = self.journal.as_mut() {
+                j.release(ui, x, y);
+            }
+        }
+        if self.cur_tab == Some("Questlog") {
+            let click = self.questlog.as_mut().map(|q| q.release(ui, drive, game, x, y));
+            // Кнопка метки (`OnBtnNavPointClick`): нет метки — поставить (игроком), есть — снять.
+            if let (Some(click), Some(script)) = (click, drive.script.as_ref()) {
+                match click {
+                    super::journal::Click::AddPoint(quest, kind) => {
+                        script.with_journal(|j, ctx| j.add_for_quest(ctx, ctx.level, kind, quest, true));
+                    }
+                    super::journal::Click::RemovePoint(np) => {
+                        script.with_journal(|j, _| j.remove(np));
+                    }
+                    super::journal::Click::None => {}
+                }
+            }
+            self.refresh(ui, drive, game);
         }
         if self.held.is_none() {
             let action = match (self.garage.as_mut(), drive.script.as_ref(), self.workshop_building, self.vehicle) {
@@ -1231,8 +1368,8 @@ impl Inventory {
         // Вкладка (`OnTabBtnClick`): в пути — снаряжение, в городе — магазин; прочие здания
         // города пока не сделаны.
         if let Some(tab) = self.tab_at(ui, x, y) {
-            if tab == "Inventory" && self.town.is_none() {
-                self.set_view(ui, Some("Inventory"));
+            if self.town.is_none() && matches!(tab, "Inventory" | "Questlog" | "Journal") && self.cur_tab != Some(tab) {
+                self.open_tab(ui, drive, game, tab);
             } else if tab == "Inventory" && self.shop_building.is_some() && !self.in_shop() {
                 self.open_shop(ui, drive, game);
             } else if tab == "Characteristic" && self.workshop_building.is_some() && self.town.is_some() && !self.in_workshop() {
@@ -1536,6 +1673,21 @@ impl Inventory {
     /// Колесо мыши над «землёй» — прокрутка (`OnMouseWheel`), по клетке за щелчок.
     pub fn wheel(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, steps: f32) {
         let (x, y) = self.mouse;
+        match self.cur_tab {
+            Some("Questlog") => {
+                if let Some(q) = self.questlog.as_mut() {
+                    q.wheel(ui, x, y, steps);
+                }
+                return;
+            }
+            Some("Journal") => {
+                if let Some(j) = self.journal.as_mut() {
+                    j.wheel(ui, x, y, steps);
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(g) = self.garage.as_mut().filter(|g| g.shown(ui)) {
             g.wheel(ui, x, y, steps);
         }
@@ -1558,6 +1710,12 @@ impl Inventory {
         }
         if let Some((owner, g)) = self.grids().find(|(_, g)| g.wnd == id) {
             self.paint_grid(ui, owner, g, original, clipped, out);
+        }
+        if let Some(q) = self.questlog.as_ref().filter(|_| self.cur_tab == Some("Questlog")) {
+            q.paint(ui, id, original, clipped, self.mouse, out);
+        }
+        if let Some(j) = self.journal.as_ref().filter(|_| self.cur_tab == Some("Journal")) {
+            j.paint(ui, id, original, clipped, out);
         }
         if let Some(g) = self.garage.as_ref() {
             g.paint(ui, id, original, clipped, self.mouse, out);

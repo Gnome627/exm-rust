@@ -172,6 +172,12 @@ struct Radar {
     worldsides: Vec<RadarItem>,
     turrets: Vec<RadarItem>,
     vehicles: Vec<RadarItem>,
+    /// Точки маршрута карты (`m_navPointItems`) и табло расстояния до них по видам
+    /// (`m_distances`: главный квест, побочный, своя метка) — показано ли табло.
+    nav_points: Vec<RadarItem>,
+    distances: Vec<(Digital, bool)>,
+    /// Что разрешили скрипты (`m_bNavPointsAllowed`).
+    nav_allowed: bool,
     /// Взгляд камеры относительно курса машины (радианы, по часовой).
     camera_angle: f32,
 }
@@ -222,6 +228,7 @@ impl Radar {
     /// `GameDataSetup`: иконки и табло расстояний до точек маршрута (`NpDistance`); табло сразу
     /// спрятаны (`Show(false)` вне дерева окон — сразу в конечную точку анимации скрытия).
     fn new(game: &Game, ui: &mut Ui, wnd: usize, level: &str) -> Radar {
+        let mut distances = Vec::new();
         for name in ["wndDistance_MainQuest", "wndDistance_UserQuest", "wndDistance_UserLocation"] {
             let Some(pattern) = ui.find(wnd, name) else {
                 println!("интерфейс: в радаре нет {name}");
@@ -231,6 +238,7 @@ impl Radar {
             if let Some(end) = ui.wnds[digital.wnd].hide_anim.as_ref().map(|a| a.end) {
                 (ui.wnds[digital.wnd].bounds.x, ui.wnds[digital.wnd].bounds.y) = end;
             }
+            distances.push((digital, false));
         }
         let path = game.config_str("pathToLevelInfo").unwrap_or("data\\if\\diz\\levelinfo.xml").to_string();
         let north = super::game_path(game, &path)
@@ -251,7 +259,69 @@ impl Radar {
             worldsides: Vec::new(),
             turrets: Vec::new(),
             vehicles: Vec::new(),
+            nav_points: Vec::new(),
+            distances,
+            nav_allowed: true,
             camera_angle: 0.0,
+        }
+    }
+
+    /// `NpDistance::Show`: табло выезжает (`AnimationOnShow`) или уезжает (`AnimationOnHide`);
+    /// анимаций пока нет — сразу в конечную точку.
+    fn show_distance(ui: &mut Ui, d: &mut (Digital, bool), show: bool) {
+        if d.1 == show {
+            return;
+        }
+        d.1 = show;
+        let w = &mut ui.wnds[d.0.wnd];
+        let anim = if show { w.show_anim.as_ref() } else { w.hide_anim.as_ref() };
+        if let Some(end) = anim.map(|a| a.end) {
+            (w.bounds.x, w.bounds.y) = end;
+        }
+        if !show {
+            d.0.clear(ui);
+        }
+    }
+
+    /// Точки маршрута (`UpdateNavPointsOnNewFrame`) и расстояния до них (`UpdateDistancesOnNewFrame`):
+    /// высота точки — как у машины игрока (`FixCoord`); дальше радиуса обзора — стрелка у края
+    /// (`…Far`), ближе — значок (`…Near`); значок повёрнут от середины радара. Табло: до километра —
+    /// метры, дальше — километры.
+    fn update_nav(&mut self, ui: &mut Ui, st: &PlayerStatus, nav: &[(crate::journal::NavKind, glam::Vec3)], settings: &crate::script::RadarSettings) {
+        let scan = settings.scan_radius.unwrap_or(RADAR_DEFAULT_SCAN);
+        let heading = st.forward.x.atan2(st.forward.z);
+        self.nav_allowed = settings.nav_points;
+        self.nav_points.clear();
+        let mut by_kind: [Option<f32>; 3] = [None; 3];
+        for &(kind, p) in nav {
+            let fixed = glam::Vec3::new(p.x, st.position.y, p.z);
+            let c = fixed - st.position;
+            let far = c.length() > scan;
+            let (ico, size) = match (kind, far) {
+                (crate::journal::NavKind::MainQuest, true) => (16, (16.0, 16.0)),
+                (crate::journal::NavKind::MainQuest, false) => (17, (12.0, 12.0)),
+                (crate::journal::NavKind::UserQuest, true) => (18, (16.0, 16.0)),
+                (crate::journal::NavKind::UserQuest, false) => (19, (12.0, 12.0)),
+                (crate::journal::NavKind::UserLocation, true) => (20, (16.0, 16.0)),
+                (crate::journal::NavKind::UserLocation, false) => (21, (12.0, 12.0)),
+            };
+            let at = Self::to_radar(c, scan, heading, far);
+            let angle = -(RADAR_CENTER - at.0).atan2(RADAR_CENTER - at.1);
+            self.nav_points.push(RadarItem { texture: self.icons[ico].clone(), at, size, angle });
+            by_kind[kind as usize] = Some(c.length());
+        }
+        for (i, d) in self.distances.iter_mut().enumerate() {
+            let dist = by_kind.get(i).copied().flatten().filter(|_| settings.distances && settings.nav_points);
+            Self::show_distance(ui, d, dist.is_some());
+            if let Some(dist) = dist {
+                if (dist as i32) < 1000 {
+                    d.0.show_number(ui, dist as i32, 3, false);
+                    d.0.show_symbol(ui, SYMBOL_METER);
+                } else {
+                    d.0.show_number(ui, (dist * 0.001) as i32, 3, false);
+                    d.0.show_symbol(ui, SYMBOL_KILOMETER);
+                }
+            }
         }
     }
 
@@ -318,7 +388,8 @@ impl Radar {
         }
         let me = Rect::new(RADAR_CENTER - 8.0, RADAR_CENTER - 8.0, 16.0, 16.0);
         ui.imaged(original, clipped, &me, 0xFFFF_FFFF, self.player_vehicle.clone(), [0.0, 0.0, 1.0, 1.0], out);
-        for item in self.turrets.iter().chain(&self.vehicles) {
+        let nav = if self.nav_allowed { &self.nav_points[..] } else { &[] };
+        for item in self.turrets.iter().chain(&self.vehicles).chain(nav) {
             out.push(rotated(item.texture.clone(), (item.at.0 + original.x, item.at.1 + original.y), (item.size.0 * 0.5, item.size.1 * 0.5), 0xFFFF_FFFF, item.angle));
         }
         let hl = Rect::new(RADAR_HIGHLIGHT.0, RADAR_HIGHLIGHT.0, RADAR_HIGHLIGHT.1, RADAR_HIGHLIGHT.1);
@@ -677,6 +748,13 @@ impl Digital {
             if let Some(slot) = self.reserved.iter().position(|r| !r) {
                 self.set(ui, slot, symbol);
             }
+        }
+    }
+
+    /// `ShowSymbol(символ, true, 1, false)`: знак в первое свободное место.
+    fn show_symbol(&mut self, ui: &mut Ui, symbol: u8) {
+        if let Some(slot) = self.reserved.iter().position(|r| !r) {
+            self.set(ui, slot, Some(symbol));
         }
     }
 
@@ -1174,6 +1252,10 @@ impl Hud {
 
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
     pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
+        // События квестов за прошлый кадр — журналу (взятые, метки).
+        if let Some(s) = drive.script.as_ref() {
+            s.pump_journal();
+        }
         if let Some(inv) = self.inventory.as_mut() {
             if let Some(yes) = inv.answered.take() {
                 inv.answer(&mut self.ui, drive, game, yes);
@@ -1210,8 +1292,12 @@ impl Hud {
                 list.add(&mut self.ui, text);
             }
         }
-        for list in [self.messages.as_mut(), self.important.as_mut()].into_iter().flatten() {
-            list.tick(&mut self.ui, dt);
+        // Новый кадр (`IE_CUST_NEW_FRAME`) получают только окна в дереве (`GUI_NeedUpdateWndOnEvent`):
+        // пока главное окно спрятано (город, катсцена), сообщения ждут и не угасают.
+        if self.ui.wnds[self.main].parent.is_some() {
+            for list in [self.messages.as_mut(), self.important.as_mut()].into_iter().flatten() {
+                list.tick(&mut self.ui, dt);
+            }
         }
         if let Some(c) = self.cursor.as_mut() {
             c.update(drive.capturing(), game.death.lock_timeout);
@@ -1227,7 +1313,9 @@ impl Hud {
             t.update(&mut self.ui, self.main, drive.info_status(level).as_ref(), now);
         }
         if let Some(r) = self.radar.as_mut() {
-            r.update(&st, &drive.radar_objects(), &drive.radar_settings(), drive.camera_view().1);
+            let settings = drive.radar_settings();
+            r.update(&st, &drive.radar_objects(), &settings, drive.camera_view().1);
+            r.update_nav(&mut self.ui, &st, &drive.radar_nav_points(), &settings);
         }
         // Индикатор урона живёт по часам прогона: в них отмечены удары.
         if let Some(b) = self.borders.as_mut() {
@@ -1344,7 +1432,16 @@ impl Hud {
         match name {
             // В городе вкладка снаряжения — магазин (`ToggleTab`), его пока нет.
             "IM_UI_INVENTORY" if inv.town.is_some() => {}
+            // Открыта другая вкладка — на снаряжение (`ToggleTab(TAB_INVENTORY_VS_SHOP)`).
+            "IM_UI_INVENTORY" if inv.open && inv.current_tab() != Some("Inventory") && !inv.talking() => inv.open_tab(&mut self.ui, drive, game, "Inventory"),
             "IM_UI_INVENTORY" if inv.open => inv.hide(&mut self.ui, drive),
+            // Журнал заданий и журнал (`MotherPanel::GameDataUpdate` 4 и 5).
+            "IM_UI_QUESTLOG" => {
+                inv.toggle_tab(&mut self.ui, drive, game, "Questlog");
+            }
+            "IM_UI_JOURNAL" => {
+                inv.toggle_tab(&mut self.ui, drive, game, "Journal");
+            }
             "IM_UI_INVENTORY" => {
                 if !drive.pick_up(game) {
                     inv.show(&mut self.ui, drive, game);

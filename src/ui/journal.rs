@@ -1,0 +1,1146 @@
+//! Журнал заданий и журнал игрока по `palmwindows/`: вкладка «Задания» (`TakSebeQuestLogWnd`,
+//! `TakSebeQuestLog.xml`) — выбор карты (`MapComboBox`), кнопка фильтра «все/невыполненные», список
+//! взятых квестов (`QuestItemList` из строк `QuestItem`: значок итога, текст, кнопка метки),
+//! описание выбранного (`QuestDizWnd`: полный текст, наниматель, подквесты), квестовые предметы
+//! (`QuestItemsWnd`); вкладка «Журнал» (`JournalWnd`) — история (`HistoryWnd`) и книги (`BooksWnd`
+//! со списком `CheckList`).
+//!
+//! Строки списков — не окна, а записи, которые окно рисует само (`Ui::paint` → `paint`): так же
+//! их раскладывает `ListBoxWnd` оригинала. Данные — журнал скриптов (`crate::journal`) и квесты.
+
+use super::{text, Rect, Sprite, Ui, WS_DISABLE, WS_NOFRAME};
+use crate::drive::Drive;
+use crate::game::Game;
+use crate::journal::{NavKind, Unify};
+
+/// Строка квеста (`QuestItem::AuxInfo`): отступ текста от значка, поля сверху, размер кнопки метки.
+const ITEM_X_SPACE: f32 = 8.0;
+const ITEM_Y_SPACE0: f32 = 5.0;
+const ITEM_Y_SPACE1: f32 = 0.0;
+const NAV_BTN: f32 = 32.0;
+/// Значок итога (`QuestStatusBtn::AuxInfo`): размер, метка поверх (16×16, полупрозрачная).
+const STATUS_SZ: f32 = 32.0;
+const NP_TEX: f32 = 16.0;
+const NP_TEX_COLOR: u32 = 0x80FF_FFFF;
+/// Цвета текста (`QuestLabel::AuxInfo`) и толщина черты решённого квеста.
+const LABEL_SEL: u32 = 0xFF40_4040;
+const LABEL_UNSEL: u32 = 0xFF7F_7F7F;
+const LABEL_SEL_FAIL: u32 = 0xFFD3_4931;
+const LABEL_UNSEL_FAIL: u32 = 0xFF75_3423;
+const CROSS_LINE_H: f32 = 2.0;
+/// Описание квеста (`QuestDizWnd::AuxInfo`).
+const DIZ_SPACE_X: f32 = 8.0;
+const DIZ_SPACE_Y: f32 = 10.0;
+/// Фильтр итогов (`TakSebeQuestLogWnd`: младшее слово `m_filter`).
+const FILTER_ACTIVE: u16 = 1;
+const FILTER_ALL: u16 = 7;
+/// Строка списка с флажком (`CheckButton::AuxInfo`, раскладка HD): значок, поля, цвета.
+const CHECK_ICO: f32 = 22.0;
+const CHECK_SPACE_X: f32 = 5.0;
+const CHECK_SPACE_Y: f32 = 3.0;
+const CHECK_SEL: u32 = 0xFF40_4040;
+const CHECK_UNSEL: u32 = 0xFF7F_7F7F;
+/// Цвет времени в истории (`HistoryWnd::AuxInfo::m_timeColor`).
+const HISTORY_TIME_COLOR: u32 = 0x88FF_0000;
+/// Поле подписи выпадающего списка (`ComboBoxWnd::AuxInfo::m_space`).
+const COMBO_SPACE: f32 = 2.0;
+
+fn inside(r: &Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// Текст по ширине (`MeasureText(…, TW_WORD_WRAP, width)`): строки от (0, 0) и высота.
+fn measure(ui: &Ui, font: usize, s: &str, width: f32) -> (Vec<text::Line>, f32) {
+    let Some(f) = ui.fonts.get(font).or(ui.fonts.first()) else { return (Vec::new(), 0.0) };
+    if s.is_empty() {
+        return (Vec::new(), 0.0);
+    }
+    let lines = text::wrap(f, s, 0.0, 0.0, width);
+    let h = lines.last().map_or(0.0, |l| l.y + text::extent(f, &l.text).1);
+    (lines, h)
+}
+
+/// Нарисовать разложенный текст от точки экрана `at` цветом `color`, обрезав по `clip`.
+fn draw_lines(ui: &Ui, font: usize, lines: &[text::Line], at: (f32, f32), color: u32, format: i32, width: f32, clip: &Rect, out: &mut Vec<Sprite>) {
+    let Some(f) = ui.fonts.get(font).or(ui.fonts.first()) else { return };
+    for (i, l) in lines.iter().enumerate() {
+        // Цвет — разметкой перед текстом первой строки; дальше строка несёт цвет, с которого начата.
+        let c = if i == 0 { color } else if l.color == 0xFFFF_FFFF { color } else { l.color };
+        let x = match format {
+            text::TF_RIGHT => at.0 + width,
+            text::TF_CENTER => at.0 + width * 0.5,
+            _ => at.0,
+        };
+        let line = text::Line { x: x + l.x, y: at.1 + l.y, text: format!("@{c:08x}{}", l.text), color: 0xFFFF_FFFF };
+        text::draw_line(f, &line, format, clip, out);
+    }
+}
+
+/// Строка квеста (`QuestItem`).
+#[derive(Clone, Debug)]
+struct Row {
+    quest: i32,
+    status: Unify,
+    /// Текст (`QuestLabel`): строки от начала текста и высота строки.
+    lines: Vec<text::Line>,
+    h: f32,
+    /// Метка на значке итога (`QuestStatusBtn::m_npType`): у квеста или его подквеста на этой карте.
+    marker: Option<NavKind>,
+    /// Своя кнопка метки (`NavPointButton`, только у подквестов): вид метки и стоит ли она.
+    nav_btn: Option<(NavKind, Option<i32>)>,
+}
+
+/// Что окно знает о квесте.
+#[derive(Clone, Debug, Default)]
+struct QuestData {
+    id: i32,
+    parent: i32,
+    subs: Vec<i32>,
+    status: Option<Unify>,
+    brief: String,
+    full: String,
+    hirer: String,
+    main: bool,
+    levels: Vec<String>,
+    has_info: bool,
+    /// Метка квеста на карте игрока; можно ли поставить метку (`CanNavPointBeAddedOnQuest`).
+    point: Option<(i32, NavKind)>,
+    can_mark: bool,
+}
+
+/// Снимок журнала для окон.
+#[derive(Default)]
+struct Snapshot {
+    taken: Vec<i32>,
+    quests: std::collections::HashMap<i32, QuestData>,
+    level: String,
+}
+
+impl Snapshot {
+    fn take(drive: &Drive) -> Snapshot {
+        let Some(script) = drive.script.as_ref() else { return Snapshot::default() };
+        script.with_journal(|j, ctx| {
+            let mut quests = std::collections::HashMap::new();
+            let mut want: Vec<i32> = j.taken.clone();
+            for &q in &j.taken {
+                if let Some(qq) = ctx.quests.quests.list.get(q as usize) {
+                    want.extend(qq.sub.iter().copied());
+                }
+            }
+            for id in want {
+                let Some(q) = ctx.quests.quests.list.get(id as usize) else { continue };
+                let info = j.infos.get(&q.name);
+                let point = j.quest_point(ctx.level, id).map(|p| (p.id, p.kind));
+                quests.insert(
+                    id,
+                    QuestData {
+                        id,
+                        parent: q.parent,
+                        subs: q.sub.clone(),
+                        status: crate::journal::unify(ctx.quests, id),
+                        brief: info.map(|i| i.brief.clone()).unwrap_or_default(),
+                        full: info.map(|i| i.full.clone()).unwrap_or_default(),
+                        hirer: info.map(|i| i.hirer.clone()).unwrap_or_default(),
+                        main: info.is_some_and(|i| i.main),
+                        levels: info.map(|i| i.levels.iter().map(|l| l.level.clone()).collect()).unwrap_or_default(),
+                        has_info: info.is_some(),
+                        point,
+                        can_mark: j.can_mark_quest(ctx, id),
+                    },
+                );
+            }
+            Snapshot { taken: j.taken.clone(), quests, level: ctx.level.to_string() }
+        })
+    }
+}
+
+/// Список квестов: родительский (`LISTTYPE_PARENT_QUESTS`) или подквесты одного квеста.
+#[derive(Default)]
+struct QuestList {
+    rows: Vec<Row>,
+    sel: Option<usize>,
+}
+
+/// Описание выбранного квеста (`QuestDizWnd`).
+#[derive(Default)]
+struct Diz {
+    quest: Option<i32>,
+    /// Кнопка метки квеста верхнего уровня (у клиента окна).
+    nav_btn: Option<(NavKind, Option<i32>)>,
+    lines: Vec<text::Line>,
+    diz_h: f32,
+    hirer: String,
+    hirer_w: f32,
+    hirer_h: f32,
+    children: QuestList,
+    /// Где начинается список подквестов (от клиента окна).
+    children_y: f32,
+}
+
+/// Строка списка с флажком (`CheckButton`): имя записи и что показать.
+#[derive(Clone, Debug)]
+struct CheckItem {
+    name: String,
+    full: String,
+    lines: Vec<text::Line>,
+    h: f32,
+}
+
+/// Список с флажками (`CheckList`): книги, квестовые предметы.
+struct CheckList {
+    wnd: usize,
+    items: Vec<CheckItem>,
+    sel: Option<usize>,
+    scroll: f32,
+    ico: [Option<std::path::PathBuf>; 2],
+}
+
+impl CheckList {
+    fn new(ui: &mut Ui, pattern: usize) -> CheckList {
+        let wnd = ui.from_pattern(pattern, "CheckList");
+        ui.wnds[wnd].caption.clear();
+        CheckList { wnd, items: Vec::new(), sel: None, scroll: 0.0, ico: [ui.icon_at("RecordIco", 0), ui.icon_at("RecordIco", 1)] }
+    }
+
+    /// `AddButtonByName` (`CheckButton::SetUp`): значок, справа текст по ширине.
+    fn add(&mut self, ui: &Ui, name: &str, full: &str) -> usize {
+        let w = ui.wnds[self.wnd].client().w;
+        let ico_h = CHECK_SPACE_Y + CHECK_ICO;
+        let (lines, th) = measure(ui, 0, full, w - CHECK_SPACE_X - CHECK_ICO);
+        let h = CHECK_SPACE_Y * 2.0 + th.max(ico_h);
+        self.items.push(CheckItem { name: name.to_string(), full: full.to_string(), lines, h });
+        self.items.len() - 1
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.sel = None;
+        self.scroll = 0.0;
+    }
+
+    fn item_at(&self, ui: &Ui, x: f32, y: f32) -> Option<usize> {
+        let r = ui.screen_rect(self.wnd);
+        let c = ui.wnds[self.wnd].client();
+        let client = Rect::new(r.x + c.x, r.y + c.y, c.w, c.h);
+        if !inside(&client, x, y) {
+            return None;
+        }
+        let mut top = client.y - self.scroll;
+        for (i, it) in self.items.iter().enumerate() {
+            if y >= top && y < top + it.h {
+                return Some(i);
+            }
+            top += it.h;
+        }
+        None
+    }
+
+    fn wheel(&mut self, ui: &Ui, steps: f32) {
+        let c = ui.wnds[self.wnd].client();
+        let total: f32 = self.items.iter().map(|i| i.h).sum();
+        self.scroll = (self.scroll - steps * 30.0).clamp(0.0, (total - c.h).max(0.0));
+    }
+
+    fn paint(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let c = ui.wnds[self.wnd].client();
+        let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
+        let clip = clipped.intersect(&client);
+        let mut top = client.y - self.scroll;
+        for (i, it) in self.items.iter().enumerate() {
+            let sel = self.sel == Some(i);
+            let ico = Rect::new(client.x - original.x, top - original.y + CHECK_SPACE_Y, CHECK_ICO, CHECK_SPACE_Y + CHECK_ICO);
+            ui.imaged(original, &clip, &ico, 0xFFFF_FFFF, self.ico[if sel { 0 } else { 1 }].clone(), [0.0, 0.0, 1.0, 1.0], out);
+            let x = client.x + CHECK_ICO + CHECK_SPACE_X;
+            draw_lines(ui, 0, &it.lines, (x, top + CHECK_SPACE_Y), if sel { CHECK_SEL } else { CHECK_UNSEL }, text::TF_LEFT, 0.0, &clip, out);
+            top += it.h;
+        }
+    }
+}
+
+/// Текст с прокруткой (`TextBoxWnd`): история, текст книги, описание предмета.
+struct TextBox {
+    wnd: usize,
+    text: String,
+    lines: Vec<text::Line>,
+    h: f32,
+    scroll: f32,
+}
+
+impl TextBox {
+    fn new(ui: &mut Ui, wnd: usize) -> TextBox {
+        ui.wnds[wnd].caption.clear();
+        TextBox { wnd, text: String::new(), lines: Vec::new(), h: 0.0, scroll: 0.0 }
+    }
+
+    /// `SetText`: текст по ширине клиента; `to_end` — прокрутить вниз (`SetVScrollToPos(100)`).
+    fn set(&mut self, ui: &Ui, s: &str, to_end: bool) {
+        self.text = s.to_string();
+        let c = ui.wnds[self.wnd].client();
+        (self.lines, self.h) = measure(ui, ui.wnds[self.wnd].font.max(0) as usize, s, c.w);
+        self.scroll = if to_end { (self.h - c.h).max(0.0) } else { 0.0 };
+    }
+
+    fn wheel(&mut self, ui: &Ui, steps: f32) {
+        let c = ui.wnds[self.wnd].client();
+        self.scroll = (self.scroll - steps * 30.0).clamp(0.0, (self.h - c.h).max(0.0));
+    }
+
+    fn paint(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let w = &ui.wnds[self.wnd];
+        let c = w.client();
+        let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
+        let clip = clipped.intersect(&client);
+        // По ширине (`TF_FULL`) растяжки пробелов нет — по левому краю.
+        let format = if w.format == text::TF_FULL { text::TF_LEFT } else { w.format };
+        draw_lines(ui, w.font.max(0) as usize, &self.lines, (client.x, client.y - self.scroll), ui.resolve(w.text_color), format, c.w, &clip, out);
+    }
+}
+
+/// Что окно журнала заданий просит у панели после щелчка.
+pub enum Click {
+    None,
+    /// Поставить метку квеста (вид) или снять метку с этим номером.
+    AddPoint(i32, NavKind),
+    RemovePoint(i32),
+}
+
+/// Журнал заданий (`TakSebeQuestLogWnd`).
+pub struct QuestLogView {
+    pub wnd: usize,
+    combo: Option<usize>,
+    list_wnd: usize,
+    diz_wnd: usize,
+    filter_btn: Option<usize>,
+    items_btn: Option<usize>,
+    /// Окна обычного вида — на время квестовых предметов вынимаются (кроме выбора карты).
+    normal: Vec<usize>,
+    items_wnd: Option<usize>,
+    items_list: Option<CheckList>,
+    items_diz: Option<TextBox>,
+    item_mode: bool,
+    complete_filter: u16,
+    /// Выбор карты (`MapComboBox`): пункты (данные, подпись) — посещённые карты и «Все» (−2).
+    maps: Vec<(i32, String, String)>,
+    combo_sel: usize,
+    combo_open: bool,
+    list: QuestList,
+    scroll: f32,
+    diz: Diz,
+    snap: Snapshot,
+    seen: Option<u64>,
+    pressed: Option<Hit>,
+    status_ico: [Option<std::path::PathBuf>; 3],
+    cross: [Option<std::path::PathBuf>; 2],
+    np_ico: [Option<std::path::PathBuf>; 3],
+    np_bg: [Option<std::path::PathBuf>; 3],
+    filter_ico: [[Option<std::path::PathBuf>; 3]; 2],
+}
+
+/// Где щёлкнули в журнале заданий.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    Row(usize),
+    RowNav(usize),
+    Child(usize),
+    ChildNav(usize),
+    DizNav,
+    Filter,
+    Items,
+    Combo,
+    ComboItem(usize),
+    Item(usize),
+}
+
+impl QuestLogView {
+    /// `TakSebeQuestLogWnd::GameDataSetup`.
+    pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<QuestLogView> {
+        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\taksebequestlog.xml", panel)?;
+        let list_pat = ui.find(wnd, "lstQuests")?;
+        let list_wnd = ui.from_pattern(list_pat, "QuestItemList");
+        let diz_pat = ui.find(wnd, "wndQuestDiz")?;
+        let diz_wnd = ui.from_pattern(diz_pat, "QuestDizWnd");
+        let combo = ui.find(wnd, "cbMaps").map(|c| ui.from_pattern(c, "MapComboBox"));
+        if let Some(c) = combo {
+            ui.wnds[c].caption.clear();
+        }
+        let filter_btn = ui.find(wnd, "btnFilter");
+        if let Some(b) = filter_btn {
+            ui.wnds[b].style |= WS_NOFRAME;
+        }
+        let items_btn = ui.find(wnd, "btnShowQuestItemsList");
+        // Поверх: выбор карты, под ним список (`MoveChildToFirstPosition`).
+        ui.move_first(wnd, list_wnd);
+        if let Some(c) = combo {
+            ui.move_first(wnd, c);
+        }
+        let mut normal = vec![list_wnd, diz_wnd];
+        for name in ["btnFilter", "lstQuestsFrame", "emboss_cbMaps", "emboss_btnFilter"] {
+            if let Some(w) = ui.find(wnd, name) {
+                normal.push(w);
+            }
+        }
+        // Квестовые предметы (`QuestItemsWnd`, отдельное окно `IW_WND_QUEST_ITEMS`).
+        let items_wnd = ui.load(game, "data\\if\\dialogs_16_9\\questitemswnd.xml", wnd);
+        let items_list = items_wnd.and_then(|w| ui.find(w, "wndItemsList")).map(|p| CheckList::new(ui, p));
+        if let (Some(w), Some(l)) = (items_wnd, items_list.as_ref()) {
+            ui.move_first(w, l.wnd);
+        }
+        let items_diz = items_wnd.and_then(|w| ui.find(w, "wndDiz")).map(|d| TextBox::new(ui, d));
+        // Картинка предмета (`ContextModelWnd` — модель) пока не рисуется.
+        if let Some(p) = items_wnd.and_then(|w| ui.find(w, "wndPicture")) {
+            ui.wnds[p].style |= WS_NOFRAME;
+        }
+        if let Some(w) = items_wnd {
+            ui.detach(w);
+        }
+        // Пункты выбора карты — при первом показе, когда известна карта (`OnStartLevel`).
+        let maps = vec![(-2, String::new(), ui.string("All"))];
+        let icon3 = |ui: &Ui, base: &str| [ui.icon(&format!("{base}_out")), ui.icon(&format!("{base}_in")), ui.icon(&format!("{base}_down"))];
+        let view = QuestLogView {
+            wnd,
+            combo,
+            list_wnd,
+            diz_wnd,
+            filter_btn,
+            items_btn,
+            normal,
+            items_wnd,
+            items_list,
+            items_diz,
+            item_mode: false,
+            complete_filter: FILTER_ALL,
+            combo_sel: maps.len() - 1,
+            maps,
+            combo_open: false,
+            list: QuestList::default(),
+            scroll: 0.0,
+            diz: Diz::default(),
+            snap: Snapshot::default(),
+            seen: None,
+            pressed: None,
+            status_ico: [ui.icon("QuestNoncomplete"), ui.icon("QuestComplete"), ui.icon("QuestFail")],
+            cross: [ui.icon_at("QuestCrossLine", 0), ui.icon_at("QuestCrossLine", 1)],
+            np_ico: [ui.icon("QuestLogNavPointBtn_mainQuest"), ui.icon("QuestLogNavPointBtn_userQuest"), ui.icon("QuestLogNavPointBtn_userLocation")],
+            np_bg: [ui.icon("NavPointBtnBg_out"), ui.icon("NavPointBtnBg_in"), ui.icon("NavPointBtnBg_down")],
+            filter_ico: [icon3(ui, "QuestFilterShowAll"), icon3(ui, "QuestFilterShowNoncompleted")],
+        };
+        ui.detach(wnd);
+        Some(view)
+    }
+
+    /// Перед показом (`OnBeforeAddToWndStation`): кнопки и список заново.
+    pub fn shown(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        self.combo_open = false;
+        self.seen = None;
+        self.refresh(ui, drive, game);
+    }
+
+    /// Журнал изменился (события квестов, метки) — список заново (`CreateItems`).
+    pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        let version = drive.script.as_ref().map(|s| s.shared.borrow().journal.version);
+        if self.seen.is_some() && self.seen == version {
+            return;
+        }
+        self.seen = version;
+        self.snap = Snapshot::take(drive);
+        // `MapComboBox::OnStartLevel`: посещённые карты (переездов нет — только эта) и «Все»,
+        // выбрано «Все».
+        if !self.snap.level.is_empty() && !self.maps.iter().any(|m| m.1 == self.snap.level) {
+            let full = level_full_name(game, &self.snap.level).unwrap_or_else(|| self.snap.level.clone());
+            self.maps = vec![(0, self.snap.level.clone(), full), (-2, String::new(), ui.string("All"))];
+            self.combo_sel = 1;
+        }
+        self.create_items(ui);
+        self.update_buttons(ui);
+        if self.item_mode {
+            self.update_items(ui, drive, game);
+        }
+    }
+
+    /// `UpdateFilterButtonState`, `UpdateQuestItemsButtonState`: картинки фильтра, подсказки, подпись.
+    fn update_buttons(&mut self, ui: &mut Ui) {
+        if let Some(b) = self.items_btn {
+            ui.wnds[b].caption = ui.string(if self.item_mode { "Quests" } else { "QuestItems" });
+        }
+        if let Some(b) = self.filter_btn {
+            let tip = if self.complete_filter == FILTER_ACTIVE { "ShowAllQuests" } else { "ShowNoncompletedQuests" };
+            let tip = ui.string(tip);
+            ui.wnds[b].attrs.insert("tip".into(), tip);
+        }
+    }
+
+    /// `TakSebeQuestLogWnd::CanQuestBeShown` + `QuestItemList::CanQuestBeShown`: карта подходит,
+    /// итог подходит фильтру, у квеста есть описание; в списке верхнего уровня — без родителя, в
+    /// списке подквестов — подквест этого родителя.
+    fn can_show(&self, q: &QuestData, parent: i32) -> bool {
+        let map = self.maps.get(self.combo_sel).map_or(-2, |m| m.0);
+        if map != -2 && !self.maps.get(self.combo_sel).is_some_and(|m| q.levels.iter().any(|l| l == &m.1)) {
+            return false;
+        }
+        let bit = match q.status {
+            Some(Unify::NonComplete) => 1,
+            Some(Unify::Complete) => 2,
+            Some(Unify::Failed) => 4,
+            None => return false,
+        };
+        q.has_info && self.complete_filter & bit != 0 && q.parent == parent
+    }
+
+    /// Строки списка (`CreateStaticQuestItems`): взятые в порядке взятия, невыполненные — вперёд
+    /// (`stable_partition`); выбор — прежний квест, иначе последняя строка.
+    fn build_rows(&self, ui: &Ui, parent: i32, width: f32) -> Vec<Row> {
+        let mut ids: Vec<i32> = self.snap.taken.iter().copied().filter(|id| self.snap.quests.get(id).is_some_and(|q| self.can_show(q, parent))).collect();
+        ids.sort_by_key(|id| self.snap.quests.get(id).map_or(true, |q| q.status != Some(Unify::NonComplete)));
+        ids.iter().filter_map(|id| self.snap.quests.get(id)).map(|q| self.row(ui, q, width)).collect()
+    }
+
+    /// `QuestItem::CreateQuestItem`: кнопка метки (у подквеста), значок итога, текст справа от
+    /// значка; высота — по самому низкому ребёнку плюс поле.
+    fn row(&self, ui: &Ui, q: &QuestData, width: f32) -> Row {
+        let nav_btn = (q.can_mark && q.parent != -1).then(|| (if q.main { NavKind::MainQuest } else { NavKind::UserQuest }, q.point.map(|p| p.0)));
+        let label_x = STATUS_SZ + ITEM_X_SPACE;
+        let (lines, th) = measure(ui, 0, &q.brief, width - label_x);
+        let mut bottom = (ITEM_Y_SPACE1 + STATUS_SZ).max(ITEM_Y_SPACE0 + th);
+        if nav_btn.is_some() {
+            bottom = bottom.max(ITEM_Y_SPACE0 + NAV_BTN);
+        }
+        // `UpdateOnQuestNavPointChangedChildIncluded`: метка квеста или первого подквеста с меткой;
+        // у решённого квеста метки нет.
+        let marker = q.point.map(|p| p.1).or_else(|| q.subs.iter().find_map(|s| self.snap.quests.get(s).and_then(|s| s.point.map(|p| p.1)))).filter(|_| q.status == Some(Unify::NonComplete));
+        Row { quest: q.id, status: q.status.unwrap_or(Unify::NonComplete), lines, h: bottom + ITEM_Y_SPACE0, marker, nav_btn }
+    }
+
+    /// `QuestItemList::CreateItems` и описание выбранного.
+    fn create_items(&mut self, ui: &Ui) {
+        let prev = self.list.sel.and_then(|i| self.list.rows.get(i)).map(|r| r.quest);
+        let w = ui.wnds[self.list_wnd].client().w;
+        let rows = self.build_rows(ui, -1, w);
+        let sel = prev.and_then(|q| rows.iter().position(|r| r.quest == q)).or(rows.len().checked_sub(1));
+        self.list = QuestList { rows, sel };
+        let total: f32 = self.list.rows.iter().map(|r| r.h).sum();
+        self.scroll = self.scroll.clamp(0.0, (total - ui.wnds[self.list_wnd].client().h).max(0.0));
+        self.setup_diz(ui);
+    }
+
+    /// `QuestDizWnd::SetupForQuest`: кнопка метки (у квеста верхнего уровня), полный текст справа от
+    /// неё, наниматель справа под текстом, подквесты под всем.
+    fn setup_diz(&mut self, ui: &Ui) {
+        let quest = self.list.sel.and_then(|i| self.list.rows.get(i)).map(|r| r.quest);
+        let prev_child = self.diz.children.sel.and_then(|i| self.diz.children.rows.get(i)).map(|r| r.quest).filter(|_| self.diz.quest == quest);
+        self.diz = Diz { quest, ..Default::default() };
+        let Some(q) = quest.and_then(|q| self.snap.quests.get(&q)).cloned() else { return };
+        let c = ui.wnds[self.diz_wnd].client();
+        if q.can_mark && q.parent == -1 {
+            self.diz.nav_btn = Some((if q.main { NavKind::MainQuest } else { NavKind::UserQuest }, q.point.map(|p| p.0)));
+        }
+        let mut y = 0.0;
+        if q.has_info {
+            let w = c.w - (NAV_BTN + DIZ_SPACE_X);
+            (self.diz.lines, self.diz.diz_h) = measure(ui, 0, &q.full, w);
+            y = self.diz.diz_h + DIZ_SPACE_Y;
+            // `GetObjectFullName(hirerName)`.
+            self.diz.hirer = ui.object_names.get(&q.hirer.to_ascii_lowercase()).cloned().unwrap_or_default();
+            let (lines, h) = measure(ui, 1, &self.diz.hirer, c.w - NAV_BTN - DIZ_SPACE_X);
+            self.diz.hirer_w = ui.fonts.get(1).map_or(0.0, |f| lines.iter().map(|l| text::extent(f, &l.text).0).fold(0.0, f32::max));
+            self.diz.hirer_h = h;
+            y += h + DIZ_SPACE_Y;
+        }
+        self.diz.children_y = y;
+        let rows = self.build_rows(ui, q.id, c.w);
+        let sel = prev_child.and_then(|p| rows.iter().position(|r| r.quest == p)).or(rows.len().checked_sub(1));
+        self.diz.children = QuestList { rows, sel };
+    }
+
+    /// Квестовые предметы (`QuestItemsWnd::FullUpdate`): прежний выбор, иначе первый.
+    fn update_items(&mut self, ui: &mut Ui, drive: &Drive, _game: &Game) {
+        let Some(l) = self.items_list.as_mut() else { return };
+        let prev = l.sel;
+        l.clear();
+        let names: Vec<String> = drive.script.as_ref().map(|s| s.shared.borrow().world.quest_items.clone()).unwrap_or_default();
+        for n in &names {
+            let full = ui.model_names.get(&n.to_ascii_lowercase()).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| n.clone());
+            l.add(ui, n, &full);
+        }
+        l.sel = prev.filter(|&p| p < l.items.len()).or(if l.items.is_empty() { None } else { Some(0) });
+        self.show_item_diz(ui);
+    }
+
+    /// `OnItemsListSelChanged`: описание предмета — строка `<прототип>_diz`.
+    fn show_item_diz(&mut self, ui: &Ui) {
+        let name = self.items_list.as_ref().and_then(|l| l.sel.and_then(|i| l.items.get(i))).map(|i| i.name.clone());
+        if let Some(d) = self.items_diz.as_mut() {
+            let s = name.map(|n| ui.string(&format!("{n}_diz"))).unwrap_or_default();
+            d.set(ui, &s, false);
+        }
+    }
+
+    /// `ShowQuestItemsWnd`: в режиме предметов окна списка квестов вынимаются, остаётся выбор карты.
+    fn set_item_mode(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, on: bool) {
+        self.item_mode = on;
+        for &w in &self.normal {
+            let here = ui.wnds[w].parent == Some(self.wnd);
+            if on && here {
+                ui.detach(w);
+            } else if !on && !here {
+                ui.wnds[w].parent = Some(self.wnd);
+                ui.wnds[self.wnd].children.push(w);
+            }
+        }
+        if let Some(w) = self.items_wnd {
+            let here = ui.wnds[w].parent == Some(self.wnd);
+            if on && !here {
+                ui.wnds[w].parent = Some(self.wnd);
+                ui.wnds[self.wnd].children.push(w);
+            } else if !on && here {
+                ui.detach(w);
+            }
+        }
+        if on {
+            self.update_items(ui, drive, game);
+        }
+        self.update_buttons(ui);
+    }
+
+    fn client(ui: &Ui, wnd: usize) -> Rect {
+        let r = ui.screen_rect(wnd);
+        let c = ui.wnds[wnd].client();
+        Rect::new(r.x + c.x, r.y + c.y, c.w, c.h)
+    }
+
+    /// Выпадающий список выбора карты (`GetListBounds`): под подписью, пункты по высоте шрифта.
+    fn combo_geom(&self, ui: &Ui) -> Option<(Rect, Rect, f32)> {
+        let c = self.combo?;
+        let r = ui.screen_rect(c);
+        let sel_h = ui.wnds[c].attr("selTextFixedHeight").and_then(|v| v.trim().parse().ok()).unwrap_or(35.0);
+        let text = Rect::new(r.x, r.y, r.w, sel_h);
+        let item_h = ui.fonts.get(ui.wnds[c].font.max(0) as usize).map_or(20.0, |f| text::extent(f, "Ap").1);
+        let bar = ui.pane_bar_used(&ui.wnds[c].pane, 0);
+        let max_h = ui.wnds[c].attr("maxListHeight").and_then(|v| v.trim().parse().ok()).unwrap_or(100.0);
+        let mut h = 0.0;
+        for _ in &self.maps {
+            if h + item_h > max_h {
+                break;
+            }
+            h += item_h;
+        }
+        Some((text, Rect::new(r.x, r.y + sel_h, r.w, h + bar * 2.0), item_h))
+    }
+
+    fn hit(&self, ui: &Ui, x: f32, y: f32) -> Option<Hit> {
+        if let (true, Some((_, list, item_h))) = (self.combo_open, self.combo_geom(ui)) {
+            if inside(&list, x, y) {
+                let bar = ui.pane_bar_used(&ui.wnds[self.combo?].pane, 0);
+                let i = ((y - list.y - bar) / item_h).floor();
+                return (i >= 0.0 && (i as usize) < self.maps.len()).then_some(Hit::ComboItem(i as usize));
+            }
+        }
+        if let Some((text, _, _)) = self.combo_geom(ui) {
+            if inside(&text, x, y) {
+                return Some(Hit::Combo);
+            }
+        }
+        for (b, h) in [(self.items_btn, Hit::Items), (self.filter_btn.filter(|_| !self.item_mode), Hit::Filter)] {
+            if let Some(b) = b.filter(|&b| ui.wnds[b].parent.is_some()) {
+                if inside(&ui.screen_rect(b), x, y) {
+                    return Some(h);
+                }
+            }
+        }
+        if self.item_mode {
+            return self.items_list.as_ref().and_then(|l| l.item_at(ui, x, y)).map(Hit::Item);
+        }
+        let lc = Self::client(ui, self.list_wnd);
+        if inside(&lc, x, y) {
+            let mut top = lc.y - self.scroll;
+            for (i, r) in self.list.rows.iter().enumerate() {
+                if y >= top && y < top + r.h {
+                    let nav = Rect::new(lc.x, top + ITEM_Y_SPACE0, NAV_BTN, NAV_BTN);
+                    return Some(if r.nav_btn.is_some() && inside(&nav, x, y) { Hit::RowNav(i) } else { Hit::Row(i) });
+                }
+                top += r.h;
+            }
+            return None;
+        }
+        let dc = Self::client(ui, self.diz_wnd);
+        if inside(&dc, x, y) {
+            if self.diz.nav_btn.is_some() && inside(&Rect::new(dc.x, dc.y, NAV_BTN, NAV_BTN), x, y) {
+                return Some(Hit::DizNav);
+            }
+            let mut top = dc.y + self.diz.children_y;
+            for (i, r) in self.diz.children.rows.iter().enumerate() {
+                if y >= top && y < top + r.h {
+                    let nav = Rect::new(dc.x, top + ITEM_Y_SPACE0, NAV_BTN, NAV_BTN);
+                    return Some(if r.nav_btn.is_some() && inside(&nav, x, y) { Hit::ChildNav(i) } else { Hit::Child(i) });
+                }
+                top += r.h;
+            }
+        }
+        None
+    }
+
+    /// Нажатие: строки списков выбираются сразу (`ListBoxWnd`), кнопки срабатывают по отпусканию.
+    /// `true` — нажатие пришлось на окно журнала.
+    pub fn press(&mut self, ui: &mut Ui, x: f32, y: f32) -> bool {
+        let h = self.hit(ui, x, y);
+        self.pressed = h;
+        let Some(h) = h else {
+            self.set_combo_open(ui, false);
+            return false;
+        };
+        match h {
+            Hit::Row(i) => {
+                if self.list.sel != Some(i) {
+                    self.list.sel = Some(i);
+                    self.setup_diz(ui);
+                }
+            }
+            Hit::Child(i) => self.diz.children.sel = Some(i),
+            Hit::Item(i) => {
+                if let Some(l) = self.items_list.as_mut() {
+                    l.sel = Some(i);
+                }
+                self.show_item_diz(ui);
+            }
+            Hit::ComboItem(i) => {
+                // `SelectItem` → `ChangeMap`: фильтр карты, список заново.
+                self.combo_sel = i;
+                self.set_combo_open(ui, false);
+                self.create_items(ui);
+            }
+            // Выбор карты открывается нажатием в любом месте подписи (`comboStyle & 1`).
+            Hit::Combo => {
+                let open = !self.combo_open;
+                self.set_combo_open(ui, open);
+            }
+            _ => {}
+        }
+        if !matches!(h, Hit::Combo | Hit::ComboItem(_)) {
+            self.set_combo_open(ui, false);
+        }
+        true
+    }
+
+    /// `ComboBoxWnd::SetState`: окно растёт на высоту открытого списка (`RecalcSelfBounds`).
+    fn set_combo_open(&mut self, ui: &mut Ui, open: bool) {
+        self.combo_open = open;
+        if let Some((text, list, _)) = self.combo_geom(ui) {
+            let c = self.combo.unwrap();
+            ui.wnds[c].bounds.h = text.h + if open { list.h } else { 0.0 };
+        }
+    }
+
+    /// Отпускание: кнопки (`OnWndNotify` с `message` 1).
+    pub fn release(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, x: f32, y: f32) -> Click {
+        let pressed = self.pressed.take();
+        let h = self.hit(ui, x, y);
+        if pressed.is_none() || pressed != h {
+            return Click::None;
+        }
+        let nav = |b: Option<(NavKind, Option<i32>)>, quest: i32| match b {
+            Some((_, Some(np))) => Click::RemovePoint(np),
+            Some((kind, None)) => Click::AddPoint(quest, kind),
+            None => Click::None,
+        };
+        match h.unwrap() {
+            Hit::RowNav(i) => self.list.rows.get(i).map_or(Click::None, |r| nav(r.nav_btn, r.quest)),
+            Hit::ChildNav(i) => self.diz.children.rows.get(i).map_or(Click::None, |r| nav(r.nav_btn, r.quest)),
+            Hit::DizNav => self.diz.quest.map_or(Click::None, |q| nav(self.diz.nav_btn, q)),
+            Hit::Filter => {
+                // `ToggleFilter`: невыполненные ↔ все.
+                self.complete_filter = if self.complete_filter == FILTER_ACTIVE { FILTER_ALL } else { FILTER_ACTIVE };
+                self.create_items(ui);
+                self.update_buttons(ui);
+                Click::None
+            }
+            Hit::Items => {
+                let on = !self.item_mode;
+                self.set_item_mode(ui, drive, game, on);
+                Click::None
+            }
+            _ => Click::None,
+        }
+    }
+
+    /// Колесо над списком квестов, предметов или описанием предмета.
+    pub fn wheel(&mut self, ui: &Ui, x: f32, y: f32, steps: f32) {
+        if self.item_mode {
+            if let Some(l) = self.items_list.as_mut().filter(|l| inside(&ui.screen_rect(l.wnd), x, y)) {
+                l.wheel(ui, steps);
+            }
+            if let Some(d) = self.items_diz.as_mut().filter(|d| inside(&ui.screen_rect(d.wnd), x, y)) {
+                d.wheel(ui, steps);
+            }
+            return;
+        }
+        let lc = Self::client(ui, self.list_wnd);
+        if inside(&lc, x, y) {
+            let total: f32 = self.list.rows.iter().map(|r| r.h).sum();
+            self.scroll = (self.scroll - steps * 30.0).clamp(0.0, (total - lc.h).max(0.0));
+        }
+    }
+
+    /// Строки списка от точки `top` экрана (`QuestItem` с детьми: кнопка метки или значок итога с
+    /// меткой, текст, черта у решённого). `pressed` — на кнопке метки какой строки нажата мышь.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_rows(&self, ui: &Ui, rows: &QuestList, x: f32, mut top: f32, original: &Rect, clip: &Rect, mouse: (f32, f32), pressed: Option<usize>, out: &mut Vec<Sprite>) {
+        let rel = |r: Rect| Rect::new(r.x - original.x, r.y - original.y, r.w, r.h);
+        for (i, r) in rows.rows.iter().enumerate() {
+            if top > clip.y + clip.h {
+                break;
+            }
+            let bottom = top + r.h;
+            if bottom >= clip.y {
+                let sel = rows.sel == Some(i);
+                if let Some((kind, point)) = r.nav_btn {
+                    // `NavPointButton`: фон по состоянию, поверх — значок вида, если метка стоит.
+                    let b = Rect::new(x, top + ITEM_Y_SPACE0, NAV_BTN, NAV_BTN);
+                    let over = inside(&b, mouse.0, mouse.1) && inside(clip, mouse.0, mouse.1);
+                    let state = if over && pressed == Some(i) { 2 } else if over { 1 } else { 0 };
+                    ui.imaged(original, clip, &rel(b), 0xFFFF_FFFF, self.np_bg[state].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                    if point.is_some() {
+                        let o = Rect::new(b.x + (NAV_BTN - NP_TEX) * 0.5, b.y + (NAV_BTN - NP_TEX) * 0.5, NP_TEX, NP_TEX);
+                        ui.imaged(original, clip, &rel(o), 0xFFFF_FFFF, self.np_ico[kind as usize].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                    }
+                } else {
+                    let s = Rect::new(x, top + ITEM_Y_SPACE1, STATUS_SZ, STATUS_SZ);
+                    let ico = match r.status {
+                        Unify::NonComplete => 0,
+                        Unify::Complete => 1,
+                        Unify::Failed => 2,
+                    };
+                    ui.imaged(original, clip, &rel(s), 0xFFFF_FFFF, self.status_ico[ico].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                    if let Some(kind) = r.marker {
+                        let o = Rect::new(s.x + (STATUS_SZ - NP_TEX) * 0.5, s.y + (STATUS_SZ - NP_TEX) * 0.5, NP_TEX, NP_TEX);
+                        ui.imaged(original, clip, &rel(o), NP_TEX_COLOR, self.np_ico[kind as usize].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                    }
+                }
+                // `QuestLabel::UpdateTextColor`, `OnPaint`: у решённого — черта по каждой строке.
+                let color = match (r.status, sel) {
+                    (Unify::Failed, true) => LABEL_SEL_FAIL,
+                    (Unify::Failed, false) => LABEL_UNSEL_FAIL,
+                    (_, true) => LABEL_SEL,
+                    (_, false) => LABEL_UNSEL,
+                };
+                let lx = x + STATUS_SZ + ITEM_X_SPACE;
+                let ly = top + ITEM_Y_SPACE0;
+                draw_lines(ui, 0, &r.lines, (lx, ly), color, text::TF_LEFT, 0.0, clip, out);
+                if r.status != Unify::NonComplete {
+                    if let Some(f) = ui.fonts.first() {
+                        let tex = self.cross[(r.status == Unify::Complete) as usize].clone();
+                        for l in &r.lines {
+                            let (w, h) = text::extent(f, &l.text);
+                            let line = Rect::new(lx + l.x, ly + l.y + (h - CROSS_LINE_H) * 0.5, w, CROSS_LINE_H);
+                            ui.imaged(original, clip, &rel(line), ui.resolve(0), tex.clone(), [0.0, 0.0, 1.0, 1.0], out);
+                        }
+                    }
+                }
+            }
+            top = bottom;
+        }
+    }
+
+    /// Свои рисунки окон журнала заданий.
+    pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), out: &mut Vec<Sprite>) {
+        if id == self.list_wnd {
+            let c = Self::client(ui, id);
+            let clip = clipped.intersect(&c);
+            let p = match self.pressed {
+                Some(Hit::RowNav(i)) => Some(i),
+                _ => None,
+            };
+            self.paint_rows(ui, &self.list, c.x, c.y - self.scroll, original, &clip, mouse, p, out);
+        } else if id == self.diz_wnd && self.diz.quest.is_some() {
+            let c = Self::client(ui, id);
+            let clip = clipped.intersect(&c);
+            let rel = |r: Rect| Rect::new(r.x - original.x, r.y - original.y, r.w, r.h);
+            if let Some((kind, point)) = self.diz.nav_btn {
+                let b = Rect::new(c.x, c.y, NAV_BTN, NAV_BTN);
+                let over = inside(&b, mouse.0, mouse.1);
+                let state = if over && self.pressed == Some(Hit::DizNav) { 2 } else if over { 1 } else { 0 };
+                ui.imaged(original, &clip, &rel(b), 0xFFFF_FFFF, self.np_bg[state].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                if point.is_some() {
+                    let o = Rect::new(b.x + (NAV_BTN - NP_TEX) * 0.5, b.y + (NAV_BTN - NP_TEX) * 0.5, NP_TEX, NP_TEX);
+                    ui.imaged(original, &clip, &rel(o), 0xFFFF_FFFF, self.np_ico[kind as usize].clone(), [0.0, 0.0, 1.0, 1.0], out);
+                }
+            }
+            let color = ui.resolve(ui.wnds[id].text_color);
+            draw_lines(ui, 0, &self.diz.lines, (c.x + NAV_BTN + DIZ_SPACE_X, c.y), color, text::TF_LEFT, 0.0, &clip, out);
+            if !self.diz.hirer.is_empty() {
+                let (lines, _) = measure(ui, 1, &self.diz.hirer, c.w - NAV_BTN - DIZ_SPACE_X);
+                draw_lines(ui, 1, &lines, (c.x + c.w - self.diz.hirer_w, c.y + self.diz.diz_h + DIZ_SPACE_Y), color, text::TF_LEFT, 0.0, &clip, out);
+            }
+            let p = match self.pressed {
+                Some(Hit::ChildNav(i)) => Some(i),
+                _ => None,
+            };
+            self.paint_rows(ui, &self.diz.children, c.x, c.y + self.diz.children_y, original, &clip, mouse, p, out);
+        } else if Some(id) == self.filter_btn {
+            // Картинки фильтра (`UpdateFilterButtonState`): «все» или «невыполненные», по состоянию.
+            let set = &self.filter_ico[(self.complete_filter != FILTER_ALL) as usize];
+            let over = inside(original, mouse.0, mouse.1);
+            let state = if over && self.pressed == Some(Hit::Filter) { 2 } else if over { 1 } else { 0 };
+            let w = &ui.wnds[id];
+            ui.imaged(original, clipped, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), 0xFFFF_FFFF, set[state].clone().or_else(|| set[0].clone()), [0.0, 0.0, 1.0, 1.0], out);
+        } else if Some(id) == self.combo {
+            self.paint_combo(ui, id, original, clipped, mouse, out);
+        } else if let Some(l) = self.items_list.as_ref().filter(|l| l.wnd == id) {
+            l.paint(ui, original, clipped, out);
+        } else if let Some(d) = self.items_diz.as_ref().filter(|d| d.wnd == id) {
+            d.paint(ui, original, clipped, out);
+        }
+    }
+
+    /// `ComboBoxWnd`: подпись с выбранным пунктом в панели, справа квадратная кнопка (у стиля 2 —
+    /// поверх рамки), открытый — список пунктов под подписью.
+    fn paint_combo(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), out: &mut Vec<Sprite>) {
+        let Some((text_r, list_r, item_h)) = self.combo_geom(ui) else { return };
+        let w = &ui.wnds[id];
+        let rel = |r: &Rect| Rect::new(r.x - original.x, r.y - original.y, r.w, r.h);
+        let color = ui.resolve(w.color);
+        ui.paint_pane(&w.pane, w.pane_flags, &rel(&text_r), color, original, clipped, out);
+        let btn = Rect::new(text_r.x + text_r.w - text_r.h, text_r.y, text_r.h, text_r.h);
+        let over = inside(&btn, mouse.0, mouse.1);
+        let state = if over && self.pressed == Some(Hit::Combo) { 1 } else if over { 2 } else { 0 };
+        let pane = if self.combo_open { "PaneComboToggleBtnCloseDefault" } else { "PaneComboToggleBtnOpenDefault" };
+        ui.paint_pane_state(pane, 7, state, &rel(&btn), 0xFFFF_FFFF, original, clipped, out);
+        let font = w.font.max(0) as usize;
+        let text_color = ui.resolve(w.text_color);
+        if let (Some((_, _, caption)), Some(f)) = (self.maps.get(self.combo_sel), ui.fonts.get(font)) {
+            let clip = clipped.intersect(&Rect::new(text_r.x + COMBO_SPACE, text_r.y, btn.x - text_r.x - COMBO_SPACE, text_r.h));
+            let th = text::extent(f, caption).1;
+            let line = text::Line { x: text_r.x + COMBO_SPACE, y: text_r.y + (text_r.h - th) * 0.5, text: format!("@{text_color:08x}{caption}"), color: 0xFFFF_FFFF };
+            text::draw_line(f, &line, text::TF_LEFT, &clip, out);
+        }
+        if self.combo_open {
+            ui.paint_pane(&w.pane, w.pane_flags, &rel(&list_r), color, original, clipped, out);
+            let bar = ui.pane_bar_used(&w.pane, 0);
+            let clip = clipped.intersect(&list_r);
+            if let Some(f) = ui.fonts.get(font) {
+                for (i, (_, _, caption)) in self.maps.iter().enumerate() {
+                    let y = list_r.y + bar + i as f32 * item_h;
+                    let row = Rect::new(list_r.x, y, list_r.w, item_h);
+                    let c = if inside(&row, mouse.0, mouse.1) || i == self.combo_sel { 0xFF23_781B } else { text_color };
+                    let line = text::Line { x: list_r.x + bar + COMBO_SPACE, y, text: format!("@{c:08x}{caption}"), color: 0xFFFF_FFFF };
+                    text::draw_line(f, &line, text::TF_LEFT, &clip, out);
+                }
+            }
+        }
+    }
+
+    /// Строки журнала для проверки без окна: список и описание выбранного.
+    pub fn dump(&self) -> String {
+        let row = |r: &Row| {
+            let text: Vec<&str> = r.lines.iter().map(|l| l.text.as_str()).collect();
+            let marker = r.marker.map_or(String::new(), |m| format!(" метка {m:?}"));
+            let btn = r.nav_btn.map_or(String::new(), |b| format!(" кнопка {:?}{}", b.0, if b.1.is_some() { " (стоит)" } else { "" }));
+            format!("{:?}{marker}{btn} «{}»", r.status, text.join(" "))
+        };
+        let mut s = String::new();
+        for (i, r) in self.list.rows.iter().enumerate() {
+            s += &format!("{} {}\n", if self.list.sel == Some(i) { ">" } else { " " }, row(r));
+        }
+        if self.diz.quest.is_some() {
+            let text: Vec<&str> = self.diz.lines.iter().map(|l| l.text.as_str()).collect();
+            s += &format!("  описание: {}{}\n", text.join(" "), if self.diz.nav_btn.is_some() { " [кнопка метки]" } else { "" });
+            if !self.diz.hirer.is_empty() {
+                s += &format!("  наниматель: {}\n", self.diz.hirer);
+            }
+            for r in &self.diz.children.rows {
+                s += &format!("    {}\n", row(r));
+            }
+        }
+        s
+    }
+}
+
+/// Вкладки журнала (`JournalWnd::Tab`): кнопки `btn<имя>`; сделаны история и книги.
+const JOURNAL_TABS: [&str; 5] = ["History", "Books", "Relations", "Stats", "Encyclopaedia"];
+
+/// Журнал игрока (`JournalWnd`): вкладки истории, книг, отношений, статистики и энциклопедии.
+pub struct JournalView {
+    pub wnd: usize,
+    buttons: Vec<Option<usize>>,
+    /// История (`HistoryWnd`: окно и текст `txt`).
+    history: Option<(usize, TextBox)>,
+    /// Книги (`BooksWnd`: окно, список `bookList`, текст `wndBookText`).
+    books: Option<(usize, CheckList, TextBox)>,
+    cur: usize,
+    seen: Option<u64>,
+    books_seen: usize,
+    pressed: Option<usize>,
+}
+
+impl JournalView {
+    /// `JournalWnd::GameDataSetup`: кнопки вкладок, окна вкладок (`IW_WND_HISTORY`, `IW_WND_BOOKS`).
+    pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<JournalView> {
+        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\journalwnd.xml", panel)?;
+        let buttons = JOURNAL_TABS.iter().map(|t| ui.find(wnd, &format!("btn{t}"))).collect();
+        let history = ui.load(game, "data\\if\\dialogs_16_9\\historywnd.xml", wnd).and_then(|h| {
+            let txt = ui.find(h, "txt")?;
+            ui.detach(h);
+            Some((h, TextBox::new(ui, txt)))
+        });
+        let books = ui.load(game, "data\\if\\dialogs_16_9\\bookswnd.xml", wnd).and_then(|b| {
+            let text = ui.find(b, "wndBookText")?;
+            let list = CheckList::new(ui, ui.find(b, "bookList")?);
+            ui.move_first(b, list.wnd);
+            ui.detach(b);
+            Some((b, list, TextBox::new(ui, text)))
+        });
+        ui.detach(wnd);
+        Some(JournalView { wnd, buttons, history, books, cur: 0, seen: None, books_seen: 0, pressed: None })
+    }
+
+    /// `SetCurTab`: окно вкладки — первым ребёнком журнала, кнопка — выбранной панелью.
+    fn set_tab(&mut self, ui: &mut Ui, tab: usize) {
+        self.cur = tab;
+        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0)];
+        for (i, w) in tabs.into_iter().enumerate() {
+            let Some(w) = w else { continue };
+            let here = ui.wnds[w].parent == Some(self.wnd);
+            if i == tab && !here {
+                ui.wnds[w].parent = Some(self.wnd);
+                ui.wnds[self.wnd].children.insert(0, w);
+            } else if i != tab && here {
+                ui.detach(w);
+            }
+        }
+        for (i, b) in self.buttons.iter().enumerate() {
+            if let Some(b) = *b {
+                ui.wnds[b].pane = if i == tab { "PaneBtnGray1Selected" } else { "PaneBtnGray1" }.into();
+            }
+        }
+    }
+
+    /// Перед показом (`OnBeforeAddToWndStation` → `SetCurTab`).
+    pub fn shown(&mut self, ui: &mut Ui, drive: &Drive) {
+        let tab = self.cur;
+        self.set_tab(ui, tab);
+        self.seen = None;
+        self.refresh(ui, drive);
+    }
+
+    /// История и книги по журналу скриптов.
+    pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let sh = script.shared.borrow();
+        let j = &sh.journal;
+        if self.seen == Some(j.version) {
+            return;
+        }
+        self.seen = Some(j.version);
+        // `HistoryWnd::AddRecord`: записи через пустую строку, у каждой — дата «день.месяц.год».
+        if let Some((_, txt)) = self.history.as_mut() {
+            let color = ui.resolve(ui.wnds[txt.wnd].text_color);
+            let mut all = String::new();
+            for (id, time) in &j.history {
+                if !all.is_empty() {
+                    all += "|@ffffffff|@ffffffff";
+                }
+                if time.len() == 5 {
+                    all += &format!("@{HISTORY_TIME_COLOR:08x}{}.{}.{}|", time[2], time[3], time[4]);
+                }
+                all += &format!("@{color:08x}{}", ui.string(id));
+            }
+            if all != txt.text {
+                txt.set(ui, &all, true);
+            }
+        }
+        // `BooksWnd::AddBook`: новая книга выделяется и открывается.
+        if let Some((_, list, text)) = self.books.as_mut() {
+            let prev = list.sel.and_then(|i| list.items.get(i)).map(|i| i.name.clone());
+            list.clear();
+            for (name, _) in &j.books {
+                let full = ui.string(name);
+                list.add(ui, name, &full);
+            }
+            list.sel = if j.books.len() > self.books_seen && !j.books.is_empty() {
+                Some(j.books.len() - 1)
+            } else {
+                prev.and_then(|p| list.items.iter().position(|i| i.name == p))
+            };
+            self.books_seen = j.books.len();
+            let book = list.sel.and_then(|i| j.books.get(i));
+            text.set(ui, &book.map(|(_, t)| ui.string(t)).unwrap_or_default(), false);
+        }
+    }
+
+    fn button_at(&self, ui: &Ui, x: f32, y: f32) -> Option<usize> {
+        self.buttons.iter().position(|b| b.is_some_and(|b| ui.wnds[b].style & WS_DISABLE == 0 && inside(&ui.screen_rect(b), x, y)))
+    }
+
+    pub fn press(&mut self, ui: &mut Ui, drive: &Drive, x: f32, y: f32) -> bool {
+        self.pressed = self.button_at(ui, x, y);
+        if self.pressed.is_some() {
+            return true;
+        }
+        // Щелчок по книге (`OnWndNotify` 300000/5 → `ShowBook`).
+        let Some((bw, list, text)) = self.books.as_mut() else { return false };
+        if ui.wnds[*bw].parent.is_none() {
+            return false;
+        }
+        let Some(i) = list.item_at(ui, x, y) else { return false };
+        list.sel = Some(i);
+        let t = drive.script.as_ref().and_then(|s| s.shared.borrow().journal.books.get(i).map(|b| b.1.clone()));
+        text.set(ui, &t.map(|t| ui.string(&t)).unwrap_or_default(), false);
+        true
+    }
+
+    /// Кнопка вкладки (`OnWndNotify`): отношения, статистика и энциклопедия пока не сделаны.
+    pub fn release(&mut self, ui: &mut Ui, x: f32, y: f32) {
+        let hit = self.button_at(ui, x, y);
+        if let (Some(i), true) = (hit, hit == self.pressed.take()) {
+            if i < 2 {
+                self.set_tab(ui, i);
+            }
+        }
+    }
+
+    pub fn wheel(&mut self, ui: &Ui, x: f32, y: f32, steps: f32) {
+        if let Some((_, t)) = self.history.as_mut().filter(|h| self.cur == 0 && inside(&ui.screen_rect(h.1.wnd), x, y)) {
+            t.wheel(ui, steps);
+        }
+        if let Some((_, l, t)) = self.books.as_mut().filter(|_| self.cur == 1) {
+            if inside(&ui.screen_rect(l.wnd), x, y) {
+                l.wheel(ui, steps);
+            }
+            if inside(&ui.screen_rect(t.wnd), x, y) {
+                t.wheel(ui, steps);
+            }
+        }
+    }
+
+    pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        if let Some((_, t)) = self.history.as_ref().filter(|h| h.1.wnd == id) {
+            t.paint(ui, original, clipped, out);
+        }
+        if let Some((_, l, t)) = self.books.as_ref() {
+            if l.wnd == id {
+                l.paint(ui, original, clipped, out);
+            } else if t.wnd == id {
+                t.paint(ui, original, clipped, out);
+            }
+        }
+    }
+
+    /// Записи для проверки без окна.
+    pub fn dump(&self) -> String {
+        let mut s = String::new();
+        if let Some((_, t)) = self.history.as_ref() {
+            s += &format!("история: {} строк\n", t.lines.len());
+        }
+        if let Some((_, l, _)) = self.books.as_ref() {
+            let names: Vec<&str> = l.items.iter().map(|i| i.full.as_str()).collect();
+            s += &format!("книги: {names:?}\n");
+        }
+        s
+    }
+}
+
+/// Полное имя карты (`LevelInfo::GetFullName`).
+fn level_full_name(game: &Game, level: &str) -> Option<String> {
+    let path = game.config_str("pathToLevelInfo").unwrap_or("data\\if\\diz\\levelinfo.xml").to_string();
+    let doc = crate::formats::xml::load(&super::game_path(game, &path)?).ok()?;
+    let info = doc.children_named("LevelInfo").find(|i| i.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(level)))?;
+    info.attr("fullName").map(str::to_string)
+}

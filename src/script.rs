@@ -115,6 +115,8 @@ pub struct Shared {
     pub messages: Vec<Message>,
     /// Разговор с человеком: что скрипты реплик велели окну разговора.
     pub talk: Talk,
+    /// Журнал: описания квестов, взятые квесты, точки маршрута, история, книги (`journal.rs`).
+    pub journal: crate::journal::Journal,
 }
 
 /// Флаги скрипта реплики (`ConversationWnd::m_scriptFlags`): конец разговора, начало нового,
@@ -1112,6 +1114,52 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             shared(lua).borrow_mut().radar.scan_radius = Some(radius);
             Ok(())
         }),
+        // Журнал (`JournalWnd`): история, книги, энциклопедия.
+        (Handle::Global(g), "AddHistory") if g == "Journal" => f!(move |lua, (_, id, time): (Value, mlua::String, Value)| {
+            // Время — `AIParam` со списком чисел: таблица `GetGameTime` (`AsNumList`) или сам список.
+            let list = match &time {
+                Value::Table(t) => t.get::<Vec<i32>>("AsNumList").or_else(|_| t.sequence_values::<i32>().collect()).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Ok(shared(lua).borrow_mut().journal.add_history(&text(&id.as_bytes()), list) as i32)
+        }),
+        (Handle::Global(g), "AddBook") if g == "Journal" => f!(move |lua, (_, name, txt): (Value, mlua::String, mlua::String)| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let added = sh.journal.add_book(&text(&name.as_bytes()), &text(&txt.as_bytes()));
+            // Новая книга — сообщение игроку (`AddFadingMsgByStrId("fm_book_got")`).
+            if added == Some(true) {
+                sh.messages.push(Message { important: false, by_id: true, text: "fm_book_got".into(), params: Vec::new() });
+            }
+            Ok(added.is_some() as i32)
+        }),
+        // В восстановленном коде `pushInt(0/1)`, но тогда `not BookExists(…)` в `AddBook` из
+        // `dialoghelpers.lua` всегда ложно и книги не добавлялись бы, а в игре они есть: ответ — 1 или nil.
+        (Handle::Global(g), "BookExists") if g == "Journal" => f!(move |lua, (_, name): (Value, mlua::String)| Ok(flag(shared(lua).borrow().journal.book_exists(&text(&name.as_bytes()))))),
+        (Handle::Global(g), "AddPrototypeToEncyclopaedia") if g == "Journal" => f!(move |lua, (_, name): (Value, mlua::String)| {
+            let name = text(&name.as_bytes());
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let known = sh.world.prototypes.iter().any(|p| p.eq_ignore_ascii_case(&name));
+            if known && !sh.journal.encyclopaedia.contains(&name) {
+                sh.journal.encyclopaedia.push(name);
+                sh.journal.version += 1;
+            }
+            Ok(known as i32)
+        }),
+        (Handle::Global(g), "AddClanToEncyclopaedia") if g == "Journal" => f!(move |lua, (_, belong): (Value, i32)| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            if !sh.journal.clans.contains(&belong) {
+                sh.journal.clans.push(belong);
+                sh.journal.version += 1;
+            }
+            Ok(1)
+        }),
+        (Handle::Global(g), "ShowAllInEncyclopaedia") if g == "Journal" => f!(move |lua, _: Value| {
+            shared(lua).borrow_mut().journal.encyclopaedia_all = true;
+            Ok(())
+        }),
         (Handle::Global(g), _) => missing(lua, g, key),
     }
 }
@@ -1213,6 +1261,32 @@ fn quest_states(lua: &Lua) -> Rc<crate::quests::QuestStates> {
 }
 
 impl Script {
+    /// Журнал с тем, что ему нужно знать об игре (квесты, реестр, карта игрока).
+    pub fn with_journal<R>(&self, f: impl FnOnce(&mut crate::journal::Journal, &crate::journal::Ctx) -> R) -> R {
+        let mut sh = self.shared.borrow_mut();
+        let sh = &mut *sh;
+        let level = sh.world.level_name.clone();
+        let ctx = crate::journal::Ctx { quests: &self.quests, world: &sh.world, level: &level };
+        f(&mut sh.journal, &ctx)
+    }
+
+    /// События квестов для журнала: оригинал ставит их в очередь (`EnqueueMessage(66538/66539)`), и
+    /// интерфейс разбирает их в начале следующего кадра. `true` — что-то пришло.
+    pub fn pump_journal(&self) -> bool {
+        let events = std::mem::take(&mut *self.quests.journal.borrow_mut());
+        if events.is_empty() {
+            return false;
+        }
+        self.with_journal(|j, ctx| {
+            for (id, taken) in events {
+                j.on_quest_event(ctx, id, taken);
+            }
+        });
+        true
+    }
+}
+
+impl Script {
     /// Lua с загруженными скриптами игры (`core.lua`, затем `server.lua`) и триггерами карты.
     pub fn new(root: &Path, world: World, map_dir: &Path) -> Result<Self> {
         let lua = Lua::new();
@@ -1241,6 +1315,9 @@ impl Script {
             radar: RadarSettings::default(),
             messages: Vec::new(),
             talk: Talk::default(),
+            journal: crate::journal::Journal::new(crate::journal::QuestInfos::load(&root.join(
+                crate::game::read_config(root).get("pathtoquestinfo").map(String::as_str).unwrap_or("data/if/diz/QuestInfoGlobal.xml").replace('\\', "/"),
+            ))),
         }));
         lua.set_app_data(shared.clone());
         {
@@ -1364,6 +1441,19 @@ impl Script {
                 })?,
             )?;
         }
+        // `SetCoordinateForQuest(квест, точка[, карта])`: цель квеста на карте (без карты — на
+        // текущей) становится точкой.
+        g.set(
+            "SetCoordinateForQuest",
+            lua.create_function(|lua, (quest, pos, level): (mlua::String, Value, Option<mlua::String>)| {
+                let Some(pos) = read_vector(&pos) else { return Ok(()) };
+                let s = shared(lua);
+                let mut sh = s.borrow_mut();
+                let level = level.map(|l| text(&l.as_bytes())).unwrap_or_else(|| sh.world.level_name.clone());
+                sh.journal.infos.set_coordinate(&text(&quest.as_bytes()), &level, pos);
+                Ok(())
+            })?,
+        )?;
         // Погода (`UpdateWeather`, `SetWeather`): её держит `Drive`, сюда приходят просьбы.
         g.set(
             "UpdateWeather",

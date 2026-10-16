@@ -3428,6 +3428,13 @@ impl Drive {
     }
 
     /// Настройки радара от скриптов.
+    /// Точки маршрута карты игрока с местом цели (`GetNavPointsForLevel` + `NavPoint::GetCoordinate`);
+    /// точка без места на радар не идёт.
+    pub fn radar_nav_points(&self) -> Vec<(crate::journal::NavKind, Vec3)> {
+        let Some(script) = self.script.as_ref() else { return Vec::new() };
+        script.with_journal(|j, ctx| j.level_points(ctx.level).filter_map(|np| Some((np.kind, j.point_coordinate(ctx, np)?))).collect())
+    }
+
     pub fn radar_settings(&self) -> crate::script::RadarSettings {
         self.script.as_ref().map(|s| s.shared.borrow().radar.clone()).unwrap_or_default()
     }
