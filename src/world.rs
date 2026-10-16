@@ -206,6 +206,12 @@ pub struct World {
     pub fuel: HashMap<i32, (f32, f32)>,
     /// Люди (`Npc`) по номеру объекта: бармен или посетитель, приветствия, счётчик разговоров.
     pub npcs: HashMap<i32, Npc>,
+    /// Динамические квесты (`dynquests.rs`): поручения городов, их цели и состояния.
+    pub dynamic: crate::dynquests::Manager,
+    /// Сила машин в бою (`Vehicle::GetSchwarz`, целая): её пишет бой, по ней считаются награды.
+    pub schwarz: HashMap<i32, u32>,
+    /// Сила игрока включает его деньги (`cp_schwarzIncludesMoney`, по умолчанию да).
+    pub schwarz_money: bool,
 }
 
 /// Человек (`ai::Npc`): свойства из сцены (`SetPropertyById`: `ModelName`, `skin`, `cfg`,
@@ -264,8 +270,11 @@ impl World {
             })
             .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
-        if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
-            w.collect(game, &doc, None);
+        let scene = xml::load(&map_dir.join("dynamicscene.xml")).ok();
+        w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
+        w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
+        if let Some(doc) = scene.as_ref() {
+            w.collect(game, doc, None);
         }
         w.hire_barmen(game);
         // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
@@ -310,6 +319,10 @@ impl World {
             });
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
+            }
+            if self.entities[id as usize].class == "Town" {
+                let vehicles = game.prototype_attr(&self.entities[id as usize].prototype, "Vehicles").unwrap_or("").to_string();
+                self.dynamic.add_town(id, obj, &vehicles);
             }
             if self.entities[id as usize].class == "Workshop" {
                 self.load_counters(game, obj, id);
@@ -448,6 +461,18 @@ impl World {
         }
         self.entities.push(e);
         id
+    }
+
+    /// Новое имя объекта (`ObjContainer::SetObjName`): прежнее больше не находит его.
+    pub fn rename(&mut self, id: i32, name: &str) {
+        let Some(e) = self.entities.get_mut(id as usize) else { return };
+        let old = std::mem::replace(&mut e.name, name.to_string()).to_ascii_lowercase();
+        if self.by_name.get(&old) == Some(&id) {
+            self.by_name.remove(&old);
+        }
+        if !name.is_empty() {
+            self.by_name.insert(name.to_ascii_lowercase(), id);
+        }
     }
 
     pub fn find(&self, name: &str) -> Option<i32> {

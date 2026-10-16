@@ -937,7 +937,7 @@ impl Inventory {
             self.conversation = Some(c);
             return;
         }
-        println!("ответ {}: {}", idx + 1, c.answers[idx].1);
+        println!("ответ {}: {}", idx + 1, c.answers[idx].text);
         let out = c.select(&self.replies, script, idx);
         self.after_step(ui, drive, c, out);
     }

@@ -22,6 +22,7 @@ mod affix;
 mod ai;
 mod combat;
 mod dialogs;
+mod dynquests;
 mod quests;
 mod garage;
 mod generator;
@@ -79,6 +80,8 @@ exm [карта] [параметры]
   --part гнездо прототип  поставить в гнездо другую часть, можно несколько раз
   --look <рыск> <тангаж>  куда смотрит камера следования в --drive (туда наводятся орудия)
   --steer <-1..1>       руль для --drive (по умолчанию 0)
+  --lua 'код'           выполнить строку Lua после загрузки скриптов, можно несколько раз
+  --lua-at сек 'код'    выполнить строку Lua на этой секунде --drive (телепорт, проверки)
 
 Управление машиной — по раскладке профиля (`keybindings.lua`): газ, тормоз, руль, ручной тормоз,
 гудок, снаряжение.
@@ -114,10 +117,12 @@ struct Args {
     mouse: Vec<(f32, f32, f32, String)>,
     /// Строки Lua, которые выполнить после загрузки скриптов (`--lua`): для проверок.
     lua: Vec<String>,
+    /// Строки Lua на такой секунде прогона (`--lua-at сек 'код'`).
+    lua_at: Vec<(f32, String)>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new() };
+    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -131,6 +136,10 @@ fn parse_args() -> Result<Args> {
             "--info" => args.info = true,
             "--scripts" => args.scripts = true,
             "--lua" => args.lua.push(value("--lua")?),
+            "--lua-at" => {
+                let at = value("--lua-at")?.parse().context("--lua-at ждёт секунды и код")?;
+                args.lua_at.push((at, value("--lua-at")?));
+            }
             "--drive" => args.drive = Some(value("--drive")?.parse().context("--drive ждёт число секунд")?),
             "--car" => {
                 let mut car = [0.0; 3];
@@ -393,6 +402,10 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     }
                     if let Some(quick) = hud.take_leave_town() {
                         drive.leave_town(level, quick);
+                    }
+                    for (_, code) in args.lua_at.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
+                        println!("t={now:.1} с: lua {code}");
+                        drive.run_lua(std::slice::from_ref(code));
                     }
                     for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: мышь {action} {x} {y}");
@@ -1025,13 +1038,23 @@ fn print_scripts(drive: &Drive) {
 fn print_journal(drive: &Drive, hud: &ui::hud::Hud) {
     let Some(script) = &drive.script else { return };
     script.with_journal(|j, ctx| {
-        let name = |id: i32| ctx.quests.quests.list.get(id as usize).map_or(String::new(), |q| q.name.clone());
+        let name = |id: i32| {
+            if journal::is_dynamic(id) {
+                return ctx.world.dynamic.quests.get(&(id - journal::DYNAMIC)).map_or(String::new(), |q| format!("поручение {} ({})", q.id, q.kind.suffix()));
+            }
+            ctx.quests.quests.list.get(id as usize).map_or(String::new(), |q| q.name.clone())
+        };
         let taken: Vec<String> = j.taken.iter().map(|&id| format!("{}{}", name(id), match journal::unify(ctx.quests, id) {
             Some(journal::Unify::Complete) => " (выполнен)",
             Some(journal::Unify::Failed) => " (провален)",
             _ => "",
         })).collect();
         println!("журнал: взято {}: {}", taken.len(), taken.join(", "));
+        // Динамические квесты (поручения городов): вид, наниматель, цель, награда, состояние.
+        for q in ctx.world.dynamic.quests.values() {
+            let hunt = if q.kind == dynquests::Type::Hunt && q.time_passed >= 0.0 { format!(", охота {:.0} с, убито {}", q.time_passed, q.frags) } else { String::new() };
+            println!("  поручение {} {}: {} -> {}, награда {}, {:?}{hunt}", q.id, q.kind.suffix(), q.hirer_name, q.target_name, q.reward, q.status);
+        }
         for np in j.points.values() {
             let at = j.point_coordinate(ctx, np).map_or("нет места".to_string(), |p| format!("{:.0} {:.0} {:.0}", p.x, p.y, p.z));
             println!("  метка {:?} на {}: {} — {at}", np.kind, np.level, np.quest.map_or("своя".to_string(), name));

@@ -140,6 +140,8 @@ pub struct Talk {
     pub hide: Option<bool>,
     /// `MotherPanel:LeaveTown(быстро)`.
     pub leave_town: Option<bool>,
+    /// Выбранная тема поручения бармена (`ConversationWnd::m_curDynamicQuest`).
+    pub dyn_quest: Option<i32>,
 }
 
 /// Что показывает радар (`RadarWnd`): точки маршрута, машины, турели, расстояния и радиус обзора
@@ -167,6 +169,9 @@ pub enum MsgParam {
     Str(String),
     /// Предмет для `%s`: полное имя прототипа (`GetFullDescriptionWithAffixes`).
     Proto(String),
+    /// Строка для `%s`, в которой ещё свои параметры: описание динамического квеста
+    /// (`FormatStringForDynamicQuest`).
+    Dyn(String, Vec<MsgParam>),
 }
 
 /// Всплывающее сообщение: важное ли, текст или `id` строки, параметры.
@@ -1002,7 +1007,22 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
-                "HasDynamicQuests" | "HasNotTakenDynamicQuests" if class == "Npc" => f!(move |_, _: Value| Ok(flag(false))),
+                "HasDynamicQuests" if class == "Npc" => f!(move |lua, _: Value| Ok(flag(crate::dynquests::npc_has_quests(&shared(lua).borrow().world, id)))),
+                "HasNotTakenDynamicQuests" if class == "Npc" => f!(move |lua, _: Value| Ok(flag(crate::dynquests::npc_has_not_taken(&shared(lua).borrow().world, id)))),
+                // Динамический квест (`DynamicQuest`): взять и награда.
+                "Take" if class.starts_with("DynamicQuest") => f!(move |lua, _: Value| {
+                    let s = shared(lua);
+                    let teams = {
+                        let mut sh = s.borrow_mut();
+                        crate::dynquests::take(&mut sh, id);
+                        std::mem::take(&mut sh.world.dynamic.new_teams)
+                    };
+                    for t in teams {
+                        attach_ai(lua, t);
+                    }
+                    Ok(())
+                }),
+                "GetReward" if class.starts_with("DynamicQuest") => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.dynamic.get(id).map_or(0, |q| q.reward))),
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
         }
@@ -1051,8 +1071,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             shared(lua).borrow_mut().talk.flags |= TALK_END;
             Ok(())
         }),
-        // `ShowDynamicQuestsMenu`: список тем динамических квестов бармена (квестов пока нет — тем
-        // нет); 0 — человек не бармен.
+        // `ShowDynamicQuestsMenu`: флаг меню квестов — темы поручений города ставит разговор
+        // (`Conversation::set_npc_reply`); 0 — человек не бармен.
         (Handle::Global(g), "ShowDynamicQuestsMenu") if g == "ConversationWnd" => f!(move |lua, _: Value| {
             let s = shared(lua);
             let mut sh = s.borrow_mut();
@@ -1060,7 +1080,10 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             sh.talk.flags |= TALK_QUESTS;
             Ok(barman as i32)
         }),
-        (Handle::Global(g), "GetCurrentDynamicQuest") if g == "ConversationWnd" => f!(move |_, _: Value| Ok(Value::Nil)),
+        (Handle::Global(g), "GetCurrentDynamicQuest") if g == "ConversationWnd" => f!(move |lua, _: Value| {
+            let q = shared(lua).borrow().talk.dyn_quest;
+            object(lua, q)
+        }),
         (Handle::Global(g), "Show") if g == "TalkWithNpcDlg" => f!(move |lua, (_, npc): (Value, i32)| {
             let s = shared(lua);
             let mut sh = s.borrow_mut();
@@ -1274,7 +1297,9 @@ impl Script {
     /// интерфейс разбирает их в начале следующего кадра. `true` — что-то пришло.
     pub fn pump_journal(&self) -> bool {
         let events = std::mem::take(&mut *self.quests.journal.borrow_mut());
-        if events.is_empty() {
+        // Смены состояний динамических квестов (`66547`).
+        let dynamic = std::mem::take(&mut self.shared.borrow_mut().world.dynamic.changed);
+        if events.is_empty() && dynamic.is_empty() {
             return false;
         }
         self.with_journal(|j, ctx| {
@@ -1282,6 +1307,13 @@ impl Script {
                 j.on_quest_event(ctx, id, taken);
             }
         });
+        let mut sh = self.shared.borrow_mut();
+        let sh = &mut *sh;
+        let level = sh.world.level_name.clone();
+        let ctx = crate::journal::Ctx { quests: &self.quests, world: &sh.world, level: &level };
+        for id in dynamic {
+            sh.journal.on_dynamic_event(&ctx, id, &mut sh.rand);
+        }
         true
     }
 }
@@ -1637,7 +1669,10 @@ impl Script {
                 let mult = sh.combat.game_time_mult;
                 sh.world.time.advance(mult * dt);
             }
-            let raised: Vec<(String, String)> = std::mem::take(&mut sh.world.events).into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
+            let events = std::mem::take(&mut sh.world.events);
+            // Динамические квесты (`Town::Update`, `DynamicQuest*::Update` и их события).
+            crate::dynquests::update(&mut sh, dt, deaths, &events);
+            let raised: Vec<(String, String)> = events.into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos, e.belong)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
@@ -1704,6 +1739,11 @@ impl Script {
                     due.push((i, t.name.clone(), t.entity));
                 }
             }
+        }
+        // Команды караванов поручений получают ИИ (`CreateNewObject` команды → `AIInit`).
+        let teams = std::mem::take(&mut self.shared.borrow_mut().world.dynamic.new_teams);
+        for t in teams {
+            attach_ai(&self.lua, t);
         }
         // ИИ объектов: шаг двухуровневого автомата каждого (`AI::AIUpdate`).
         {

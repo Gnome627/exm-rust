@@ -11,7 +11,7 @@
 
 use crate::formats::xml;
 use crate::game::Game;
-use crate::script::{Script, TALK_EXIT, TALK_START};
+use crate::script::{MsgParam, Script, TALK_EXIT, TALK_QUESTS, TALK_START};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +135,24 @@ impl Replies {
         }
         self.random_fit(&hello, Role::Npc, npc, script)
     }
+
+    /// `GetPlayerRequestForDynamicQuest`: тема поручения — случайная подходящая из
+    /// `<первая реплика>_<Вид>00`, `…01`… пока такие есть.
+    pub fn request_for_dynamic(&self, npc: i32, kind: crate::dynquests::Type, script: &Script) -> Option<&Reply> {
+        let first = self.first_npc_reply(npc, script)?.name.clone();
+        let names: Vec<String> = (0..).map(|i| format!("{first}_{}{i:02}", kind.suffix())).take_while(|n| self.map.contains_key(n)).collect();
+        self.random_fit(&names, Role::Player, npc, script)
+    }
+}
+
+/// Ответ игрока (`PlayerReplyButton`): реплика, текст с номером («1. …»), тема поручения и её
+/// параметры для подстановки (`FormatStringForDynamicQuest`) — подставляет окно.
+#[derive(Clone, Debug, Default)]
+pub struct Answer {
+    pub name: String,
+    pub text: String,
+    pub quest: Option<i32>,
+    pub params: Vec<MsgParam>,
 }
 
 /// Идущий разговор (`ConversationWnd`): человек, его реплика на экране и ответы игрока.
@@ -142,8 +160,12 @@ impl Replies {
 pub struct Conversation {
     pub npc: i32,
     pub npc_text: String,
-    /// Ответы игрока по порядку: имя реплики и текст с номером («1. …»).
-    pub answers: Vec<(String, String)>,
+    /// Параметры текста человека, если выбрана тема поручения (`m_curDynamicQuest`).
+    pub npc_params: Vec<MsgParam>,
+    /// Ответы игрока по порядку.
+    pub answers: Vec<Answer>,
+    /// Выбранная тема поручения (`m_curDynamicQuest`).
+    pub dyn_quest: Option<i32>,
     /// Флаги последнего скрипта (`m_scriptFlags`).
     pub flags: u32,
 }
@@ -169,6 +191,7 @@ impl Conversation {
     pub fn begin(replies: &Replies, script: &Script, npc: i32) -> (Conversation, Outcome) {
         // `StartConversation` ставит флаг начала; скрипт первой реплики его сбрасывает.
         let mut c = Conversation { npc, flags: TALK_START, ..Default::default() };
+        script.shared.borrow_mut().talk.dyn_quest = None;
         let first = replies.first_npc_reply(npc, script).cloned();
         let Some(first) = first else { return (c, Outcome::NotStarted) };
         {
@@ -185,13 +208,18 @@ impl Conversation {
     /// прежние строки остаются).
     fn set_npc_reply(&mut self, replies: &Replies, script: &Script, reply: &Reply) -> Outcome {
         self.npc_text = reply.text.clone();
+        self.npc_params = self.dyn_quest.and_then(|q| script.shared.borrow().world.dynamic.get(q).map(|q| q.params())).unwrap_or_default();
         self.run(script, &reply.result);
         if self.flags & TALK_EXIT != 0 {
             return Outcome::Exit;
         }
-        // Без меню квестов строки чистит `SetUpForNpcReply`, с ним — `SetUpForDynamicQuestThemes`,
-        // который ставит темы динамических квестов города (их пока нет), а ответы идут после тем.
-        self.answers.clear();
+        // Без меню квестов строки чистит `SetUpForNpcReply`, с ним — `SetUpForDynamicQuestThemes`
+        // (из скрипта реплики), который ставит темы поручений города; ответы идут после тем.
+        if self.flags & TALK_QUESTS != 0 {
+            self.themes(replies, script);
+        } else {
+            self.answers.clear();
+        }
         let next = replies.all_fit(&reply.next, Role::Player, self.npc, script);
         if next.is_empty() {
             println!("разговор: ответов нет после реплики {}", reply.name);
@@ -200,15 +228,49 @@ impl Conversation {
         }
         let base = self.answers.len();
         for (i, r) in next.iter().enumerate() {
-            self.answers.push((r.name.clone(), format!("{}. {}", base + i + 1, r.text)));
+            self.answers.push(Answer { name: r.name.clone(), text: format!("{}. {}", base + i + 1, r.text), ..Default::default() });
         }
         Outcome::Going
     }
 
+    /// `SetUpForDynamicQuestThemes`: темы невзятых поручений города бармена по номерам квестов;
+    /// охота перед показом пересчитывает награду; поручение без темы пропускается.
+    fn themes(&mut self, replies: &Replies, script: &Script) {
+        self.answers.clear();
+        let quests = {
+            let sh = script.shared.borrow();
+            let w = &sh.world;
+            if !w.npcs.get(&self.npc).is_some_and(|n| n.barman) {
+                return;
+            }
+            let Some(town) = crate::dynquests::npc_town(w, self.npc) else { return };
+            w.dynamic.town_quests(town)
+        };
+        for q in quests {
+            let kind = {
+                let sh = script.shared.borrow();
+                match sh.world.dynamic.get(q).filter(|q| q.status == crate::dynquests::Status::NotTaken) {
+                    Some(q) => q.kind,
+                    None => continue,
+                }
+            };
+            crate::dynquests::before_show(&mut script.shared.borrow_mut(), q);
+            let Some(r) = replies.request_for_dynamic(self.npc, kind, script) else { continue };
+            let params = script.shared.borrow().world.dynamic.get(q).map(|q| q.params()).unwrap_or_default();
+            let n = self.answers.len();
+            self.answers.push(Answer { name: r.name.clone(), text: format!("{}. {}", n + 1, r.text), quest: Some(q), params });
+        }
+    }
+
     /// `UpdateOnSelectPlayerReply`: скрипт ответа, затем первая подходящая реплика человека.
     pub fn select(&mut self, replies: &Replies, script: &Script, idx: usize) -> Outcome {
-        let Some((name, _)) = self.answers.get(idx).cloned() else { return Outcome::Going };
-        let Some(reply) = replies.get(&name).cloned() else { return Outcome::Going };
+        let Some(answer) = self.answers.get(idx).cloned() else { return Outcome::Going };
+        // Тема поручения у бармена становится нынешним квестом разговора.
+        if let Some(q) = answer.quest.filter(|_| script.shared.borrow().world.npcs.get(&self.npc).is_some_and(|n| n.barman)) {
+            self.dyn_quest = Some(q);
+            script.shared.borrow_mut().talk.dyn_quest = Some(q);
+        }
+        let Some(reply) = replies.get(&answer.name).cloned() else { return Outcome::Going };
         self.run(script, &reply.result);
         if self.flags & TALK_EXIT != 0 {
             return Outcome::Exit;
@@ -234,6 +296,7 @@ impl Conversation {
     /// `GameDataClear`: текст и ответы пусты.
     fn clear(&mut self) {
         self.npc_text.clear();
+        self.npc_params.clear();
         self.answers.clear();
     }
 }
@@ -266,7 +329,7 @@ mod tests {
         let (mut c, out) = Conversation::begin(&replies, &script, barman);
         assert_eq!(out, Outcome::Going);
         assert_eq!(c.npc_text, "Приветствую тебя, путник.");
-        assert_eq!(c.answers.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["1. Какие новости?"]);
+        assert_eq!(c.answers.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["1. Какие новости?"]);
         // Выбранное приветствие бармен запомнил.
         assert_eq!(script.shared.borrow().world.npcs[&barman].hello, ["Dynamic00"]);
         assert_eq!(c.select(&replies, &script, 0), Outcome::Going);
@@ -274,6 +337,34 @@ mod tests {
         assert_eq!(c.answers.len(), 1);
         assert_eq!(c.select(&replies, &script, 0), Outcome::Exit);
         assert_eq!(c.flags & TALK_EXIT, TALK_END);
+    }
+
+    /// Бармен с поручением города: тема «Есть ли для меня работа?» перед обычными ответами, текст
+    /// человека — с данными квеста, согласие берёт квест и кончает разговор.
+    #[test]
+    fn barman_dynamic_quest() {
+        let (game, script, barman) = south();
+        let replies = Replies::load(&game);
+        let (town, oil) = {
+            let sh = script.shared.borrow();
+            (sh.world.find("TheTown").unwrap(), sh.world.find("TheOilVillage").unwrap())
+        };
+        let q = crate::dynquests::create(&mut script.shared.borrow_mut(), crate::dynquests::Type::Reach, oil, town).unwrap();
+        let (mut c, out) = Conversation::begin(&replies, &script, barman);
+        assert_eq!(out, Outcome::Going);
+        let texts: Vec<&str> = c.answers.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(texts, ["1. Есть ли для меня работа?", "2. Кажется, я ошибся дверью."]);
+        assert_eq!(c.answers[0].quest, Some(q));
+        assert_eq!(c.select(&replies, &script, 0), Outcome::Going);
+        assert_eq!(c.dyn_quest, Some(q));
+        assert!(c.npc_text.contains("%2n") && c.npc_text.contains("%3d"), "{}", c.npc_text);
+        assert_eq!(c.npc_params.len(), 3);
+        assert_eq!(c.answers.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["1. Конечно, я согласен.", "2. Я предпочту отказаться."]);
+        assert_eq!(c.select(&replies, &script, 0), Outcome::Exit);
+        assert_eq!(script.shared.borrow().world.dynamic.get(q).unwrap().status, crate::dynquests::Status::Processing);
+        // Взятое поручение больше не предлагается: только «Какие новости?».
+        let (c, _) = Conversation::begin(&replies, &script, barman);
+        assert_eq!(c.answers.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["1. Какие новости?"]);
     }
 
     /// Серго в Южном (`Buyer_Quest1`): с взятым квестом — приветствие о посылке, три ответа,
@@ -320,7 +411,7 @@ mod tests {
         let (mut c, out) = Conversation::begin(&replies, &script, buyer);
         assert_eq!(out, Outcome::Going);
         assert_eq!(c.npc_text, "Первый раз?");
-        let texts: Vec<&str> = c.answers.iter().map(|a| a.1.as_str()).collect();
+        let texts: Vec<&str> = c.answers.iter().map(|a| a.text.as_str()).collect();
         assert_eq!(texts, ["1. Да.", "2. С ошибкой."]);
         assert_eq!(c.select(&replies, &script, 0), Outcome::Going);
         assert_eq!(c.npc_text, "Запомню.");

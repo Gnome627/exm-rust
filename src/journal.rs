@@ -10,7 +10,9 @@
 //! квестов («взят» — `66538`, «решён» — `66539`), а игрок ставит и снимает их кнопкой в журнале.
 
 use crate::formats::xml;
+use crate::dynquests::{Quest as DynQuest, Status as DynStatus, Type as DynType};
 use crate::quests::{QuestStates, Status};
+use crate::script::MsgParam;
 use crate::world::{Kind, World};
 use glam::Vec3;
 use std::cell::Cell;
@@ -197,6 +199,22 @@ impl QuestInfos {
     }
 }
 
+/// Номера квестов в журнале и метках: статический — свой номер, динамический — `DYNAMIC` плюс
+/// номер объекта квеста (`help::QUESTTYPE_DYNAMIC`).
+pub const DYNAMIC: i32 = 1 << 30;
+
+pub fn is_dynamic(key: i32) -> bool {
+    key >= DYNAMIC
+}
+
+/// Описание динамического квеста (`CreateQuestInfoForDynamicQuest`): копия случайного образца
+/// `Dynamic_<Вид>_N` с целью на этой карте; тексты подставляются параметрами квеста при показе.
+#[derive(Clone, Debug)]
+pub struct DynInfo {
+    pub info: QuestInfo,
+    pub params: Vec<MsgParam>,
+}
+
 /// Вид точки маршрута (`NavPoint::NavPointType`): номер — номер табло расстояния на радаре.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NavKind {
@@ -205,8 +223,8 @@ pub enum NavKind {
     UserLocation = 2,
 }
 
-/// Точка маршрута (`NavPoint`): метка квеста (статического; динамических квестов пока нет) или своя
-/// метка игрока в точке.
+/// Точка маршрута (`NavPoint`): метка квеста (статического или динамического — номер `DYNAMIC +
+/// объект`) или своя метка игрока в точке.
 #[derive(Clone, Debug)]
 pub struct NavPoint {
     pub id: i32,
@@ -224,6 +242,10 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn dyn_quest(&self, key: i32) -> Option<&DynQuest> {
+        is_dynamic(key).then(|| self.world.dynamic.get(key - DYNAMIC)).flatten()
+    }
+
     fn info(&self, infos: &QuestInfos, id: i32) -> Option<QuestInfo> {
         let q = self.quests.quests.list.get(usize::try_from(id).ok()?)?;
         infos.get(&q.name).cloned()
@@ -265,6 +287,8 @@ pub struct Journal {
     pub encyclopaedia_all: bool,
     /// Счётчик перемен: окна журнала перестраиваются, когда он сдвинулся.
     pub version: u64,
+    /// Описания динамических квестов по номеру объекта (`m_dynamicQuestInfos`).
+    pub dynamic: BTreeMap<i32, DynInfo>,
 }
 
 impl Journal {
@@ -310,9 +334,8 @@ impl Journal {
                 continue;
             }
             let kind = if info.main { NavKind::MainQuest } else { NavKind::UserQuest };
-            if self.can_kind_be_added(ctx.level, kind, false) {
-                // Динамических квестов нет: `MakeNavPointOnFirstFitDynamicQuest` ничего не найдёт.
-                self.first_fit_static(ctx, ctx.level, info.main);
+            if self.can_kind_be_added(ctx.level, kind, false) && self.first_fit_static(ctx, ctx.level, info.main).is_none() && !info.main {
+                self.first_fit_dynamic(ctx);
             }
         }
     }
@@ -337,6 +360,59 @@ impl Journal {
         self.points.values().filter(move |p| p.level == level)
     }
 
+    /// `MakeNavPointOnFirstFitDynamicQuest`: первый по номеру динамический квест, которому удалось
+    /// поставить побочную метку на этой карте.
+    fn first_fit_dynamic(&mut self, ctx: &Ctx) -> Option<i32> {
+        let ids: Vec<i32> = ctx.world.dynamic.quests.keys().copied().collect();
+        ids.into_iter().find_map(|q| self.add_for_quest(ctx, ctx.level, NavKind::UserQuest, DYNAMIC + q, false))
+    }
+
+    /// Смена состояния динамического квеста (`66547`): описание заводится, когда квест пошёл, и
+    /// уходит в любом другом (`OnDynamicQuestStateChanged`); метка — так же
+    /// (`UpdateOnDynamicQuestStateChanged`): ушла последняя побочная — её получает последний взятый
+    /// статический или первый динамический.
+    pub fn on_dynamic_event(&mut self, ctx: &Ctx, id: i32, rand: &mut crate::combat::Rand) {
+        let Some(q) = ctx.world.dynamic.quests.get(&id) else { return };
+        if q.status == DynStatus::Processing {
+            self.add_for_quest(ctx, ctx.level, NavKind::UserQuest, DYNAMIC + id, false);
+            self.dynamic_info(q, ctx.world, rand);
+        } else {
+            self.dynamic.remove(&id);
+            if let Some(np) = self.quest_point(ctx.level, DYNAMIC + id).map(|p| p.id) {
+                self.remove(np);
+                if !self.points.values().any(|p| p.level == ctx.level && p.kind == NavKind::UserQuest) && self.first_fit_static(ctx, ctx.level, false).is_none() {
+                    self.first_fit_dynamic(ctx);
+                }
+            }
+        }
+        self.version += 1;
+    }
+
+    /// `GetQuestInfoForDynamicQuest`: описание квеста, а нет его — заводится (`rand() %` образцов).
+    pub fn dynamic_info(&mut self, q: &DynQuest, world: &World, rand: &mut crate::combat::Rand) -> Option<&DynInfo> {
+        if !self.dynamic.contains_key(&q.id) {
+            let base = format!("Dynamic_{}", q.kind.suffix());
+            let names: Vec<String> = (0..5).map(|i| format!("{base}_{i}")).filter(|n| self.infos.map.contains_key(n)).collect();
+            if names.is_empty() {
+                return None;
+            }
+            let pattern = &self.infos.map[&names[rand.next() as usize % names.len()]];
+            let mut info = pattern.clone();
+            info.hirer = q.hirer_name.clone();
+            let level = world.level_name.clone();
+            // Цель на нынешней карте: объект цели, караван (если он есть) или только карта.
+            let target = match q.kind {
+                DynType::Destroy | DynType::Reach | DynType::Peace => Some(Target::Object(q.target_name.clone())),
+                DynType::Convoy => world.get(q.caravan).filter(|c| !c.name.is_empty()).map(|c| Target::Object(c.name.clone())),
+                DynType::Hunt => Some(Target::None),
+            };
+            info.levels = target.map(|target| LevelTarget { level, target, cached: Cell::new(None) }).into_iter().collect();
+            self.dynamic.insert(q.id, DynInfo { info, params: q.params() });
+            self.version += 1;
+        }
+        self.dynamic.get(&q.id)
+    }
+
     /// Метка квеста на карте (`GetNavPointByObjectId`): последняя из подходящих.
     pub fn quest_point(&self, level: &str, quest: i32) -> Option<&NavPoint> {
         self.points.values().filter(|p| p.quest == Some(quest) && p.level == level).last()
@@ -352,6 +428,10 @@ impl Journal {
     fn can_be_added(&self, ctx: &Ctx, level: &str, quest: i32, kind: NavKind, by_user: bool) -> bool {
         if !self.can_kind_be_added(level, kind, by_user) || self.quest_point(level, quest).is_some() {
             return false;
+        }
+        // Динамический — только на нынешней карте и пока идёт.
+        if is_dynamic(quest) {
+            return level == ctx.level && ctx.dyn_quest(quest).is_some_and(|q| q.status == DynStatus::Processing);
         }
         let Some(s) = ctx.quests.state(quest) else { return false };
         if s.status != Status::NotComplete || !s.taken {
@@ -401,6 +481,7 @@ impl Journal {
     /// `NavPoint::GetCoordinate`: у метки квеста — цель квеста на её карте, у своей — её точка.
     pub fn point_coordinate(&self, ctx: &Ctx, np: &NavPoint) -> Option<Vec3> {
         match np.quest {
+            Some(q) if is_dynamic(q) => self.dynamic.get(&(q - DYNAMIC))?.info.coordinate(&np.level, ctx.level, ctx.world),
             Some(q) => ctx.info(&self.infos, q)?.coordinate(&np.level, ctx.level, ctx.world),
             None => Some(np.point),
         }
@@ -408,6 +489,10 @@ impl Journal {
 
     /// `help::CanNavPointBeAddedOnQuest`: квест не решён и у него есть цель на этой карте.
     pub fn can_mark_quest(&self, ctx: &Ctx, quest: i32) -> bool {
+        if is_dynamic(quest) {
+            return ctx.dyn_quest(quest).is_some_and(|q| q.status == DynStatus::Processing)
+                && self.dynamic.get(&(quest - DYNAMIC)).is_some_and(|i| i.info.coordinate(ctx.level, ctx.level, ctx.world).is_some());
+        }
         unify(ctx.quests, quest) == Some(Unify::NonComplete) && ctx.info(&self.infos, quest).is_some_and(|i| i.coordinate(ctx.level, ctx.level, ctx.world).is_some())
     }
 

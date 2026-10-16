@@ -404,11 +404,12 @@ impl Ui {
             let end = after + kind.len_utf8().min(out.len() - after);
             let mismatch = || match p {
                 MsgParam::Num(n) => format!("PARAM_MISMATCH_{n}"),
-                MsgParam::Str(s) | MsgParam::Proto(s) => format!("PARAM_MISMATCH_{s}"),
+                MsgParam::Str(s) | MsgParam::Proto(s) | MsgParam::Dyn(s, _) => format!("PARAM_MISMATCH_{s}"),
             };
             let insert = match (kind, p) {
                 ('d', MsgParam::Num(n)) => n.to_string(),
                 ('s', MsgParam::Str(s)) => s.clone(),
+                ('s', MsgParam::Dyn(s, inner)) => self.format(s, inner),
                 // Имя предмета (`GetFullDescriptionWithAffixes`): полное имя прототипа с заглавной.
                 ('s', MsgParam::Proto(s)) => {
                     let name = self.model_names.get(&s.to_ascii_lowercase()).cloned().unwrap_or_default();

@@ -112,12 +112,15 @@ struct QuestData {
 #[derive(Default)]
 struct Snapshot {
     taken: Vec<i32>,
+    /// Идущие динамические квесты (номера `DYNAMIC + объект`) по времени взятия
+    /// (`DynamicQuestLessByTakeGameTime`).
+    dynamic: Vec<i32>,
     quests: std::collections::HashMap<i32, QuestData>,
     level: String,
 }
 
 impl Snapshot {
-    fn take(drive: &Drive) -> Snapshot {
+    fn take(drive: &Drive, ui: &Ui) -> Snapshot {
         let Some(script) = drive.script.as_ref() else { return Snapshot::default() };
         script.with_journal(|j, ctx| {
             let mut quests = std::collections::HashMap::new();
@@ -149,7 +152,34 @@ impl Snapshot {
                     },
                 );
             }
-            Snapshot { taken: j.taken.clone(), quests, level: ctx.level.to_string() }
+            // Динамические: в журнале только идущие (решённые `CanQuestBeShown` не показывает),
+            // тексты — с подстановкой данных квеста.
+            let mut dynamic: Vec<(i64, i32)> = Vec::new();
+            for q in ctx.world.dynamic.quests.values().filter(|q| q.status == crate::dynquests::Status::Processing) {
+                let Some(d) = j.dynamic.get(&q.id) else { continue };
+                let key = crate::journal::DYNAMIC + q.id;
+                let point = j.quest_point(ctx.level, key).map(|p| (p.id, p.kind));
+                quests.insert(
+                    key,
+                    QuestData {
+                        id: key,
+                        parent: -1,
+                        subs: Vec::new(),
+                        status: Some(Unify::NonComplete),
+                        brief: ui.format(&d.info.brief, &d.params),
+                        full: ui.format(&d.info.full, &d.params),
+                        hirer: d.info.hirer.clone(),
+                        main: d.info.main,
+                        levels: d.info.levels.iter().map(|l| l.level.clone()).collect(),
+                        has_info: true,
+                        point,
+                        can_mark: j.can_mark_quest(ctx, key),
+                    },
+                );
+                dynamic.push((q.take_time, key));
+            }
+            dynamic.sort();
+            Snapshot { taken: j.taken.clone(), dynamic: dynamic.into_iter().map(|d| d.1).collect(), quests, level: ctx.level.to_string() }
         })
     }
 }
@@ -442,7 +472,7 @@ impl QuestLogView {
             return;
         }
         self.seen = version;
-        self.snap = Snapshot::take(drive);
+        self.snap = Snapshot::take(drive, ui);
         // `MapComboBox::OnStartLevel`: посещённые карты (переездов нет — только эта) и «Все»,
         // выбрано «Все».
         if !self.snap.level.is_empty() && !self.maps.iter().any(|m| m.1 == self.snap.level) {
@@ -491,6 +521,8 @@ impl QuestLogView {
     fn build_rows(&self, ui: &Ui, parent: i32, width: f32) -> Vec<Row> {
         let mut ids: Vec<i32> = self.snap.taken.iter().copied().filter(|id| self.snap.quests.get(id).is_some_and(|q| self.can_show(q, parent))).collect();
         ids.sort_by_key(|id| self.snap.quests.get(id).map_or(true, |q| q.status != Some(Unify::NonComplete)));
+        // За статическими — динамические (`CreateDynamicQuestItems`), только в списке верхнего уровня.
+        ids.extend(self.snap.dynamic.iter().copied().filter(|id| self.snap.quests.get(id).is_some_and(|q| self.can_show(q, parent))));
         ids.iter().filter_map(|id| self.snap.quests.get(id)).map(|q| self.row(ui, q, width)).collect()
     }
 

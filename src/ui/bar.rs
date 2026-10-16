@@ -255,7 +255,8 @@ impl TalkView {
     /// Текст человека и ответы игрока (`m_txtNpcReply->SetText`, `SetUpForNpcReply`): кнопки
     /// ответов друг под другом, высота — по тексту (`RecalcHeight`), между ними `REPLY_SPACE`.
     pub fn show(&mut self, ui: &mut Ui, c: &Conversation) {
-        ui.wnds[self.npc_text].caption = c.npc_text.clone();
+        // С выбранной темой поручения — подстановка его данных (`FormatStringForDynamicQuest`).
+        ui.wnds[self.npc_text].caption = ui.format(&c.npc_text, &c.npc_params);
         for w in self.answers.drain(..) {
             ui.detach(w);
         }
@@ -265,7 +266,8 @@ impl TalkView {
         let (font, format) = (ui.wnds[self.list].font, ui.wnds[self.list].format);
         let wrap = ui.wnds[self.list].attr("wrap").is_some_and(|w| w.trim() != "0");
         let mut y = client.y;
-        for (_, line) in &c.answers {
+        for a in &c.answers {
+            let line = &ui.format(&a.text, &a.params);
             let h = measure(ui, font, wrap, line, client.w);
             let mut w = ui.wnds[self.list].clone();
             w.name = String::new();

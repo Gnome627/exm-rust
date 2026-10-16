@@ -738,6 +738,11 @@ impl Digital {
     /// погашены или нули (`pad`).
     fn show_number(&mut self, ui: &mut Ui, number: i32, reserved: usize, pad: bool) {
         self.clear(ui);
+        self.append_number(ui, number, reserved, pad);
+    }
+
+    /// `ShowNumber(число, true, …)`: число дальше уже показанного, без очистки.
+    fn append_number(&mut self, ui: &mut Ui, number: i32, reserved: usize, pad: bool) {
         let mut text = format!("{:>width$}", number.max(0), width = reserved);
         text.truncate(reserved);
         for ch in text.chars() {
@@ -1142,6 +1147,8 @@ pub struct Hud {
     msgbox: Option<super::msgbox::MsgBox>,
     /// Открытое окно сообщения — вопрос панели.
     asking: bool,
+    /// Таймер охоты (`CounterWnd`): окно и табло минут и секунд.
+    counter: Option<(usize, Digital)>,
 }
 
 impl Hud {
@@ -1176,7 +1183,7 @@ impl Hud {
         }
         // Окно прячется выниманием из родителя (`RemoveChild`), а не битом видимости: у окна со
         // снятым битом дети рисуются. Пока не нужны: значки «рядом ящики» и «рядом город»,
-        // окно босса, таймер (`CounterWnd::NeedShow`), сведения о цели (цели нет); индикатор
+        // окно босса, таймер охоты (`CounterWnd::NeedShow`), сведения о цели (цели нет); индикатор
         // урона — поверх всех (`OnBeforeAddToWndStation`).
         let nearby_chests = ui.find(main, "wndNearbyChestsIco");
         let nearby_town = ui.find(main, "wndNearbyTownIco");
@@ -1194,7 +1201,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, asking: false };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, asking: false, counter: None };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1207,6 +1214,11 @@ impl Hud {
                 println!("интерфейс: в списке оружия нет заготовок");
             }
             list
+        });
+        // `CounterWnd::GameDataSetup`: табло из заготовки `wndCounter` (мелкие цифры).
+        hud.counter = hud.windows.get("IW_WND_COUNTER").and_then(|&w| {
+            let pattern = hud.ui.wnds[w].children.iter().copied().find(|&c| hud.ui.wnds[c].name == "wndCounter")?;
+            Some((w, Digital::from_pattern(&mut hud.ui, pattern, false)))
         });
         hud.cursor = hud.windows.get("IW_WND_CURSOR_MAIN").map(|&wnd| Cursor { wnd, texture: hud.ui.icon("CursorCapture"), sectors: Vec::new() });
         hud
@@ -1273,6 +1285,29 @@ impl Hud {
             let root = self.ui.root;
             self.ui.wnds[self.main].parent = Some(root);
             self.ui.wnds[root].children.push(self.main);
+        }
+        // Таймер охоты (`CounterWnd`): виден, пока идёт взятая охота (`CheckAndShowCounterWnd`);
+        // каждый кадр — минуты и секунды до конца сезона (`UpdateCounter`).
+        let hunt = drive.script.as_ref().and_then(|s| {
+            let sh = s.shared.borrow();
+            let m = &sh.world.dynamic;
+            m.active_hunt().map(|q| q.time_before_hunt_end(&m.protos))
+        });
+        if let Some((w, mut digits)) = self.counter.take() {
+            self.show_in_main(w, hunt.is_some());
+            match hunt {
+                Some(left) => {
+                    // `GetMinAndSecFromTime`.
+                    let t = left as i32;
+                    let min = (t % 3600) / 60;
+                    let sec = t - 60 * (min + 60 * (t / 3600));
+                    digits.show_number(&mut self.ui, min, 2, true);
+                    digits.show_symbol(&mut self.ui, SYMBOL_COLON);
+                    digits.append_number(&mut self.ui, sec, 2, true);
+                }
+                None => digits.clear(&mut self.ui),
+            }
+            self.counter = Some((w, digits));
         }
         // Значок «рядом город» (`CheckAndShowNearbyTownIco`).
         if let Some(w) = self.nearby_town {

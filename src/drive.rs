@@ -1167,6 +1167,9 @@ pub struct Drive {
     wander_gens: HashMap<String, Option<generator::Wanderers>>,
     wander_inside: HashSet<(usize, usize, i32)>,
     wander_pending: HashMap<i32, glam::Vec2>,
+    /// Караваны поручений (`DynamicQuestConvoy`): команда и куда её отправить, когда её машина
+    /// встанет в мир (`Team::SetDestination`).
+    convoy_pending: HashMap<i32, Vec3>,
     moveout: f32,
     /// Погода и время суток карты (`weather.rs`); `None` — у карты нет погоды из `weather.xml`.
     /// Высота купола неба без погоды (ширина / делитель карты).
@@ -1321,6 +1324,7 @@ impl Drive {
             wander_gens: HashMap::new(),
             wander_inside: HashSet::new(),
             wander_pending: HashMap::new(),
+            convoy_pending: HashMap::new(),
             moveout: crate::formats::xml::load(&game.root.join("data/gamedata/globalproperties.xml"))
                 .ok()
                 .and_then(|d| d.child("Caravans").and_then(|c| c.attr_f32("DistanceFromPlayerToMoveout")))
@@ -1488,7 +1492,8 @@ impl Drive {
         }
         // Урон от игрока портит отношение группировки жертвы к нему (`Chassis::_OnHealth…`).
         if attacker == Some(Who::Player) && victim != Who::Player && victim_belong != self.player.belong && lost > 0.0 {
-            self.lose_reputation(victim_belong, share);
+            let victim_id = self.entity_of(victim);
+            self.lose_reputation(victim_belong, share, victim_id);
         }
         if died {
             self.kill_unit(game, victim, attacker);
@@ -1504,7 +1509,11 @@ impl Drive {
         // `_EvaluateToDead`: убитая игроком машина идёт в статистику карты — до ящика.
         if let (Some(Who::Player), Some(script)) = (killer, self.script.as_ref()) {
             if victim != Who::Player {
-                script.shared.borrow_mut().world.vehicles_killed += 1;
+                let belong = self.unit(victim).map_or(-1, |u| u.belong);
+                let mut sh = script.shared.borrow_mut();
+                sh.world.vehicles_killed += 1;
+                // `DynamicQuestManager::ConsiderPlayerKill`: охоты считают убитых врагов.
+                sh.world.dynamic.kills.push(belong);
             }
         }
         if let Some(script) = self.script.as_ref() {
@@ -1798,7 +1807,8 @@ impl Drive {
         let belong = level.targets[target].belong;
         if attacker == Some(Who::Player) && belong != self.player.belong && self.target_health[target] > 0.0 {
             let lost = raw.min(self.target_health[target]);
-            self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0));
+            let victim_id = self.turret_ids.get(target).copied().flatten();
+            self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0), victim_id);
         }
         let health = &mut self.target_health[target];
         if *health > 0.0 {
@@ -2437,11 +2447,21 @@ impl Drive {
 
     /// Шаг скриптов: реестр узнаёт, где машины и кто погиб, триггеры срабатывают, просьбы
     /// скриптов исполняются.
-    fn run_scripts(&mut self) {
+    fn run_scripts(&mut self, game: &Game) {
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
         {
             let mut sh = script.shared.borrow_mut();
+            // Силы машин (`GetSchwarz`) для наград поручений: игрока — каждый шаг, прочих — раз в
+            // секунду (и сразу, пока их нет).
+            let all = sh.world.schwarz.is_empty() || (self.clock - physics::STEP as f64).floor() != self.clock.floor();
+            for (n, id) in self.entities.iter().enumerate() {
+                if n > 0 && !all {
+                    break;
+                }
+                let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
+                sh.world.schwarz.insert(id, unit.schwarz(game) as u32);
+            }
             for (n, id) in self.entities.iter().enumerate() {
                 let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
                 let place = self.physics.car_transform(&unit.car);
@@ -2574,9 +2594,9 @@ impl Drive {
 
     /// Игрок нанёс урон группировке (`DecToleranceWhenDamageFromPlayerInflicted`): её отношение к
     /// нему падает на 4 × долю снятого здоровья. Стала врагом та, что по умолчанию врагом не была, —
-    /// `GE_RELATION_CHANGED` для триггеров (в оригинале ещё и квест на мир в первом городе, где
-    /// игрока терпят, — квестов пока нет).
-    fn lose_reputation(&mut self, victim: i32, share: f32) {
+    /// `GE_RELATION_CHANGED` для триггеров и поручений (провал квестов её городов), а первый город,
+    /// где игрока терпят, даёт квест на мир с ней.
+    fn lose_reputation(&mut self, victim: i32, share: f32, victim_id: Option<i32>) {
         let me = self.player.belong;
         let (before, after, pristine) = {
             let mut r = self.relations.borrow_mut();
@@ -2589,7 +2609,12 @@ impl Drive {
         }
         println!("отношения: группировка {victim} теперь враг игроку");
         if let (Some(script), Some(player)) = (self.script.as_ref(), self.entity_of(Who::Player)) {
-            script.shared.borrow_mut().world.events.push(("GE_RELATION_CHANGED".into(), player));
+            let mut sh = script.shared.borrow_mut();
+            sh.world.events.push(("GE_RELATION_CHANGED".into(), player));
+            match victim_id {
+                Some(v) => crate::dynquests::relation_turned(&mut sh, v),
+                None => sh.world.dynamic.relation_changes.push(victim),
+            }
         }
     }
 
@@ -3223,7 +3248,8 @@ impl Drive {
                 u.recollection.record(clock, center);
             }
         }
-        self.run_scripts();
+        self.run_scripts(game);
+        self.spawn_convoys(game, level);
         self.fight(game, level);
         self.infect(game, level);
         self.wander(game, level);
@@ -4086,6 +4112,54 @@ impl Drive {
         println!("странники: караван {team} подбит, охрана ({guard}) нападает на {attacker} {who}");
     }
 
+    /// Машины караванов поручений (`Town::SpawnCaravanToLocation` → `Settlement::_SpawnVehicle`):
+    /// машина из `Vehicles` города со случайными частями в пустых гнёздах на свободном месте у
+    /// локации развёртывания; когда она встала в мир, команда едет к цели (`SetDestination`).
+    fn spawn_convoys(&mut self, game: &Game, level: &Level) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let asks = std::mem::take(&mut shared.borrow_mut().world.dynamic.caravans);
+        for ask in asks {
+            let radius = game.prototype_f32(&ask.vehicle, "IntersectionRadius").unwrap_or(3.0);
+            let taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
+            let at = Vec3::new(ask.deploy.x, level.terrain.height(ask.deploy.x, ask.deploy.z), ask.deploy.z);
+            let Some(mut pos) = self.valid_position(at, radius, &taken) else {
+                println!("поручение: машине каравана {} нет места", ask.vehicle);
+                continue;
+            };
+            pos.y = level.terrain.height(pos.x, pos.z) + 2.0;
+            let refit = {
+                let mut sh = shared.borrow_mut();
+                random_parts(game, &mut sh, &ask.vehicle)
+            };
+            let mut sh = shared.borrow_mut();
+            let (class, kind) = sh.world.class_of(&ask.vehicle);
+            let mut e = world::Entity::new(String::new(), ask.vehicle.clone(), class, kind, ask.belong, None);
+            e.pos = pos;
+            let id = sh.world.add(e);
+            sh.world.created.push(id);
+            refit_basket(&mut sh.world, id, &refit);
+            if !refit.is_empty() {
+                self.refits.insert(id, refit);
+            }
+            Self::join_team(&mut sh, ask.team, id);
+            println!("поручение: машина каравана {} ({id}) у {:.0} {:.0}, едет к {:.0} {:.0}", ask.vehicle, pos.x, pos.z, ask.dest.x, ask.dest.z);
+            self.convoy_pending.insert(ask.team, ask.dest);
+        }
+        let mut pending: Vec<(i32, Vec3)> = self.convoy_pending.iter().map(|(&t, &p)| (t, p)).collect();
+        pending.sort_unstable_by_key(|p| p.0);
+        for (team, to) in pending {
+            let mut sh = shared.borrow_mut();
+            let members = Self::members(&sh, team);
+            if members.is_empty() || members.iter().any(|&v| sh.world.get(v).is_some_and(|e| e.kind == Kind::Vehicle(None))) {
+                continue;
+            }
+            if let Some(ai) = sh.ais.get_mut(&team) {
+                ai.put_command(1, vec![crate::ai::Param::Vec(to)]);
+            }
+            self.convoy_pending.remove(&team);
+        }
+    }
+
     /// Караваны и бродяги за шаг: события их команд, въезд в локации точек, шаг караванов
     /// (`CaravanTeam::_TeamUpdate`) и менеджеров (`WanderersManager::Update`).
     fn wander(&mut self, game: &Game, level: &Level) {
@@ -4282,6 +4356,41 @@ fn along(points: &[Vec3], f: f32) -> Option<Vec3> {
 
 /// Генератор сменил машине кузов — склад меняет поле (`_UpdateRepositoryOnChangeBasket`); пустой
 /// прототип — кузов снят.
+/// Части машины, созданной `CreateRandomTargetObject`: каждое гнездо без части прототипа, куда
+/// часть встанет, получает случайный прототип, чей тип ресурса подходит гнезду (по номерам
+/// прототипов, `rand() * (n - 1) / 32767 + 0,5`); гнёзда обходятся стеком, как в оригинале. Скин —
+/// тоже `rand()` (скинов пока нет). Возвращает отличия от частей прототипа.
+fn random_parts(game: &Game, sh: &mut Shared, vehicle: &str) -> Vec<(String, String)> {
+    let slots = generator::slots(game, vehicle);
+    let mut parts = generator::default_parts(game, vehicle);
+    let fixed: HashSet<String> = parts.keys().cloned().collect();
+    let mut refit = Vec::new();
+    let items = sh.world.items.clone();
+    let mut stack = if slots.is_empty() { Vec::new() } else { vec![0usize] };
+    while let Some(d) = stack.pop() {
+        for c in (0..slots.len()).filter(|&c| slots[c].parent == Some(d)) {
+            let slot = &slots[c];
+            if !fixed.contains(&slot.id) && generator::can_attach(game, &slots, &parts, &slot.id) {
+                let candidates: Vec<&String> = game.prototype_order().iter().filter(|p| items.resource_of(p).is_some_and(|r| items.resources.kind_of(r, &slot.resource))).collect();
+                if candidates.is_empty() {
+                    println!("Error: no candidates for resource {}", slot.resource);
+                } else {
+                    let last = (candidates.len() as f64 - 1.0) as f32;
+                    let i = (sh.rand.next() as f64 * last as f64 * 0.000_030_518_509_f32 as f64 + 0.5) as usize;
+                    let name = game.prototype(candidates[i]).and_then(|p| p.attr("Name")).unwrap_or(candidates[i]).to_string();
+                    parts.insert(slot.id.clone(), name.clone());
+                    refit.push((slot.id.clone(), name));
+                }
+            }
+            if slots.iter().any(|s| s.parent == Some(c)) {
+                stack.push(c);
+            }
+        }
+    }
+    sh.rand.next();
+    refit
+}
+
 fn refit_basket(world: &mut world::World, id: i32, refit: &[(String, String)]) {
     if let Some((_, basket)) = refit.iter().find(|(slot, _)| slot == "BASKET") {
         world.set_basket(id, Some(basket.as_str()).filter(|b| !b.is_empty()));
