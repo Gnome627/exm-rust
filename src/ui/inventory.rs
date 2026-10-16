@@ -1370,6 +1370,10 @@ impl Inventory {
         if let Some(tab) = self.tab_at(ui, x, y) {
             if self.town.is_none() && matches!(tab, "Inventory" | "Questlog" | "Journal") && self.cur_tab != Some(tab) {
                 self.open_tab(ui, drive, game, tab);
+            } else if self.town.is_some() && matches!(tab, "Questlog" | "Journal") && self.cur_tab != Some(tab) {
+                // В городе журнал заданий и журнал ложатся поверх площади (`SetCurTab` → `OnQuestLog`,
+                // `OnJournal`) — так же, как по клавише.
+                self.toggle_tab(ui, drive, game, tab);
             } else if tab == "Inventory" && self.shop_building.is_some() && !self.in_shop() {
                 self.open_shop(ui, drive, game);
             } else if tab == "Characteristic" && self.workshop_building.is_some() && self.town.is_some() && !self.in_workshop() {
