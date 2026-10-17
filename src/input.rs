@@ -24,13 +24,18 @@ pub struct Bindings {
 
 impl Bindings {
     pub fn load(game: &Game) -> Self {
-        let profiles = game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/");
-        let profile = game.config_str("profile").unwrap_or("");
-        // Раскладка, записанная окном настроек (`BindKeysWnd::ApplyBindings` → `SaveToProfile`), лежит у
-        // движка (`exm_profile/keybindings.lua`): в `data` он не пишет.
-        let mut files = vec![crate::settings::bindings_file(&game.root)];
-        if !profile.is_empty() {
-            files.push(game.root.join(&profiles).join(profile).join("keybindings.lua"));
+        // Раскладка выбранного профиля: записанная окном настроек (`BindKeysWnd::ApplyBindings` →
+        // `SaveToProfile`) лежит у движка (`exm_profile/profiles/<профиль>/keybindings.lua`, в `data` он не
+        // пишет), иначе — профиля игры, иначе — по умолчанию.
+        Self::load_for(game, &game.root, crate::settings::current_profile(game).as_deref())
+    }
+
+    /// Раскладка профиля `profile` со своими файлами в папке записи `root`.
+    pub fn load_for(game: &Game, root: &std::path::Path, profile: Option<&str>) -> Self {
+        let mut files = Vec::new();
+        if let Some(profile) = profile {
+            files.push(crate::settings::bindings_file(root, profile));
+            files.push(crate::settings::data_bindings_file(game, profile));
         }
         files.push(game.root.join("data/scripts/defaultkeybindings.lua"));
         for file in files {
@@ -84,9 +89,9 @@ impl Bindings {
         out
     }
 
-    /// Записать в `exm_profile/keybindings.lua`.
-    pub fn save(&self, root: &std::path::Path) -> std::io::Result<()> {
-        let file = crate::settings::bindings_file(root);
+    /// Записать раскладку профиля в его папку у движка.
+    pub fn save(&self, root: &std::path::Path, profile: &str) -> std::io::Result<()> {
+        let file = crate::settings::bindings_file(root, profile);
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -101,6 +106,18 @@ impl Bindings {
     /// Импульсы режима `mode` (`GS_GAME`, `GS_CINEMATIC`…) от клавиши без модификатора.
     pub fn impulses_in<'a>(&'a self, mode: &'a str, key: KeyCode) -> impl Iterator<Item = &'a str> {
         self.list.iter().filter(move |b| b.mode == mode && b.keys.len() == 1 && key_code(&b.keys[0]) == Some(key)).map(|b| b.impulse.as_str())
+    }
+
+    /// Нажат ли импульс с учётом кнопок мыши (`KEY_LBUTTON`, `KEY_RBUTTON`, `KEY_MBUTTON`): держится весь
+    /// набор хоть одной его привязки.
+    pub fn held_with(&self, impulse: &str, keys: &std::collections::HashSet<KeyCode>, buttons: [bool; 3]) -> bool {
+        let down = |k: &str| match k {
+            "KEY_LBUTTON" => buttons[0],
+            "KEY_RBUTTON" => buttons[1],
+            "KEY_MBUTTON" => buttons[2],
+            _ => key_code(k).is_some_and(|c| keys.contains(&c)),
+        };
+        self.list.iter().any(|b| b.mode == "GS_GAME" && b.impulse == impulse && !b.keys.is_empty() && b.keys.iter().all(|k| down(k)))
     }
 
     /// Нажат ли импульс (`GetImpulseState`): держится хоть одна его клавиша.

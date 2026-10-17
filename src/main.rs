@@ -325,7 +325,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -484,7 +484,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         }
                     }
                     // Просьбы меню: новая игра, выход, настройки.
-                    menu.frame(game);
+                    menu.frame(game, physics::STEP);
                     for act in menu.take_acts() {
                         println!("t={now:.1} с: меню: {act:?}");
                         match act {
@@ -634,6 +634,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 print_journal(&drive, &hud);
                 // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).
                 renderer.ui.sprites = if menu.open() || !menu.in_game { menu.sprites() } else { hud.sprites() };
+                renderer.film_on = menu.film();
             }
             None => {
                 println!("на карте нет машины игрока");
@@ -719,6 +720,10 @@ struct App {
     menu: Option<ui::menu::Menu>,
     /// Меню гибели уже показано.
     death_shown: bool,
+    /// Нажатые кнопки мыши (левая, правая, средняя), пока мышь у камеры.
+    buttons: [bool; 3],
+    /// Настоящее время последнего кадра (для меню).
+    frame_dt: f32,
     state: Option<State>,
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
@@ -821,6 +826,7 @@ impl App {
         if hud.inventory_open() {
             self.keys.clear();
             self.fire = false;
+            self.buttons = [false; 3];
             self.capture(false);
         }
     }
@@ -871,7 +877,7 @@ impl App {
     /// Кадр меню: просьбы к игре (`UM_…`) и меню гибели.
     fn menu_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(menu) = self.menu.as_mut() else { return };
-        menu.frame(&self.game);
+        menu.frame(&self.game, self.frame_dt);
         let acts = menu.take_acts();
         // Гибель игрока — меню гибели, когда катсцена кончилась (`OnGameModeChanged`).
         let dead = self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.game_over && !d.cinematic_mode());
@@ -957,6 +963,7 @@ impl App {
                 if !had && hud.msgbox_open() {
                     self.keys.clear();
                     self.fire = false;
+                    self.buttons = [false; 3];
                     self.release = true;
                 }
             }
@@ -977,7 +984,10 @@ impl App {
             // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
-            drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free && !drive.cinematic_mode() && !in_menu;
+            // Огонь — любой импульс огня по раскладке, клавишами или кнопками мыши (`KEY_LBUTTON` у
+            // `IM_CAR_FIRE_0`); групп орудий пока нет — стреляют все.
+            let fire = ["IM_CAR_FIRE_0", "IM_CAR_FIRE_1", "IM_CAR_FIRE_2", "IM_CAR_FIRE_3", "IM_CAR_FIRE_4", "IM_CAR_FIRE_ALL"].iter().any(|i| self.bindings.held_with(i, &self.keys, self.buttons));
+            drive.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
@@ -1007,6 +1017,7 @@ impl App {
                         hud.show_town(drive, t);
                         self.keys.clear();
                         self.fire = false;
+                        self.buttons = [false; 3];
                         self.release = true;
                     }
                 }
@@ -1095,8 +1106,13 @@ impl App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let msgbox = self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.msgbox_open());
-                    // Открытое меню (и главное меню целиком) забирает клавиши.
-                    if !msgbox && !event.repeat {
+                    // Открытое меню (и главное меню целиком) забирает клавиши, буквы — в поле ввода.
+                    if let (false, Some(menu), Some(t), ElementState::Pressed) = (msgbox, self.menu.as_mut(), event.text.as_ref(), event.state) {
+                        if menu.open() || !menu.in_game {
+                            menu.text(t);
+                        }
+                    }
+                    if !msgbox && (!event.repeat || code == KeyCode::Backspace) {
                         if let Some(menu) = self.menu.as_mut() {
                             if menu.key(&self.game, code, event.state == ElementState::Pressed) {
                                 self.keys.clear();
@@ -1155,6 +1171,7 @@ impl App {
                             }
                             self.keys.clear();
                             self.fire = false;
+                            self.buttons = [false; 3];
                             self.capture(false);
                         }
                     } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
@@ -1188,6 +1205,9 @@ impl App {
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } if self.menu_open() => {
                 self.menu_mouse(if state == ElementState::Pressed { "down" } else { "up" }, 0.0);
             }
+            WindowEvent::MouseInput { button: b @ (MouseButton::Right | MouseButton::Middle), state: ElementState::Pressed, .. } if self.menu_open() => {
+                self.menu_mouse(if b == MouseButton::Right { "right" } else { "middle" }, 0.0);
+            }
             WindowEvent::MouseInput { .. } if self.menu_open() => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } if self.inventory_open() => {
                 let action = if state == ElementState::Pressed { "down" } else { "up" };
@@ -1199,11 +1219,16 @@ impl App {
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 let pressed = state == ElementState::Pressed;
                 self.fire = pressed && self.captured;
+                self.buttons[0] = self.fire;
                 if pressed {
                     self.capture(true);
                 }
             }
+            WindowEvent::MouseInput { button: MouseButton::Middle, state, .. } => {
+                self.buttons[2] = state == ElementState::Pressed && self.captured;
+            }
             WindowEvent::MouseInput { button: MouseButton::Right, state, .. } => {
+                self.buttons[1] = state == ElementState::Pressed && self.captured;
                 self.looking = state == ElementState::Pressed;
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1234,6 +1259,7 @@ impl App {
                 let dt = (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
                 self.update(dt);
+                self.frame_dt = dt;
                 self.menu_frame(event_loop);
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
@@ -1300,6 +1326,7 @@ impl App {
                         if let Some(menu) = self.menu.as_ref().filter(|m| m.open() || !m.in_game) {
                             state.renderer.ui.sprites = menu.sprites();
                         }
+                        state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film());
                         state.renderer.render(&view, &state.camera);
                         self.meter.2 += drawing.elapsed().as_secs_f64();
                         frame.present();

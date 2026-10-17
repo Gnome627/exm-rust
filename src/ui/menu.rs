@@ -48,7 +48,39 @@ enum Top {
     Options,
     Save,
     Load,
+    Credits,
+    Profiles,
+    NewProfile,
 }
+
+/// Страница титров (`CreditsWnd::PageInfo`): текст, кегль, сколько показывать.
+struct Page {
+    text: String,
+    font_size: f32,
+    show_time: f32,
+}
+
+/// Титры (`CreditsWnd`): страницы из `pathToCredits`, перерыв между ними (`breakTime`), фон показа и
+/// перерыва (`CreditsBg`: `file` и `file1`), стрелка-часы (`CreditsPointer`) качается от −45° до 45° за
+/// страницу и обратно за перерыв. Портрет говорящего (`ItemModelWnd` с моделью человека) не показывается:
+/// моделей с анимацией в интерфейсе пока нет.
+struct Credits {
+    wnd: usize,
+    text: Option<usize>,
+    pages: Vec<Page>,
+    break_time: f32,
+    cur: Option<usize>,
+    in_break: bool,
+    /// Время меню, когда начался текущий показ или перерыв.
+    start: f32,
+    back: [Option<PathBuf>; 2],
+    pointer: Option<PathBuf>,
+}
+
+/// Стрелка титров для интерфейса 1920×1080 (`s_uiLayoutWide`): размер, ось на текстуре, ось на экране.
+const CREDITS_POINTER_SIZE: (f32, f32) = (45.0, 360.0);
+const CREDITS_POINTER_AXIS: f32 = 181.0;
+const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 const TABS: [(&str, &str); 4] = [("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
@@ -93,6 +125,50 @@ const FREELY_REPLACEABLE: [&str; 4] = ["IM_FWD", "IM_BK", "IM_LEFT", "IM_RIGHT"]
 const GAME_MENU_W: f32 = 420.0;
 const GAME_MENU_LOGO: Rect = Rect { x: 118.0, y: 8.0, w: 295.0, h: 72.0 };
 const GAME_MENU_ITEM_H: f32 = 42.0;
+/// Полоса прокрутки (`ScrollWnd` с панелью `scrollPaneName` из `Scrolls` в `frames.xml`): ширина
+/// полосы, размер бегунка и кнопок, картинка бегунка, панели полосы и кнопок.
+struct ScrollPane {
+    bar_width: f32,
+    thumb: (f32, f32),
+    btn: (f32, f32),
+    thumb_tex: Option<PathBuf>,
+    bar_pane: String,
+    prev_pane: String,
+    next_pane: String,
+}
+
+impl ScrollPane {
+    fn load(game: &Game, name: &str) -> Option<ScrollPane> {
+        let path = game.config_str("ui_pathToFrames").unwrap_or("data\\if\\frames\\frames.xml").to_string();
+        let doc = super::game_path(game, &path).and_then(|p| crate::formats::xml::load(&p).ok())?;
+        fn find<'a>(e: &'a crate::formats::xml::Element, name: &str) -> Option<&'a crate::formats::xml::Element> {
+            if e.name.eq_ignore_ascii_case("Item") && e.attr("name").is_some_and(|n| n.trim() == name) && e.attr("scrollBarWidth").is_some() {
+                return Some(e);
+            }
+            e.children.iter().find_map(|c| find(c, name))
+        }
+        let e = find(&doc, name)?;
+        let pair = |k: &str| {
+            let v: Vec<f32> = e.attr(k).unwrap_or("").split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            (v.first().copied().unwrap_or(32.0), v.get(1).copied().unwrap_or(32.0))
+        };
+        Some(ScrollPane {
+            bar_width: e.attr("scrollBarWidth").and_then(|v| v.trim().parse().ok()).unwrap_or(28.0),
+            thumb: pair("scrollThumbSize"),
+            btn: pair("scrollBtnSize"),
+            thumb_tex: e.attr("scrollThumb").and_then(|p| super::game_path(game, p)),
+            bar_pane: e.attr("scrollBarPane").unwrap_or("").trim().to_string(),
+            prev_pane: e.attr("scrollBtnPrevPane").unwrap_or("").trim().to_string(),
+            next_pane: e.attr("scrollBtnNextPane").unwrap_or("").trim().to_string(),
+        })
+    }
+
+    /// Ширина полосы с кнопками (`GetWidth`).
+    fn width(&self) -> f32 {
+        self.bar_width.max(self.btn.0).max(self.thumb.0)
+    }
+}
+
 /// Высота строки раскладки клавиш (`bindKeysItemH`) и доля подписи импульса (`m_impWPerc`).
 const BIND_ITEM_H: f32 = 45.0;
 const BIND_LABEL_PERC: f32 = 48.8;
@@ -183,6 +259,10 @@ enum Kind {
     Combo(Combo),
     /// Кнопка набора клавиш раскладки (`KeySetButton`): импульс и набор клавиш.
     Key { impulse: &'static str, keys: Vec<String> },
+    /// Список строк (`StringsListBoxWnd`): строки, выбранная, время прошлого щелчка (двойной щелчок).
+    List { items: Vec<String>, sel: Option<usize>, last: (f32, Option<usize>) },
+    /// Поле ввода (`EditWnd`): текст, курсор всегда в конце.
+    Edit(String),
 }
 
 struct Widget {
@@ -208,6 +288,8 @@ enum Ask {
     Bindings(After),
     /// Набор уже у другого импульса, у которого есть ещё привязка: забрать? (`BINDKEYS_MSG_EXISTS`).
     TakeKeys { impulse: &'static str, existing: String, keys: Vec<String>, prev: Vec<String> },
+    /// «Все сохранённые игры будут удалены. Продолжить?» (`DeleteProfileWarning`).
+    DeleteProfile(String),
 }
 
 /// Куда шли, когда спросили о раскладке.
@@ -267,11 +349,21 @@ pub struct Menu {
     started: Instant,
     slider_tex: [Option<PathBuf>; 4],
     slider_ratio: f32,
+    /// Полоса прокрутки списка раскладки и тянется ли её бегунок (смещение хвата).
+    scroll_pane: Option<ScrollPane>,
+    scroll_drag: Option<f32>,
     /// Подписи уровней сложности и пределы чувствительности мыши (`mouseMin/MaxSensitivity`).
     level_names: Vec<String>,
     sens_range: (f32, f32),
     /// Меню в игре надо разложить заново (ушли на уровень выше).
     relayout: bool,
+    credits: Option<Credits>,
+    /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
+    profiles_wnd: Option<usize>,
+    new_profile_wnd: Option<usize>,
+    pub profile: Option<String>,
+    /// Время меню (секунды настоящего времени, `GetCurTimeUnscaled`), его двигает `frame`.
+    clock: f32,
 }
 
 /// Пустое окно класса `class` (`Wnd::Create`).
@@ -329,6 +421,9 @@ impl Menu {
         let pages = TABS.map(|(_, class)| load(&mut ui, class));
         let bind = load(&mut ui, "BindKeysWnd");
         let save = load(&mut ui, "SaveWnd");
+        let credits_wnd = load(&mut ui, "CreditsWnd");
+        let profiles_wnd = load(&mut ui, "ChangeProfileWnd");
+        let new_profile_wnd = load(&mut ui, "NewProfileWnd");
         let load_wnd = load(&mut ui, "LoadWnd");
         // Меню в игре строится кодом (`CreateGameMenuWnd`): окно с панелью `PaneMenu`.
         let mut gm = blank("GameMenuWnd", Rect::new(0.0, 0.0, GAME_MENU_W, 630.0), WS_IS_VISIBLE | 0x4E00, "PaneMenu");
@@ -370,29 +465,29 @@ impl Menu {
             slider_tex,
             slider_ratio,
             level_names: Vec::new(),
+            scroll_pane: ScrollPane::load(game, "Scroll1"),
+            scroll_drag: None,
             sens_range: (game.config_f32("mouseMinSensitivity", 0.5), game.config_f32("mouseMaxSensitivity", 3.0)),
             relayout: false,
+            credits: None,
+            profiles_wnd: None,
+            new_profile_wnd: None,
+            profile: crate::settings::current_profile(game),
+            clock: 0.0,
         };
         menu.level_names = menu.names_of_levels(game);
-        for w in [menu.main, difficulty, options, save, load_wnd].into_iter().flatten() {
+        (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
+        for w in [menu.main, difficulty, options, save, load_wnd, profiles_wnd, new_profile_wnd].into_iter().flatten() {
             menu.register(game, w);
         }
         for p in pages.iter().flatten() {
             menu.register(game, *p);
         }
         // `MainMenuUI::GameDataSetup`: версия — заголовок окна; профиль — `OnCurProfileChanged`.
-        if let Some(m) = menu.main {
-            if let Some(v) = menu.ui.find(m, "wndVersion") {
-                menu.ui.wnds[v].caption = "Ex Machina — exm".into();
-            }
-            if let Some(p) = menu.ui.find(m, "wndProfile") {
-                let prefix = format!("{}: ", menu.ui.string("Profile"));
-                menu.ui.wnds[p].caption = match game.config_str("profile").filter(|p| !p.is_empty()) {
-                    Some(name) => format!("{prefix}@ffe5ca9d{name}"),
-                    None => format!("{prefix}{}", menu.ui.string("ProfileDontChosen")),
-                };
-            }
+        if let Some(v) = menu.main.and_then(|m| menu.ui.find(m, "wndVersion")) {
+            menu.ui.wnds[v].caption = "Ex Machina — exm".into();
         }
+        menu.profile_label();
         // `RequestDifficultyWnd::GameDataSetup`: список уровней.
         menu.difficulty = difficulty.and_then(|d| Some((d, menu.ui.find(d, "cbDifficultyLevels")?)));
         // Настройки: вкладки и раскладка клавиш внутри «Управления» (`ControlOptionsWnd::GameDataSetup`).
@@ -407,6 +502,25 @@ impl Menu {
             }
             menu.options = Some(Options { wnd: o, tabs, pages, cur: None, last: 0, list, rows: Vec::new(), scroll: 0.0, capture: None, bindings_changed: false, video: None });
             menu.build_bind_rows();
+        }
+        // Титры (`CreditsWnd::GameDataSetup`, `LoadPageInfo`).
+        if let Some(w) = credits_wnd {
+            if let Some(portrait) = menu.ui.find(w, "wndPortrait") {
+                menu.ui.detach(portrait);
+            }
+            let text = menu.ui.find(w, "wndText");
+            let path = game.config_str("pathToCredits").unwrap_or("data\\if\\dialogs\\credits.xml").to_string();
+            let doc = super::game_path(game, &path).and_then(|p| crate::formats::xml::load(&p).ok());
+            let root = doc.as_ref().map(|d| if d.name.eq_ignore_ascii_case("Credits") { d } else { d.child("Credits").unwrap_or(d) });
+            let num = |e: &crate::formats::xml::Element, k: &str, d: f32| e.attr(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+            let break_time = root.map_or(0.5, |r| num(r, "breakTime", 0.5));
+            let pages = root
+                .and_then(|r| r.child("Pages"))
+                .map(|p| p.children_named("Page").map(|e| Page { text: e.attr("text").unwrap_or("").to_string(), font_size: num(e, "fontSize", 12.0), show_time: num(e, "showTime", 3.0) }).collect())
+                .unwrap_or_default();
+            let back = [menu.ui.icon_at("CreditsBg", 0), menu.ui.icon_at("CreditsBg", 1)];
+            let pointer = menu.ui.icon("CreditsPointer");
+            menu.credits = Some(Credits { wnd: w, text, pages, break_time, cur: None, in_break: false, start: 0.0, back, pointer });
         }
         // Заготовки строк списка сохранений — не окна (`LSWnd::GameDataSetup` их вынимает).
         for w in [menu.save, menu.load].into_iter().flatten() {
@@ -438,6 +552,9 @@ impl Menu {
                 "CheckWnd" => Kind::Check(wnd.attr("isChecked").is_some_and(|v| v.trim() == "1")),
                 "SliderWnd" => Kind::Slider { min: 0, max: 10, cur: 0 },
                 "ComboBoxWnd" => Kind::Combo(Combo { wnd: Some(id), items: Vec::new(), sel: 0, open: false }),
+                // Список раскладки — свой (`BindKeysList`: строки — окна), не список строк.
+                "StringsListBoxWnd" if wnd.name != "lstBindings" => Kind::List { items: Vec::new(), sel: None, last: (-1.0, None) },
+                "EditWnd" => Kind::Edit(String::new()),
                 _ => continue,
             };
             let images = (wnd.attr("btnIsImaged").is_some_and(|v| v.trim() == "1")).then(|| ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(|k| wnd.attr(k).and_then(|p| super::game_path(game, p))));
@@ -457,6 +574,9 @@ impl Menu {
             Top::Options => self.options.as_ref().map(|o| o.wnd),
             Top::Save => self.save,
             Top::Load => self.load,
+            Top::Credits => self.credits.as_ref().map(|c| c.wnd),
+            Top::Profiles => self.profiles_wnd,
+            Top::NewProfile => self.new_profile_wnd,
         }
     }
 
@@ -492,6 +612,11 @@ impl Menu {
     /// Меню в игре открыто: игра стоит (`SetGameMenuMode`, модальное окно).
     pub fn pauses(&self) -> bool {
         self.in_game && self.open()
+    }
+
+    /// Под меню игры — плёнка (`OnChangeGameMenuMode`: `BWFadeIn`), кроме меню гибели (`m_bIsPlayerDead`).
+    pub fn film(&self) -> bool {
+        self.pauses() && !self.shown.is_empty() && self.tree.at(&self.min).name != "DeathMenu"
     }
 
     /// Главное меню на карте `mainmenu` (`OnChangeMode` с импульсом 1).
@@ -546,9 +671,32 @@ impl Menu {
                 let last = self.options.as_ref().map_or(0, |o| o.last);
                 self.set_tab(Some(last));
             }
+            // `StartShowingPages`: первая страница, сначала перерыв.
+            Top::Credits => {
+                let clock = self.clock;
+                if let Some(c) = self.credits.as_mut() {
+                    c.cur = (!c.pages.is_empty()).then_some(0);
+                    c.in_break = true;
+                    c.start = clock;
+                }
+                self.update_credits();
+            }
             Top::Save => {
-                if let Some(e) = self.save.and_then(|s| self.ui.find(s, "editSaveName")) {
-                    self.ui.wnds[e].caption = self.ui.string("SaveGame");
+                let name = self.ui.string("SaveGame");
+                self.set_edit(self.save.and_then(|s| self.ui.find(s, "editSaveName")), name);
+            }
+            Top::Profiles => self.fill_profiles(game),
+            // `NewProfileWnd::OnBeforeAddToWndStation`: имя по умолчанию; без профиля отменить нельзя.
+            Top::NewProfile => {
+                let name = self.default_profile_name(game);
+                let w = self.new_profile_wnd;
+                self.set_edit(w.and_then(|w| self.ui.find(w, "editName")), name);
+                if let Some(b) = w.and_then(|w| self.ui.find(w, "btnCancel")) {
+                    if self.profile.is_some() {
+                        self.ui.wnds[b].style &= !WS_DISABLE;
+                    } else {
+                        self.ui.wnds[b].style |= WS_DISABLE;
+                    }
                 }
             }
             _ => {}
@@ -788,7 +936,8 @@ impl Menu {
     /// чётные строки — с полосой фона.
     fn build_bind_rows(&mut self) {
         let Some(list) = self.options.as_ref().and_then(|o| o.list) else { return };
-        let width = self.ui.wnds[list].client().w;
+        // Строки — без места полосы прокрутки (`ListBoxWnd::RecalcLayout`: строк больше, чем видно).
+        let width = self.ui.wnds[list].client().w - self.scroll_pane.as_ref().map_or(0.0, |p| p.width());
         let label_w = BIND_LABEL_PERC * width * 0.01;
         let btn_w = (width - label_w) * 0.5;
         let stripe = self.ui.icon("BindKeysLineBg");
@@ -850,6 +999,84 @@ impl Menu {
         }
     }
 
+    /// Список раскладки, если открыта вкладка «Управление».
+    fn bind_list(&self) -> Option<usize> {
+        self.options.as_ref().filter(|o| o.cur == Some(2) && self.top() == Some(Top::Options)).and_then(|o| o.list)
+    }
+
+    /// Наибольшая прокрутка списка раскладки.
+    fn scroll_max(&self, list: usize) -> f32 {
+        (IMPULSES_FOR_EDIT.len() as f32 * BIND_ITEM_H - self.ui.wnds[list].bounds.h).max(0.0)
+    }
+
+    fn scroll_to(&mut self, pos: f32) {
+        let Some(l) = self.bind_list() else { return };
+        let max = self.scroll_max(l);
+        if let Some(o) = self.options.as_mut() {
+            o.scroll = pos.clamp(0.0, max);
+        }
+        self.refresh_bind_rows();
+    }
+
+    /// Места частей полосы на экране (`ScrollWnd::RecalcLayot`, `GetBodyRect`, `GetThumbRect`): кнопка
+    /// вверх, тело, бегунок, кнопка вниз.
+    fn scroll_rects(&self, list: usize) -> Option<[Rect; 4]> {
+        let p = self.scroll_pane.as_ref()?;
+        let r = self.ui.screen_rect(list);
+        let w = p.width();
+        let x = r.x + r.w - w;
+        let prev = Rect::new(x + (w - p.btn.0) * 0.5, r.y, p.btn.0, p.btn.1);
+        let next = Rect::new(prev.x, r.y + r.h - p.btn.1, p.btn.0, p.btn.1);
+        let body = Rect::new(x + (w - p.bar_width) * 0.5, r.y + p.btn.1, p.bar_width, r.h - p.btn.1 * 2.0);
+        let max = self.scroll_max(list);
+        let cur = if max > 0.0 { self.options.as_ref().map_or(0.0, |o| o.scroll) / max } else { 0.0 };
+        let thumb = Rect::new(x + (w - p.thumb.0) * 0.5, body.y + (body.h - p.thumb.1) * cur, p.thumb.0, p.thumb.1);
+        Some([prev, body, thumb, next])
+    }
+
+    /// Нажатие на полосу: кнопки — на строку, бегунок — тянуть, тело — на страницу. `true` — попало.
+    fn scroll_press(&mut self, x: f32, y: f32) -> bool {
+        let Some(l) = self.bind_list() else { return false };
+        let Some([prev, body, thumb, next]) = self.scroll_rects(l) else { return false };
+        let pos = self.options.as_ref().map_or(0.0, |o| o.scroll);
+        let page = self.ui.wnds[l].bounds.h;
+        if inside(&prev, x, y) {
+            self.scroll_to(pos - BIND_ITEM_H);
+        } else if inside(&next, x, y) {
+            self.scroll_to(pos + BIND_ITEM_H);
+        } else if inside(&thumb, x, y) {
+            self.scroll_drag = Some(y - thumb.y);
+        } else if inside(&body, x, y) {
+            self.scroll_to(if y < thumb.y { pos - page } else { pos + page });
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Бегунок тянется: верх бегунка в `top` (координаты экрана).
+    fn drag_scroll(&mut self, top: f32) {
+        let Some(l) = self.bind_list() else { return };
+        let (Some([_, body, thumb, _]), max) = (self.scroll_rects(l), self.scroll_max(l)) else { return };
+        let span = (body.h - thumb.h).max(1.0);
+        self.scroll_to((top - body.y) / span * max);
+    }
+
+    /// `ScrollWnd::OnPaint` и кнопки: тело панелью полосы, бегунок картинкой, кнопки — панелями по состоянию.
+    fn paint_scroll(&self, list: usize, out: &mut Vec<Sprite>) {
+        let (Some(p), Some(rects)) = (self.scroll_pane.as_ref(), self.scroll_rects(list)) else { return };
+        let screen = Rect::new(0.0, 0.0, self.ui.width, self.ui.height);
+        let [prev, body, thumb, next] = rects;
+        self.ui.paint_pane_state(&p.bar_pane, 7, 0, &body, 0xFFFF_FFFF, &screen, &screen, out);
+        if thumb.h <= body.h {
+            self.ui.imaged(&screen, &screen, &thumb, 0xFFFF_FFFF, p.thumb_tex.clone(), [0.0, 0.0, 1.0, 1.0], out);
+        }
+        for (r, pane) in [(prev, &p.prev_pane), (next, &p.next_pane)] {
+            let state = if inside(&r, self.mouse.0, self.mouse.1) { 2 } else { 0 };
+            self.ui.paint_pane_state(pane, 7, state, &r, 0xFFFF_FFFF, &screen, &screen, out);
+        }
+    }
+
     /// `KeySetButton::SetBindText`: «Ctrl + Shift + A», пустой набор — «---».
     fn bind_text(&self, keys: &[String]) -> String {
         let names: Vec<String> = keys.iter().map(|k| self.ui.string(k)).filter(|n| !n.is_empty()).collect();
@@ -896,7 +1123,8 @@ impl Menu {
 
     /// `BindKeysWnd::ApplyBindings` → `SaveToProfile`.
     fn apply_bindings(&mut self) {
-        if let Err(e) = self.bindings.save(&self.root_dir) {
+        let profile = self.profile.clone().unwrap_or_else(|| "default".into());
+        if let Err(e) = self.bindings.save(&self.root_dir, &profile) {
             eprintln!("раскладка не записана: {e}");
         }
         self.saved_bindings = Bindings { list: self.bindings.list.clone() };
@@ -943,7 +1171,7 @@ impl Menu {
     }
 
     fn save_settings(&self) {
-        if let Err(e) = self.settings.save(&self.root_dir) {
+        if let Err(e) = self.settings.save(&self.root_dir, self.profile.as_deref()) {
             eprintln!("настройки не записаны: {e}");
         }
     }
@@ -981,6 +1209,22 @@ impl Menu {
                 }
                 _ => {}
             },
+            // `DeleteProfile`: свой профиль удаляется, профиль игры — нет (в `data` движок не пишет).
+            Ask::DeleteProfile(name) if r == 1 => {
+                if crate::settings::is_data_profile(game, &name) || crate::settings::delete_profile(&self.root_dir, &name).is_err() {
+                    let text = self.ui.string("ProfileDeleteError");
+                    self.ask(game, &text, MB_OK, Ask::Info);
+                } else {
+                    if self.profile.as_deref() == Some(name.as_str()) {
+                        let left = crate::settings::profiles_in(game, &self.root_dir);
+                        match left.first() {
+                            Some(first) => self.set_profile(game, &first.clone()),
+                            None => self.profile = None,
+                        }
+                    }
+                    self.fill_profiles(game);
+                }
+            }
             Ask::TakeKeys { impulse, existing, keys, prev } if r == 1 => {
                 self.bindings.unbind(&existing, &keys);
                 self.rebind(impulse, &prev, &keys);
@@ -1036,6 +1280,22 @@ impl Menu {
         if let Some(s) = self.tracking {
             self.drag_slider(game, s, x);
         }
+        if let Some(grab) = self.scroll_drag {
+            self.drag_scroll(y - grab);
+        }
+        // Кнопка раскладки ждёт клавишу: правая и средняя кнопки мыши — тоже набор (`OnMouseButton1`, `2`).
+        if let (Some(btn), "right" | "middle") = (self.options.as_ref().and_then(|o| o.capture), action) {
+            let key = if action == "right" { "KEY_RBUTTON" } else { "KEY_MBUTTON" };
+            self.options.as_mut().unwrap().capture = None;
+            self.process_binding(game, btn, vec![key.to_string()]);
+            return;
+        }
+        if action == "down" && self.scroll_press(x, y) {
+            return;
+        }
+        if action == "up" {
+            self.scroll_drag = None;
+        }
         match action {
             "down" => {
                 // Нажатие мимо открытого списка закрывает его.
@@ -1063,14 +1323,9 @@ impl Menu {
                 }
             }
             "wheel" => {
-                let list = self.options.as_ref().filter(|o| o.cur == Some(2)).and_then(|o| o.list);
-                if let Some(l) = list {
+                if let Some(l) = self.bind_list() {
                     if inside(&self.ui.screen_rect(l), x, y) {
-                        let max = (IMPULSES_FOR_EDIT.len() as f32 * BIND_ITEM_H - self.ui.wnds[l].bounds.h).max(0.0);
-                        if let Some(o) = self.options.as_mut() {
-                            o.scroll = (o.scroll - steps * BIND_ITEM_H).clamp(0.0, max);
-                        }
-                        self.refresh_bind_rows();
+                        self.scroll_to(self.options.as_ref().map_or(0.0, |o| o.scroll) - steps * BIND_ITEM_H);
                     }
                 }
             }
@@ -1108,13 +1363,40 @@ impl Menu {
                 self.pressed = None;
             }
             Kind::Key { .. } => {
-                // `KeySetButton::OnMouseButton0`: первое нажатие ждёт клавишу.
-                if let Some(o) = self.options.as_mut() {
-                    o.capture = if o.capture == Some(id) { None } else { Some(id) };
+                // `KeySetButton::OnMouseButton0`: первое нажатие ждёт клавишу, нажатие на ждущую — левая кнопка
+                // мыши в набор.
+                let waiting = self.options.as_ref().and_then(|o| o.capture);
+                self.pressed = None;
+                if waiting == Some(id) {
+                    self.options.as_mut().unwrap().capture = None;
+                    self.process_binding(game, id, vec!["KEY_LBUTTON".to_string()]);
+                } else if let Some(o) = self.options.as_mut() {
+                    o.capture = Some(id);
+                }
+            }
+            // Строка под мышью — выбранная (`SetCurSel`), второй щелчок по ней вскоре — двойной
+            // (`ui_dblClickDelay`): у списка профилей — выбрать профиль.
+            Kind::List { items, sel, last } => {
+                let r = self.ui.screen_rect(id);
+                let font = self.ui.wnds[id].font;
+                let row = self.ui.fonts.get(font.max(0) as usize).map_or(20.0, |f| text::extent(f, "Ap").1);
+                let edges = self.ui.wnds[id].client_edges;
+                let i = ((y - r.y - edges[1]) / row).floor();
+                let hit = (i >= 0.0 && (i as usize) < items.len()).then_some(i as usize);
+                let double = hit.is_some() && last.1 == hit && self.clock - last.0 < 0.3;
+                *last = (self.clock, hit);
+                if hit.is_some() {
+                    *sel = hit;
                 }
                 self.pressed = None;
+                if self.top() == Some(Top::Profiles) {
+                    self.profile_buttons();
+                    if double {
+                        self.chose_profile(game);
+                    }
+                }
             }
-            Kind::Button => {}
+            Kind::Edit(_) | Kind::Button => {}
         }
     }
 
@@ -1208,8 +1490,197 @@ impl Menu {
                 _ => {}
             },
             Some(Top::Load) if name == "btnExit" => self.close_ls(game, Top::Load),
+            Some(Top::Profiles) => match name.as_str() {
+                "btnChose" => self.chose_profile(game),
+                "btnDelete" => {
+                    if let Some(p) = self.selected_profile() {
+                        let text = self.ui.string("DeleteProfileWarning");
+                        self.ask(game, &text, 2, Ask::DeleteProfile(p));
+                    }
+                }
+                "btnCreate" => self.show(game, Top::NewProfile),
+                "btnExit" => self.hide(Top::Profiles),
+                _ => {}
+            },
+            Some(Top::NewProfile) => match name.as_str() {
+                "btnCreate" => self.create_profile(game),
+                "btnCancel" => self.hide(Top::NewProfile),
+                _ => {}
+            },
             _ => {}
         }
+    }
+
+    // ---------------------------------------------------------------- профили
+
+    /// `MainMenuUI::OnCurProfileChanged`: «Профиль: <имя>».
+    fn profile_label(&mut self) {
+        let Some(p) = self.main.and_then(|m| self.ui.find(m, "wndProfile")) else { return };
+        let prefix = format!("{}: ", self.ui.string("Profile"));
+        self.ui.wnds[p].caption = match &self.profile {
+            Some(name) => format!("{prefix}@ffe5ca9d{name}"),
+            None => format!("{prefix}{}", self.ui.string("ProfileDontChosen")),
+        };
+    }
+
+    fn set_edit(&mut self, id: Option<usize>, text: String) {
+        if let Some(Widget { kind: Kind::Edit(t), .. }) = id.and_then(|i| self.widgets.get_mut(&i)) {
+            *t = text;
+        }
+    }
+
+    fn edit_text(&self, id: Option<usize>) -> String {
+        match id.and_then(|i| self.widgets.get(&i)).map(|w| &w.kind) {
+            Some(Kind::Edit(t)) => t.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn profile_list(&self) -> Option<usize> {
+        self.profiles_wnd.and_then(|w| self.ui.find(w, "wndProfileList"))
+    }
+
+    /// `ChangeProfileWnd::OnProfilesListChanged` и `OnCurProfileChanged`: список профилей (выбран первый) и
+    /// подпись текущего.
+    fn fill_profiles(&mut self, game: &Game) {
+        let names = crate::settings::profiles_in(game, &self.root_dir);
+        let sel = (!names.is_empty()).then_some(0);
+        if let Some(Widget { kind: Kind::List { items, sel: s, .. }, .. }) = self.profile_list().and_then(|l| self.widgets.get_mut(&l)) {
+            *items = names;
+            *s = sel;
+        }
+        let label = match &self.profile {
+            Some(p) => format!("{}: @ff904040{p}", self.ui.string("CurProfile")),
+            None => self.ui.string("CurProfile"),
+        };
+        if let Some(l) = self.profiles_wnd.and_then(|w| self.ui.find(w, "lblCurProfileName")) {
+            self.ui.wnds[l].caption = label;
+        }
+        self.profile_buttons();
+    }
+
+    /// `OnChangeProfileSelection`: «Выбрать» и «Удалить» — только при выбранном профиле.
+    fn profile_buttons(&mut self) {
+        let on = self.selected_profile().is_some();
+        for name in ["btnChose", "btnDelete"] {
+            if let Some(b) = self.profiles_wnd.and_then(|w| self.ui.find(w, name)) {
+                if on {
+                    self.ui.wnds[b].style &= !WS_DISABLE;
+                } else {
+                    self.ui.wnds[b].style |= WS_DISABLE;
+                }
+            }
+        }
+    }
+
+    fn selected_profile(&self) -> Option<String> {
+        match self.profile_list().and_then(|l| self.widgets.get(&l)).map(|w| &w.kind) {
+            Some(Kind::List { items, sel: Some(i), .. }) => items.get(*i).cloned(),
+            _ => None,
+        }
+    }
+
+    /// `ChoseProfileAndExit`.
+    fn chose_profile(&mut self, game: &Game) {
+        if let Some(p) = self.selected_profile() {
+            self.set_profile(game, &p);
+            self.hide(Top::Profiles);
+        }
+    }
+
+    /// `ProfileManager::SetCurProfile`: числа и раскладка профиля, подписи.
+    fn set_profile(&mut self, game: &Game, name: &str) {
+        if let Err(e) = crate::settings::set_current_profile(&self.root_dir, name) {
+            eprintln!("профиль не выбран: {e}");
+        }
+        self.profile = Some(name.to_string());
+        self.settings.load_profile(game, &self.root_dir, name);
+        self.bindings = Bindings::load_for(game, &self.root_dir, Some(name));
+        self.saved_bindings = Bindings { list: self.bindings.list.clone() };
+        self.refresh_bind_rows();
+        self.profile_label();
+        self.acts.push(Act::Settings);
+        self.acts.push(Act::Bindings);
+    }
+
+    /// `ProfileManager::GetDefaultProfileName`: «Игрок», занятое — «Игрок00», «Игрок01»…
+    fn default_profile_name(&self, game: &Game) -> String {
+        let names = crate::settings::profiles_in(game, &self.root_dir);
+        let base = self.ui.string("DefaultProfileName");
+        if !names.contains(&base) {
+            return base;
+        }
+        (0..).map(|i| format!("{base}{i:02}")).find(|n| !names.contains(n)).unwrap_or(base)
+    }
+
+    /// `NewProfileWnd::CreateNewProfile`: проверка имени, новый профиль с числами по умолчанию, он — текущий.
+    fn create_profile(&mut self, game: &Game) {
+        const SERVICE: &str = ".~!@#$%^&*|\\/\"<>?:";
+        let name = self.edit_text(self.new_profile_wnd.and_then(|w| self.ui.find(w, "editName")));
+        let problem = if name.is_empty() {
+            Some(self.ui.string("EmptyProfileName"))
+        } else if name.ends_with(' ') {
+            Some(self.ui.string("InvalidProfileName"))
+        } else if name.chars().any(|c| SERVICE.contains(c)) {
+            // `GetServiceSymbolsForVisualisation`: через пробел, знаки разметки — с `#`.
+            let shown: Vec<String> = SERVICE.chars().map(|c| if "|@$#&".contains(c) { format!("#{c}") } else { c.to_string() }).collect();
+            Some(self.ui.string("ServiceSymbolsUsed").replacen("%s", &shown.join(" "), 1))
+        } else if crate::settings::profiles_in(game, &self.root_dir).contains(&name) {
+            Some(self.ui.string("ProfileExists"))
+        } else {
+            None
+        };
+        if let Some(text) = problem {
+            self.ask(game, &text, MB_OK, Ask::Info);
+            return;
+        }
+        let mut fresh = self.settings.clone();
+        fresh.load_profile(game, &self.root_dir, &name);
+        if fresh.save_profile(&self.root_dir, &name).is_err() {
+            let text = self.ui.string("ProfileCreateError");
+            self.ask(game, &text, MB_OK, Ask::Info);
+            return;
+        }
+        self.set_profile(game, &name);
+        // `CreateProfile`: окно создания ответило «1» — окно профилей тоже закрывается.
+        self.hide(Top::NewProfile);
+        self.hide(Top::Profiles);
+    }
+
+    /// Буквы с клавиатуры — в поле ввода верхнего окна (`EditWnd::OnChar`); длиннее поля — не влезает
+    /// (`NewProfileWnd::OnEditChange`).
+    pub fn text(&mut self, s: &str) {
+        let Some(top) = self.top().and_then(|t| self.wnd_of(t)) else { return };
+        let Some(id) = self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).find(|&i| self.attached_under(i, top)) else { return };
+        let (font, width) = (self.ui.wnds[id].font, self.ui.wnds[id].client().w);
+        for c in s.chars().filter(|c| !c.is_control()) {
+            let cur = self.edit_text(Some(id));
+            let next = format!("{cur}{c}");
+            if self.ui.measure(&next, font, 0, 0.0).0 > width - 8.0 {
+                break;
+            }
+            self.set_edit(Some(id), next);
+        }
+    }
+
+    fn attached_under(&self, id: usize, top: usize) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if c == top {
+                return true;
+            }
+            cur = self.ui.wnds[c].parent;
+        }
+        false
+    }
+
+    /// Стереть последнюю букву поля верхнего окна.
+    fn backspace(&mut self) {
+        let Some(top) = self.top().and_then(|t| self.wnd_of(t)) else { return };
+        let Some(id) = self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).find(|&i| self.attached_under(i, top)) else { return };
+        let mut t = self.edit_text(Some(id));
+        t.pop();
+        self.set_edit(Some(id), t);
     }
 
     /// `MainMenuUI::OnWndNotify`.
@@ -1219,8 +1690,9 @@ impl Menu {
             "itemLoad" => self.show(game, Top::Load),
             "itemOptions" => self.show(game, Top::Options),
             "itemQuit" => self.quit_to_windows(game),
-            // Титры (`CreditsWnd`) и смена профиля (`ChangeProfileWnd`) — пока нет.
-            _ => println!("меню: «{name}» пока не сделано"),
+            "itemCredits" => self.show(game, Top::Credits),
+            "btnChangeProfile" => self.show(game, Top::Profiles),
+            _ => {}
         }
     }
 
@@ -1427,7 +1899,13 @@ impl Menu {
         }
         match code {
             KeyCode::Escape => self.escape(game),
-            KeyCode::Enter | KeyCode::NumpadEnter if self.top() == Some(Top::Difficulty) => self.close_difficulty(true),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Enter | KeyCode::NumpadEnter => match self.top() {
+                Some(Top::Difficulty) => self.close_difficulty(true),
+                Some(Top::Profiles) => self.chose_profile(game),
+                Some(Top::NewProfile) => self.create_profile(game),
+                _ => {}
+            },
             _ => {}
         }
         true
@@ -1455,15 +1933,93 @@ impl Menu {
             }
             Some(Top::Options) => self.options_click(game, "btnExit"),
             Some(t @ (Top::Save | Top::Load)) => self.close_ls(game, t),
+            // `CreditsWnd::OnKey`: `Esc` — выход.
+            Some(Top::Credits) => self.hide(Top::Credits),
+            Some(Top::Profiles) => self.hide(Top::Profiles),
+            // `NewProfileWnd::OnKey`: `Esc` — только если «Отмена» включена.
+            Some(Top::NewProfile) => {
+                let cancel = self.new_profile_wnd.and_then(|w| self.ui.find(w, "btnCancel"));
+                if cancel.is_none_or(|b| self.ui.wnds[b].style & WS_DISABLE == 0) {
+                    self.hide(Top::NewProfile);
+                }
+            }
             None => {}
         }
     }
 
-    /// Кадр меню: отложенная раскладка меню в игре.
-    pub fn frame(&mut self, game: &Game) {
+    /// Кадр меню (`dt` — настоящее время кадра): отложенная раскладка меню в игре, ход титров.
+    pub fn frame(&mut self, game: &Game, dt: f32) {
+        self.clock += dt;
         if std::mem::take(&mut self.relayout) && self.top() == Some(Top::Game) {
             self.layout_game_menu(game);
         }
+        if self.top() == Some(Top::Credits) {
+            self.credits_frame();
+        }
+    }
+
+    /// `CreditsWnd::OnNewFrame`: кончился перерыв — страница, кончилась страница — перерыв перед
+    /// следующей, страниц больше нет — выход.
+    fn credits_frame(&mut self) {
+        let clock = self.clock;
+        let Some(c) = self.credits.as_mut() else { return };
+        let Some(i) = c.cur else {
+            self.hide(Top::Credits);
+            return;
+        };
+        let period = if c.in_break { c.break_time } else { c.pages[i].show_time };
+        if clock - c.start < period {
+            return;
+        }
+        if c.in_break {
+            c.in_break = false;
+        } else if i + 1 < c.pages.len() {
+            c.cur = Some(i + 1);
+            c.in_break = true;
+        } else {
+            self.hide(Top::Credits);
+            return;
+        }
+        c.start = clock;
+        self.update_credits();
+    }
+
+    /// `UpdateBg`, `UpdateText`: фон показа или перерыва, текст страницы своим кеглем.
+    fn update_credits(&mut self) {
+        let Some(c) = self.credits.as_ref() else { return };
+        let (wnd, text, in_break) = (c.wnd, c.text, c.in_break);
+        let page = c.cur.map(|i| (c.pages[i].text.clone(), c.pages[i].font_size));
+        self.ui.wnds[wnd].back = c.back[in_break as usize].clone().or_else(|| self.ui.wnds[wnd].back.clone());
+        if let Some(t) = text {
+            match page {
+                Some((s, size)) if !in_break => {
+                    let font = text::scaled_font(&mut self.ui.fonts, 0, size);
+                    self.ui.wnds[t].font = font as i32;
+                    self.ui.wnds[t].caption = s;
+                }
+                _ => self.ui.wnds[t].caption.clear(),
+            }
+        }
+    }
+
+    /// Стрелка титров (`CreditsWnd::Pointer::Draw`): поворот вокруг оси на экране, угол — по ходу
+    /// страницы (`Pointer::Update`).
+    fn credits_pointer(&self, out: &mut Vec<Sprite>) {
+        let Some(c) = self.credits.as_ref().filter(|_| self.top() == Some(Top::Credits)) else { return };
+        let (lo, hi) = (-std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_4);
+        let angle = match c.cur {
+            Some(i) => {
+                let period = if c.in_break { c.break_time } else { c.pages[i].show_time };
+                let (from, to) = if c.in_break { (hi, lo) } else { (lo, hi) };
+                if period < 0.001 { from } else { (to - from) / period * (self.clock - c.start) + from }
+            }
+            None => lo,
+        };
+        // Середина спрайта — ось, сдвинутая на `-axis` по повёрнутой вертикали.
+        let (sn, cs) = angle.sin_cos();
+        let off = -CREDITS_POINTER_AXIS;
+        let at = (CREDITS_POINTER_SCREEN.0 - sn * off, CREDITS_POINTER_SCREEN.1 + cs * off);
+        out.push(super::hud::rotated_about(c.pointer.clone(), at, (CREDITS_POINTER_SIZE.0 * 0.5, CREDITS_POINTER_SIZE.1 * 0.5), 0xFFFF_FFFF, angle, (0.0, 0.0)));
     }
 
     // ---------------------------------------------------------------- рисование
@@ -1472,7 +2028,17 @@ impl Menu {
         if !self.open() {
             return Vec::new();
         }
-        self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| self.paint_widget(id, original, clipped, out), &|_: usize, _: &Rect, _: &Rect, _: &mut Vec<Sprite>| {})
+        let credits = self.credits.as_ref().map(|c| c.wnd);
+        self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
+            self.paint_widget(id, original, clipped, out);
+            if Some(id) == credits {
+                self.credits_pointer(out);
+            }
+        }, &|id: usize, _: &Rect, _: &Rect, out: &mut Vec<Sprite>| {
+            if Some(id) == self.bind_list() {
+                self.paint_scroll(id, out);
+            }
+        })
     }
 
     fn paint_widget(&self, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
@@ -1532,6 +2098,35 @@ impl Menu {
             Kind::Combo(c) => {
                 c.paint(&self.ui, original, clipped, self.mouse, self.pressed == Some(id), out);
             }
+            // `ListBoxWnd::OnPaint`: рамка, выбранная строка — цвет схемы 1, строки текстом окна.
+            Kind::List { items, sel, .. } => {
+                self.ui.paint_pane(&w.pane, w.pane_flags, &full, self.ui.resolve(w.color), original, clipped, out);
+                let Some(font) = self.ui.fonts.get(w.font.max(0) as usize) else { return };
+                let c = w.client();
+                let row = text::extent(font, "Ap").1;
+                let clip = clipped.intersect(&Rect::new(original.x + c.x, original.y + c.y, c.w, c.h));
+                for (i, item) in items.iter().enumerate() {
+                    let y = original.y + c.y + i as f32 * row;
+                    if *sel == Some(i) {
+                        self.ui.imaged(original, &clip, &Rect::new(c.x, y - original.y, c.w, row), self.ui.resolve(1), None, [0.0, 0.0, 1.0, 1.0], out);
+                    }
+                    let x = if w.format == text::TF_CENTER { original.x + c.x + c.w * 0.5 } else { original.x + c.x };
+                    let line = text::Line { x, y, text: format!("@{:08x}{item}", self.ui.resolve(w.text_color)), color: 0xFFFF_FFFF };
+                    text::draw_line(font, &line, w.format, &clip, out);
+                }
+            }
+            // `EditWnd`: рамка, текст, мигающий курсор в конце.
+            Kind::Edit(t) => {
+                self.ui.paint_pane(&w.pane, w.pane_flags, &full, self.ui.resolve(w.color), original, clipped, out);
+                let blink = (self.started.elapsed().as_millis() / 500) % 2 == 0;
+                let shown = if blink { format!("{t}|") } else { t.clone() };
+                let mut e = w.clone();
+                e.caption = shown;
+                e.format = text::TF_LEFT;
+                e.style |= 0x800;
+                e.client_edges = [8.0, 0.0, 8.0, 0.0];
+                self.ui.draw_wnd_text(&e, original, clipped, out);
+            }
             Kind::Key { .. } => {
                 // `KeySetButton::OnNcPaint`: под мышью или в ожидании — заливка, текст мигает в ожидании.
                 let capture = self.options.as_ref().and_then(|o| o.capture);
@@ -1556,7 +2151,9 @@ mod tests {
         let bindings = Bindings::defaults(&game);
         let mut m = Menu::new(&game, settings, bindings);
         // Записи — во временную папку, не в корень игры.
-        m.root_dir = std::env::temp_dir().join(format!("exm_menu_test_{}_{}", std::process::id(), m.ui.wnds.len()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        m.root_dir = std::env::temp_dir().join(format!("exm_menu_test_{}_{n}", std::process::id()));
         (game, m)
     }
 
@@ -1642,6 +2239,98 @@ mod tests {
         m.answered(&game, 2);
         assert_eq!(m.bindings.impulse_for(&["KEY_W".to_string()]), Some("IM_CAR_ACC"));
         assert_eq!(m.top(), Some(Top::Game));
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    #[test]
+    fn mouse_button_and_scroll_in_bindings() {
+        let (game, mut m) = menu();
+        m.open_main(&game);
+        let w = find(&m, Top::Main, "itemOptions");
+        click(&mut m, &game, w);
+        let w = find(&m, Top::Options, "tabBtnControl");
+        click(&mut m, &game, w);
+        // Правая кнопка — единственная привязка «Атаки группы 2»: «Ручной тормоз» её не забирает
+        // (`BINDKEYS_MSG_EXISTS_ONLY`).
+        let brake = m.options.as_ref().unwrap().rows[2][2];
+        click(&mut m, &game, brake);
+        m.mouse(&game, 10.0, 10.0, "right", 0.0);
+        assert!(m.msgbox.is_some());
+        m.answered(&game, 1);
+        assert_eq!(m.bindings.impulse_for(&["KEY_RBUTTON".to_string()]), Some("IM_CAR_FIRE_1"));
+        // У «Атаки группы 2» другая клавиша — правая кнопка свободна и уходит тормозу.
+        let fire1 = m.options.as_ref().unwrap().rows[9][2];
+        click(&mut m, &game, fire1);
+        m.key(&game, KeyCode::KeyT, true);
+        click(&mut m, &game, brake);
+        m.mouse(&game, 10.0, 10.0, "right", 0.0);
+        assert_eq!(m.bindings.impulse_for(&["KEY_RBUTTON".to_string()]), Some("IM_CAR_HAND_BREAK"));
+        // Колесо и кнопка «вниз» полосы листают список.
+        let list = m.bind_list().expect("список");
+        let r = m.ui.screen_rect(list);
+        m.mouse(&game, r.x + 50.0, r.y + 50.0, "wheel", -2.0);
+        assert_eq!(m.options.as_ref().unwrap().scroll, BIND_ITEM_H * 2.0);
+        let [_, _, _, next] = m.scroll_rects(list).expect("полоса");
+        m.mouse(&game, next.x + 5.0, next.y + 5.0, "down", 0.0);
+        m.mouse(&game, next.x + 5.0, next.y + 5.0, "up", 0.0);
+        assert_eq!(m.options.as_ref().unwrap().scroll, BIND_ITEM_H * 3.0);
+    }
+
+    #[test]
+    fn credits_pages_and_exit() {
+        let (game, mut m) = menu();
+        m.open_main(&game);
+        let w = find(&m, Top::Main, "itemCredits");
+        click(&mut m, &game, w);
+        assert_eq!(m.top(), Some(Top::Credits));
+        let text = m.credits.as_ref().unwrap().text.unwrap();
+        // Сначала перерыв, потом первая страница.
+        m.frame(&game, 0.1);
+        assert!(m.ui.wnds[text].caption.is_empty());
+        m.frame(&game, 1.0);
+        assert!(m.ui.wnds[text].caption.contains("Targem"));
+        // До конца страниц — и окно закрывается само.
+        for _ in 0..2000 {
+            m.frame(&game, 0.5);
+        }
+        assert_eq!(m.top(), Some(Top::Main));
+    }
+
+    #[test]
+    fn create_choose_delete_profile() {
+        let (game, mut m) = menu();
+        m.open_main(&game);
+        let w = find(&m, Top::Main, "btnChangeProfile");
+        click(&mut m, &game, w);
+        assert_eq!(m.top(), Some(Top::Profiles));
+        let w = find(&m, Top::Profiles, "btnCreate");
+        click(&mut m, &game, w);
+        assert_eq!(m.top(), Some(Top::NewProfile));
+        // Имя: стереть подставленное и ввести своё; со служебным знаком — отказ.
+        let edit = find(&m, Top::NewProfile, "editName");
+        m.set_edit(Some(edit), String::new());
+        m.text("Тест?");
+        m.key(&game, KeyCode::Enter, true);
+        assert!(m.msgbox.is_some());
+        m.answered(&game, 1);
+        m.backspace();
+        m.key(&game, KeyCode::Enter, true);
+        assert_eq!(m.profile.as_deref(), Some("Тест"));
+        assert_eq!(m.top(), Some(Top::Main));
+        assert!(crate::settings::dir(&m.root_dir).join("profiles").join("Тест").join("settings.xml").is_file());
+        // Удалить свой можно, профиль игры — нет.
+        let w = find(&m, Top::Main, "btnChangeProfile");
+        click(&mut m, &game, w);
+        let names = crate::settings::profiles_in(&game, &m.root_dir);
+        let i = names.iter().position(|n| n == "Тест").unwrap();
+        if let Some(Widget { kind: Kind::List { sel, .. }, .. }) = m.profile_list().and_then(|l| m.widgets.get_mut(&l)) {
+            *sel = Some(i);
+        }
+        let w = find(&m, Top::Profiles, "btnDelete");
+        click(&mut m, &game, w);
+        m.answered(&game, 1);
+        assert!(!crate::settings::profiles_in(&game, &m.root_dir).contains(&"Тест".to_string()));
+        assert_ne!(m.profile.as_deref(), Some("Тест"));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 }

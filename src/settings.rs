@@ -1,9 +1,11 @@
 //! Настройки игрока: то, что оригинал держит в `data/config.cfg` (разрешение, громкости) и в профиле
 //! игрока `data/profiles/<профиль>/profile.xml` (сложность, мышь, число реплик в бою, подсказки), и
 //! что меняют окна настроек (`OptionsWnd` и вкладки). Начальные значения читаются оттуда, а записывает
-//! движок только в свою папку `exm_profile/` в корне игры (в `data` он не пишет): `settings.xml` — эти
-//! числа, `keybindings.lua` — раскладка клавиш в записи профиля (`IMPULSES:BindKey…`). При запуске свои
-//! файлы перекрывают данные игры.
+//! движок только в свою папку `exm_profile/` в корне игры (в `data` он не пишет): `config.xml` — числа
+//! `config.cfg`, `profile.txt` — выбранный профиль (`profile`), `profiles/<имя>/settings.xml` — числа
+//! профиля, `profiles/<имя>/keybindings.lua` — его раскладка клавиш в записи профиля
+//! (`IMPULSES:BindKey…`). Профили — папки `data/profiles` с `profile.xml` и свои папки
+//! (`ProfileManager::LoadProfiles`); свои файлы перекрывают данные игры.
 
 use crate::formats::xml;
 use crate::game::Game;
@@ -39,11 +41,59 @@ pub fn dir(root: &Path) -> PathBuf {
     root.join("exm_profile")
 }
 
-/// Файл профиля игрока из данных игры (`pathToProfiles`/`profile`/`profileFileName`).
-fn profile_file(game: &Game, name: &str) -> Option<PathBuf> {
-    let profile = game.config_str("profile").filter(|p| !p.is_empty())?;
-    let profiles = game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/");
-    Some(game.root.join(profiles).join(profile).join(name))
+/// Своя папка профиля.
+fn own_dir(root: &Path, profile: &str) -> PathBuf {
+    dir(root).join("profiles").join(profile)
+}
+
+/// Папка профилей игры (`pathToProfiles`).
+fn data_profiles(game: &Game) -> PathBuf {
+    game.root.join(game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/"))
+}
+
+/// Файл профиля из данных игры (`pathToProfiles`/<профиль>/`profileFileName`).
+fn profile_file(game: &Game, profile: &str) -> PathBuf {
+    data_profiles(game).join(profile).join(game.config_str("profileFileName").unwrap_or("profile.xml"))
+}
+
+/// Выбранный профиль (`GetCurProfile`): свой `profile.txt`, иначе `profile` из `config.cfg`.
+pub fn current_profile(game: &Game) -> Option<String> {
+    let own = std::fs::read_to_string(dir(&game.root).join("profile.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    own.or_else(|| game.config_str("profile").filter(|p| !p.is_empty()).map(str::to_string)).filter(|p| profiles(game).contains(p))
+}
+
+/// Сделать профиль выбранным (`SetCurProfile`).
+pub fn set_current_profile(root: &Path, name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir(root))?;
+    std::fs::write(dir(root).join("profile.txt"), name)
+}
+
+/// Имена профилей (`GetProfilesNames`): папки игры с `profile.xml` и свои, по алфавиту.
+pub fn profiles(game: &Game) -> Vec<String> {
+    profiles_in(game, &game.root)
+}
+
+/// То же со своими профилями в папке записи `root`.
+pub fn profiles_in(game: &Game, root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let names = |d: PathBuf, file: &str| -> Vec<String> {
+        std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.path().join(file).is_file()).filter_map(|e| e.file_name().into_string().ok()).collect()
+    };
+    out.extend(names(data_profiles(game), game.config_str("profileFileName").unwrap_or("profile.xml")));
+    out.extend(names(dir(root).join("profiles"), "settings.xml"));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Профиль из данных игры: его движок не удаляет (в `data` он не пишет).
+pub fn is_data_profile(game: &Game, name: &str) -> bool {
+    profile_file(game, name).is_file()
+}
+
+/// Удалить свой профиль (`DeleteProfile`).
+pub fn delete_profile(root: &Path, name: &str) -> std::io::Result<()> {
+    std::fs::remove_dir_all(own_dir(root, name))
 }
 
 /// Параметры профиля (`Param Id` → `GAIParam_Value`).
@@ -57,7 +107,7 @@ fn profile_params(path: &Path) -> Vec<(String, String)> {
 }
 
 impl Settings {
-    /// Настройки при запуске: `config.cfg` и профиль, поверх — свой `exm_profile/settings.xml`.
+    /// Настройки при запуске: `config.cfg` и свой `config.xml`, числа выбранного профиля.
     pub fn load(game: &Game) -> Settings {
         let num = |name: &str, default: f32| game.config_f32(name, default);
         let flag = |name: &str, default: bool| game.config_str(name).map_or(default, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
@@ -70,25 +120,38 @@ impl Settings {
             speech: num("snd_2dVolume", 100.0) as i32,
             gamma: num("gammaGamma", 0.5),
             far_distance: num("lsViewDistanceDivider", 1.0).clamp(0.0, 1.0),
-            difficulty: game.difficulty.current(),
+            difficulty: 1,
             mouse_sensitivity: 0.5,
             flip_x: false,
             flip_y: false,
             replies: 1.0,
             autohelp: false,
         };
-        if let Some(path) = profile_file(game, game.config_str("profileFileName").unwrap_or("profile.xml")) {
-            for (id, v) in profile_params(&path) {
-                s.apply_param(&id, &v);
-            }
-        }
-        if let Ok(doc) = xml::load(&dir(&game.root).join("settings.xml")) {
+        if let Ok(doc) = xml::load(&dir(&game.root).join("config.xml")) {
             for (k, v) in &doc.attrs {
                 s.apply_param(k, v);
             }
         }
+        if let Some(p) = current_profile(game) {
+            s.load_profile(game, &game.root, &p);
+        }
         s.clamp(game);
         s
+    }
+
+    /// Числа профиля (`Profile::LoadFromXml`): по умолчанию — как у нового профиля
+    /// (`cp_defaultDifficulty` 1, чувствительность 0,5…), поверх — профиль игры и свой.
+    pub fn load_profile(&mut self, game: &Game, root: &Path, profile: &str) {
+        (self.difficulty, self.mouse_sensitivity, self.flip_x, self.flip_y, self.replies, self.autohelp) = (1, 0.5, false, false, 1.0, false);
+        for (id, v) in profile_params(&profile_file(game, profile)) {
+            self.apply_param(&id, &v);
+        }
+        if let Ok(doc) = xml::load(&own_dir(root, profile).join("settings.xml")) {
+            for (k, v) in &doc.attrs {
+                self.apply_param(k, v);
+            }
+        }
+        self.clamp(game);
     }
 
     /// Одна запись: параметр профиля (`PP_…`) или имя `config.cfg`.
@@ -131,20 +194,28 @@ impl Settings {
         self.height = self.height.max(240);
     }
 
-    /// Записать в `exm_profile/settings.xml` (UTF-8, атрибуты с именами `config.cfg` и профиля).
-    pub fn save(&self, root: &Path) -> std::io::Result<()> {
+    /// Записать: числа `config.cfg` — в `exm_profile/config.xml`, числа профиля — в его
+    /// `settings.xml` (UTF-8, атрибуты с именами `config.cfg` и профиля).
+    pub fn save(&self, root: &Path, profile: Option<&str>) -> std::io::Result<()> {
         let d = dir(root);
         std::fs::create_dir_all(&d)?;
+        let config = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\tgammaGamma=\"{:.2}\"\n\tfarDistance=\"{:.2}\" />\n",
+            self.width, self.height, self.fullscreen, self.music, self.effects, self.speech, self.gamma, self.far_distance
+        );
+        std::fs::write(d.join("config.xml"), config)?;
+        if let Some(p) = profile {
+            self.save_profile(root, p)?;
+        }
+        Ok(())
+    }
+
+    /// Числа профиля — в `exm_profile/profiles/<профиль>/settings.xml` (`SaveProfile`).
+    pub fn save_profile(&self, root: &Path, profile: &str) -> std::io::Result<()> {
+        let d = own_dir(root, profile);
+        std::fs::create_dir_all(&d)?;
         let text = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<settings\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\tgammaGamma=\"{:.2}\"\n\tfarDistance=\"{:.2}\"\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\" />\n",
-            self.width,
-            self.height,
-            self.fullscreen,
-            self.music,
-            self.effects,
-            self.speech,
-            self.gamma,
-            self.far_distance,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<profile\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\" />\n",
             self.difficulty,
             self.mouse_sensitivity,
             self.flip_x as u8,
@@ -156,9 +227,14 @@ impl Settings {
     }
 }
 
-/// Раскладка клавиш, которую записал движок (`exm_profile/keybindings.lua`), если она есть.
-pub fn bindings_file(root: &Path) -> PathBuf {
-    dir(root).join("keybindings.lua")
+/// Раскладка клавиш профиля, которую записал движок, если она есть.
+pub fn bindings_file(root: &Path, profile: &str) -> PathBuf {
+    own_dir(root, profile).join("keybindings.lua")
+}
+
+/// Раскладка профиля из данных игры.
+pub fn data_bindings_file(game: &Game, profile: &str) -> PathBuf {
+    data_profiles(game).join(profile).join("keybindings.lua")
 }
 
 #[cfg(test)]
@@ -178,11 +254,13 @@ mod tests {
         assert_eq!((s.difficulty, s.flip_y, s.music), (3, true, 42));
         // Запись и чтение — во временной папке, не в корне игры.
         let tmp = std::env::temp_dir().join(format!("exm_settings_test_{}", std::process::id()));
-        s.save(&tmp).expect("запись");
-        let doc = xml::load(&dir(&tmp).join("settings.xml")).expect("чтение");
+        s.save(&tmp, Some("Тест")).expect("запись");
         let mut back = Settings::load(&game);
-        for (k, v) in &doc.attrs {
-            back.apply_param(k, v);
+        for file in [dir(&tmp).join("config.xml"), own_dir(&tmp, "Тест").join("settings.xml")] {
+            let doc = xml::load(&file).expect("чтение");
+            for (k, v) in &doc.attrs {
+                back.apply_param(k, v);
+            }
         }
         back.clamp(&game);
         assert_eq!(back, s);

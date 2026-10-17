@@ -2,6 +2,7 @@
 //!
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
+pub mod film;
 pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
@@ -279,6 +280,9 @@ pub struct Renderer {
     pub stats: Stats,
     /// Интерфейс поверх кадра.
     pub ui: ui::UiPass,
+    /// Плёнка под меню игры (`OldFilm`) и включена ли она.
+    film: film::FilmPass,
+    pub film_on: bool,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -1061,6 +1065,8 @@ impl Renderer {
             water,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
+            film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
+            film_on: false,
             device,
             queue,
         })
@@ -1215,6 +1221,7 @@ impl Renderer {
             self.size = (width, height);
             self.depth = attachment(&self.device, DEPTH_FORMAT, width, height);
             self.color = attachment(&self.device, self.format, width, height);
+            self.film.resize(&self.device, width, height);
         }
     }
 
@@ -1325,7 +1332,8 @@ impl Renderer {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.color,
-                    resolve_target: Some(target),
+                    // Под плёнкой кадр сводится в её текстуру, а в цель его рисует она.
+                    resolve_target: Some(if self.film_on { &self.film.scene } else { target }),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1423,6 +1431,9 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.tracer_buffer.slice(..));
                 pass.draw(0..tracer_vertices.len() as u32, 0..1);
             }
+        }
+        if self.film_on {
+            self.film.draw(&self.device, &self.queue, &mut encoder, target);
         }
         self.ui.draw(&self.device, &self.queue, &mut encoder, target);
         self.queue.submit([encoder.finish()]);
