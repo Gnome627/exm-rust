@@ -168,6 +168,15 @@ pub fn trigger_state(obj: &Element) -> TriggerState {
     TriggerState { id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()), state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars }
 }
 
+/// Машина ИИ в бою: её части (гнездо, прототип), здоровье, остов (с гибели прошло, вид урона, слетело
+/// частей) и исчезла ли она совсем (взрыв разметал её — объекта больше нет).
+pub struct UnitState {
+    pub parts: Vec<(String, String)>,
+    pub health: f32,
+    pub wreck: Option<(f32, usize, usize)>,
+    pub gone: bool,
+}
+
 /// Что нужно записать: мир текущей карты, посещённые карты, скрипты и интерфейс.
 pub struct Snapshot<'a> {
     pub game: &'a crate::game::Game,
@@ -185,10 +194,12 @@ pub struct Snapshot<'a> {
     pub radar: (f32, [bool; 4]),
     /// Камера: место, рыск и тангаж (радианы).
     pub camera: (Vec3, f32, f32),
+    /// Ломаемые объекты по имени (нижним регистром): состояние (0 стоит, 1 сорван, 2 убран) и поза сорванного.
+    pub breakables: HashMap<String, (u8, Option<(Vec3, glam::Quat)>)>,
     /// ИИ объектов по номеру (`AI::SaveAIToXML`).
     pub ais: &'a HashMap<i32, crate::ai::Ai>,
     /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
-    pub unit_parts: HashMap<i32, (Vec<(String, String)>, f32)>,
+    pub unit_parts: HashMap<i32, UnitState>,
     /// Менеджеры странников, их команды в бою и состояния команд скриптов (путь, строй).
     pub wanderers: &'a [crate::wanderers::Manager],
     pub wander_teams: &'a HashMap<i32, crate::wanderers::Team>,
@@ -212,6 +223,12 @@ fn time_node(name: &str, ms: i64, ms0: i64) -> Element {
     let mut e = Element::new(name);
     e.set("Seconds", ms).set("Seconds0", ms0);
     e
+}
+
+/// Ломаемый объект убран (`BreakableObject::REMOVED` → `Remove()`): в сейв он не идёт.
+/// Так же не идёт машина, которую взрыв разметал на обломки (`Remove` оригинала).
+fn removed(w: &World, id: i32, s: &Snapshot) -> bool {
+    s.unit_parts.get(&id).is_some_and(|u| u.gone) || w.get(id).is_some_and(|e| !e.name.is_empty() && s.breakables.get(&e.name.to_ascii_lowercase()).is_some_and(|b| b.0 == 2))
 }
 
 /// Узел объекта (`Obj::SaveToXML` и классы): исходный узел сцены с тем, что изменилось.
@@ -338,6 +355,17 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             .set("AngularVelocity", format!("{:.3}", f.angular_velocity))
             .set("NumPathPoint", f.point);
     }
+    // Остов (`Vehicle::SaveRuntimeValues`): сколько прошло с гибели, вид урона, сколько частей слетело.
+    if let Some((since, damage, blown)) = s.unit_parts.get(&id).and_then(|u| u.wreck) {
+        n.child_or_add("Runtime").set("TimeAfterDeath", format!("{since:.3}")).set("DeathDamage", damage).set("NumBlownParts", blown);
+    }
+    // Ломаемый объект (`BreakableObject::SaveRuntimeValues`): состояние, у сорванного — где он сейчас.
+    if let Some(&(state, pose)) = s.breakables.get(&e.name.to_ascii_lowercase()).filter(|_| !e.name.is_empty()) {
+        if let Some((pos, rot)) = pose {
+            n.set("Pos", fmt_vec(pos)).set("Rot", format!("{:.3} {:.3} {:.3} {:.3}", rot.x, rot.y, rot.z, rot.w));
+        }
+        n.child_or_add("Runtime").set("State", state);
+    }
     // Ход зоны заражения (`InfectionZone::SaveRuntimeValues`).
     if let Some((_, (timeout, time, inside))) = s.zones.iter().find(|(n, _)| !e.name.is_empty() && n.eq_ignore_ascii_case(&e.name)) {
         n.child_or_add("Runtime").set("CurrentDropOutTimeOut", format!("{timeout:.3}")).set("DropOutTime", format!("{time:.3}")).set("HadPlayerInside", *inside as i32);
@@ -363,7 +391,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     for &c in e.children.iter().filter(|c| !parts.contains(c)) {
         // Содержимое ящика — его дети-объекты (`Chest::AddChild` при загрузке кладёт их на склад).
         let chest_item = e.kind == Kind::Chest;
-        if w.get(c).is_some_and(|x| x.alive && (x.holder.is_none() || (chest_item && x.holder == Some(id)))) {
+        if w.get(c).is_some_and(|x| x.alive && (x.holder.is_none() || (chest_item && x.holder == Some(id)))) && !removed(w, c, s) {
             let child = object_node(w, c, s);
             n.add(child);
         }
@@ -371,8 +399,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if matches!(e.kind, Kind::Vehicle(_)) {
         let ps = n.add(Element::new("Parts"));
         // Машина ИИ: гнёзда частей из боя, здоровье — у шасси.
-        if let (true, Some((list, health))) = (parts.is_empty(), s.unit_parts.get(&id)) {
-            for (slot, proto) in list {
+        if let (true, Some(u)) = (parts.is_empty(), s.unit_parts.get(&id)) {
+            let health = u.health.max(0.0);
+            for (slot, proto) in &u.parts {
                 let pn = ps.add(Element::new(slot));
                 pn.set("present", 1).set("Belong", e.belong).set("Prototype", proto);
                 let rt = pn.add(Element::new("Runtime"));
@@ -474,6 +503,9 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
             continue;
         }
         if e.name.is_empty() && e.prototype.is_empty() && !matches!(e.kind, Kind::Trigger(_)) {
+            continue;
+        }
+        if removed(w, e.id, s) {
             continue;
         }
         d.children.push(object_node(w, e.id, s));

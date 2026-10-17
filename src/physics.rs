@@ -362,6 +362,9 @@ impl Physics {
             let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
             self.breakable_colliders.insert(handle, self.breakables.len());
             self.breakables.push(BreakableBody { body: None, collider: handle, place, half, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection });
+            if p.loose {
+                self.break_loose(self.breakables.len() - 1, Vector3::zeros());
+            }
         }
 
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
@@ -1086,6 +1089,22 @@ impl Physics {
         b.broken = true;
         b.body = Some(body);
         b.collider = handle;
+    }
+
+    /// Состояния ломаемых объектов для сейва (`BreakableObject::m_state`): номер расстановки, 0 — стоит,
+    /// 1 — сорван (с положением тела), 2 — убран.
+    pub fn breakable_states(&self) -> Vec<(usize, u8, Option<(Vec3, Quat)>)> {
+        self.breakables
+            .iter()
+            .map(|b| {
+                let state = if b.removed { 2 } else if b.broken { 1 } else { 0 };
+                let pose = b.body.filter(|_| state == 1).map(|body| {
+                    let (t, q) = (self.bodies[body].translation(), self.bodies[body].rotation().coords);
+                    (Vec3::new(t.x, t.y, t.z), Quat::from_xyzw(q.x, q.y, q.z, q.w))
+                });
+                (b.placement, state, pose)
+            })
+            .collect()
     }
 
     /// Сорванные объекты, которые ещё двигаются: номер расстановки и положение в мире.

@@ -578,6 +578,13 @@ impl Unit {
     /// обгоревший остов. От взрыва: подбитая часть взрывается, остальные и все колёса
     /// разлетаются, остова нет. От энергии: подбрасывает и сгорает целиком, потом от остова
     /// отгорают части (`dead_step`). От воды — просто остов.
+    /// Остов из сейва: машина уже мертва (без вспышки, обломков и подброса), часы гибели идут дальше.
+    fn wreck_loaded(&mut self, physics: &mut physics::Physics, since: f32, damage: usize, blown: usize) {
+        (self.dead, self.reskin, self.health) = (true, true, 0.0);
+        (self.last_damage, self.since_death, self.blown) = (damage.min(WATER), since, blown);
+        physics.kill_car(&mut self.car, 0.0);
+    }
+
     fn die(&mut self, game: &Game, physics: &mut physics::Physics, seed: &mut u32) {
         if self.dead {
             return;
@@ -1204,6 +1211,8 @@ pub struct Drive {
     sky_dome_base: f32,
     /// Объекты реестра турелей (по номеру цели уровня) и обратно: турель — такой же объект сцены,
     /// как машина, её видят скрипты, команды бьют её и узнают о её выстрелах.
+    /// Ломаемые объекты сцены по номеру расстановки — имена объектов (для сейва).
+    breakable_objects: HashMap<usize, String>,
     turret_ids: Vec<Option<i32>>,
     turret_of: HashMap<i32, usize>,
     /// Отношения группировок: общая со скриптами таблица, урон от игрока её снижает.
@@ -1274,6 +1283,9 @@ impl Drive {
                     let mut unit = Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong);
                     if let Some(h) = other.health {
                         unit.health = h.min(unit.max_health);
+                    }
+                    if let Some((since, damage, blown)) = other.wreck {
+                        unit.wreck_loaded(&mut physics, since, damage, blown);
                     }
                     others.push(unit);
                 }
@@ -1368,6 +1380,7 @@ impl Drive {
                 crate::level::sky_dome_width(level.terrain.n as f32 / 16.0) / divider
             },
             turret_ids: Vec::new(),
+            breakable_objects: level.placements.iter().enumerate().filter(|(_, p)| p.breakable.is_some() && !p.object.is_empty()).map(|(i, p)| (i, p.object.clone())).collect(),
             turret_of: HashMap::new(),
             wanderers: Vec::new(),
             wander_teams: HashMap::new(),
@@ -2788,16 +2801,22 @@ impl Drive {
             zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
             // Машины ИИ: части в реестре не живут — берутся из боя.
             unit_parts: (0..self.others.len())
-                .filter(|&i| !self.others[i].dead)
                 .filter_map(|i| {
                     let id = self.entity_of(Who::Other(i))?;
                     let u = &self.others[i];
                     let mut seen = HashSet::new();
                     let parts = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
-                    Some((id, (parts, u.health)))
+                    let wreck = u.dead.then_some((u.since_death, u.last_damage, u.blown));
+                    Some((id, crate::save::UnitState { parts, health: u.health, wreck, gone: u.gone }))
                 })
                 .collect(),
             ais: &sh.ais,
+            breakables: self
+                .physics
+                .breakable_states()
+                .into_iter()
+                .filter_map(|(placement, state, pose)| Some((self.breakable_objects.get(&placement)?.to_ascii_lowercase(), (state, pose))))
+                .collect(),
             wanderers: &self.wanderers,
             wander_teams: &self.wander_teams,
             teams: &sh.teams,
