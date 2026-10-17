@@ -850,6 +850,18 @@ pub fn create(sh: &mut Shared, kind: Type, target: i32, hirer: i32) -> Option<i3
     with(sh, |m, sh| m.create(sh, kind, target, hirer))
 }
 
+/// Игрок уезжает на другую карту (`DynamicQuest::PassToAnotherMap` у каждого квеста): идущие
+/// поручения забыты — объект квеста уходит, журнал узнаёт о смене.
+pub fn pass_to_another_map(sh: &mut Shared) {
+    with(sh, |m, sh| {
+        let mut ids: Vec<i32> = m.quests.values().filter(|q| q.status == Status::Processing).map(|q| q.id).collect();
+        ids.sort_unstable();
+        for id in ids {
+            m.set_status(sh, id, Status::Forgotten);
+        }
+    });
+}
+
 /// `DynamicQuest::Take` из скрипта реплики.
 pub fn take(sh: &mut Shared, id: i32) {
     with(sh, |m, sh| m.take(sh, id));

@@ -224,6 +224,27 @@ pub struct World {
     pub external_paths: HashMap<String, Vec<glam::Vec2>>,
     /// Счётчик путей машин (`Vehicle::m_pathIndex`).
     pub path_index: i32,
+    /// Игрок получил `GE_GAME_START` этой загрузки карты (`Server::Load` шлёт его при каждой
+    /// загрузке, и новой, и посещённой).
+    pub started: bool,
+    /// Парная локация выезда (`ExitLocation`, `Location::GetCorrespondingPassageLocation`) по номеру
+    /// локации: от неё машина, приехавшая с другой карты, смотрит прочь.
+    pub exit_locations: HashMap<i32, String>,
+}
+
+/// Что переезжает с игроком на другую карту (`PassageData::m_passingObjects` и то, что сервер при
+/// переезде не перечитывает: игровое время, отношения, квестовые предметы игрока).
+#[derive(Default)]
+pub struct Passed {
+    pub player: i32,
+    pub entities: Vec<Entity>,
+    pub repos: Vec<(i32, Repository)>,
+    pub props: Vec<(i32, crate::affix::Props)>,
+    pub fuel: Vec<(i32, (f32, f32))>,
+    pub schwarz: Vec<(i32, u32)>,
+    pub quest_items: Vec<String>,
+    pub time: GameTime,
+    pub relations: crate::game::SharedRelations,
 }
 
 /// Человек (`ai::Npc`): свойства из сцены (`SetPropertyById`: `ModelName`, `skin`, `cfg`,
@@ -265,6 +286,13 @@ impl Counter {
 impl World {
     /// Реестр из `dynamicscene.xml` карты.
     pub fn load(game: &Game, map_dir: &Path, level_name: &str, level_size: f32) -> Self {
+        Self::load_after(game, map_dir, level_name, level_size, 0)
+    }
+
+    /// Карта, номера объектов которой начинаются с `first_id`: номера `0..first_id` пусты (там
+    /// встанут объекты, переехавшие с прежней карты со своими номерами, — `AddWithOwnObjId`), а
+    /// счётчик номеров идёт дальше, как `m_lastId` сервера, не сбрасываемый переездом.
+    pub fn load_after(game: &Game, map_dir: &Path, level_name: &str, level_size: f32, first_id: usize) -> Self {
         let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())), items: Rc::new(Catalog::load(game)), ..Default::default() };
         w.affixes = Rc::new(crate::affix::Affixes::load(game, &w.items.resources));
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
@@ -285,6 +313,7 @@ impl World {
         let scene = xml::load(&map_dir.join("dynamicscene.xml")).ok();
         w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
         w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
+        w.pad_ids(first_id);
         if let Some(doc) = scene.as_ref() {
             w.collect(game, doc, None);
         }
@@ -337,6 +366,9 @@ impl World {
                 holder: None,
                 slot: None,
             });
+            if let Some(exit) = obj.attr("ExitLocation").map(str::trim).filter(|x| !x.is_empty()) {
+                self.exit_locations.insert(id, exit.to_string());
+            }
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
             }
@@ -450,6 +482,94 @@ impl World {
     /// Прилавок здания.
     pub fn counter(&self, building: i32, counter: Counter) -> Option<i32> {
         self.counters.get(&(building, counter)).copied()
+    }
+
+    /// Довести счётчик номеров до `len` пустыми номерами (мёртвые безымянные объекты).
+    pub fn pad_ids(&mut self, len: usize) {
+        while self.entities.len() < len {
+            let mut e = Entity::new(String::new(), String::new(), String::new(), Kind::Other, -1, None);
+            (e.id, e.alive) = (self.entities.len() as i32, false);
+            self.entities.push(e);
+        }
+    }
+
+    /// Вынуть из мира всё, что едет с игроком на другую карту (`TakeNeededObjectsFromObjContainer`):
+    /// сам игрок (`Player::SetPassedToAnotherMapStatus`), его машина, её части и колёса, всё, что
+    /// лежит в её кузове (`Vehicle::SetPassedToAnotherMapStatus`), — со своими номерами, складами и
+    /// свойствами. На их местах в этом мире остаются пустые номера: мир карты сохраняется, как
+    /// `SaveVisitedMap`, уже без игрока.
+    pub fn take_passed(&mut self) -> Option<Passed> {
+        let player = self.player.take()?;
+        let mut ids = Vec::new();
+        let mut stack = vec![player];
+        while let Some(id) = stack.pop() {
+            if ids.contains(&id) || self.get(id).is_none_or(|e| !e.alive) {
+                continue;
+            }
+            ids.push(id);
+            stack.extend(self.entities[id as usize].children.iter().copied());
+            if let Some(r) = self.repos.get(&id) {
+                stack.extend(r.items.iter().map(|it| it.obj));
+            }
+        }
+        ids.sort_unstable();
+        let mut p = Passed { player, quest_items: std::mem::take(&mut self.quest_items), time: self.time, relations: self.relations.clone(), ..Default::default() };
+        for &id in &ids {
+            let mut hole = Entity::new(String::new(), String::new(), String::new(), Kind::Other, -1, None);
+            (hole.id, hole.alive) = (id, false);
+            let e = std::mem::replace(&mut self.entities[id as usize], hole);
+            if self.by_name.get(&e.name.to_ascii_lowercase()) == Some(&id) {
+                self.by_name.remove(&e.name.to_ascii_lowercase());
+            }
+            if let Some(r) = self.repos.remove(&id) {
+                p.repos.push((id, r));
+            }
+            if let Some(v) = self.props.remove(&id) {
+                p.props.push((id, v));
+            }
+            if let Some(v) = self.fuel.remove(&id) {
+                p.fuel.push((id, v));
+            }
+            if let Some(v) = self.schwarz.remove(&id) {
+                p.schwarz.push((id, v));
+            }
+            p.entities.push(e);
+        }
+        // Родитель игрока (если он был чьим-то ребёнком) его больше не держит.
+        for e in self.entities.iter_mut() {
+            e.children.retain(|c| ids.binary_search(c).is_err());
+        }
+        Some(p)
+    }
+
+    /// Поставить переехавшие объекты в мир новой карты (`PutPassedObjectsToObjContainer`) с их
+    /// номерами. Игрок из сцены карты при этом уходит (`ReadNewObjectFromXml`: второй `Player`
+    /// убирается), его машина — с ним. Машина игрока ждёт пересборки боем (`parts_changed`).
+    pub fn put_passed(&mut self, p: Passed) {
+        if let Some(old) = self.player.take() {
+            self.remove(old);
+        }
+        let top = p.entities.iter().map(|e| e.id as usize + 1).max().unwrap_or(0);
+        self.pad_ids(top);
+        for e in p.entities {
+            let id = e.id;
+            debug_assert!(!self.entities[id as usize].alive, "номер {id} занят на новой карте");
+            if !e.name.is_empty() {
+                self.by_name.insert(e.name.to_ascii_lowercase(), id);
+            }
+            self.entities[id as usize] = e;
+        }
+        self.repos.extend(p.repos);
+        self.props.extend(p.props);
+        self.fuel.extend(p.fuel);
+        self.schwarz.extend(p.schwarz);
+        self.quest_items = p.quest_items;
+        self.time = p.time;
+        self.relations = p.relations;
+        self.player = Some(p.player);
+        if let Some(v) = self.player_vehicle() {
+            self.parts_changed.insert(v);
+        }
     }
 
     pub fn add(&mut self, mut e: Entity) -> i32 {

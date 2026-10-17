@@ -294,7 +294,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(path) = &args.shot {
-        return shot(&args, &game, &level, path);
+        return shot(&args, &game, level, path);
     }
 
     let event_loop = EventLoop::new()?;
@@ -305,15 +305,15 @@ fn main() -> Result<()> {
 }
 
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
-fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Result<()> {
+fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> Result<()> {
     let (width, height) = args.size;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
     let started = Instant::now();
-    let mut renderer = Renderer::new(device, queue, format, width, height, game, level, args.fog)?;
+    let mut renderer = Renderer::new(device, queue, format, width, height, game, &level, args.fog)?;
     println!("ресурсы загружены за {:.2} с", started.elapsed().as_secs_f32());
-    print_info(level, Some(&renderer));
+    print_info(&level, Some(&renderer));
 
     let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shot"),
@@ -325,12 +325,12 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let mut camera = start_camera(args, level);
+    let mut camera = start_camera(args, &level);
     if let Some(seconds) = args.drive {
-        match Drive::new(game, level, &mut renderer, args.car, &args.outfit) {
+        match Drive::new(game, &level, &mut renderer, args.car, &args.outfit) {
             Some(mut drive) => {
                 drive.skip_intro = args.skip_intro.then_some(args.car);
-                drive.start_scripts(game, level);
+                drive.start_scripts(game, &level);
                 drive.run_lua(&args.lua);
                 let mut hud = ui::hud::Hud::new(game, &level.name);
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
@@ -390,10 +390,16 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         drive.orbit_yaw = yaw;
                         drive.orbit_pitch = pitch;
                     }
-                    drive.chase(physics::STEP, level);
+                    drive.chase(physics::STEP, &level);
                     drive.firing = args.fire && now >= args.fire_from;
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
+                        // Клавиши окна сообщения: `KEY_ENTER` — кнопка по умолчанию («Да»), `KEY_ESCAPE` — отказ.
+                        if imp == "KEY_ENTER" || imp == "KEY_ESCAPE" {
+                            hud.msgbox_key(imp == "KEY_ENTER");
+                            hud.poll_ask(&mut drive, game);
+                            continue;
+                        }
                         // Клавиши режима катсцены (`GS_CINEMATIC`): Esc — пропуск, пробел — сообщение.
                         if imp == "IM_CINEMATIC_SKIP" || imp == "IM_CINEMATIC_SKIP_MSG" {
                             drive.skip_cinematic(imp == "IM_CINEMATIC_SKIP_MSG");
@@ -403,7 +409,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                             continue;
                         }
                         if imp == "IM_CAR_HORN" {
-                            drive.horn(level);
+                            drive.horn(&level);
                         }
                         if imp == "IM_CAR_SWITCHCAMERA" {
                             drive.switch_camera(game);
@@ -416,7 +422,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         }
                     }
                     if let Some(quick) = hud.take_leave_town() {
-                        drive.leave_town(level, quick);
+                        drive.leave_town(&level, quick);
                     }
                     for (_, code) in args.lua_at.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: lua {code}");
@@ -430,19 +436,35 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     if let Some(sc) = drive.script.as_ref() {
                         sc.pump_journal();
                     }
+                    // Окно сообщения триггера: показать или отдать ответ.
+                    hud.poll_ask(&mut drive, game);
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
                     // Окно снаряжения и город ставят игру на паузу; катсцена идёт и в городе
-                    // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит.
-                    let paused = hud.inventory_open() && drive.in_town.is_none();
+                    // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит. Окно
+                    // сообщения триггера держит всё (`DoModal` с паузой).
+                    let modal = drive.modal();
+                    let paused = (hud.inventory_open() && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
-                    if !hud.inventory_open() {
-                        drive.step(if i < 60 { physics::Input::default() } else { input }, game, level);
+                    if !hud.inventory_open() && !modal {
+                        drive.step(if i < 60 { physics::Input::default() } else { input }, game, &level);
                     }
-                    drive.cinematic_frame(physics::STEP, true);
+                    drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
                     let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
-                    drive.sync(game, level, &mut renderer);
+                    drive.sync(game, &level, &mut renderer);
+                    // Экран отемнел перед другой картой — переезд (`/nextmap`): новая карта, её рендер,
+                    // бой и интерфейс, игрок со всем, что при нём.
+                    // Затемнение идёт по настоящему времени и под окном сообщения, а переезд — когда оно закрыто.
+                    if drive.passage_frame(physics::STEP) && !drive.modal() {
+                        print_player_state(&drive, &level, "до переезда");
+                        if let Some(carry) = drive.take_carry(&level) {
+                            let (l, d) = next_map(game, &mut renderer, carry, args.fog)?;
+                            (level, drive) = (l, d);
+                            hud = ui::hud::Hud::new(game, &level.name);
+                            println!("t={now:.1} с: карта {}", level.name);
+                        }
+                    }
                     step_time += (t1 - t0).as_secs_f64();
                     lap_time += (t1 - t0).as_secs_f64();
                     lap_steps += 1;
@@ -487,6 +509,7 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                     drive.water_damage
                 );
                 print_scripts(&drive);
+                print_player_state(&drive, &level, "итог");
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
                 }
@@ -513,25 +536,25 @@ fn shot(args: &Args, game: &Game, level: &Level, path: &std::path::Path) -> Resu
                         println!("  чужая машина {i} ({state}): здоровье {:.0}, прочность {:.1} из {:.1}, место {:.1} {:.1} {:.1}", unit.health, now, max, at.x, at.y, at.z);
                     }
                 }
-                drive.sync(game, level, &mut renderer);
+                drive.sync(game, &level, &mut renderer);
                 if args.cam.is_none() {
-                    let (pos, target) = drive.chase(0.0, level);
+                    let (pos, target) = drive.chase(0.0, &level);
                     camera.pos = pos;
                     camera.look_at(target);
                     (camera.up, camera.zoom) = (drive.camera_up, drive.camera_zoom);
                 }
                 // Интерфейс езды поверх кадра.
-                hud.update(&drive, game, level);
+                hud.update(&drive, game, &level);
                 print_journal(&drive, &hud);
                 renderer.ui.sprites = hud.sprites();
             }
             None => {
                 println!("на карте нет машины игрока");
-                show_standing(game, level, &mut renderer, false);
+                show_standing(game, &level, &mut renderer, false);
             }
         }
     } else {
-        show_standing(game, level, &mut renderer, true);
+        show_standing(game, &level, &mut renderer, true);
     }
     renderer.render(&target.create_view(&Default::default()), &camera);
     // EXM_PROFILE: сколько стоит кадр отрисовки — подготовка на процессоре и кадр целиком с
@@ -593,6 +616,8 @@ struct State {
     free: bool,
     /// Непрожитое физикой время кадра.
     pending: f32,
+    /// Экран отемнел перед другой картой: следующий кадр — заставка и переезд.
+    loading: Option<drive::Carry>,
 }
 
 struct App {
@@ -663,7 +688,7 @@ impl App {
         }
         let free = drive.is_none() || self.args.cam.is_some();
         let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
-        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0 })
+        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, loading: None })
     }
 
     /// Нажатый импульс интерфейса. `IM_UI_INVENTORY` у ящиков сначала поднимает груз в кузов
@@ -691,9 +716,9 @@ impl App {
         }
     }
 
-    /// Окно снаряжения открыто.
+    /// Окно снаряжения или окно сообщения открыто (мышь — им).
     fn inventory_open(&self) -> bool {
-        self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.inventory_open())
+        self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.inventory_open() || h.msgbox_open())
     }
 
     /// Идёт разговор с человеком.
@@ -737,6 +762,16 @@ impl App {
     fn update(&mut self, dt: f32) {
         let Some(state) = &mut self.state else { return };
         if let Some(drive) = &mut state.drive {
+            // Окно сообщения триггера (`DoModal`): игра стоит, мышь — системе, нажатое сбрасывается.
+            if let Some(hud) = state.hud.as_mut() {
+                let had = hud.msgbox_open();
+                hud.poll_ask(drive, &self.game);
+                if !had && hud.msgbox_open() {
+                    self.keys.clear();
+                    self.fire = false;
+                    self.release = true;
+                }
+            }
             // Физика идёт своим ровным шагом, сколько бы ни длился кадр. Педали и руль — по
             // импульсам раскладки, как `View32`: газ важнее тормоза, влево важнее вправо.
             let imp = |name: &str| self.bindings.held(name, &self.keys);
@@ -757,19 +792,24 @@ impl App {
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
-            // Окно снаряжения ставит игру на паузу.
-            let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open());
+            // Окно снаряжения ставит игру на паузу, окно сообщения триггера — тоже, и катсцену с ней.
+            let waits = drive.modal();
+            let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open()) || waits;
             if modal {
                 state.pending = 0.0;
             }
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
-            drive.cinematic_frame(if modal && drive.in_town.is_none() { 0.0 } else { dt }, false);
+            drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt }, false);
             while state.pending >= physics::STEP {
                 drive.step(input, &self.game, &self.level);
                 state.pending -= physics::STEP;
             }
-            drive.cinematic_frame(dt, true);
+            drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
             drive.sync(&self.game, &self.level, &mut state.renderer);
+            // Экран темнеет перед другой картой (по настоящему времени); стемнел — переезд следующим кадром.
+            if drive.passage_frame(dt) && !drive.modal() {
+                state.loading = drive.take_carry(&self.level);
+            }
             // Въехал в город — панель города; панель велела выехать — выезд.
             if let Some(hud) = state.hud.as_mut() {
                 if std::mem::take(&mut drive.town_entered) {
@@ -978,6 +1018,29 @@ impl App {
                 }
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
+                // Переезд (`/nextmap`): кадр заставки новой карты (`SplashWnd`), пока она грузится.
+                if let Some(carry) = state.loading.take() {
+                    if let Ok(frame) = state.surface.get_current_texture() {
+                        if let Some(splash) = ui::splash::Splash::new(&self.game, &carry.passage.map) {
+                            let view = frame.texture.create_view(&Default::default());
+                            state.renderer.ui.sprites = splash.sprites();
+                            state.renderer.render(&view, &state.camera);
+                        }
+                        frame.present();
+                    }
+                    match next_map(&self.game, &mut state.renderer, carry, self.args.fog) {
+                        Ok((level, drive)) => {
+                            self.level = level;
+                            state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
+                            state.drive = Some(drive);
+                        }
+                        Err(e) => eprintln!("переезд: {e:#}"),
+                    }
+                    self.keys.clear();
+                    self.last = Instant::now();
+                    state.window.request_redraw();
+                    return;
+                }
                 match state.surface.get_current_texture() {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
@@ -1060,6 +1123,74 @@ fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
 }
 
 /// Итог скриптов после прогона: что сработало, ошибки, чего не хватило.
+/// Переезд (`/nextmap` после затемнения, `LoadMap` связанной карты): заставка карты, новая карта, её
+/// рендер на том же устройстве и бой, в который `carry` приносит скрипты и игрока.
+fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32, f32)) -> Result<(Level, Drive)> {
+    let started = Instant::now();
+    let name = carry.passage.map.clone();
+    if let Some(s) = ui::splash::image(game, &name) {
+        println!("заставка: {s}");
+    }
+    let mut level = Level::load(game, &name).with_context(|| format!("карта {name}"))?;
+    // В сцене карты нет игрока (`r3m1`): его заводит сцена (`CreateNewObject("player")`), а машина —
+    // та, что приехала.
+    if level.player.is_none() {
+        if let Some(p) = carry.passed.as_ref() {
+            let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
+            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone() });
+        }
+    }
+    *renderer = renderer.for_level(game, &level, fog)?;
+    let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
+    drive.start_scripts_with(game, &level, Some(carry));
+    // Машина игрока — сразу та, что приехала (до первого шага: по ней считаются сила для поручений
+    // городов и вид машины в интерфейсе).
+    drive.sync(game, &level, renderer);
+    println!("карта {name} загружена за {:.2} с", started.elapsed().as_secs_f32());
+    Ok((level, drive))
+}
+
+/// Состояние игрока для проверки переезда: карта, место и курс, деньги, машина, груз, квестовые
+/// предметы, взятые квесты, игровое время.
+fn print_player_state(drive: &Drive, level: &Level, what: &str) {
+    let place = drive.physics.car_transform(&drive.player.car);
+    let (p, f) = (place.w_axis, place.z_axis);
+    println!("{what}: карта {}, место {:.1} {:.1} {:.1}, курс {:.0}", level.name, p.x, p.y, p.z, f.x.atan2(f.z).to_degrees().rem_euclid(360.0));
+    let Some(script) = drive.script.as_ref() else { return };
+    let sh = script.shared.borrow();
+    let w = &sh.world;
+    let player = w.player.and_then(|p| w.get(p));
+    let vehicle = w.player_vehicle();
+    println!(
+        "  деньги {}, машина {} (номер {}), здоровье {:.0} из {:.0}, топливо {:.1}",
+        player.map_or(0, |p| p.money),
+        vehicle.and_then(|v| w.get(v)).map_or("—", |e| e.prototype.as_str()),
+        vehicle.unwrap_or(-1),
+        drive.player.health,
+        drive.player.max_health,
+        drive.player.car.fuel
+    );
+    let parts = vehicle.map(|v| w.parts_of(v)).unwrap_or_default();
+    let mut slots: Vec<String> = parts.iter().filter_map(|(slot, &o)| Some(format!("{slot}={}", w.get(o)?.prototype))).collect();
+    slots.sort();
+    println!("  части: {}", slots.join(" "));
+    let cargo: Vec<String> = vehicle.and_then(|v| w.repos.get(&v)).map_or(Vec::new(), |r| r.items.iter().filter_map(|it| w.get(it.obj).map(|e| e.prototype.clone())).collect());
+    println!("  груз ({}): {}", cargo.len(), cargo.join(" "));
+    println!("  квестовые предметы: {}", w.quest_items.join(" "));
+    let [h, m, d, mo, y] = w.time.list();
+    println!("  игровое время {h:02}:{m:02} {d}.{mo}.{y}");
+    drop(sh);
+    let q = &script.quests;
+    let n = q.quests.list.len() as i32;
+    let name = |i: i32| q.quests.list.get(i as usize).map_or(String::new(), |x| x.name.clone());
+    let taken: Vec<String> = (0..n).filter(|&i| q.state(i).is_some_and(|s| s.taken && s.status == quests::Status::NotComplete)).map(name).collect();
+    let failed: Vec<String> = (0..n).filter(|&i| q.state(i).is_some_and(|s| s.status == quests::Status::Failed)).map(name).collect();
+    println!("  взятые квесты ({}): {}", taken.len(), taken.join(" "));
+    if !failed.is_empty() {
+        println!("  проваленные квесты ({}): {}", failed.len(), failed.join(" "));
+    }
+}
+
 fn print_scripts(drive: &Drive) {
     let Some(script) = &drive.script else { return };
     let sh = script.shared.borrow();

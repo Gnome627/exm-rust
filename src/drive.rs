@@ -1229,6 +1229,22 @@ pub struct Drive {
     /// Текущая дистанция и та, к которой она идёт.
     rho: f32,
     desired: f32,
+    /// Пока экран темнеет перед другой картой, машина игрока неуязвима (`setGodMode` в
+    /// `ObjContainer::PassToMap`); сколько секунд он темнеет (`fadingTimeBeforeNextMap`).
+    god: bool,
+    fade_before_map: f32,
+}
+
+/// Вопрос новой игры об интерактивной помощи (`tr_Tutotial_Start` на `r1m1`).
+const TUTORIAL_QUESTION: i32 = 90000;
+
+/// Переезд в новый бой (`PassageData` и всё, что сервер при связанной карте не перечитывает): скрипты
+/// (Lua, квесты, журнал, отношения, посещённые карты), объекты игрока, куда и с каким курсом его
+/// поставить.
+pub struct Carry {
+    pub script: Script,
+    pub passed: Option<world::Passed>,
+    pub passage: crate::script::Passage,
 }
 
 impl Drive {
@@ -1421,6 +1437,8 @@ impl Drive {
             orbit_pitch: -12.0,
             rho: distance,
             desired: distance,
+            god: false,
+            fade_before_map: game.config_f32("fadingTimeBeforeNextMap", 2.0),
         })
     }
 
@@ -1498,8 +1516,9 @@ impl Drive {
     /// «бьёт всех» (`friends`); по игроку снаряды и волны бьют с коэффициентом сложности, таран
     /// игрока по чужим — со своим.
     fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool) -> f32 {
-        // На пути въезда машина игрока неуязвима (`setGodMode(true)` в `SendVehicleIn`).
-        if victim == Who::Player && self.town_ride.as_ref().is_some_and(|r| r.entering) {
+        // На пути въезда машина игрока неуязвима (`setGodMode(true)` в `SendVehicleIn`), и пока
+        // экран темнеет перед другой картой.
+        if victim == Who::Player && (self.god || self.town_ride.as_ref().is_some_and(|r| r.entering)) {
             return 0.0;
         }
         if let (false, Some(a)) = (friends, attacker) {
@@ -2528,10 +2547,41 @@ impl Drive {
     /// Подключить скрипты: реестр объектов сцены, `core.lua` и `server.lua`, триггеры карты.
     /// Машины мира связываются с объектами реестра по именам из сцены.
     pub fn start_scripts(&mut self, game: &Game, level: &Level) {
+        self.start_scripts_with(game, level, None);
+    }
+
+    /// Скрипты и реестр карты. `carry` — переезд с другой карты (`LoadLevel` с `bContinuousMap`):
+    /// Lua, квесты и журнал те же, реестр — посещённый мир этой карты (`LoadVisitedMap`) или новый с
+    /// номерами после выданных, в него встают переехавшие объекты игрока (`PutPassedObjectsToObjContainer`),
+    /// а машина игрока — в локацию прибытия (`SetPositionToPlayerVehicle`).
+    pub fn start_scripts_with(&mut self, game: &Game, level: &Level, carry: Option<Carry>) {
         let map_dir = game.root.join("data/maps").join(&level.name);
-        let mut w = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
+        let (mut carry, mut visited) = (carry, None);
+        let mut w = match carry.as_mut() {
+            None => world::World::load(game, &map_dir, &level.name, level.terrain.world_size()),
+            Some(c) => {
+                let first = c.script.next_id();
+                match c.script.take_visited(&level.name) {
+                    Some(mut v) => {
+                        let mut w = std::mem::take(&mut v.world);
+                        w.pad_ids(first);
+                        visited = Some(v);
+                        w
+                    }
+                    None => world::World::load_after(game, &map_dir, &level.name, level.terrain.world_size(), first),
+                }
+            }
+        };
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
-        w.relations = self.relations.clone();
+        match carry.as_mut().and_then(|c| c.passed.take()) {
+            // Отношения переезжают с игроком (`Relationship` при `bContiniousMap` не перечитывается).
+            Some(p) => {
+                w.put_passed(p);
+                self.relations = w.relations.clone();
+            }
+            None => w.relations = self.relations.clone(),
+        }
+        let again = visited.is_some();
         self.zones = zones::load(game, &map_dir);
         // Странники: у точки без своей локации менеджер заводит `genericLocation` радиусом 30 м
         // (`_InternalPostLoad`).
@@ -2540,6 +2590,9 @@ impl Drive {
             let mut n = 0;
             for p in m.points.iter().filter(|p| p.location.is_none()) {
                 n += 1;
+                if w.find(&format!("{}_Location_{n}", m.name)).is_some() {
+                    continue;
+                }
                 let (class, kind) = w.class_of("genericLocation");
                 let mut e = world::Entity::new(format!("{}_Location_{n}", m.name), "genericLocation".into(), class, kind, -1, None);
                 e.pos = Vec3::new(p.pos.x, level.terrain.height(p.pos.x, p.pos.y), p.pos.y);
@@ -2571,7 +2624,10 @@ impl Drive {
                 })?;
                 if let Some(e) = w.get_mut(id) {
                     (e.pos, e.rot, e.radius, e.belong) = (t.pos, t.rot, t.intersection, t.belong);
-                    e.health = Some((t.max_health, t.max_health));
+                    // На посещённой карте турель такая, какой её оставили.
+                    if !again || e.health.is_none() {
+                        e.health = Some((t.max_health, t.max_health));
+                    }
                 }
                 Some(id)
             })
@@ -2597,8 +2653,26 @@ impl Drive {
         for (id, proto, pos) in scene_chests {
             self.add_chest(game, level, id, &proto, pos);
         }
+        if again {
+            for (t, id) in self.turret_ids.iter().enumerate() {
+                if let Some(e) = id.and_then(|id| w.get(id)) {
+                    self.target_health[t] = if e.alive { e.health.map_or(self.target_health[t], |h| h.0) } else { 0.0 };
+                }
+            }
+        }
         let started = std::time::Instant::now();
-        match Script::new(&game.root, w, &map_dir) {
+        let passage = carry.as_ref().map(|c| c.passage.clone());
+        let made = match carry {
+            Some(c) => {
+                let mut script = c.script;
+                let placed = visited.as_ref().map(|v| v.placed.clone()).unwrap_or_default();
+                script.enter_map(w, visited, &map_dir);
+                script.shared.borrow_mut().world.created.extend(placed);
+                Ok(script)
+            }
+            None => Script::new(&game.root, w, &map_dir),
+        };
+        match made {
             Ok(script) => {
                 let sh = script.shared.borrow();
                 println!(
@@ -2622,13 +2696,23 @@ impl Drive {
                 self.towns = {
                     let mut sh = script.shared.borrow_mut();
                     let sh = &mut *sh;
-                    crate::towns::load(game, &map_dir, &mut sh.world, &mut sh.rand)
+                    if again {
+                        crate::towns::load_saved(game, &map_dir, &sh.world)
+                    } else {
+                        crate::towns::load(game, &map_dir, &mut sh.world, &mut sh.rand)
+                    }
                 };
                 if !self.towns.is_empty() {
                     println!("городов: {}", self.towns.len());
                 }
                 self.script = Some(script);
-                self.register_player_parts();
+                if again {
+                    self.restore_scene_vehicles();
+                }
+                match passage {
+                    Some(p) => self.arrive(level, &map_dir, &p),
+                    None => self.register_player_parts(),
+                }
             }
             Err(e) => eprintln!("скрипты не загрузились: {e:#}"),
         }
@@ -3761,6 +3845,134 @@ impl Drive {
     /// Части машины игрока — объекты реестра, как `m_vehicleParts` оригинала: каждая часть в
     /// гнезде — объект своего прототипа, ребёнок машины, с прочностью части; склад машины — по её
     /// кузову. Через них части видят и меняют окна (гнёзда, сведения, мастерская).
+    /// Затемнение перед другой картой (`ObjContainer::Update`): идёт по настоящему времени кадра;
+    /// прошло `fadingTimeBeforeNextMap` (или переезд без затемнения) — `true`, пора переезжать
+    /// (`_PassToMapAfterFading`, `take_carry`).
+    pub fn passage_frame(&mut self, dt: f32) -> bool {
+        let Some(script) = self.script.as_ref() else { return false };
+        let mut sh = script.shared.borrow_mut();
+        let Some(p) = sh.passage.as_mut() else {
+            self.god = false;
+            return false;
+        };
+        self.god = !p.immediate;
+        p.fading += dt;
+        p.immediate || p.fading >= self.fade_before_map
+    }
+
+    /// Доля затемнения перед другой картой (`FadePanelBeforeNextMap`): 0…1, `None` — переезда нет.
+    pub fn passage_fade(&self) -> Option<f32> {
+        let sh = self.script.as_ref()?.shared.borrow();
+        let p = sh.passage.as_ref().filter(|p| !p.immediate)?;
+        Some((p.fading / self.fade_before_map.max(0.001)).clamp(0.0, 1.0))
+    }
+
+    /// Ждут ли скрипты ответа окна сообщения (`DoModal`: игра стоит).
+    pub fn modal(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| s.waiting())
+    }
+
+    /// Окно сообщения, о котором просит триггер (одно, забирается один раз).
+    pub fn take_ask(&mut self) -> Option<crate::script::Ask> {
+        let ask = self.script.as_ref()?.shared.borrow_mut().ask.take()?;
+        // `--skip-intro` пропускает и вопрос новой игры об интерактивной помощи (`tr_Tutotial_Start`,
+        // строка 90000): «Нет».
+        if self.skip_intro.is_some() && ask.id == TUTORIAL_QUESTION {
+            println!("проверка: окно {} — «Нет» (--skip-intro)", ask.id);
+            self.answer(2);
+            return None;
+        }
+        Some(ask)
+    }
+
+    /// Ответ окна сообщения ждущему триггеру.
+    pub fn answer(&mut self, r: i32) {
+        if let Some(s) = self.script.as_mut() {
+            s.answer(r);
+        }
+    }
+
+    /// Уехать с карты (`_PassToMapAfterFading`): неуязвимость снята, машины, которые скрипты и
+    /// поручения поставили в мир, остаются на дороге (в сохранённую карту не идут), постройки скриптов
+    /// запомнены, скрипты уводят игрока из мира. Дальше — новая карта с этим `Carry`.
+    pub fn take_carry(&mut self, level: &Level) -> Option<Carry> {
+        let passage = self.script.as_ref()?.shared.borrow_mut().passage.take()?;
+        let mut script = self.script.take()?;
+        self.god = false;
+        {
+            let mut sh = script.shared.borrow_mut();
+            let scene = 1 + level.vehicles.len();
+            for &id in self.entities.iter().skip(scene).flatten() {
+                if let Some(t) = sh.team_of(id) {
+                    sh.world.remove(t);
+                }
+                sh.world.remove(id);
+            }
+        }
+        let mut placed: Vec<i32> = self.placed_models.keys().copied().collect();
+        placed.sort_unstable();
+        let passed = script.leave_map(&passage.map, placed);
+        Some(Carry { script, passed, passage })
+    }
+
+    /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на
+    /// земле, без скорости; курс -1 — прочь от парной локации выезда, иначе — ось X, повёрнутая на
+    /// угол вокруг вертикали (`FromAxisAngle`): (cos a, 0, −sin a).
+    fn arrive(&mut self, level: &Level, map_dir: &std::path::Path, p: &crate::script::Passage) {
+        let Some(script) = self.script.as_ref() else { return };
+        let found = {
+            let sh = script.shared.borrow();
+            let w = &sh.world;
+            w.find(&p.location).filter(|&id| w.get(id).is_some_and(|e| e.kind == Kind::Location)).map(|id| {
+                let pair = w.exit_locations.get(&id).and_then(|n| w.find(n)).filter(|&c| c != id).and_then(|c| w.get(c)).map(|e| e.pos);
+                (w.get(id).unwrap().pos, pair)
+            })
+        };
+        let Some((at, pair)) = found else {
+            eprintln!("Error: invalid location name '{}' in passage data ({})", p.location, map_dir.display());
+            return;
+        };
+        let dir = if p.angle == -1 {
+            pair.map(|c| Vec3::new(at.x - c.x, 0.0, at.z - c.z)).filter(|d| d.length() > 1e-3).map(Vec3::normalize)
+        } else {
+            let a = (p.angle as f32).to_radians();
+            Some(Vec3::new(a.cos(), 0.0, -a.sin()))
+        };
+        let place = self.physics.car_transform(&self.player.car);
+        let dir = dir.unwrap_or(place.z_axis.truncate());
+        let yaw = dir.x.atan2(dir.z);
+        // `SetGamePositionOnGround`: на земле (машина сама сядет на подвеску).
+        let pos = Vec3::new(at.x, level.terrain.height(at.x, at.z) + 1.2, at.z);
+        let body = self.player.car.body();
+        self.physics.place_car(body, pos, Some(Quat::from_rotation_y(yaw)));
+        self.orbit_yaw = yaw.to_degrees();
+        self.look_from = pos;
+        self.aim = pos + dir * 300.0;
+        println!("New position is set to passed vehicle: ({:.1}, {:.1}, {:.1}), курс {:.0}", pos.x, pos.y, pos.z, yaw.to_degrees().rem_euclid(360.0));
+    }
+
+    /// Машины сцены посещённой карты — какими их оставили: погибшие и убранные исчезают, живые встают
+    /// туда, где были, со своим здоровьем.
+    fn restore_scene_vehicles(&mut self) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        for n in 1..self.entities.len() {
+            let Some(id) = self.entities[n] else { continue };
+            let Some((alive, pos, rot, health)) = shared.borrow().world.get(id).map(|e| (e.alive, e.pos, e.rot, e.health)) else { continue };
+            if !alive {
+                self.vanish(n - 1);
+                continue;
+            }
+            let Some(u) = self.others.get_mut(n - 1) else { continue };
+            if let Some((h, max)) = health {
+                (u.health, u.max_health) = (h, max.max(1.0));
+            }
+            if pos != Vec3::ZERO {
+                let body = u.car.body();
+                self.physics.place_car(body, pos, Some(rot));
+            }
+        }
+    }
+
     fn register_player_parts(&mut self) {
         let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
         let mut sh = script.shared.borrow_mut();

@@ -1204,6 +1204,12 @@ impl Renderer {
         self.queue.write_buffer(&model.instances, 0, bytemuck::cast_slice(&[transform.to_cols_array()]));
     }
 
+    /// Рендер другой карты на том же устройстве, той же цели и размере (переезд, `/nextmap`): ресурсы
+    /// прежней карты уходят вместе с прежним рендером.
+    pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
+        Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 && (width, height) != self.size {
             self.size = (width, height);

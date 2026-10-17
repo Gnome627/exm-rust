@@ -129,6 +129,31 @@ pub struct Shared {
     pub talk: Talk,
     /// Журнал: описания квестов, взятые квесты, точки маршрута, история, книги (`journal.rs`).
     pub journal: crate::journal::Journal,
+    /// Окно сообщения, которого ждёт триггер (`MsgManager:ShowMsgBox`): его покажет интерфейс.
+    pub ask: Option<Ask>,
+    /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
+    pub passage: Option<Passage>,
+}
+
+/// Просьба окна сообщения: текст строки, кнопки (`numButtons`), ставить ли игру на паузу.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    /// Номер строки (`MsgInfo`).
+    pub id: i32,
+    pub text: String,
+    pub buttons: u32,
+    pub pause: bool,
+}
+
+/// Переезд (`PassageData`): куда, в какую локацию, курс (-1 — от парной локации) и сколько секунд
+/// уже темнеет экран (`m_fadingStartTime`).
+#[derive(Clone, Debug)]
+pub struct Passage {
+    pub map: String,
+    pub location: String,
+    pub angle: i32,
+    pub immediate: bool,
+    pub fading: f32,
 }
 
 /// Флаги скрипта реплики (`ConversationWnd::m_scriptFlags`): конец разговора, начало нового,
@@ -780,6 +805,24 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     let ctor: Function = lua.globals().get("Quaternion")?;
                     ctor.call::<Value>((r.x, r.y, r.z, r.w))
                 }),
+                // `PhysicObj::SetDirection` (`SetDirectionToObject`): носом по направлению, без крена —
+                // поворот вокруг вертикали на `atan2(x, z)`, затем вокруг X на `−asin(y)`.
+                "SetDirection" => f!(move |lua, (_, d): (Value, Value)| {
+                    let Value::Table(t) = d else { return Ok(()) };
+                    let get = |k: &str, i: i64| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).unwrap_or(0.0);
+                    let dir = Vec3::new(get("x", 1), get("y", 2), get("z", 3));
+                    if !dir.is_finite() || dir.length() < 1e-6 {
+                        return Ok(());
+                    }
+                    let r = Quat::from_rotation_y(dir.x.atan2(dir.z)) * Quat::from_rotation_x(-dir.y.clamp(-1.0, 1.0).asin());
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    if let Some(e) = sh.world.get_mut(id) {
+                        e.rot = r;
+                    }
+                    sh.world.commands.push(Command::SetRotation(id, r));
+                    Ok(())
+                }),
                 "SetRotation" => f!(move |lua, (_, q): (Value, Value)| {
                     if let Value::Table(t) = q {
                         let get = |k: &str, i: i64| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).unwrap_or(0.0);
@@ -1157,6 +1200,16 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             Ok(())
         }),
         (Handle::Global(g), _) if g == "Cinematic" => cinematic_method(lua, key),
+        // Окно сообщения скрипта (`MsgManager::ShowMsgBox` → `RunMsgBoxDlg`): в оригинале оно модальное
+        // и держит вызов (`DoModal`), пока игрок не ответит. Здесь триггер исполняется сопрограммой:
+        // просьба уходит интерфейсу (`Shared::ask`), сопрограмма уступает, а ответ (номер кнопки)
+        // возвращает её к жизни (`Script::answer`). Сообщения без строки — -1, как в оригинале; вне
+        // сопрограммы ждать нельзя — «Отмена» (3).
+        (Handle::Global(g), "ShowMsgBox") if g == "MsgManager" => {
+            lua.load("return function(self, id, pause) local co = coroutine.running() local r = __AskMsgBox(id, pause, co ~= nil) if r then return r end return coroutine.yield('msgbox') end")
+                .set_name("ShowMsgBox")
+                .eval()
+        }
         // Панель катсцены (`CinemaPanel::AddMessage`, `ClearMessages`).
         (Handle::Global(g), "AddMessage") if g == "g_CinemaPanel" => f!(move |lua, (_, id, delay): (Value, Value, Value)| {
             shared(lua).borrow_mut().cine.panel.add(num(&id) as i32, num(&delay));
@@ -1554,6 +1607,12 @@ end
 VectorMeta.__unm = function(a) return CVector(-a.x, -a.y, -a.z) end
 VectorMeta.__tostring = function(a) return "(" .. a.x .. ", " .. a.y .. ", " .. a.z .. ")" end
 function VectorMeta:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
+-- `CVector::normalize`: в длину 1 на месте, вектор же и возвращается (`RotationPlayerByPoints`).
+function VectorMeta:normalize()
+    local l = self:length()
+    if l > 0 then self.x, self.y, self.z = self.x / l, self.y / l, self.z / l end
+    return self
+end
 function Quaternion(x, y, z, w)
     if type(x) == "table" then x, y, z, w = x.x or x[1], x.y or x[2], x.z or x[3], x.w or x[4] end
     return { x = x or 0, y = y or 0, z = z or 0, w = w or 1 }
@@ -1571,6 +1630,23 @@ pub struct Script {
     /// Квесты и их состояния (`g_QuestStateManager`): отдельно от `Shared`, потому что их
     /// обработчики исполняют Lua посреди пересчёта.
     pub quests: Rc<crate::quests::QuestStates>,
+    /// Триггер, который ждёт ответа окна сообщения (сопрограмма), и триггеры этого шага после него.
+    waiting: Option<(mlua::Thread, usize, String, Vec<(usize, String, i32)>)>,
+    /// Покинутые карты этой игры (`SaveVisitedMap` во временную папку): мир и триггеры без игрока,
+    /// по имени карты. На такую карту игрок возвращается в то, что на ней оставил.
+    visited: HashMap<String, Visited>,
+}
+
+/// Покинутая карта: реестр (без переехавших объектов), триггеры, ИИ команд и бой.
+pub struct Visited {
+    pub world: World,
+    triggers: Vec<Trigger>,
+    ais: HashMap<i32, Ai>,
+    teams: HashMap<i32, TeamState>,
+    roles: HashMap<i32, combat::Role>,
+    fighters: HashMap<i32, combat::Fighter>,
+    /// Что бой ставил в мир по просьбам скриптов (постройки, машины): поставит снова.
+    pub placed: Vec<i32>,
 }
 
 /// Квестам — Lua для обработчиков и игровое время.
@@ -1675,6 +1751,8 @@ impl Script {
             journal: crate::journal::Journal::new(crate::journal::QuestInfos::load(&root.join(
                 crate::game::read_config(root).get("pathtoquestinfo").map(String::as_str).unwrap_or("data/if/diz/QuestInfoGlobal.xml").replace('\\', "/"),
             ))),
+            ask: None,
+            passage: None,
         }));
         lua.set_app_data(shared.clone());
         {
@@ -1689,7 +1767,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, visited: HashMap::new() };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -1706,22 +1784,126 @@ impl Script {
             let taken = (0..n).filter(|&i| q.state(i).is_some_and(|s| s.taken)).count();
             println!("квесты: {n}, дают {given}, взято {taken}");
         }
-        // Триггеры карты и катсцен (`Server::Load`: `LoadTriggersFromXML` дважды), затем игрок
-        // для скриптов (`InitPlayer` из `server.lua` заводит `g_Player`).
-        script.load_triggers(&map_dir.join("triggers.xml"));
-        script.load_triggers(&map_dir.join("cinematriggers.xml"));
-        if let Ok(init) = script.lua.globals().get::<mlua::Function>("InitPlayer") {
+        script.load_map_scripts(map_dir, false);
+        Ok(script)
+    }
+
+    /// Скрипты карты (`Server::Load`, после сцены): триггеры карты и катсцен (`LoadTriggersFromXML`
+    /// дважды), игрок для скриптов (`InitPlayer` из `server.lua` заводит `g_Player`), ИИ команд.
+    /// У посещённой карты триггеры уже есть (сохранены с ней) — заново только их функции.
+    fn load_map_scripts(&mut self, map_dir: &Path, visited: bool) {
+        for f in ["triggers.xml", "cinematriggers.xml"] {
+            if visited {
+                self.define_trigger_functions(&map_dir.join(f));
+            } else {
+                self.load_triggers(&map_dir.join(f));
+            }
+        }
+        if let Ok(init) = self.lua.globals().get::<mlua::Function>("InitPlayer") {
             if let Err(e) = init.call::<()>(()) {
-                script.shared.borrow_mut().report.error("InitPlayer", &e);
+                self.shared.borrow_mut().report.error("InitPlayer", &e);
             }
         }
         // Команды сцены получают ИИ при загрузке (`Team::_InternalPostLoad` → `AIInit`): стоят в
-        // «Defend», пока не заметят врага.
-        let teams: Vec<i32> = script.shared.borrow().world.entities.iter().filter(|e| e.alive && is_team(&e.class)).map(|e| e.id).collect();
+        // «Defend», пока не заметят врага. У посещённой — ИИ, что был.
+        let teams: Vec<i32> = {
+            let sh = self.shared.borrow();
+            sh.world.entities.iter().filter(|e| e.alive && is_team(&e.class) && !sh.ais.contains_key(&e.id)).map(|e| e.id).collect()
+        };
         for id in teams {
-            attach_ai(&script.lua, id);
+            attach_ai(&self.lua, id);
         }
-        Ok(script)
+    }
+
+    /// Игрок уезжает (`ObjContainer::_PassToMapAfterFading` и `CleanLevel` перед связанной картой):
+    /// идущие поручения забыты (`DynamicQuest::PassToAnotherMap`), квесты не с картой назначения
+    /// проваливаются (`QuestStateManager::OnPlayerPassToMap`), игрок с машиной и грузом выходит из
+    /// мира, а мир карты остаётся среди посещённых. `placed` — что бой ставил в мир по просьбам скриптов.
+    pub fn leave_map(&mut self, target: &str, placed: Vec<i32>) -> Option<crate::world::Passed> {
+        crate::dynquests::pass_to_another_map(&mut self.shared.borrow_mut());
+        self.quests.on_pass_to_map(&LuaEnv(&self.lua), target);
+        self.pump_journal();
+        let mut sh = self.shared.borrow_mut();
+        let passed = sh.world.take_passed();
+        let name = sh.world.level_name.clone();
+        let visited = Visited {
+            world: std::mem::take(&mut sh.world),
+            triggers: std::mem::take(&mut sh.triggers),
+            ais: std::mem::take(&mut sh.ais),
+            teams: std::mem::take(&mut sh.teams),
+            roles: std::mem::take(&mut sh.roles),
+            fighters: std::mem::take(&mut sh.fighters),
+            placed,
+        };
+        self.visited.insert(name, visited);
+        passed
+    }
+
+    /// Покинутая раньше карта (`LoadVisitedMap`), если игрок на ней был.
+    pub fn take_visited(&mut self, map: &str) -> Option<Visited> {
+        self.visited.remove(map)
+    }
+
+    /// Сколько номеров объектов уже выдано (`m_lastId`): мир новой карты начнёт свои с него.
+    pub fn next_id(&self) -> usize {
+        let sh = self.shared.borrow();
+        self.visited.values().map(|v| v.world.entities.len()).chain([sh.world.entities.len()]).max().unwrap_or(0)
+    }
+
+    /// Новая карта в том же запуске (`LoadMap` с `isContinuousMap`): реестр и всё, что живёт с картой
+    /// (триггеры, катсцена, ИИ, бой, карта проходимости), — новые, а Lua, состояния квестов (их
+    /// `LoadFromXmlFile` грузит один раз), журнал, отношения и случайности остаются. `visited` —
+    /// карта, на которой игрок уже был: её мир и триггеры, какими он их оставил.
+    pub fn enter_map(&mut self, world: World, visited: Option<Visited>, map_dir: &Path) {
+        let again = visited.is_some();
+        {
+            let mut sh = self.shared.borrow_mut();
+            let sh = &mut *sh;
+            sh.world = world;
+            if let Some(v) = visited {
+                (sh.triggers, sh.ais, sh.teams, sh.roles, sh.fighters) = (v.triggers, v.ais, v.teams, v.roles, v.fighters);
+            } else {
+                sh.triggers.clear();
+                sh.ais.clear();
+                sh.teams.clear();
+                sh.roles.clear();
+                sh.fighters.clear();
+            }
+            // `GE_GAME_START` получает каждая загрузка карты.
+            sh.world.started = false;
+            sh.cine = new_cinematic(&self.root, map_dir);
+            sh.cine_events.clear();
+            (sh.camera_behind, sh.camera_to) = (false, None);
+            sh.notices.clear();
+            sh.reached.clear();
+            sh.enemy_destroyed.clear();
+            sh.caravan_hits.clear();
+            sh.forced_fire.clear();
+            sh.weather.clear();
+            sh.messages.clear();
+            sh.talk = Talk::default();
+            (sh.ask, sh.passage) = (None, None);
+            let (size, cell) = (sh.world.level_size, sh.world.pass_cell);
+            sh.passmap = crate::squad::PassMap::load(&map_dir.join("passmap.raw"), size, cell);
+        }
+        self.waiting = None;
+        self.load_map_scripts(map_dir, again);
+        let sh = self.shared.borrow();
+        println!("карта {}: триггеров {}, объектов {}{}", sh.world.level_name, sh.triggers.len(), sh.world.entities.iter().filter(|e| e.alive).count(), if again { " (посещённая)" } else { "" });
+    }
+
+    /// Функции триггеров из файла, без самих триггеров (у посещённой карты они сохранены).
+    fn define_trigger_functions(&mut self, file: &Path) {
+        let Ok(doc) = xml::load(file) else { return };
+        for t in doc.children_named("trigger") {
+            let (Some(name), Some(body)) = (t.attr("Name"), t.child("script")) else { continue };
+            let mut code = format!("function trigger{name}( trigger )\n").into_bytes();
+            code.extend_from_slice(&encoding_rs::WINDOWS_1251.encode(&body.text).0);
+            code.extend_from_slice(b"\nend");
+            if let Err(e) = self.lua.load(&compat50(&code)[..]).set_name(format!("trigger {name}")).exec() {
+                self.shared.borrow_mut().report.error(&format!("триггер {name}"), &e);
+            }
+        }
     }
 
     /// Функции движка, которыми пользуются скрипты.
@@ -1767,6 +1949,56 @@ impl Script {
                     return object(lua, npc);
                 }
                 lua.create_userdata(Handle::Global(name)).map(Value::UserData)
+            })?,
+        )?;
+        // Просьба окна сообщения (см. `MsgManager:ShowMsgBox`): `nil` — окно ждёт ответа, число — ответ сразу.
+        g.set(
+            "__AskMsgBox",
+            lua.create_function(|lua, (id, pause, waits): (Value, Value, bool)| {
+                let id = match &id {
+                    Value::String(s) => text(&s.as_bytes()).trim().parse::<i32>().unwrap_or(-1),
+                    other => num(other) as i32,
+                };
+                let sh = shared(lua);
+                let mut sh = sh.borrow_mut();
+                let Some(msg) = sh.cine.panel.msgs.get(&id).cloned() else {
+                    println!("MsgManager::ShowMsgBox error - MsgInfo for msg with id {id} not found");
+                    return Ok(Some(-1));
+                };
+                if !waits {
+                    *sh.report.missing.entry("ShowMsgBox вне триггера".into()).or_default() += 1;
+                    return Ok(Some(3));
+                }
+                // Пауза, если не сказано `false` (`SpawnMessageBox` и `false` превращает в паузу).
+                let pause = !matches!(pause, Value::Boolean(false));
+                println!("окно сообщения {id}: {}", msg.text);
+                sh.ask = Some(Ask { id, text: msg.text, buttons: msg.buttons, pause });
+                Ok(None)
+            })?,
+        )?;
+        // Переезд на другую карту (`n_PassToMap` → `ObjContainer::PassToMap`): карта, локация на ней,
+        // курс (-1 — от парной локации выезда), без затемнения. Машина игрока неуязвима, пока экран
+        // темнеет (`fadingTimeBeforeNextMap`); дальше переезд доводит бой (`Drive::passage_frame`).
+        g.set(
+            "PassToMap",
+            lua.create_function(|lua, args: Variadic<Value>| {
+                let (Some(Value::String(map)), Some(Value::String(loc))) = (args.first(), args.get(1)) else { return Ok(()) };
+                let angle = match args.get(2) {
+                    Some(Value::Integer(i)) => *i as i32,
+                    Some(Value::Number(f)) => *f as i32,
+                    _ => -1,
+                };
+                let immediate = match args.get(3) {
+                    Some(Value::Boolean(b)) => *b,
+                    Some(Value::Integer(i)) => *i != 0,
+                    Some(Value::Number(f)) => *f as i32 != 0,
+                    _ => false,
+                };
+                let (map, location) = (text(&map.as_bytes()), text(&loc.as_bytes()));
+                println!("Passing to map '{map}', location '{location}', angle = {angle}, immediate = {}", immediate as i32);
+                // Переезд, уже начатый, затирается (как в оригинале).
+                shared(lua).borrow_mut().passage = Some(Passage { map, location, angle, immediate, fading: 0.0 });
+                Ok(())
             })?,
         )?;
         // Всплывающие сообщения (`GetFadingMsgParams`): первый параметр — текст или `id` строки,
@@ -1989,12 +2221,17 @@ impl Script {
     /// Шаг скриптов: время, события, срабатывание триггеров (`Trigger::OnEvent`, `Update`).
     /// `deaths` — имена объектов, погибших на этом шаге.
     pub fn update(&mut self, dt: f32, deaths: &[String], inside: &mut HashSet<(i32, i32)>) {
+        // Окно сообщения триггера держит игру (`DoModal` с паузой), пока игрок не ответит.
+        if self.waiting.is_some() {
+            return;
+        }
         // Сроки взятых квестов (`QuestStateManager::Update` из `ObjContainer::Update`).
         self.quests.update(&LuaEnv(&self.lua));
         let mut due = Vec::new();
         {
             let mut sh = self.shared.borrow_mut();
-            let first = sh.world.clock == 0.0;
+            let first = !sh.world.started;
+            sh.world.started = true;
             sh.world.clock += dt as f64;
             let clock = sh.world.clock;
             // События катсцены (`PostPlayerEvent`) — триггерам и бою.
@@ -2132,19 +2369,61 @@ impl Script {
                 }
             }
         }
-        for (i, name, entity) in due {
+        self.run_triggers(due);
+    }
+
+    /// Вызвать функции сработавших триггеров по порядку. Каждая идёт сопрограммой: уступила (ждёт
+    /// окна сообщения) — остальные ждут вместе с ней (`Script::answer`).
+    fn run_triggers(&mut self, mut due: Vec<(usize, String, i32)>) {
+        due.reverse();
+        while let Some((i, name, entity)) = due.pop() {
             *self.shared.borrow_mut().report.fired.entry(name.clone()).or_default() += 1;
             let result = self.lua.globals().get::<Function>(format!("trigger{name}")).and_then(|f| {
                 let this = self.lua.create_userdata(Handle::Entity(entity))?;
-                f.call::<()>(this)
+                let thread = self.lua.create_thread(f)?;
+                thread.resume::<()>(this)?;
+                Ok(thread)
             });
-            if let Err(e) = result {
-                let mut sh = self.shared.borrow_mut();
-                sh.report.error(&format!("триггер {name}"), &e);
-                // Ошибка выключает скрипт триггера навсегда (`m_bScriptPresent = false`).
-                sh.triggers[i].has_script = false;
+            match result {
+                Ok(thread) if thread.status() == mlua::ThreadStatus::Resumable => {
+                    due.reverse();
+                    self.waiting = Some((thread, i, name, due));
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => self.trigger_failed(i, &name, &e),
             }
         }
+    }
+
+    fn trigger_failed(&mut self, i: usize, name: &str, e: &mlua::Error) {
+        let mut sh = self.shared.borrow_mut();
+        sh.report.error(&format!("триггер {name}"), e);
+        // Ошибка выключает скрипт триггера навсегда (`m_bScriptPresent = false`).
+        if let Some(t) = sh.triggers.get_mut(i) {
+            t.has_script = false;
+        }
+    }
+
+    /// Ждёт ли триггер ответа окна сообщения (игра стоит).
+    pub fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Ответ окна сообщения (номер кнопки: 1 — «Да»/«ОК», 2 — «Нет», 3 — «Отмена»): ждавший
+    /// триггер продолжается, за ним — остальные триггеры того шага.
+    pub fn answer(&mut self, r: i32) {
+        let Some((thread, i, name, rest)) = self.waiting.take() else { return };
+        println!("окно сообщения: ответ {r}");
+        match thread.resume::<()>(r) {
+            Ok(()) if thread.status() == mlua::ThreadStatus::Resumable => {
+                self.waiting = Some((thread, i, name, rest));
+                return;
+            }
+            Ok(()) => {}
+            Err(e) => self.trigger_failed(i, &name, &e),
+        }
+        self.run_triggers(rest);
     }
 
     /// Глобальная таблица (для проверок из движка).
@@ -2187,4 +2466,103 @@ fn run_file(lua: &Lua, root: &Path, path: &str) {
 /// Первое значение атрибута `name` в дереве XML.
 fn find_attr(e: &xml::Element, name: &str) -> Option<String> {
     e.attr(name).map(str::to_string).or_else(|| e.children.iter().find_map(|c| find_attr(c, name)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::Game;
+
+    fn r1m1() -> (Game, Script) {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let dir = game.root.join("data/maps/r1m1");
+        let world = World::load(&game, &dir, "r1m1", 4096.0);
+        let script = Script::new(&game.root, world, &dir).expect("скрипты");
+        (game, script)
+    }
+
+    fn quest(script: &Script, name: &str) -> crate::quests::State {
+        let id = script.quests.quests.list.iter().position(|q| q.name == name).expect(name);
+        script.quests.state(id as i32).unwrap_or_default()
+    }
+
+    /// Окно сообщения в триггере (`SpawnMessageBox` → `MsgManager:ShowMsgBox`): сопрограмма уступает,
+    /// интерфейс получает строку 8801 с двумя кнопками, ответ продолжает триггер с номером кнопки.
+    #[test]
+    fn msgbox_waits_in_trigger() {
+        let (_game, mut script) = r1m1();
+        script.exec("function triggerTestAsk(trigger) __answered = SpawnMessageBox(\"8801\") end");
+        script.run_triggers(vec![(usize::MAX, "TestAsk".into(), -1)]);
+        assert!(script.waiting(), "триггер ждёт ответа");
+        let ask = script.shared.borrow_mut().ask.take().expect("просьба окна");
+        assert_eq!(ask.buttons, 2);
+        assert_eq!(ask.text, "Вы желаете покинуть эту область?");
+        script.answer(1);
+        assert!(!script.waiting());
+        assert_eq!(script.lua.globals().get::<i32>("__answered").unwrap(), 1);
+        // Вне триггера ждать нельзя — «Отмена»; строки нет — -1.
+        script.exec("__outside = SpawnMessageBox(\"8801\") __none = SpawnMessageBox(\"123456\")");
+        assert_eq!(script.lua.globals().get::<i32>("__outside").unwrap(), 3);
+        assert_eq!(script.lua.globals().get::<i32>("__none").unwrap(), -1);
+    }
+
+    /// Переезд r1m1 → r1m2 → r1m1: объекты игрока едут со своими номерами и именами, с частями,
+    /// грузом и деньгами; игрок сцены r1m2 уходит; идущее поручение города забыто; квест с картами
+    /// `r1m2` проваливается при отъезде на r1m1; r1m1 возвращается такой, какой её оставили.
+    #[test]
+    fn passage_round_trip() {
+        let (game, mut script) = r1m1();
+        let (player, car, item, dynamic) = {
+            let mut sh = script.shared.borrow_mut();
+            let sh = &mut *sh;
+            let w = &mut sh.world;
+            let (player, car) = (w.player.unwrap(), w.player_vehicle().unwrap());
+            w.get_mut(player).unwrap().money = 777;
+            w.quest_items.push("quest_potato".into());
+            let item = w.create("potato");
+            assert!(w.repo_add_object(car, item), "картошка в кузове");
+            let (town, oil) = (w.find("TheTown").unwrap(), w.find("TheOilVillage").unwrap());
+            let q = crate::dynquests::create(sh, crate::dynquests::Type::Reach, oil, town).expect("поручение");
+            crate::dynquests::take(sh, q);
+            (player, car, item, q)
+        };
+        let n1 = script.shared.borrow().world.entities.len();
+        script.exec("TakeQuest(\"BuyKollizey_Quest\")");
+        assert!(quest(&script, "BuyKollizey_Quest").taken);
+
+        let passed = script.leave_map("r1m2", Vec::new()).expect("игрок уезжает");
+        assert!(passed.entities.iter().any(|e| e.id == item), "груз едет с машиной");
+        assert_eq!(quest(&script, "BuyKollizey_Quest").status, crate::quests::Status::NotComplete);
+        let dir2 = game.root.join("data/maps/r1m2");
+        let first = script.next_id();
+        assert!(first >= n1);
+        let mut w2 = World::load_after(&game, &dir2, "r1m2", 6144.0, first);
+        assert!(w2.entities.iter().filter(|e| e.alive).all(|e| e.id as usize >= first), "номера новой карты — после выданных");
+        let scene_player = w2.player.expect("игрок сцены r1m2");
+        w2.put_passed(passed);
+        assert_eq!((w2.player, w2.player_vehicle()), (Some(player), Some(car)));
+        assert!(!w2.get(scene_player).unwrap().alive, "игрок сцены убран");
+        assert_eq!(w2.get(player).unwrap().money, 777);
+        assert_eq!(w2.find("Player1"), Some(player));
+        assert!(w2.repos[&car].items.iter().any(|it| it.obj == item));
+        assert_eq!(w2.quest_items, ["quest_potato"]);
+        script.enter_map(w2, None, &dir2);
+        assert!(script.shared.borrow().world.started == false && !script.shared.borrow().triggers.is_empty());
+
+        let passed = script.leave_map("r1m1", Vec::new()).expect("обратно");
+        assert_eq!(quest(&script, "BuyKollizey_Quest").status, crate::quests::Status::Failed);
+        let mut v = script.take_visited("r1m1").expect("r1m1 посещена");
+        assert!(v.world.dynamic.get(dynamic).is_none(), "поручение забыто");
+        assert!(v.world.player.is_none() && !v.world.get(car).unwrap().alive, "в сохранённой карте игрока нет");
+        let mut w1 = std::mem::take(&mut v.world);
+        w1.pad_ids(script.next_id());
+        w1.put_passed(passed);
+        assert_eq!(w1.player_vehicle(), Some(car));
+        assert!(w1.find("TheTown").is_some());
+        let dir1 = game.root.join("data/maps/r1m1");
+        script.enter_map(w1, Some(v), &dir1);
+        let sh = script.shared.borrow();
+        assert_eq!(sh.triggers.len(), 131, "триггеры r1m1 — сохранённые");
+        assert!(script.visited.contains_key("r1m2"));
+    }
 }

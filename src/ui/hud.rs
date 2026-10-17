@@ -1145,6 +1145,12 @@ pub struct Hud {
     pub inventory: Option<super::inventory::Inventory>,
     /// Открытое окно сообщения (`MsgBox`): модальное, поверх всего.
     msgbox: Option<super::msgbox::MsgBox>,
+    /// Окно сообщения открыто по просьбе триггера (`MsgManager:ShowMsgBox`) и ответ, который ещё не
+    /// отдан скриптам.
+    script_ask: bool,
+    script_answer: Option<i32>,
+    /// Затемнение перед другой картой (`FadePanelBeforeNextMap`): доля хода, `None` — переезда нет.
+    passage_fade: Option<f32>,
     /// Открытое окно сообщения — вопрос панели.
     asking: bool,
     /// Таймер охоты (`CounterWnd`): окно и табло минут и секунд.
@@ -1204,7 +1210,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, asking: false, counter: None, cinema };
+        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1468,6 +1474,12 @@ impl Hud {
         });
         // Затемнение катсцены — над всеми окнами (`MoveChildToFirstPosition`).
         out.extend(self.cinema.as_ref().and_then(|c| c.fade_sprite(&self.ui)));
+        // Затемнение перед другой картой (`FadePanelBeforeNextMap::CalcCurColor`): чёрный, прозрачность
+        // растёт от 1 до 255 за `fadingTimeBeforeNextMap`, поверх всего.
+        if let Some(f) = self.passage_fade {
+            let a = ((f * 255.0) as u32).clamp(1, 255);
+            out.push(Sprite { texture: None, rect: Rect::new(0.0, 0.0, self.ui.width, self.ui.height), uv: [0.0, 0.0, 1.0, 1.0], color: a << 24, quad: None });
+        }
         out
     }
 }
@@ -1530,9 +1542,33 @@ impl Hud {
 
     /// Окно сообщения закрылось ответом `r` (номер кнопки): ответ на вопрос — панели.
     fn msgbox_closed(&mut self, r: i32) {
+        if std::mem::take(&mut self.script_ask) {
+            self.script_answer = Some(r);
+            return;
+        }
         if std::mem::take(&mut self.asking) {
             if let Some(inv) = self.inventory.as_mut() {
                 inv.answered = Some(r == 1);
+            }
+        }
+    }
+
+    /// Окно сообщения триггера (`RunMsgBoxDlg` из `MsgManager::ShowMsgBox`): ответ на прежнее —
+    /// скриптам, новая просьба — окном поверх всего (без заголовка, кнопки по строке). Заодно ход
+    /// затемнения перед другой картой. Зовётся каждый кадр (и каждый шаг прогона).
+    pub fn poll_ask(&mut self, drive: &mut Drive, game: &Game) {
+        if let Some(r) = self.script_answer.take() {
+            drive.answer(r);
+        }
+        self.passage_fade = drive.passage_fade();
+        if self.msgbox.is_some() {
+            return;
+        }
+        if let Some(ask) = drive.take_ask() {
+            self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &ask.text, ask.buttons);
+            self.script_ask = self.msgbox.is_some();
+            if self.msgbox.is_none() {
+                drive.answer(3);
             }
         }
     }

@@ -200,7 +200,8 @@ impl Game {
 
     /// Число из `config.cfg`; `default` — значение, зашитое в оригинал.
     pub fn config_f32(&self, name: &str, default: f32) -> f32 {
-        self.config.get(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+        // Числа там бывают и в записи C: `2.f`.
+        self.config.get(&name.to_ascii_lowercase()).and_then(|v| v.trim().trim_end_matches(['f', 'F']).parse().ok()).unwrap_or(default)
     }
 
     /// Взрывная волна по имени прототипа.

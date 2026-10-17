@@ -18,6 +18,7 @@ pub mod journal;
 pub mod msgbox;
 pub mod shop;
 pub mod slots;
+pub mod splash;
 pub mod text;
 
 use crate::formats::xml;

@@ -73,12 +73,18 @@ pub struct Town {
 /// Города карты из `dynamicscene.xml` (в реестре они уже есть — здесь их пути и здания) и
 /// товары их зданий (`_InitializeWorkshops`; в оригинале — на первом шаге города).
 pub fn load(game: &Game, map_dir: &Path, world: &mut World, rand: &mut crate::combat::Rand) -> Vec<Town> {
-    let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) else { return Vec::new() };
-    let mut out = Vec::new();
-    collect(game, &doc, world, &mut out);
+    let out = load_saved(game, map_dir, world);
     for t in &out {
         crate::shop::init_town(game, world, rand, &t.prototype, t.shop, t.workshop);
     }
+    out
+}
+
+/// Города посещённой карты: пути и здания, а товары у зданий уже есть (сохранены с картой).
+pub fn load_saved(game: &Game, map_dir: &Path, world: &World) -> Vec<Town> {
+    let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) else { return Vec::new() };
+    let mut out = Vec::new();
+    collect(game, &doc, world, &mut out);
     out
 }
 

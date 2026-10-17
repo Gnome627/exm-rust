@@ -452,6 +452,8 @@ pub struct Msg {
     pub slot: i32,
     pub font_size: f32,
     pub scroll_speed: f32,
+    /// Кнопки окна сообщения (`numButtons` → `m_mbFlags`): 1 — «ОК», 2 — «Да» и «Нет», 3 — с «Отменой».
+    pub buttons: u32,
 }
 
 /// Панель катсцены (`CinemaPanel`): очередь сообщений с задержками, показываемое сообщение.
@@ -497,6 +499,10 @@ impl Panel {
                         slot: s.attr("modelSlot").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
                         font_size: s.attr_f32("fontSize").unwrap_or(-1.0),
                         scroll_speed: s.attr_f32("scrollSpeed").unwrap_or(2.0),
+                        buttons: match s.attr("numButtons").and_then(|v| v.trim().parse::<i32>().ok()) {
+                            Some(n @ 1..=3) => n as u32,
+                            _ => 1,
+                        },
                     },
                 );
             }
