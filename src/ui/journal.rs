@@ -8,7 +8,7 @@
 //! Строки списков — не окна, а записи, которые окно рисует само (`Ui::paint` → `paint`): так же
 //! их раскладывает `ListBoxWnd` оригинала. Данные — журнал скриптов (`crate::journal`) и квесты.
 
-use super::{text, Rect, Sprite, Ui, WS_DISABLE, WS_NOFRAME};
+use super::{text, Rect, Sprite, Ui, Wnd, WS_DISABLE, WS_NOFRAME};
 use crate::drive::Drive;
 use crate::game::Game;
 use crate::journal::{NavKind, Unify};
@@ -1018,6 +1018,114 @@ impl StatsView {
     }
 }
 
+/// Цвета и строки кнопки отношений (`ReputationButton::AuxInfo`).
+const REP_FRIEND: u32 = 0xFF23_781B;
+const REP_ENEMY: u32 = 0xFF9C_2621;
+const REP_PEACE_AVAILABLE: u32 = 0xFF00_FF00;
+/// Промежуток между кнопками (`reputationListSpace` раскладки `s_uiLayoutWide`).
+const REP_SPACE: f32 = 4.0;
+/// Кнопок в ряду (`AuxRPanel::NUM_SLOTS`).
+const REP_SLOTS: usize = 2;
+
+/// Кнопка группировки (`ReputationButton`): окно-строка и его дети — значок, имя, отношение.
+struct RepButton {
+    belong: i32,
+    wnd: usize,
+    ico: usize,
+    name: usize,
+    tolerance: usize,
+}
+
+/// Вкладка отношений (`ReputationWnd`): список `reputationList`, кнопки по образцу `wndReputationButton`.
+struct ReputationView {
+    wnd: usize,
+    list: usize,
+    /// Образец строки и его дети (`ReputationButton::LoadPattern`: места детей — от строки).
+    pattern: Option<(Wnd, Wnd, Wnd, Wnd)>,
+    buttons: Vec<RepButton>,
+    seen: Vec<i32>,
+}
+
+impl ReputationView {
+    fn new(game: &Game, ui: &mut Ui, journal: usize) -> Option<ReputationView> {
+        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\reputationwnd.xml", journal)?;
+        let pattern_list = ui.find(wnd, "reputationList")?;
+        let list = ui.from_pattern(pattern_list, "ReputationList");
+        ui.move_first(wnd, list);
+        let take = |ui: &mut Ui, name: &str| -> Option<Wnd> {
+            let id = ui.find(wnd, name)?;
+            ui.detach(id);
+            Some(ui.wnds[id].clone())
+        };
+        let pattern = (|| {
+            let mut row = take(ui, "wndReputationButton")?;
+            let mut ico = take(ui, "wndClanIco")?;
+            let mut name = take(ui, "lblClanName")?;
+            let mut tol = take(ui, "wndToleranceName")?;
+            for c in [&mut ico, &mut name, &mut tol] {
+                c.bounds.x -= row.bounds.x;
+                c.bounds.y -= row.bounds.y;
+                c.children.clear();
+            }
+            row.bounds.x = 0.0;
+            row.bounds.y = 0.0;
+            row.children.clear();
+            Some((row, ico, name, tol))
+        })();
+        ui.detach(pattern_list);
+        ui.detach(wnd);
+        Some(ReputationView { wnd, list, pattern, buttons: Vec::new(), seen: Vec::new() })
+    }
+
+    /// `ReputationList::UpdateClans` (перед показом и при смене известных группировок): кнопки известных
+    /// группировок по порядку, по две в ряд; у каждой — отношение к игроку и подсказка.
+    fn update(&mut self, ui: &mut Ui, sh: &crate::script::Shared) {
+        let Some((row, ico, name, tol)) = self.pattern.clone() else { return };
+        let clans = sh.journal.clans.clone();
+        if clans != self.seen {
+            for b in self.buttons.drain(..) {
+                ui.detach(b.wnd);
+            }
+            for (i, &belong) in clans.iter().enumerate() {
+                let mut w = row.clone();
+                w.bounds.x = (REP_SPACE + w.bounds.w) * (i % REP_SLOTS) as f32;
+                w.bounds.y = (REP_SPACE + w.bounds.h) * (i / REP_SLOTS) as f32;
+                let wnd = ui.add(w, self.list);
+                let clan = format!("Belong_{belong}");
+                let mut iw = ico.clone();
+                iw.image = ui.icon_at(&clan, 0);
+                let ico = ui.add(iw, wnd);
+                let mut nw = name.clone();
+                nw.caption = ui.string(&clan);
+                let name = ui.add(nw, wnd);
+                let tolerance = ui.add(tol.clone(), wnd);
+                self.buttons.push(RepButton { belong, wnd, ico, name, tolerance });
+            }
+            self.seen = clans;
+        }
+        // `UpdateTolerance`: враг — «Война» красным, свой, союзник, нейтрал — «Мир» зелёным; подсказка — длинное
+        // название отношения, у врага — пометка, если мир можно купить (`IsPeaceWithEnemyAvailable`).
+        let player = sh.world.player.and_then(|p| sh.world.get(p)).map_or(-1, |e| e.belong);
+        for b in &self.buttons {
+            let t = sh.world.relations.borrow().tolerance(player, b.belong);
+            let enemy = t == crate::game::ENEMY;
+            let known = (crate::game::ENEMY..=crate::game::OWN).contains(&t);
+            let color = if enemy { REP_ENEMY } else { REP_FRIEND };
+            ui.wnds[b.tolerance].caption = if known { ui.string(if enemy { "War" } else { "Peace" }) } else { String::new() };
+            ui.wnds[b.tolerance].text_color = color;
+            ui.wnds[b.name].text_color = color;
+            let mut tip = if known { ui.string(if enemy { "EnemyRelation" } else { "FriendlyRelation" }) } else { String::new() };
+            let peace = enemy
+                && sh.world.dynamic.quests.values().any(|q| q.kind == crate::dynquests::Type::Peace && q.status <= crate::dynquests::Status::Processing && q.target == b.belong);
+            if peace {
+                tip += &format!("|@{REP_PEACE_AVAILABLE:08x}{}", ui.string("PeaceAvailable"));
+            }
+            ui.wnds[b.wnd].tip = tip;
+            let _ = b.ico;
+        }
+    }
+}
+
 /// `StatsButton::GetHackedDefaultValueForStats`: что показать, пока статистики нет.
 fn default_value(stat: &str) -> String {
     use crate::stats::*;
@@ -1041,7 +1149,8 @@ pub struct JournalView {
     history: Option<(usize, TextBox)>,
     /// Книги (`BooksWnd`: окно, список `bookList`, текст `wndBookText`).
     books: Option<(usize, CheckList, TextBox)>,
-    /// Статистика (`StatsWnd`).
+    /// Отношения (`ReputationWnd`) и статистика (`StatsWnd`).
+    reputation: Option<ReputationView>,
     stats: Option<StatsView>,
     cur: usize,
     seen: Option<u64>,
@@ -1066,15 +1175,16 @@ impl JournalView {
             ui.detach(b);
             Some((b, list, TextBox::new(ui, text)))
         });
+        let reputation = ReputationView::new(game, ui, wnd);
         let stats = StatsView::new(game, ui, wnd);
         ui.detach(wnd);
-        Some(JournalView { wnd, buttons, history, books, stats, cur: 0, seen: None, books_seen: 0, pressed: None })
+        Some(JournalView { wnd, buttons, history, books, reputation, stats, cur: 0, seen: None, books_seen: 0, pressed: None })
     }
 
     /// `SetCurTab`: окно вкладки — первым ребёнком журнала, кнопка — выбранной панелью.
     fn set_tab(&mut self, ui: &mut Ui, tab: usize) {
         self.cur = tab;
-        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0), None, self.stats.as_ref().map(|s| s.wnd), None];
+        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0), self.reputation.as_ref().map(|r| r.wnd), self.stats.as_ref().map(|s| s.wnd), None];
         for (i, w) in tabs.into_iter().enumerate() {
             let Some(w) = w else { continue };
             let here = ui.wnds[w].parent == Some(self.wnd);
@@ -1104,6 +1214,9 @@ impl JournalView {
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
+        if let (Some(rep), 2) = (self.reputation.as_mut(), self.cur) {
+            rep.update(ui, &sh);
+        }
         // Статистика — каждый кадр (`StatsWnd::OnNewFrame`); описание игрока — `<прототип>_diz`.
         if let (Some(st), 3) = (self.stats.as_mut(), self.cur) {
             let model_names = ui.model_names.clone();
@@ -1180,7 +1293,7 @@ impl JournalView {
     pub fn release(&mut self, ui: &mut Ui, x: f32, y: f32) {
         let hit = self.button_at(ui, x, y);
         if let (Some(i), true) = (hit, hit == self.pressed.take()) {
-            if i < 2 || i == 3 {
+            if i < 4 {
                 self.set_tab(ui, i);
             }
         }

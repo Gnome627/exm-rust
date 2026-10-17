@@ -174,6 +174,8 @@ pub struct Wnd {
     pub color: u32,
     pub text_color: u32,
     pub caption: String,
+    /// Подсказка (`tip`, `PROP_WND_TOOLTIP`): `^id^` подставляются при показе (`InitializeStringUsingIds`).
+    pub tip: String,
     pub font: i32,
     pub format: i32,
     /// Панель окна (`paneName`) и что от неё рисовать (`paneFlags`: 1 — фон, 2 — полосы, 4 — углы).
@@ -193,6 +195,29 @@ pub struct Wnd {
     pub show_anim: Option<Anim>,
     pub hide_anim: Option<Anim>,
     pub progress: Option<Progress>,
+}
+
+/// Подсказка (`m_toolTipTimeOut`, `m_toolTipWnd`): окно под курсором, сколько ещё ждать или держать (мс),
+/// показанное окно подсказки (рамка, строки текста).
+struct Tooltip {
+    wnd: usize,
+    timer: f32,
+    shown: Option<(Rect, Vec<text::Line>)>,
+}
+
+/// Отступы окна подсказки (`CreateTooltipWnd`: `SetClientEdges(12, 8, 12, 8)`), ширина переноса, цвет.
+const TIP_EDGE: (f32, f32) = (12.0, 8.0);
+const TIP_WRAP: f32 = 300.0;
+const TIP_COLOR: u32 = 0xFF40_4040;
+
+/// `Cursor::Create(scriptName)`: ини-файл курсора (`FACE`, `SIZE_X/Y`, `SPOT_X/Y`).
+fn load_cursor(game: &Game) -> Option<(PathBuf, (f32, f32), (f32, f32))> {
+    let doc = xml::load(&game.root.join("data/cursors/default.cursor")).ok()?;
+    let sec = doc.children_named("Section").find(|s| s.attr("name") == Some("CURSOR"))?;
+    let key = |k: &str| sec.children_named("Key").find(|e| e.attr("name") == Some(k)).map(|e| e.text.trim().to_string());
+    let num = |k: &str| key(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let face = game_path(game, &key("FACE")?)?;
+    Some((face, (num("SIZE_X"), num("SIZE_Y")), (num("SPOT_X"), num("SPOT_Y"))))
 }
 
 /// Фон панели (`BackGround`): текстура и повторяется ли она по ширине и высоте (иначе растянута).
@@ -296,6 +321,10 @@ fn bounds(text: &str) -> Rect {
 /// Интерфейс: станция окон (`WndStation`) — корень на весь экран интерфейса.
 pub struct Ui {
     pub wnds: Vec<Wnd>,
+    /// Подсказка под курсором (`Wnd::OnTick`, `CreateTooltipWnd`).
+    tooltip: Option<Tooltip>,
+    /// Курсор интерфейса (`data\\cursors\\default.cursor`): картинка, размер, горячая точка.
+    pub cursor: Option<(PathBuf, (f32, f32), (f32, f32))>,
     /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
     /// Рамки-панели окон (`ui_pathToFrames`): панели по имени, их фоны и рамки.
     pub panes: HashMap<String, Pane>,
@@ -341,6 +370,7 @@ impl Ui {
             color: 0,
             text_color: 0,
             caption: String::new(),
+            tip: String::new(),
             font: 0,
             format: 0,
             pane: "defaultWnd".to_string(),
@@ -356,7 +386,7 @@ impl Ui {
             hide_anim: None,
             progress: None,
         };
-        let mut ui = Ui { wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
+        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
         ui.load_frames(game);
         ui
     }
@@ -548,6 +578,7 @@ impl Ui {
             // Цвет текста по умолчанию — цвет схемы 0 (`GetColor(0)`).
             text_color: node.attr("textColor").and_then(color).unwrap_or(0),
             caption: a("caption").to_string(),
+            tip: a("tip").to_string(),
             font: int("font").unwrap_or(0) as i32,
             format: int("format").unwrap_or(0) as i32,
             pane: "defaultWnd".to_string(),
@@ -623,6 +654,93 @@ impl Ui {
             cur = w.parent;
         }
         r
+    }
+
+    /// Верхнее видимое окно под точкой (`FindWndUnderPoint`): дети над родителем, первый ребёнок — сверху;
+    /// прозрачные для мыши и выключенные пропускаются.
+    pub fn window_under(&self, x: f32, y: f32) -> Option<usize> {
+        fn walk(ui: &Ui, id: usize, x: f32, y: f32) -> Option<usize> {
+            let w = &ui.wnds[id];
+            if !w.visible() || w.bounds.is_empty() {
+                return None;
+            }
+            let r = ui.screen_rect(id);
+            if !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                return None;
+            }
+            for &c in &w.children {
+                if let Some(hit) = walk(ui, c, x, y) {
+                    return Some(hit);
+                }
+            }
+            // `GetWndForMousePoint`: прозрачное для мыши (`WS_TRANSPARENT`) и выключенное окно — не попадание.
+            (w.style & (256 | WS_DISABLE) == 0).then_some(id)
+        }
+        let root = &self.wnds[self.root];
+        root.children.iter().find_map(|&c| walk(self, c, x, y))
+    }
+
+    /// Ход подсказки за кадр (`Wnd::OnMouseIn` → 500 мс, `OnTick`: показать на 3000 мс, потом убрать;
+    /// уход курсора с окна убирает её — `WndStation::OnMouseMove`).
+    pub fn tick_tooltip(&mut self, mouse: (f32, f32), dt_ms: f32) {
+        let under = self.window_under(mouse.0, mouse.1);
+        if self.tooltip.as_ref().map(|t| t.wnd) != under {
+            self.tooltip = under.filter(|&w| !self.wnds[w].tip.is_empty()).map(|wnd| Tooltip { wnd, timer: 500.0, shown: None });
+        }
+        let Some(t) = self.tooltip.as_mut() else { return };
+        if t.timer < 0.0 {
+            return;
+        }
+        t.timer = (t.timer - dt_ms).max(0.0);
+        if t.timer > 0.0 {
+            return;
+        }
+        if t.shown.is_some() {
+            t.shown = None;
+            t.timer = -1.0;
+            return;
+        }
+        let tip = self.wnds[t.wnd].tip.clone();
+        let text = self.init_string(&tip);
+        let Some(f) = self.fonts.get(2).or(self.fonts.first()) else { return };
+        let lines = text::wrap(f, &text, 0.0, 0.0, TIP_WRAP);
+        let tw = lines.iter().map(|l| text::extent(f, &l.text).0).fold(0.0, f32::max);
+        let th = lines.last().map_or(0.0, |l| l.y + text::extent(f, &l.text).1);
+        let bar = self.panes.get("PaneTooltip").and_then(|p| p.frame[0]).and_then(|f| self.frames.get(f)).map_or(0.0, |f| f.bar_used);
+        let (w, h) = ((bar + TIP_EDGE.0) * 2.0 + tw, (bar + TIP_EDGE.1) * 2.0 + th);
+        let cur_h = self.cursor.as_ref().map_or(0.0, |c| c.1 .1);
+        let mut r = Rect::new(mouse.0 - w * 0.5, mouse.1 + cur_h, w, h);
+        // В пределах интерфейса (`GetUiWidth`/`GetUiHeight`).
+        if r.x + r.w > self.width {
+            r.x = self.width - r.w;
+        }
+        if r.y + r.h > self.height {
+            r.y = self.height - r.h;
+        }
+        r.x = r.x.max(0.0);
+        r.y = r.y.max(0.0);
+        let t = self.tooltip.as_mut().unwrap();
+        t.shown = Some((r, lines));
+        t.timer = 3000.0;
+    }
+
+    /// Поверх всего: подсказка (рамка `PaneTooltip`, шрифт подсказок, по центру) и курсор интерфейса.
+    pub fn overlay(&self, mouse: Option<(f32, f32)>, out: &mut Vec<Sprite>) {
+        let full = Rect::new(0.0, 0.0, self.width, self.height);
+        if let Some((r, lines)) = self.tooltip.as_ref().and_then(|t| t.shown.as_ref()) {
+            self.paint_pane("PaneTooltip", 7, &Rect::new(0.0, 0.0, r.w, r.h), self.resolve(0), r, &full.intersect(r), out);
+            if let Some(f) = self.fonts.get(2).or(self.fonts.first()) {
+                let bar = self.panes.get("PaneTooltip").and_then(|p| p.frame[0]).and_then(|f| self.frames.get(f)).map_or(0.0, |f| f.bar_used);
+                let inner_w = r.w - (bar + TIP_EDGE.0) * 2.0;
+                for l in lines {
+                    let line = text::Line { x: r.x + bar + TIP_EDGE.0 + inner_w * 0.5 + l.x, y: r.y + bar + TIP_EDGE.1 + l.y, text: format!("@{TIP_COLOR:08x}{}", l.text), color: 0xFFFF_FFFF };
+                    text::draw_line(f, &line, text::TF_CENTER, &full, out);
+                }
+            }
+        }
+        if let (Some(m), Some((tex, size, spot))) = (mouse, self.cursor.as_ref()) {
+            out.push(Sprite { texture: Some(tex.clone()), rect: Rect::new(m.0 - spot.0, m.1 - spot.1, size.0, size.1), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFFFF_FFFF, quad: None });
+        }
     }
 
     /// Нарисовать всё (`DispatchPaint` от станции).

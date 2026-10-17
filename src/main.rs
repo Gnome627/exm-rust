@@ -338,7 +338,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -509,6 +509,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     for (_, code) in args.lua_at.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: lua {code}");
                         drive.run_lua(std::slice::from_ref(code));
+                    }
+                    // Открытый наладонник живёт каждый шаг, как в окне каждый кадр (журнал, подсказки кнопок).
+                    if hud.inventory_open() {
+                        hud.update(&drive, game, &level);
+                    }
+                    // Подсказки окон идут за последней точкой мыши прогона.
+                    if let Some(&(_, x, y, _)) = args.mouse.iter().filter(|(at, ..)| *at <= now).last() {
+                        let ui = if menu.open() || !menu.in_game { &mut menu.ui } else { &mut hud.ui };
+                        ui.tick_tooltip((x, y), physics::STEP * 1000.0);
                     }
                     for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: мышь {action} {x} {y}");
@@ -696,6 +705,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 print_journal(&drive, &hud);
                 // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).
                 renderer.ui.sprites = if menu.open() || !menu.in_game { menu.sprites() } else { hud.sprites() };
+                let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };
+                let mouse = args.mouse.iter().last().map(|&(_, x, y, _)| (x, y));
+                ui.overlay(mouse, &mut renderer.ui.sprites);
                 renderer.film_on = menu.film();
             }
             None => {
@@ -792,6 +804,8 @@ struct App {
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
     cursor: (f32, f32),
+    /// Когда интерфейс в последний раз отсчитал время подсказок.
+    ui_tick: Instant,
     /// Отпустить мышь (открылась панель города) — после кадра.
     release: bool,
     /// Раскладка клавиш профиля игрока (`keybindings.lua`).
@@ -818,6 +832,8 @@ impl App {
             attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
+        // Курсор — интерфейса (`default.cursor`), системный спрятан.
+        window.set_cursor_visible(false);
         let mut menu = ui::menu::Menu::new(&self.game, settings, input::Bindings::load(&self.game));
         let mut modes: Vec<(u32, u32)> = window.current_monitor().map(|m| m.video_modes().map(|v| (v.size().width, v.size().height)).collect()).unwrap_or_default();
         modes.sort();
@@ -1053,7 +1069,8 @@ impl App {
         } else {
             let _ = state.window.set_cursor_grab(winit::window::CursorGrabMode::None);
         }
-        state.window.set_cursor_visible(!on);
+        // Курсор рисует интерфейс сам (`default.cursor`), системный не нужен ни в каком режиме.
+        state.window.set_cursor_visible(false);
         self.captured = on;
     }
 
@@ -1462,6 +1479,22 @@ impl App {
                         // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).
                         if let Some(menu) = self.menu.as_ref().filter(|m| m.open() || !m.in_game) {
                             state.renderer.ui.sprites = menu.sprites();
+                        }
+                        // Подсказка под курсором и курсор интерфейса (системный спрятан), пока мышь не у камеры.
+                        let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
+                        let mouse = (self.cursor.0 * 1920.0 / w, self.cursor.1 * 1080.0 / h);
+                        let dt_ms = self.ui_tick.elapsed().as_secs_f32() * 1000.0;
+                        self.ui_tick = Instant::now();
+                        let menu_ui = self.menu.as_mut().filter(|m| m.open() || !m.in_game).map(|m| &mut m.ui);
+                        let ui = match menu_ui {
+                            Some(u) => Some(u),
+                            None => state.hud.as_mut().map(|h| &mut h.ui),
+                        };
+                        if let Some(ui) = ui {
+                            if !self.captured {
+                                ui.tick_tooltip(mouse, dt_ms);
+                            }
+                            ui.overlay((!self.captured).then_some(mouse), &mut state.renderer.ui.sprites);
                         }
                         state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film());
                         state.renderer.render(&view, &state.camera);

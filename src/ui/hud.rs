@@ -952,6 +952,7 @@ impl FadingList {
             color: 0,
             text_color: 0xFFFF_FFFF,
             caption: text,
+            tip: String::new(),
             font: font as i32,
             format: if important { super::text::TF_CENTER } else { super::text::TF_LEFT },
             pane: "defaultWnd".to_string(),

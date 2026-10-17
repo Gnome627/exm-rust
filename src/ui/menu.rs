@@ -451,6 +451,7 @@ fn blank(class: &str, bounds: Rect, style: u32, pane: &str) -> Wnd {
         color: 0,
         text_color: TEXT_GRAY,
         caption: String::new(),
+        tip: String::new(),
         font: 0,
         format: text::TF_LEFT,
         pane: pane.into(),
