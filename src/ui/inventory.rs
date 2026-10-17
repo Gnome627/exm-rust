@@ -315,6 +315,8 @@ pub struct Inventory {
     /// Сетка прилавка орудий, сам прилавок (объект-склад) и значки предметов на нём.
     counter: Option<Grid>,
     counter_owner: Option<i32>,
+    /// Предметы, уже отданные энциклопедии (`report_met`).
+    met_seen: std::collections::HashSet<i32>,
     badge_tex: [Option<PathBuf>; 2],
     /// Мастерская города (для цен частей машины в окне сведений).
     workshop_building: Option<i32>,
@@ -491,7 +493,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -800,6 +802,35 @@ impl Inventory {
         }
     }
 
+    /// Предметы показанных складов — в энциклопедию (`RepositoryWnd::CreateItems` → `AddInfoToEncyclopaedia`,
+    /// `SM_OBJ_MET`): кузов, «земля», прилавок орудий; в мастерской — кабины, кузова и машины прилавков
+    /// (`CBList`, `WorkshopVehicleWnd`). Каждый предмет — раз.
+    fn report_met(&mut self, drive: &Drive) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let fresh: Vec<i32> = {
+            let sh = script.shared.borrow();
+            let mut owners: Vec<i32> = Vec::new();
+            if self.bags_shown {
+                owners.extend(self.vehicle);
+                if self.town.is_none() {
+                    owners.push(GROUND);
+                }
+            }
+            if let (Some(c), true) = (self.counter_owner, self.counter_shown()) {
+                owners.push(c);
+            }
+            if let (Some(b), true) = (self.workshop_building, self.in_workshop()) {
+                owners.extend(sh.world.counter(b, crate::world::Counter::CabinsAndBaskets));
+                owners.extend(sh.world.counter(b, crate::world::Counter::Vehicles));
+            }
+            owners.iter().filter_map(|o| sh.world.repos.get(o)).flat_map(|r| r.items.iter().map(|it| it.obj)).filter(|o| !self.met_seen.contains(o)).collect()
+        };
+        if !fresh.is_empty() {
+            self.met_seen.extend(fresh.iter().copied());
+            script.shared.borrow_mut().world.met_objs.extend(fresh);
+        }
+    }
+
     /// Магазин открыт.
     fn in_shop(&self) -> bool {
         self.town.is_some() && self.cur_tab == Some("Inventory") && self.shop_building.is_some()
@@ -809,6 +840,10 @@ impl Inventory {
     /// название и герб группировки (иконка `Belong_<группировка>`).
     pub fn show_town(&mut self, ui: &mut Ui, drive: &Drive, t: usize) {
         let Some(town) = drive.towns.get(t) else { return };
+        // `OnTown`: группировка города встречена (`UM_BELONG_MET`).
+        if let Some(s) = drive.script.as_ref() {
+            s.shared.borrow_mut().world.met_clans.push(town.belong);
+        }
         self.town = Some(t);
         self.shop_building = town.shop;
         self.workshop_building = town.workshop;
@@ -887,6 +922,7 @@ impl Inventory {
         if !self.open {
             return;
         }
+        self.report_met(drive);
         match self.cur_tab {
             Some("Questlog") => {
                 if let Some(q) = self.questlog.as_mut() {
@@ -991,6 +1027,9 @@ impl Inventory {
         self.set_view(ui, Some(tab));
         if let Some(v) = self.bar.as_mut() {
             v.setup(ui, script, &self.replies, b);
+            // `NpcList`: каждый человек бара — `UM_BELONG_MET`, у оригинала с номером человека вместо группировки.
+            let npcs: Vec<i32> = v.npcs();
+            script.shared.borrow_mut().world.met_clans.extend(npcs);
         }
         println!("бар открыт");
     }
@@ -1040,6 +1079,9 @@ impl Inventory {
                 if let Some(t) = self.talk.as_mut() {
                     if !self.talking {
                         t.start(ui, &script.shared.borrow().world, c.npc);
+                        // `TalkWithNpcDlg::OnAfterAddToWndStation`: группировка собеседника встречена.
+                        let belong = script.shared.borrow().world.get(c.npc).map_or(-1, |e| e.belong);
+                        script.shared.borrow_mut().world.met_clans.push(belong);
                     }
                     t.show(ui, &c);
                 }
@@ -1824,7 +1866,7 @@ impl Inventory {
             q.paint(ui, id, original, clipped, self.mouse, out);
         }
         if let Some(j) = self.journal.as_ref().filter(|_| self.cur_tab == Some("Journal")) {
-            j.paint(ui, id, original, clipped, out);
+            j.paint(ui, id, original, clipped, self.mouse, out);
         }
         if self.cur_tab == Some("Map") {
             if let Some(m) = self.local_map.as_ref().filter(|_| self.map_local) {

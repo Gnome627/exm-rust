@@ -87,6 +87,11 @@ impl BarView {
 
     /// `NpcList::CreateItems`: кнопка на каждого человека бара, у которого есть первая реплика
     /// (`GetFirstNpcReply` — у бармена с розыгрышем `rand()`, как в оригинале).
+    /// Люди в списке бара.
+    pub fn npcs(&self) -> Vec<i32> {
+        self.buttons.iter().map(|b| b.npc).collect()
+    }
+
     pub fn setup(&mut self, ui: &mut Ui, script: &crate::script::Script, replies: &crate::dialogs::Replies, bar: i32) {
         self.bar = Some(bar);
         for b in self.buttons.drain(..) {

@@ -1626,6 +1626,7 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     let (level, mut drive) = built?;
     if let Some(sc) = drive.script.as_mut() {
         sc.apply_save(&saved);
+        sc.enc_start();
     }
     if let (Some(w), Some((name, dt))) = (drive.weather.as_mut(), &saved.weather) {
         w.load_state(name, *dt);

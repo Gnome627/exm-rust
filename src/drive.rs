@@ -984,6 +984,8 @@ struct Shot {
     /// Волна орудия в точке попадания и волна самого снаряда.
     gun_blast: Option<Blast>,
     shell_blast: Option<Blast>,
+    /// Прототип орудия (номер в `Drive::gun_names`) — для `SM_PLAYER_VEHICLE_DAMAGED`.
+    gun: usize,
 }
 
 /// Как летит снаряд.
@@ -1019,6 +1021,8 @@ struct Wave {
     at: Vec3,
     blast: Blast,
     attacker: Option<Who>,
+    /// Прототип орудия, чей снаряд взорвался (номер в `Drive::gun_names`).
+    gun: Option<usize>,
 }
 
 /// Ящик (`Chest`): объект реестра со складом (содержимое — в `World::repos`), тело и модель.
@@ -1225,6 +1229,10 @@ pub struct Drive {
     /// Объекты реестра турелей (по номеру цели уровня) и обратно: турель — такой же объект сцены,
     /// как машина, её видят скрипты, команды бьют её и узнают о её выстрелах.
     /// Ломаемые объекты сцены по номеру расстановки — имена объектов (для сейва).
+    /// Прототипы орудий по номеру из выстрелов (`Shot::gun`).
+    /// Что было в окне сведений, на захвате и захвачено в прошлый шаг (энциклопедия).
+    met_prev: [Option<Who>; 3],
+    gun_names: Vec<String>,
     breakable_objects: HashMap<usize, String>,
     turret_ids: Vec<Option<i32>>,
     turret_of: HashMap<i32, usize>,
@@ -1393,6 +1401,8 @@ impl Drive {
                 crate::level::sky_dome_width(level.terrain.n as f32 / 16.0) / divider
             },
             turret_ids: Vec::new(),
+            gun_names: Vec::new(),
+            met_prev: [None; 3],
             breakable_objects: level.placements.iter().enumerate().filter(|(_, p)| p.breakable.is_some() && !p.object.is_empty()).map(|(i, p)| (i, p.object.clone())).collect(),
             turret_of: HashMap::new(),
             wanderers: Vec::new(),
@@ -1591,6 +1601,34 @@ impl Drive {
         lost
     }
 
+    /// `EncyclopaediaWnd::OnNewFrameForce`: машина в окне сведений о цели, на захвате и захваченная — с
+    /// частями и группировкой, когда меняется.
+    fn met_targets(&mut self) {
+        let Some(script) = self.script.as_ref() else { return };
+        let now = [self.info, self.seen, self.locked];
+        for (i, who) in now.into_iter().enumerate() {
+            if who == self.met_prev[i] {
+                continue;
+            }
+            self.met_prev[i] = who;
+            let Some(w @ Who::Other(_)) = who.filter(|&w| self.alive(w)) else { continue };
+            let (Some(u), Some(id)) = (self.unit(w), self.entity_of(w)) else { continue };
+            let mut sh = script.shared.borrow_mut();
+            let Some(e) = sh.world.get(id) else { continue };
+            let (proto, belong) = (e.prototype.clone(), e.belong);
+            let parts: Vec<(String, String)> = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+            let sh = &mut *sh;
+            let cat = sh.world.items.clone();
+            sh.journal.enc_add_vehicle(&cat, &proto, &parts, belong);
+        }
+    }
+
+    /// Игрока ранило орудие (`SM_PLAYER_VEHICLE_DAMAGED` → `OnPlayerVehicleDamaged`): его прототип — в энциклопедию.
+    fn met_gun(&self, gun: Option<usize>) {
+        let (Some(script), Some(name)) = (self.script.as_ref(), gun.and_then(|g| self.gun_names.get(g))) else { return };
+        script.shared.borrow_mut().world.met_protos.push(name.clone());
+    }
+
     /// Гибель машины: взрывная волна, ящик с грузом и уцелевшими орудиями, разлёт частей.
     fn kill_unit(&mut self, game: &Game, victim: Who, killer: Option<Who>) {
         if matches!(victim, Who::Turret(_)) {
@@ -1640,7 +1678,7 @@ impl Drive {
         };
         let chassis = physics.car_transform(&unit.car);
         if let Some(blast) = unit.blast {
-            self.waves.push(Wave { at: chassis.w_axis.truncate(), blast, attacker: None });
+            self.waves.push(Wave { at: chassis.w_axis.truncate(), blast, attacker: None, gun: None });
         }
         unit.die(game, physics, &mut seed);
         self.seed = seed;
@@ -2112,7 +2150,7 @@ impl Drive {
     /// попадания, прямой урон — чужим (другой группировки) машинам и турелям.
     fn shell_hit(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, hit: physics::Hit) {
         for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
-            self.waves.push(Wave { at, blast, attacker: Some(shot.who) });
+            self.waves.push(Wave { at, blast, attacker: Some(shot.who), gun: Some(shot.gun) });
         }
         if shot.who == Who::Player {
             self.hits += 1;
@@ -2157,6 +2195,9 @@ impl Drive {
                 if victim == Who::Player && matches!(shot.who, Who::Turret(_) | Who::Other(_)) {
                     self.enemy_hits += 1;
                 }
+                if victim == Who::Player {
+                    self.met_gun(Some(shot.gun));
+                }
                 self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false);
             }
             physics::Hit::World => {}
@@ -2168,7 +2209,7 @@ impl Drive {
     /// сносит, если толчок сильнее их порога. Бьёт и своих.
     fn blast(&mut self, game: &Game, level: &Level, wave: Wave) {
         self.wave_count += 1;
-        let Wave { at, blast, attacker } = wave;
+        let Wave { at, blast, attacker, gun } = wave;
         for hit in self.physics.sphere_hits(at, blast.radius) {
             match hit {
                 physics::Hit::Car(collider) => {
@@ -2179,6 +2220,9 @@ impl Drive {
                     let push = ((center - at).normalize_or_zero() + Vec3::Y * 0.1).normalize_or(Vec3::Y) * blast.force_at(dist) / parts;
                     let body = unit.car.body();
                     self.physics.push_car(body, push);
+                    if victim == Who::Player {
+                        self.met_gun(gun);
+                    }
                     self.hurt_unit(game, level, victim, part, blast.damage_at(dist) / parts, BLAST, attacker, Agent::Wave, true);
                 }
                 physics::Hit::Breakable(index) => {
@@ -2270,7 +2314,14 @@ impl Drive {
             }
             let spec = gun.spec.clone();
             let salvo_index = gun.volley as usize;
-            let shot = Shot { who, belong, damage: spec.damage, kind: spec.damage_type, gun_blast: spec.blast, shell_blast: spec.shell.blast };
+            let gun_id = match self.gun_names.iter().position(|n| *n == spec.prototype) {
+                Some(i) => i,
+                None => {
+                    self.gun_names.push(spec.prototype.clone());
+                    self.gun_names.len() - 1
+                }
+            };
+            let shot = Shot { who, belong, damage: spec.damage, kind: spec.damage_type, gun_blast: spec.blast, shell_blast: spec.shell.blast, gun: gun_id };
             if who == Who::Player {
                 if let Some(script) = self.script.as_ref() {
                     let mut sh = script.shared.borrow_mut();
@@ -2849,6 +2900,9 @@ impl Drive {
                     println!("городов: {}", self.towns.len());
                 }
                 self.script = Some(script);
+                if let Some(s) = self.script.as_ref() {
+                    s.enc_start();
+                }
                 if again {
                     self.restore_scene_vehicles();
                 }
@@ -3839,6 +3893,7 @@ impl Drive {
             }
         }
         self.run_scripts(game, level);
+        self.met_targets();
         self.town_cinematic_events(level);
         self.spawn_convoys(game, level);
         self.fight(game, level);

@@ -261,6 +261,12 @@ pub struct World {
     pub stats: crate::stats::Statistics,
     /// Следы машин из сейва (`someRecollection`): номер машины и записи (время `GetGameTimeDiff`, где).
     pub saved_recollections: Vec<(i32, Vec<(f64, Vec3)>)>,
+    /// Что игрок встретил за шаг — энциклопедии (`SM_PROTOTYPE_MET`, `SM_OBJ_MET`, `UM_BELONG_MET`): прототипы
+    /// и группировки; журнал разбирает очередь в шаге скриптов.
+    pub met_protos: Vec<String>,
+    pub met_clans: Vec<i32>,
+    /// Встреченные объекты (`SM_OBJ_MET` → `AddObj`): машина — с частями и группировкой, прочее — прототипом.
+    pub met_objs: Vec<i32>,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
     pub part_ids: HashMap<String, i32>,
 }
@@ -1272,6 +1278,12 @@ impl World {
     /// возвращается, а куда её деть, решает тот, кто менял (`AddThing`, продажа). Смена кузова меняет
     /// поле склада машины (`_UpdateRepositoryOnChangeBasket`).
     pub fn set_part(&mut self, vehicle: i32, slot: &str, obj: Option<i32>) -> Option<i32> {
+        // `Vehicle::SetPartByName` у машины игрока: часть — в энциклопедию.
+        if let (Some(n), true) = (obj, self.player_vehicle() == Some(vehicle)) {
+            if let Some(p) = self.get(n).map(|e| e.prototype.clone()) {
+                self.met_protos.push(p);
+            }
+        }
         let old = self.part_in(vehicle, slot);
         if let Some(o) = old {
             self.entities[vehicle as usize].children.retain(|&c| c != o);
@@ -1304,6 +1316,8 @@ impl World {
     pub fn change_player_vehicle(&mut self, new: i32) -> Option<i32> {
         let player = self.player?;
         self.get(new)?;
+        // `SM_PLAYER_VEHICLE_CHANGED` → энциклопедия: новая машина с частями.
+        self.met_objs.push(new);
         let old = self.player_vehicle();
         if let Some(o) = old {
             self.entities[player as usize].children.retain(|&c| c != o);

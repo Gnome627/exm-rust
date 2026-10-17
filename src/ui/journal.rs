@@ -1126,6 +1126,128 @@ impl ReputationView {
     }
 }
 
+/// Вкладка энциклопедии (`EncyclopaediaWnd`): выбор темы `comboThemes`, список `subjectList`
+/// (`SubjectList` из `SubjectButton`), описание `wndDiz`, картинка или модель `wndModel` (`ContextModelWnd`).
+struct EncView {
+    wnd: usize,
+    combo: super::combo::Combo,
+    list: CheckList,
+    diz: TextBox,
+    model: usize,
+    /// Что показано: тема и счётчик журнала (`SubjectList::Update` при смене).
+    shown: Option<(usize, u64)>,
+    combo_pressed: bool,
+}
+
+impl EncView {
+    fn new(game: &Game, ui: &mut Ui, journal: usize) -> Option<EncView> {
+        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\encyclopaediawnd.xml", journal)?;
+        let mut combo = super::combo::Combo::from_pattern(ui, ui.find(wnd, "comboThemes"));
+        // `InitThemes`: темы по порядку, выбрана первая.
+        combo.items = crate::journal::THEMES.iter().enumerate().map(|(i, t)| (i as i32, t.to_string(), ui.string(t))).collect();
+        combo.sel = 0;
+        let list = CheckList::new(ui, ui.find(wnd, "subjectList")?);
+        let diz = TextBox::new(ui, ui.find(wnd, "wndDiz")?);
+        let model = ui.from_pattern(ui.find(wnd, "wndModel")?, "ContextModelWnd");
+        ui.wnds[model].caption.clear();
+        // `MoveChildToFirstPosition`: список, над ним выбор темы.
+        ui.move_first(wnd, list.wnd);
+        if let Some(c) = combo.wnd {
+            ui.move_first(wnd, c);
+        }
+        ui.detach(wnd);
+        Some(EncView { wnd, combo, list, diz, model, shown: None, combo_pressed: false })
+    }
+
+    fn theme(&self) -> usize {
+        self.combo.selected().map_or(0, |t| t.0 as usize)
+    }
+
+    /// `SubjectList::Update`: строки темы, выбрана первая; описание и картинка выбранного.
+    fn update(&mut self, ui: &mut Ui, sh: &crate::script::Shared) {
+        let theme = self.theme();
+        let key = (theme, sh.journal.version);
+        if self.shown == Some(key) {
+            return;
+        }
+        self.shown = Some(key);
+        use crate::journal::*;
+        self.list.clear();
+        // `SubjectButton::CalcFullName`: полное имя с заглавной.
+        let upper = |s: String| -> String {
+            let mut c = s.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        };
+        match theme {
+            THEME_AFFIXES => {
+                let mut names: Vec<&str> = Vec::new();
+                for a in &sh.world.affixes.affixes {
+                    if !names.contains(&a.name.as_str()) {
+                        names.push(&a.name);
+                    }
+                }
+                for (i, n) in names.iter().enumerate() {
+                    // У оригинала подпись — аффикс с номером `i` (номер в списке имён как номер аффикса).
+                    let full = sh.world.affixes.affixes.get(i).map_or(String::new(), |a| ui.string(&format!("{}_localizedform_0", a.name)));
+                    self.list.add(ui, n, &upper(full));
+                }
+            }
+            THEME_CLANS => {
+                for b in &sh.journal.clans {
+                    let name = format!("Belong_{b}");
+                    let full = ui.string(&name);
+                    self.list.add(ui, &name, &upper(full));
+                }
+            }
+            t => {
+                for p in sh.journal.enc.themes.get(&t).into_iter().flatten() {
+                    let full = ui.model_names.get(&p.to_ascii_lowercase()).filter(|n| !n.is_empty()).cloned().unwrap_or_default();
+                    self.list.add(ui, p, &upper(full));
+                }
+            }
+        }
+        self.list.sel = (!self.list.items.is_empty()).then_some(0);
+        self.subject_changed(ui);
+    }
+
+    /// `OnSubjectChanged`: картинка (`UpdateModel`) и описание `<имя>_diz` (`UpdateDiz`).
+    fn subject_changed(&mut self, ui: &mut Ui) {
+        let subject = self.list.sel.and_then(|i| self.list.items.get(i)).map(|i| i.name.clone()).unwrap_or_default();
+        let diz = if subject.is_empty() { String::new() } else { ui.string(&format!("{subject}_diz")) };
+        self.diz.set(ui, &diz, false);
+        // Аффикс — его значок (`GetIcoByName(имя, 0)`), группировка — `GetIcoByName(имя, 1)`; модели прототипов —
+        // `ShowImageByPrototypeId` (модели в окнах — отдельно).
+        use crate::journal::*;
+        ui.wnds[self.model].image = match self.theme() {
+            _ if subject.is_empty() => None,
+            THEME_AFFIXES => ui.icon_at(&subject, 0),
+            THEME_CLANS => ui.icon_at(&subject, 1),
+            _ => None,
+        };
+        ui.wnds[self.model].class = if ui.wnds[self.model].image.is_some() { "ImageWnd".into() } else { "ContextModelWnd".into() };
+    }
+
+    fn press(&mut self, ui: &mut Ui, x: f32, y: f32) -> bool {
+        let hit = self.combo.hit(ui, x, y);
+        if let Some(h) = hit {
+            self.combo_pressed = h == super::combo::ComboHit::Text;
+            if self.combo.press(ui, Some(h)).is_some() {
+                // `OnThemeChanged` → `SubjectList::SetUpForTheme`.
+                self.shown = None;
+            }
+            return true;
+        }
+        self.combo_pressed = false;
+        self.combo.set_open(ui, false);
+        if let Some(i) = self.list.item_at(ui, x, y) {
+            self.list.sel = Some(i);
+            self.subject_changed(ui);
+            return true;
+        }
+        false
+    }
+}
+
 /// `StatsButton::GetHackedDefaultValueForStats`: что показать, пока статистики нет.
 fn default_value(stat: &str) -> String {
     use crate::stats::*;
@@ -1152,6 +1274,7 @@ pub struct JournalView {
     /// Отношения (`ReputationWnd`) и статистика (`StatsWnd`).
     reputation: Option<ReputationView>,
     stats: Option<StatsView>,
+    enc: Option<EncView>,
     cur: usize,
     seen: Option<u64>,
     books_seen: usize,
@@ -1177,14 +1300,15 @@ impl JournalView {
         });
         let reputation = ReputationView::new(game, ui, wnd);
         let stats = StatsView::new(game, ui, wnd);
+        let enc = EncView::new(game, ui, wnd);
         ui.detach(wnd);
-        Some(JournalView { wnd, buttons, history, books, reputation, stats, cur: 0, seen: None, books_seen: 0, pressed: None })
+        Some(JournalView { wnd, buttons, history, books, reputation, stats, enc, cur: 0, seen: None, books_seen: 0, pressed: None })
     }
 
     /// `SetCurTab`: окно вкладки — первым ребёнком журнала, кнопка — выбранной панелью.
     fn set_tab(&mut self, ui: &mut Ui, tab: usize) {
         self.cur = tab;
-        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0), self.reputation.as_ref().map(|r| r.wnd), self.stats.as_ref().map(|s| s.wnd), None];
+        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0), self.reputation.as_ref().map(|r| r.wnd), self.stats.as_ref().map(|s| s.wnd), self.enc.as_ref().map(|e| e.wnd)];
         for (i, w) in tabs.into_iter().enumerate() {
             let Some(w) = w else { continue };
             let here = ui.wnds[w].parent == Some(self.wnd);
@@ -1216,6 +1340,9 @@ impl JournalView {
         let sh = script.shared.borrow();
         if let (Some(rep), 2) = (self.reputation.as_mut(), self.cur) {
             rep.update(ui, &sh);
+        }
+        if let (Some(e), 4) = (self.enc.as_mut(), self.cur) {
+            e.update(ui, &sh);
         }
         // Статистика — каждый кадр (`StatsWnd::OnNewFrame`); описание игрока — `<прототип>_diz`.
         if let (Some(st), 3) = (self.stats.as_mut(), self.cur) {
@@ -1277,6 +1404,11 @@ impl JournalView {
         if self.pressed.is_some() {
             return true;
         }
+        if let Some(e) = self.enc.as_mut().filter(|_| self.cur == 4) {
+            if e.press(ui, x, y) {
+                return true;
+            }
+        }
         // Щелчок по книге (`OnWndNotify` 300000/5 → `ShowBook`).
         let Some((bw, list, text)) = self.books.as_mut() else { return false };
         if ui.wnds[*bw].parent.is_none() {
@@ -1293,7 +1425,7 @@ impl JournalView {
     pub fn release(&mut self, ui: &mut Ui, x: f32, y: f32) {
         let hit = self.button_at(ui, x, y);
         if let (Some(i), true) = (hit, hit == self.pressed.take()) {
-            if i < 4 {
+            if i < 5 {
                 self.set_tab(ui, i);
             }
         }
@@ -1302,6 +1434,14 @@ impl JournalView {
     pub fn wheel(&mut self, ui: &Ui, x: f32, y: f32, steps: f32) {
         if let Some((_, t)) = self.history.as_mut().filter(|h| self.cur == 0 && inside(&ui.screen_rect(h.1.wnd), x, y)) {
             t.wheel(ui, steps);
+        }
+        if let Some(e) = self.enc.as_mut().filter(|_| self.cur == 4) {
+            if inside(&ui.screen_rect(e.list.wnd), x, y) {
+                e.list.wheel(ui, steps);
+            }
+            if inside(&ui.screen_rect(e.diz.wnd), x, y) {
+                e.diz.wheel(ui, steps);
+            }
         }
         if let Some(st) = self.stats.as_mut().filter(|_| self.cur == 3) {
             if inside(&ui.screen_rect(st.list), x, y) {
@@ -1321,7 +1461,16 @@ impl JournalView {
         }
     }
 
-    pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+    pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), out: &mut Vec<Sprite>) {
+        if let Some(e) = self.enc.as_ref() {
+            if e.list.wnd == id {
+                e.list.paint(ui, original, clipped, out);
+            } else if e.diz.wnd == id {
+                e.diz.paint(ui, original, clipped, out);
+            } else if e.combo.wnd == Some(id) {
+                e.combo.paint(ui, original, clipped, mouse, e.combo_pressed, out);
+            }
+        }
         if let Some(st) = self.stats.as_ref() {
             if st.list == id {
                 st.paint(ui, original, clipped, out);

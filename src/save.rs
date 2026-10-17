@@ -629,9 +629,7 @@ fn gui_node(s: &Snapshot) -> Element {
     for (name, text) in &j.books {
         bs.add(Element::new("Book")).set("NameId", name).set("TextId", text);
     }
-    let enc = g.add(Element::new("Encyclopaedia"));
-    enc.add(Element::new("Prototypes")).add(Element::new("Theme")).set("ThemeName", "Vehicles").set("PrototypeNames", j.encyclopaedia.join(" "));
-    enc.add(Element::new("Clans")).set("Belongs", j.clans.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" "));
+    g.children.push(j.enc.save_xml(&j.clans));
     let (radius, allow) = s.radar;
     g.add(Element::new("Radar"))
         .set("ScanRadius", format!("{radius:.3}"))

@@ -367,6 +367,14 @@ pub struct Catalog {
     pub resources: crate::generator::Resources,
     /// Сетка кузова (`IzvratRepository MaxSize`) и «земли» вокруг машины (`GroundRepository Size`).
     pub max_size: (i32, i32),
+    /// Прототипы по порядку номеров (`GetNumOfPrototypes`) и для энциклопедии у каждого: виден ли в ней
+    /// (`VisibleInEncyclopedia`, наследуется; у машин по умолчанию нет), абстрактный ли (`Abstract`, свой),
+    /// родитель (`ParentPrototype`, нижним регистром).
+    pub order: Vec<String>,
+    pub enc: HashMap<String, (bool, bool, String)>,
+    /// Именованные группировки (`globalproperties.xml` `Belongs Values`, `m_namedBelongIds`): только они
+    /// попадают в энциклопедию.
+    pub named_belongs: std::collections::HashSet<i32>,
     pub ground_size: (i32, i32),
 }
 
@@ -409,7 +417,20 @@ impl Catalog {
         let vec2 = |el: Option<&xml::Element>, attr: &str| el.and_then(|e| e.attr_floats(attr)).filter(|v| v.len() >= 2).map(|v| (v[0] as i32, v[1] as i32));
         if let Some(p) = &props {
             c.max_size = vec2(p.child("IzvratRepository"), "MaxSize").unwrap_or(c.max_size);
+            c.named_belongs = p.child("Belongs").and_then(|b| b.attr("Values")).unwrap_or("").split(|ch: char| !ch.is_ascii_digit() && ch != '-').filter_map(|v| v.parse().ok()).collect();
             c.ground_size = vec2(p.child("GroundRepository"), "Size").unwrap_or(c.ground_size);
+        }
+        for name in game.prototype_order() {
+            let chain = game.prototype_chain(name);
+            let class = chain.iter().find_map(|p| p.attr("Class")).unwrap_or("");
+            let flag = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            let visible = chain.iter().find_map(|p| p.attr("VisibleInEncyclopedia")).map_or(class != "Vehicle", flag);
+            let own = chain.first();
+            let abstract_ = own.and_then(|p| p.attr("Abstract")).is_some_and(flag);
+            let parent = own.and_then(|p| p.attr("ParentPrototype")).unwrap_or("").to_ascii_lowercase();
+            c.enc.insert(name.to_ascii_lowercase(), (visible, abstract_, parent));
+            // Имя — как записано в данных (`Name` прототипа), порядок — номера прототипов.
+            c.order.push(own.and_then(|p| p.attr("Name")).unwrap_or(name).to_string());
         }
         let types = props.as_ref().and_then(|p| find_attr(p, "VehiclePartTypes")).unwrap_or("data/gamedata/VehiclePartTypes.xml".into());
         if let Ok(doc) = xml::load(&game.root.join(types)) {

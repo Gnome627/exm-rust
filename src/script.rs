@@ -1069,11 +1069,16 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                                 return Ok(0);
                             }
                             w.quest_items.push(name);
+                            // `SM_QUEST_ITEMS_CHANGED` → энциклопедия: все квестовые предметы игрока.
+                            let all = w.quest_items.clone();
+                            w.met_protos.extend(all);
                             return Ok(1);
                         }
                         match w.quest_items.iter().position(|q| *q == name) {
                             Some(i) => {
                                 w.quest_items.remove(i);
+                                let all = w.quest_items.clone();
+                                w.met_protos.extend(all);
                                 Ok(1)
                             }
                             None => {
@@ -1294,24 +1299,30 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             let name = text(&name.as_bytes());
             let s = shared(lua);
             let mut sh = s.borrow_mut();
-            let known = sh.world.prototypes.iter().any(|p| p.eq_ignore_ascii_case(&name));
-            if known && !sh.journal.encyclopaedia.contains(&name) {
-                sh.journal.encyclopaedia.push(name);
-                sh.journal.version += 1;
-            }
-            Ok(known as i32)
+            let sh = &mut *sh;
+            let cat = sh.world.items.clone();
+            Ok(sh.journal.enc_add(&cat, &name) as i32)
         }),
         (Handle::Global(g), "AddClanToEncyclopaedia") if g == "Journal" => f!(move |lua, (_, belong): (Value, i32)| {
             let s = shared(lua);
             let mut sh = s.borrow_mut();
-            if !sh.journal.clans.contains(&belong) {
-                sh.journal.clans.push(belong);
-                sh.journal.version += 1;
-            }
-            Ok(1)
+            let sh = &mut *sh;
+            let cat = sh.world.items.clone();
+            Ok(sh.journal.enc_add_clan(&cat, belong) as i32)
         }),
         (Handle::Global(g), "ShowAllInEncyclopaedia") if g == "Journal" => f!(move |lua, _: Value| {
-            shared(lua).borrow_mut().journal.encyclopaedia_all = true;
+            // `ShowAll`: все прототипы и все именованные группировки.
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let sh = &mut *sh;
+            let cat = sh.world.items.clone();
+            sh.journal.enc.add_all(&cat);
+            let mut named: Vec<i32> = cat.named_belongs.iter().copied().collect();
+            named.sort_unstable();
+            for b in named {
+                sh.journal.enc_add_clan(&cat, b);
+            }
+            sh.journal.version += 1;
             Ok(())
         }),
         // Сведения о картах (`LevelInfoManager`): видимость, известные и посещённые карты.
@@ -1976,6 +1987,22 @@ impl Script {
     /// Сейв (`LoadSavedGame` после загрузки карты): состояния квестов, ход и переменные триггеров,
     /// интерфейс (карты, видимость, журнал, радар), игровое время, отношения. Посещённые карты сейва
     /// ждут, когда игрок на них вернётся (`saved_maps`).
+    /// Начало карты для энциклопедии (`IE_CUST_START_LEVEL` → `OnStartLevel`, раз за игру) и машина игрока
+    /// (`SM_PLAYER_VEHICLE_CHANGED` при загрузке: `AddVehicle` — машина, части, группировка).
+    pub fn enc_start(&self) {
+        let mut sh = self.shared.borrow_mut();
+        let sh = &mut *sh;
+        let cat = sh.world.items.clone();
+        sh.journal.enc.init_once(&cat);
+        if let Some(v) = sh.world.player_vehicle() {
+            let proto = sh.world.get(v).map(|e| e.prototype.clone()).unwrap_or_default();
+            let belong = sh.world.get(v).map_or(-1, |e| e.belong);
+            let parts: Vec<(String, String)> = sh.world.parts_of(v).into_iter().filter_map(|(s, o)| Some((s, sh.world.get(o)?.prototype.clone()))).collect();
+            sh.journal.enc_add_vehicle(&cat, &proto, &parts, belong);
+        }
+        sh.journal.version += 1;
+    }
+
     pub fn apply_save(&mut self, l: &crate::save::Loaded) {
         self.shared.borrow_mut().world.stats = l.stats.clone();
         // Команды: путь и строй (`Team::LoadRuntimeValues`, `Formation`).
@@ -2595,6 +2622,32 @@ impl Script {
         let teams = std::mem::take(&mut self.shared.borrow_mut().world.dynamic.new_teams);
         for t in teams {
             attach_ai(&self.lua, t);
+        }
+        // Встреченное за шаг — в энциклопедию (`EncyclopaediaWnd::GameDataUpdate`).
+        {
+            let mut sh = self.shared.borrow_mut();
+            let sh = &mut *sh;
+            let (protos, clans, objs) = (std::mem::take(&mut sh.world.met_protos), std::mem::take(&mut sh.world.met_clans), std::mem::take(&mut sh.world.met_objs));
+            if !protos.is_empty() || !clans.is_empty() || !objs.is_empty() {
+                let cat = sh.world.items.clone();
+                for p in protos {
+                    sh.journal.enc_add(&cat, &p);
+                }
+                // `AddObj`: машина — `AddVehicle` (части из реестра), прочее — `AddPrototype`.
+                for o in objs {
+                    let Some(e) = sh.world.get(o) else { continue };
+                    let (proto, belong, vehicle) = (e.prototype.clone(), e.belong, matches!(e.kind, Kind::Vehicle(_)));
+                    if vehicle {
+                        let parts: Vec<(String, String)> = sh.world.parts_of(o).into_iter().filter_map(|(s, p)| Some((s, sh.world.get(p)?.prototype.clone()))).collect();
+                        sh.journal.enc_add_vehicle(&cat, &proto, &parts, belong);
+                    } else {
+                        sh.journal.enc_add(&cat, &proto);
+                    }
+                }
+                for c in clans {
+                    sh.journal.enc_add_clan(&cat, c);
+                }
+            }
         }
         // ИИ объектов: шаг двухуровневого автомата каждого (`AI::AIUpdate`).
         {

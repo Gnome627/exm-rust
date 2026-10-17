@@ -292,10 +292,9 @@ pub struct Journal {
     pub history: Vec<(String, Vec<i32>)>,
     /// Книги (`BooksWnd::Book`): `id` названия и текста.
     pub books: Vec<(String, String)>,
-    /// Энциклопедия: прототипы и группировки, о которых узнал игрок.
-    pub encyclopaedia: Vec<String>,
+    /// Энциклопедия (`EncyclopaediaWnd`): прототипы по темам и группировки, о которых узнал игрок.
+    pub enc: Encyclopaedia,
     pub clans: Vec<i32>,
-    pub encyclopaedia_all: bool,
     /// Счётчик перемен: окна журнала перестраиваются, когда он сдвинулся.
     pub version: u64,
     /// Описания динамических квестов по номеру объекта (`m_dynamicQuestInfos`).
@@ -562,7 +561,15 @@ impl Journal {
             self.books = bs.children_named("Book").map(|b| (b.attr("NameId").unwrap_or("").to_string(), b.attr("TextId").unwrap_or("").to_string())).collect();
         }
         if let Some(enc) = gui.child("Encyclopaedia") {
-            self.encyclopaedia = enc.child("Prototypes").into_iter().flat_map(|p| p.children_named("Theme")).flat_map(|t| t.attr("PrototypeNames").unwrap_or("").split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect();
+            // Прототипы добавятся по каталогу (`GameDataLoad` → `AddPrototype`), когда он будет под рукой.
+            self.enc = Encyclopaedia::default();
+            self.enc.pending = enc
+                .child("Prototypes")
+                .into_iter()
+                .flat_map(|p| p.children_named("Theme"))
+                .filter(|t| THEMES.contains(&t.attr("ThemeName").unwrap_or("")))
+                .flat_map(|t| t.attr("PrototypeNames").unwrap_or("").split_whitespace().map(str::to_string).collect::<Vec<_>>())
+                .collect();
             self.clans = enc.child("Clans").and_then(|c| c.attr("Belongs")).unwrap_or("").split_whitespace().filter_map(|v| v.parse().ok()).collect();
         }
         self.version += 1;
@@ -703,5 +710,166 @@ mod tests {
         assert!(q.modified);
         assert_eq!(q.level("r2m1").unwrap().target, Target::Point(Vec3::new(5.0, 6.0, 7.0)));
         assert!(q.level("r3m1").is_none());
+    }
+}
+
+/// Темы энциклопедии (`EncyclopaediaWnd::Theme`, `kThemeNames`) — и строки их названий.
+pub const THEMES: [&str; 8] = ["Vehicles", "VehicleParts", "Weapon", "Gadgets", "Affixes", "Goods", "Clans", "QuestItems"];
+pub const THEME_VEHICLES: usize = 0;
+pub const THEME_CB: usize = 1;
+pub const THEME_WEAPON: usize = 2;
+pub const THEME_GADGETS: usize = 3;
+pub const THEME_AFFIXES: usize = 4;
+pub const THEME_WARES: usize = 5;
+pub const THEME_CLANS: usize = 6;
+pub const THEME_QUEST_ITEMS: usize = 7;
+
+/// Данные энциклопедии: прототипы по темам в порядке появления (`m_prototypesByTheme`), уже видимые
+/// (`m_visiblePrototypeIds`), видимый родственник невидимой машины (`m_relatedPrototypeIds`), заведена ли
+/// (`m_bInitedOnce`), прототипы из сейва, ждущие каталога.
+#[derive(Clone, Debug, Default)]
+pub struct Encyclopaedia {
+    pub themes: std::collections::BTreeMap<usize, Vec<String>>,
+    visible: std::collections::HashSet<String>,
+    related: HashMap<String, String>,
+    inited: bool,
+    pending: Vec<String>,
+}
+
+impl Encyclopaedia {
+    /// `GetThemeByResourceId`: машина, кабина или кузов, орудие, гаджет, товар, квестовый предмет.
+    pub fn theme_of(cat: &crate::repository::Catalog, proto: &str) -> Option<usize> {
+        let res = cat.resource_of(proto)?;
+        let kind = |r: &str| cat.resources.kind_of(res, r);
+        if kind("vehicle") {
+            Some(THEME_VEHICLES)
+        } else if kind("cabin") || kind("basket") {
+            Some(THEME_CB)
+        } else if kind("gun") {
+            Some(THEME_WEAPON)
+        } else if kind("gadget") {
+            Some(THEME_GADGETS)
+        } else if kind("goods") {
+            Some(THEME_WARES)
+        } else if kind("quest_item") {
+            Some(THEME_QUEST_ITEMS)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_visible(&self, proto: &str) -> bool {
+        self.visible.contains(&proto.to_ascii_lowercase())
+    }
+
+    /// `AddPrototype`: тема по типу ресурса; невидимая в энциклопедии машина показывается видимым
+    /// родственником. Ответ — удалось ли (уже видимый — тоже удача).
+    pub fn add(&mut self, cat: &crate::repository::Catalog, proto: &str) -> bool {
+        let key = proto.to_ascii_lowercase();
+        if self.visible.contains(&key) {
+            return true;
+        }
+        let Some(&(vis, _, _)) = cat.enc.get(&key) else { return false };
+        let Some(theme) = Self::theme_of(cat, proto) else { return false };
+        let shown = if vis { Some(key.clone()) } else { self.related.get(&key).cloned() };
+        let Some(shown) = shown else { return true };
+        if self.visible.contains(&shown) {
+            return true;
+        }
+        // Имя — как записано в данных.
+        let name = cat.order.iter().find(|n| n.eq_ignore_ascii_case(&shown)).cloned().unwrap_or(shown.clone());
+        self.themes.entry(theme).or_default().push(name);
+        self.visible.insert(shown);
+        true
+    }
+
+    /// `OnStartLevel` (раз за игру): видимые родственники невидимых машин (`CacheRelatedPrototypes`) и всегда
+    /// видимые товары (`InitAlwaysVisiblePrototypes`); дальше — прототипы из сейва.
+    pub fn init_once(&mut self, cat: &crate::repository::Catalog) {
+        if !self.inited {
+            self.inited = true;
+            self.related.clear();
+            let vehicles: Vec<&String> = cat.order.iter().filter(|n| cat.resource_of(n).is_some_and(|r| cat.resources.kind_of(r, "vehicle"))).collect();
+            let mut by_parent: HashMap<String, String> = HashMap::new();
+            for n in &vehicles {
+                let Some((vis, abs, parent)) = cat.enc.get(&n.to_ascii_lowercase()) else { continue };
+                if !abs && *vis {
+                    by_parent.entry(parent.clone()).or_insert_with(|| n.to_ascii_lowercase());
+                }
+            }
+            for n in &vehicles {
+                let key = n.to_ascii_lowercase();
+                let Some((vis, abs, parent)) = cat.enc.get(&key) else { continue };
+                if *vis {
+                    continue;
+                }
+                let k = if *abs { &key } else { parent };
+                if let Some(v) = by_parent.get(k) {
+                    self.related.insert(key.clone(), v.clone());
+                }
+            }
+            let goods: Vec<String> = cat.order.iter().filter(|n| cat.resource_of(n).is_some_and(|r| cat.resources.kind_of(r, "goods"))).cloned().collect();
+            for g in goods {
+                self.add(cat, &g);
+            }
+        }
+        for p in std::mem::take(&mut self.pending) {
+            self.add(cat, &p);
+        }
+    }
+
+    /// `ShowAll`: все прототипы.
+    pub fn add_all(&mut self, cat: &crate::repository::Catalog) {
+        let all = cat.order.clone();
+        for p in all {
+            self.add(cat, &p);
+        }
+    }
+
+    /// `GameDataSave`: узел `Encyclopaedia` — темы по порядку и группировки.
+    pub fn save_xml(&self, clans: &[i32]) -> xml::Element {
+        let mut enc = xml::Element::new("Encyclopaedia");
+        let ps = enc.add(xml::Element::new("Prototypes"));
+        for (theme, names) in &self.themes {
+            ps.add(xml::Element::new("Theme")).set("ThemeName", THEMES[*theme]).set("PrototypeNames", names.join(" "));
+        }
+        enc.add(xml::Element::new("Clans")).set("Belongs", clans.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" "));
+        enc
+    }
+}
+
+impl Journal {
+    /// `AddClan`: только именованные группировки, каждая раз.
+    pub fn enc_add_clan(&mut self, cat: &crate::repository::Catalog, belong: i32) -> bool {
+        if self.clans.contains(&belong) {
+            return true;
+        }
+        if !cat.named_belongs.contains(&belong) {
+            return false;
+        }
+        self.clans.push(belong);
+        self.version += 1;
+        true
+    }
+
+    /// `AddPrototype` с пересчётом окон.
+    pub fn enc_add(&mut self, cat: &crate::repository::Catalog, proto: &str) -> bool {
+        let before = self.enc.visible.len();
+        let ok = self.enc.add(cat, proto);
+        if self.enc.visible.len() != before {
+            self.version += 1;
+        }
+        ok
+    }
+
+    /// `AddVehicle`: машина, её части кроме шасси, группировка.
+    pub fn enc_add_vehicle(&mut self, cat: &crate::repository::Catalog, proto: &str, parts: &[(String, String)], belong: i32) {
+        self.enc_add(cat, proto);
+        for (slot, p) in parts {
+            if !slot.eq_ignore_ascii_case("CHASSIS") {
+                self.enc_add(cat, p);
+            }
+        }
+        self.enc_add_clan(cat, belong);
     }
 }
