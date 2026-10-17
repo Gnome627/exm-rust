@@ -104,6 +104,7 @@ pub fn load(game: &Game, map_dir: &Path) -> Vec<Zone> {
                 // Время между волнами берётся из объекта сцены; у прототипа оно читается, но в
                 // оригинале не используется — без записи в сцене 30 с.
                 let timeout = o.attr_f32("DropOutTimeOut").unwrap_or(30.0);
+                let rt = o.child("Runtime");
                 let angle = game.prototype_attr(proto, "DropOutSegmentAngle").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(180);
                 out.push(Zone {
                     name: o.attr("Name").unwrap_or("").to_string(),
@@ -116,9 +117,10 @@ pub fn load(game: &Game, map_dir: &Path) -> Vec<Zone> {
                     blind: (num("BlindTeamDist", 1_000_000.0), num("BlindTeamTime", 0.0)),
                     drop_cos: ((angle / 2) as f32).to_radians().cos(),
                     base_timeout: timeout,
-                    timeout,
-                    time: 0.0,
-                    inside: o.attr("HadPlayerInside").is_some_and(|v| v.trim() == "1"),
+                    // Сейв (`InfectionZone::LoadRuntimeValues`): нынешний таймаут волны, сколько прошло, был ли игрок.
+                    timeout: rt.and_then(|r| r.attr_f32("CurrentDropOutTimeOut")).unwrap_or(timeout),
+                    time: rt.and_then(|r| r.attr_f32("DropOutTime")).unwrap_or(0.0),
+                    inside: rt.and_then(|r| r.attr("HadPlayerInside")).or(o.attr("HadPlayerInside")).is_some_and(|v| v.trim() == "1"),
                     team: None,
                     beyond_critical: 0.0,
                     beyond_blind: 0.0,
@@ -166,6 +168,11 @@ impl Zone {
     }
 
     /// Игрок в многоугольнике зоны.
+    /// Ход зоны для сейва (`InfectionZone::SaveRuntimeValues`): таймаут волны, сколько прошло, был ли игрок внутри.
+    pub fn runtime(&self) -> (f32, f32, bool) {
+        (self.timeout, self.time, self.inside)
+    }
+
     pub fn contains(&self, p: Vec3) -> bool {
         inside(&self.polygon, Vec2::new(p.x, p.z))
     }

@@ -343,8 +343,15 @@ engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1
   (`Script::apply_save`; состояния триггеров ждут в `World::saved_triggers`). Номера объектов сейва сохраняются:
   места до наибольшего `ObjectId` резервируются пустыми, `World::want` ставит следующий `add` на свой номер (объекты,
   части, предметы, триггеры). Город с `ShouldInitializeWorkshops="0"` товары не генерирует (`shop::restore_town`),
-  поручения встают из узлов `DynamicQuest*` (`dynquests::Manager::load_saved`). Пишет движок в
+  поручения встают из узлов `DynamicQuest*` (`dynquests::Manager::load_saved`), ИИ — из `<AI>` (`Ai::load_xml`, после того
+  как скрипты заведут ИИ), команды — путь и строй (`World::saved_teams`), странники — `<Wanderers>` менеджера, а бой
+  заново заводит `wander_teams` по командам из сейва. Части машин ИИ в реестре не живут: сейв берёт их из боя
+  (`Snapshot::unit_parts`), загрузка — через `<Parts>` сцены (`level::scene_parts` → `vehicle::build_with`); в реестр части
+  встают только у машины игрока. Машины сцены связываются с реестром по `ObjectId` (`PlayerStart::id`). Пишет движок в
   `exm_profile/profiles/<профиль>/saves/`, сейвы игры в `data/profiles` только читает.
+- **Бой ИИ не держит скрипты во время выстрелов.** `Drive::fight` решает под замком `Shared`, а `work_guns` зовёт после
+  `drop(guard)`: мгновенное попадание может убить машину, а гибель (`kill_unit`) сама берёт `Shared`. Снятие роли
+  (`set_tactic(None)`) выводит машину из боя — иначе «в бою» без роли машина не оглядывается и не стреляет.
 - **Окно сообщения скрипта — сопрограмма.** `mlua` 0.10 не уступает из функции Rust, поэтому `MsgManager:ShowMsgBox`
   — функция Lua: просьба в движок (`__AskMsgBox`) и `coroutine.yield`; каждый триггер вызывается сопрограммой
   (`Script::run_triggers`), уступивший ждёт `Script::answer`, а с ним и вся игра (`Drive::modal`), как `DoModal` с паузой.

@@ -1268,8 +1268,15 @@ impl Drive {
         let player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
         let mut others = Vec::new();
         for other in &level.vehicles {
-            match vehicle::build(game, &other.prototype) {
-                Ok(spec) => others.push(Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong)),
+            // Части из сцены (сейв: что выдал генератор), здоровье — из сейва.
+            match vehicle::build_with(game, &other.prototype, &other.parts) {
+                Ok(spec) => {
+                    let mut unit = Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong);
+                    if let Some(h) = other.health {
+                        unit.health = h.min(unit.max_health);
+                    }
+                    others.push(unit);
+                }
                 Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
             }
         }
@@ -1701,6 +1708,13 @@ impl Drive {
             return;
         }
         let Some(script) = self.script.as_ref() else { return };
+        // Ворота — как их поставили скрипты (`SetOpenGateToPlayer`).
+        {
+            let sh = script.shared.borrow();
+            for t in &mut self.towns {
+                t.open_gate = !sh.world.closed_gates.contains(&t.entity);
+            }
+        }
         let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
         let now = {
             let sh = script.shared.borrow();
@@ -2588,6 +2602,16 @@ impl Drive {
         }
         let again = visited.is_some();
         self.zones = zones::load(game, &map_dir);
+        // Банда зоны из сейва — её ребёнок-команда (`InfectionZone::AddChild`); номер для имени следующей — дальше.
+        for z in &mut self.zones {
+            let Some(zone) = w.find(&z.name) else { continue };
+            let teams = w.entities[zone as usize].children.iter().copied().filter(|&c| w.get(c).is_some_and(|e| e.alive && crate::script::is_team(&e.class)));
+            for t in teams {
+                z.team = Some(t);
+                let n = w.entities[t as usize].name.rsplit("_Team").next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+                self.zone_seq = self.zone_seq.max(n);
+            }
+        }
         // Странники: у точки без своей локации менеджер заводит `genericLocation` радиусом 30 м
         // (`_InternalPostLoad`).
         self.wanderers = wanderers::load(game, &map_dir);
@@ -2603,6 +2627,21 @@ impl Drive {
                 e.pos = Vec3::new(p.pos.x, level.terrain.height(p.pos.x, p.pos.y), p.pos.y);
                 e.radius = wanderers::WAYPOINT_RADIUS;
                 w.add(e);
+            }
+        }
+        // Команды странников из сейва: менеджер помнит их состояния, бою нужна запись команды
+        // (вид, охрана, ждёт ли игрока, обидчик — из `CaravanTeam` сейва).
+        for (mi, m) in self.wanderers.iter().enumerate() {
+            for team in m.saved_teams() {
+                let Some(e) = w.get(team).filter(|e| e.alive) else { continue };
+                let kind = if e.class == "CaravanTeam" { wanderers::Kind::Caravan } else { wanderers::Kind::Vagabond };
+                let node = w.saved_teams.get(&team);
+                let attr = |k: &str| node.and_then(|n| n.attr(k).or_else(|| n.child("Runtime").and_then(|r| r.attr(k))));
+                let int = |k: &str| attr(k).and_then(|v| v.trim().parse::<i32>().ok()).filter(|&v| v >= 0);
+                let remove_when_empty = kind == wanderers::Kind::Vagabond && attr("RemoveWhenChildrenDead").or_else(|| game.prototype_attr(&e.prototype, "RemoveWhenChildrenDead")).is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
+                let guards = attr("GuardVehicles").unwrap_or("").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                let waiting = attr("WaitingForPlayerToMoveout").is_some_and(|v| v.trim() == "1");
+                self.wander_teams.insert(team, wanderers::Team { kind, manager: mi, remove_when_empty, waiting, guard_team: int("GuardTeamId"), guards, attacker: int("CurAttackerId") });
             }
         }
         if !self.wanderers.is_empty() {
@@ -2639,7 +2678,7 @@ impl Drive {
             .collect();
         self.turret_of = self.turret_ids.iter().enumerate().filter_map(|(t, id)| Some(((*id)?, t))).collect();
         let mut entities = vec![w.player_vehicle()];
-        entities.extend(level.vehicles.iter().map(|v| w.find(&v.name).filter(|_| !v.name.is_empty())));
+        entities.extend(level.vehicles.iter().map(|v| v.id.filter(|&id| w.get(id).is_some_and(|e| e.alive && matches!(e.kind, world::Kind::Vehicle(_)))).or_else(|| w.find(&v.name).filter(|_| !v.name.is_empty()))));
         for (n, id) in entities.iter().enumerate() {
             if let Some(e) = id.and_then(|id| w.get_mut(id)) {
                 e.kind = Kind::Vehicle(Some(n));
@@ -2746,6 +2785,22 @@ impl Drive {
             levels: &sh.levels,
             radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
             camera,
+            zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
+            // Машины ИИ: части в реестре не живут — берутся из боя.
+            unit_parts: (0..self.others.len())
+                .filter(|&i| !self.others[i].dead)
+                .filter_map(|i| {
+                    let id = self.entity_of(Who::Other(i))?;
+                    let u = &self.others[i];
+                    let mut seen = HashSet::new();
+                    let parts = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+                    Some((id, (parts, u.health)))
+                })
+                .collect(),
+            ais: &sh.ais,
+            wanderers: &self.wanderers,
+            wander_teams: &self.wander_teams,
+            teams: &sh.teams,
             weather: self.weather.as_ref().map(|w| (w.kind().name.clone(), w.day_time)),
         };
         crate::save::write(&snapshot, dir, name, screenshot)
@@ -3100,14 +3155,21 @@ impl Drive {
                 }
             }
         }
-        sh.roles = roles.into_iter().filter(|(id, _)| !dropped.contains(id) && self.who_of(*id).is_some_and(|w| self.unit(w).is_some_and(|u| !u.dead))).collect();
+        // Роль снимается с погибшей машины; машина, ещё не вставшая в бой (после загрузки сейва или
+        // высадки), роль сохраняет, пока жива в реестре.
+        sh.roles = roles
+            .into_iter()
+            .filter(|(id, _)| !dropped.contains(id) && self.who_of(*id).map_or(sh.world.get(*id).is_some_and(|e| e.alive), |w| self.unit(w).is_some_and(|u| !u.dead)))
+            .collect();
         for id in dropped {
             if let Some(team) = sh.team_of(id) {
                 combat::set_tactic(sh, team, None);
             }
         }
         // Стрельба машин ИИ (`FireFromWeaponAI`): очередь — пауза, прицел туда, где цель была
-        // недавно, с разбросом.
+        // недавно, с разбросом. Решения — под замком скриптов, выстрелы — после: попадание может
+        // убить машину, а гибель (`kill_unit`) сама берёт скрипты.
+        let mut shots = Vec::new();
         for i in 0..self.others.len() {
             if self.others[i].dead {
                 continue;
@@ -3119,7 +3181,7 @@ impl Drive {
             let attacking = forced.is_some() || id.and_then(|id| sh.fighters.get(&id)).is_some_and(|f| f.attacking);
             let order = self.others[i].gunner.order.take();
             let Some(target) = forced.map(Some).or(order).filter(|_| attacking) else {
-                self.work_guns(game, level, Who::Other(i), chassis, None, false, None);
+                shots.push((i, chassis, None, false, None));
                 continue;
             };
             let mut enable = target.is_some();
@@ -3151,7 +3213,14 @@ impl Drive {
                     None => enable = false,
                 }
             }
-            self.work_guns(game, level, Who::Other(i), chassis, aim, enable, enable.then_some((point, target_who)));
+            shots.push((i, chassis, aim, enable, enable.then_some((point, target_who))));
+        }
+        drop(guard);
+        for (i, chassis, aim, enable, gate) in shots {
+            if self.others[i].dead {
+                continue;
+            }
+            self.work_guns(game, level, Who::Other(i), chassis, aim, enable, gate);
         }
     }
 

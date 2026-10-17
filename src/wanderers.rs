@@ -227,7 +227,60 @@ impl Manager {
             println!("странники {}: нет ни караванов, ни бродяг — менеджер пропущен", m.name);
             return None;
         }
+        // Сейв: время до новой команды (`LoadRuntimeValues`) и команды в пути
+        // (`_LoadWanderersStatesFromXML`; путь строится заново по концам).
+        if let Some(t) = o.child("Runtime").and_then(|r| r.attr_f32("TimeBeforeReborn")) {
+            m.timer = t;
+        }
+        if let Some(ws) = o.child("Wanderers") {
+            m.waiting = tokens(ws.attr("WaitingVagabonds").unwrap_or(""), ",").filter_map(|t| t.trim().parse().ok()).collect();
+            let mut team = -1;
+            for st in ws.children_named("TeamState") {
+                let int = |k: &str| st.attr(k).and_then(|v| v.trim().parse::<i64>().ok());
+                team = int("TeamId").map_or(team, |v| v as i32);
+                let mut state = State {
+                    waypoint: int("WayPointIndex").unwrap_or(0).max(0) as usize,
+                    path_index: int("PrecisePathIndex").unwrap_or(0).max(0) as usize,
+                    caravan: int("CaravanInfoIndex").unwrap_or(0).max(0) as usize,
+                    timeout: st.attr_f32("Timeout").unwrap_or(0.0),
+                    ..Default::default()
+                };
+                let (b, e) = (int("PrecisePathBegin").unwrap_or(0).max(0) as usize, int("PrecisePathEnd").unwrap_or(0).max(0) as usize);
+                if b < m.points.len() && e < m.points.len() {
+                    m.set_path(&mut state, b, e);
+                }
+                m.states.insert(team, state);
+            }
+        }
         Some(m)
+    }
+
+    /// В сейв (`SaveRuntimeValues`, `_SaveWanderersStatesToXML`): время до новой команды и команды в пути.
+    pub fn save_into(&self, n: &mut xml::Element) {
+        n.child_or_add("Runtime").set("TimeBeforeReborn", format!("{:.3}", self.timer));
+        n.children.retain(|c| c.name != "Wanderers");
+        if self.states.is_empty() {
+            return;
+        }
+        let ws = n.add(xml::Element::new("Wanderers"));
+        if !self.waiting.is_empty() {
+            ws.set("WaitingVagabonds", self.waiting.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+        }
+        for (team, s) in &self.states {
+            ws.add(xml::Element::new("TeamState"))
+                .set("TeamId", team)
+                .set("WayPointIndex", s.waypoint)
+                .set("PrecisePathIndex", s.path_index)
+                .set("CaravanInfoIndex", s.caravan)
+                .set("PrecisePathBegin", s.begin)
+                .set("PrecisePathEnd", s.end)
+                .set("Timeout", format!("{:.3}", s.timeout));
+        }
+    }
+
+    /// Команды менеджера из сейва: в пути и отдыхающие бродяги.
+    pub fn saved_teams(&self) -> Vec<i32> {
+        self.states.keys().chain(self.waiting.iter()).copied().collect()
     }
 
     /// Шаг (`WanderersManager::Update`): новая команда раз в `RebornTimeout`, пока есть место, и

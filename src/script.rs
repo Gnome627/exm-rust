@@ -799,6 +799,19 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     let size = shared(lua).borrow().world.get(id).map_or(Vec3::ONE, |e| e.size);
                     vector(lua, size)
                 }),
+                // `Town::SetOpenGateToPlayer` / `GetOpenGateToPlayer`: пускает ли город игрока.
+                "SetOpenGateToPlayer" => f!(move |lua, (_, open): (Value, Value)| {
+                    let open = !matches!(open, Value::Nil | Value::Boolean(false)) && !matches!(open, Value::Integer(0)) && !matches!(open, Value::Number(n) if n == 0.0);
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    if open {
+                        w.closed_gates.remove(&id);
+                    } else {
+                        w.closed_gates.insert(id);
+                    }
+                    Ok(())
+                }),
+                "GetOpenGateToPlayer" => f!(move |lua, _: Value| Ok(flag(!shared(lua).borrow().world.closed_gates.contains(&id)))),
                 "AddChild" => f!(move |lua, (_, child): (Value, AnyUserData)| {
                     if let Handle::Entity(c) = *child.borrow::<Handle>()? {
                         let s = shared(lua);
@@ -1957,6 +1970,43 @@ impl Script {
     /// интерфейс (карты, видимость, журнал, радар), игровое время, отношения. Посещённые карты сейва
     /// ждут, когда игрок на них вернётся (`saved_maps`).
     pub fn apply_save(&mut self, l: &crate::save::Loaded) {
+        // Команды: путь и строй (`Team::LoadRuntimeValues`, `Formation`).
+        let teams = std::mem::take(&mut self.shared.borrow_mut().world.saved_teams);
+        for (id, n) in teams {
+            let mut sh = self.shared.borrow_mut();
+            let path: Option<Vec<glam::Vec2>> = n.child("Path").and_then(|p| p.attr("PathPoints")).map(|t| {
+                t.split(';').filter_map(|xy| {
+                    let (x, z) = xy.split_once(',')?;
+                    Some(glam::Vec2::new(x.trim().parse().ok()?, z.trim().parse().ok()?))
+                }).collect()
+            });
+            let state = sh.team_state(id);
+            if let Some(f) = n.child("Formation") {
+                let v = |k: &str| f.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
+                if let Some(p) = v("Pos") {
+                    state.formation.pos = p;
+                }
+                if let Some(d) = v("Direction") {
+                    state.formation.dir = d;
+                }
+                state.formation.set_path(path.clone());
+                if let Some(np) = f.attr("NumPathPoint").and_then(|v| v.trim().parse::<i32>().ok()) {
+                    state.formation.point = np;
+                }
+            } else if let Some(p) = path {
+                state.formation.set_path(Some(p));
+            }
+        }
+        // ИИ объектов: заводится по матрице прототипа и получает записанное состояние.
+        let saved = std::mem::take(&mut self.shared.borrow_mut().world.saved_ais);
+        let mut ids: Vec<i32> = saved.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            attach_ai(&self.lua, id);
+            if let Some(ai) = self.shared.borrow_mut().ais.get_mut(&id) {
+                ai.load_xml(&saved[&id]);
+            }
+        }
         if let Some(q) = &l.quests {
             let mut doc = q.clone();
             doc.name = "quests".into();

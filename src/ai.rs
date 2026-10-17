@@ -217,6 +217,78 @@ impl Ai {
         Ai { matrix: Some(matrix), ..Default::default() }
     }
 
+    /// Узел `<AI>` сейва (`AI::SaveAIToXML`): флаги, очередь команд и оба стека; очереди сообщений
+    /// оригинал не пишет.
+    pub fn save_xml(&self) -> crate::formats::xml::Element {
+        use crate::formats::xml::Element;
+        let mut n = Element::new("AI");
+        n.set("StateStack2Changed", self.stack2_changed as i32)
+            .set("CommandProcessed", self.command_processed as i32)
+            .set("CommandStackOpen", self.command_stack_open as i32)
+            .set("CurCommand", self.cur_command);
+        fn params(n: &mut Element, ps: &[Param]) {
+            for (i, p) in ps.iter().enumerate() {
+                let e = n.add(Element::new(&format!("Param_{i}")));
+                match *p {
+                    Param::Undefined => e.set("GAIParam_Type", "AIPARAM_UNDEFINE"),
+                    Param::Id(v) => e.set("GAIParam_Type", "AIPARAM_ID").set("GAIParam_Value", v),
+                    Param::Float(v) => e.set("GAIParam_Type", "AIPARAM_FLOAT").set("GAIParam_Value", format!("{v:.3}")),
+                    Param::Vec(v) => e.set("GAIParam_Type", "AIPARAM_VECTOR").set("GAIParam_Value", format!("{:.3} {:.3} {:.3}", v.x, v.y, v.z)),
+                };
+            }
+        }
+        for (i, c) in self.commands.iter().enumerate() {
+            let e = n.add(Element::new(&format!("Command_{i}")));
+            e.set("Num", c.num).set("Remove", c.remove_after as i32);
+            params(e, &c.params);
+        }
+        for (name, stack) in [("Stack1Element_", &self.stack1), ("Stack2Element_", &self.stack2)] {
+            for (i, s) in stack.iter().enumerate() {
+                let e = n.add(Element::new(&format!("{name}{i}")));
+                e.set("StateNum", s.state);
+                params(e, &s.params);
+            }
+        }
+        n
+    }
+
+    /// `AI::LoadAIFromXML`: всё, что записал `save_xml`; номер текущей команды вне очереди — 0.
+    pub fn load_xml(&mut self, n: &crate::formats::xml::Element) {
+        use crate::formats::xml::Element;
+        let flag = |k: &str| n.attr(k).is_some_and(|v| v.trim() != "0");
+        self.stack2_changed = flag("StateStack2Changed");
+        self.command_processed = flag("CommandProcessed");
+        self.command_stack_open = flag("CommandStackOpen");
+        fn params(e: &Element) -> Vec<Param> {
+            (0..)
+                .map_while(|i| e.child(&format!("Param_{i}")))
+                .map(|p| {
+                    let v = p.attr("GAIParam_Value").unwrap_or("");
+                    match p.attr("GAIParam_Type").unwrap_or("") {
+                        "AIPARAM_ID" => Param::Id(v.trim().parse().unwrap_or(-1)),
+                        "AIPARAM_FLOAT" => Param::Float(v.trim().parse().unwrap_or(0.0)),
+                        "AIPARAM_VECTOR" => {
+                            let f: Vec<f32> = v.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                            Param::Vec(Vec3::new(f.first().copied().unwrap_or(0.0), f.get(1).copied().unwrap_or(0.0), f.get(2).copied().unwrap_or(0.0)))
+                        }
+                        _ => Param::Undefined,
+                    }
+                })
+                .collect()
+        }
+        let num = |e: &Element, k: &str| e.attr(k).and_then(|v| v.trim().parse::<usize>().ok());
+        self.commands = (0..)
+            .map_while(|i| n.child(&format!("Command_{i}")))
+            .map(|c| Message { num: num(c, "Num").unwrap_or(NONE), params: params(c), remove_after: c.attr("Remove").is_some_and(|v| v.trim() != "0") })
+            .collect();
+        self.cur_command = num(n, "CurCommand").filter(|&c| c < self.commands.len()).unwrap_or(0);
+        let stack = |name: &str| (0..).map_while(|i| n.child(&format!("{name}{i}"))).map(|s| StackState { state: num(s, "StateNum").unwrap_or(NONE), params: params(s) }).collect();
+        self.stack1 = stack("Stack1Element_");
+        self.stack2 = stack("Stack2Element_");
+        self.messages1.clear();
+        self.messages2.clear();
+    }
+
     /// Команда скрипта (`PutCommand`): открытая очередь дописывается, закрытая начинается заново.
     pub fn put_command(&mut self, num: usize, params: Vec<Param>) {
         if !self.command_stack_open {

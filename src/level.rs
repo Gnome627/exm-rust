@@ -172,6 +172,40 @@ pub struct PlayerStart {
     pub belong: i32,
     /// Имя объекта сцены: по нему его находят скрипты.
     pub name: String,
+    /// Части из `<Parts>` объекта (гнездо, прототип): `<Part id Prototype>` сцены карты или узлы-гнёзда
+    /// сейва (`<CABIN present Prototype>`); пусто — части прототипа.
+    pub parts: Vec<(String, String)>,
+    /// Здоровье машины из сейва (`Runtime` шасси).
+    pub health: Option<f32>,
+    /// Номер объекта из сейва (`ObjectId`): по нему, а не по имени, машина связывается с реестром —
+    /// у странников имена одинаковые (`Wanderer`).
+    pub id: Option<i32>,
+}
+
+/// Части машины из её `<Parts>` (`Vehicle::LoadFromXML`) и здоровье шасси из сейва.
+pub fn scene_parts(obj: &xml::Element) -> (Vec<(String, String)>, Option<f32>) {
+    let Some(ps) = obj.child("Parts") else { return (Vec::new(), None) };
+    let mut health = None;
+    let parts = ps
+        .children
+        .iter()
+        .filter_map(|p| {
+            let slot = if p.name.eq_ignore_ascii_case("Part") {
+                p.attr("id")?
+            } else {
+                // Гнездо сейва: `present` — часть стоит.
+                if !p.attr("present").is_some_and(|v| matches!(v.trim(), "1" | "yes" | "true")) {
+                    return None;
+                }
+                p.name.as_str()
+            };
+            if slot.eq_ignore_ascii_case("CHASSIS") {
+                health = health.or_else(|| p.child("Runtime").and_then(|r| r.attr_f32("Health")));
+            }
+            Some((slot.to_string(), p.attr("Prototype")?.to_string()))
+        })
+        .collect();
+    (parts, health)
 }
 
 thread_local! {
@@ -439,6 +473,9 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
     let p = car.attr_floats("Pos").filter(|p| p.len() >= 3)?;
     Some(PlayerStart {
         prototype: car.attr("Prototype")?.to_string(),
+        parts: Vec::new(),
+        health: None,
+        id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
         name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
         pos: Vec3::new(p[0], p[1], p[2]),
@@ -458,6 +495,9 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         match pos {
             Some(p) if game.prototype_attr(proto, "Class") == Some("Vehicle") => out.push(PlayerStart {
                 prototype: proto.to_string(),
+                parts: scene_parts(obj).0,
+                health: scene_parts(obj).1,
+                id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
                 name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),

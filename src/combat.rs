@@ -609,11 +609,14 @@ pub fn set_attacking(sh: &mut Shared, vehicle: i32, attacking: bool) {
 }
 
 /// Тактика команды (`Team::SetTeamTactic`): без тактики роли у машин отбираются
-/// (`TeamRoleManager::ClearRoles`), новая тактика роли не трогает — их раздают следом.
+/// (`TeamRoleManager::ClearRoles`), и машина без роли выходит из боя (`~VehicleRole` —
+/// `SetAttackStatus(ATTACK_IDLE)`); новая тактика роли не трогает — их раздают следом.
 pub fn set_tactic(sh: &mut Shared, team: i32, tactic: Option<usize>) {
     if tactic.is_none() {
         for v in sh.team_vehicles(team) {
-            sh.roles.remove(&v);
+            if sh.roles.remove(&v).is_some() {
+                set_attacking(sh, v, false);
+            }
         }
     }
     sh.team_state(team).tactic = tactic;

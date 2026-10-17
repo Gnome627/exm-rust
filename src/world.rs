@@ -239,6 +239,8 @@ pub struct World {
     pub inactive: std::collections::HashSet<i32>,
     /// Разрушенные города (`IsRuined`).
     pub ruined: std::collections::HashSet<i32>,
+    /// Города, закрывшие ворота игроку (`m_bOpenGateToPlayer` = 0, свойство `OpenGateToPlayer`).
+    pub closed_gates: std::collections::HashSet<i32>,
     /// Исходный узел объекта в сцене карты или сейва — без детей-объектов и хода (`Runtime`, `Parts`,
     /// `Repository`, переменные): из него сейв пишет объект со всем, чего движок сам не моделирует.
     pub src: HashMap<i32, xml::Element>,
@@ -247,6 +249,10 @@ pub struct World {
     pub saved_triggers: HashMap<String, crate::save::TriggerState>,
     /// Номер, который получит следующий `add` (`ObjectId` сейва, `AddWithOwnObjId`), если место свободно.
     want_id: Option<i32>,
+    /// ИИ объектов из сейва (`<AI>`): кладётся поверх, когда скрипты заведут ИИ (`Script::apply_save`).
+    pub saved_ais: HashMap<i32, xml::Element>,
+    /// Узлы команд из сейва (без детей-объектов): путь, строй, ход каравана.
+    pub saved_teams: HashMap<i32, xml::Element>,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
     pub part_ids: HashMap<String, i32>,
 }
@@ -437,7 +443,18 @@ impl World {
                 self.load_counters(game, obj, id);
             }
             self.src.insert(id, crate::save::strip(obj));
+            if let Some(ai) = obj.child("AI") {
+                self.saved_ais.insert(id, ai.clone());
+            }
+            if crate::script::is_team(&self.entities[id as usize].class) && (obj.child("Runtime").is_some() || obj.child("Path").is_some()) {
+                let mut t = obj.clone();
+                t.children.retain(|c| c.name != "Object");
+                self.saved_teams.insert(id, t);
+            }
             self.load_saved(game, obj, id);
+            if obj.attr("OpenGateToPlayer").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")) {
+                self.closed_gates.insert(id);
+            }
             if dq {
                 let proto = self.entities[id as usize].prototype.clone();
                 self.dynamic.load_saved(id, &proto, obj);
@@ -467,7 +484,10 @@ impl World {
         if let Some(q) = obj.child("QuestItems").and_then(|q| q.attr("PrototypeNames")) {
             self.quest_items = q.split_whitespace().map(str::to_string).collect();
         }
-        let vehicle = matches!(self.entities[id as usize].kind, Kind::Vehicle(_));
+        // Части в реестре — только у машины игрока (у чужих машин их там нет: бой собирает их по
+        // `<Parts>` сцены — `level::scene_parts`).
+        let vehicle = matches!(self.entities[id as usize].kind, Kind::Vehicle(_))
+            && self.entities[id as usize].parent.and_then(|p| self.get(p)).is_some_and(|p| p.prototype.eq_ignore_ascii_case("player"));
         if let (true, Some(parts)) = (vehicle, obj.child("Parts")) {
             let mut basket = None;
             for p in &parts.children {

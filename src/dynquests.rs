@@ -263,8 +263,8 @@ impl Manager {
             too_far: float("TimePlayerIsTooFar").unwrap_or(0.0),
             had_vehicles: int("CaravanId").is_some_and(|c| c != -1),
             arrived: Vec::new(),
-            // Убитые с начала охоты: в оригинале — статистика минус `FragsAtStart`, у движка статистики нет.
-            frags: int("Frags").unwrap_or(0),
+            // Убитые за охоту: `m_fragsAtStart` оригинала — сам счётчик (растёт с каждым убийством).
+            frags: int("FragsAtStart").unwrap_or(0),
             time_passed: float("TimePassed").unwrap_or(-1.0),
         };
         if hunt && status == Status::Processing {
@@ -288,7 +288,7 @@ impl Manager {
                 rt.set("CaravanId", q.caravan).set("LocationId", q.location).set("TimePlayerIsTooFar", format!("{:.3}", q.too_far));
             }
             Type::Hunt => {
-                rt.set("TimePassed", format!("{:.3}", q.time_passed)).set("FragsAtStart", 0).set("Frags", q.frags);
+                rt.set("TimePassed", format!("{:.3}", q.time_passed)).set("FragsAtStart", q.frags);
             }
             _ => {}
         }

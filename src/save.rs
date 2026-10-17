@@ -142,7 +142,7 @@ pub struct TriggerState {
 pub fn strip(obj: &Element) -> Element {
     let mut n = obj.clone();
     n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId") && !k.eq_ignore_ascii_case("present") && !k.eq_ignore_ascii_case("PosX") && !k.eq_ignore_ascii_case("PosY"));
-    const DROP: [&str; 9] = ["Object", "Runtime", "Parts", "Repository", "Variable", "QuestItems", "Prefix", "Suffix", "Trailer"];
+    const DROP: [&str; 13] = ["Object", "Runtime", "Parts", "Repository", "Variable", "QuestItems", "Prefix", "Suffix", "Trailer", "AI", "Path", "Formation", "Wanderers"];
     n.children.retain(|c| !DROP.iter().any(|d| c.name.eq_ignore_ascii_case(d)));
     n
 }
@@ -185,6 +185,16 @@ pub struct Snapshot<'a> {
     pub radar: (f32, [bool; 4]),
     /// Камера: место, рыск и тангаж (радианы).
     pub camera: (Vec3, f32, f32),
+    /// ИИ объектов по номеру (`AI::SaveAIToXML`).
+    pub ais: &'a HashMap<i32, crate::ai::Ai>,
+    /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
+    pub unit_parts: HashMap<i32, (Vec<(String, String)>, f32)>,
+    /// Менеджеры странников, их команды в бою и состояния команд скриптов (путь, строй).
+    pub wanderers: &'a [crate::wanderers::Manager],
+    pub wander_teams: &'a HashMap<i32, crate::wanderers::Team>,
+    pub teams: &'a HashMap<i32, crate::script::TeamState>,
+    /// Зоны заражения: имя и ход (таймаут волны, сколько прошло, был ли игрок внутри).
+    pub zones: Vec<(String, (f32, f32, bool))>,
     /// Погода и время суток.
     pub weather: Option<(String, usize)>,
 }
@@ -294,13 +304,56 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         rt.set("OriginalObjectsInRepository", "");
         rt.children.extend(shop.articles.values().map(|a| a.save_xml(s.game)));
     }
+    // ИИ объекта (`Obj::SaveToXML` → `SaveAIToXML`) — после `Runtime`, как у оригинала.
+    if let Some(ai) = s.ais.get(&id) {
+        n.children.retain(|c| c.name != "AI");
+        n.child_or_add("Runtime");
+        n.children.push(ai.save_xml());
+    }
+    // Менеджер странников (`WanderersManager`).
+    if let Some(m) = s.wanderers.iter().find(|m| !e.name.is_empty() && m.name == e.name) {
+        m.save_into(&mut n);
+    }
+    // Караван (`CaravanTeam::SaveToXML`, `SaveRuntimeValues`): ждёт ли игрока, охрана, обидчик.
+    if let Some(t) = s.wander_teams.get(&id).filter(|t| t.kind == crate::wanderers::Kind::Caravan) {
+        n.set("WaitingForPlayerToMoveout", t.waiting as i32);
+        let guards = t.guards.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ");
+        n.child_or_add("Runtime").set("GuardTeamId", t.guard_team.unwrap_or(-1)).set("GuardVehicles", guards).set("CurAttackerId", t.attacker.unwrap_or(-1));
+    }
+    // Команда: путь (`Team::SaveRuntimeValues` — `Path`) и строй (`Formation`).
+    if let Some(t) = s.teams.get(&id) {
+        n.children.retain(|c| c.name != "Path" && c.name != "Formation");
+        let points = t.formation.path.as_ref().or(t.path.as_ref().map(|p| &p.0));
+        if let Some(points) = points {
+            let text = points.iter().map(|p| format!("{:.3},{:.3}", p.x, p.y)).collect::<Vec<_>>().join(";");
+            n.add(Element::new("Path")).set("Map", "GLOBAL").set("InSearching", 0).set("PathPoints", text);
+        }
+        let f = &t.formation;
+        n.add(Element::new("Formation"))
+            .set("Prototype", "caravanFormation")
+            .set("DistBetweenVehicles", format!("{:.3}", f.dist))
+            .set("Pos", fmt_vec(f.pos))
+            .set("Direction", fmt_vec(f.dir))
+            .set("LinearVelocity", format!("{:.3}", f.linear_velocity))
+            .set("AngularVelocity", format!("{:.3}", f.angular_velocity))
+            .set("NumPathPoint", f.point);
+    }
+    // Ход зоны заражения (`InfectionZone::SaveRuntimeValues`).
+    if let Some((_, (timeout, time, inside))) = s.zones.iter().find(|(n, _)| !e.name.is_empty() && n.eq_ignore_ascii_case(&e.name)) {
+        n.child_or_add("Runtime").set("CurrentDropOutTimeOut", format!("{timeout:.3}")).set("DropOutTime", format!("{time:.3}")).set("HadPlayerInside", *inside as i32);
+    }
     // Поручение города (`DynamicQuest*`).
     w.dynamic.save_node(id, &mut n);
     if e.class == "Town" {
+        // Свойство `OpenGateToPlayer` пишется, только когда отличается от прототипа (открыто).
+        n.attrs.retain(|(k, _)| k != "OpenGateToPlayer");
+        if w.closed_gates.contains(&id) {
+            n.set("OpenGateToPlayer", 0);
+        }
         let coeffs = e.children.iter().find_map(|c| w.town_coeffs.get(c));
         let generated = w.dynamic.towns.get(&id).is_some_and(|t| t.generated);
         let rt = n.child_or_add("Runtime");
-        rt.set("ShouldInitializeWorkshops", 0).set("QuestsGenerated", generated as i32);
+        rt.set("ShouldInitializeWorkshops", 0).set("QuestsGenerated", generated as i32).set("GateState", 0).set("GateTime", "0.000");
         for (res, k) in coeffs.into_iter().flatten() {
             rt.add(Element::new("ResourceCoeff")).set("Resource", res).set("Coeff", format!("{k:.3}"));
         }
@@ -317,6 +370,17 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     if matches!(e.kind, Kind::Vehicle(_)) {
         let ps = n.add(Element::new("Parts"));
+        // Машина ИИ: гнёзда частей из боя, здоровье — у шасси.
+        if let (true, Some((list, health))) = (parts.is_empty(), s.unit_parts.get(&id)) {
+            for (slot, proto) in list {
+                let pn = ps.add(Element::new(slot));
+                pn.set("present", 1).set("Belong", e.belong).set("Prototype", proto);
+                let rt = pn.add(Element::new("Runtime"));
+                if slot.eq_ignore_ascii_case("CHASSIS") {
+                    rt.set("Health", format!("{health:.3}"));
+                }
+            }
+        }
         for &p in &parts {
             let part = &w.entities[p as usize];
             let mut pn = object_node(w, p, s);
