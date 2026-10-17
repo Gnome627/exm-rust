@@ -760,6 +760,16 @@ pub struct Recollection {
 }
 
 impl Recollection {
+    /// Записи (время, середина корпуса) — для сейва.
+    pub fn items(&self) -> Vec<(f64, Vec3)> {
+        self.items.iter().copied().collect()
+    }
+
+    /// Записи из сейва.
+    pub fn set_items(&mut self, items: Vec<(f64, Vec3)>) {
+        self.items = items.into();
+    }
+
     /// Записать положение на момент `time` (секунды настоящего времени).
     pub fn record(&mut self, time: f64, center: Vec3) {
         while self.items.front().is_some_and(|f| time - 3.0 > f.0) {

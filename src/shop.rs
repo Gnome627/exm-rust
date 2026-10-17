@@ -643,8 +643,8 @@ pub fn sell_to_counter(game: &Game, world: &mut World, building: i32, counter: i
         return false;
     }
     if price >= 0 {
-        if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-            p.money += price as i64;
+        if let Some(p) = world.player {
+            world.add_money(p, price as i64);
         }
     }
     world.repo_add_object(counter, obj);
@@ -724,6 +724,9 @@ pub fn sell_to_player(game: &Game, world: &mut World, shop: i32, proto: &str, ve
     if let Some(a) = world.shops.get_mut(&shop).and_then(|s| s.article_mut(game, proto)) {
         a.amount -= 1;
     }
+    // `Workshop::SellArticle`: торговля игрока — в статистику.
+    let level = world.level_name.clone();
+    world.stats.add_int(crate::stats::WARES, &level, 1);
     Ok(())
 }
 
@@ -744,8 +747,8 @@ pub fn buy_from_player(game: &Game, world: &mut World, rand: &mut Rand, shop: i3
         return false;
     }
     if price >= 0 {
-        if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-            p.money += price as i64;
+        if let Some(p) = world.player {
+            world.add_money(p, price as i64);
         }
     }
     let proto = world.get(obj).map(|e| e.prototype.clone()).unwrap_or_default();

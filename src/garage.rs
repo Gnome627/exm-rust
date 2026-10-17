@@ -135,8 +135,8 @@ pub fn sell_from_slot(game: &Game, world: &mut World, building: i32, counter: i3
     let price = shop::object_buy_price(game, world, building, obj);
     world.set_part(vehicle, slot, None);
     if price >= 0 {
-        if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-            p.money += price as i64;
+        if let Some(p) = world.player {
+            world.add_money(p, price as i64);
         }
     }
     world.repo_add_object(counter, obj);

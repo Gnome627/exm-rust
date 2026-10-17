@@ -1597,11 +1597,17 @@ impl Drive {
             return;
         }
         // `_EvaluateToDead`: убитая игроком машина идёт в статистику карты — до ящика.
+        if let (Some(script), Who::Player) = (self.script.as_ref(), victim) {
+            let mut sh = script.shared.borrow_mut();
+            let level = sh.world.level_name.clone();
+            sh.world.stats.add_int(crate::stats::DEATH_COUNTER, &level, 1);
+        }
         if let (Some(Who::Player), Some(script)) = (killer, self.script.as_ref()) {
             if victim != Who::Player {
                 let belong = self.unit(victim).map_or(-1, |u| u.belong);
                 let mut sh = script.shared.borrow_mut();
-                sh.world.vehicles_killed += 1;
+                let level = sh.world.level_name.clone();
+                sh.world.stats.add_int(crate::stats::VEHICLE_KILLED, &level, 1);
                 // `DynamicQuestManager::ConsiderPlayerKill`: охоты считают убитых врагов.
                 sh.world.dynamic.kills.push(belong);
             }
@@ -1673,7 +1679,7 @@ impl Drive {
         let dir = deviate_rand(Vec3::Y, PI * 0.5, rand);
         let mut added = false;
         // Груз.
-        let kills = w.vehicles_killed as f32;
+        let kills = w.stats.level_int(crate::stats::VEHICLE_KILLED, &w.level_name) as f32;
         let factor = if kills > 0.0 { kills.clamp(0.2, 1.0) } else { 0.2 };
         let cargo: Vec<i32> = w.repos.get(&entity).map_or(Vec::new(), |r| r.items.iter().map(|it| it.obj).collect());
         for obj in cargo {
@@ -2117,6 +2123,17 @@ impl Drive {
                 physics::Hit::Car(_) => 3,
             }] += 1;
         }
+        let player_hit = shot.who == Who::Player
+            && match hit {
+                physics::Hit::Placement(index) => level.placements[index].owner.is_some_and(|t| level.targets[t].belong != shot.belong),
+                physics::Hit::Car(collider) => self.owner_of(collider).is_some_and(|(v, _)| v != shot.who && self.belong(v, level) != shot.belong),
+                _ => false,
+            };
+        if let (true, Some(script)) = (player_hit, self.script.as_ref()) {
+            let mut sh = script.shared.borrow_mut();
+            let level = sh.world.level_name.clone();
+            sh.world.stats.add_ratio(crate::stats::HIT_RATIO, &level, 1, 0);
+        }
         match hit {
             physics::Hit::Placement(index) => {
                 if let Some(target) = level.placements[index].owner {
@@ -2254,6 +2271,16 @@ impl Drive {
             let spec = gun.spec.clone();
             let salvo_index = gun.volley as usize;
             let shot = Shot { who, belong, damage: spec.damage, kind: spec.damage_type, gun_blast: spec.blast, shell_blast: spec.shell.blast };
+            if who == Who::Player {
+                if let Some(script) = self.script.as_ref() {
+                    let mut sh = script.shared.borrow_mut();
+                    let level = sh.world.level_name.clone();
+                    let st = &mut sh.world.stats;
+                    st.add_int(crate::stats::SHELLS_EMITTED, &level, 1);
+                    st.add_favorite(crate::stats::FAVORITE_GUN, &level, &spec.prototype);
+                    st.add_ratio(crate::stats::HIT_RATIO, &level, 0, 1);
+                }
+            }
             match who {
                 Who::Player => self.shots += 1,
                 Who::Turret(_) => self.enemy_shots += 1,
@@ -2747,6 +2774,14 @@ impl Drive {
             }
         }
         self.entities = entities;
+        // Следы машин из сейва: последняя запись — «сейчас», прочие — на свой возраст раньше.
+        for (vehicle, items) in std::mem::take(&mut w.saved_recollections) {
+            let Some(latest) = items.iter().map(|i| i.0).reduce(f64::max) else { continue };
+            let clock = self.clock;
+            if let Some(u) = self.who_of(vehicle).and_then(|who| self.unit_mut(who)) {
+                u.recollection.set_items(items.into_iter().map(|(t, p)| (clock - (latest - t), p)).collect());
+            }
+        }
         // Поселения — тоже препятствия для ИИ (шар `IntersectionRadius`).
         self.settlements = w
             .entities
@@ -2862,6 +2897,16 @@ impl Drive {
                 })
                 .collect(),
             ais: &sh.ais,
+            recollections: std::iter::once(Who::Player)
+                .chain((0..self.others.len()).map(Who::Other))
+                .filter_map(|who| {
+                    let u = self.unit(who).filter(|u| !u.dead && !u.gone)?;
+                    let id = self.entity_of(who)?;
+                    let items: Vec<(f64, Vec3)> = u.recollection.items().into_iter().map(|(t, p)| (self.clock - t, p)).collect();
+                    (!items.is_empty()).then_some((id, u.belong, items))
+                })
+                .collect(),
+            time_diff: (sh.world.time.ms - sh.world.time.ms0) as f64 / sh.combat.game_time_mult.max(1e-6) as f64 * 0.001,
             breakables: self
                 .physics
                 .breakable_states()
@@ -3778,6 +3823,14 @@ impl Drive {
         }
         let ms = self.clock_ms();
         self.player_hits.retain(|h| ms < h.ms + 1000);
+        if !self.player.dead && self.in_town.is_none() {
+            if let Some(script) = self.script.as_ref() {
+                let d = self.physics.car_velocity(&self.player.car).length() * physics::STEP;
+                let mut sh = script.shared.borrow_mut();
+                let level = sh.world.level_name.clone();
+                sh.world.stats.add_float(crate::stats::PATH_ELAPSED, &level, d);
+            }
+        }
         let clock = self.clock;
         for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
             let center = self.center(who, level);

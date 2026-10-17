@@ -196,7 +196,6 @@ pub struct World {
     pub quest_items: Vec<String>,
     /// Машин, уничтоженных игроком на этой карте (статистика `VehiclesKilled<карта>`): от неё зависит,
     /// выпадает ли груз из остова.
-    pub vehicles_killed: i32,
     /// Товары зданий города (`Workshop::m_articles`) по номеру здания и товары прототипов городов
     /// (`TownPrototypeInfo::m_Articles`, случайный множитель цены у них общий).
     pub shops: HashMap<i32, crate::shop::Shop>,
@@ -236,6 +235,9 @@ pub struct World {
     /// Локации (`Location`): адрес перехода на другую карту (`PassageAddress`, «карта локация»;
     /// неверный — пусто, как `SetPropertyById(54)`) и неактивные (`Active` = 0, свойство 53).
     pub passages: HashMap<i32, String>,
+    /// Локации перехода, которые сами игрока не переносят (`PassageActive` = 0, свойство 56): на картах
+    /// переезд спрашивает триггер.
+    pub passage_off: std::collections::HashSet<i32>,
     pub inactive: std::collections::HashSet<i32>,
     /// Разрушенные города (`IsRuined`).
     pub ruined: std::collections::HashSet<i32>,
@@ -255,6 +257,10 @@ pub struct World {
     pub saved_teams: HashMap<i32, xml::Element>,
     /// Мир собран из сцены сейва (у объектов есть `ObjectId`): их ход — из сейва, а не по прототипу.
     pub from_save: bool,
+    /// Статистика игрока (`StatisticManager`): общая на всю игру — при переезде переходит в новый мир.
+    pub stats: crate::stats::Statistics,
+    /// Следы машин из сейва (`someRecollection`): номер машины и записи (время `GetGameTimeDiff`, где).
+    pub saved_recollections: Vec<(i32, Vec<(f64, Vec3)>)>,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
     pub part_ids: HashMap<String, i32>,
 }
@@ -386,6 +392,23 @@ impl World {
             let prototype = obj.attr("Prototype").unwrap_or("").to_string();
             // Триггер в сцене бывает только в сейве (`Trigger::SaveToXML`): сам триггер — из
             // `triggers.xml` карты, из сейва — его ход и переменные.
+            // Следы машины — не объект реестра у движка: записи уходят бою (`Drive` кладёт их машине).
+            if prototype.eq_ignore_ascii_case("someRecollection") {
+                let rt = obj.child("Runtime");
+                let vehicle = rt.and_then(|r| r.attr("VehicleId")).and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
+                let items = rt
+                    .and_then(|r| r.child("Items"))
+                    .map_or(Vec::new(), |l| {
+                        l.children_named("Item")
+                            .filter_map(|i| {
+                                let p = i.attr_floats("Position").filter(|p| p.len() >= 3)?;
+                                Some((i.attr_f32("Time")? as f64, Vec3::new(p[0], p[1], p[2])))
+                            })
+                            .collect()
+                    });
+                self.saved_recollections.push((vehicle, items));
+                continue;
+            }
             if prototype.eq_ignore_ascii_case("trigger") {
                 self.saved_triggers.insert(obj.attr("Name").unwrap_or("").to_string(), crate::save::trigger_state(obj));
                 continue;
@@ -429,6 +452,9 @@ impl World {
                 }
             }
             let flag = |a: &str| obj.attr(a).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+            if flag("PassageActive") == Some(false) {
+                self.passage_off.insert(id);
+            }
             if flag("Active") == Some(false) {
                 self.inactive.insert(id);
             }
@@ -838,6 +864,18 @@ impl World {
     }
 
     /// Новое имя объекта (`ObjContainer::SetObjName`): прежнее больше не находит его.
+    /// `Player::AddMoney`: трата не уводит ниже нуля, доход идёт в статистику «ВВП» (`GDP`).
+    pub fn add_money(&mut self, id: i32, amount: i64) {
+        let level = self.level_name.clone();
+        let Some(e) = self.get_mut(id) else { return };
+        if amount < 0 {
+            e.money -= (-amount).min(e.money.max(0));
+        } else {
+            e.money += amount;
+            self.stats.add_int(crate::stats::GDP, &level, amount as i32);
+        }
+    }
+
     pub fn rename(&mut self, id: i32, name: &str) {
         let Some(e) = self.entities.get_mut(id as usize) else { return };
         let old = std::mem::replace(&mut e.name, name.to_string()).to_ascii_lowercase();

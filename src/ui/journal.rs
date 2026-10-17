@@ -900,7 +900,137 @@ impl QuestLogView {
     }
 }
 
-/// Вкладки журнала (`JournalWnd::Tab`): кнопки `btn<имя>`; сделаны история и книги.
+/// Строка статистики (`StatsButton`): имя статистики, разложенное имя `stat_<имя>` (75% ширины) и значение.
+struct StatsRow {
+    stat: String,
+    name: Vec<text::Line>,
+    value: String,
+    h: f32,
+}
+
+/// Отступы строки статистики (`StatsButton::AuxInfo`): от имени до значения и сверху/снизу; цвет.
+const STATS_SPACE_X: f32 = 10.0;
+const STATS_SPACE_Y: f32 = 5.0;
+const STATS_NAME_W: f32 = 0.75;
+const STATS_COLOR: u32 = 0xFF40_4040;
+/// Строки в начале списка (`StatsList::InitStats`; CR убрала счётчик гибелей — после загрузки он врёт).
+const STATS_INIT: [&str; 10] = [
+    crate::stats::REAL_TIME,
+    crate::stats::GAME_TIME,
+    crate::stats::VEHICLE_KILLED,
+    crate::stats::PEOPLES_KILLED,
+    crate::stats::FAVORITE_GUN,
+    crate::stats::SHELLS_EMITTED,
+    crate::stats::HIT_RATIO,
+    crate::stats::PATH_ELAPSED,
+    crate::stats::GDP,
+    crate::stats::WARES,
+];
+
+/// Вкладка статистики (`StatsWnd`): список `statsList` и описание игрока `wndPlayerDiz`.
+struct StatsView {
+    wnd: usize,
+    list: usize,
+    rows: Vec<StatsRow>,
+    scroll: f32,
+    diz: TextBox,
+    precision: usize,
+}
+
+impl StatsView {
+    fn new(game: &Game, ui: &mut Ui, journal: usize) -> Option<StatsView> {
+        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\statswnd.xml", journal)?;
+        let pattern = ui.find(wnd, "statsList")?;
+        let list = ui.from_pattern(pattern, "StatsList");
+        ui.wnds[list].caption.clear();
+        let diz = TextBox::new(ui, ui.find(wnd, "wndPlayerDiz")?);
+        ui.detach(wnd);
+        let precision = game.config_str("guiFloatPrecision").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(0, 10) as usize;
+        let mut v = StatsView { wnd, list, rows: Vec::new(), scroll: 0.0, diz, precision };
+        for s in STATS_INIT {
+            v.add(ui, s);
+        }
+        Some(v)
+    }
+
+    /// `StatsList::AddButtonByStatsName` (`StatsButton::SetUpForStats`): имя — строкой `stat_<имя>`, значение — заглушкой.
+    fn add(&mut self, ui: &Ui, stat: &str) {
+        let w = ui.wnds[self.list].client().w;
+        let (name, th) = measure(ui, 0, &ui.string(&format!("stat_{stat}")), STATS_NAME_W * w);
+        self.rows.push(StatsRow { stat: stat.to_string(), name, value: default_value(stat), h: STATS_SPACE_Y * 2.0 + th });
+    }
+
+    /// `StatsList::UpdateStats` (каждый кадр, `OnNewFrame`): строки общих статистик, которых ещё нет, —
+    /// в конец; значения — `StatsButton::UpdateValue`.
+    fn update(&mut self, ui: &Ui, stats: &crate::stats::Statistics, model_names: &std::collections::HashMap<String, String>) {
+        use crate::stats::Value;
+        for (name, s) in &stats.map {
+            if s.global && !self.rows.iter().any(|r| &r.stat == name) {
+                self.add(ui, name);
+            }
+        }
+        for r in &mut self.rows {
+            let Some(s) = stats.map.get(&r.stat) else { continue };
+            r.value = match &s.value {
+                Value::Int(i) => i.to_string(),
+                Value::Float(f) => {
+                    let f = if r.stat == crate::stats::PATH_ELAPSED { f * 0.001 } else { *f };
+                    format!("{f:.*}", self.precision)
+                }
+                Value::Time(ms) => {
+                    let total = ms / 1000;
+                    let (minutes, hours, days) = ((total / 60) % 60, (total / 3600) % 24, total / 86400);
+                    if r.stat == crate::stats::REAL_TIME {
+                        format!("{hours} : {minutes}")
+                    } else if r.stat == crate::stats::GAME_TIME {
+                        days.to_string()
+                    } else {
+                        continue;
+                    }
+                }
+                Value::Favorite(_) => match s.value.favorite() {
+                    Some(p) => model_names.get(&p.to_ascii_lowercase()).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| p.to_string()),
+                    None => "-".into(),
+                },
+                Value::Ratio(..) => (s.value.ratio_percent() as i32).clamp(0, 100).to_string(),
+            };
+        }
+    }
+
+    fn wheel(&mut self, ui: &Ui, steps: f32) {
+        let c = ui.wnds[self.list].client();
+        let total: f32 = self.rows.iter().map(|r| r.h).sum();
+        self.scroll = (self.scroll - steps * 30.0).clamp(0.0, (total - c.h).max(0.0));
+    }
+
+    fn paint(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let c = ui.wnds[self.list].client();
+        let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
+        let clip = clipped.intersect(&client);
+        let mut top = client.y - self.scroll;
+        let name_w = STATS_NAME_W * c.w;
+        for r in &self.rows {
+            draw_lines(ui, 0, &r.name, (client.x, top + STATS_SPACE_Y), STATS_COLOR, text::TF_LEFT, 0.0, &clip, out);
+            let (value, _) = measure(ui, 0, &r.value, c.w - name_w - STATS_SPACE_X);
+            draw_lines(ui, 0, &value, (client.x + name_w + STATS_SPACE_X, top + STATS_SPACE_Y), STATS_COLOR, text::TF_LEFT, 0.0, &clip, out);
+            top += r.h;
+        }
+    }
+}
+
+/// `StatsButton::GetHackedDefaultValueForStats`: что показать, пока статистики нет.
+fn default_value(stat: &str) -> String {
+    use crate::stats::*;
+    match stat {
+        REAL_TIME => "00 : 00".into(),
+        PATH_ELAPSED => "0.00".into(),
+        FAVORITE_GUN => "-".into(),
+        WARES | GAME_TIME | PEOPLES_KILLED | GDP | DEATH_COUNTER | VEHICLE_KILLED | SHELLS_EMITTED | HIT_RATIO => "0".into(),
+        _ => String::new(),
+    }
+}
+
+/// Вкладки журнала (`JournalWnd::Tab`): кнопки `btn<имя>`.
 const JOURNAL_TABS: [&str; 5] = ["History", "Books", "Relations", "Stats", "Encyclopaedia"];
 
 /// Журнал игрока (`JournalWnd`): вкладки истории, книг, отношений, статистики и энциклопедии.
@@ -911,6 +1041,8 @@ pub struct JournalView {
     history: Option<(usize, TextBox)>,
     /// Книги (`BooksWnd`: окно, список `bookList`, текст `wndBookText`).
     books: Option<(usize, CheckList, TextBox)>,
+    /// Статистика (`StatsWnd`).
+    stats: Option<StatsView>,
     cur: usize,
     seen: Option<u64>,
     books_seen: usize,
@@ -934,14 +1066,15 @@ impl JournalView {
             ui.detach(b);
             Some((b, list, TextBox::new(ui, text)))
         });
+        let stats = StatsView::new(game, ui, wnd);
         ui.detach(wnd);
-        Some(JournalView { wnd, buttons, history, books, cur: 0, seen: None, books_seen: 0, pressed: None })
+        Some(JournalView { wnd, buttons, history, books, stats, cur: 0, seen: None, books_seen: 0, pressed: None })
     }
 
     /// `SetCurTab`: окно вкладки — первым ребёнком журнала, кнопка — выбранной панелью.
     fn set_tab(&mut self, ui: &mut Ui, tab: usize) {
         self.cur = tab;
-        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0)];
+        let tabs = [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0), None, self.stats.as_ref().map(|s| s.wnd), None];
         for (i, w) in tabs.into_iter().enumerate() {
             let Some(w) = w else { continue };
             let here = ui.wnds[w].parent == Some(self.wnd);
@@ -971,6 +1104,16 @@ impl JournalView {
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
+        // Статистика — каждый кадр (`StatsWnd::OnNewFrame`); описание игрока — `<прототип>_diz`.
+        if let (Some(st), 3) = (self.stats.as_mut(), self.cur) {
+            let model_names = ui.model_names.clone();
+            st.update(ui, &sh.world.stats, &model_names);
+            let proto = sh.world.player.and_then(|p| sh.world.get(p)).map(|e| e.prototype.clone()).unwrap_or_default();
+            let diz = if proto.is_empty() { String::new() } else { ui.string(&format!("{proto}_diz")) };
+            if diz != st.diz.text {
+                st.diz.set(ui, &diz, false);
+            }
+        }
         let j = &sh.journal;
         if self.seen == Some(j.version) {
             return;
@@ -1037,7 +1180,7 @@ impl JournalView {
     pub fn release(&mut self, ui: &mut Ui, x: f32, y: f32) {
         let hit = self.button_at(ui, x, y);
         if let (Some(i), true) = (hit, hit == self.pressed.take()) {
-            if i < 2 {
+            if i < 2 || i == 3 {
                 self.set_tab(ui, i);
             }
         }
@@ -1046,6 +1189,14 @@ impl JournalView {
     pub fn wheel(&mut self, ui: &Ui, x: f32, y: f32, steps: f32) {
         if let Some((_, t)) = self.history.as_mut().filter(|h| self.cur == 0 && inside(&ui.screen_rect(h.1.wnd), x, y)) {
             t.wheel(ui, steps);
+        }
+        if let Some(st) = self.stats.as_mut().filter(|_| self.cur == 3) {
+            if inside(&ui.screen_rect(st.list), x, y) {
+                st.wheel(ui, steps);
+            }
+            if inside(&ui.screen_rect(st.diz.wnd), x, y) {
+                st.diz.wheel(ui, steps);
+            }
         }
         if let Some((_, l, t)) = self.books.as_mut().filter(|_| self.cur == 1) {
             if inside(&ui.screen_rect(l.wnd), x, y) {
@@ -1058,6 +1209,13 @@ impl JournalView {
     }
 
     pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        if let Some(st) = self.stats.as_ref() {
+            if st.list == id {
+                st.paint(ui, original, clipped, out);
+            } else if st.diz.wnd == id {
+                st.diz.paint(ui, original, clipped, out);
+            }
+        }
         if let Some((_, t)) = self.history.as_ref().filter(|h| h.1.wnd == id) {
             t.paint(ui, original, clipped, out);
         }

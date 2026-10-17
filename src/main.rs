@@ -36,6 +36,7 @@ mod script;
 mod settings;
 mod shop;
 mod squad;
+mod stats;
 mod towns;
 mod ui;
 mod world;

@@ -950,9 +950,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(())
                 }),
                 "AddMoney" => f!(move |lua, (_, m): (Value, i64)| {
-                    if let Some(e) = shared(lua).borrow_mut().world.get_mut(id) {
-                        e.money += m;
-                    }
+                    shared(lua).borrow_mut().world.add_money(id, m);
                     Ok(())
                 }),
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
@@ -1979,6 +1977,7 @@ impl Script {
     /// интерфейс (карты, видимость, журнал, радар), игровое время, отношения. Посещённые карты сейва
     /// ждут, когда игрок на них вернётся (`saved_maps`).
     pub fn apply_save(&mut self, l: &crate::save::Loaded) {
+        self.shared.borrow_mut().world.stats = l.stats.clone();
         // Команды: путь и строй (`Team::LoadRuntimeValues`, `Formation`).
         let teams = std::mem::take(&mut self.shared.borrow_mut().world.saved_teams);
         for (id, n) in teams {
@@ -2081,7 +2080,9 @@ impl Script {
         {
             let mut sh = self.shared.borrow_mut();
             let sh = &mut *sh;
+            let stats = std::mem::take(&mut sh.world.stats);
             sh.world = world;
+            sh.world.stats = stats;
             sh.save_allowed = true;
             if let Some(v) = visited {
                 (sh.triggers, sh.ais, sh.teams, sh.roles, sh.fighters) = (v.triggers, v.ais, v.teams, v.roles, v.fighters);
@@ -2491,8 +2492,11 @@ impl Script {
             sh.cine_events = cine.clone();
             // Игровое время идёт в `GameTimeMult` раз быстрее, кроме катсцен (`m_InCinematic`) и
             // паузы (`ObjContainer::Update`).
+            let level = sh.world.level_name.clone();
+            sh.world.stats.add_time(crate::stats::REAL_TIME, &level, (dt as f64 * 1000.0) as i64);
             if !sh.cine.in_cinematic && !sh.world.time_paused {
                 let mult = sh.combat.game_time_mult;
+                sh.world.stats.add_time(crate::stats::GAME_TIME, &level, (mult as f64 * dt as f64 * 1000.0) as i64);
                 sh.world.time.advance(mult * dt);
             }
             let events = std::mem::take(&mut sh.world.events);
@@ -2502,7 +2506,12 @@ impl Script {
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos, e.belong)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
-            let locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).collect();
+            let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).collect();
+            // Локации перехода с включённым проездом (`LOCATION_PASSAGE`, `m_bPassageActive`) переносят игрока сами.
+            let passages: Vec<i32> = sh.world.passages.keys().copied().filter(|id| !sh.world.inactive.contains(id) && !sh.world.passage_off.contains(id) && sh.world.get(*id).is_some_and(|e| e.alive)).collect();
+            locations.extend(passages.iter().copied());
+            let player_vehicle = sh.world.player_vehicle();
+            let mut pass_to: Option<String> = None;
             for &loc in &locations {
                 let (center, radius, belong, name) = sh.world.get(loc).map(|e| (e.pos, e.radius, e.belong, e.name.clone())).unwrap_or_default();
                 // `Location::_MustCheckObject`: локация с группировкой замечает только машины, чья
@@ -2522,6 +2531,9 @@ impl Script {
                     if now_in && !was_in {
                         list.push(("GE_OBJECT_ENTERS_LOCATION", who));
                         inside.insert((loc, who));
+                        if Some(who) == player_vehicle && passages.contains(&loc) {
+                            pass_to = sh.world.passages.get(&loc).cloned();
+                        }
                     } else if !now_in && was_in {
                         list.push(("GE_OBJECT_LEAVES_LOCATION", who));
                         inside.remove(&(loc, who));
@@ -2529,6 +2541,17 @@ impl Script {
                     if now_in {
                         list.push(("GE_OBJECT_IN_LOCATION", who));
                     }
+                }
+            }
+            // `Location::Update`: въезд машины игрока в проезд — статистика карты с нуля
+            // (`ZeroStatisticsForLevel`) и переезд (`PassToMap(карта, локация, -1, false)`).
+            if let Some(address) = pass_to {
+                let words: Vec<&str> = address.split(|c: char| "(), ;\t".contains(c)).filter(|t| !t.is_empty()).collect();
+                if let [map, location] = words[..] {
+                    let level = sh.world.level_name.clone();
+                    sh.world.stats.zero_level(&level);
+                    println!("Passing to map '{map}', location '{location}', angle = -1, immediate = 0");
+                    sh.passage = Some(Passage { map: map.to_string(), location: location.to_string(), angle: -1, immediate: false, fading: 0.0 });
                 }
             }
             let sh = &mut *sh;

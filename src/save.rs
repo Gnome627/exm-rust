@@ -200,6 +200,10 @@ pub struct Snapshot<'a> {
     pub camera: (Vec3, f32, f32),
     /// Ломаемые объекты по имени (нижним регистром): состояние (0 стоит, 1 сорван, 2 убран) и поза сорванного.
     pub breakables: HashMap<String, (u8, Option<(Vec3, glam::Quat)>)>,
+    /// Следы машин (`VehicleRecollection`): номер машины, группировка, записи (сколько секунд назад, где).
+    pub recollections: Vec<(i32, i32, Vec<(f64, Vec3)>)>,
+    /// Игровое время с последней установки часов, с (`GetGameTimeDiff`) — время записей следов.
+    pub time_diff: f64,
     /// ИИ объектов по номеру (`AI::SaveAIToXML`).
     pub ais: &'a HashMap<i32, crate::ai::Ai>,
     /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
@@ -526,7 +530,23 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
         }
         d.children.push(object_node(w, e.id, s));
     }
-    d.set("LastId", last_id);
+    // Следы машин текущей карты — объекты `someRecollection` (`VehicleRecollection::SaveRuntimeValues`) с
+    // номерами после выданных.
+    let mut last = last_id;
+    if std::ptr::eq(w, s.world) {
+        for (vehicle, belong, items) in &s.recollections {
+            let o = d.add(Element::new("Object"));
+            o.set("ObjectId", last).set("Belong", belong).set("Prototype", "someRecollection");
+            last += 1;
+            let rt = o.add(Element::new("Runtime"));
+            rt.set("VehicleId", vehicle);
+            let list = rt.add(Element::new("Items"));
+            for (age, pos) in items {
+                list.add(Element::new("Item")).set("Position", fmt_vec(*pos)).set("Time", format!("{:.3}", s.time_diff - age));
+            }
+        }
+    }
+    d.set("LastId", last);
     d
 }
 
@@ -673,7 +693,7 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
     if let Some((w, dt)) = &s.weather {
         g.add(Element::new("WeatherState")).set("WeatherName", w).set("DayTime", dt);
     }
-    g.add(Element::new("Statistics"));
+    s.world.stats.save_xml(g.add(Element::new("Statistics")));
     xml::save(&g, &maps.join("currentmap.xml"))?;
 
     for (map, w) in &s.visited {
@@ -699,6 +719,8 @@ pub struct Loaded {
     pub visited: Vec<(String, Element)>,
     /// Камера (`Application/Camera`): рыск и тангаж движка, радианы.
     pub camera: Option<(f32, f32)>,
+    /// Статистика (`<Statistics>`).
+    pub stats: crate::stats::Statistics,
 }
 
 /// Прочитать сейв из папки (`<папка>/maps/currentmap.xml`).
@@ -725,7 +747,7 @@ pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
         }
     }
     let camera = g.child("Application").and_then(|a| a.child("Camera")).and_then(|c| Some((-c.attr_f32("RotYaw")?, c.attr_f32("RotPitch").unwrap_or(0.0))));
-    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited, camera })
+    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited, camera, stats: g.child("Statistics").map(crate::stats::Statistics::load_xml).unwrap_or_default() })
 }
 
 #[cfg(test)]

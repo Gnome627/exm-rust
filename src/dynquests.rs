@@ -497,8 +497,8 @@ impl Manager {
                 if !player {
                     return self.after_status(sh, id, hirer);
                 }
-                if let Some(p) = sh.world.player.and_then(|p| sh.world.get_mut(p)) {
-                    p.money += reward as i64;
+                if let Some(p) = sh.world.player {
+                    sh.world.add_money(p, reward as i64);
                 }
                 if kind == Type::Hunt {
                     self.hunt_taken = false;
@@ -657,8 +657,8 @@ impl Manager {
             return;
         }
         let (reward, frags) = (self.quests[&id].reward, self.quests[&id].frags);
-        if let Some(p) = sh.world.player.and_then(|p| sh.world.get_mut(p)) {
-            p.money += (reward * (frags - 1)) as i64;
+        if let Some(p) = sh.world.player {
+            sh.world.add_money(p, (reward * (frags - 1)) as i64);
         }
         let total = reward * frags;
         if total > 0 {
