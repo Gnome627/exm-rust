@@ -1527,7 +1527,7 @@ impl Drive {
             }
         }
         let coeff = match (victim, agent) {
-            (Who::Player, Agent::Shell | Agent::Wave) => game.difficulty.enemy_weapon_coeff,
+            (Who::Player, Agent::Shell | Agent::Wave) => game.difficulty.coeffs().enemy_weapon_coeff,
             (Who::Other(_), Agent::Ram) if attacker == Some(Who::Player) => game.config_f32("ai_enemies_ramming_damage_coeff", 1.0),
             _ => 1.0,
         };
@@ -3141,7 +3141,7 @@ impl Drive {
             return self.others[i].gunner.aim_point;
         }
         timer = reaim;
-        let back = rand.unit() * game.difficulty.enemy_shooting_delay;
+        let back = rand.unit() * game.difficulty.coeffs().enemy_shooting_delay;
         let mut at = t.recollection.at(self.clock - back as f64, center);
         let relative = (self.physics.car_velocity(&t.car) - self.physics.car_velocity(&self.others[i].car)).length();
         let source = self.center(Who::Other(i), level);
@@ -3480,6 +3480,25 @@ impl Drive {
                 self.placed += 1;
                 continue;
             }
+            // Машина, которую скрипт отдал игроку (`g_Player:AddChild`, `AddPlayerNewVehicle`), — не
+            // чужая: её ведёт машина боя игрока (`rebuild_player`). Карта без машины игрока в сцене
+            // (`mainmenu`) начинается с машины, найденной пробным прогоном её скриптов (`script_player` в
+            // `main.rs`), — та встаёт на место этой.
+            if shared.borrow().world.player_vehicle() == Some(id) {
+                if self.entities.first() == Some(&None) {
+                    let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
+                    self.physics.place_car(self.player.car.body(), at, Some(rot));
+                    self.entities[0] = Some(id);
+                    if let Some(e) = shared.borrow_mut().world.get_mut(id) {
+                        e.kind = Kind::Vehicle(Some(0));
+                    }
+                    if !proto.eq_ignore_ascii_case(&self.player.prototype) {
+                        eprintln!("машина игрока от скрипта {proto}, а бой начат с {}", self.player.prototype);
+                    }
+                    self.register_player_parts();
+                }
+                continue;
+            }
             let refit = self.refits.remove(&id).unwrap_or_default();
             match vehicle::build_with(game, &proto, &refit) {
                 Ok(spec) => {
@@ -3564,7 +3583,7 @@ impl Drive {
             let mut clear = false;
             let mut seen_at = Vec3::ZERO;
             if let Some(w) = enemy {
-                let back = uniform(&mut self.seed) * game.difficulty.enemy_shooting_delay;
+                let back = uniform(&mut self.seed) * game.difficulty.coeffs().enemy_shooting_delay;
                 let center = self.center(w, level);
                 seen_at = self.unit(w).map_or(center, |u| u.recollection.at(self.clock - back as f64, center));
                 let muzzle = self.turrets[i].gun.fire_point(world);

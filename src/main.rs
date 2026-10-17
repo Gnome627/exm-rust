@@ -32,6 +32,7 @@ mod wanderers;
 mod weather;
 mod zones;
 mod script;
+mod settings;
 mod shop;
 mod squad;
 mod towns;
@@ -62,7 +63,7 @@ use winit::window::{Window, WindowId};
 const USAGE: &str = "\
 exm [карта] [параметры]
 
-  карта                 имя из data/maps (по умолчанию r1m1)
+  карта                 имя из data/maps; без неё — главное меню (карта mainmenu, новая игра — с r1m1)
   --game <путь>         папка игры (где лежит data); иначе ищется от текущей папки
   --cam x y z рыск танг камера: позиция и углы в градусах (рыск 0 — на север)
   --shot <файл.png>     нарисовать один кадр без окна и сохранить
@@ -92,10 +93,17 @@ exm [карта] [параметры]
 Камера как в игре: щелчок в окне забирает мышь, она вращает камеру вокруг машины, колесо
 меняет дистанцию; Tab отпускает мышь; C — камеры по кругу (за машиной, с бампера, свободная — стрелки).
 Без машины: WASD — движение, Q/E — вниз/вверх, правая кнопка мыши — обзор, Shift — быстрее, колесо —
-скорость. Esc закрывает окна, в катсцене — пропускает её; пробел — следующее сообщение катсцены.";
+скорость. Esc в езде — меню игры (продолжить, настройки, выход), в окнах — закрывает их, в катсцене —
+пропускает её; пробел — следующее сообщение катсцены.
+В прогоне меню: --press сек IM_MODE_GAME_MENU (или KEY_ESCAPE) — меню игры, --mouse сек x y down|up — щелчки
+по нему; без карты прогон начинается в главном меню.";
 
 struct Args {
     map: String,
+    /// Карта не задана: запуск в главное меню (`mainMenuLevelName`), как у игры.
+    menu: bool,
+    /// Размер задан `--size`: окно этого размера, а не из настроек.
+    size_set: bool,
     game: Option<PathBuf>,
     cam: Option<[f32; 5]>,
     shot: Option<PathBuf>,
@@ -128,7 +136,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: "r1m1".into(), game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -198,6 +206,7 @@ fn parse_args() -> Result<Args> {
                 let v = value("--size")?;
                 let (w, h) = v.split_once(['x', 'X']).context("--size ждёт ШxВ")?;
                 args.size = (w.parse()?, h.parse()?);
+                args.size_set = true;
             }
             "--cam" => {
                 let mut cam = [0.0; 5];
@@ -207,7 +216,10 @@ fn parse_args() -> Result<Args> {
                 args.cam = Some(cam);
             }
             other if other.starts_with("--") => bail!("неизвестный параметр {other}\n\n{USAGE}"),
-            other => args.map = other.to_string(),
+            other => {
+                args.map = other.to_string();
+                args.menu = false;
+            }
         }
     }
     Ok(args)
@@ -281,10 +293,23 @@ fn print_info(level: &Level, renderer: Option<&Renderer>) {
 }
 
 fn main() -> Result<()> {
-    let args = parse_args()?;
+    let mut args = parse_args()?;
     let started = Instant::now();
     let game = Game::open(Game::locate(args.game.as_deref())?)?;
-    let level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
+    // Настройки игрока: сложность и прочее — сразу (`PP_DIFFICULTY_LEVEL` профиля).
+    let settings = settings::Settings::load(&game);
+    game.difficulty.set(settings.difficulty);
+    if args.menu {
+        args.map = main_menu_level(&game);
+        // Главное меню в прогоне живёт скриптами карты: без `--drive` — полсекунды.
+        if args.shot.is_some() && args.drive.is_none() && !args.info {
+            args.drive = Some(0.5);
+        }
+    }
+    let mut level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
+    if args.drive.is_some() || args.shot.is_none() {
+        prepare_level(&game, &mut level);
+    }
     println!("уровень прочитан за {:.2} с", started.elapsed().as_secs_f32());
 
     if args.scripts {
@@ -295,18 +320,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(path) = &args.shot {
-        return shot(&args, &game, level, path);
+        return shot(&args, &game, level, path, settings);
     }
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
-fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> Result<()> {
+fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, settings: settings::Settings) -> Result<()> {
     let (width, height) = args.size;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
@@ -334,6 +359,16 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                 drive.start_scripts(game, &level);
                 drive.run_lua(&args.lua);
                 let mut hud = ui::hud::Hud::new(game, &level.name);
+                // Меню: без карты — главное меню, иначе игра уже идёт.
+                let mut menu = ui::menu::Menu::new(game, settings, input::Bindings::load(game));
+                menu.modes = vec![(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
+                if args.menu {
+                    menu.open_main(game);
+                } else {
+                    menu.start_game();
+                }
+                let mut death_shown = false;
+                let mut quit = false;
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
@@ -395,6 +430,17 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                     drive.firing = args.fire && now >= args.fire_from;
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
+                        // Меню: открытое забирает `Esc` и `Enter`; в езде `Esc` (`IM_MODE_GAME_MENU`) его открывает.
+                        let esc = imp == "KEY_ESCAPE" || imp == "IM_MODE_GAME_MENU";
+                        if !hud.msgbox_open() && menu.open() && (esc || imp == "KEY_ENTER") {
+                            menu.key(game, if imp == "KEY_ENTER" { KeyCode::Enter } else { KeyCode::Escape }, true);
+                            continue;
+                        }
+                        if !hud.msgbox_open() && esc && menu.in_game && !hud.inventory_open() && !drive.cinematic_mode() {
+                            menu.open_game_menu(game, "main");
+                            println!("t={now:.1} с: меню игры");
+                            continue;
+                        }
                         // Клавиши окна сообщения: `KEY_ENTER` — кнопка по умолчанию («Да»), `KEY_ESCAPE` — отказ.
                         if imp == "KEY_ENTER" || imp == "KEY_ESCAPE" {
                             hud.msgbox_key(imp == "KEY_ENTER");
@@ -431,7 +477,43 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                     }
                     for (_, x, y, action) in args.mouse.iter().filter(|(at, ..)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: мышь {action} {x} {y}");
-                        hud.inventory_mouse(&drive, game, *x, *y, action, -1.0);
+                        if menu.open() {
+                            menu.mouse(game, *x, *y, action, -1.0);
+                        } else {
+                            hud.inventory_mouse(&drive, game, *x, *y, action, -1.0);
+                        }
+                    }
+                    // Просьбы меню: новая игра, выход, настройки.
+                    menu.frame(game);
+                    for act in menu.take_acts() {
+                        println!("t={now:.1} с: меню: {act:?}");
+                        match act {
+                            ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin | ui::menu::Act::QuitToMainMenu => {
+                                let to_main = act == ui::menu::Act::QuitToMainMenu;
+                                let name = if to_main { main_menu_level(game) } else { first_level(game) };
+                                (level, drive) = start_level(game, &mut renderer, &name, args.fog)?;
+                                hud = ui::hud::Hud::new(game, &level.name);
+                                death_shown = false;
+                                if to_main {
+                                    menu.open_main(game);
+                                } else {
+                                    menu.start_game();
+                                }
+                                print_difficulty(game);
+                            }
+                            ui::menu::Act::Quit => quit = true,
+                            ui::menu::Act::Settings => game.difficulty.set(menu.settings.difficulty),
+                            _ => {}
+                        }
+                    }
+                    if quit {
+                        println!("t={now:.1} с: выход из игры");
+                        break;
+                    }
+                    // Гибель игрока — меню гибели (`ShowDeathMenu`), когда катсцена кончилась.
+                    if drive.game_over && !death_shown && !drive.cinematic_mode() && !menu.open() {
+                        menu.open_game_menu(game, "DeathMenu");
+                        death_shown = true;
                     }
                     // События квестов — журналу (в окне это делает кадр интерфейса).
                     if let Some(sc) = drive.script.as_ref() {
@@ -444,11 +526,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                     // Окно снаряжения и город ставят игру на паузу; катсцена идёт и в городе
                     // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит. Окно
                     // сообщения триггера держит всё (`DoModal` с паузой).
-                    let modal = drive.modal();
+                    // Меню игры ставит на паузу всё (`SetGameMenuMode`, модальное окно).
+                    let modal = drive.modal() || menu.pauses();
                     let paused = (hud.inventory_open() && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if !hud.inventory_open() && !modal {
-                        drive.step(if i < 60 { physics::Input::default() } else { input }, game, &level);
+                        drive.step(if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     }
                     drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
                     hud.close_modals(&drive);
@@ -512,6 +595,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                 );
                 print_scripts(&drive);
                 print_player_state(&drive, &level, "итог");
+                print_difficulty(game);
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
                 }
@@ -548,7 +632,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
                 print_journal(&drive, &hud);
-                renderer.ui.sprites = hud.sprites();
+                // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).
+                renderer.ui.sprites = if menu.open() || !menu.in_game { menu.sprites() } else { hud.sprites() };
             }
             None => {
                 println!("на карте нет машины игрока");
@@ -620,12 +705,20 @@ struct State {
     pending: f32,
     /// Экран отемнел перед другой картой: следующий кадр — заставка и переезд.
     loading: Option<drive::Carry>,
+    /// Меню велело загрузить карту заново (новая игра, главное меню): следующий кадр — заставка и карта.
+    restart: Option<String>,
 }
 
 struct App {
     args: Args,
     game: Game,
     level: Level,
+    /// Настройки до создания меню (дальше они живут в меню).
+    settings: Option<settings::Settings>,
+    /// Меню игры (главное, в игре, настройки); есть, когда есть окно.
+    menu: Option<ui::menu::Menu>,
+    /// Меню гибели уже показано.
+    death_shown: bool,
     state: Option<State>,
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
@@ -647,12 +740,26 @@ struct App {
 
 impl App {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
-        let (width, height) = self.args.size;
-        let window = Arc::new(event_loop.create_window(
-            Window::default_attributes()
-                .with_title(format!("exm — {}", self.level.name))
-                .with_inner_size(winit::dpi::PhysicalSize::new(width, height)),
-        )?);
+        // Окно — по настройкам (`r_width`, `r_height`, `r_fullScreen`; полный экран — без рамки на
+        // своём мониторе), а `--size` задаёт окно явно.
+        let settings = self.settings.take().unwrap_or_else(|| settings::Settings::load(&self.game));
+        let (width, height) = if self.args.size_set { self.args.size } else { (settings.width, settings.height) };
+        let mut attrs = Window::default_attributes().with_title(format!("exm — {}", self.level.name)).with_inner_size(winit::dpi::PhysicalSize::new(width, height));
+        if settings.fullscreen && !self.args.size_set {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        let window = Arc::new(event_loop.create_window(attrs)?);
+        let mut menu = ui::menu::Menu::new(&self.game, settings, input::Bindings::load(&self.game));
+        let mut modes: Vec<(u32, u32)> = window.current_monitor().map(|m| m.video_modes().map(|v| (v.size().width, v.size().height)).collect()).unwrap_or_default();
+        modes.sort();
+        modes.dedup();
+        menu.modes = modes;
+        if self.args.menu {
+            menu.open_main(&self.game);
+        } else {
+            menu.start_game();
+        }
+        self.menu = Some(menu);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
@@ -690,7 +797,7 @@ impl App {
         }
         let free = drive.is_none() || self.args.cam.is_some();
         let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
-        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, loading: None })
+        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, loading: None, restart: None })
     }
 
     /// Нажатый импульс интерфейса. `IM_UI_INVENTORY` у ящиков сначала поднимает груз в кузов
@@ -742,6 +849,85 @@ impl App {
         true
     }
 
+    /// Открыто ли меню (главное меню — всегда).
+    fn menu_open(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game)
+    }
+
+    /// Мышь — меню, если оно открыто (координаты интерфейса 1920×1080).
+    fn menu_mouse(&mut self, action: &str, steps: f32) -> bool {
+        if !self.menu_open() {
+            return false;
+        }
+        let (x, y) = self.cursor;
+        let Some(state) = &self.state else { return false };
+        let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.mouse(&self.game, x * 1920.0 / w, y * 1080.0 / h, action, steps);
+        }
+        true
+    }
+
+    /// Кадр меню: просьбы к игре (`UM_…`) и меню гибели.
+    fn menu_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(menu) = self.menu.as_mut() else { return };
+        menu.frame(&self.game);
+        let acts = menu.take_acts();
+        // Гибель игрока — меню гибели, когда катсцена кончилась (`OnGameModeChanged`).
+        let dead = self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.game_over && !d.cinematic_mode());
+        if dead && !self.death_shown && menu.in_game && !menu.open() {
+            menu.open_game_menu(&self.game, "DeathMenu");
+            self.death_shown = true;
+        }
+        for act in acts {
+            println!("меню: {act:?}");
+            match act {
+                ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.start_game();
+                    }
+                    if let Some(s) = self.state.as_mut() {
+                        s.restart = Some(first_level(&self.game));
+                    }
+                }
+                ui::menu::Act::QuitToMainMenu => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.open_main(&self.game);
+                    }
+                    if let Some(s) = self.state.as_mut() {
+                        s.restart = Some(main_menu_level(&self.game));
+                    }
+                }
+                ui::menu::Act::Quit => event_loop.exit(),
+                ui::menu::Act::Settings => {
+                    if let Some(m) = self.menu.as_ref() {
+                        self.game.difficulty.set(m.settings.difficulty);
+                    }
+                }
+                ui::menu::Act::Video => {
+                    let (Some(m), Some(st)) = (self.menu.as_ref(), self.state.as_ref()) else { continue };
+                    let s = &m.settings;
+                    if s.fullscreen {
+                        st.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                    } else {
+                        st.window.set_fullscreen(None);
+                        let _ = st.window.request_inner_size(winit::dpi::PhysicalSize::new(s.width, s.height));
+                    }
+                }
+                ui::menu::Act::Bindings => self.bindings = input::Bindings::load(&self.game),
+                // Игра дальше — мышь снова у камеры, как после модального окна.
+                ui::menu::Act::Resume => {
+                    self.keys.clear();
+                    self.capture(true);
+                }
+            }
+        }
+        // Меню забирает мышь у камеры.
+        if self.menu_open() {
+            self.capture(false);
+        }
+    }
+
     /// Забрать мышь под камеру или вернуть её системе.
     fn capture(&mut self, on: bool) {
         let Some(state) = &self.state else { return };
@@ -777,7 +963,8 @@ impl App {
             // Физика идёт своим ровным шагом, сколько бы ни длился кадр. Педали и руль — по
             // импульсам раскладки, как `View32`: газ важнее тормоза, влево важнее вправо.
             let imp = |name: &str| self.bindings.held(name, &self.keys);
-            let input = if state.free {
+            let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
+            let input = if state.free || in_menu {
                 physics::Input::default()
             } else {
                 physics::Input {
@@ -790,12 +977,13 @@ impl App {
             // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
-            drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free && !drive.cinematic_mode();
+            drive.firing = (self.fire || self.bindings.held("IM_CAR_FIRE_ALL", &self.keys)) && !state.free && !drive.cinematic_mode() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
             // Окно снаряжения ставит игру на паузу, окно сообщения триггера — тоже, и катсцену с ней.
-            let waits = drive.modal();
+            // Меню игры держит всё, как окно сообщения триггера (`SetGameMenuMode`, модальное окно).
+            let waits = drive.modal() || self.menu.as_ref().is_some_and(|m| m.pauses());
             let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open()) || waits;
             if modal {
                 state.pending = 0.0;
@@ -876,7 +1064,12 @@ impl ApplicationHandler for App {
         if !(self.looking || self.captured) {
             return;
         }
-        let (dx, dy) = (delta.0 as f32, delta.1 as f32);
+        let (mut dx, mut dy) = (delta.0 as f32, delta.1 as f32);
+        // `OnFlyMouse`: поворот — 0,003 рад × `PP_MOUSE_SENSITIVITY`, оси переворачиваются флажками.
+        if let Some(s) = self.menu.as_ref().map(|m| &m.settings) {
+            dx *= s.mouse_sensitivity * if s.flip_x { -1.0 } else { 1.0 };
+            dy *= s.mouse_sensitivity * if s.flip_y { -1.0 } else { 1.0 };
+        }
         match &mut state.drive {
             Some(drive) if !state.free => drive.turn_camera(dx, dy),
             _ => state.camera.turn(dx * drive::MOUSE_SENSITIVITY, -dy * drive::MOUSE_SENSITIVITY),
@@ -902,6 +1095,18 @@ impl App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let msgbox = self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.msgbox_open());
+                    // Открытое меню (и главное меню целиком) забирает клавиши.
+                    if !msgbox && !event.repeat {
+                        if let Some(menu) = self.menu.as_mut() {
+                            if menu.key(&self.game, code, event.state == ElementState::Pressed) {
+                                self.keys.clear();
+                                return;
+                            }
+                        }
+                    }
+                    if self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game) {
+                        return;
+                    }
                     if msgbox && matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter) {
                         // Окно сообщения: `Enter` — первая кнопка, `Esc` — отмена.
                         if event.state == ElementState::Pressed {
@@ -943,7 +1148,15 @@ impl App {
                             }
                         }
                     } else if code == KeyCode::Escape {
-                        // `Esc` в оригинале открывает меню игры (`IM_MODE_GAME_MENU`); меню пока нет.
+                        // `Esc` в езде — меню игры (`IM_MODE_GAME_MENU` → `UM_SHOWGAMEMENU`): игра стоит, мышь — меню.
+                        if event.state == ElementState::Pressed && !event.repeat {
+                            if let Some(menu) = self.menu.as_mut() {
+                                menu.open_game_menu(&self.game, "main");
+                            }
+                            self.keys.clear();
+                            self.fire = false;
+                            self.capture(false);
+                        }
                     } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
                         self.capture(false);
                     } else if event.state == ElementState::Pressed {
@@ -968,8 +1181,14 @@ impl App {
             // Пока мышь захвачена, левая кнопка — гашетка.
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
-                self.inventory_mouse("move", 0.0);
+                if !self.menu_mouse("move", 0.0) {
+                    self.inventory_mouse("move", 0.0);
+                }
             }
+            WindowEvent::MouseInput { button: MouseButton::Left, state, .. } if self.menu_open() => {
+                self.menu_mouse(if state == ElementState::Pressed { "down" } else { "up" }, 0.0);
+            }
+            WindowEvent::MouseInput { .. } if self.menu_open() => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } if self.inventory_open() => {
                 let action = if state == ElementState::Pressed { "down" } else { "up" };
                 self.inventory_mouse(action, 0.0);
@@ -992,7 +1211,7 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
                 };
-                if self.inventory_mouse("wheel", steps) {
+                if self.menu_mouse("wheel", steps) || self.inventory_mouse("wheel", steps) {
                     return;
                 }
                 match self.state.as_mut().and_then(|s| if s.free { None } else { s.drive.as_mut() }) {
@@ -1015,11 +1234,37 @@ impl App {
                 let dt = (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
                 self.update(dt);
+                self.menu_frame(event_loop);
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
                 }
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
+                // Новая игра или главное меню (`/map`): кадр заставки, карта, скрипты заново.
+                if let Some(name) = state.restart.take() {
+                    if let Ok(frame) = state.surface.get_current_texture() {
+                        if let Some(splash) = ui::splash::Splash::new(&self.game, &name) {
+                            let view = frame.texture.create_view(&Default::default());
+                            state.renderer.ui.sprites = splash.sprites();
+                            state.renderer.render(&view, &state.camera);
+                        }
+                        frame.present();
+                    }
+                    match start_level(&self.game, &mut state.renderer, &name, self.args.fog) {
+                        Ok((level, drive)) => {
+                            self.level = level;
+                            state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
+                            state.drive = Some(drive);
+                            state.free = false;
+                            self.death_shown = false;
+                        }
+                        Err(e) => eprintln!("загрузка карты: {e:#}"),
+                    }
+                    self.keys.clear();
+                    self.last = Instant::now();
+                    state.window.request_redraw();
+                    return;
+                }
                 // Переезд (`/nextmap`): кадр заставки новой карты (`SplashWnd`), пока она грузится.
                 if let Some(carry) = state.loading.take() {
                     if let Ok(frame) = state.surface.get_current_texture() {
@@ -1050,6 +1295,10 @@ impl App {
                         if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
                             hud.update(drive, &self.game, &self.level);
                             state.renderer.ui.sprites = hud.sprites();
+                        }
+                        // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).
+                        if let Some(menu) = self.menu.as_ref().filter(|m| m.open() || !m.in_game) {
+                            state.renderer.ui.sprites = menu.sprites();
                         }
                         state.renderer.render(&view, &state.camera);
                         self.meter.2 += drawing.elapsed().as_secs_f64();
@@ -1123,6 +1372,64 @@ fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
     }
     print!("{}", sh.levels.dump(&sh.world.level_name));
     Ok(())
+}
+
+/// Карта главного меню (`mainMenuLevelName`: `data\\maps\\mainmenu.ssl`).
+fn main_menu_level(game: &Game) -> String {
+    let path = game.config_str("mainMenuLevelName").unwrap_or("data\\maps\\mainmenu.ssl");
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    file.rsplit_once('.').map_or(file, |(n, _)| n).to_string()
+}
+
+/// Первая карта новой игры (`firstLevel`).
+fn first_level(game: &Game) -> String {
+    game.config_str("firstLevel").filter(|v| !v.is_empty()).unwrap_or("r1m1").to_string()
+}
+
+/// Загрузить карту заново, с новыми скриптами (`/map` из меню: новая игра, выход в главное меню):
+/// карта, её рендер на том же устройстве, бой.
+fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)) -> Result<(Level, Drive)> {
+    let started = Instant::now();
+    let mut level = Level::load(game, name).with_context(|| format!("карта {name}"))?;
+    prepare_level(game, &mut level);
+    *renderer = renderer.for_level(game, &level, fog)?;
+    let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
+    drive.start_scripts(game, &level);
+    drive.sync(game, &level, renderer);
+    println!("карта {name} загружена за {:.2} с", started.elapsed().as_secs_f32());
+    Ok((level, drive))
+}
+
+/// Числа выбранного уровня сложности — в итог прогона.
+fn print_difficulty(game: &Game) {
+    let d = &game.difficulty;
+    let c = d.coeffs();
+    println!("сложность: {} ({}), урон врагов по игроку ×{}, задержка прицела врагов {} с", c.name, d.current(), c.enemy_weapon_coeff, c.enemy_shooting_delay);
+}
+
+/// В сцене карты есть игрок, но нет его машины (`mainmenu`): машину заводит стартовый триггер карты
+/// (`CreateVehicleEx` + `g_Player:AddChild`). Пробный прогон первого шага скриптов узнаёт, какую и где, —
+/// с неё бой и начинается, а когда настоящие скрипты заведут её снова, бой возьмёт её себе
+/// (`Drive::spawn_scripted`). Случайности скриптов повторяются от запуска к запуску, поэтому машина та же.
+fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
+    let map_dir = game.root.join("data/maps").join(&level.name);
+    let world = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
+    world.player?;
+    let mut script = script::Script::new(&game.root, world, &map_dir).ok()?;
+    let mut inside = std::collections::HashSet::new();
+    script.cinematic(physics::STEP);
+    script.update(physics::STEP, &[], &mut inside);
+    let sh = script.shared.borrow();
+    let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
+    println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
+    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone() })
+}
+
+/// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
+fn prepare_level(game: &Game, level: &mut Level) {
+    if level.player.is_none() {
+        level.player = script_player(game, level);
+    }
 }
 
 /// Итог скриптов после прогона: что сработало, ошибки, чего не хватило.

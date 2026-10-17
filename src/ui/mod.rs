@@ -17,6 +17,7 @@ pub mod inventory;
 pub mod iteminfo;
 pub mod journal;
 pub mod map;
+pub mod menu;
 pub mod msgbox;
 pub mod shop;
 pub mod slots;

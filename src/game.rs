@@ -19,7 +19,7 @@ pub struct Game {
     /// Имя общей текстуры (в нижнем регистре) -> путь от корня игры, из `ModelTextures.xml`.
     textures: HashMap<String, String>,
     relations: Relations,
-    /// Коэффициенты уровня сложности из `globalproperties.xml` (пока всегда средний).
+    /// Уровни сложности из `globalproperties.xml` и выбранный.
     pub difficulty: Difficulty,
     /// `DeathProperties` из `globalproperties.xml`: как разлетается убитая машина.
     pub death: DeathProps,
@@ -122,7 +122,7 @@ impl Game {
             }
         }
         let relations = Relations::load(&root.join("data/gamedata/relationship.xml"));
-        let difficulty = Difficulty::load(&root.join("data/gamedata/globalproperties.xml"), "MediumLevel");
+        let difficulty = Difficulty::load(&root.join("data/gamedata/globalproperties.xml"));
         let death = DeathProps::load(&root.join("data/gamedata/globalproperties.xml"));
         let article_period = xml::load(&root.join("data/gamedata/globalproperties.xml"))
             .ok()
@@ -419,29 +419,58 @@ impl DeathProps {
     }
 }
 
-pub struct Difficulty {
-    /// Во сколько раз сильнее бьёт по игроку оружие врагов.
+/// Уровень сложности (`GlobalProperties::CoeffsForDifficultyLevel`).
+#[derive(Clone, Debug)]
+pub struct DifficultyLevel {
+    /// Имя (`Name`) — оно же `id` строки интерфейса (`EasyLevel`…).
+    pub name: String,
+    /// Во сколько раз сильнее бьёт по игроку оружие врагов (`EnemyWeaponCoeff`).
     pub enemy_weapon_coeff: f32,
-    /// На сколько секунд назад враги «видят» цель, когда целятся.
+    /// На сколько секунд назад враги «видят» цель, когда целятся (`EnemyShootingDelay`).
     pub enemy_shooting_delay: f32,
 }
 
+/// Уровни сложности из `globalproperties.xml` (`DifficultyLevels`) и выбранный (`PP_DIFFICULTY_LEVEL`
+/// профиля). Выбор меняют окна меню при неизменяемой `Game`, поэтому он атомарный.
+pub struct Difficulty {
+    pub levels: Vec<DifficultyLevel>,
+    current: std::sync::atomic::AtomicUsize,
+}
+
 impl Difficulty {
-    fn load(path: &Path, level: &str) -> Self {
-        let mut d = Difficulty { enemy_weapon_coeff: 1.0, enemy_shooting_delay: 0.75 };
-        fn find<'a>(el: &'a xml::Element, level: &str) -> Option<&'a xml::Element> {
-            if el.name == "Level" && el.attr("Name") == Some(level) {
-                return Some(el);
-            }
-            el.children.iter().find_map(|c| find(c, level))
-        }
+    fn load(path: &Path) -> Self {
+        let mut levels = Vec::new();
         if let Ok(doc) = xml::load(path) {
-            if let Some(el) = find(&doc, level) {
-                d.enemy_weapon_coeff = el.attr_f32("EnemyWeaponCoeff").unwrap_or(d.enemy_weapon_coeff);
-                d.enemy_shooting_delay = el.attr_f32("EnemyShootingDelay").unwrap_or(d.enemy_shooting_delay);
+            if let Some(list) = doc.child("DifficultyLevels") {
+                for el in list.children_named("Level") {
+                    levels.push(DifficultyLevel {
+                        name: el.attr("Name").unwrap_or("").to_string(),
+                        enemy_weapon_coeff: el.attr_f32("EnemyWeaponCoeff").unwrap_or(0.0),
+                        enemy_shooting_delay: el.attr_f32("EnemyShootingDelay").unwrap_or(0.0),
+                    });
+                }
             }
         }
-        d
+        if levels.is_empty() {
+            levels.push(DifficultyLevel { name: "MediumLevel".into(), enemy_weapon_coeff: 1.0, enemy_shooting_delay: 0.75 });
+        }
+        // `cp_defaultDifficulty`: с какого уровня начинает новый профиль (1, как в оригинале).
+        Difficulty { levels, current: std::sync::atomic::AtomicUsize::new(1) }
+    }
+
+    /// Выбранный уровень (`GetCurDifficultyLevel`).
+    pub fn current(&self) -> usize {
+        self.current.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set(&self, level: usize) {
+        self.current.store(level, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Числа выбранного уровня (`GetCoeffsForCurrentDifficultyLevel`): номер за пределами списка
+    /// прижимается к крайнему.
+    pub fn coeffs(&self) -> &DifficultyLevel {
+        &self.levels[self.current().min(self.levels.len() - 1)]
     }
 }
 

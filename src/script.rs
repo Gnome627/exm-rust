@@ -928,7 +928,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
                 "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = v end").set_name("SetVar").eval(),
-                "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return t and t[k] end").set_name("Var").eval(),
+                "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return __AIParam(t and t[k]) end").set_name("Var").eval(),
                 // Триггер (`Trigger::Activate`, `Deactivate`).
                 "Activate" | "Deactivate" | "IsActivated" | "GetCallObjName" | "IncCount" | "GetCount" => {
                     let index = match s.borrow().world.get(id).map(|e| e.kind) {
@@ -1614,6 +1614,23 @@ fn install_cinematic(lua: &Lua, g: &Table) -> mlua::Result<()> {
 /// Векторы — таблицы с полями `x, y, z`, как их читают скрипты (`pos.x`).
 const PRELUDE: &str = r#"
 __TriggerVars = {}
+-- Значение переменной триггера (`Trigger::Var`) — `AIParam` (`ext_AIParamGet`): `AsInt`/`AsID`, `AsFloat`,
+-- `AsString`, `AsVector`, `AsNumList` (с нуля); у пустого — 0 и пустая строка.
+local AIParamMeta = { __index = function(p, k)
+    local v = rawget(p, 1)
+    if k == "AsInt" or k == "AsID" then local n = tonumber(v) or 0; return n >= 0 and math.floor(n) or math.ceil(n) end
+    if k == "AsFloat" then return tonumber(v) or 0 end
+    if k == "AsString" then if v == nil then return "" end return tostring(v) end
+    if k == "AsVector" then if type(v) == "table" then return v end return CVector(0, 0, 0) end
+    if k == "AsNumList" then
+        local t, i = {}, 0
+        for w in string.gmatch(tostring(v or ""), "%S+") do t[i] = tonumber(w) or 0; i = i + 1 end
+        return t
+    end
+    if k == "internalTag" then return 1000 end
+    return 0
+end }
+function __AIParam(v) return setmetatable({ v }, AIParamMeta) end
 function __iter(t) if type(t) == "table" then return next, t, nil end return t end
 local VectorMeta = {}
 VectorMeta.__index = VectorMeta

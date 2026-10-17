@@ -26,7 +26,9 @@ impl Bindings {
     pub fn load(game: &Game) -> Self {
         let profiles = game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/");
         let profile = game.config_str("profile").unwrap_or("");
-        let mut files = Vec::new();
+        // Раскладка, записанная окном настроек (`BindKeysWnd::ApplyBindings` → `SaveToProfile`), лежит у
+        // движка (`exm_profile/keybindings.lua`): в `data` он не пишет.
+        let mut files = vec![crate::settings::bindings_file(&game.root)];
         if !profile.is_empty() {
             files.push(game.root.join(&profiles).join(profile).join("keybindings.lua"));
         }
@@ -45,6 +47,50 @@ impl Bindings {
         }
         eprintln!("раскладка клавиш не найдена");
         Bindings::default()
+    }
+
+    /// Раскладка по умолчанию (`LoadFromDefaults`: `pathToDefaultKeyBindings`).
+    pub fn defaults(game: &Game) -> Self {
+        let file = game.config_str("pathToDefaultKeyBindings").map_or_else(|| game.root.join("data/scripts/defaultkeybindings.lua"), |p| game.root.join(p.replace('\\', "/")));
+        let list = std::fs::read(&file).ok().and_then(|b| run(&b).ok()).unwrap_or_default();
+        Bindings { list }
+    }
+
+    /// Импульс режима `GS_GAME` на этот набор клавиш (`GetImpulseForKeys`): набор совпадает целиком,
+    /// без учёта порядка.
+    pub fn impulse_for(&self, keys: &[String]) -> Option<&str> {
+        self.list.iter().find(|b| b.mode == "GS_GAME" && same_keys(&b.keys, keys)).map(|b| b.impulse.as_str())
+    }
+
+    /// `BindKey3`: привязать набор к импульсу в `GS_GAME`.
+    pub fn bind(&mut self, impulse: &str, keys: &[String]) {
+        if !keys.is_empty() {
+            self.list.push(Binding { mode: "GS_GAME".into(), keys: keys.to_vec(), impulse: impulse.into() });
+        }
+    }
+
+    /// `UnbindKey3`: отвязать набор от импульса в `GS_GAME`.
+    pub fn unbind(&mut self, impulse: &str, keys: &[String]) {
+        self.list.retain(|b| !(b.mode == "GS_GAME" && b.impulse == impulse && same_keys(&b.keys, keys)));
+    }
+
+    /// Текст скрипта раскладки (`SaveToProfile`): по строке `IMPULSES:BindKey<n>` на привязку.
+    pub fn to_lua(&self) -> String {
+        let mut out = String::from("-- Раскладка клавиш, записанная движком exm (настройки, вкладка «Управление»).\nIMPULSES:UnbindAll()\n");
+        for b in &self.list {
+            let keys: Vec<String> = b.keys.iter().map(|k| format!("\"{k}\"")).collect();
+            out += &format!("IMPULSES:BindKey{}(\"{}\",{},\"{}\")\n", b.keys.len(), b.mode, keys.join(","), b.impulse);
+        }
+        out
+    }
+
+    /// Записать в `exm_profile/keybindings.lua`.
+    pub fn save(&self, root: &std::path::Path) -> std::io::Result<()> {
+        let file = crate::settings::bindings_file(root);
+        if let Some(d) = file.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(file, self.to_lua())
     }
 
     /// Импульсы режима `GS_GAME`, которые даёт нажатая клавиша без модификатора.
@@ -77,7 +123,7 @@ fn run(bytes: &[u8]) -> mlua::Result<Vec<Binding>> {
         Value::String(s) => crate::script::text(&s.as_bytes()),
         _ => String::new(),
     };
-    for (name, n) in [("BindKey1", 1usize), ("BindKey2", 2)] {
+    for (name, n) in [("BindKey1", 1usize), ("BindKey2", 2), ("BindKey3", 3)] {
         let list = list.clone();
         impulses.set(
             name,
@@ -105,6 +151,21 @@ fn run(bytes: &[u8]) -> mlua::Result<Vec<Binding>> {
     lua.load(bytes).set_name("keybindings").exec()?;
     let out = list.borrow().clone();
     Ok(out)
+}
+
+/// Один и тот же набор клавиш без учёта порядка.
+fn same_keys(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|k| b.iter().any(|x| x.eq_ignore_ascii_case(k)))
+}
+
+/// Клавиша winit — имя клавиши оригинала (`KEY_…`), первое из подходящих.
+pub fn key_name(code: KeyCode) -> Option<String> {
+    const NAMES: &[&str] = &[
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "F1", "F2", "F3",
+        "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "UPARROW", "DOWNARROW", "LEFTARROW", "RIGHTARROW", "SPACE", "ESCAPE", "TAB", "BACKSPACE", "RETURN", "LCONTROL", "RCONTROL", "LALT", "RALT", "LSHIFT",
+        "RSHIFT", "INSERT", "DELETE", "HOME", "END", "PGUP", "PGDN", "MINUS", "EQUALS", "NUMPAD0", "NUMPAD1", "NUMPAD2", "NUMPAD3", "NUMPAD4", "NUMPAD5", "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9",
+    ];
+    NAMES.iter().map(|n| format!("KEY_{n}")).find(|n| key_code(n) == Some(code))
 }
 
 /// Имя клавиши оригинала (`KEY_…`) — клавиша winit. Кнопки мыши и колесо — не клавиатура.
@@ -215,5 +276,22 @@ mod tests {
         assert!(b.impulses(KeyCode::KeyW).any(|i| i == "IM_CAR_ACC"));
         let held: std::collections::HashSet<KeyCode> = [KeyCode::KeyD].into_iter().collect();
         assert!(b.held("IM_CAR_RIGHT", &held) && !b.held("IM_CAR_LEFT", &held));
+    }
+
+    /// Перепривязка и запись: скрипт `to_lua` читается обратно в тот же список.
+    #[test]
+    fn rebind_roundtrip() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let mut b = Bindings::defaults(&game);
+        let w = vec!["KEY_W".to_string()];
+        assert_eq!(b.impulse_for(&w), Some("IM_CAR_ACC"));
+        b.unbind("IM_CAR_ACC", &w);
+        b.bind("IM_CAR_ACC", &["KEY_T".to_string()]);
+        assert_eq!(b.impulse_for(&w), None);
+        let back = run(b.to_lua().as_bytes()).expect("скрипт раскладки");
+        assert_eq!(back.len(), b.list.len());
+        assert!(back.iter().any(|x| x.impulse == "IM_CAR_ACC" && x.keys == ["KEY_T"]));
+        assert_eq!(key_name(KeyCode::KeyT).as_deref(), Some("KEY_T"));
     }
 }
