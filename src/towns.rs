@@ -68,6 +68,8 @@ pub struct Town {
     pub other_bar: Option<i32>,
     pub shop: Option<i32>,
     pub workshop: Option<i32>,
+    /// Торговля из сейва (`ShouldInitializeWorkshops="0"` в `Runtime` города): товары не генерируются.
+    pub stock: Option<crate::shop::Stock>,
 }
 
 /// Города карты из `dynamicscene.xml` (в реестре они уже есть — здесь их пути и здания) и
@@ -75,7 +77,10 @@ pub struct Town {
 pub fn load(game: &Game, map_dir: &Path, world: &mut World, rand: &mut crate::combat::Rand) -> Vec<Town> {
     let out = load_saved(game, map_dir, world);
     for t in &out {
-        crate::shop::init_town(game, world, rand, &t.prototype, t.shop, t.workshop);
+        match &t.stock {
+            Some(s) => crate::shop::restore_town(game, world, s),
+            None => crate::shop::init_town(game, world, rand, &t.prototype, t.shop, t.workshop),
+        }
     }
     out
 }
@@ -115,7 +120,17 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
             other_bar: None,
             shop: None,
             workshop: None,
+            stock: None,
         };
+        let runtime = obj.child("Runtime");
+        if runtime.and_then(|r| r.attr("ShouldInitializeWorkshops")).is_some_and(|v| v.trim() == "0") {
+            let coeffs = runtime
+                .into_iter()
+                .flat_map(|r| r.children_named("ResourceCoeff"))
+                .filter_map(|c| Some((c.attr("Resource")?.to_ascii_lowercase(), c.attr_f32("Coeff").unwrap_or(1.0))))
+                .collect();
+            t.stock = Some(crate::shop::Stock { articles: Vec::new(), coeffs });
+        }
         for b in obj.children_named("Object") {
             let bp = b.attr("Prototype").unwrap_or("");
             let Some(id) = b.attr("Name").and_then(|n| world.find(n)) else { continue };
@@ -128,10 +143,16 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
                         t.other_bar = t.other_bar.or(Some(id));
                     }
                 }
-                Some("Workshop") => match attr("BuildingType").as_deref() {
-                    Some("shop") => t.shop = t.shop.or(Some(id)),
-                    _ => t.workshop = t.workshop.or(Some(id)),
-                },
+                Some("Workshop") => {
+                    match attr("BuildingType").as_deref() {
+                        Some("shop") => t.shop = t.shop.or(Some(id)),
+                        _ => t.workshop = t.workshop.or(Some(id)),
+                    }
+                    if let Some(s) = &mut t.stock {
+                        let articles = b.child("Runtime").into_iter().flat_map(|r| r.children_named("Article")).filter_map(|a| crate::shop::Article::from_save(game, a)).collect();
+                        s.articles.push((id, articles));
+                    }
+                }
                 _ => {}
             }
         }

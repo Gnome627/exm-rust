@@ -573,6 +573,10 @@ pub fn create_vehicle(game: &Game, world: &mut World, proto: &str, over: &[(Stri
     parts.sort_by_key(|(s, _)| (tree.iter().position(|t| t.id.eq_ignore_ascii_case(s)).unwrap_or(usize::MAX), s.clone()));
     for (slot, p) in parts {
         if world.classes.contains_key(&p.to_ascii_lowercase()) {
+            // Машина из сейва: часть встаёт на свой номер.
+            if let Some(&id) = world.part_ids.get(&slot.to_ascii_uppercase()) {
+                world.want(id);
+            }
             let o = world.create(&p);
             world.set_part(v, &slot, Some(o));
         }

@@ -521,7 +521,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         let (pos, target) = drive.chase(0.0, &level);
                         let d = target - pos;
                         let cam = (pos, d.x.atan2(d.z), (d.y / d.length().max(1e-3)).asin());
-                        match drive.save_game(dir, "Проверка", cam, None) {
+                        match drive.save_game(&game, dir, "Проверка", cam, None) {
                             Ok(()) => println!("t={now:.1} с: сейв записан в {}", dir.display()),
                             Err(e) => println!("t={now:.1} с: сейв не записан: {e:#}"),
                         }
@@ -1596,6 +1596,11 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     if let (Some(w), Some((name, dt))) = (drive.weather.as_mut(), &saved.weather) {
         w.load_state(name, *dt);
     }
+    // Камера следования — с углами камеры сейва (`Application/Camera`).
+    if let Some((yaw, pitch)) = saved.camera {
+        drive.orbit_yaw = yaw.to_degrees().rem_euclid(360.0);
+        drive.orbit_pitch = pitch.to_degrees();
+    }
     drive.sync(game, &level, renderer);
     println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);
     Ok((level, drive))
@@ -1628,7 +1633,7 @@ fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &
     let (w, h) = screenshot_size(game);
     let rgba = renderer.capture(camera, w, h);
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
-    drive.save_game(&dir, name, cam, Some((&rgba, w, h)))?;
+    drive.save_game(game, &dir, name, cam, Some((&rgba, w, h)))?;
     if let Some(sc) = drive.script.as_ref() {
         sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasSaved".into(), params: vec![script::MsgParam::Str(name.to_string())] });
     }

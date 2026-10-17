@@ -245,6 +245,10 @@ pub struct World {
     /// Триггеры из сцены сейва по имени (`Trigger::LoadFromXML`): ход и переменные; их берут триггеры
     /// карты, когда скрипты загружены.
     pub saved_triggers: HashMap<String, crate::save::TriggerState>,
+    /// Номер, который получит следующий `add` (`ObjectId` сейва, `AddWithOwnObjId`), если место свободно.
+    want_id: Option<i32>,
+    /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
+    pub part_ids: HashMap<String, i32>,
 }
 
 /// Что переезжает с игроком на другую карту (`PassageData::m_passingObjects` и то, что сервер при
@@ -329,6 +333,19 @@ impl World {
         w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
         w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
         w.pad_ids(first_id);
+        // Сцена сейва несёт номера объектов (`ObjectId`, `LastId`): места под них — заранее, объекты
+        // встают на свои номера, новые идут после.
+        if let Some(doc) = scene.as_ref() {
+            fn max_id(e: &xml::Element) -> i64 {
+                let own = e.attr("ObjectId").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
+                e.children.iter().map(max_id).fold(own, i64::max)
+            }
+            let last = doc.attr("LastId").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
+            let top = max_id(doc).max(last);
+            if top >= 0 {
+                w.pad_ids(first_id.max(top as usize + 1));
+            }
+        }
         if let Some(doc) = scene.as_ref() {
             w.collect(game, doc, None);
         }
@@ -345,6 +362,10 @@ impl World {
         let chests: Vec<i32> = w.entities.iter().filter(|e| e.kind == Kind::Chest).map(|e| e.id).collect();
         for chest in chests {
             for child in w.entities[chest as usize].children.clone() {
+                // Предметы из склада сейва уже лежат на своих клетках.
+                if w.entities[child as usize].holder == Some(chest) {
+                    continue;
+                }
                 w.repo_add_object(chest, child);
             }
         }
@@ -364,6 +385,8 @@ impl World {
             let pos = obj.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
             let rot = obj.attr_floats("Rot").filter(|v| v.len() >= 4).map_or(Quat::IDENTITY, |v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
             let kind = kind_of_class(&class);
+            self.own_id(obj);
+            let dq = class.starts_with("DynamicQuest");
             let id = self.add(Entity {
                 id: 0,
                 name: obj.attr("Name").unwrap_or("").to_string(),
@@ -415,6 +438,10 @@ impl World {
             }
             self.src.insert(id, crate::save::strip(obj));
             self.load_saved(game, obj, id);
+            if dq {
+                let proto = self.entities[id as usize].prototype.clone();
+                self.dynamic.load_saved(id, &proto, obj);
+            }
             if self.entities[id as usize].class == "Npc" {
                 let num = |a: &str| obj.attr(a).and_then(|v| v.trim().parse::<i64>().ok());
                 let npc = Npc {
@@ -446,6 +473,7 @@ impl World {
             for p in &parts.children {
                 let present = p.attr("present").is_some_and(|v| matches!(v.trim(), "1" | "yes" | "true"));
                 let Some(proto) = p.attr("Prototype").filter(|_| present) else { continue };
+                self.own_id(p);
                 let part = self.create(proto);
                 self.adopt(id, part);
                 self.entities[part as usize].slot = Some(p.name.clone());
@@ -478,7 +506,11 @@ impl World {
         if let Some(repo) = obj.child("Repository") {
             for it in repo.children_named("Item") {
                 let Some(proto) = it.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { continue };
+                self.own_id(it);
                 let item = self.create(proto);
+                if let Some(b) = it.attr("Belong").and_then(|b| b.trim().parse().ok()) {
+                    self.entities[item as usize].belong = b;
+                }
                 if !it.attr("Name").unwrap_or("").is_empty() {
                     self.entities[item as usize].name = it.attr("Name").unwrap().to_string();
                 }
@@ -551,12 +583,31 @@ impl World {
             for item in n.children_named("Item") {
                 let Some(proto) = item.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { continue };
                 let obj = if counter == Counter::Vehicles {
-                    let over: Vec<(String, String)> = item
+                    // Части — `<Part id Prototype>` сцены карты или узлы-гнёзда сейва (`<CABIN present Prototype>`).
+                    let over: Vec<(String, String)> = item.child("Parts").map_or(Vec::new(), |ps| {
+                        ps.children
+                            .iter()
+                            .filter_map(|p| {
+                                let slot = if p.name.eq_ignore_ascii_case("Part") { p.attr("id")? } else { p.name.as_str() };
+                                Some((slot.to_string(), p.attr("Prototype")?.to_string()))
+                            })
+                            .collect()
+                    });
+                    self.own_id(item);
+                    self.part_ids = item
                         .child("Parts")
-                        .map_or(Vec::new(), |ps| ps.children_named("Part").filter_map(|p| Some((p.attr("id")?.to_string(), p.attr("Prototype")?.to_string()))).collect());
-                    crate::garage::create_vehicle(game, self, proto, &over)
+                        .map_or(HashMap::new(), |ps| ps.children.iter().filter_map(|p| Some((p.name.to_ascii_uppercase(), p.attr("ObjectId")?.trim().parse().ok()?))).collect());
+                    let v = crate::garage::create_vehicle(game, self, proto, &over);
+                    self.part_ids.clear();
+                    v
                 } else {
-                    self.create(proto)
+                    self.own_id(item);
+                    let obj = self.create(proto);
+                    // Предмет из сейва: прочность и аффиксы (`Obj::LoadFromXML`).
+                    if obj >= 0 {
+                        self.load_props(item, obj);
+                    }
+                    obj
                 };
                 let Some(it) = self.repo_item(obj) else { continue };
                 let at = (item.attr_f32("PosX").map_or(-1, |v| v as i32), item.attr_f32("PosY").map_or(-1, |v| v as i32));
@@ -717,7 +768,9 @@ impl World {
     }
 
     pub fn add(&mut self, mut e: Entity) -> i32 {
-        let id = self.entities.len() as i32;
+        // Свой номер из сейва — на зарезервированное пустое место, иначе следующий.
+        let own = self.want_id.take().filter(|&i| self.entities.get(i as usize).is_some_and(|x| !x.alive && x.name.is_empty() && x.prototype.is_empty() && x.children.is_empty()));
+        let id = own.unwrap_or(self.entities.len() as i32);
         e.id = id;
         // Предмет получает прочность прототипа; машина — склад своего кузова, ящик — свой склад.
         if e.health.is_none() {
@@ -743,8 +796,22 @@ impl World {
         if let Some(p) = e.parent {
             self.entities[p as usize].children.push(id);
         }
-        self.entities.push(e);
+        if own.is_some() {
+            self.entities[id as usize] = e;
+        } else {
+            self.entities.push(e);
+        }
         id
+    }
+
+    /// Следующий `add` возьмёт номер `id`, если место свободно.
+    pub fn want(&mut self, id: i32) {
+        self.want_id = Some(id);
+    }
+
+    /// Следующий `add` возьмёт номер `ObjectId` узла сейва (если он есть и место свободно).
+    fn own_id(&mut self, obj: &xml::Element) {
+        self.want_id = obj.attr("ObjectId").and_then(|v| v.trim().parse().ok());
     }
 
     /// Новое имя объекта (`ObjContainer::SetObjName`): прежнее больше не находит его.

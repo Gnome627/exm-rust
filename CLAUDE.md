@@ -340,7 +340,10 @@ engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1
   Объект пишется как исходный узел из `dynamicscene.xml` (`World::src`, без детей-объектов и хода) плюс изменённое
   (свойства — только отличные от прототипа, как `Obj::SaveToXML`); загрузка подменяет сцену карты для всех читателей
   (`level::set_scene`) и грузит карту заново со скриптами, а квесты, триггеры, журнал и время кладёт поверх
-  (`Script::apply_save`; состояния триггеров ждут в `World::saved_triggers`). Пишет движок в
+  (`Script::apply_save`; состояния триггеров ждут в `World::saved_triggers`). Номера объектов сейва сохраняются:
+  места до наибольшего `ObjectId` резервируются пустыми, `World::want` ставит следующий `add` на свой номер (объекты,
+  части, предметы, триггеры). Город с `ShouldInitializeWorkshops="0"` товары не генерирует (`shop::restore_town`),
+  поручения встают из узлов `DynamicQuest*` (`dynquests::Manager::load_saved`). Пишет движок в
   `exm_profile/profiles/<профиль>/saves/`, сейвы игры в `data/profiles` только читает.
 - **Окно сообщения скрипта — сопрограмма.** `mlua` 0.10 не уступает из функции Rust, поэтому `MsgManager:ShowMsgBox`
   — функция Lua: просьба в движок (`__AskMsgBox`) и `coroutine.yield`; каждый триггер вызывается сопрограммой

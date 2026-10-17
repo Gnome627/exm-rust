@@ -2728,7 +2728,7 @@ impl Drive {
     /// Записать игру в папку сейва (`SavesManager::SaveGame`): реестр и скрипты (они знают всё, что
     /// пишет сейв: бой каждый шаг отражает в реестре место, здоровье, части, патроны и бак машин), погода,
     /// камера и снимок.
-    pub fn save_game(&self, dir: &std::path::Path, name: &str, camera: (Vec3, f32, f32), screenshot: Option<(&[u8], u32, u32)>) -> anyhow::Result<()> {
+    pub fn save_game(&self, game: &Game, dir: &std::path::Path, name: &str, camera: (Vec3, f32, f32), screenshot: Option<(&[u8], u32, u32)>) -> anyhow::Result<()> {
         let script = self.script.as_ref().ok_or_else(|| anyhow::anyhow!("скрипты не загружены"))?;
         let triggers = script.trigger_states();
         let sh = script.shared.borrow();
@@ -2736,6 +2736,7 @@ impl Drive {
         let quests = q.quests.list.iter().enumerate().map(|(i, x)| (x.name.clone(), q.state(i as i32).unwrap_or_default())).collect();
         let r = &sh.radar;
         let snapshot = crate::save::Snapshot {
+            game,
             map: &sh.world.level_name,
             world: &sh.world,
             visited: script.visited_worlds(),

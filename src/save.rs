@@ -131,6 +131,8 @@ pub enum Var {
 /// Ход триггера (`Trigger::_SaveTriggerRuntimesToXML`) и его переменные (`m_variables`).
 #[derive(Clone, Debug, Default)]
 pub struct TriggerState {
+    /// Номер объекта триггера в сейве (`ObjectId`): на него ссылаются переменные Lua.
+    pub id: Option<i32>,
     pub state: String,
     pub count: i32,
     pub vars: Vec<(String, Var)>,
@@ -163,11 +165,12 @@ pub fn trigger_state(obj: &Element) -> TriggerState {
             Some((name, var))
         })
         .collect();
-    TriggerState { state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars }
+    TriggerState { id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()), state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars }
 }
 
 /// Что нужно записать: мир текущей карты, посещённые карты, скрипты и интерфейс.
 pub struct Snapshot<'a> {
+    pub game: &'a crate::game::Game,
     pub map: &'a str,
     pub world: &'a World,
     /// Посещённые карты: имя и мир.
@@ -219,7 +222,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     // У частей машины группировка пишется всегда.
     if e.belong != -1 || e.slot.is_some() || had(&n, "Belong") {
-        n.set("Belong", e.belong);
+        // Часть машины — группировки машины (`Vehicle::SetBelong` раздаёт её частям).
+        let owner = e.parent.and_then(|p| w.get(p)).map(|p| p.belong);
+        n.set("Belong", if e.slot.is_some() && e.belong == -1 { owner.unwrap_or(-1) } else { e.belong });
     }
     if !e.prototype.is_empty() {
         n.set("Prototype", &e.prototype);
@@ -272,24 +277,40 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if let Some(npc) = w.npcs.get(&id) {
         n.set("SpokenCount", npc.spoken);
     }
-    // Прилавки здания — их нынешние предметы (`Workshop`), в записи сцены карты.
+    // Прилавки здания — их нынешние предметы (`Workshop::SaveToXML`): узел на вид, предметы — как на складе.
     for c in crate::world::Counter::ALL {
         let Some(&cid) = w.counters.get(&(id, c)) else { continue };
         let mut node = Element::new(c.node());
         if let Some(r) = w.repos.get(&cid) {
-            for it in &r.items {
-                let Some(obj) = w.get(it.obj) else { continue };
-                let item = node.add(Element::new("Item"));
-                item.set("Prototype", &obj.prototype).set("PosX", it.origin.0).set("PosY", it.origin.1);
-            }
+            node.children = repo_items(w, r, s);
         }
         n.children.retain(|ch| !ch.name.eq_ignore_ascii_case(c.node()));
         n.add(node);
     }
+    // Товары здания (`Workshop::SaveRuntimeValues`) и торговля города (`Town::SaveRuntimeValues`).
+    if let Some(shop) = w.shops.get(&id) {
+        n.children.retain(|ch| !ch.name.eq_ignore_ascii_case("Article"));
+        let rt = n.child_or_add("Runtime");
+        rt.set("OriginalObjectsInRepository", "");
+        rt.children.extend(shop.articles.values().map(|a| a.save_xml(s.game)));
+    }
+    // Поручение города (`DynamicQuest*`).
+    w.dynamic.save_node(id, &mut n);
+    if e.class == "Town" {
+        let coeffs = e.children.iter().find_map(|c| w.town_coeffs.get(c));
+        let generated = w.dynamic.towns.get(&id).is_some_and(|t| t.generated);
+        let rt = n.child_or_add("Runtime");
+        rt.set("ShouldInitializeWorkshops", 0).set("QuestsGenerated", generated as i32);
+        for (res, k) in coeffs.into_iter().flatten() {
+            rt.add(Element::new("ResourceCoeff")).set("Resource", res).set("Coeff", format!("{k:.3}"));
+        }
+    }
     // Дети: части машины — в `Parts`, остальное — объектами.
     let parts: Vec<i32> = e.children.iter().copied().filter(|&c| w.get(c).is_some_and(|x| x.alive && x.slot.is_some())).collect();
     for &c in e.children.iter().filter(|c| !parts.contains(c)) {
-        if w.get(c).is_some_and(|x| x.alive && x.holder.is_none()) {
+        // Содержимое ящика — его дети-объекты (`Chest::AddChild` при загрузке кладёт их на склад).
+        let chest_item = e.kind == Kind::Chest;
+        if w.get(c).is_some_and(|x| x.alive && (x.holder.is_none() || (chest_item && x.holder == Some(id)))) {
             let child = object_node(w, c, s);
             n.add(child);
         }
@@ -317,21 +338,28 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             ps.children.push(pn);
         }
     }
-    if let Some(r) = w.repos.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_) | Kind::Chest)) {
-        let rn = n.add(Element::new("Repository"));
-        for it in &r.items {
-            if w.get(it.obj).is_none() {
-                continue;
-            }
-            let mut item = object_node(w, it.obj, s);
-            item.name = "Item".into();
-            let at = vec![("PosX".to_string(), it.origin.0.to_string()), ("PosY".to_string(), it.origin.1.to_string())];
-            item.attrs.splice(0..0, at);
-            rn.children.push(item);
-        }
+    if let Some(r) = w.repos.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_))) {
+        let items = repo_items(w, r, s);
+        n.add(Element::new("Repository")).children = items;
     }
     n.child_or_add("Runtime");
     n
+}
+
+/// Предметы склада (`GeomRepository::SaveToXML`): `Item` с клеткой (`PosX`, `PosY`) и узлом объекта.
+fn repo_items(w: &World, r: &crate::repository::Repository, s: &Snapshot) -> Vec<Element> {
+    let mut out = Vec::new();
+    for it in &r.items {
+        if w.get(it.obj).is_none() {
+            continue;
+        }
+        let mut item = object_node(w, it.obj, s);
+        item.name = "Item".into();
+        let at = vec![("PosX".to_string(), it.origin.0.to_string()), ("PosY".to_string(), it.origin.1.to_string())];
+        item.attrs.splice(0..0, at);
+        out.push(item);
+    }
+    out
 }
 
 /// Свойства, отличные от прототипа (`GetPropertySaveStatus` / `GetPropertyDefaultById`), прочность части
@@ -523,7 +551,9 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
     }
     let app = g.add(Element::new("Application"));
     app.set("CurGameMode", 0).set("Paused", 0);
+    // Рыск оригинала растёт против часовой (у движка — по часовой, 0 — на север): знак обратный.
     let (pos, yaw, pitch) = s.camera;
+    let yaw = -yaw;
     app.add(Element::new("Camera")).set("WorldOrigin", fmt_vec(pos)).set("RotYaw", format!("{yaw:.3}")).set("RotPitch", format!("{pitch:.3}")).set("RotRoll", "0.000").set("FovX", "160.000").set("FovY", "90.000");
     app.add(Element::new("Cinematic"));
     app.add(Element::new("Player")).set("CameraMode", 2);
@@ -555,6 +585,8 @@ pub struct Loaded {
     pub weather: Option<(String, usize)>,
     /// Посещённые карты (`<карта>.xml`): имя и сцена.
     pub visited: Vec<(String, Element)>,
+    /// Камера (`Application/Camera`): рыск и тангаж движка, радианы.
+    pub camera: Option<(f32, f32)>,
 }
 
 /// Прочитать сейв из папки (`<папка>/maps/currentmap.xml`).
@@ -580,7 +612,8 @@ pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
             visited.push((stem, scene));
         }
     }
-    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited })
+    let camera = g.child("Application").and_then(|a| a.child("Camera")).and_then(|c| Some((-c.attr_f32("RotYaw")?, c.attr_f32("RotPitch").unwrap_or(0.0))));
+    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited, camera })
 }
 
 #[cfg(test)]

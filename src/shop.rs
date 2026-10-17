@@ -171,6 +171,76 @@ impl Article {
         Some(a)
     }
 
+    /// `Article::SaveToXml`: товар в `Runtime` здания сейва, прототип — номером.
+    pub fn save_xml(&self, game: &Game) -> xml::Element {
+        let mut n = xml::Element::new("Article");
+        n.set("PrototypeId", game.prototype_id(&self.proto).map_or(-1, |i| i as i64))
+            .set("BasePrice", self.base_price)
+            .set("Dispersion", format!("{:.3}", self.dispersion))
+            .set("ExternalPriceCoefficient", format!("{:.3}", self.external))
+            .set("RandomPriceCoefficient", format!("{:.3}", self.random))
+            .set("Export", self.sellable as i32)
+            .set("Import", self.buyable as i32)
+            .set("Amount", self.amount)
+            .set("MaxCount", self.max)
+            .set("MinCount", self.min)
+            .set("AmountDynamic", self.saturation as i32)
+            .set("PriceDynamic", self.demand as i32)
+            .set("RegenerationPeriod", format!("{:.3}", self.period))
+            .set("AfterLastRegeneration", format!("{:.3}", self.since));
+        n
+    }
+
+    /// `Article(xmlFile, node)` из сейва: `Init0` и `LoadFromXml` — числа как записаны, прототип номером.
+    pub fn from_save(game: &Game, el: &xml::Element) -> Option<Article> {
+        let id = el.attr("PrototypeId")?.trim().parse::<usize>().ok()?;
+        let proto = game.prototype_order().get(id)?.clone();
+        let mut a = Article::empty(game, &proto);
+        let num = |k: &str| el.attr(k).and_then(|v| v.trim().parse::<f32>().ok());
+        let flag = |k: &str| el.attr(k).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+        if let Some(v) = num("BasePrice").filter(|&v| v >= 0.0) {
+            a.base_price = v as u32;
+        }
+        if let Some(v) = num("Dispersion") {
+            a.dispersion = v;
+        }
+        if let Some(v) = num("ExternalPriceCoefficient") {
+            a.external = v;
+        }
+        if let Some(v) = num("RandomPriceCoefficient") {
+            a.random = v;
+        }
+        if let Some(v) = flag("Export") {
+            a.sellable = v;
+        }
+        if let Some(v) = flag("Import") {
+            a.buyable = v;
+        }
+        if let Some(v) = num("Amount").filter(|&v| v >= 0.0) {
+            a.amount = v as u32;
+        }
+        a.read_counts(game);
+        if let Some(v) = num("MaxCount") {
+            a.max = v as i32;
+        }
+        if let Some(v) = num("MinCount") {
+            a.min = v as i32;
+        }
+        if let Some(v) = num("AmountDynamic") {
+            a.saturation = v as i32 == 1;
+        }
+        if let Some(v) = num("PriceDynamic") {
+            a.demand = v as i32 == 1;
+        }
+        if let Some(v) = num("RegenerationPeriod") {
+            a.period = v;
+        }
+        if let Some(v) = num("AfterLastRegeneration") {
+            a.since = v;
+        }
+        Some(a)
+    }
+
     /// `Article::Update`. Сравнения беззнаковые, как в оригинале: при пределах −1 ввозимое не
     /// расходуется, а вывозимое растёт без конца.
     pub fn update(&mut self, dt: f32) {
@@ -283,6 +353,27 @@ pub fn goods(game: &Game, world: &World) -> Vec<String> {
 
 /// `Town::_InitializeWorkshops`: товары прототипа города (их случайный множитель общий у всех
 /// городов прототипа — он считается при загрузке прототипа), затем все `GOODS`.
+/// Товары зданий и множители цены города из сейва (`Workshop::LoadRuntimeValues`,
+/// `Town::LoadRuntimeValues` при `ShouldInitializeWorkshops="0"`): генерации нет, предметы прилавков
+/// уже пришли из сцены.
+pub fn restore_town(game: &Game, world: &mut World, saved: &Stock) {
+    for (b, articles) in &saved.articles {
+        let shop = world.shops.entry(*b).or_default();
+        shop.articles.clear();
+        for a in articles {
+            shop.add(game, a.clone());
+        }
+        world.town_coeffs.insert(*b, saved.coeffs.clone());
+    }
+}
+
+/// Сохранённое состояние торговли города: товары по зданиям и множители по типам ресурсов.
+#[derive(Clone, Debug, Default)]
+pub struct Stock {
+    pub articles: Vec<(i32, Vec<Article>)>,
+    pub coeffs: Vec<(String, f32)>,
+}
+
 pub fn init_town(game: &Game, world: &mut World, rand: &mut Rand, town_proto: &str, shop: Option<i32>, workshop: Option<i32>) {
     for b in [shop, workshop].into_iter().flatten() {
         world.shops.entry(b).or_default();

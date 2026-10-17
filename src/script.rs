@@ -801,7 +801,13 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 "AddChild" => f!(move |lua, (_, child): (Value, AnyUserData)| {
                     if let Handle::Entity(c) = *child.borrow::<Handle>()? {
-                        shared(lua).borrow_mut().world.adopt(id, c);
+                        let s = shared(lua);
+                        let w = &mut s.borrow_mut().world;
+                        w.adopt(id, c);
+                        // Ящик берёт ребёнка на склад (`Chest::AddChild`).
+                        if w.get(id).is_some_and(|e| e.kind == crate::world::Kind::Chest) && w.get(c).is_some_and(|e| e.holder.is_none()) {
+                            w.repo_add_object(id, c);
+                        }
                     }
                     Ok(())
                 }),
@@ -1911,7 +1917,7 @@ impl Script {
                 }
                 list.sort_by(|a, b| a.0.cmp(&b.0));
             }
-            out.insert(t.entity, TriggerState { state: state.into(), count: t.count, vars: list });
+            out.insert(t.entity, TriggerState { id: Some(t.entity), state: state.into(), count: t.count, vars: list });
         }
         out
     }
@@ -2358,6 +2364,10 @@ impl Script {
             trigger.due = trigger.period.unwrap_or(0.0) as f64;
             let mut sh = self.shared.borrow_mut();
             let index = sh.triggers.len();
+            // Триггер из сейва встаёт на свой номер.
+            if let Some(id) = sh.world.saved_triggers.get(name).and_then(|t| t.id) {
+                sh.world.want(id);
+            }
             trigger.entity = sh.world.add(Entity {
                 id: 0,
                 name: name.to_string(),

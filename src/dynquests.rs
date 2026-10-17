@@ -219,10 +219,81 @@ impl Manager {
         m
     }
 
-    /// Город из сцены (`Town::LoadFromXML`: `QuestsGenerated`, `CaravansDest`).
+    /// Город из сцены (`Town::LoadFromXML`: `QuestsGenerated`, `CaravansDest`; в сейве `QuestsGenerated` —
+    /// в `Runtime`, `Town::LoadRuntimeValues`).
     pub fn add_town(&mut self, id: i32, node: &xml::Element, vehicles: &str) {
-        let generated = node.attr("QuestsGenerated").is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        let flag = |n: &xml::Element| n.attr("QuestsGenerated").map(|v| matches!(v.trim(), "1" | "true"));
+        let generated = node.child("Runtime").and_then(flag).or_else(|| flag(node)).unwrap_or(false);
         self.towns.insert(id, TownState { generated, caravan_dest: node.attr("CaravansDest").unwrap_or("").trim().to_string(), vehicles: vehicles.trim().to_string(), caravans: 0 });
+    }
+
+    /// Квест из сейва (`DynamicQuest`: свойства `targetName`, `hirerName`, `status`, `reward` и
+    /// `LoadRuntimeValues` классов). Числа — как записаны, награда не пересчитывается.
+    pub fn load_saved(&mut self, id: i32, proto: &str, obj: &xml::Element) {
+        let Some(kind) = Type::ALL.into_iter().find(|t| proto.eq_ignore_ascii_case(&format!("dynamicQuest{}", t.suffix()))) else { return };
+        let rt = obj.child("Runtime");
+        let int = |k: &str| rt.and_then(|r| r.attr(k)).and_then(|v| v.trim().parse::<i32>().ok());
+        let float = |k: &str| rt.and_then(|r| r.attr_f32(k));
+        let status = match obj.attr("status").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0) {
+            1 => Status::Processing,
+            2 => Status::Complete,
+            3 => Status::Failed,
+            4 => Status::Forgotten,
+            _ => Status::NotTaken,
+        };
+        let hunt = kind == Type::Hunt;
+        let target = int("TargetObjId").unwrap_or(-1);
+        let q = Quest {
+            id,
+            kind,
+            status,
+            hirer: int("HirerObjId").unwrap_or(-1),
+            target,
+            hirer_name: obj.attr("hirerName").unwrap_or("").to_string(),
+            target_name: obj.attr("targetName").unwrap_or("").to_string(),
+            reward: obj.attr("reward").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+            take_time: rt.and_then(|r| r.child("TakeGameTime")).and_then(|t| t.attr("Seconds")).and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+            show_money: !hunt,
+            complete_msg: if hunt { "fm_hunt_completed" } else { "fm_dynamic_quest_completed" },
+            // `_OnCreate` уничтожения: квест ждёт гибели цели, пока он не кончился.
+            watching: kind == Type::Destroy && target != -1 && status <= Status::Processing,
+            inside: false,
+            caravan: int("CaravanId").unwrap_or(-1),
+            location: int("LocationId").unwrap_or(-1),
+            too_far: float("TimePlayerIsTooFar").unwrap_or(0.0),
+            had_vehicles: int("CaravanId").is_some_and(|c| c != -1),
+            arrived: Vec::new(),
+            // Убитые с начала охоты: в оригинале — статистика минус `FragsAtStart`, у движка статистики нет.
+            frags: int("Frags").unwrap_or(0),
+            time_passed: float("TimePassed").unwrap_or(-1.0),
+        };
+        if hunt && status == Status::Processing {
+            self.hunt_taken = true;
+        }
+        self.quests.insert(id, q);
+    }
+
+    /// Узел квеста в сейве: свойства (`status` — если не «не взят») и `Runtime` его класса.
+    pub fn save_node(&self, id: i32, n: &mut xml::Element) {
+        let Some(q) = self.quests.get(&id) else { return };
+        n.set("targetName", &q.target_name).set("hirerName", &q.hirer_name);
+        if q.status != Status::NotTaken {
+            n.set("status", q.status as i32);
+        }
+        n.set("reward", q.reward);
+        let rt = n.child_or_add("Runtime");
+        rt.set("HirerObjId", q.hirer).set("TargetObjId", q.target);
+        match q.kind {
+            Type::Convoy => {
+                rt.set("CaravanId", q.caravan).set("LocationId", q.location).set("TimePlayerIsTooFar", format!("{:.3}", q.too_far));
+            }
+            Type::Hunt => {
+                rt.set("TimePassed", format!("{:.3}", q.time_passed)).set("FragsAtStart", 0).set("Frags", q.frags);
+            }
+            _ => {}
+        }
+        rt.children.retain(|c| c.name != "TakeGameTime");
+        rt.add(xml::Element::new("TakeGameTime")).set("Seconds", q.take_time).set("Seconds0", q.take_time);
     }
 
     /// Квест, если он ещё есть (забытый удалён из мира — `Remove`).
