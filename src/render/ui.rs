@@ -26,6 +26,21 @@ pub fn register_memory_texture(path: PathBuf, texture: dds::Texture) {
     }
 }
 
+/// Снятые текстуры из памяти: проход забудет их и на видеокарте (туман карты перерисовывается под
+/// новым именем, старый не нужен).
+static REMOVED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Забыть текстуру из памяти `path`.
+pub fn unregister_memory_texture(path: &std::path::Path) {
+    if let Ok(mut m) = MEMORY.lock() {
+        if m.as_mut().and_then(|m| m.remove(path)).is_some() {
+            if let Ok(mut r) = REMOVED.lock() {
+                r.push(path.to_path_buf());
+            }
+        }
+    }
+}
+
 fn memory_texture(path: &std::path::Path) -> Option<std::sync::Arc<dds::Texture>> {
     MEMORY.lock().ok()?.as_ref()?.get(path).cloned()
 }
@@ -130,6 +145,11 @@ impl UiPass {
 
     /// Подготовить текстуры спрайтов (загрузка — один раз на путь).
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Ok(mut r) = REMOVED.lock() {
+            for p in r.drain(..) {
+                self.textures.remove(&p);
+            }
+        }
         for s in &self.sprites {
             let Some(path) = &s.texture else { continue };
             if self.textures.contains_key(path) {

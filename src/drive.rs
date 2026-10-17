@@ -1799,11 +1799,16 @@ impl Drive {
     /// Выезд (`MotherPanel::LeaveTown` → `Town::SendVehicleOff`): машина встаёт на начало пути
     /// выезда и едет по нему под катсцену (`quick` — сразу в его конец); после города время суток
     /// пересчитывается (`UpdateDayTime` в `OnLeaveTown`).
-    pub fn leave_town(&mut self, level: &Level, quick: bool) {
+    pub fn leave_town(&mut self, game: &Game, level: &Level, quick: bool) {
         let Some(t) = self.in_town.take() else { return };
         let town = self.towns[t].clone();
         if let Some(script) = self.script.as_ref() {
-            script.shared.borrow_mut().weather.push(None);
+            let mut sh = script.shared.borrow_mut();
+            sh.weather.push(None);
+            // `TruxxUiManager::OnLeaveTown`: цены города, какими игрок их оставил (`ObjectInfo::SavePrices`).
+            let prices = town.shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default();
+            let map = sh.world.level_name.clone();
+            sh.levels.save_prices(&map, &town.name, prices);
         }
         if town.exit.vehicle.is_empty() {
             return;

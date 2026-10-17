@@ -353,6 +353,10 @@ pub struct Inventory {
     /// Журнал заданий (`TakSebeQuestLogWnd`) и журнал игрока (`JournalWnd`).
     questlog: Option<super::journal::QuestLogView>,
     journal: Option<super::journal::JournalView>,
+    /// Вкладка карты (`OnMap`): локальная или глобальная карта (`m_bCurMapLocal`, сначала локальная).
+    local_map: Option<super::map::LocalMapView>,
+    global_map: Option<super::map::GlobalMapView>,
+    map_local: bool,
 }
 
 /// Размер значка на предмете прилавка (`GeomSlot::AuxInfo::m_icoSz`).
@@ -476,6 +480,8 @@ impl Inventory {
         println!("реплики: {}", replies.len());
         let questlog = super::journal::QuestLogView::new(game, ui, panel);
         let journal = super::journal::JournalView::new(game, ui, panel);
+        let local_map = super::map::LocalMapView::new(game, ui, panel);
+        let global_map = super::map::GlobalMapView::new(game, ui, panel);
         ui.detach(panel);
         let cell_tex = ["Cell", "CellSelected", "CellSuitable", "CellUnsuitable", "BgUnsuitable"].map(|n| ui.icon(n));
         let mut buttons = std::collections::HashMap::new();
@@ -485,7 +491,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -567,6 +573,9 @@ impl Inventory {
         // Журнал заданий и журнал (`OnQuestLog`, `OnJournal`: панель `PANEL_PALM`).
         attach(ui, self.questlog.as_ref().map(|q| q.wnd), tab == Some("Questlog"), self.panel);
         attach(ui, self.journal.as_ref().map(|j| j.wnd), tab == Some("Journal"), self.panel);
+        // Карта (`OnMap`: `PANEL_PALM` — локальная или глобальная).
+        attach(ui, self.local_map.as_ref().map(|m| m.wnd), tab == Some("Map") && self.map_local, self.panel);
+        attach(ui, self.global_map.as_ref().map(|m| m.wnd), tab == Some("Map") && !self.map_local, self.panel);
         // Бар и второе здание (`OnBar`, `OnAdditionalBuilding`): один и тот же `BarDlg` справа; пока
         // идёт разговор, его нет (`ShowPanels` разговора оставляет только площадь).
         let bar = self.town.is_some() && !self.talking && match tab {
@@ -648,9 +657,74 @@ impl Inventory {
                     j.shown(ui, drive);
                 }
             }
+            "Map" => self.map_shown(ui, drive, game),
             _ => {}
         }
         self.refresh(ui, drive, game);
+    }
+
+    /// Город, где игрок, для карты: объект города и его магазин (живые цены).
+    fn town_for_map(&self, drive: &Drive) -> Option<(i32, Option<i32>)> {
+        self.town.and_then(|t| drive.towns.get(t)).map(|t| (t.entity, t.shop))
+    }
+
+    /// Вкладка карты показана (`OnBeforeAddToWndStation` локальной или глобальной карты).
+    fn map_shown(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        let town = self.town_for_map(drive);
+        if self.map_local {
+            if let Some(m) = self.local_map.as_mut() {
+                m.shown(ui, drive, game, town);
+            }
+        } else if let Some(g) = self.global_map.as_mut() {
+            g.shown(ui, drive);
+        }
+    }
+
+    /// Просьба окна карты: глобальная карта (`OnGlobalMap`), локальная карта карты (`OnLocalMap`: только
+    /// посещённой — она есть в списке), окно сообщения.
+    fn map_action(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, a: super::map::MapAction) {
+        use super::map::MapAction;
+        match a {
+            MapAction::None => return,
+            MapAction::Global => self.map_local = false,
+            MapAction::Local(level) => {
+                if !self.local_map.as_mut().is_some_and(|m| m.set_level(drive, &level)) {
+                    return;
+                }
+                self.map_local = true;
+            }
+            MapAction::Message(t) => {
+                self.message = Some(t);
+                return;
+            }
+        }
+        self.set_view(ui, Some("Map"));
+        self.map_shown(ui, drive, game);
+        println!("карта: {}", if self.map_local { "локальная" } else { "глобальная" });
+    }
+
+    /// Правая кнопка мыши: на локальной карте — своя метка, иначе — быстрый перенос предмета.
+    pub fn right_click(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        if self.current_tab() == Some("Map") && self.map_local {
+            let (x, y) = self.mouse;
+            if let Some(m) = self.local_map.as_mut() {
+                m.right_click(ui, drive, x, y);
+            }
+            return;
+        }
+        self.quick_move(ui, drive, game);
+    }
+
+    /// Строки вкладки карты — для проверки без окна.
+    pub fn map_dump(&self, ui: &Ui) -> String {
+        if self.current_tab() != Some("Map") {
+            return String::new();
+        }
+        if self.map_local {
+            self.local_map.as_ref().map_or(String::new(), |m| m.dump(ui))
+        } else {
+            self.global_map.as_ref().map_or(String::new(), |g| g.dump())
+        }
     }
 
     /// `MotherPanel::ToggleTab`: открытая вкладка закрывается (в городе — на площадь), другая
@@ -674,6 +748,8 @@ impl Inventory {
                 if let Some(q) = self.questlog.as_mut() {
                     q.shown(ui, drive, game);
                 }
+            } else if tab == "Map" {
+                self.map_shown(ui, drive, game);
             } else if let Some(j) = self.journal.as_mut().filter(|_| tab == "Journal") {
                 j.shown(ui, drive);
             }
@@ -820,6 +896,11 @@ impl Inventory {
             Some("Journal") => {
                 if let Some(j) = self.journal.as_mut() {
                     j.refresh(ui, drive);
+                }
+            }
+            Some("Map") if self.map_local => {
+                if let Some(m) = self.local_map.as_mut() {
+                    m.refresh(ui, drive);
                 }
             }
             _ => {}
@@ -1254,6 +1335,17 @@ impl Inventory {
             if self.cur_tab == Some("Journal") && self.journal.as_mut().is_some_and(|j| j.press(ui, drive, x, y)) {
                 return false;
             }
+            if self.cur_tab == Some("Map") {
+                let town = self.town_for_map(drive);
+                if self.map_local {
+                    if self.local_map.as_mut().is_some_and(|m| m.press(ui, drive, game, town, x, y)) {
+                        return false;
+                    }
+                } else if let Some((true, a)) = self.global_map.as_mut().map(|g| g.press(ui, x, y)) {
+                    self.map_action(ui, drive, game, a);
+                    return false;
+                }
+            }
             if self.held.is_none() && self.garage.as_mut().is_some_and(|g| g.press(ui, x, y)) {
                 return false;
             }
@@ -1298,6 +1390,13 @@ impl Inventory {
         if self.cur_tab == Some("Journal") {
             if let Some(j) = self.journal.as_mut() {
                 j.release(ui, x, y);
+            }
+        }
+        if self.cur_tab == Some("Map") {
+            let town = self.town_for_map(drive);
+            let a = if self.map_local { self.local_map.as_mut().map(|m| m.release(ui, drive, game, town, x, y)) } else { self.global_map.as_mut().map(|g| g.release(ui, x, y)) };
+            if let Some(a) = a {
+                self.map_action(ui, drive, game, a);
             }
         }
         if self.cur_tab == Some("Questlog") {
@@ -1368,9 +1467,9 @@ impl Inventory {
         // Вкладка (`OnTabBtnClick`): в пути — снаряжение, в городе — магазин; прочие здания
         // города пока не сделаны.
         if let Some(tab) = self.tab_at(ui, x, y) {
-            if self.town.is_none() && matches!(tab, "Inventory" | "Questlog" | "Journal") && self.cur_tab != Some(tab) {
+            if self.town.is_none() && matches!(tab, "Inventory" | "Questlog" | "Journal" | "Map") && self.cur_tab != Some(tab) {
                 self.open_tab(ui, drive, game, tab);
-            } else if self.town.is_some() && matches!(tab, "Questlog" | "Journal") && self.cur_tab != Some(tab) {
+            } else if self.town.is_some() && matches!(tab, "Questlog" | "Journal" | "Map") && self.cur_tab != Some(tab) {
                 // В городе журнал заданий и журнал ложатся поверх площади (`SetCurTab` → `OnQuestLog`,
                 // `OnJournal`) — так же, как по клавише.
                 self.toggle_tab(ui, drive, game, tab);
@@ -1690,6 +1789,12 @@ impl Inventory {
                 }
                 return;
             }
+            Some("Map") => {
+                if let Some(m) = self.local_map.as_mut().filter(|_| self.map_local) {
+                    m.wheel(ui, x, y, steps);
+                }
+                return;
+            }
             _ => {}
         }
         if let Some(g) = self.garage.as_mut().filter(|g| g.shown(ui)) {
@@ -1720,6 +1825,14 @@ impl Inventory {
         }
         if let Some(j) = self.journal.as_ref().filter(|_| self.cur_tab == Some("Journal")) {
             j.paint(ui, id, original, clipped, out);
+        }
+        if self.cur_tab == Some("Map") {
+            if let Some(m) = self.local_map.as_ref().filter(|_| self.map_local) {
+                m.paint(ui, id, original, clipped, self.mouse, out);
+            }
+            if let Some(g) = self.global_map.as_ref().filter(|_| !self.map_local) {
+                g.paint(ui, id, original, clipped, self.mouse, out);
+            }
         }
         if let Some(g) = self.garage.as_ref() {
             g.paint(ui, id, original, clipped, self.mouse, out);

@@ -260,6 +260,18 @@ pub fn sold_in_shop(game: &Game, proto: &str) -> Option<bool> {
     }
 }
 
+/// Цены всех товаров города (`help::GetWarePricesForTown`) по номеру прототипа: прототип, почём
+/// город продаёт (`GetBuyPriceByPrototypeId`) и почём покупает (`GetSellPriceByPrototypeId`).
+pub fn ware_prices(game: &Game, world: &World, shop: i32) -> std::collections::BTreeMap<usize, (String, i32, i32)> {
+    let goods = goods(game, world);
+    game.prototype_order()
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| goods.contains(n))
+        .map(|(i, n)| (i, (n.clone(), town_sells_for(game, world, shop, n), town_buys_for(game, world, shop, n))))
+        .collect()
+}
+
 /// Прототипы товаров (`GetPrototypeIdsByResourceId("GOODS")`) по номерам.
 pub fn goods(game: &Game, world: &World) -> Vec<String> {
     game.prototype_order()

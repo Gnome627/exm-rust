@@ -1291,15 +1291,7 @@ impl Hud {
         if let Some(c) = self.cinema.as_mut() {
             c.update(&mut self.ui, game, &cine);
         }
-        if drive.take_close_modals() && drive.in_town.is_none() {
-            if let Some(m) = self.msgbox.take() {
-                m.close(&mut self.ui);
-                self.msgbox_closed(0);
-            }
-            if let Some(inv) = self.inventory.as_mut().filter(|i| i.open) {
-                inv.hide(&mut self.ui, drive);
-            }
-        }
+        self.close_modals(drive);
         // В городе и в катсцене главного окна нет (`ShowWindow(155, false)`).
         let town_mode = drive.in_town.is_some() || cine.gui_hidden;
         let attached = self.ui.wnds[self.main].parent.is_some();
@@ -1485,6 +1477,20 @@ impl Hud {
 }
 
 impl Hud {
+    /// Катсцена началась вне города (`CloseAllModalWithCancelRet`): окно сообщения и панель закрываются.
+    /// Прогон зовёт это каждый шаг: иначе просьба катсцены первой секунды дождалась бы кадра снимка.
+    pub fn close_modals(&mut self, drive: &Drive) {
+        if drive.take_close_modals() && drive.in_town.is_none() {
+            if let Some(m) = self.msgbox.take() {
+                m.close(&mut self.ui);
+                self.msgbox_closed(0);
+            }
+            if let Some(inv) = self.inventory.as_mut().filter(|i| i.open) {
+                inv.hide(&mut self.ui, drive);
+            }
+        }
+    }
+
     /// Открыто ли окно снаряжения.
     pub fn inventory_open(&self) -> bool {
         self.inventory.as_ref().is_some_and(|i| i.open)
@@ -1512,6 +1518,10 @@ impl Hud {
             }
             "IM_UI_JOURNAL" => {
                 inv.toggle_tab(&mut self.ui, drive, game, "Journal");
+            }
+            // Карта (`MotherPanel::GameDataUpdate` 6: `ToggleTab(TAB_MAP)`).
+            "IM_UI_MAP" => {
+                inv.toggle_tab(&mut self.ui, drive, game, "Map");
             }
             "IM_UI_INVENTORY" => {
                 if !drive.pick_up(game) {
@@ -1642,7 +1652,7 @@ impl Hud {
             "down" => inv.mouse_button(&mut self.ui, drive, game, true),
             "up" => inv.mouse_button(&mut self.ui, drive, game, false),
             "right" => {
-                inv.quick_move(&mut self.ui, drive, game);
+                inv.right_click(&mut self.ui, drive, game);
                 false
             }
             "wheel" => {

@@ -230,6 +230,12 @@ pub struct World {
     /// Парная локация выезда (`ExitLocation`, `Location::GetCorrespondingPassageLocation`) по номеру
     /// локации: от неё машина, приехавшая с другой карты, смотрит прочь.
     pub exit_locations: HashMap<i32, String>,
+    /// Локации (`Location`): адрес перехода на другую карту (`PassageAddress`, «карта локация»;
+    /// неверный — пусто, как `SetPropertyById(54)`) и неактивные (`Active` = 0, свойство 53).
+    pub passages: HashMap<i32, String>,
+    pub inactive: std::collections::HashSet<i32>,
+    /// Разрушенные города (`IsRuined`).
+    pub ruined: std::collections::HashSet<i32>,
 }
 
 /// Что переезжает с игроком на другую карту (`PassageData::m_passingObjects` и то, что сервер при
@@ -368,6 +374,19 @@ impl World {
             });
             if let Some(exit) = obj.attr("ExitLocation").map(str::trim).filter(|x| !x.is_empty()) {
                 self.exit_locations.insert(id, exit.to_string());
+            }
+            if let Some(a) = obj.attr("PassageAddress").map(str::trim).filter(|a| !a.is_empty()) {
+                // `Tokenize(…, "(), ;	")`: ровно два слова, иначе адрес сбрасывается.
+                if a.split(|c: char| "(), ;	".contains(c)).filter(|t| !t.is_empty()).count() == 2 {
+                    self.passages.insert(id, a.to_string());
+                }
+            }
+            let flag = |a: &str| obj.attr(a).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+            if flag("Active") == Some(false) {
+                self.inactive.insert(id);
+            }
+            if flag("IsRuined") == Some(true) {
+                self.ruined.insert(id);
             }
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);

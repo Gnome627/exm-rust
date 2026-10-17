@@ -129,6 +129,9 @@ pub struct Shared {
     pub talk: Talk,
     /// Журнал: описания квестов, взятые квесты, точки маршрута, история, книги (`journal.rs`).
     pub journal: crate::journal::Journal,
+    /// Сведения о картах (`LevelInfoManager`, `levelinfo.rs`): описания, известные и посещённые
+    /// карты, объекты карт, видимость.
+    pub levels: crate::levelinfo::LevelInfos,
     /// Окно сообщения, которого ждёт триггер (`MsgManager:ShowMsgBox`): его покажет интерфейс.
     pub ask: Option<Ask>,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
@@ -1284,6 +1287,23 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             shared(lua).borrow_mut().journal.encyclopaedia_all = true;
             Ok(())
         }),
+        // Сведения о картах (`LevelInfoManager`): видимость, известные и посещённые карты.
+        (Handle::Global(g), "AddVisibilityCircleForLevel") if g == "LevelInfoManager" => f!(move |lua, (_, level, origin, radius): (Value, mlua::String, Value, f32)| {
+            let origin = read_vector(&origin).unwrap_or(Vec3::ZERO);
+            Ok(shared(lua).borrow_mut().levels.add_circle(&text(&level.as_bytes()), origin, radius) as i32)
+        }),
+        (Handle::Global(g), "AddVisibilityRectForLevel") if g == "LevelInfoManager" => f!(move |lua, (_, level, x0, y0, w, h): (Value, mlua::String, f32, f32, f32, f32)| {
+            Ok(shared(lua).borrow_mut().levels.add_rect(&text(&level.as_bytes()), x0, y0, w, h) as i32)
+        }),
+        (Handle::Global(g), "ClearVisibilityMapForLevel") if g == "LevelInfoManager" => f!(move |lua, (_, level): (Value, mlua::String)| {
+            shared(lua).borrow_mut().levels.clear_vis(&text(&level.as_bytes()));
+            Ok(())
+        }),
+        (Handle::Global(g), "AddKnownLevel") if g == "LevelInfoManager" => f!(move |lua, (_, level): (Value, mlua::String)| {
+            Ok(shared(lua).borrow_mut().levels.add_known(&text(&level.as_bytes())) as i32)
+        }),
+        (Handle::Global(g), "IsLevelKnown") if g == "LevelInfoManager" => f!(move |lua, (_, level): (Value, mlua::String)| Ok(flag(shared(lua).borrow().levels.known.contains(&text(&level.as_bytes()))))),
+        (Handle::Global(g), "IsLevelVisited") if g == "LevelInfoManager" => f!(move |lua, (_, level): (Value, mlua::String)| Ok(flag(shared(lua).borrow().levels.visited.contains(&text(&level.as_bytes()))))),
         (Handle::Global(g), _) => missing(lua, g, key),
     }
 }
@@ -1751,6 +1771,7 @@ impl Script {
             journal: crate::journal::Journal::new(crate::journal::QuestInfos::load(&root.join(
                 crate::game::read_config(root).get("pathtoquestinfo").map(String::as_str).unwrap_or("data/if/diz/QuestInfoGlobal.xml").replace('\\', "/"),
             ))),
+            levels: crate::levelinfo::LevelInfos::load(root),
             ask: None,
             passage: None,
         }));
@@ -1826,6 +1847,7 @@ impl Script {
         let mut sh = self.shared.borrow_mut();
         let passed = sh.world.take_passed();
         let name = sh.world.level_name.clone();
+        sh.levels.on_leave_level(&name);
         let visited = Visited {
             world: std::mem::take(&mut sh.world),
             triggers: std::mem::take(&mut sh.triggers),
@@ -2232,6 +2254,18 @@ impl Script {
             let mut sh = self.shared.borrow_mut();
             let first = !sh.world.started;
             sh.world.started = true;
+            // Сведения о картах: начало карты (`OnStartLevel`, по событию «карта началась»), и каждый
+            // кадр — клетка видимости под машиной игрока (`UpdateVisibilityMaps`).
+            {
+                let sh = &mut *sh;
+                let level = sh.world.level_name.clone();
+                if first {
+                    let dir = self.root.join("data/maps").join(&level);
+                    sh.levels.on_start_level(&sh.world, &dir);
+                }
+                let player = sh.world.player_vehicle().and_then(|v| sh.world.get(v)).map(|e| e.pos);
+                sh.levels.update_grid(&level, player);
+            }
             sh.world.clock += dt as f64;
             let clock = sh.world.clock;
             // События катсцены (`PostPlayerEvent`) — триггерам и бою.

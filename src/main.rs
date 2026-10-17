@@ -11,6 +11,7 @@ mod game;
 mod grass;
 mod input;
 mod journal;
+mod levelinfo;
 mod level;
 mod broad;
 mod physics;
@@ -422,7 +423,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                         }
                     }
                     if let Some(quick) = hud.take_leave_town() {
-                        drive.leave_town(&level, quick);
+                        drive.leave_town(game, &level, quick);
                     }
                     for (_, code) in args.lua_at.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: lua {code}");
@@ -450,6 +451,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path) -> R
                         drive.step(if i < 60 { physics::Input::default() } else { input }, game, &level);
                     }
                     drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
+                    hud.close_modals(&drive);
                     let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &level, &mut renderer);
@@ -821,7 +823,7 @@ impl App {
                     }
                 }
                 if let Some(quick) = hud.take_leave_town() {
-                    drive.leave_town(&self.level, quick);
+                    drive.leave_town(&self.game, &self.level, quick);
                 }
             }
             if !state.free {
@@ -1119,6 +1121,7 @@ fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
             println!("  {name} ×{n}");
         }
     }
+    print!("{}", sh.levels.dump(&sh.world.level_name));
     Ok(())
 }
 
@@ -1179,6 +1182,9 @@ fn print_player_state(drive: &Drive, level: &Level, what: &str) {
     println!("  квестовые предметы: {}", w.quest_items.join(" "));
     let [h, m, d, mo, y] = w.time.list();
     println!("  игровое время {h:02}:{m:02} {d}.{mo}.{y}");
+    for l in sh.levels.dump(&w.level_name).lines() {
+        println!("  {l}");
+    }
     drop(sh);
     let q = &script.quests;
     let n = q.quests.list.len() as i32;
@@ -1238,6 +1244,9 @@ fn print_journal(drive: &Drive, hud: &ui::hud::Hud) {
         }
     });
     if let Some(d) = hud.inventory.as_ref().map(|i| i.journal_dump()).filter(|_| hud.inventory_open()) {
+        print!("{d}");
+    }
+    if let Some(d) = hud.inventory.as_ref().map(|i| i.map_dump(&hud.ui)).filter(|_| hud.inventory_open()) {
         print!("{d}");
     }
 }

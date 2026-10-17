@@ -42,8 +42,6 @@ const CHECK_SEL: u32 = 0xFF40_4040;
 const CHECK_UNSEL: u32 = 0xFF7F_7F7F;
 /// Цвет времени в истории (`HistoryWnd::AuxInfo::m_timeColor`).
 const HISTORY_TIME_COLOR: u32 = 0x88FF_0000;
-/// Поле подписи выпадающего списка (`ComboBoxWnd::AuxInfo::m_space`).
-const COMBO_SPACE: f32 = 2.0;
 
 fn inside(r: &Rect, x: f32, y: f32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
@@ -288,34 +286,34 @@ impl CheckList {
 }
 
 /// Текст с прокруткой (`TextBoxWnd`): история, текст книги, описание предмета.
-struct TextBox {
-    wnd: usize,
-    text: String,
+pub(super) struct TextBox {
+    pub wnd: usize,
+    pub text: String,
     lines: Vec<text::Line>,
     h: f32,
     scroll: f32,
 }
 
 impl TextBox {
-    fn new(ui: &mut Ui, wnd: usize) -> TextBox {
+    pub(super) fn new(ui: &mut Ui, wnd: usize) -> TextBox {
         ui.wnds[wnd].caption.clear();
         TextBox { wnd, text: String::new(), lines: Vec::new(), h: 0.0, scroll: 0.0 }
     }
 
     /// `SetText`: текст по ширине клиента; `to_end` — прокрутить вниз (`SetVScrollToPos(100)`).
-    fn set(&mut self, ui: &Ui, s: &str, to_end: bool) {
+    pub(super) fn set(&mut self, ui: &Ui, s: &str, to_end: bool) {
         self.text = s.to_string();
         let c = ui.wnds[self.wnd].client();
         (self.lines, self.h) = measure(ui, ui.wnds[self.wnd].font.max(0) as usize, s, c.w);
         self.scroll = if to_end { (self.h - c.h).max(0.0) } else { 0.0 };
     }
 
-    fn wheel(&mut self, ui: &Ui, steps: f32) {
+    pub(super) fn wheel(&mut self, ui: &Ui, steps: f32) {
         let c = ui.wnds[self.wnd].client();
         self.scroll = (self.scroll - steps * 30.0).clamp(0.0, (self.h - c.h).max(0.0));
     }
 
-    fn paint(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+    pub(super) fn paint(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         let w = &ui.wnds[self.wnd];
         let c = w.client();
         let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
@@ -337,7 +335,8 @@ pub enum Click {
 /// Журнал заданий (`TakSebeQuestLogWnd`).
 pub struct QuestLogView {
     pub wnd: usize,
-    combo: Option<usize>,
+    /// Выбор карты (`MapComboBox`): посещённые карты и «Все» (−2).
+    combo: super::combo::Combo,
     list_wnd: usize,
     diz_wnd: usize,
     filter_btn: Option<usize>,
@@ -349,10 +348,6 @@ pub struct QuestLogView {
     items_diz: Option<TextBox>,
     item_mode: bool,
     complete_filter: u16,
-    /// Выбор карты (`MapComboBox`): пункты (данные, подпись) — посещённые карты и «Все» (−2).
-    maps: Vec<(i32, String, String)>,
-    combo_sel: usize,
-    combo_open: bool,
     list: QuestList,
     scroll: f32,
     diz: Diz,
@@ -389,10 +384,8 @@ impl QuestLogView {
         let list_wnd = ui.from_pattern(list_pat, "QuestItemList");
         let diz_pat = ui.find(wnd, "wndQuestDiz")?;
         let diz_wnd = ui.from_pattern(diz_pat, "QuestDizWnd");
-        let combo = ui.find(wnd, "cbMaps").map(|c| ui.from_pattern(c, "MapComboBox"));
-        if let Some(c) = combo {
-            ui.wnds[c].caption.clear();
-        }
+        let pattern = ui.find(wnd, "cbMaps");
+        let combo = super::combo::Combo::from_pattern(ui, pattern);
         let filter_btn = ui.find(wnd, "btnFilter");
         if let Some(b) = filter_btn {
             ui.wnds[b].style |= WS_NOFRAME;
@@ -400,7 +393,7 @@ impl QuestLogView {
         let items_btn = ui.find(wnd, "btnShowQuestItemsList");
         // Поверх: выбор карты, под ним список (`MoveChildToFirstPosition`).
         ui.move_first(wnd, list_wnd);
-        if let Some(c) = combo {
+        if let Some(c) = combo.wnd {
             ui.move_first(wnd, c);
         }
         let mut normal = vec![list_wnd, diz_wnd];
@@ -423,8 +416,6 @@ impl QuestLogView {
         if let Some(w) = items_wnd {
             ui.detach(w);
         }
-        // Пункты выбора карты — при первом показе, когда известна карта (`OnStartLevel`).
-        let maps = vec![(-2, String::new(), ui.string("All"))];
         let icon3 = |ui: &Ui, base: &str| [ui.icon(&format!("{base}_out")), ui.icon(&format!("{base}_in")), ui.icon(&format!("{base}_down"))];
         let view = QuestLogView {
             wnd,
@@ -439,9 +430,6 @@ impl QuestLogView {
             items_diz,
             item_mode: false,
             complete_filter: FILTER_ALL,
-            combo_sel: maps.len() - 1,
-            maps,
-            combo_open: false,
             list: QuestList::default(),
             scroll: 0.0,
             diz: Diz::default(),
@@ -460,7 +448,7 @@ impl QuestLogView {
 
     /// Перед показом (`OnBeforeAddToWndStation`): кнопки и список заново.
     pub fn shown(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
-        self.combo_open = false;
+        self.combo.set_open(ui, false);
         self.seen = None;
         self.refresh(ui, drive, game);
     }
@@ -473,12 +461,14 @@ impl QuestLogView {
         }
         self.seen = version;
         self.snap = Snapshot::take(drive, ui);
-        // `MapComboBox::OnStartLevel`: посещённые карты (переездов нет — только эта) и «Все»,
+        // `MapComboBox::OnStartLevel` (при каждой загрузке карты): посещённые карты и «Все»,
         // выбрано «Все».
-        if !self.snap.level.is_empty() && !self.maps.iter().any(|m| m.1 == self.snap.level) {
-            let full = level_full_name(game, &self.snap.level).unwrap_or_else(|| self.snap.level.clone());
-            self.maps = vec![(0, self.snap.level.clone(), full), (-2, String::new(), ui.string("All"))];
-            self.combo_sel = 1;
+        if let Some(script) = drive.script.as_ref() {
+            let sh = script.shared.borrow();
+            let have: Vec<&String> = self.combo.items.iter().filter(|i| i.0 != -2).map(|i| &i.1).collect();
+            if self.combo.items.is_empty() || have != sh.levels.visited.iter().collect::<Vec<_>>() {
+                self.combo.set_levels(&sh.levels, Some(ui.string("All")), &self.snap.level);
+            }
         }
         self.create_items(ui);
         self.update_buttons(ui);
@@ -503,8 +493,8 @@ impl QuestLogView {
     /// итог подходит фильтру, у квеста есть описание; в списке верхнего уровня — без родителя, в
     /// списке подквестов — подквест этого родителя.
     fn can_show(&self, q: &QuestData, parent: i32) -> bool {
-        let map = self.maps.get(self.combo_sel).map_or(-2, |m| m.0);
-        if map != -2 && !self.maps.get(self.combo_sel).is_some_and(|m| q.levels.iter().any(|l| l == &m.1)) {
+        let map = self.combo.selected().map_or(-2, |m| m.0);
+        if map != -2 && !self.combo.selected().is_some_and(|m| q.levels.iter().any(|l| l == &m.1)) {
             return false;
         }
         let bit = match q.status {
@@ -639,37 +629,11 @@ impl QuestLogView {
         Rect::new(r.x + c.x, r.y + c.y, c.w, c.h)
     }
 
-    /// Выпадающий список выбора карты (`GetListBounds`): под подписью, пункты по высоте шрифта.
-    fn combo_geom(&self, ui: &Ui) -> Option<(Rect, Rect, f32)> {
-        let c = self.combo?;
-        let r = ui.screen_rect(c);
-        let sel_h = ui.wnds[c].attr("selTextFixedHeight").and_then(|v| v.trim().parse().ok()).unwrap_or(35.0);
-        let text = Rect::new(r.x, r.y, r.w, sel_h);
-        let item_h = ui.fonts.get(ui.wnds[c].font.max(0) as usize).map_or(20.0, |f| text::extent(f, "Ap").1);
-        let bar = ui.pane_bar_used(&ui.wnds[c].pane, 0);
-        let max_h = ui.wnds[c].attr("maxListHeight").and_then(|v| v.trim().parse().ok()).unwrap_or(100.0);
-        let mut h = 0.0;
-        for _ in &self.maps {
-            if h + item_h > max_h {
-                break;
-            }
-            h += item_h;
-        }
-        Some((text, Rect::new(r.x, r.y + sel_h, r.w, h + bar * 2.0), item_h))
-    }
-
     fn hit(&self, ui: &Ui, x: f32, y: f32) -> Option<Hit> {
-        if let (true, Some((_, list, item_h))) = (self.combo_open, self.combo_geom(ui)) {
-            if inside(&list, x, y) {
-                let bar = ui.pane_bar_used(&ui.wnds[self.combo?].pane, 0);
-                let i = ((y - list.y - bar) / item_h).floor();
-                return (i >= 0.0 && (i as usize) < self.maps.len()).then_some(Hit::ComboItem(i as usize));
-            }
-        }
-        if let Some((text, _, _)) = self.combo_geom(ui) {
-            if inside(&text, x, y) {
-                return Some(Hit::Combo);
-            }
+        match self.combo.hit(ui, x, y) {
+            Some(super::combo::ComboHit::Item(i)) => return Some(Hit::ComboItem(i)),
+            Some(super::combo::ComboHit::Text) => return Some(Hit::Combo),
+            None => {}
         }
         for (b, h) in [(self.items_btn, Hit::Items), (self.filter_btn.filter(|_| !self.item_mode), Hit::Filter)] {
             if let Some(b) = b.filter(|&b| ui.wnds[b].parent.is_some()) {
@@ -716,7 +680,7 @@ impl QuestLogView {
         let h = self.hit(ui, x, y);
         self.pressed = h;
         let Some(h) = h else {
-            self.set_combo_open(ui, false);
+            self.combo.set_open(ui, false);
             return false;
         };
         match h {
@@ -735,30 +699,18 @@ impl QuestLogView {
             }
             Hit::ComboItem(i) => {
                 // `SelectItem` → `ChangeMap`: фильтр карты, список заново.
-                self.combo_sel = i;
-                self.set_combo_open(ui, false);
+                self.combo.press(ui, Some(super::combo::ComboHit::Item(i)));
                 self.create_items(ui);
             }
-            // Выбор карты открывается нажатием в любом месте подписи (`comboStyle & 1`).
             Hit::Combo => {
-                let open = !self.combo_open;
-                self.set_combo_open(ui, open);
+                self.combo.press(ui, Some(super::combo::ComboHit::Text));
             }
             _ => {}
         }
         if !matches!(h, Hit::Combo | Hit::ComboItem(_)) {
-            self.set_combo_open(ui, false);
+            self.combo.set_open(ui, false);
         }
         true
-    }
-
-    /// `ComboBoxWnd::SetState`: окно растёт на высоту открытого списка (`RecalcSelfBounds`).
-    fn set_combo_open(&mut self, ui: &mut Ui, open: bool) {
-        self.combo_open = open;
-        if let Some((text, list, _)) = self.combo_geom(ui) {
-            let c = self.combo.unwrap();
-            ui.wnds[c].bounds.h = text.h + if open { list.h } else { 0.0 };
-        }
     }
 
     /// Отпускание: кнопки (`OnWndNotify` с `message` 1).
@@ -913,49 +865,12 @@ impl QuestLogView {
             let state = if over && self.pressed == Some(Hit::Filter) { 2 } else if over { 1 } else { 0 };
             let w = &ui.wnds[id];
             ui.imaged(original, clipped, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), 0xFFFF_FFFF, set[state].clone().or_else(|| set[0].clone()), [0.0, 0.0, 1.0, 1.0], out);
-        } else if Some(id) == self.combo {
-            self.paint_combo(ui, id, original, clipped, mouse, out);
+        } else if Some(id) == self.combo.wnd {
+            self.combo.paint(ui, original, clipped, mouse, self.pressed == Some(Hit::Combo), out);
         } else if let Some(l) = self.items_list.as_ref().filter(|l| l.wnd == id) {
             l.paint(ui, original, clipped, out);
         } else if let Some(d) = self.items_diz.as_ref().filter(|d| d.wnd == id) {
             d.paint(ui, original, clipped, out);
-        }
-    }
-
-    /// `ComboBoxWnd`: подпись с выбранным пунктом в панели, справа квадратная кнопка (у стиля 2 —
-    /// поверх рамки), открытый — список пунктов под подписью.
-    fn paint_combo(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), out: &mut Vec<Sprite>) {
-        let Some((text_r, list_r, item_h)) = self.combo_geom(ui) else { return };
-        let w = &ui.wnds[id];
-        let rel = |r: &Rect| Rect::new(r.x - original.x, r.y - original.y, r.w, r.h);
-        let color = ui.resolve(w.color);
-        ui.paint_pane(&w.pane, w.pane_flags, &rel(&text_r), color, original, clipped, out);
-        let btn = Rect::new(text_r.x + text_r.w - text_r.h, text_r.y, text_r.h, text_r.h);
-        let over = inside(&btn, mouse.0, mouse.1);
-        let state = if over && self.pressed == Some(Hit::Combo) { 1 } else if over { 2 } else { 0 };
-        let pane = if self.combo_open { "PaneComboToggleBtnCloseDefault" } else { "PaneComboToggleBtnOpenDefault" };
-        ui.paint_pane_state(pane, 7, state, &rel(&btn), 0xFFFF_FFFF, original, clipped, out);
-        let font = w.font.max(0) as usize;
-        let text_color = ui.resolve(w.text_color);
-        if let (Some((_, _, caption)), Some(f)) = (self.maps.get(self.combo_sel), ui.fonts.get(font)) {
-            let clip = clipped.intersect(&Rect::new(text_r.x + COMBO_SPACE, text_r.y, btn.x - text_r.x - COMBO_SPACE, text_r.h));
-            let th = text::extent(f, caption).1;
-            let line = text::Line { x: text_r.x + COMBO_SPACE, y: text_r.y + (text_r.h - th) * 0.5, text: format!("@{text_color:08x}{caption}"), color: 0xFFFF_FFFF };
-            text::draw_line(f, &line, text::TF_LEFT, &clip, out);
-        }
-        if self.combo_open {
-            ui.paint_pane(&w.pane, w.pane_flags, &rel(&list_r), color, original, clipped, out);
-            let bar = ui.pane_bar_used(&w.pane, 0);
-            let clip = clipped.intersect(&list_r);
-            if let Some(f) = ui.fonts.get(font) {
-                for (i, (_, _, caption)) in self.maps.iter().enumerate() {
-                    let y = list_r.y + bar + i as f32 * item_h;
-                    let row = Rect::new(list_r.x, y, list_r.w, item_h);
-                    let c = if inside(&row, mouse.0, mouse.1) || i == self.combo_sel { 0xFF23_781B } else { text_color };
-                    let line = text::Line { x: list_r.x + bar + COMBO_SPACE, y, text: format!("@{c:08x}{caption}"), color: 0xFFFF_FFFF };
-                    text::draw_line(f, &line, text::TF_LEFT, &clip, out);
-                }
-            }
         }
     }
 
@@ -1167,12 +1082,4 @@ impl JournalView {
         }
         s
     }
-}
-
-/// Полное имя карты (`LevelInfo::GetFullName`).
-fn level_full_name(game: &Game, level: &str) -> Option<String> {
-    let path = game.config_str("pathToLevelInfo").unwrap_or("data\\if\\diz\\levelinfo.xml").to_string();
-    let doc = crate::formats::xml::load(&super::game_path(game, &path)?).ok()?;
-    let info = doc.children_named("LevelInfo").find(|i| i.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(level)))?;
-    info.attr("fullName").map(str::to_string)
 }
