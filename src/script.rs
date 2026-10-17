@@ -123,6 +123,8 @@ pub struct Shared {
     pub weather: Vec<Option<usize>>,
     /// Радар (`Radar:Allow…`, `SetScanRadius`).
     pub radar: RadarSettings,
+    /// Скрипт попросил автосохранение (`SavesManager:AutoSave(имя)`): имя сейва (пусто — имя карты).
+    pub autosave: Option<String>,
     /// Всплывающие сообщения для интерфейса (`AddFadingMsg…Formatted`).
     pub messages: Vec<Message>,
     /// Разговор с человеком: что скрипты реплик велели окну разговора.
@@ -1672,6 +1674,8 @@ pub struct Script {
     /// Покинутые карты этой игры (`SaveVisitedMap` во временную папку): мир и триггеры без игрока,
     /// по имени карты. На такую карту игрок возвращается в то, что на ней оставил.
     visited: HashMap<String, Visited>,
+    /// Посещённые карты загруженного сейва (`<карта>.xml`), на которые игрок ещё не вернулся.
+    saved_maps: HashMap<String, crate::formats::xml::Element>,
 }
 
 /// Покинутая карта: реестр (без переехавших объектов), триггеры, ИИ команд и бой.
@@ -1783,6 +1787,7 @@ impl Script {
             forced_fire: HashMap::new(),
             weather: Vec::new(),
             radar: RadarSettings::default(),
+            autosave: None,
             messages: Vec::new(),
             talk: Talk::default(),
             journal: crate::journal::Journal::new(crate::journal::QuestInfos::load(&root.join(
@@ -1805,7 +1810,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, visited: HashMap::new() };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, visited: HashMap::new(), saved_maps: HashMap::new() };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -1876,6 +1881,119 @@ impl Script {
         };
         self.visited.insert(name, visited);
         passed
+    }
+
+    /// Ход и переменные всех триггеров (текущей и посещённых карт) по номеру объекта — для сейва
+    /// (`Trigger::SaveToXML`): переменные лежат в Lua (`__TriggerVars`).
+    pub fn trigger_states(&self) -> HashMap<i32, crate::save::TriggerState> {
+        use crate::save::{TriggerState, Var};
+        let sh = self.shared.borrow();
+        let vars: Option<Table> = self.lua.globals().get("__TriggerVars").ok();
+        let mut out = HashMap::new();
+        for t in sh.triggers.iter().chain(self.visited.values().flat_map(|v| v.triggers.iter())) {
+            let state = match t.state {
+                State::Off => "TS_OFF",
+                State::Wait => "TS_EVENTWAIT",
+                State::Action => "TS_ACTION",
+            };
+            let mut list = Vec::new();
+            if let Some(Ok(table)) = vars.as_ref().map(|v| v.get::<Table>(t.entity)) {
+                for (k, v) in table.pairs::<String, Value>().flatten() {
+                    let var = match v {
+                        Value::Number(n) => Var::Float(n as f32),
+                        Value::Integer(n) => Var::Float(n as f32),
+                        Value::Boolean(b) => Var::Float(b as i32 as f32),
+                        Value::String(s) => Var::Str(text(&s.as_bytes())),
+                        Value::Table(t) => Var::Vector(glam::Vec3::new(t.get("x").unwrap_or(0.0), t.get("y").unwrap_or(0.0), t.get("z").unwrap_or(0.0))),
+                        _ => continue,
+                    };
+                    list.push((k, var));
+                }
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            out.insert(t.entity, TriggerState { state: state.into(), count: t.count, vars: list });
+        }
+        out
+    }
+
+    /// Ход и переменные триггеров из сцены сейва (`World::saved_triggers`) — триггерам карты.
+    pub fn apply_saved_triggers(&self) {
+        use crate::save::Var;
+        let saved = std::mem::take(&mut self.shared.borrow_mut().world.saved_triggers);
+        if saved.is_empty() {
+            return;
+        }
+        let vars: Option<Table> = self.lua.globals().get("__TriggerVars").ok();
+        let mut sh = self.shared.borrow_mut();
+        for t in sh.triggers.iter_mut() {
+            let Some(st) = saved.get(&t.name) else { continue };
+            t.state = match st.state.as_str() {
+                "TS_OFF" => State::Off,
+                "TS_ACTION" => State::Action,
+                _ => State::Wait,
+            };
+            t.count = st.count;
+            if let (Some(vars), false) = (vars.as_ref(), st.vars.is_empty()) {
+                let Ok(table) = self.lua.create_table() else { continue };
+                for (k, v) in &st.vars {
+                    let _ = match v {
+                        Var::Float(f) => table.set(k.as_str(), *f as f64),
+                        Var::Str(s) => table.set(k.as_str(), s.as_str()),
+                        Var::Vector(p) => self.lua.globals().get::<Function>("CVector").and_then(|c| c.call::<Value>((p.x, p.y, p.z))).and_then(|v| table.set(k.as_str(), v)),
+                    };
+                }
+                let _ = vars.set(t.entity, table);
+            }
+        }
+    }
+
+    /// Сейв (`LoadSavedGame` после загрузки карты): состояния квестов, ход и переменные триггеров,
+    /// интерфейс (карты, видимость, журнал, радар), игровое время, отношения. Посещённые карты сейва
+    /// ждут, когда игрок на них вернётся (`saved_maps`).
+    pub fn apply_save(&mut self, l: &crate::save::Loaded) {
+        if let Some(q) = &l.quests {
+            let mut doc = q.clone();
+            doc.name = "quests".into();
+            self.quests.load(&LuaEnv(&self.lua), Some(&doc));
+        }
+        self.apply_saved_triggers();
+        {
+            let mut sh = self.shared.borrow_mut();
+            let sh = &mut *sh;
+            (sh.world.time.ms, sh.world.time.ms0) = l.time;
+            if let Some(rel) = l.scene.child("relationship").filter(|r| r.attr("FormatType").is_some_and(|f| f.trim() == "1")) {
+                sh.world.relations.borrow_mut().load_format1(rel);
+            }
+            if let Some(g) = &l.gui {
+                if let Some(li) = g.child("LevelInfoManager") {
+                    sh.levels.load_save(li);
+                }
+                sh.journal.load_save(g);
+                if let Some(r) = g.child("Radar") {
+                    let flag = |a: &str| r.attr(a).map(|v| matches!(v.trim(), "1" | "true"));
+                    let rs = &mut sh.radar;
+                    rs.nav_points = flag("NavPointsAllowed").unwrap_or(rs.nav_points);
+                    rs.vehicles = flag("VehiclesAllowed").unwrap_or(rs.vehicles);
+                    rs.turrets = flag("TurretsAllowed").unwrap_or(rs.turrets);
+                    rs.distances = flag("DistancesAllowed").unwrap_or(rs.distances);
+                    rs.scan_radius = r.attr_f32("ScanRadius").or(rs.scan_radius);
+                }
+            }
+        }
+        self.saved_maps = l.visited.iter().cloned().collect();
+        self.pump_journal();
+    }
+
+    /// Сцена посещённой карты из сейва, если она есть (её `LoadVisitedMap` читает вместо сцены карты).
+    pub fn take_saved_map(&mut self, map: &str) -> Option<crate::formats::xml::Element> {
+        self.saved_maps.remove(map)
+    }
+
+    /// Миры посещённых карт (для сейва).
+    pub fn visited_worlds(&self) -> Vec<(&str, &World)> {
+        let mut v: Vec<(&str, &World)> = self.visited.iter().map(|(k, v)| (k.as_str(), &v.world)).collect();
+        v.sort_by(|a, b| a.0.cmp(b.0));
+        v
     }
 
     /// Покинутая раньше карта (`LoadVisitedMap`), если игрок на ней был.
@@ -2040,6 +2158,16 @@ impl Script {
                 Ok(())
             })?,
         )?;
+        // Сейвы (`SavesManager:AutoSave`, `AutoSave()` из `dialoghelpers.lua`): просьба движку — запишет он.
+        let saves = lua.create_table()?;
+        saves.set(
+            "AutoSave",
+            lua.create_function(|lua, (_, name): (Value, Option<mlua::String>)| {
+                shared(lua).borrow_mut().autosave = Some(name.map(|n| text(&n.as_bytes())).unwrap_or_default());
+                Ok(1)
+            })?,
+        )?;
+        g.set("SavesManager", saves)?;
         // Всплывающие сообщения (`GetFadingMsgParams`): первый параметр — текст или `id` строки,
         // остальные — параметры; дробное число усекается до целого, логическое — «true»/«false».
         for (name, important, by_id) in [

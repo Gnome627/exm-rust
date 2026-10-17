@@ -1,0 +1,601 @@
+//! Сохранение и загрузка игры в формате оригинала (`SavesManager`, `CMiracle3d::SaveGame`,
+//! `LoadSavedGame`). Сейв — папка с восемью цифрами в имени: `saveinfo.xml` (имя, карта, игровое время),
+//! `screenshot.tga` и папка `maps` (`m_mapsDirName`) с `currentmap.xml`:
+//!
+//! ```text
+//! General MapName
+//!   GUI          — LevelInfoManager (известные и посещённые карты, видимость, объекты карт), NavPointManager,
+//!                  QuestInfoManager, History, BooksWnd, Encyclopaedia, Radar, Journal
+//!   DynamicScene — relationship, корневые объекты сцены (дети — внутри, части машины — в Parts, предметы —
+//!                  в Repository, ход — в Runtime), LastId
+//!   QuestManager — quest Name CanBeGiven IsTaken TakeTime CompleteStatus
+//!   Application  — CurGameMode, Paused, Camera, Player
+//!   GameTime     — Seconds, Seconds0 (миллисекунды, как у оригинала)
+//!   WeatherState — WeatherName, DayTime
+//! ```
+//!
+//! Посещённые карты лежат рядом с ним в `maps` — `<карта>.xml` со своей `DynamicScene` (`SaveVisitedMap`). Объект пишется
+//! так же, как его записал бы `Obj::SaveToXML`: исходный узел сцены карты (его движок хранит у объекта, со
+//! всем, чего сам не моделирует) с тем, что изменилось: номер, имя, группировка, место, свойства, отличные от
+//! прототипа, аффиксы, части, склад, переменные триггера. Сейвы оригинала движок читает в той мере, в какой
+//! моделирует их состояние. Свои сейвы движок пишет в `exm_profile/profiles/<профиль>/saves/` (в `data` он не
+//! пишет), а сейвы оригинала из `data/profiles/<профиль>/saves/` показывает и загружает.
+
+use crate::formats::xml::{self, Element};
+use crate::game::Game;
+use crate::world::{Kind, World};
+use glam::Vec3;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Сейв в списке окна (`SavesManager::SaveInfo`).
+#[derive(Clone, Debug)]
+pub struct SaveInfo {
+    pub dir: PathBuf,
+    pub folder: String,
+    pub name: String,
+    pub level: String,
+    /// Игровое время, мс.
+    pub time: i64,
+    /// Когда записан (`m_saveModifyLocalTime`).
+    pub modified: std::time::SystemTime,
+    /// Записан движком (его можно перезаписать и удалить); сейвы оригинала — только читать.
+    pub own: bool,
+}
+
+/// Папка своих сейвов профиля.
+pub fn own_dir(root: &Path, profile: &str) -> PathBuf {
+    crate::settings::dir(root).join("profiles").join(profile).join("saves")
+}
+
+/// Папка сейвов профиля оригинала.
+pub fn data_dir(game: &Game, profile: &str) -> PathBuf {
+    game.root.join(game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/")).join(profile).join("saves")
+}
+
+/// Сведения о сейве из его `saveinfo.xml`.
+fn read_info(dir: &Path, own: bool) -> Option<SaveInfo> {
+    let file = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("saveinfo.xml")))?;
+    let doc = xml::load(&file).ok()?;
+    let si = if doc.name.eq_ignore_ascii_case("SaveInfo") { &doc } else { doc.child("SaveInfo")? };
+    dir.join("maps").join("currentmap.xml").is_file().then_some(())?;
+    Some(SaveInfo {
+        dir: dir.to_path_buf(),
+        folder: dir.file_name()?.to_string_lossy().to_string(),
+        name: si.attr("Name").unwrap_or("").to_string(),
+        level: si.attr("LevelName").unwrap_or("").to_string(),
+        time: si.child("GameTime").and_then(|t| t.attr("Seconds")).and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+        modified: std::fs::metadata(&file).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH),
+        own,
+    })
+}
+
+/// Сейвы профиля (`LoadInfos`): свои и оригинала, новые сверху.
+pub fn list(game: &Game, root: &Path, profile: &str) -> Vec<SaveInfo> {
+    let mut out = Vec::new();
+    for (dir, own) in [(own_dir(root, profile), true), (data_dir(game, profile), false)] {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if let Some(si) = read_info(&e.path(), own) {
+                out.push(si);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+/// Новая папка сейва (`GetNewSaveFolderName`): восемь цифр, первое свободное число.
+pub fn new_folder(root: &Path, profile: &str) -> String {
+    let dir = own_dir(root, profile);
+    (0u32..).map(|i| format!("{i:08}")).find(|n| !dir.join(n).exists()).unwrap()
+}
+
+/// Папка быстрого (`quick_`, до 5) или автосохранения (`auto_`, одно): первое свободное место, а нет —
+/// самое старое (`GetNewQuickSaveFolderName`, `GetNewAutoSaveFolderName`).
+pub fn slot_folder(root: &Path, profile: &str, prefix: &str, max: u32) -> String {
+    let dir = own_dir(root, profile);
+    let names: Vec<String> = (0..max).map(|i| format!("{prefix}{i:08}")).collect();
+    if let Some(free) = names.iter().find(|n| !dir.join(n).join("maps").join("currentmap.xml").is_file()) {
+        return free.clone();
+    }
+    let age = |n: &String| std::fs::metadata(dir.join(n).join("saveinfo.xml")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+    names.iter().min_by_key(|n| age(n)).cloned().unwrap_or_else(|| format!("{prefix}00000000"))
+}
+
+/// Номер слота в имени папки (`quick_00000003` → 3).
+pub fn slot_number(folder: &str, prefix: &str) -> u32 {
+    folder.strip_prefix(prefix).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Последний записанный сейв с приставкой папки (`""` — любой; `LastLoad`, `QuickLoad`).
+pub fn last(saves: &[SaveInfo], prefix: &str) -> Option<SaveInfo> {
+    saves.iter().filter(|s| s.folder.starts_with(prefix)).max_by_key(|s| s.modified).cloned()
+}
+
+/// Удалить свой сейв (`DeleteSaveGame`); сейвы оригинала движок не трогает.
+pub fn delete(si: &SaveInfo) -> std::io::Result<()> {
+    if !si.own {
+        return Err(std::io::Error::other("сейв оригинала"));
+    }
+    std::fs::remove_dir_all(&si.dir)
+}
+
+/// Значение переменной триггера (`AIParam`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Var {
+    Float(f32),
+    Str(String),
+    Vector(Vec3),
+}
+
+/// Ход триггера (`Trigger::_SaveTriggerRuntimesToXML`) и его переменные (`m_variables`).
+#[derive(Clone, Debug, Default)]
+pub struct TriggerState {
+    pub state: String,
+    pub count: i32,
+    pub vars: Vec<(String, Var)>,
+}
+
+/// Узел объекта без детей-объектов и хода — то, что движок хранит у объекта (`World::src`).
+pub fn strip(obj: &Element) -> Element {
+    let mut n = obj.clone();
+    n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId") && !k.eq_ignore_ascii_case("present") && !k.eq_ignore_ascii_case("PosX") && !k.eq_ignore_ascii_case("PosY"));
+    const DROP: [&str; 9] = ["Object", "Runtime", "Parts", "Repository", "Variable", "QuestItems", "Prefix", "Suffix", "Trailer"];
+    n.children.retain(|c| !DROP.iter().any(|d| c.name.eq_ignore_ascii_case(d)));
+    n
+}
+
+/// Ход и переменные триггера из сцены сейва (`Trigger::LoadFromXML`).
+pub fn trigger_state(obj: &Element) -> TriggerState {
+    let vars = obj
+        .children_named("Variable")
+        .filter_map(|v| {
+            let name = v.attr("name")?.to_string();
+            let value = v.attr("GAIParam_Value").unwrap_or("");
+            let var = match v.attr("GAIParam_Type").unwrap_or("") {
+                "AIPARAM_STRING" | "AIPARAM_STRING_LIST" => Var::Str(value.to_string()),
+                "AIPARAM_VECTOR" => {
+                    let f: Vec<f32> = value.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                    Var::Vector(Vec3::new(f.first().copied().unwrap_or(0.0), f.get(1).copied().unwrap_or(0.0), f.get(2).copied().unwrap_or(0.0)))
+                }
+                _ => Var::Float(value.trim().parse().unwrap_or(0.0)),
+            };
+            Some((name, var))
+        })
+        .collect();
+    TriggerState { state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars }
+}
+
+/// Что нужно записать: мир текущей карты, посещённые карты, скрипты и интерфейс.
+pub struct Snapshot<'a> {
+    pub map: &'a str,
+    pub world: &'a World,
+    /// Посещённые карты: имя и мир.
+    pub visited: Vec<(&'a str, &'a World)>,
+    /// Триггеры по номеру объекта (всех карт).
+    pub triggers: HashMap<i32, TriggerState>,
+    /// Состояния квестов по порядку `quests.xml`: имя и состояние.
+    pub quests: Vec<(String, crate::quests::State)>,
+    pub journal: &'a crate::journal::Journal,
+    pub levels: &'a crate::levelinfo::LevelInfos,
+    /// Радар: радиус и что показывает (точки, машины, турели, расстояния).
+    pub radar: (f32, [bool; 4]),
+    /// Камера: место, рыск и тангаж (радианы).
+    pub camera: (Vec3, f32, f32),
+    /// Погода и время суток.
+    pub weather: Option<(String, usize)>,
+}
+
+fn fmt_vec(v: Vec3) -> String {
+    format!("{:.3} {:.3} {:.3}", v.x, v.y, v.z)
+}
+
+fn fmt_quat(q: glam::Quat) -> String {
+    format!("{:.3} {:.3} {:.3} {:.3}", q.x, q.y, q.z, q.w)
+}
+
+/// `GameTime::SaveToXML`.
+fn time_node(name: &str, ms: i64, ms0: i64) -> Element {
+    let mut e = Element::new(name);
+    e.set("Seconds", ms).set("Seconds0", ms0);
+    e
+}
+
+/// Узел объекта (`Obj::SaveToXML` и классы): исходный узел сцены с тем, что изменилось.
+fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
+    let e = &w.entities[id as usize];
+    let mut n = w.src.get(&id).cloned().unwrap_or_else(|| Element::new("Object"));
+    n.name = "Object".into();
+    let had = |n: &Element, a: &str| n.attr(a).is_some();
+    if matches!(e.kind, Kind::Trigger(_)) {
+        n.set("Prototype", "trigger");
+    }
+    // Номер — первым атрибутом после `Flags`, как пишет `Obj::SaveToXML`.
+    n.attrs.retain(|(k, _)| k != "ObjectId");
+    let at = n.attrs.iter().position(|(k, _)| k == "Flags").map_or(0, |i| i + 1);
+    n.attrs.insert(at, ("ObjectId".into(), id.to_string()));
+    if !e.name.is_empty() {
+        n.set("Name", &e.name);
+    }
+    // У частей машины группировка пишется всегда.
+    if e.belong != -1 || e.slot.is_some() || had(&n, "Belong") {
+        n.set("Belong", e.belong);
+    }
+    if !e.prototype.is_empty() {
+        n.set("Prototype", &e.prototype);
+    }
+    let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.model.is_some();
+    if had(&n, "Pos") || (physical && e.pos != Vec3::ZERO) || (!w.src.contains_key(&id) && e.pos != Vec3::ZERO) {
+        n.set("Pos", fmt_vec(e.pos));
+    }
+    if had(&n, "Rot") || physical {
+        n.set("Rot", fmt_quat(e.rot));
+    }
+    if e.radius > 0.0 && had(&n, "Radius") {
+        n.set("Radius", format!("{:.3}", e.radius));
+    }
+    // Свойства, отличные от прототипа, и аффиксы.
+    write_props(w, id, &mut n);
+    match e.kind {
+        Kind::Player => {
+            if e.money != 0 || had(&n, "Money") {
+                n.set("Money", e.money);
+            }
+            if !w.quest_items.is_empty() {
+                n.add(Element::new("QuestItems")).set("PrototypeNames", w.quest_items.join(" "));
+            }
+        }
+        Kind::Location => {
+            if w.inactive.contains(&id) {
+                n.set("Active", 0);
+            }
+        }
+        Kind::Trigger(_) => {
+            if let Some(t) = s.triggers.get(&id) {
+                n.set("State", &t.state).set("Count", t.count);
+                for (name, v) in &t.vars {
+                    let var = n.add(Element::new("Variable"));
+                    var.set("name", name);
+                    match v {
+                        Var::Float(f) => var.set("GAIParam_Type", "AIPARAM_FLOAT").set("GAIParam_Value", format!("{f:.3}")),
+                        Var::Str(t) => var.set("GAIParam_Type", "AIPARAM_STRING").set("GAIParam_Value", t),
+                        Var::Vector(p) => var.set("GAIParam_Type", "AIPARAM_VECTOR").set("GAIParam_Value", fmt_vec(*p)),
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+    if w.ruined.contains(&id) {
+        n.set("IsRuined", 1);
+    }
+    if let Some(npc) = w.npcs.get(&id) {
+        n.set("SpokenCount", npc.spoken);
+    }
+    // Прилавки здания — их нынешние предметы (`Workshop`), в записи сцены карты.
+    for c in crate::world::Counter::ALL {
+        let Some(&cid) = w.counters.get(&(id, c)) else { continue };
+        let mut node = Element::new(c.node());
+        if let Some(r) = w.repos.get(&cid) {
+            for it in &r.items {
+                let Some(obj) = w.get(it.obj) else { continue };
+                let item = node.add(Element::new("Item"));
+                item.set("Prototype", &obj.prototype).set("PosX", it.origin.0).set("PosY", it.origin.1);
+            }
+        }
+        n.children.retain(|ch| !ch.name.eq_ignore_ascii_case(c.node()));
+        n.add(node);
+    }
+    // Дети: части машины — в `Parts`, остальное — объектами.
+    let parts: Vec<i32> = e.children.iter().copied().filter(|&c| w.get(c).is_some_and(|x| x.alive && x.slot.is_some())).collect();
+    for &c in e.children.iter().filter(|c| !parts.contains(c)) {
+        if w.get(c).is_some_and(|x| x.alive && x.holder.is_none()) {
+            let child = object_node(w, c, s);
+            n.add(child);
+        }
+    }
+    if matches!(e.kind, Kind::Vehicle(_)) {
+        let ps = n.add(Element::new("Parts"));
+        for &p in &parts {
+            let part = &w.entities[p as usize];
+            let mut pn = object_node(w, p, s);
+            pn.name = part.slot.clone().unwrap_or_default();
+            pn.attrs.insert(0, ("present".into(), "1".into()));
+            // Ход части: здоровье и бак шасси, патроны орудия.
+            let rt = pn.child_or_add("Runtime");
+            if part.class == "Chassis" {
+                if let Some((h, _)) = e.health {
+                    rt.set("Health", format!("{h:.3}"));
+                }
+                if let Some((f, _)) = w.fuel.get(&id) {
+                    rt.set("Fuel", format!("{f:.3}"));
+                }
+            }
+            if let Some((pool, charge)) = w.props.get(&p).and_then(|pr| pr.shells) {
+                rt.set("ShellsInCurrentCharge", charge).set("ShellsInPool", pool);
+            }
+            ps.children.push(pn);
+        }
+    }
+    if let Some(r) = w.repos.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_) | Kind::Chest)) {
+        let rn = n.add(Element::new("Repository"));
+        for it in &r.items {
+            if w.get(it.obj).is_none() {
+                continue;
+            }
+            let mut item = object_node(w, it.obj, s);
+            item.name = "Item".into();
+            let at = vec![("PosX".to_string(), it.origin.0.to_string()), ("PosY".to_string(), it.origin.1.to_string())];
+            item.attrs.splice(0..0, at);
+            rn.children.push(item);
+        }
+    }
+    n.child_or_add("Runtime");
+    n
+}
+
+/// Свойства, отличные от прототипа (`GetPropertySaveStatus` / `GetPropertyDefaultById`), прочность части
+/// и наложенные аффиксы (`AffixesWasApplied`, `Prefix`, `Suffix`).
+fn write_props(w: &World, id: i32, n: &mut Element) {
+    let e = &w.entities[id as usize];
+    if let (Some((cur, max)), Some((def, _))) = (e.health, crate::affix::default(w, &e.prototype, crate::affix::DURABILITY)) {
+        if !matches!(e.kind, Kind::Vehicle(_)) {
+            if (cur - max).abs() > 0.001 || (max - def).abs() > 0.001 {
+                n.set("Durability", format!("{cur:.3}"));
+            }
+            if (max - def).abs() > 0.001 {
+                n.set("MaxDurability", format!("{max:.3}"));
+            }
+        }
+    }
+    let Some(p) = w.props.get(&id) else { return };
+    for (&pid, &v) in &p.values {
+        let name = crate::affix::property_name(pid);
+        if name.is_empty() {
+            continue;
+        }
+        let def = crate::affix::default(w, &e.prototype, pid).map_or(f32::NAN, |d| d.0);
+        if (v - def).abs() > 0.0001 {
+            n.set(name, format!("{v:.3}"));
+        }
+    }
+    if p.applied {
+        n.set("AffixesWasApplied", 1);
+    }
+    for (list, tag) in [(&p.prefixes, "Prefix"), (&p.suffixes, "Suffix")] {
+        for &a in list.iter() {
+            let Some(affix) = w.affixes.affixes.get(a) else { continue };
+            let group = &w.affixes.groups[affix.group];
+            n.add(Element::new(tag)).set("name", &affix.name).set("targetResource", &group.resource);
+        }
+    }
+}
+
+/// Сцена мира (`DynamicScene::SaveSceneToXml`): отношения, корневые объекты, `LastId`.
+fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
+    let mut d = Element::new("DynamicScene");
+    d.set("PhysicTimeAccumulator", "0.000");
+    d.children.push(w.relations.borrow().save_xml());
+    for e in w.entities.iter().filter(|e| e.alive && e.parent.is_none() && e.holder.is_none()) {
+        // Прилавки — внутри зданий.
+        if e.prototype.is_empty() && e.class == "GeomRepository" {
+            continue;
+        }
+        if e.name.is_empty() && e.prototype.is_empty() && !matches!(e.kind, Kind::Trigger(_)) {
+            continue;
+        }
+        d.children.push(object_node(w, e.id, s));
+    }
+    d.set("LastId", last_id);
+    d
+}
+
+/// Интерфейс (`GUI_Save`): то, что в нём держит движок.
+fn gui_node(s: &Snapshot) -> Element {
+    let mut g = Element::new("GUI");
+    g.set("isHidden", 0);
+    let l = s.levels;
+    let li = g.add(Element::new("LevelInfoManager"));
+    let vis = li.add(Element::new("VisibilityMaps"));
+    for (level, v) in &l.vis {
+        let lv = vis.add(Element::new("Level"));
+        let grid: Vec<&str> = v.grid.iter().map(|&b| if b { "1" } else { "0" }).collect();
+        lv.set("LevelName", level).set("GridSize", format!("{:.3} {:.3}", v.grid_size as f32, v.grid_size as f32)).set("Grid", grid.join(" "));
+    }
+    li.set("KnownLevels", l.known.iter().cloned().collect::<Vec<_>>().join(" "));
+    li.set("VisitedLevels", l.visited.iter().cloned().collect::<Vec<_>>().join(" "));
+    let lo = li.add(Element::new("LevelObjects"));
+    for (level, objects) in &l.objects {
+        let lv = lo.add(Element::new("Level"));
+        lv.set("LevelName", level);
+        if objects.is_empty() {
+            continue;
+        }
+        let os = lv.add(Element::new("Objects"));
+        for o in objects.values() {
+            let on = os.add(Element::new("Object"));
+            on.set("Name", &o.name).set("FullName", &o.full_name).set("PrototypeName", &o.prototype).set("Position", fmt_vec(o.pos)).set("LevelName", &o.level).set("Belong", o.belong);
+            if o.is_town() {
+                if !o.prices.is_empty() {
+                    let sp = on.add(Element::new("SavePrices"));
+                    for (pid, (_, buy, sell)) in &o.prices {
+                        sp.add(Element::new("Price")).set("PrototypeId", pid).set("Value", format!("{:.3} {:.3}", *buy as f32, *sell as f32));
+                    }
+                }
+                on.set("IsRuined", o.ruined as i32).set("IsPricesPersistant", o.prices_persistent as i32);
+            } else if o.is_location() {
+                on.set("PassageAddress", &o.passage).set("IsActive", o.active as i32);
+            }
+        }
+    }
+    let j = s.journal;
+    let np = g.add(Element::new("NavPointManager"));
+    for p in j.points.values() {
+        np.add(Element::new("NavPoint")).set("NavPointType", p.kind.name()).set("ObjectType", "OT_POINT").set("ObjectId", p.quest.unwrap_or(-1)).set("LevelName", &p.level).set("Coordinate", fmt_vec(p.point));
+    }
+    let qi = g.add(Element::new("QuestInfoManager"));
+    for info in j.infos.map.values().filter(|i| i.modified) {
+        let q = qi.add(Element::new("QuestInfo"));
+        q.set("questName", &info.name);
+        for lt in &info.levels {
+            let m = q.add(Element::new("Map"));
+            m.set("name", &lt.level);
+            match &lt.target {
+                crate::journal::Target::Point(p) => {
+                    m.set("coordinate", fmt_vec(*p));
+                }
+                crate::journal::Target::Object(o) => {
+                    m.set("targetObjName", o);
+                }
+                crate::journal::Target::None => {}
+            }
+        }
+    }
+    let h = g.add(Element::new("History"));
+    h.set("VScrollPos", "0.000");
+    let rs = h.add(Element::new("Records"));
+    for (text, t) in &j.history {
+        let r = rs.add(Element::new("Record"));
+        r.set("TextId", text);
+        let mut gt = crate::world::GameTime::default();
+        if let [hh, mm, dd, mo, yy] = t.as_slice() {
+            gt.set(*hh, *mm, *dd, *mo, *yy);
+        }
+        r.children.push(time_node("Time", gt.ms, 0));
+    }
+    let b = g.add(Element::new("BooksWnd"));
+    b.set("CurBook", "");
+    let bs = b.add(Element::new("Books"));
+    for (name, text) in &j.books {
+        bs.add(Element::new("Book")).set("NameId", name).set("TextId", text);
+    }
+    let enc = g.add(Element::new("Encyclopaedia"));
+    enc.add(Element::new("Prototypes")).add(Element::new("Theme")).set("ThemeName", "Vehicles").set("PrototypeNames", j.encyclopaedia.join(" "));
+    enc.add(Element::new("Clans")).set("Belongs", j.clans.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" "));
+    let (radius, allow) = s.radar;
+    g.add(Element::new("Radar"))
+        .set("ScanRadius", format!("{radius:.3}"))
+        .set("NavPointsAllowed", allow[0] as i32)
+        .set("VehiclesAllowed", allow[1] as i32)
+        .set("TurretsAllowed", allow[2] as i32)
+        .set("DistancesAllowed", allow[3] as i32);
+    g.add(Element::new("Journal")).set("CurTab", 0);
+    g
+}
+
+/// Записать сейв в папку `dir` (`SavesManager::SaveGame`): `saveinfo.xml`, `currentmap.xml`, посещённые карты
+/// и снимок (RGBA, ширина и высота), если он есть.
+pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u32, u32)>) -> anyhow::Result<()> {
+    let maps = dir.join("maps");
+    std::fs::create_dir_all(&maps)?;
+    // Посещённые карты прошлого раза в этой папке больше не нужны.
+    for e in std::fs::read_dir(&maps).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let last_id = s.visited.iter().map(|(_, w)| w.entities.len()).chain([s.world.entities.len()]).max().unwrap_or(0);
+    let mut info = Element::new("SaveInfo");
+    info.set("Name", name).set("LevelName", s.map);
+    info.children.push(time_node("GameTime", s.world.time.ms, s.world.time.ms0));
+    xml::save(&info, &dir.join("saveinfo.xml"))?;
+
+    let mut g = Element::new("General");
+    g.set("MapName", s.map);
+    g.children.push(gui_node(s));
+    g.children.push(scene_node(s.world, s, last_id));
+    let qm = g.add(Element::new("QuestManager"));
+    for (qname, st) in &s.quests {
+        let q = qm.add(Element::new("quest"));
+        q.set("Name", qname).set("CanBeGiven", st.can_be_given as i32).set("IsTaken", st.taken as i32);
+        if st.taken {
+            q.set("TakeTime", st.take_time);
+        }
+        q.set(
+            "CompleteStatus",
+            match st.status {
+                crate::quests::Status::NotComplete => "not_complete",
+                crate::quests::Status::Complete => "complete",
+                crate::quests::Status::Failed => "failed",
+            },
+        );
+    }
+    let app = g.add(Element::new("Application"));
+    app.set("CurGameMode", 0).set("Paused", 0);
+    let (pos, yaw, pitch) = s.camera;
+    app.add(Element::new("Camera")).set("WorldOrigin", fmt_vec(pos)).set("RotYaw", format!("{yaw:.3}")).set("RotPitch", format!("{pitch:.3}")).set("RotRoll", "0.000").set("FovX", "160.000").set("FovY", "90.000");
+    app.add(Element::new("Cinematic"));
+    app.add(Element::new("Player")).set("CameraMode", 2);
+    g.children.push(time_node("GameTime", s.world.time.ms, s.world.time.ms0));
+    if let Some((w, dt)) = &s.weather {
+        g.add(Element::new("WeatherState")).set("WeatherName", w).set("DayTime", dt);
+    }
+    g.add(Element::new("Statistics"));
+    xml::save(&g, &maps.join("currentmap.xml"))?;
+
+    for (map, w) in &s.visited {
+        let mut v = scene_node(w, s, last_id);
+        v.set("MapName", map);
+        xml::save(&v, &maps.join(format!("{map}.xml")))?;
+    }
+    if let Some((rgba, width, height)) = screenshot {
+        image::save_buffer_with_format(dir.join("screenshot.tga"), rgba, width, height, image::ColorType::Rgba8, image::ImageFormat::Tga)?;
+    }
+    Ok(())
+}
+
+/// Сейв, разобранный для загрузки (`LoadSavedGame`).
+pub struct Loaded {
+    pub map: String,
+    pub scene: Element,
+    pub gui: Option<Element>,
+    pub quests: Option<Element>,
+    pub time: (i64, i64),
+    pub weather: Option<(String, usize)>,
+    /// Посещённые карты (`<карта>.xml`): имя и сцена.
+    pub visited: Vec<(String, Element)>,
+}
+
+/// Прочитать сейв из папки (`<папка>/maps/currentmap.xml`).
+pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
+    let dir = &dir.join("maps");
+    let doc = xml::load(&dir.join("currentmap.xml"))?;
+    let g = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.child("General").cloned().ok_or_else(|| anyhow::anyhow!("в сейве нет General"))? };
+    let map = g.attr("MapName").unwrap_or("").to_string();
+    anyhow::ensure!(!map.is_empty(), "в сейве нет MapName");
+    let scene = g.child("DynamicScene").cloned().ok_or_else(|| anyhow::anyhow!("в сейве нет DynamicScene"))?;
+    let num = |e: Option<&Element>, a: &str| e.and_then(|e| e.attr(a)).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+    let gt = g.child("GameTime");
+    let weather = g.child("WeatherState").map(|w| (w.attr("WeatherName").unwrap_or("").to_string(), num(Some(w), "DayTime") as usize));
+    let mut visited = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) || ["currentmap", "saveinfo"].contains(&stem.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        if let Ok(v) = xml::load(&p) {
+            let scene = if v.name.eq_ignore_ascii_case("DynamicScene") { v } else { v.child("DynamicScene").cloned().unwrap_or(v) };
+            visited.push((stem, scene));
+        }
+    }
+    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сейв оригинала, если он есть у профиля игры: читается, карта и сцена на месте.
+    #[test]
+    fn reads_original_save() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let Some(profile) = crate::settings::current_profile(&game) else { return };
+        let Some(si) = list(&game, &std::env::temp_dir().join("exm_no_saves"), &profile).into_iter().find(|s| !s.own) else { return };
+        let l = read(&si.dir).expect("сейв");
+        assert_eq!(l.map, si.level);
+        assert!(l.scene.children_named("Object").count() > 100);
+        assert!(l.quests.as_ref().is_some_and(|q| q.children_named("quest").count() > 10));
+    }
+}

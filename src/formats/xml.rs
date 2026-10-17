@@ -49,6 +49,90 @@ impl Element {
     }
 }
 
+impl Element {
+    /// Новый элемент без атрибутов.
+    pub fn new(name: &str) -> Self {
+        Element { name: name.to_string(), ..Default::default() }
+    }
+
+    /// Поставить атрибут (заменить, если есть; `SetAttribute`).
+    pub fn set(&mut self, name: &str, value: impl ToString) -> &mut Self {
+        let value = value.to_string();
+        match self.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            Some(a) => a.1 = value,
+            None => self.attrs.push((name.to_string(), value)),
+        }
+        self
+    }
+
+    /// Добавить ребёнка и вернуть его.
+    pub fn add(&mut self, child: Element) -> &mut Element {
+        self.children.push(child);
+        self.children.last_mut().unwrap()
+    }
+
+    /// Ребёнок по имени, а нет такого — новый.
+    pub fn child_or_add(&mut self, name: &str) -> &mut Element {
+        match self.children.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
+            Some(i) => &mut self.children[i],
+            None => self.add(Element::new(name)),
+        }
+    }
+}
+
+/// Текст документа так, как его пишет tinyxml оригинала (`XmlFile::Write`): заголовок cp1251, каждый
+/// атрибут на своей строке с отступом табами, пустая строка между соседними элементами, пустой —
+/// `/>`.
+pub fn write(root: &Element) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    }
+    fn node(e: &Element, depth: usize, out: &mut String) {
+        let tab = "	".repeat(depth);
+        out.push_str(&format!("{tab}<{}", e.name));
+        for (k, v) in &e.attrs {
+            out.push_str(&format!("
+{tab}	{k}=\"{}\"", esc(v)));
+        }
+        if e.children.is_empty() && e.text.is_empty() {
+            out.push_str(if e.attrs.is_empty() { "/>
+" } else { " />
+" });
+            return;
+        }
+        out.push_str(">");
+        if !e.text.is_empty() && e.children.is_empty() {
+            out.push_str(&esc(&e.text));
+            out.push_str(&format!("</{}>
+", e.name));
+            return;
+        }
+        out.push('\n');
+        for (i, c) in e.children.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            node(c, depth + 1, out);
+        }
+        out.push_str(&format!("{tab}</{}>
+", e.name));
+    }
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"windows-1251\" standalone=\"yes\" ?>
+");
+    node(root, 0, &mut out);
+    out
+}
+
+/// Записать документ в файл в cp1251 (знаки вне cp1251 заменяются `?`).
+pub fn save(root: &Element, path: &Path) -> Result<()> {
+    let text = write(root);
+    let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(&text);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(path, bytes).with_context(|| format!("не записать {}", path.display()))
+}
+
 /// Прочитать файл игры в строку: cp1251, как его читает оригинал.
 pub fn read_text(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;

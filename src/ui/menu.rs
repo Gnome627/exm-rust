@@ -37,6 +37,37 @@ pub enum Act {
     Video,
     /// Раскладка клавиш записана: перечитать.
     Bindings,
+    /// Записать игру (`SaveWnd::OnSave` → `SavesManager::SaveGame`) в свою папку сейва с этим именем.
+    Save { folder: String, name: String },
+    /// Загрузить игру из папки сейва (`LoadWnd::OnLoad`, «Загрузить последнюю»).
+    Load(PathBuf),
+}
+
+/// Строка списка сейвов (`SaveButton`): сейв или «новый сейв» (первая строка окна сохранения).
+#[derive(Clone)]
+struct SaveRow {
+    info: Option<crate::save::SaveInfo>,
+    name: String,
+    /// Когда записан (`LocalTime2Str`: «чч:мм дд/мм/гггг»).
+    when: String,
+    level: String,
+    /// Игровое время, мс.
+    time: i64,
+}
+
+/// Список сейвов окна сохранения или загрузки (`SaveList` с кнопками `SaveButton` по заготовке).
+struct SaveList {
+    /// Окно списка и заготовки строки: кнопка (от списка), имя и дата (от кнопки).
+    wnd: usize,
+    btn: Rect,
+    name: Wnd,
+    time: Wnd,
+    /// Цвет выбранной и прочих строк (`textColor`, `textColorDisabled` заготовки).
+    colors: (u32, u32),
+    rows: Vec<SaveRow>,
+    sel: Option<usize>,
+    scroll: f32,
+    last: (f32, Option<usize>),
 }
 
 /// Верхние окна меню.
@@ -174,6 +205,32 @@ const BIND_ITEM_H: f32 = 45.0;
 const BIND_LABEL_PERC: f32 = 48.8;
 
 const TEXT_GRAY: u32 = 0xFF40_4040;
+/// Имя снимка игры в памяти интерфейса (`$GameScreenshot`).
+const SCREENSHOT: &str = "$GameScreenshot";
+
+/// Местное время записи (`LocalTime2Str`: «чч:мм дд/мм/гггг»).
+fn local_time(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) + local_offset();
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Гражданская дата по числу дней от 1970-01-01 (алгоритм Хиннанта).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{:02}:{:02} {:02}/{:02}/{}", rem / 3600, rem % 3600 / 60, d, m, y)
+}
+
+/// Сдвиг местного времени от UTC, секунды (Windows: `GetTimeZoneInformation` недоступна без лишних
+/// зависимостей — берём из переменной `TZ_OFFSET`, иначе московское +3).
+fn local_offset() -> i64 {
+    std::env::var("TZ_OFFSET").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(3) * 3600
+}
 
 /// Вид пункта меню в игре (`ControlType`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -290,6 +347,10 @@ enum Ask {
     TakeKeys { impulse: &'static str, existing: String, keys: Vec<String>, prev: Vec<String> },
     /// «Все сохранённые игры будут удалены. Продолжить?» (`DeleteProfileWarning`).
     DeleteProfile(String),
+    /// «Перезаписать существующее сохранение?» (`SaveGameExists`).
+    Overwrite { folder: String, name: String },
+    /// «Выбранная игра будет удалена. Продолжить?» (`SaveGameDeleteWarning`).
+    DeleteSave(crate::save::SaveInfo),
 }
 
 /// Куда шли, когда спросили о раскладке.
@@ -352,12 +413,24 @@ pub struct Menu {
     /// Полоса прокрутки списка раскладки и тянется ли её бегунок (смещение хвата).
     scroll_pane: Option<ScrollPane>,
     scroll_drag: Option<f32>,
+    /// Полные имена карт по имени (`levelinfo`).
+    level_names_map: HashMap<String, String>,
     /// Подписи уровней сложности и пределы чувствительности мыши (`mouseMin/MaxSensitivity`).
     level_names: Vec<String>,
     sens_range: (f32, f32),
     /// Меню в игре надо разложить заново (ушли на уровень выше).
     relayout: bool,
     credits: Option<Credits>,
+    /// Списки сейвов окон сохранения и загрузки, порядок (по имени? по возрастанию?).
+    save_list: Option<SaveList>,
+    load_list: Option<SaveList>,
+    sort: (bool, bool),
+    /// Что подставить в «новый сейв»: полное имя карты и игровое время (`GetNewSaveDefaultName`).
+    pub place: (String, i64),
+    /// Есть снимок игры для нового сейва (`MakeCurGameScreenshot`).
+    pub has_screenshot: bool,
+    /// Окна снимка окон сохранения и загрузки.
+    shots: [Option<usize>; 2],
     /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
     profiles_wnd: Option<usize>,
     new_profile_wnd: Option<usize>,
@@ -465,11 +538,18 @@ impl Menu {
             slider_tex,
             slider_ratio,
             level_names: Vec::new(),
+            level_names_map: crate::levelinfo::LevelInfos::load(&game.root).levels.iter().map(|l| (l.name.to_ascii_lowercase(), l.full_name.clone())).collect(),
             scroll_pane: ScrollPane::load(game, "Scroll1"),
             scroll_drag: None,
             sens_range: (game.config_f32("mouseMinSensitivity", 0.5), game.config_f32("mouseMaxSensitivity", 3.0)),
             relayout: false,
             credits: None,
+            save_list: None,
+            load_list: None,
+            sort: (false, false),
+            place: (String::new(), 0),
+            has_screenshot: false,
+            shots: [None; 2],
             profiles_wnd: None,
             new_profile_wnd: None,
             profile: crate::settings::current_profile(game),
@@ -522,9 +602,30 @@ impl Menu {
             let pointer = menu.ui.icon("CreditsPointer");
             menu.credits = Some(Credits { wnd: w, text, pages, break_time, cur: None, in_break: false, start: 0.0, back, pointer });
         }
-        // Заготовки строк списка сохранений — не окна (`LSWnd::GameDataSetup` их вынимает).
+        // Заготовки строк списка сохранений — не окна (`SaveButton::LoadPattern` их вынимает).
+        for (w, save) in [(menu.save, true), (menu.load, false)] {
+            let Some(w) = w else { continue };
+            let find = |n: &str| menu.ui.find(w, n);
+            if let (Some(list), Some(b), Some(nm), Some(tm)) = (find("wndSaveList"), find("SaveButton"), find("wndSaveName"), find("wndTime")) {
+                let lb = menu.ui.wnds[list].bounds;
+                let bb = menu.ui.wnds[b].bounds;
+                let mut name = menu.ui.wnds[nm].clone();
+                let mut time = menu.ui.wnds[tm].clone();
+                for p in [&mut name, &mut time] {
+                    p.bounds.x -= bb.x;
+                    p.bounds.y -= bb.y;
+                    p.children.clear();
+                    p.parent = None;
+                }
+                let bw = &menu.ui.wnds[b];
+                let disabled = bw.attr("textColorDisabled").and_then(|c| u32::from_str_radix(c.trim(), 16).ok()).unwrap_or(0xFF8F_8F8F);
+                let sl = SaveList { wnd: list, btn: Rect::new(bb.x - lb.x, bb.y - lb.y, bb.w, bb.h), name, time, colors: (bw.text_color, disabled), rows: Vec::new(), sel: None, scroll: 0.0, last: (-1.0, None) };
+                if save { menu.save_list = Some(sl) } else { menu.load_list = Some(sl) }
+            }
+        }
+        menu.shots = [menu.save, menu.load].map(|w| w.and_then(|w| menu.ui.find(w, "wndScreenshot")));
         for w in [menu.save, menu.load].into_iter().flatten() {
-            // Снимка игры для сохранения пока нет — пустое окно снимка не показывается.
+            // Окно снимка — вынуто, пока снимка нет.
             for name in ["SaveButton", "wndTime", "wndSaveName", "wndScreenshot"] {
                 if let Some(c) = menu.ui.find(w, name) {
                     menu.ui.detach(c);
@@ -552,8 +653,8 @@ impl Menu {
                 "CheckWnd" => Kind::Check(wnd.attr("isChecked").is_some_and(|v| v.trim() == "1")),
                 "SliderWnd" => Kind::Slider { min: 0, max: 10, cur: 0 },
                 "ComboBoxWnd" => Kind::Combo(Combo { wnd: Some(id), items: Vec::new(), sel: 0, open: false }),
-                // Список раскладки — свой (`BindKeysList`: строки — окна), не список строк.
-                "StringsListBoxWnd" if wnd.name != "lstBindings" => Kind::List { items: Vec::new(), sel: None, last: (-1.0, None) },
+                // Списки раскладки и сейвов — свои (`BindKeysList`, `SaveList`: строки — окна), не списки строк.
+                "StringsListBoxWnd" if wnd.name != "lstBindings" && wnd.name != "wndSaveList" => Kind::List { items: Vec::new(), sel: None, last: (-1.0, None) },
                 "EditWnd" => Kind::Edit(String::new()),
                 _ => continue,
             };
@@ -649,10 +750,11 @@ impl Menu {
         }
         // У гибели «Загрузить» видны, только если есть сохранения (их пока нет); «Начать сначала» — всегда.
         if level == "DeathMenu" {
+            let has_saves = self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
             let death = self.tree.at_mut(&path);
             for c in &mut death.children {
                 match c.name {
-                    "Load Game" | "Load Last Game" => c.visible = false,
+                    "Load Game" | "Load Last Game" => c.visible = has_saves,
                     "Start Game From Begin" => c.visible = true,
                     _ => {}
                 }
@@ -681,10 +783,7 @@ impl Menu {
                 }
                 self.update_credits();
             }
-            Top::Save => {
-                let name = self.ui.string("SaveGame");
-                self.set_edit(self.save.and_then(|s| self.ui.find(s, "editSaveName")), name);
-            }
+            Top::Save | Top::Load => self.refresh_saves(game, top),
             Top::Profiles => self.fill_profiles(game),
             // `NewProfileWnd::OnBeforeAddToWndStation`: имя по умолчанию; без профиля отменить нельзя.
             Top::NewProfile => {
@@ -1209,6 +1308,13 @@ impl Menu {
                 }
                 _ => {}
             },
+            Ask::Overwrite { folder, name } if r == 1 => self.finish_save(folder, name),
+            Ask::DeleteSave(si) if r == 1 => {
+                if crate::save::delete(&si).is_ok() {
+                    let top = self.top().unwrap_or(Top::Save);
+                    self.refresh_saves(game, top);
+                }
+            }
             // `DeleteProfile`: свой профиль удаляется, профиль игры — нет (в `data` движок не пишет).
             Ask::DeleteProfile(name) if r == 1 => {
                 if crate::settings::is_data_profile(game, &name) || crate::settings::delete_profile(&self.root_dir, &name).is_err() {
@@ -1291,6 +1397,9 @@ impl Menu {
             return;
         }
         if action == "down" && self.scroll_press(x, y) {
+            return;
+        }
+        if matches!(action, "down" | "wheel") && self.ls_mouse(game, x, y, action, steps) {
             return;
         }
         if action == "up" {
@@ -1483,13 +1592,15 @@ impl Menu {
             Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(true),
             Some(Top::Game) => self.game_click(game, id, item_id),
             Some(Top::Options) => self.options_click(game, &name),
-            Some(Top::Save) => match name.as_str() {
-                "btnExit" => self.close_ls(game, Top::Save),
-                // Запись сейва — следующая задача.
-                "btnSave" => self.ask(game, "Сохранение игры в движке exm пока не сделано.", MB_OK, Ask::Info),
+            Some(t @ (Top::Save | Top::Load)) => match name.as_str() {
+                "btnExit" => self.close_ls(game, t),
+                "btnSave" => self.ls_save(game),
+                "btnDelete" => self.ls_delete(game),
+                "btnLoad" => self.ls_load(),
+                "btnSortName" => self.ls_sort(game, t, true),
+                "btnSortTime" => self.ls_sort(game, t, false),
                 _ => {}
             },
-            Some(Top::Load) if name == "btnExit" => self.close_ls(game, Top::Load),
             Some(Top::Profiles) => match name.as_str() {
                 "btnChose" => self.chose_profile(game),
                 "btnDelete" => {
@@ -1509,6 +1620,257 @@ impl Menu {
             },
             _ => {}
         }
+    }
+
+    // ---------------------------------------------------------------- сохранение и загрузка
+
+    fn ls_list(&self, top: Top) -> Option<&SaveList> {
+        match top {
+            Top::Save => self.save_list.as_ref(),
+            Top::Load => self.load_list.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn ls_list_mut(&mut self, top: Top) -> Option<&mut SaveList> {
+        match top {
+            Top::Save => self.save_list.as_mut(),
+            Top::Load => self.load_list.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// `SaveList::CreateItems`: у окна сохранения первая строка — новый сейв (имя карты, время сейчас),
+    /// дальше сейвы профиля по выбранному порядку; выбрана первая.
+    fn refresh_saves(&mut self, game: &Game, top: Top) {
+        let saves = self.profile.as_ref().map_or(Vec::new(), |p| crate::save::list(game, &self.root_dir, p));
+        let when = |t: std::time::SystemTime| local_time(t);
+        let mut rows: Vec<SaveRow> = saves.into_iter().map(|si| SaveRow { name: si.name.clone(), when: when(si.modified), level: si.level.clone(), time: si.time, info: Some(si) }).collect();
+        let (by_name, inc) = self.sort;
+        rows.sort_by(|a, b| {
+            let o = if by_name { a.name.cmp(&b.name) } else { a.info.as_ref().map(|i| i.modified).cmp(&b.info.as_ref().map(|i| i.modified)) };
+            if inc { o } else { o.reverse() }
+        });
+        if top == Top::Save {
+            let (level, time) = self.place.clone();
+            rows.insert(0, SaveRow { info: None, name: level.clone(), when: when(std::time::SystemTime::now()), level, time });
+        }
+        if let Some(l) = self.ls_list_mut(top) {
+            l.sel = (!rows.is_empty()).then_some(0);
+            l.rows = rows;
+            l.scroll = 0.0;
+        }
+        self.ls_arrows(top);
+        self.ls_selection(top);
+    }
+
+    /// `UpdateSortArrowsState`: стрелка у выбранного порядка, вверх — по возрастанию.
+    fn ls_arrows(&mut self, top: Top) {
+        let Some(w) = self.wnd_of(top) else { return };
+        let (by_name, inc) = self.sort;
+        let tex = if inc { "sort_inc" } else { "sort_dec" };
+        for (name, active) in [("wndSortNameArrow", by_name), ("wndSortTimeArrow", !by_name)] {
+            if let Some(a) = self.ui.find(w, name) {
+                if active {
+                    self.ui.wnds[a].style |= WS_IS_VISIBLE;
+                    let p = self.ui.wnds[a].image.clone();
+                    self.ui.wnds[a].image = p.map(|p| p.with_file_name(format!("{tex}.dds")));
+                } else {
+                    self.ui.wnds[a].style &= !WS_IS_VISIBLE;
+                }
+            }
+        }
+    }
+
+    /// `OnSortByArg`: тот же столбец — обратный порядок, другой — он.
+    fn ls_sort(&mut self, game: &Game, top: Top, by_name: bool) {
+        self.sort = if self.sort.0 == by_name { (by_name, !self.sort.1) } else { (by_name, self.sort.1) };
+        self.refresh_saves(game, top);
+    }
+
+    /// `OnSaveSelectionChange`: снимок и сведения (карта, игровое число), кнопки; у окна сохранения —
+    /// имя выбранного в поле.
+    fn ls_selection(&mut self, top: Top) {
+        let Some(w) = self.wnd_of(top) else { return };
+        let row = self.ls_list(top).and_then(|l| l.sel.and_then(|i| l.rows.get(i).cloned()));
+        let sel = self.ls_list(top).and_then(|l| l.sel);
+        let info = row.as_ref().map_or(String::new(), |r| {
+            let full = self.level_full_name(&r.level);
+            let [_, _, d, mo, y] = crate::world::GameTime { ms: r.time, ms0: r.time }.list();
+            format!("{full}|{d}/{mo}/{y}")
+        });
+        if let Some(i) = self.ui.find(w, "wndInfo") {
+            self.ui.wnds[i].caption = info;
+        }
+        // Снимок: у нового сейва — снимок игры, у записанного — его `screenshot.tga`.
+        let shot = match &row {
+            Some(SaveRow { info: None, .. }) if self.has_screenshot => Some(PathBuf::from(SCREENSHOT)),
+            Some(SaveRow { info: Some(si), .. }) => Some(si.dir.join("screenshot.tga")).filter(|p| p.is_file()),
+            _ => None,
+        };
+        if let Some(s) = self.screenshot_wnd(top) {
+            match shot {
+                Some(p) => {
+                    self.ui.wnds[s].image = Some(p);
+                    if self.ui.wnds[s].parent.is_none() {
+                        self.ui.wnds[s].parent = Some(w);
+                        self.ui.wnds[w].children.insert(0, s);
+                    }
+                }
+                None => self.ui.detach(s),
+            }
+        }
+        let own = row.as_ref().is_some_and(|r| r.info.as_ref().is_some_and(|i| i.own));
+        for (name, on) in [("btnSave", sel.is_some()), ("btnDelete", sel.is_some_and(|i| top == Top::Load || i > 0) && own), ("btnLoad", sel.is_some())] {
+            if let Some(b) = self.ui.find(w, name) {
+                if on {
+                    self.ui.wnds[b].style &= !WS_DISABLE;
+                } else {
+                    self.ui.wnds[b].style |= WS_DISABLE;
+                }
+            }
+        }
+        if top == Top::Save {
+            let name = row.map(|r| r.name).unwrap_or_default();
+            self.set_edit(self.ui.find(w, "editSaveName"), name);
+        }
+    }
+
+    /// Окно снимка окна сохранения или загрузки (вынуто, пока снимка нет).
+    fn screenshot_wnd(&self, top: Top) -> Option<usize> {
+        match top {
+            Top::Save => self.shots[0],
+            Top::Load => self.shots[1],
+            _ => None,
+        }
+    }
+
+    /// Полное имя карты (`levelinfo`).
+    fn level_full_name(&self, level: &str) -> String {
+        self.level_names_map.get(&level.to_ascii_lowercase()).cloned().unwrap_or_else(|| level.to_string())
+    }
+
+    /// `SaveWnd::OnSave`: имя не пустое и без служебных знаков; поверх записанного — с вопросом.
+    fn ls_save(&mut self, game: &Game) {
+        const SERVICE: &str = ".~!@#$%^&*|\\/\"<>?:";
+        let Some(w) = self.save else { return };
+        let name = self.edit_text(self.ui.find(w, "editSaveName"));
+        if name.trim().is_empty() {
+            let text = self.ui.string("SaveNameDemand");
+            self.ask(game, &text, MB_OK, Ask::Info);
+            return;
+        }
+        if name.chars().any(|c| SERVICE.contains(c)) {
+            let shown: Vec<String> = SERVICE.chars().map(|c| if "|@$#&".contains(c) { format!("#{c}") } else { c.to_string() }).collect();
+            let text = self.ui.string("ServiceSymbolsUsed").replacen("%s", &shown.join(" "), 1);
+            self.ask(game, &text, MB_OK, Ask::Info);
+            return;
+        }
+        let Some(profile) = self.profile.clone() else { return };
+        let row = self.save_list.as_ref().and_then(|l| l.sel.and_then(|i| l.rows.get(i).cloned()));
+        match row.and_then(|r| r.info).filter(|i| i.own) {
+            Some(si) => {
+                let text = self.ui.string("SaveGameExists");
+                self.ask(game, &text, 2, Ask::Overwrite { folder: si.folder, name });
+            }
+            None => {
+                let folder = crate::save::new_folder(&self.root_dir, &profile);
+                self.finish_save(folder, name);
+            }
+        }
+    }
+
+    /// Запись решена: окно закрывается, игра идёт (`UM_GAME_MENU_MODE_EXIT`).
+    fn finish_save(&mut self, folder: String, name: String) {
+        self.close_all();
+        self.acts.push(Act::Save { folder, name });
+        self.acts.push(Act::Resume);
+    }
+
+    /// `SaveWnd::OnDelete` / удаление в окне загрузки.
+    fn ls_delete(&mut self, game: &Game) {
+        let Some(top) = self.top() else { return };
+        let Some(si) = self.ls_list(top).and_then(|l| l.sel.and_then(|i| l.rows.get(i))).and_then(|r| r.info.clone()) else { return };
+        let text = self.ui.string("SaveGameDeleteWarning");
+        self.ask(game, &text, 2, Ask::DeleteSave(si));
+    }
+
+    /// `LoadWnd::OnLoad`.
+    fn ls_load(&mut self) {
+        let Some(si) = self.load_list.as_ref().and_then(|l| l.sel.and_then(|i| l.rows.get(i))).and_then(|r| r.info.clone()) else { return };
+        self.close_all();
+        self.acts.push(Act::Load(si.dir));
+    }
+
+    /// Мышь в списке сейвов: строка — выбрана, второй щелчок по ней вскоре — запись или загрузка. `true` —
+    /// попало в список.
+    fn ls_mouse(&mut self, game: &Game, x: f32, y: f32, action: &str, steps: f32) -> bool {
+        let Some(top) = self.top().filter(|t| matches!(t, Top::Save | Top::Load)) else { return false };
+        let clock = self.clock;
+        let Some(l) = self.ls_list(top) else { return false };
+        let r = self.ui.screen_rect(l.wnd);
+        if !inside(&r, x, y) {
+            return false;
+        }
+        let h = l.btn.h.max(1.0);
+        match action {
+            "down" => {
+                let i = ((y - r.y + l.scroll) / h).floor();
+                let hit = (i >= 0.0 && (i as usize) < l.rows.len()).then_some(i as usize);
+                let l = self.ls_list_mut(top).unwrap();
+                let double = hit.is_some() && l.last.1 == hit && clock - l.last.0 < 0.3;
+                l.last = (clock, hit);
+                if hit.is_some() {
+                    l.sel = hit;
+                }
+                self.ls_selection(top);
+                if double {
+                    if top == Top::Save { self.ls_save(game) } else { self.ls_load() }
+                }
+            }
+            "wheel" => {
+                let max = (l.rows.len() as f32 * h - r.h).max(0.0);
+                let l = self.ls_list_mut(top).unwrap();
+                l.scroll = (l.scroll - steps * h).clamp(0.0, max);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Строки списка сейвов (`SaveButton`): имя и дата по заготовкам, выбранная — цветом текста, прочие —
+    /// выключенным, под мышью — `m_selectColor`.
+    fn paint_saves(&self, l: &SaveList, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let clip = clipped.intersect(original);
+        for (i, row) in l.rows.iter().enumerate() {
+            let y = original.y + l.btn.y + i as f32 * l.btn.h - l.scroll;
+            let btn = Rect::new(original.x + l.btn.x, y, l.btn.w, l.btn.h);
+            if btn.y + btn.h < clip.y || btn.y > clip.y + clip.h {
+                continue;
+            }
+            let color = if l.sel == Some(i) {
+                l.colors.0
+            } else if inside(&btn, self.mouse.0, self.mouse.1) && inside(&clip, self.mouse.0, self.mouse.1) {
+                0x80FF_0000
+            } else {
+                l.colors.1
+            };
+            for (pat, text) in [(&l.name, &row.name), (&l.time, &row.when)] {
+                let mut w = pat.clone();
+                w.caption = text.clone();
+                w.text_color = color;
+                let at = Rect::new(btn.x + pat.bounds.x, btn.y + pat.bounds.y, pat.bounds.w, pat.bounds.h);
+                self.ui.draw_wnd_text(&w, &at, &clip.intersect(&at), out);
+            }
+        }
+    }
+
+    /// Снимок игры для нового сейва (`MakeCurGameScreenshot`): RGBA в память интерфейса.
+    pub fn set_screenshot(&mut self, rgba: Vec<u8>, w: u32, h: u32) {
+        let p = PathBuf::from(SCREENSHOT);
+        crate::render::ui::unregister_memory_texture(&p);
+        crate::render::ui::register_memory_texture(p, crate::formats::dds::Texture::from_rgba(w, h, rgba));
+        self.has_screenshot = true;
     }
 
     // ---------------------------------------------------------------- профили
@@ -1733,7 +2095,13 @@ impl Menu {
                 self.hide(Top::Game);
                 self.show(game, Top::Load);
             }
-            105 => self.ask(game, "Загрузка игры в движке exm пока не сделана.", MB_OK, Ask::Info),
+            // «Загрузить последнюю» (`LastLoad`): последний записанный сейв любого вида.
+            105 => {
+                if let Some(si) = self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p), "")) {
+                    self.close_all();
+                    self.acts.push(Act::Load(si.dir));
+                }
+            }
             106 if !death => {
                 let text = self.ui.string("ExitCurGame");
                 self.ask(game, &text, 2, Ask::QuitToMain);
@@ -1904,6 +2272,8 @@ impl Menu {
                 Some(Top::Difficulty) => self.close_difficulty(true),
                 Some(Top::Profiles) => self.chose_profile(game),
                 Some(Top::NewProfile) => self.create_profile(game),
+                Some(Top::Save) => self.ls_save(game),
+                Some(Top::Load) => self.ls_load(),
                 _ => {}
             },
             _ => {}
@@ -2033,6 +2403,11 @@ impl Menu {
             self.paint_widget(id, original, clipped, out);
             if Some(id) == credits {
                 self.credits_pointer(out);
+            }
+            for l in [self.save_list.as_ref(), self.load_list.as_ref()].into_iter().flatten() {
+                if l.wnd == id {
+                    self.paint_saves(l, original, clipped, out);
+                }
             }
         }, &|id: usize, _: &Rect, _: &Rect, out: &mut Vec<Sprite>| {
             if Some(id) == self.bind_list() {
@@ -2204,7 +2579,8 @@ mod tests {
         assert!(m.key(&game, KeyCode::Escape, true));
         assert!(!m.open());
         assert_eq!(m.take_acts(), vec![Act::Resume]);
-        // Меню гибели: без «Назад», `Esc` его не закрывает, загрузок нет (сохранений нет).
+        // Меню гибели: без «Назад», `Esc` его не закрывает, загрузок нет (у профиля нет сохранений).
+        m.profile = Some("exm_test_no_saves".into());
         m.open_game_menu(&game, "DeathMenu");
         let names: Vec<String> = m.widgets.iter().filter(|(&id, w)| w.id != 0 && m.ui.wnds[id].parent == Some(m.game_wnd)).map(|(_, w)| w.caption.clone()).collect();
         assert!(names.contains(&m.ui.string("Start Game From Begin")));

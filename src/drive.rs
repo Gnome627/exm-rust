@@ -2673,6 +2673,8 @@ impl Drive {
                 let placed = visited.as_ref().map(|v| v.placed.clone()).unwrap_or_default();
                 script.enter_map(w, visited, &map_dir);
                 script.shared.borrow_mut().world.created.extend(placed);
+                // Посещённая карта из сейва: ход и переменные её триггеров.
+                script.apply_saved_triggers();
                 Ok(script)
             }
             None => Script::new(&game.root, w, &map_dir),
@@ -2721,6 +2723,31 @@ impl Drive {
             }
             Err(e) => eprintln!("скрипты не загрузились: {e:#}"),
         }
+    }
+
+    /// Записать игру в папку сейва (`SavesManager::SaveGame`): реестр и скрипты (они знают всё, что
+    /// пишет сейв: бой каждый шаг отражает в реестре место, здоровье, части, патроны и бак машин), погода,
+    /// камера и снимок.
+    pub fn save_game(&self, dir: &std::path::Path, name: &str, camera: (Vec3, f32, f32), screenshot: Option<(&[u8], u32, u32)>) -> anyhow::Result<()> {
+        let script = self.script.as_ref().ok_or_else(|| anyhow::anyhow!("скрипты не загружены"))?;
+        let triggers = script.trigger_states();
+        let sh = script.shared.borrow();
+        let q = &script.quests;
+        let quests = q.quests.list.iter().enumerate().map(|(i, x)| (x.name.clone(), q.state(i as i32).unwrap_or_default())).collect();
+        let r = &sh.radar;
+        let snapshot = crate::save::Snapshot {
+            map: &sh.world.level_name,
+            world: &sh.world,
+            visited: script.visited_worlds(),
+            triggers,
+            quests,
+            journal: &sh.journal,
+            levels: &sh.levels,
+            radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
+            camera,
+            weather: self.weather.as_ref().map(|w| (w.kind().name.clone(), w.day_time)),
+        };
+        crate::save::write(&snapshot, dir, name, screenshot)
     }
 
     /// Выполнить строки Lua в скриптах карты (ключ `--lua`, для проверок).
@@ -4001,6 +4028,12 @@ impl Drive {
         let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
         let mut sh = script.shared.borrow_mut();
         let w = &mut sh.world;
+        // Части уже в реестре (сейв): машина боя пересоберётся по ним — с прочностью, патронами,
+        // здоровьем и баком из реестра.
+        if !w.parts_of(v).is_empty() {
+            w.parts_changed.insert(v);
+            return;
+        }
         if let Some(e) = w.get_mut(v) {
             e.prototype = self.player.prototype.clone();
         }

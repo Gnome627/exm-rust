@@ -1216,6 +1216,66 @@ impl Renderer {
         Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)
     }
 
+    /// Кадр с камеры без интерфейса, уменьшенный до `w`×`h` (`AddTextureFromBackBuffer` для снимка сейва):
+    /// RGBA строками сверху вниз.
+    pub fn capture(&mut self, camera: &Camera, w: u32, h: u32) -> Vec<u8> {
+        let (width, height) = self.size;
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let (sprites, film) = (std::mem::take(&mut self.ui.sprites), std::mem::replace(&mut self.film_on, false));
+        self.render(&target.create_view(&Default::default()), camera);
+        (self.ui.sprites, self.film_on) = (sprites, film);
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("capture"), size: (row * height) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let bgra = matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        // Уменьшение усреднением клеток.
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let (y0, y1) = (y * height / h, ((y + 1) * height / h).max(y * height / h + 1));
+            for x in 0..w {
+                let (x0, x1) = (x * width / w, ((x + 1) * width / w).max(x * width / w + 1));
+                let mut acc = [0u32; 3];
+                let mut n = 0u32;
+                for sy in (y0..y1.min(height)).step_by(((y1 - y0) / 4).max(1) as usize) {
+                    for sx in (x0..x1.min(width)).step_by(((x1 - x0) / 4).max(1) as usize) {
+                        let i = (sy * row + sx * 4) as usize;
+                        for c in 0..3 {
+                            acc[c] += data[i + c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+                let o = ((y * w + x) * 4) as usize;
+                let px = [acc[0] / n.max(1), acc[1] / n.max(1), acc[2] / n.max(1)];
+                let px = if bgra { [px[2], px[1], px[0]] } else { px };
+                out[o..o + 3].copy_from_slice(&[px[0] as u8, px[1] as u8, px[2] as u8]);
+                out[o + 3] = 255;
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        out
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 && (width, height) != self.size {
             self.size = (width, height);

@@ -284,6 +284,15 @@ impl Weather {
         Some(w)
     }
 
+    /// Погода из сейва (`LoadWeatherStateFromXMLNode`): по имени и время суток.
+    pub fn load_state(&mut self, name: &str, day_time: usize) {
+        if let Some(i) = self.kinds.iter().position(|k| k.name.eq_ignore_ascii_case(name)) {
+            self.set_active(i);
+        }
+        self.day_time = day_time.min(3);
+        self.stale = true;
+    }
+
     pub fn kind(&self) -> &Kind {
         &self.kinds[self.current]
     }

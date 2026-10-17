@@ -316,6 +316,46 @@ impl Relations {
         }
     }
 
+    /// `Relationship::SaveToXML` полного сейва (`_SaveFormat1`): точные числа верхнего треугольника, кроме
+    /// равных отношению по умолчанию.
+    pub fn save_xml(&self) -> xml::Element {
+        let mut r = xml::Element::new("relationship");
+        let name = ["enemy", "neutral", "ally", "own"].get(self.default as usize).copied().unwrap_or("enemy");
+        r.set("MinPlayerID", self.min).set("MaxPlayerID", self.max).set("DefaultTolerance", name).set("FormatType", 1);
+        // Пределы бывают «до бесконечности» (нет файла) — тогда только записанные пары.
+        let mut ids: Vec<i32> = self.table.keys().flat_map(|&(a, b)| [a, b]).collect();
+        ids.sort();
+        ids.dedup();
+        for (i, &a) in ids.iter().enumerate() {
+            let mut node = xml::Element::new("Belong");
+            node.set("id", a);
+            for &b in &ids[i + 1..] {
+                let v = self.value(a, b);
+                if (v - self.default as f32).abs() > 0.001 {
+                    node.add(xml::Element::new("Belong")).set("id", b).set("tolerance", format!("{v:.3}"));
+                }
+            }
+            if !node.children.is_empty() {
+                r.children.push(node);
+            }
+        }
+        r
+    }
+
+    /// `Relationship::LoadFromXML` сейва (`_LoadFormat1`): пары с точными числами поверх таблицы по
+    /// умолчанию.
+    pub fn load_format1(&mut self, e: &xml::Element) {
+        self.table.clear();
+        for a in e.children_named("Belong") {
+            let Some(ia) = a.attr("id").and_then(|v| v.trim().parse::<i32>().ok()) else { continue };
+            for b in a.children_named("Belong") {
+                if let (Some(ib), Some(t)) = (b.attr("id").and_then(|v| v.trim().parse::<i32>().ok()), b.attr_f32("tolerance")) {
+                    self.set(ia, ib, t);
+                }
+            }
+        }
+    }
+
     fn load(path: &Path) -> Self {
         let name = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
             "enemy" => Some(ENEMY),

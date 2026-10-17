@@ -206,7 +206,7 @@ pub struct Affixes {
 const DEFAULTED: &[u8] = &[DURABILITY, MAX_DURABILITY, PRICE, MAX_TORQUE, MAX_SPEED, FUEL_CONSUMPTION, CONTROL, HEALTH, MAX_HEALTH, DAMAGE, FIRING_RATE, FIRING_RANGE, ACCURACY, CHARGE_SIZE, RECHARGING_TIME, SHELLS_IN_POOL, FUEL, MAX_FUEL];
 
 /// Имя свойства по номеру (для `property_id` по классу).
-fn property_name(id: u8) -> &'static str {
+pub(crate) fn property_name(id: u8) -> &'static str {
     match id {
         DURABILITY => "Durability",
         MAX_DURABILITY => "MaxDurability",

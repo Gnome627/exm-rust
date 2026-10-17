@@ -111,6 +111,8 @@ pub enum Command {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct GameTime {
     pub ms: i64,
+    /// Время последней установки часов (`m_milliSeconds0`, `Seconds0` сейва): от него считает `Diff`.
+    pub ms0: i64,
 }
 
 impl GameTime {
@@ -124,6 +126,7 @@ impl GameTime {
     pub fn set(&mut self, hour: i32, minute: i32, day: i32, month: i32, year: i32) {
         let (mth, d, h, min) = (month.clamp(1, 12) as i64, day.clamp(1, 30) as i64, hour.clamp(0, 23) as i64, minute.clamp(0, 59) as i64);
         self.ms = 60_000 * (min + 60 * (h + 24 * (d + 31 * (mth + 12 * year as i64) - 32)));
+        self.ms0 = self.ms;
     }
 
     /// `asAIParam`: час, минута, день, месяц, год.
@@ -236,6 +239,12 @@ pub struct World {
     pub inactive: std::collections::HashSet<i32>,
     /// Разрушенные города (`IsRuined`).
     pub ruined: std::collections::HashSet<i32>,
+    /// Исходный узел объекта в сцене карты или сейва — без детей-объектов и хода (`Runtime`, `Parts`,
+    /// `Repository`, переменные): из него сейв пишет объект со всем, чего движок сам не моделирует.
+    pub src: HashMap<i32, xml::Element>,
+    /// Триггеры из сцены сейва по имени (`Trigger::LoadFromXML`): ход и переменные; их берут триггеры
+    /// карты, когда скрипты загружены.
+    pub saved_triggers: HashMap<String, crate::save::TriggerState>,
 }
 
 /// Что переезжает с игроком на другую карту (`PassageData::m_passingObjects` и то, что сервер при
@@ -316,7 +325,7 @@ impl World {
             })
             .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
-        let scene = xml::load(&map_dir.join("dynamicscene.xml")).ok();
+        let scene = crate::level::read_scene(&map_dir.join("dynamicscene.xml")).ok();
         w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
         w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
         w.pad_ids(first_id);
@@ -345,6 +354,12 @@ impl World {
     fn collect(&mut self, game: &Game, node: &xml::Element, parent: Option<i32>) {
         for obj in node.children_named("Object") {
             let prototype = obj.attr("Prototype").unwrap_or("").to_string();
+            // Триггер в сцене бывает только в сейве (`Trigger::SaveToXML`): сам триггер — из
+            // `triggers.xml` карты, из сейва — его ход и переменные.
+            if prototype.eq_ignore_ascii_case("trigger") {
+                self.saved_triggers.insert(obj.attr("Name").unwrap_or("").to_string(), crate::save::trigger_state(obj));
+                continue;
+            }
             let class = game.prototype_attr(&prototype, "Class").unwrap_or("").to_string();
             let pos = obj.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
             let rot = obj.attr_floats("Rot").filter(|v| v.len() >= 4).map_or(Quat::IDENTITY, |v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
@@ -398,6 +413,8 @@ impl World {
             if self.entities[id as usize].class == "Workshop" {
                 self.load_counters(game, obj, id);
             }
+            self.src.insert(id, crate::save::strip(obj));
+            self.load_saved(game, obj, id);
             if self.entities[id as usize].class == "Npc" {
                 let num = |a: &str| obj.attr(a).and_then(|v| v.trim().parse::<i64>().ok());
                 let npc = Npc {
@@ -411,6 +428,114 @@ impl World {
                 self.npcs.insert(id, npc);
             }
             self.collect(game, obj, Some(id));
+        }
+    }
+
+    /// То, что сейв пишет у объекта поверх сцены карты (`Obj::LoadFromXML` полного сейва): свойства,
+    /// отличные от прототипа, аффиксы, квестовые предметы игрока, части машины (`Parts`: гнездо, прототип,
+    /// прочность; у шасси — здоровье и бак, у орудия — патроны) и склад (`Repository`: предметы на своих
+    /// клетках).
+    fn load_saved(&mut self, game: &Game, obj: &xml::Element, id: i32) {
+        self.load_props(obj, id);
+        if let Some(q) = obj.child("QuestItems").and_then(|q| q.attr("PrototypeNames")) {
+            self.quest_items = q.split_whitespace().map(str::to_string).collect();
+        }
+        let vehicle = matches!(self.entities[id as usize].kind, Kind::Vehicle(_));
+        if let (true, Some(parts)) = (vehicle, obj.child("Parts")) {
+            let mut basket = None;
+            for p in &parts.children {
+                let present = p.attr("present").is_some_and(|v| matches!(v.trim(), "1" | "yes" | "true"));
+                let Some(proto) = p.attr("Prototype").filter(|_| present) else { continue };
+                let part = self.create(proto);
+                self.adopt(id, part);
+                self.entities[part as usize].slot = Some(p.name.clone());
+                self.entities[part as usize].belong = self.entities[id as usize].belong;
+                self.load_props(p, part);
+                self.src.insert(part, crate::save::strip(p));
+                if p.name.eq_ignore_ascii_case("BASKET") {
+                    basket = Some(proto.to_string());
+                }
+                let rt = p.child("Runtime");
+                let num = |k: &str| rt.and_then(|r| r.attr_f32(k)).or_else(|| p.attr_f32(k));
+                if self.entities[part as usize].class == "Chassis" {
+                    let max = p.attr_f32("MaxHealth").or_else(|| game.prototype_f32(proto, "MaxHealth")).unwrap_or(1.0);
+                    if let Some(h) = num("Health") {
+                        self.entities[id as usize].health = Some((h, max));
+                    }
+                    if let Some(f) = num("Fuel") {
+                        let max = p.attr_f32("MaxFuel").or_else(|| game.prototype_f32(proto, "MaxFuel")).unwrap_or(f);
+                        self.fuel.insert(id, (f, max));
+                    }
+                }
+                if let (Some(charge), Some(pool)) = (num("ShellsInCurrentCharge"), num("ShellsInPool")) {
+                    self.props.entry(part).or_default().shells = Some((pool as u32, charge as u32));
+                }
+            }
+            if basket.is_some() {
+                self.set_basket(id, basket.as_deref());
+            }
+        }
+        if let Some(repo) = obj.child("Repository") {
+            for it in repo.children_named("Item") {
+                let Some(proto) = it.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { continue };
+                let item = self.create(proto);
+                if !it.attr("Name").unwrap_or("").is_empty() {
+                    self.entities[item as usize].name = it.attr("Name").unwrap().to_string();
+                }
+                self.load_props(it, item);
+                self.src.insert(item, crate::save::strip(it));
+                let Some(ri) = self.repo_item(item) else { continue };
+                let at = (it.attr_f32("PosX").map_or(-1, |v| v as i32), it.attr_f32("PosY").map_or(-1, |v| v as i32));
+                let Some(r) = self.repos.get_mut(&id) else { continue };
+                let placed = (at.0 >= 0 && at.1 >= 0 && r.put_at(crate::repository::Item { origin: at, ..ri })) || r.put(ri, 0);
+                if placed {
+                    self.entities[item as usize].holder = Some(id);
+                    if self.entities[id as usize].kind == Kind::Chest {
+                        self.adopt(id, item);
+                    }
+                } else {
+                    self.remove(item);
+                }
+            }
+        }
+    }
+
+    /// Свойства объекта из его узла (имена свойств класса, `Durability` — прочность) и аффиксы
+    /// (`AffixesWasApplied`, `Prefix`, `Suffix`) — как записаны, без случайностей.
+    fn load_props(&mut self, obj: &xml::Element, id: i32) {
+        let class = self.entities[id as usize].class.clone();
+        let proto = self.entities[id as usize].prototype.clone();
+        let (mut cur, mut max) = (None, None);
+        for (k, v) in &obj.attrs {
+            let Some(pid) = crate::affix::property_id(&class, k) else { continue };
+            let Ok(v) = v.trim().parse::<f32>() else { continue };
+            match pid {
+                crate::affix::DURABILITY => cur = Some(v),
+                crate::affix::MAX_DURABILITY => max = Some(v),
+                // Здоровье и бак шасси — у машины (`load_saved`).
+                crate::affix::HEALTH | crate::affix::FUEL => {}
+                _ => {
+                    self.props.entry(id).or_default().values.insert(pid, v);
+                }
+            }
+        }
+        if cur.is_some() || max.is_some() {
+            let (c0, m0) = self.entities[id as usize].health.unwrap_or((0.0, 0.0));
+            let m = max.unwrap_or(m0);
+            self.entities[id as usize].health = Some((cur.unwrap_or(c0).min(m.max(0.0)), m));
+        }
+        if obj.attr("AffixesWasApplied").is_some_and(|v| v.trim() == "1") {
+            self.props.entry(id).or_default().applied = true;
+        }
+        for (tag, prefix) in [("Prefix", true), ("Suffix", false)] {
+            for a in obj.children_named(tag) {
+                let name = a.attr("name").unwrap_or("");
+                let resource = a.attr("targetResource").map(str::to_string).or_else(|| self.items.resource_of(&proto).map(str::to_string)).unwrap_or_default();
+                if let Some(aid) = self.affixes.find(&self.items.resources, name, &resource) {
+                    let p = self.props.entry(id).or_default();
+                    if prefix { p.prefixes.push(aid) } else { p.suffixes.push(aid) }
+                }
+            }
         }
     }
 

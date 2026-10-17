@@ -223,6 +223,17 @@ pub enum NavKind {
     UserLocation = 2,
 }
 
+impl NavKind {
+    /// `NavPointType2Str`.
+    pub fn name(self) -> &'static str {
+        match self {
+            NavKind::MainQuest => "MAIN_QUEST",
+            NavKind::UserQuest => "USER_QUEST",
+            NavKind::UserLocation => "USER_LOCATION",
+        }
+    }
+}
+
 /// Точка маршрута (`NavPoint`): метка квеста (статического или динамического — номер `DYNAMIC +
 /// объект`) или своя метка игрока в точке.
 #[derive(Clone, Debug)]
@@ -494,6 +505,67 @@ impl Journal {
                 && self.dynamic.get(&(quest - DYNAMIC)).is_some_and(|i| i.info.coordinate(ctx.level, ctx.level, ctx.world).is_some());
         }
         unify(ctx.quests, quest) == Some(Unify::NonComplete) && ctx.info(&self.infos, quest).is_some_and(|i| i.coordinate(ctx.level, ctx.level, ctx.world).is_some())
+    }
+
+    /// Журнал из сейва (`GUI`): точки маршрута (`NavPointManager`), изменённые цели квестов
+    /// (`QuestInfoManager`), история, книги, энциклопедия.
+    pub fn load_save(&mut self, gui: &xml::Element) {
+        if let Some(np) = gui.child("NavPointManager") {
+            self.points.clear();
+            for p in np.children_named("NavPoint") {
+                let kind = match p.attr("NavPointType").unwrap_or("") {
+                    "MAIN_QUEST" => NavKind::MainQuest,
+                    "USER_QUEST" => NavKind::UserQuest,
+                    _ => NavKind::UserLocation,
+                };
+                let obj = p.attr("ObjectId").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(-1);
+                let point = p.attr_floats("Coordinate").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+                let id = self.next_point;
+                self.next_point += 1;
+                let quest = (kind != NavKind::UserLocation && obj >= 0).then_some(obj);
+                self.points.insert(id, NavPoint { id, kind, quest, level: p.attr("LevelName").unwrap_or("").to_string(), point });
+            }
+        }
+        if let Some(qi) = gui.child("QuestInfoManager") {
+            for q in qi.children_named("QuestInfo") {
+                let Some(info) = q.attr("questName").and_then(|n| self.infos.map.get_mut(n)) else { continue };
+                for m in q.children_named("Map") {
+                    let level = m.attr("name").unwrap_or("").to_string();
+                    let target = if let Some(o) = m.attr("targetObjName").filter(|o| !o.is_empty()) {
+                        Target::Object(o.to_string())
+                    } else if let Some(v) = m.attr_floats("coordinate").filter(|v| v.len() >= 3) {
+                        Target::Point(Vec3::new(v[0], v[1], v[2]))
+                    } else {
+                        Target::None
+                    };
+                    match info.levels.iter_mut().find(|l| l.level == level) {
+                        Some(l) => {
+                            l.target = target;
+                            l.cached.set(None);
+                        }
+                        None => info.levels.push(LevelTarget { level, target, cached: Cell::new(None) }),
+                    }
+                }
+                info.modified = true;
+            }
+        }
+        if let Some(rs) = gui.child("History").and_then(|h| h.child("Records")) {
+            self.history = rs
+                .children_named("Record")
+                .map(|r| {
+                    let ms = r.child("Time").and_then(|t| t.attr("Seconds")).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+                    (r.attr("TextId").unwrap_or("").to_string(), crate::world::GameTime { ms, ms0: ms }.list().to_vec())
+                })
+                .collect();
+        }
+        if let Some(bs) = gui.child("BooksWnd").and_then(|b| b.child("Books")) {
+            self.books = bs.children_named("Book").map(|b| (b.attr("NameId").unwrap_or("").to_string(), b.attr("TextId").unwrap_or("").to_string())).collect();
+        }
+        if let Some(enc) = gui.child("Encyclopaedia") {
+            self.encyclopaedia = enc.child("Prototypes").into_iter().flat_map(|p| p.children_named("Theme")).flat_map(|t| t.attr("PrototypeNames").unwrap_or("").split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect();
+            self.clans = enc.child("Clans").and_then(|c| c.attr("Belongs")).unwrap_or("").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        }
+        self.version += 1;
     }
 
     /// `HistoryWnd::AddRecord`.

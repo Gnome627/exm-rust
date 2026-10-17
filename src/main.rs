@@ -31,6 +31,7 @@ mod generator;
 mod wanderers;
 mod weather;
 mod zones;
+mod save;
 mod script;
 mod settings;
 mod shop;
@@ -85,6 +86,8 @@ exm [карта] [параметры]
   --steer <-1..1>       руль для --drive (по умолчанию 0)
   --lua 'код'           выполнить строку Lua после загрузки скриптов, можно несколько раз
   --lua-at сек 'код'    выполнить строку Lua на этой секунде --drive (телепорт, проверки)
+  --save-to сек папка   записать сейв в папку на этой секунде прогона
+  --load папка          начать с сейва (формат оригинала: папка с maps/currentmap.xml)
   --skip-intro          катсцены первой секунды карты (вступление r1m1) кончаются сразу; с --car машина
                         через секунду встаёт в точку снова (конец вступления ставит её на старт)
 
@@ -133,10 +136,14 @@ struct Args {
     lua_at: Vec<(f32, String)>,
     /// Катсцены первой секунды карты кончаются сразу (`--skip-intro`).
     skip_intro: bool,
+    /// Записать сейв в папку на такой секунде (`--save-to сек папка`).
+    save_to: Vec<(f32, PathBuf)>,
+    /// Загрузить сейв из папки при старте (`--load папка`).
+    load: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -150,6 +157,11 @@ fn parse_args() -> Result<Args> {
             "--info" => args.info = true,
             "--scripts" => args.scripts = true,
             "--skip-intro" => args.skip_intro = true,
+            "--save-to" => {
+                let at = value("--save-to")?.parse().context("--save-to ждёт секунды и папку")?;
+                args.save_to.push((at, value("--save-to")?.into()));
+            }
+            "--load" => args.load = Some(value("--load")?.into()),
             "--lua" => args.lua.push(value("--lua")?),
             "--lua-at" => {
                 let at = value("--lua-at")?.parse().context("--lua-at ждёт секунды и код")?;
@@ -369,6 +381,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 }
                 let mut death_shown = false;
                 let mut quit = false;
+                if let Some(dir) = &args.load {
+                    (level, drive) = load_game(game, &mut renderer, dir, args.fog)?;
+                    hud = ui::hud::Hud::new(game, &level.name);
+                    menu.start_game();
+                }
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
@@ -426,7 +443,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         drive.orbit_yaw = yaw;
                         drive.orbit_pitch = pitch;
                     }
-                    drive.chase(physics::STEP, &level);
+                    let (cp, ct) = drive.chase(physics::STEP, &level);
+                    // Камера снимков сейва — за машиной.
+                    if args.cam.is_none() {
+                        camera.pos = cp;
+                        camera.look_at(ct);
+                    }
                     drive.firing = args.fire && now >= args.fire_from;
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
@@ -436,7 +458,19 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                             menu.key(game, if imp == "KEY_ENTER" { KeyCode::Enter } else { KeyCode::Escape }, true);
                             continue;
                         }
+                        if imp == "IM_QUICK_SAVE" || imp == "IM_QUICK_LOAD" {
+                            let profile = menu.profile.clone();
+                            let root = game.root.clone();
+                            if imp == "IM_QUICK_SAVE" {
+                                slot_save(game, &root, profile.as_deref(), &drive, &mut renderer, &camera, None);
+                            } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p), "quick_")) {
+                                (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
+                                hud = ui::hud::Hud::new(game, &level.name);
+                            }
+                            continue;
+                        }
                         if !hud.msgbox_open() && esc && menu.in_game && !hud.inventory_open() && !drive.cinematic_mode() {
+                            prepare_menu_save(game, &mut menu, &drive, &mut renderer, &camera);
                             menu.open_game_menu(game, "main");
                             println!("t={now:.1} с: меню игры");
                             continue;
@@ -483,6 +517,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                             hud.inventory_mouse(&drive, game, *x, *y, action, -1.0);
                         }
                     }
+                    for (_, dir) in args.save_to.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
+                        let (pos, target) = drive.chase(0.0, &level);
+                        let d = target - pos;
+                        let cam = (pos, d.x.atan2(d.z), (d.y / d.length().max(1e-3)).asin());
+                        match drive.save_game(dir, "Проверка", cam, None) {
+                            Ok(()) => println!("t={now:.1} с: сейв записан в {}", dir.display()),
+                            Err(e) => println!("t={now:.1} с: сейв не записан: {e:#}"),
+                        }
+                    }
                     // Просьбы меню: новая игра, выход, настройки.
                     menu.frame(game, physics::STEP);
                     for act in menu.take_acts() {
@@ -503,12 +546,30 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                             }
                             ui::menu::Act::Quit => quit = true,
                             ui::menu::Act::Settings => game.difficulty.set(menu.settings.difficulty),
+                            ui::menu::Act::Save { folder, name } => {
+                                let root = game.root.clone();
+                                if let Err(e) = save_now(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, &folder, &name) {
+                                    println!("t={now:.1} с: сейв не записан: {e:#}");
+                                }
+                            }
+                            ui::menu::Act::Load(dir) => {
+                                (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
+                                hud = ui::hud::Hud::new(game, &level.name);
+                                death_shown = false;
+                                menu.start_game();
+                            }
                             _ => {}
                         }
                     }
                     if quit {
                         println!("t={now:.1} с: выход из игры");
                         break;
+                    }
+                    // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
+                    let auto = drive.script.as_ref().and_then(|sc| sc.shared.borrow_mut().autosave.take());
+                    if let Some(name) = auto {
+                        let root = game.root.clone();
+                        slot_save(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, Some(&name));
                     }
                     // Гибель игрока — меню гибели (`ShowDeathMenu`), когда катсцена кончилась.
                     if drive.game_over && !death_shown && !drive.cinematic_mode() && !menu.open() {
@@ -708,6 +769,8 @@ struct State {
     loading: Option<drive::Carry>,
     /// Меню велело загрузить карту заново (новая игра, главное меню): следующий кадр — заставка и карта.
     restart: Option<String>,
+    /// Меню или быстрая загрузка велели загрузить сейв: следующий кадр — заставка и игра из сейва.
+    load_save: Option<std::path::PathBuf>,
 }
 
 struct App {
@@ -802,13 +865,26 @@ impl App {
         }
         let free = drive.is_none() || self.args.cam.is_some();
         let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
-        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, loading: None, restart: None })
+        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, loading: None, restart: None, load_save: None })
     }
 
     /// Нажатый импульс интерфейса. `IM_UI_INVENTORY` у ящиков сначала поднимает груз в кузов
     /// (`MotherPanel::PickUpItemsFromGround`); `IM_UI_PICKUP_ALL` работает только в открытом окне
     /// снаряжения (`OnPickUpAll`), в езде — ничего.
     fn impulse(&mut self, name: &str) {
+        // Быстрое сохранение и загрузка (`IM_QUICK_SAVE`, `IM_QUICK_LOAD`).
+        if name == "IM_QUICK_SAVE" || name == "IM_QUICK_LOAD" {
+            let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+            let Some(st) = self.state.as_mut() else { return };
+            if name == "IM_QUICK_SAVE" {
+                if let Some(d) = st.drive.as_ref() {
+                    slot_save(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, None);
+                }
+            } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p), "quick_")) {
+                st.load_save = Some(si.dir);
+            }
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         let (Some(drive), Some(hud)) = (state.drive.as_mut(), state.hud.as_mut()) else { return };
         if state.free {
@@ -879,6 +955,15 @@ impl App {
         let Some(menu) = self.menu.as_mut() else { return };
         menu.frame(&self.game, self.frame_dt);
         let acts = menu.take_acts();
+        // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
+        let profile = menu.profile.clone();
+        if let Some(st) = self.state.as_mut() {
+            let auto = st.drive.as_ref().and_then(|d| d.script.as_ref()).and_then(|sc| sc.shared.borrow_mut().autosave.take());
+            if let (Some(name), Some(d)) = (auto, st.drive.as_ref()) {
+                slot_save(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, Some(&name));
+            }
+        }
+        let Some(menu) = self.menu.as_mut() else { return };
         // Гибель игрока — меню гибели, когда катсцена кончилась (`OnGameModeChanged`).
         let dead = self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.game_over && !d.cinematic_mode());
         if dead && !self.death_shown && menu.in_game && !menu.open() {
@@ -921,6 +1006,24 @@ impl App {
                     }
                 }
                 ui::menu::Act::Bindings => self.bindings = input::Bindings::load(&self.game),
+                ui::menu::Act::Save { folder, name } => {
+                    let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+                    if let Some(st) = self.state.as_mut() {
+                        if let Some(d) = st.drive.as_ref() {
+                            if let Err(e) = save_now(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, &folder, &name) {
+                                eprintln!("сейв не записан: {e:#}");
+                            }
+                        }
+                    }
+                }
+                ui::menu::Act::Load(dir) => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.start_game();
+                    }
+                    if let Some(s) = self.state.as_mut() {
+                        s.load_save = Some(dir);
+                    }
+                }
                 // Игра дальше — мышь снова у камеры, как после модального окна.
                 ui::menu::Act::Resume => {
                     self.keys.clear();
@@ -1166,7 +1269,10 @@ impl App {
                     } else if code == KeyCode::Escape {
                         // `Esc` в езде — меню игры (`IM_MODE_GAME_MENU` → `UM_SHOWGAMEMENU`): игра стоит, мышь — меню.
                         if event.state == ElementState::Pressed && !event.repeat {
-                            if let Some(menu) = self.menu.as_mut() {
+                            if let (Some(menu), Some(st)) = (self.menu.as_mut(), self.state.as_mut()) {
+                                if let Some(d) = st.drive.as_ref() {
+                                    prepare_menu_save(&self.game, menu, d, &mut st.renderer, &st.camera);
+                                }
                                 menu.open_game_menu(&self.game, "main");
                             }
                             self.keys.clear();
@@ -1266,6 +1372,36 @@ impl App {
                 }
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
+                // Загрузка сейва (`LoadSavedGame`): кадр заставки карты сейва, игра из сейва.
+                if let Some(dir) = state.load_save.take() {
+                    if let (Ok(frame), Ok(l)) = (state.surface.get_current_texture(), save::read(&dir)) {
+                        if let Some(splash) = ui::splash::Splash::new(&self.game, &l.map) {
+                            let view = frame.texture.create_view(&Default::default());
+                            state.renderer.ui.sprites = splash.sprites();
+                            state.renderer.render(&view, &state.camera);
+                        }
+                        frame.present();
+                    }
+                    match load_game(&self.game, &mut state.renderer, &dir, self.args.fog) {
+                        Ok((level, drive)) => {
+                            self.level = level;
+                            state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
+                            if let Some(sc) = drive.script.as_ref() {
+                                let name = save::read(&dir).ok().map(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
+                                let shown = save::list(&self.game, &self.game.root, self.menu.as_ref().and_then(|m| m.profile.as_deref()).unwrap_or("default")).into_iter().find(|s| s.dir == dir).map_or(name, |s| s.name);
+                                sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasLoaded".into(), params: vec![script::MsgParam::Str(shown)] });
+                            }
+                            state.drive = Some(drive);
+                            state.free = false;
+                            self.death_shown = false;
+                        }
+                        Err(e) => eprintln!("загрузка сейва: {e:#}"),
+                    }
+                    self.keys.clear();
+                    self.last = Instant::now();
+                    state.window.request_redraw();
+                    return;
+                }
                 // Новая игра или главное меню (`/map`): кадр заставки, карта, скрипты заново.
                 if let Some(name) = state.restart.take() {
                     if let Ok(frame) = state.surface.get_current_texture() {
@@ -1427,6 +1563,101 @@ fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)
     Ok((level, drive))
 }
 
+/// Загрузить игру из сейва (`LoadSavedGame`): карта сейва со сценой из `currentmap.xml` вместо своей
+/// (`LoadMap` со сценой), машина игрока — с частями из сейва, скрипты новые, поверх — квесты, интерфейс,
+/// время, отношения, ход триггеров и погода сейва.
+fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (f32, f32)) -> Result<(Level, Drive)> {
+    let started = Instant::now();
+    let saved = save::read(dir).with_context(|| format!("сейв {}", dir.display()))?;
+    let map_dir = game.root.join("data/maps").join(&saved.map);
+    // Части машины игрока — по сейву (`Vehicle::LoadFromXML`).
+    let mut outfit = drive::Outfit::default();
+    let player = saved.scene.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")));
+    if let Some(parts) = player.and_then(|p| p.children_named("Object").find(|c| c.attr("Pos").is_some())).and_then(|car| car.child("Parts")) {
+        for p in &parts.children {
+            if let (Some(proto), true) = (p.attr("Prototype"), p.attr("present").is_some_and(|v| matches!(v.trim(), "1" | "yes" | "true"))) {
+                outfit.parts.push((p.name.clone(), proto.to_string()));
+            }
+        }
+    }
+    level::set_scene(&map_dir, Some(saved.scene.clone()));
+    let built = (|| -> Result<(Level, Drive)> {
+        let level = Level::load(game, &saved.map).with_context(|| format!("карта {}", saved.map))?;
+        *renderer = renderer.for_level(game, &level, fog)?;
+        let mut drive = Drive::new(game, &level, renderer, None, &outfit).ok_or_else(|| anyhow::anyhow!("в сейве нет машины игрока"))?;
+        drive.start_scripts(game, &level);
+        Ok((level, drive))
+    })();
+    level::set_scene(&map_dir, None);
+    let (level, mut drive) = built?;
+    if let Some(sc) = drive.script.as_mut() {
+        sc.apply_save(&saved);
+    }
+    if let (Some(w), Some((name, dt))) = (drive.weather.as_mut(), &saved.weather) {
+        w.load_state(name, *dt);
+    }
+    drive.sync(game, &level, renderer);
+    println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);
+    Ok((level, drive))
+}
+
+/// Размер снимка сейва (`cp_saveScreenshotWidth`, `cp_saveScreenshotHeight`; по умолчанию 256×128).
+fn screenshot_size(game: &Game) -> (u32, u32) {
+    (game.config_f32("cp_saveScreenshotWidth", 256.0).max(1.0) as u32, game.config_f32("cp_saveScreenshotHeight", 128.0).max(1.0) as u32)
+}
+
+/// Игра перед меню (`MakeCurGameScreenshot` в `OnChangeMode`): снимок кадра и что подставить в новый сейв —
+/// полное имя карты и игровое время.
+fn prepare_menu_save(game: &Game, menu: &mut ui::menu::Menu, drive: &Drive, renderer: &mut Renderer, camera: &Camera) {
+    let (w, h) = screenshot_size(game);
+    let rgba = renderer.capture(camera, w, h);
+    menu.set_screenshot(rgba, w, h);
+    if let Some(sc) = drive.script.as_ref() {
+        let sh = sc.shared.borrow();
+        let level = sh.world.level_name.clone();
+        let full = sh.levels.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&level)).map_or(level.clone(), |l| l.full_name.clone());
+        menu.place = (full, sh.world.time.ms);
+    }
+}
+
+/// Записать игру в свою папку сейва профиля (`SavesManager::SaveGame`) со снимком кадра и сказать игроку
+/// (`GameWasSaved`).
+fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, folder: &str, name: &str) -> Result<std::path::PathBuf> {
+    let profile = profile.unwrap_or("default");
+    let dir = save::own_dir(root, profile).join(folder);
+    let (w, h) = screenshot_size(game);
+    let rgba = renderer.capture(camera, w, h);
+    let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
+    drive.save_game(&dir, name, cam, Some((&rgba, w, h)))?;
+    if let Some(sc) = drive.script.as_ref() {
+        sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasSaved".into(), params: vec![script::MsgParam::Str(name.to_string())] });
+    }
+    println!("игра сохранена: «{name}» в {}", dir.display());
+    Ok(dir)
+}
+
+/// Быстрое сохранение (`QuickSave`) и автосохранение (`AutoSave`): слот папки и имя по оригиналу.
+fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, auto: Option<&str>) {
+    let p = profile.unwrap_or("default");
+    let (prefix, max, kind) = if auto.is_some() { ("auto_", 1, "AutoSave") } else { ("quick_", 5, "QuickSave") };
+    let folder = save::slot_folder(root, p, prefix, max);
+    let level = drive.script.as_ref().map(|sc| {
+        let sh = sc.shared.borrow();
+        let l = sh.world.level_name.clone();
+        sh.levels.levels.iter().find(|x| x.name.eq_ignore_ascii_case(&l)).map_or(l.clone(), |x| x.full_name.clone())
+    });
+    let ui_word = ui::Ui::new(game, "mainmenu", 1.0, 1.0).string(kind);
+    let base = match auto {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => level.unwrap_or_default(),
+    };
+    // `GetQuickSaveName`: номер слота + 1; у автосохранения слот один — без номера.
+    let name = if auto.is_some() { format!("{base} {ui_word} ") } else { format!("{base} {ui_word} {}", save::slot_number(&folder, prefix) + 1) };
+    if let Err(e) = save_now(game, root, profile, drive, renderer, camera, &folder, &name) {
+        eprintln!("сейв не записан: {e:#}");
+    }
+}
+
 /// Числа выбранного уровня сложности — в итог прогона.
 fn print_difficulty(game: &Game) {
     let d = &game.difficulty;
@@ -1468,7 +1699,19 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if let Some(s) = ui::splash::image(game, &name) {
         println!("заставка: {s}");
     }
-    let mut level = Level::load(game, &name).with_context(|| format!("карта {name}"))?;
+    // Карта, посещённая в загруженном сейве: её сцена — из сейва (`LoadVisitedMap`).
+    let map_dir = game.root.join("data/maps").join(&name);
+    let mut carry = carry;
+    let saved_scene = carry.script.take_saved_map(&name);
+    let revisit = saved_scene.is_some();
+    if let Some(scene) = saved_scene {
+        level::set_scene(&map_dir, Some(scene));
+    }
+    let loaded = Level::load(game, &name).with_context(|| format!("карта {name}"));
+    if revisit && loaded.is_err() {
+        level::set_scene(&map_dir, None);
+    }
+    let mut level = loaded?;
     // В сцене карты нет игрока (`r3m1`): его заводит сцена (`CreateNewObject("player")`), а машина —
     // та, что приехала.
     if level.player.is_none() {
@@ -1480,6 +1723,9 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     *renderer = renderer.for_level(game, &level, fog)?;
     let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
     drive.start_scripts_with(game, &level, Some(carry));
+    if revisit {
+        level::set_scene(&map_dir, None);
+    }
     // Машина игрока — сразу та, что приехала (до первого шага: по ней считаются сила для поручений
     // городов и вид машины в интерфейсе).
     drive.sync(game, &level, renderer);

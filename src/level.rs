@@ -174,6 +174,40 @@ pub struct PlayerStart {
     pub name: String,
 }
 
+thread_local! {
+    /// Сцены, подменяющие `dynamicscene.xml` карт (загрузка сейва: `LoadMap` со сценой из
+    /// `currentmap.xml`), по папке карты.
+    static SCENES: std::cell::RefCell<HashMap<PathBuf, xml::Element>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Ключ сцены — имя папки карты (её читают и по `PATH` из `.ssl`, и как `data/maps/<карта>`).
+fn scene_key(path: &std::path::Path) -> PathBuf {
+    PathBuf::from(path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default())
+}
+
+/// Подменить сцену карты `map_dir` (папка с `dynamicscene.xml`); `None` — вернуть сцену карты.
+pub fn set_scene(map_dir: &std::path::Path, scene: Option<xml::Element>) {
+    SCENES.with(|s| match scene {
+        Some(e) => {
+            s.borrow_mut().insert(scene_key(map_dir), e);
+        }
+        None => {
+            s.borrow_mut().remove(&scene_key(map_dir));
+        }
+    });
+}
+
+/// Сцена карты (`dynamicscene.xml` или подменённая сейвом): её читают уровень, реестр, города,
+/// странники и зоны.
+pub fn read_scene(file: &std::path::Path) -> Result<xml::Element> {
+    if let Some(dir) = file.parent() {
+        if let Some(e) = SCENES.with(|s| s.borrow().get(&scene_key(dir)).cloned()) {
+            return Ok(e);
+        }
+    }
+    xml::load(file)
+}
+
 impl Level {
     pub fn load(game: &Game, name: &str) -> Result<Self> {
         let ssl = game.root.join("data/maps").join(format!("{name}.ssl"));
@@ -230,7 +264,7 @@ impl Level {
         let mut player = None;
         let mut vehicles = Vec::new();
         let mut targets = Vec::new();
-        match xml::load(&file("SERVERDYN", "dynamicscene.xml")) {
+        match read_scene(&file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
                 collect_scene(&scene, game, &terrain, &mut placements, &mut targets);
                 collect_wires(&scene, game, &mut placements);

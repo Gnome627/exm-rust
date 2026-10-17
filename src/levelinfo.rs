@@ -335,6 +335,63 @@ impl LevelInfos {
         self.vis.get_mut(level)
     }
 
+    /// `LevelInfoManager::LoadFromXml` сейва: известные и посещённые карты, видимость (открытые клетки
+    /// рисуются заново), объекты карт с запомненными ценами.
+    pub fn load_save(&mut self, node: &crate::formats::xml::Element) {
+        let words = |a: &str| node.attr(a).unwrap_or("").split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        self.known = words("KnownLevels").into_iter().collect();
+        self.visited = words("VisitedLevels").into_iter().collect();
+        if let Some(vm) = node.child("VisibilityMaps") {
+            for l in vm.children_named("Level") {
+                let level = l.attr("LevelName").unwrap_or("").to_string();
+                let Some(v) = self.vis_map(&level) else { continue };
+                let grid: Vec<&str> = l.attr("Grid").unwrap_or("").split_whitespace().collect();
+                for (i, g) in grid.iter().enumerate() {
+                    if *g != "0" {
+                        v.mark(i);
+                    }
+                }
+            }
+        }
+        if let Some(lo) = node.child("LevelObjects") {
+            for l in lo.children_named("Level") {
+                let level = l.attr("LevelName").unwrap_or("").to_string();
+                let objects = self.objects.entry(level.clone()).or_default();
+                for o in l.child("Objects").into_iter().flat_map(|os| os.children_named("Object")) {
+                    let name = o.attr("Name").unwrap_or("").to_string();
+                    let pos = o.attr_floats("Position").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+                    let flag = |a: &str| o.attr(a).is_some_and(|v| matches!(v.trim(), "1" | "true"));
+                    let mut prices = BTreeMap::new();
+                    for p in o.child("SavePrices").into_iter().flat_map(|sp| sp.children_named("Price")) {
+                        let (Some(pid), Some(v)) = (p.attr("PrototypeId").and_then(|v| v.trim().parse::<usize>().ok()), p.attr_floats("Value")) else { continue };
+                        prices.insert(pid, (String::new(), v.first().copied().unwrap_or(0.0) as i32, v.get(1).copied().unwrap_or(0.0) as i32));
+                    }
+                    let passage = o.attr("PassageAddress").unwrap_or("").to_string();
+                    let class = if o.attr("IsRuined").is_some() { "Town" } else if o.attr("PassageAddress").is_some() { "Location" } else { "" };
+                    objects.insert(
+                        name.clone(),
+                        ObjectInfo {
+                            name,
+                            full_name: o.attr("FullName").unwrap_or("").to_string(),
+                            prototype: o.attr("PrototypeName").unwrap_or("").to_string(),
+                            class: class.to_string(),
+                            level: o.attr("LevelName").unwrap_or(&level).to_string(),
+                            pos,
+                            belong: o.attr("Belong").and_then(|v| v.trim().parse().ok()).unwrap_or(-1),
+                            ruined: flag("IsRuined"),
+                            passage,
+                            active: o.attr("IsActive").is_none_or(|v| matches!(v.trim(), "1" | "true")),
+                            id: None,
+                            prices,
+                            prices_persistent: flag("IsPricesPersistant"),
+                        },
+                    );
+                }
+            }
+        }
+        self.version += 1;
+    }
+
     /// `AddVisibilityCircleForLevel`.
     pub fn add_circle(&mut self, level: &str, origin: Vec3, radius: f32) -> bool {
         if self.size(level) == 0.0 {
