@@ -93,6 +93,9 @@ pub struct Placement {
     pub object: String,
     /// Ломаемый объект уже сорван (`State="1"` сейва, `BreakableObject::ENABLED`): с места — сразу.
     pub loose: bool,
+    /// Прототип и группировка объекта (детям заготовок по ним заводятся объекты реестра).
+    pub prototype: String,
+    pub belong: i32,
 }
 
 /// Цель со здоровьем, собранная из нескольких расстановок: турель (дот и орудие).
@@ -184,6 +187,10 @@ pub struct PlayerStart {
     /// Остов из сейва (`Vehicle::LoadRuntimeValues`): сколько прошло с гибели, вид смертельного урона,
     /// сколько частей уже слетело.
     pub wreck: Option<(f32, usize, usize)>,
+    /// Гнёзда, чьих частей уже нет (`present="0"` сейва: слетели с остова).
+    pub absent: Vec<String>,
+    /// Колёса, которых уже нет (`<Wheels><WheelInfo Id present="0">` в `Runtime`).
+    pub absent_wheels: Vec<usize>,
     /// Номер объекта из сейва (`ObjectId`): по нему, а не по имени, машина связывается с реестром —
     /// у странников имена одинаковые (`Wanderer`).
     pub id: Option<i32>,
@@ -475,7 +482,7 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
         if let Some(id) = node.attr("id") {
             let scale = node.attr_floats("scale").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ONE);
             if game.model_file(id).is_some() {
-                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner: None, wreck: None, object: String::new(), loose: false });
+                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner: None, wreck: None, object: String::new(), loose: false, prototype: String::new(), belong: -1 });
             }
         }
     }
@@ -494,6 +501,8 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         parts: Vec::new(),
         health: None,
         wreck: None,
+        absent: Vec::new(),
+        absent_wheels: Vec::new(),
         id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
         name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
@@ -517,6 +526,11 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                 parts: scene_parts(obj).0,
                 health: scene_parts(obj).1,
                 wreck: wreck_of(obj),
+                absent_wheels: obj
+                    .child("Runtime")
+                    .and_then(|r| r.child("Wheels"))
+                    .map_or(Vec::new(), |w| w.children_named("WheelInfo").filter(|i| i.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).filter_map(|i| i.attr("Id")?.trim().parse().ok()).collect()),
+                absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
                 id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
                 name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
@@ -559,7 +573,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
     }
     if let Some(model) = game.prototype_model(proto) {
         if game.model_file(model).is_some() {
-            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, wreck: wreck("DestroyedModel"), object: name.to_string(), loose: false });
+            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, wreck: wreck("DestroyedModel"), object: name.to_string(), loose: false, prototype: proto.to_string(), belong });
         }
         return;
     }
@@ -586,7 +600,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
                 let owner = Some(targets.len() - 1);
                 for part in spec.parts {
                     let (scale, rot, pos) = (base * part.local).to_scale_rotation_translation();
-                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, wreck: None, object: String::new(), loose: false });
+                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, wreck: None, object: String::new(), loose: false, prototype: String::new(), belong: -1 });
                 }
             }
             Err(e) => eprintln!("объект {proto}: {e:#}"),
@@ -624,11 +638,18 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
             .filter(|c| c.attr("Pos").is_some())
             .filter_map(|c| c.attr("Prototype").and_then(|p| game.prototype_attr(p, "Class")))
             .collect();
+        // Заготовка из сейва (`ObjectId`): её стены и турели — объекты, записанные в сейв сами (или
+        // убранные — тогда их нет); заводятся заново только безымянные части без объекта (модели).
+        let from_save = obj.attr("ObjectId").is_some() && !name.is_empty();
         for (n, info) in infos.children_named("ObjInfo").enumerate() {
             let Some(child) = info.attr("Prototype") else { continue };
             let child_name = format!("{name}_Child{}", n + 1);
             let class = game.prototype_attr(child, "Class").unwrap_or("");
             if saved.contains(&class) {
+                continue;
+            }
+            let object = class == "BreakableObject" || game.prototype_chain(child).iter().any(|p| p.child("MainPartDescription").is_some());
+            if from_save && object && info.attr("ModelName").is_none_or(|m| m.is_empty()) {
                 continue;
             }
             let rel = info.attr_floats("RelPos").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ZERO);
@@ -648,6 +669,8 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
                     wreck: None,
                     object: String::new(),
                     loose: false,
+                    prototype: String::new(),
+                    belong: -1,
                 }),
                 None => {
                     // Стены и турели баррикад стоят на земле, каждая на своей высоте.
@@ -704,6 +727,8 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
             wreck: None,
             object: String::new(),
             loose: false,
+            prototype: String::new(),
+            belong: -1,
         });
     }
 }

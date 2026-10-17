@@ -579,10 +579,23 @@ impl Unit {
     /// разлетаются, остова нет. От энергии: подбрасывает и сгорает целиком, потом от остова
     /// отгорают части (`dead_step`). От воды — просто остов.
     /// Остов из сейва: машина уже мертва (без вспышки, обломков и подброса), часы гибели идут дальше.
-    fn wreck_loaded(&mut self, physics: &mut physics::Physics, since: f32, damage: usize, blown: usize) {
+    fn wreck_loaded(&mut self, physics: &mut physics::Physics, since: f32, damage: usize, blown: usize, absent: &[String], absent_wheels: &[usize]) {
         (self.dead, self.reskin, self.health) = (true, true, 0.0);
         (self.last_damage, self.since_death, self.blown) = (damage.min(WATER), since, blown);
         physics.kill_car(&mut self.car, 0.0);
+        // Слетевшие с остова части (`present="0"`): их нет — без обломков.
+        let chassis = physics.car_transform(&self.car);
+        let mut seed = 0;
+        for slot in absent {
+            if let Some(i) = (1..self.parts.len()).find(|&i| self.parts[i].attached() && self.parts[i].slot.eq_ignore_ascii_case(slot)) {
+                self.shed(physics, i, None, chassis, &mut seed);
+            }
+        }
+        for &w in absent_wheels {
+            if self.wheels.get(w).is_some_and(|p| p.attached()) {
+                self.shed_wheel(physics, w, None, chassis, &mut seed);
+            }
+        }
     }
 
     fn die(&mut self, game: &Game, physics: &mut physics::Physics, seed: &mut u32) {
@@ -1285,7 +1298,7 @@ impl Drive {
                         unit.health = h.min(unit.max_health);
                     }
                     if let Some((since, damage, blown)) = other.wreck {
-                        unit.wreck_loaded(&mut physics, since, damage, blown);
+                        unit.wreck_loaded(&mut physics, since, damage, blown, &other.absent, &other.absent_wheels);
                     }
                     others.push(unit);
                 }
@@ -1594,8 +1607,23 @@ impl Drive {
             }
         }
         if let Some(script) = self.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            // Погибшая машина теряет роль и выходит из боя (`~VehicleRole` → `ATTACK_IDLE`): иначе её
+            // команда ждала бы её в атаке вечно.
+            if let Some(id) = self.entity_of(victim) {
+                sh.roles.remove(&id);
+                if sh.fighters.contains_key(&id) {
+                    combat::set_attacking(&mut sh, id, false);
+                }
+                // Команда отпускает погибшую машину и пересматривает бой (`Team::_OnObjectDie`: `RemoveChild`).
+                if let Some(team) = sh.team_of(id) {
+                    sh.world.entities[team as usize].children.retain(|&c| c != id);
+                    sh.world.entities[id as usize].parent = None;
+                    sh.team_state(team).need_adjust = true;
+                }
+            }
             // Вариант эффекта взрыва — `3 * rand() / 0x8000` до ящика.
-            script.shared.borrow_mut().rand.next();
+            sh.rand.next();
         }
         self.drop_chest(game, victim);
         let mut seed = self.seed;
@@ -2679,10 +2707,11 @@ impl Drive {
                     (e.pos, e.rot, e.radius) = (t.pos, t.rot, t.intersection);
                     Some(w.add(e))
                 })?;
+                let from_save = w.from_save;
                 if let Some(e) = w.get_mut(id) {
                     (e.pos, e.rot, e.radius, e.belong) = (t.pos, t.rot, t.intersection, t.belong);
-                    // На посещённой карте турель такая, какой её оставили.
-                    if !again || e.health.is_none() {
+                    // На посещённой карте и из сейва турель такая, какой её оставили.
+                    if !(again || from_save) || e.health.is_none() {
                         e.health = Some((t.max_health, t.max_health));
                     }
                 }
@@ -2690,6 +2719,26 @@ impl Drive {
             })
             .collect();
         self.turret_of = self.turret_ids.iter().enumerate().filter_map(|(t, id)| Some(((*id)?, t))).collect();
+        // Здоровье турелей — из реестра (сейв, посещённая карта).
+        for (t, id) in self.turret_ids.iter().enumerate() {
+            if let Some((h, _)) = id.and_then(|id| w.get(id)).and_then(|e| e.health) {
+                if let Some(slot) = self.target_health.get_mut(t) {
+                    *slot = h;
+                }
+            }
+        }
+        // Стены и прочие ломаемые части заготовок — объекты реестра (`ObjPrefab::CreateChildren`): так их
+        // состояние уходит в сейв. Безымянная заготовка (`_Child<N>` у всех) — без объектов.
+        for p in level.placements.iter().filter(|p| p.breakable.is_some() && p.object.contains("_Child") && !p.object.starts_with("_Child")) {
+            if w.find(&p.object).is_some() {
+                continue;
+            }
+            let (class, kind) = w.class_of(&p.prototype);
+            let parent = p.object.rsplit_once("_Child").and_then(|(n, _)| w.find(n));
+            let mut e = world::Entity::new(p.object.clone(), p.prototype.clone(), class, kind, p.belong, parent);
+            (e.pos, e.rot) = (p.pos, p.rot);
+            w.add(e);
+        }
         let mut entities = vec![w.player_vehicle()];
         entities.extend(level.vehicles.iter().map(|v| v.id.filter(|&id| w.get(id).is_some_and(|e| e.alive && matches!(e.kind, world::Kind::Vehicle(_)))).or_else(|| w.find(&v.name).filter(|_| !v.name.is_empty()))));
         for (n, id) in entities.iter().enumerate() {
@@ -2806,8 +2855,10 @@ impl Drive {
                     let u = &self.others[i];
                     let mut seen = HashSet::new();
                     let parts = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+                    let absent = u.parts.iter().filter(|p| !p.attached() && !p.slot.is_empty() && !seen.contains(&p.slot.to_ascii_uppercase())).map(|p| p.slot.clone()).collect();
                     let wreck = u.dead.then_some((u.since_death, u.last_damage, u.blown));
-                    Some((id, crate::save::UnitState { parts, health: u.health, wreck, gone: u.gone }))
+                    let wheels = u.wheels.iter().map(|w| w.attached()).collect();
+                    Some((id, crate::save::UnitState { parts, absent, wheels, health: u.health, wreck, gone: u.gone }))
                 })
                 .collect(),
             ais: &sh.ais,

@@ -429,6 +429,8 @@ pub struct Menu {
     pub place: (String, i64),
     /// Есть снимок игры для нового сейва (`MakeCurGameScreenshot`).
     pub has_screenshot: bool,
+    /// Скрипты разрешают сохраняться (`IsSaveAllowed`): иначе «Сохранить» выключено.
+    pub save_allowed: bool,
     /// Окна снимка окон сохранения и загрузки.
     shots: [Option<usize>; 2],
     /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
@@ -549,6 +551,7 @@ impl Menu {
             sort: (false, false),
             place: (String::new(), 0),
             has_screenshot: false,
+            save_allowed: true,
             shots: [None; 2],
             profiles_wnd: None,
             new_profile_wnd: None,
@@ -748,7 +751,12 @@ impl Menu {
         if self.tree.at(&path).children.is_empty() {
             return;
         }
-        // У гибели «Загрузить» видны, только если есть сохранения (их пока нет); «Начать сначала» — всегда.
+        // «Сохранить» выключено, пока скрипты не разрешают (`IsSaveAllowed`, `SetMenuLevel`).
+        let allowed = self.save_allowed;
+        if let Some(save) = self.tree.at_mut(&path).children.iter_mut().find(|c| c.name == "SaveGame") {
+            save.disabled = !allowed;
+        }
+        // У гибели «Загрузить» видны, только если есть сохранения; «Начать сначала» — всегда.
         if level == "DeathMenu" {
             let has_saves = self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
             let death = self.tree.at_mut(&path);

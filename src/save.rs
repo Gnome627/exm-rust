@@ -172,6 +172,10 @@ pub fn trigger_state(obj: &Element) -> TriggerState {
 /// частей) и исчезла ли она совсем (взрыв разметал её — объекта больше нет).
 pub struct UnitState {
     pub parts: Vec<(String, String)>,
+    /// Гнёзда, чьи части слетели (остов) — `present="0"`.
+    pub absent: Vec<String>,
+    /// Колёса по порядку: на месте ли (`Vehicle::SaveRuntimeValues` → `Wheels`).
+    pub wheels: Vec<bool>,
     pub health: f32,
     pub wreck: Option<(f32, usize, usize)>,
     pub gone: bool,
@@ -355,6 +359,15 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             .set("AngularVelocity", format!("{:.3}", f.angular_velocity))
             .set("NumPathPoint", f.point);
     }
+    // Колёса машины ИИ (`Wheels`): на месте ли каждое.
+    if let Some(u) = s.unit_parts.get(&id).filter(|u| !u.wheels.is_empty()) {
+        let rt = n.child_or_add("Runtime");
+        rt.children.retain(|c| c.name != "Wheels");
+        let ws = rt.add(Element::new("Wheels"));
+        for (i, &on) in u.wheels.iter().enumerate() {
+            ws.add(Element::new("WheelInfo")).set("Id", i).set("present", on as i32);
+        }
+    }
     // Остов (`Vehicle::SaveRuntimeValues`): сколько прошло с гибели, вид урона, сколько частей слетело.
     if let Some((since, damage, blown)) = s.unit_parts.get(&id).and_then(|u| u.wreck) {
         n.child_or_add("Runtime").set("TimeAfterDeath", format!("{since:.3}")).set("DeathDamage", damage).set("NumBlownParts", blown);
@@ -401,6 +414,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         // Машина ИИ: гнёзда частей из боя, здоровье — у шасси.
         if let (true, Some(u)) = (parts.is_empty(), s.unit_parts.get(&id)) {
             let health = u.health.max(0.0);
+            for slot in &u.absent {
+                ps.add(Element::new(slot)).set("present", 0);
+            }
             for (slot, proto) in &u.parts {
                 let pn = ps.add(Element::new(slot));
                 pn.set("present", 1).set("Belong", e.belong).set("Prototype", proto);

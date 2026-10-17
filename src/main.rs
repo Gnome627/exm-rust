@@ -1622,6 +1622,7 @@ fn prepare_menu_save(game: &Game, menu: &mut ui::menu::Menu, drive: &Drive, rend
         let level = sh.world.level_name.clone();
         let full = sh.levels.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&level)).map_or(level.clone(), |l| l.full_name.clone());
         menu.place = (full, sh.world.time.ms);
+        menu.save_allowed = sh.save_allowed;
     }
 }
 
@@ -1643,6 +1644,17 @@ fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &
 
 /// Быстрое сохранение (`QuickSave`) и автосохранение (`AutoSave`): слот папки и имя по оригиналу.
 fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, auto: Option<&str>) {
+    // Быстрое сохранение (`IE_IMP_IM_QUICK_SAVE`): только когда скрипты разрешают — иначе сообщение.
+    if auto.is_none() {
+        if let Some(sc) = drive.script.as_ref() {
+            let mut sh = sc.shared.borrow_mut();
+            let text = if sh.save_allowed { "GameSaving..." } else { "fm_save_is_not_allowed" };
+            sh.messages.push(script::Message { important: true, by_id: true, text: text.into(), params: Vec::new() });
+            if !sh.save_allowed {
+                return;
+            }
+        }
+    }
     let p = profile.unwrap_or("default");
     let (prefix, max, kind) = if auto.is_some() { ("auto_", 1, "AutoSave") } else { ("quick_", 5, "QuickSave") };
     let folder = save::slot_folder(root, p, prefix, max);
@@ -1685,7 +1697,7 @@ fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
     let sh = script.shared.borrow();
     let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
     println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, id: Some(e.id) })
+    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id) })
 }
 
 /// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
@@ -1722,7 +1734,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if level.player.is_none() {
         if let Some(p) = carry.passed.as_ref() {
             let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
-            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, id: Some(e.id) });
+            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id) });
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;

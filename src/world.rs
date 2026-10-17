@@ -253,6 +253,8 @@ pub struct World {
     pub saved_ais: HashMap<i32, xml::Element>,
     /// Узлы команд из сейва (без детей-объектов): путь, строй, ход каравана.
     pub saved_teams: HashMap<i32, xml::Element>,
+    /// Мир собран из сцены сейва (у объектов есть `ObjectId`): их ход — из сейва, а не по прототипу.
+    pub from_save: bool,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
     pub part_ids: HashMap<String, i32>,
 }
@@ -350,6 +352,7 @@ impl World {
             let top = max_id(doc).max(last);
             if top >= 0 {
                 w.pad_ids(first_id.max(top as usize + 1));
+                w.from_save = true;
             }
         }
         if let Some(doc) = scene.as_ref() {

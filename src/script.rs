@@ -125,6 +125,9 @@ pub struct Shared {
     pub radar: RadarSettings,
     /// Скрипт попросил автосохранение (`SavesManager:AutoSave(имя)`): имя сейва (пусто — имя карты).
     pub autosave: Option<String>,
+    /// Можно ли сохраняться (`ObjContainer::m_bSaveAllowed`, `AllowSave` скриптов; каждая загрузка карты —
+    /// снова можно, `CServer::Init`).
+    pub save_allowed: bool,
     /// Всплывающие сообщения для интерфейса (`AddFadingMsg…Formatted`).
     pub messages: Vec<Message>,
     /// Разговор с человеком: что скрипты реплик велели окну разговора.
@@ -663,6 +666,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             let alive = shared(lua).borrow().world.get(id).is_some_and(|e| e.alive);
             object(lua, alive.then_some(id))
         }),
+        (Handle::Global(g), "AllowSave") if g == "g_ObjContainer" => f!(move |lua, (_, allow): (Value, Value)| {
+            shared(lua).borrow_mut().save_allowed = truthy(&allow);
+            Ok(())
+        }),
+        (Handle::Global(g), "IsSaveAllowed") if g == "g_ObjContainer" => f!(move |lua, _: Value| Ok(flag(shared(lua).borrow().save_allowed))),
         (Handle::Global(g), "GetPrototypeId") if g == "g_ObjContainer" => f!(move |lua, (_, name): (Value, mlua::String)| Ok(shared(lua).borrow_mut().world.prototype_id(&text(&name.as_bytes())))),
         (Handle::Global(g), "CreateNewObject") if g == "g_ObjContainer" => f!(move |lua, (_, proto, name, parent, belong): (Value, i32, Option<mlua::String>, Option<i32>, Option<i32>)| {
             let s = shared(lua);
@@ -1807,6 +1815,7 @@ impl Script {
             weather: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
+            save_allowed: true,
             messages: Vec::new(),
             talk: Talk::default(),
             journal: crate::journal::Journal::new(crate::journal::QuestInfos::load(&root.join(
@@ -2073,6 +2082,7 @@ impl Script {
             let mut sh = self.shared.borrow_mut();
             let sh = &mut *sh;
             sh.world = world;
+            sh.save_allowed = true;
             if let Some(v) = visited {
                 (sh.triggers, sh.ais, sh.teams, sh.roles, sh.fighters) = (v.triggers, v.ais, v.teams, v.roles, v.fighters);
             } else {
