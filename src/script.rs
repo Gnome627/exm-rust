@@ -123,6 +123,8 @@ pub struct Shared {
     pub weather: Vec<Option<usize>>,
     /// Просьбы скриптов к музыке: `Some(имя)` — `PlayCustomMusic`, `None` — `StopPlayingCustomMusic`.
     pub music: Vec<Option<String>>,
+    /// `PauseRadio` / `ResumeRadio`: радио молчит.
+    pub radio_paused: bool,
     /// Эффекты от скриптов (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): заготовка, место, время жизни, с.
     pub effects: Vec<(String, glam::Vec3, Option<f32>)>,
     /// Радар (`Radar:Allow…`, `SetScanRadius`).
@@ -1881,6 +1883,7 @@ impl Script {
             forced_fire: HashMap::new(),
             weather: Vec::new(),
             music: Vec::new(),
+            radio_paused: false,
             effects: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
@@ -2416,6 +2419,12 @@ impl Script {
                     Ok(())
                 })?,
             )?;
+        }
+        for (name, pause) in [("PauseRadio", true), ("ResumeRadio", false)] {
+            g.set(name, lua.create_function(move |lua, _: Variadic<Value>| {
+                shared(lua).borrow_mut().radio_paused = pause;
+                Ok(())
+            })?)?;
         }
         g.set("StopPlayingCustomMusic", lua.create_function(|lua, _: Variadic<Value>| {
             shared(lua).borrow_mut().music.push(None);

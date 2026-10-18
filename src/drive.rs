@@ -431,6 +431,8 @@ pub struct Unit {
     engine_sound: Option<String>,
     /// Когда был последний эффект удара (`m_timeFromLastCollisionEffect`), секунды прогона.
     last_fx: f64,
+    /// Часть сменила вариант разбитости (`GE_PART_BROKEN`) — для радио.
+    part_broken: bool,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
     /// Водитель ИИ: разворот, застревание; радиусы препятствия и обзора (`IntersectionRadius`, `LookRadius`).
@@ -566,6 +568,7 @@ impl Unit {
             since_blow: 0.0,
             blown: 0,
             last_fx: -1.0,
+            part_broken: false,
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
             prototype: spec.prototype.clone(),
@@ -975,6 +978,7 @@ impl Unit {
                 let Some(groups) = piece.groups.as_mut() else { continue };
                 let Some(group) = crate::breakage::pick(&model, groups, at, pos, dir, normal) else { continue };
                 if groups.hit(&model, group, wear) {
+                    self.part_broken = true;
                     if std::env::var("EXM_DEBUG_BREAK").is_ok() {
                         println!("часть {} разбита: группа {} ({}), вариант {}, здоровье {:.1}/{:.1}", piece.model, group, model.groups[group].name, groups.variants[group], groups.health[group], groups.max[group]);
                     }
@@ -1475,6 +1479,10 @@ pub struct Drive {
     /// Гудок держится (`IM_CAR_HORN` каждый кадр, `Vehicle::SetHorn`); началась перезарядка орудия игрока.
     pub horn_held: bool,
     pub recharge_sound: bool,
+    /// Радио (`RadioManager`): машины ИИ в шаре игрока (подписаны на радио) и сообщения окну (`SM_SOUND_MESSAGE`:
+    /// группировка, вид, имя реплики).
+    radio_near: Vec<bool>,
+    pub radio: Vec<(i32, u8, String)>,
     fight_sent: u8,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
@@ -1666,6 +1674,8 @@ impl Drive {
             collect_effects: false,
             horn_held: false,
             recharge_sound: false,
+            radio_near: Vec::new(),
+            radio: Vec::new(),
             fight_sent: FIGHT_NONE,
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
@@ -1835,6 +1845,14 @@ impl Drive {
         let lost = before - unit.health;
         let share = lost / unit.max_health.max(1.0);
         let victim_belong = unit.belong;
+        // `RadioManager::_OnUnderAttack` (`GE_UNDER_ATTACK` — при отношении стрелка не выше 2): игрок ударил нейтральную машину
+        // рядом — «neutral_player_hit_me».
+        if let (Who::Other(i), Some(Who::Player)) = (victim, attacker) {
+            let vb = self.belong(victim, level);
+            if self.near_radio(i) && vb != self.player.belong && self.relations.borrow().value(self.player.belong, vb) <= 2.0 && self.tolerance(self.player.belong, vb) > game::ENEMY {
+                self.radio_msg(crate::radio::RM_UNDER_ATTACK, vb, "neutral_player_hit_me");
+            }
+        }
         // `Chassis::_OnHealthChange`: удар врага по машине игрока — `GE_UNDER_ATTACK` (бой для музыки).
         if let (Who::Player, Some(a)) = (victim, attacker) {
             if a != Who::Player && self.relations.borrow().value(self.belong(a, level), victim_belong) <= 2.0 && self.fight_state < FIGHT_BATTLE {
@@ -1935,6 +1953,11 @@ impl Drive {
                 }
                 let at = self.physics.car_transform(&u.car).w_axis.truncate();
                 self.effect(&name, at);
+            }
+        }
+        if let Who::Other(i) = victim {
+            if self.near_radio(i) {
+                self.radio_died(i);
             }
         }
         self.drop_chest(game, victim);
@@ -2411,6 +2434,88 @@ impl Drive {
     fn effect(&mut self, name: &str, at: Vec3) {
         if self.collect_effects {
             self.effects.push((name.to_string(), at));
+        }
+    }
+
+    /// Радио молчит без окна и после `PauseRadio` скриптов.
+    fn radio_msg(&mut self, kind: u8, belong: i32, msg: &str) {
+        let paused = self.script.as_ref().is_some_and(|s| s.shared.borrow().radio_paused);
+        if self.collect_effects && !paused {
+            self.radio.push((belong, kind, msg.to_string()));
+        }
+    }
+
+    fn near_radio(&self, i: usize) -> bool {
+        self.radio_near.get(i).copied().unwrap_or(false)
+    }
+
+    /// Машины ИИ в шаре игрока (`IntersectWithWorld`: новые — `SubscribeRadioManagerOnNearbyObjId` и `GE_NOTICE_SOMEONE`,
+    /// `_OnSomeoneAtSight`): враг — игрок говорит «neutral_first_see_other», враг — «enemy_first_see_other»; нейтрал —
+    /// «neutral_first_see_other».
+    fn radio_subscribe(&mut self) {
+        self.radio_near.resize(self.others.len(), false);
+        let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        let (look, me) = (self.player.look_radius, self.player.belong);
+        for i in 0..self.others.len() {
+            let u = &self.others[i];
+            let near = !self.player.dead && !u.dead && !u.gone && self.physics.car_transform(&u.car).w_axis.truncate().distance(at) < look + u.radius;
+            if near && !self.radio_near[i] {
+                let b = u.belong;
+                if self.tolerance(me, b) <= game::ENEMY {
+                    self.radio_msg(crate::radio::RM_NOTICE, me, "neutral_first_see_other");
+                    self.radio_msg(crate::radio::RM_NOTICE, b, "enemy_first_see_other");
+                } else {
+                    self.radio_msg(crate::radio::RM_NOTICE, b, "neutral_first_see_other");
+                }
+            }
+            self.radio_near[i] = near;
+        }
+    }
+
+    /// Свидетели — живые машины в шаре машины `i` (`GetNearbyObstacles`).
+    fn radio_witnesses(&self, i: usize) -> Vec<i32> {
+        let u = &self.others[i];
+        let at = self.physics.car_transform(&u.car).w_axis.truncate();
+        let look = u.look_radius;
+        std::iter::once(&self.player)
+            .chain(self.others.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, w)| w))
+            .filter(|w| !w.dead && !w.gone && self.physics.car_transform(&w.car).w_axis.truncate().distance(at) < look + w.radius)
+            .map(|w| w.belong)
+            .collect()
+    }
+
+    /// `RadioManager::_OnObjectDie`: погибшая машина рядом — её группа и свидетели.
+    fn radio_died(&mut self, i: usize) {
+        let (me, dead) = (self.player.belong, self.others[i].belong);
+        let own = if self.tolerance(me, dead) > game::ENEMY { "neutral_self_died" } else { "enemy_self_died" };
+        self.radio_msg(crate::radio::RM_OBJECT_DIE, dead, own);
+        for w in self.radio_witnesses(i) {
+            let witness_neutral = self.tolerance(me, w) > game::ENEMY;
+            let dead_neutral = self.tolerance(dead, w) > game::ENEMY;
+            let msg = match (witness_neutral, dead_neutral) {
+                (true, true) => "neutral_neutral_died",
+                (true, false) => "neutral_enemy_died",
+                (false, true) => "enemy_neutral_died",
+                (false, false) => "enemy_enemy_died",
+            };
+            self.radio_msg(crate::radio::RM_OBJECT_DIE, w, msg);
+        }
+    }
+
+    /// `RadioManager::_OnPartBroken`: у машины рядом разбилась часть — её группа; свидетели-враги — от её же группировки.
+    fn radio_part_broken(&mut self, i: usize) {
+        if !self.near_radio(i) {
+            return;
+        }
+        let (me, broken) = (self.player.belong, self.others[i].belong);
+        let own = if self.tolerance(me, broken) > game::ENEMY { "neutral_self_broken" } else { "enemy_self_broken" };
+        self.radio_msg(crate::radio::RM_PART_BROKEN, broken, own);
+        for w in self.radio_witnesses(i) {
+            if self.tolerance(broken, w) > game::ENEMY {
+                continue;
+            }
+            let msg = if self.tolerance(me, w) > game::ENEMY { "neutral_enemy_broken" } else { "enemy_enemy_broken" };
+            self.radio_msg(crate::radio::RM_PART_BROKEN, broken, msg);
         }
     }
 
@@ -3826,6 +3931,12 @@ impl Drive {
             return;
         }
         println!("отношения: группировка {victim} теперь враг игроку");
+        // `RadioManager::_OnRelationChanged`: машина рядом — «neutral_player_become_enemy».
+        if let Some(Who::Other(i)) = victim_id.and_then(|v| self.who_of(v)) {
+            if self.near_radio(i) {
+                self.radio_msg(crate::radio::RM_RELATION_CHANGED, victim, "neutral_player_become_enemy");
+            }
+        }
         if let (Some(script), Some(player)) = (self.script.as_ref(), self.entity_of(Who::Player)) {
             let mut sh = script.shared.borrow_mut();
             sh.world.events.push(("GE_RELATION_CHANGED".into(), player));
@@ -4401,6 +4512,7 @@ impl Drive {
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
         self.notice_enemies();
         self.update_fight();
+        self.radio_subscribe();
         // Волны, поднятые на прошлом шаге.
         for wave in std::mem::take(&mut self.waves) {
             self.blast(game, level, wave);
@@ -4711,6 +4823,12 @@ impl Drive {
         self.player.sync(game, &self.physics, renderer);
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer);
+        }
+        self.player.part_broken = false;
+        for i in 0..self.others.len() {
+            if std::mem::take(&mut self.others[i].part_broken) {
+                self.radio_part_broken(i);
+            }
         }
         // Снаряды: модель носом по полёту.
         for (model, handle) in self.retired.drain(..) {

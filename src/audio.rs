@@ -42,6 +42,8 @@ pub struct Audio {
     /// Канал звука перезарядки (`m_soundRechargeChannelId`) и голоса сообщения катсцены.
     recharge: Option<u64>,
     voice: Option<u64>,
+    /// Радио (`RadioEngine`).
+    radio: crate::radio::Radio,
 }
 
 /// Источник звука узла эффекта (`SgSoundSourceNode`): звук, петля, играющая часть, канал.
@@ -80,7 +82,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default() };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game) };
         a.apply_volumes(game, settings);
         a
     }
@@ -408,6 +410,18 @@ impl Audio {
                 self.stop_node(key, true);
             }
         }
+    }
+
+    /// Радио: сообщения боя в очередь (`PlaySoundMessage`), следующая реплика (`PlayNextSoundMessage`); ответ — её текст
+    /// для сообщений интерфейса (`AddFadingMsg`).
+    pub fn radio(&mut self, messages: Vec<(i32, u8, String)>, dt: f32, normal: bool, coeff: f32) -> Option<String> {
+        for (belong, kind, sound) in messages {
+            self.radio.message(belong, kind, &sound);
+        }
+        let playing = self.radio.channel.is_some_and(|c| self.sound.is_playing(c));
+        let (file, text) = self.radio.next(dt, playing, normal, coeff)?;
+        self.radio.channel = self.sound.play_file(&file, GROUP_2D, None, false);
+        Some(text)
     }
 
     /// Голос сообщения катсцены (`CinemaPanel::SetupSound`: файл двумерно, без петли; `StopSound`). Ответ — звучит ли он.

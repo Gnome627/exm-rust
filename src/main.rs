@@ -47,6 +47,7 @@ mod sound;
 mod music;
 mod audio;
 mod effects;
+mod radio;
 mod breakage;
 mod gadgets;
 mod weapongroups;
@@ -618,6 +619,14 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         drive.step(if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     }
                     drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
+                    // `EXM_DEBUG_RADIO=1`: сообщения радио (группировка, вид, реплика) — в лог.
+                    if std::env::var("EXM_DEBUG_RADIO").is_ok() {
+                        drive.collect_effects = true;
+                        drive.effects.clear();
+                        for (b, k, m) in std::mem::take(&mut drive.radio) {
+                            println!("t={:.1} с: радио — группировка {b}, вид {k}, {m}", i as f32 * physics::STEP);
+                        }
+                    }
                     // Смены боя игрока (музыка: езда, тревога, бой) — в лог.
                     for e in std::mem::take(&mut drive.fight_events) {
                         println!("t={:.1} с: музыка боя — {}", i as f32 * physics::STEP, ["езда", "тревога", "бой"].get(e as usize).unwrap_or(&"?"));
@@ -1135,6 +1144,12 @@ impl App {
                     p.voice_playing = playing;
                 }
                 audio.script_effects(std::mem::take(&mut sh.effects));
+                // Радио: реплика звучит в обычном режиме игры (не катсцена, не город), текст — в сообщения.
+                let normal = sh.cine.mode == crate::cinematic::Mode::Game && drive.in_town.is_none();
+                let coeff = self.menu.as_ref().map_or(1.0, |m| m.settings.replies);
+                if let Some(text) = audio.radio(std::mem::take(&mut drive.radio), dt, normal, coeff) {
+                    sh.messages.push(crate::script::Message { important: false, by_id: false, text, params: Vec::new() });
+                }
             }
         }
         let cam = &state.camera;
