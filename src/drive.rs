@@ -2779,7 +2779,9 @@ impl Drive {
                         if let Some(who) = *target {
                             let alive = self.alive(who);
                             let to = self.center(who, level) - p.pos;
-                            if !alive {
+                            // Противоракетный гаджет цели (`GadgetAntiMissileRadius`): внутри радиуса ракета теряет цель.
+                            let shield = self.entity_of(who).and_then(|id| self.script.as_ref().map(|s| crate::affix::get(&s.shared.borrow().world, id, crate::affix::ANTI_MISSILE_RADIUS))).unwrap_or(0.0);
+                            if !alive || shield * shield > to.length_squared() {
                                 *target = None;
                             } else if to.length_squared() > 0.01 {
                                 let to = to.normalize();
@@ -4849,7 +4851,7 @@ impl Drive {
             return false;
         }
         let mut sh = script.shared.borrow_mut();
-        let (original, added) = sh.world.pick_up(vehicle, &chests);
+        let (original, added) = sh.world.pick_up(game, vehicle, &chests);
         if original == 0 || added.is_empty() {
             return false;
         }

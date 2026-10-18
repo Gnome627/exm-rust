@@ -210,6 +210,10 @@ pub struct World {
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
     pub affixes: Rc<crate::affix::Affixes>,
+    /// Описания гаджетов, типы стрельбы орудий, гнёзда гаджетов кабин.
+    pub gadget_db: Rc<crate::gadgets::Db>,
+    /// Гаджеты машин: машина → номер гнезда → гаджет (`Vehicle::m_gadgets`).
+    pub gadgets: HashMap<i32, std::collections::BTreeMap<i32, i32>>,
     pub props: HashMap<i32, crate::affix::Props>,
     /// Машины, у которых сменились части или их прочность (`SetPartByName`, ремонт): бой
     /// пересоберёт их по реестру (`Drive::sync`).
@@ -348,6 +352,7 @@ impl World {
     pub fn load_after(game: &Game, map_dir: &Path, level_name: &str, level_size: f32, first_id: usize) -> Self {
         let mut w = World { level_name: level_name.to_string(), level_size, pass_cell: 16.0, relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())), items: Rc::new(Catalog::load(game)), ..Default::default() };
         w.affixes = Rc::new(crate::affix::Affixes::load(game, &w.items.resources));
+        w.gadget_db = Rc::new(crate::gadgets::Db::load(game, &w.items.resources));
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
         let polyline = |name: &str| -> Option<Vec<glam::Vec2>> {
             game.prototype(name)
@@ -508,6 +513,14 @@ impl World {
             if dq {
                 let proto = self.entities[id as usize].prototype.clone();
                 self.dynamic.load_saved(id, &proto, obj);
+            }
+            // Гаджет машины (`Vehicle::AddChild`: в `m_gadgets` по `SlotNum`; правки уже в свойствах сейва).
+            if self.entities[id as usize].class == "Gadget" {
+                if let (Some(p), Some(slot)) = (parent, obj.attr("SlotNum").and_then(|v| v.trim().parse::<i32>().ok()).filter(|&s| s >= 0)) {
+                    if matches!(self.entities.get(p as usize).map(|e| &e.kind), Some(Kind::Vehicle(_))) {
+                        self.gadgets.entry(p).or_default().insert(slot, id);
+                    }
+                }
             }
             if self.entities[id as usize].class == "Npc" {
                 let num = |a: &str| obj.attr(a).and_then(|v| v.trim().parse::<i64>().ok());
@@ -1121,9 +1134,9 @@ impl World {
     /// Подобрать из ящиков в машину (`Vehicle::PickUpNearbyObjects` со сбором «земли»): предметы
     /// всех ящиков по очереди ложатся в кузов, если влезают; не влезшее остаётся в своём ящике
     /// (`FillFromGroundRepository`), опустевший ящик исчезает. Возвращает, сколько предметов было на
-    /// «земле», и подобранные. Части машины в пустые гнёзда и гаджеты в гнёзда гаджетов оригинал ставит
-    /// сразу — здесь они пока идут в кузов, как всё остальное.
-    pub fn pick_up(&mut self, vehicle: i32, chests: &[i32]) -> (usize, Vec<i32>) {
+    /// «земле», и подобранные. Часть машины сначала ищет пустое гнездо, куда встанет (по порядку гнёзд прототипа),
+    /// гаджет — свободное гнездо кабины (`AddGadget`); не встали — в кузов, как всё остальное.
+    pub fn pick_up(&mut self, game: &Game, vehicle: i32, chests: &[i32]) -> (usize, Vec<i32>) {
         let mut ground = Repository::plain(self.items.ground_size);
         let mut items: Vec<(i32, i32)> = Vec::new();
         for &chest in chests {
@@ -1134,6 +1147,37 @@ impl World {
             }
         }
         let mut added = Vec::new();
+        let mut rest = Vec::new();
+        for &(chest, obj) in &items {
+            let Some(e) = self.get(obj) else { continue };
+            let (class, proto) = (e.class.clone(), e.prototype.clone());
+            if class == "Gadget" {
+                if let Some(slot) = crate::gadgets::valid_slot(self, vehicle, obj, None) {
+                    self.repo_take(chest, obj);
+                    if crate::gadgets::add(self, vehicle, obj, slot) {
+                        added.push(obj);
+                        continue;
+                    }
+                    self.repo_add_object(chest, obj);
+                }
+            } else if crate::affix::property_id(&class, "MaxDurability").is_some() {
+                // Часть машины (`IsKindOf(VehiclePart)`): пустое гнездо, которое можно занять, с подходящим типом.
+                let vproto = self.get(vehicle).map(|v| v.prototype.clone()).unwrap_or_default();
+                let tree = crate::generator::slots(game, &vproto);
+                let protos = crate::garage::part_protos(self, vehicle);
+                let res = self.items.resource_of(&proto).map(str::to_string);
+                let slot = tree.iter().find(|s| self.part_in(vehicle, &s.id).is_none() && crate::generator::can_attach(game, &tree, &protos, &s.id) && res.as_deref().is_some_and(|r| self.items.resources.kind_of(r, &s.resource))).map(|s| s.id.clone());
+                if let Some(slot) = slot {
+                    self.repo_take(chest, obj);
+                    self.set_part(vehicle, &slot, Some(obj));
+                    added.push(obj);
+                    continue;
+                }
+            }
+            rest.push((chest, obj));
+        }
+        let items_count = items.len();
+        let items = rest;
         if self.repos.contains_key(&vehicle) {
             for &(chest, obj) in &items {
                 let size = self.get(obj).map_or((0, 0), |e| self.items.size_of(&e.prototype));
@@ -1153,7 +1197,7 @@ impl World {
                 self.remove(chest);
             }
         }
-        (items.len(), added)
+        (items_count, added)
     }
 
     /// Собрать «землю» из ящиков рядом (`CollectNearbyObjectsToGroundRepository`): предметы ящиков
@@ -1273,6 +1317,16 @@ impl World {
         self.created.push(chest);
     }
 
+    /// Отцепить объект от родителя (`SetParentInvalid`).
+    pub fn orphan(&mut self, child: i32) {
+        if let Some(old) = self.get(child).and_then(|c| c.parent) {
+            self.entities[old as usize].children.retain(|&c| c != child);
+        }
+        if let Some(c) = self.get_mut(child) {
+            c.parent = None;
+        }
+    }
+
     /// Сделать `child` ребёнком `parent` (`AddChild`).
     pub fn adopt(&mut self, parent: i32, child: i32) {
         if let Some(old) = self.get(child).and_then(|c| c.parent) {
@@ -1329,6 +1383,10 @@ impl World {
         if slot.eq_ignore_ascii_case("BASKET") {
             let basket = obj.and_then(|o| self.get(o)).map(|e| e.prototype.clone());
             self.set_basket(vehicle, basket.as_deref());
+        }
+        // Правки гаджетов: со снятой части — долой, на новую — наложить.
+        if old != obj {
+            crate::gadgets::part_changed(self, vehicle, old, obj);
         }
         self.parts_changed.insert(vehicle);
         old

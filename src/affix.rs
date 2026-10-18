@@ -40,6 +40,8 @@ pub const CHARGE_SIZE: u8 = 34;
 pub const RECHARGING_TIME: u8 = 35;
 pub const SHELLS_IN_POOL: u8 = 36;
 pub const FUEL: u8 = 9;
+/// Радиус противоракетного гаджета машины (`GadgetAntiMissileRadius`, свойство 13 `Vehicle`).
+pub const ANTI_MISSILE_RADIUS: u8 = 13;
 pub const MAX_FUEL: u8 = 10;
 
 /// Классы орудий (`Gun` и потомки, в том числе минный трал, ускоритель и «толкатели» локаций —
@@ -71,6 +73,7 @@ pub fn property_id(class: &str, name: &str) -> Option<u8> {
         "Durability" if part || class == "Ware" => DURABILITY,
         "MaxDurability" if part => MAX_DURABILITY,
         "Price" if part => PRICE,
+        "GadgetAntiMissileRadius" if matches!(class, "Vehicle" | "ArticulatedVehicle" | "DummyVehicle") => ANTI_MISSILE_RADIUS,
         _ => return None,
     };
     Some(id)
@@ -100,6 +103,7 @@ fn compute_default(game: &Game, proto: &str, id: u8) -> Option<(f32, bool)> {
         CONTROL => (num("Control", 0.0).clamp(0.0, 100.0), true),
         HEALTH | MAX_HEALTH => (num("MaxHealth", 0.0), true),
         FUEL | MAX_FUEL => (num("MaxFuel", 0.0), true),
+        ANTI_MISSILE_RADIUS => (0.0, true),
         _ => return None,
     };
     Some(v)
@@ -203,11 +207,12 @@ pub struct Affixes {
 }
 
 /// Все номера свойств, у которых есть значение по прототипу.
-const DEFAULTED: &[u8] = &[DURABILITY, MAX_DURABILITY, PRICE, MAX_TORQUE, MAX_SPEED, FUEL_CONSUMPTION, CONTROL, HEALTH, MAX_HEALTH, DAMAGE, FIRING_RATE, FIRING_RANGE, ACCURACY, CHARGE_SIZE, RECHARGING_TIME, SHELLS_IN_POOL, FUEL, MAX_FUEL];
+const DEFAULTED: &[u8] = &[DURABILITY, MAX_DURABILITY, PRICE, MAX_TORQUE, MAX_SPEED, FUEL_CONSUMPTION, CONTROL, HEALTH, MAX_HEALTH, DAMAGE, FIRING_RATE, FIRING_RANGE, ACCURACY, CHARGE_SIZE, RECHARGING_TIME, SHELLS_IN_POOL, FUEL, MAX_FUEL, ANTI_MISSILE_RADIUS];
 
 /// Имя свойства по номеру (для `property_id` по классу).
 pub(crate) fn property_name(id: u8) -> &'static str {
     match id {
+        ANTI_MISSILE_RADIUS => "GadgetAntiMissileRadius",
         DURABILITY => "Durability",
         MAX_DURABILITY => "MaxDurability",
         PRICE => "Price",

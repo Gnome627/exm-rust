@@ -300,6 +300,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     // Свойства, отличные от прототипа, и аффиксы.
     write_props(w, id, &mut n);
+    // Гнездо гаджета (`Gadget::SlotNum`, свойство 41; −1 — по умолчанию — не пишется).
+    if let Some(slot) = w.gadgets.values().find_map(|m| m.iter().find(|(_, &o)| o == id).map(|(&s, _)| s)) {
+        n.set("SlotNum", slot);
+    }
     // Скин (`PhysicObj::SaveRuntimeValues`: `SkinNumber`, если не 0; при загрузке оригинал его не читает —
     // машина берёт случайный скин заново, свойство `Skin` узла остаётся).
     if e.skin != 0 && (physical || matches!(e.kind, Kind::Vehicle(_))) {

@@ -80,7 +80,8 @@ impl Groups {
         }
         let (max, h) = (self.max[group], &mut self.health[group]);
         *h = (*h - damage).max(0.0).min(max);
-        let steps = ((n - 1) as f64 / max as f64 * *h as f64 + 1.0 - 0.001) as i64;
+        // Здоровье группы 0 (`GroupsHealth` с нулём): у оригинала деление на ноль даёт самый разбитый вариант.
+        let steps = if max > 0.0 { ((n - 1) as f64 / max as f64 * *h as f64 + 1.0 - 0.001) as i64 } else { i64::MIN / 2 };
         let mut var = n as i64 - steps - 1;
         if var < 0 || var >= n as i64 {
             var = n as i64 - 1;
@@ -101,7 +102,7 @@ impl Groups {
             let max = self.max[i];
             self.health[i] = (self.health[i] + delta).max(0.0).min(max);
             let n = g.variants.len();
-            let mut var = ((max - self.health[i]) as f64 / max as f64 * n as f64) as usize;
+            let mut var = if max > 0.0 { ((max - self.health[i]) as f64 / max as f64 * n as f64) as usize } else { usize::MAX };
             if var >= n {
                 var = n.saturating_sub(1);
             }

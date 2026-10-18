@@ -37,6 +37,10 @@ pub fn slot_resource(game: &Game, vehicle_proto: &str, slot: &str) -> Option<Str
 /// Годится ли предмет гнезду (`ItemWnd::CanAddDragItemDistant`): его тип ресурса — потомок типа
 /// гнезда, гнездо можно занять сейчас, и это не кабина и не кузов.
 pub fn fits_slot(game: &Game, world: &World, vehicle: i32, slot: &str, obj: i32) -> bool {
+    // Гнездо гаджета (`GadgetWnd`): гаджет, чьё гнездо в группе кабины свободно.
+    if let Some(g) = crate::gadgets::slot_of(slot) {
+        return world.get(obj).is_some_and(|e| e.class == "Gadget") && crate::gadgets::valid_slot(world, vehicle, obj, Some(g)).is_some();
+    }
     if is_main_part(slot) {
         return false;
     }
@@ -86,6 +90,14 @@ pub fn install(game: &Game, world: &mut World, vehicle: i32, slot: &str, obj: i3
         }
     }
     take_from_slot(world, obj);
+    if let Some(g) = crate::gadgets::slot_of(slot) {
+        // `GadgetWnd::SetItemObjId` → `Vehicle::AddGadget`.
+        if let Some(h) = world.get(obj).and_then(|e| e.holder) {
+            world.repo_take(h, obj);
+        }
+        crate::gadgets::add(world, vehicle, obj, g);
+        return Ok(());
+    }
     if let Some(o) = world.set_part(vehicle, slot, Some(obj)) {
         world.add_thing(vehicle, o);
     }
@@ -93,8 +105,29 @@ pub fn install(game: &Game, world: &mut World, vehicle: i32, slot: &str, obj: i3
     Ok(())
 }
 
+/// Предмет в гнезде машины: часть или гаджет (`GADGET<номер>`).
+pub fn slot_obj(world: &World, vehicle: i32, slot: &str) -> Option<i32> {
+    match crate::gadgets::slot_of(slot) {
+        Some(g) => crate::gadgets::in_slot(world, vehicle, g),
+        None => world.part_in(vehicle, slot),
+    }
+}
+
+/// Освободить гнездо машины (часть — `SetPartByName(None)`, гаджет — `RemoveChild`).
+fn clear_slot(world: &mut World, vehicle: i32, slot: &str) -> Option<i32> {
+    match crate::gadgets::slot_of(slot) {
+        Some(g) => crate::gadgets::remove(world, vehicle, g),
+        None => world.set_part(vehicle, slot, None),
+    }
+}
+
 /// Снять предмет с гнезда, если он там стоит (`GiveUpItem` гнезда при переносе).
 fn take_from_slot(world: &mut World, obj: i32) {
+    // Гаджет — из своего гнезда кабины.
+    if let Some((v, g)) = world.gadgets.iter().find_map(|(&v, m)| m.iter().find(|(_, &o)| o == obj).map(|(&s, _)| (v, s))) {
+        crate::gadgets::remove(world, v, g);
+        return;
+    }
     let Some((parent, slot)) = world.get(obj).and_then(|e| Some((e.parent?, e.slot.clone()?))) else { return };
     world.set_part(parent, &slot, None);
 }
@@ -102,14 +135,21 @@ fn take_from_slot(world: &mut World, obj: i32) {
 /// Снять часть с гнезда на клетку `origin` склада `to` (`ItemWnd::GiveUpItem` и `AddThingToPlace`
 /// склада). Не встаёт — остаётся в гнезде.
 pub fn uninstall_to(world: &mut World, vehicle: i32, slot: &str, to: i32, origin: (i32, i32)) -> bool {
-    let Some(obj) = world.part_in(vehicle, slot) else { return false };
+    let Some(obj) = slot_obj(world, vehicle, slot) else { return false };
     let Some(item) = world.repo_item(obj) else { return false };
     if !world.repos.get(&to).is_some_and(|r| r.fits(item.size, origin, None)) {
         return false;
     }
-    world.set_part(vehicle, slot, None);
+    clear_slot(world, vehicle, slot);
     if !world.repos.get_mut(&to).is_some_and(|r| r.put_at(crate::repository::Item { origin, ..item })) {
-        world.set_part(vehicle, slot, Some(obj));
+        match crate::gadgets::slot_of(slot) {
+            Some(g) => {
+                crate::gadgets::add(world, vehicle, obj, g);
+            }
+            None => {
+                world.set_part(vehicle, slot, Some(obj));
+            }
+        }
         return false;
     }
     if let Some(e) = world.get_mut(obj) {
@@ -124,7 +164,7 @@ pub fn uninstall_to(world: &mut World, vehicle: i32, slot: &str, to: i32, origin
 /// Продать часть из гнезда на прилавок орудий (`ItemWnd::GiveUpItem` к прилавку: деньги по цене,
 /// почём город покупает; `AddItem` прилавка — первое место, починка и заряд).
 pub fn sell_from_slot(game: &Game, world: &mut World, building: i32, counter: i32, vehicle: i32, slot: &str) -> bool {
-    let Some(obj) = world.part_in(vehicle, slot) else { return false };
+    let Some(obj) = slot_obj(world, vehicle, slot) else { return false };
     if !shop::fits_gun_counter(world, obj) {
         return false;
     }
@@ -133,7 +173,7 @@ pub fn sell_from_slot(game: &Game, world: &mut World, building: i32, counter: i3
         return false;
     }
     let price = shop::object_buy_price(game, world, building, obj);
-    world.set_part(vehicle, slot, None);
+    clear_slot(world, vehicle, slot);
     if price >= 0 {
         if let Some(p) = world.player {
             world.add_money(p, price as i64);
@@ -152,7 +192,7 @@ pub fn buy_into_slot(game: &Game, world: &mut World, building: i32, counter: i32
         return Err("");
     }
     // `CanAddDragItem` гнезда — до списания денег.
-    if let Some(o) = world.part_in(vehicle, slot) {
+    if let Some(o) = slot_obj(world, vehicle, slot) {
         let size = world.get(o).map_or((0, 0), |e| world.items.size_of(&e.prototype));
         if !world.repos.get(&vehicle).is_some_and(|r| r.can_place(size, 1)) {
             return Err("NotEnoughSpace");
@@ -181,7 +221,11 @@ pub fn validate_parts(game: &Game, world: &mut World, vehicle: i32) {
         let slots = generator::slots(game, &v.prototype);
         let protos = part_protos(world, vehicle);
         let loose = world.parts_of(vehicle).into_iter().find(|(s, _)| !generator::can_attach(game, &slots, &protos, s));
-        let Some((slot, _)) = loose else { return };
+        // Части держатся — гаджеты, чьё гнездо пропало с кабиной, уходят в машину (`RecalcGadgets`).
+        let Some((slot, _)) = loose else {
+            crate::gadgets::recalc(world, vehicle);
+            return;
+        };
         if let Some(o) = world.set_part(vehicle, &slot, None) {
             world.add_thing(vehicle, o);
         }
@@ -504,13 +548,19 @@ pub fn vehicle_stats(game: &Game, world: &World, vehicle: i32) -> Stats {
 
 /// База для сравнения (`GetBasePropertyValFromVehicle`): характеристики без изменений гаджетов.
 pub fn vehicle_base_stats(game: &Game, world: &World, vehicle: i32) -> Stats {
-    vehicle_stats(game, world, vehicle)
+    stats_of(game, world, vehicle, &world.parts_of(vehicle), true)
 }
 
 /// То же с другими частями в гнёздах (примерка кабины или кузова — `VEHICLE_HACKED`).
 pub fn vehicle_stats_with(game: &Game, world: &World, vehicle: i32, parts: &std::collections::BTreeMap<String, i32>) -> Stats {
-    use crate::affix::{CONTROL, MAX_DURABILITY, MAX_SPEED, MAX_TORQUE};
+    stats_of(game, world, vehicle, parts, false)
+}
+
+/// Характеристики; `base` — без правок гаджетов (`GetBasePropertyValFromVehicle`).
+fn stats_of(game: &Game, world: &World, vehicle: i32, parts: &std::collections::BTreeMap<String, i32>, base: bool) -> Stats {
+    use crate::affix::{CONTROL, MAX_DURABILITY, MAX_FUEL, MAX_SPEED, MAX_TORQUE};
     let Some(v) = world.get(vehicle) else { return Stats::default() };
+    let val = |o: i32, id: u8| if base { crate::gadgets::base_value(world, vehicle, o, id) } else { crate::affix::get(world, o, id) };
     let cabin = parts.get("CABIN").copied();
     let basket = parts.get("BASKET").copied();
     let mut s = Stats {
@@ -525,15 +575,19 @@ pub fn vehicle_stats_with(game: &Game, world: &World, vehicle: i32, parts: &std:
         for (c, d) in coeffs.iter_mut().zip(dur_coeffs(game, &e.prototype)) {
             *c += d;
         }
-        durability += crate::affix::get(world, o, MAX_DURABILITY);
+        durability += val(o, MAX_DURABILITY);
     }
     (s.piercing, s.blast, s.energy) = (coeffs[0] as i32, coeffs[1] as i32, coeffs[2] as i32);
     s.max_durability = durability as i32;
     s.basket_capacity = basket.and_then(|b| world.get(b)).map_or(0, |e| world.items.basket_capacity(&e.prototype));
     if let Some(c) = cabin {
-        s.max_speed = (crate::affix::get(world, c, MAX_SPEED) * 3.6) as i32;
-        s.torque = crate::affix::get(world, c, MAX_TORQUE) as i32;
-        s.control = (crate::affix::get(world, c, CONTROL) as i32).clamp(0, 100);
+        s.max_speed = (val(c, MAX_SPEED) * 3.6) as i32;
+        s.torque = val(c, MAX_TORQUE) as i32;
+        s.control = (val(c, CONTROL) as i32).clamp(0, 100);
+    }
+    // Объём бака — свойство шасси (гаджеты его меняют).
+    if let Some(ch) = parts.get("CHASSIS").copied() {
+        s.max_fuel = val(ch, MAX_FUEL) as i32;
     }
     let parts: f32 = parts.values().filter_map(|&o| world.get(o)).map(|e| game.prototype_f32(&e.prototype, "Mass").unwrap_or(0.0)).sum();
     let wheels: f32 = game
@@ -1010,6 +1064,25 @@ mod tests {
     use crate::combat::Rand;
 
     /// Машина игрока `r1m1` с частями прототипа по гнёздам — как их заводит бой.
+    /// Гаджет охлаждения орудий в гнезде кабины машины игрока: перезарядка пулемёта −20 % от прототипа, база без
+    /// гаджета — прежняя; снятый — всё как было.
+    #[test]
+    fn gadget_on_cabin() {
+        let (game, mut w, v) = world_with_parts();
+        let (_, first, _) = crate::gadgets::slots(&w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).expect("гнездо гаджета орудий");
+        let gun = w.parts_of(v).into_iter().find(|(s, _)| s.contains("GUN")).map(|(_, o)| o).expect("орудие");
+        let before = crate::affix::get(&w, gun, crate::affix::RECHARGING_TIME);
+        let g = w.create("cooling_system_guns");
+        w.add_thing(v, g);
+        install(&game, &mut w, v, &crate::gadgets::slot_name(first), g, false).expect("гаджет встал");
+        assert_eq!(crate::gadgets::in_slot(&w, v, first), Some(g));
+        let after = crate::affix::get(&w, gun, crate::affix::RECHARGING_TIME);
+        assert!((after - before * 0.8).abs() < 1e-3, "{before} -> {after}");
+        assert!((crate::gadgets::base_value(&w, v, gun, crate::affix::RECHARGING_TIME) - before).abs() < 1e-3);
+        crate::gadgets::remove(&mut w, v, first);
+        assert!((crate::affix::get(&w, gun, crate::affix::RECHARGING_TIME) - before).abs() < 1e-3);
+    }
+
     fn world_with_parts() -> (Game, World, i32) {
         let root = Game::locate(None).expect("папка игры");
         let game = Game::open(root).expect("игра");

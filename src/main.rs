@@ -44,6 +44,7 @@ mod world;
 mod vehicle;
 mod skins;
 mod breakage;
+mod gadgets;
 mod weapongroups;
 
 use anyhow::{bail, Context, Result};
