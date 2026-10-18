@@ -434,8 +434,7 @@ impl Default for Cam {
     }
 }
 
-/// Сообщение панели катсцены (`MsgInfo` из строк карты и `ui_pathToStrings`). Звук, модель и место
-/// портрета читаются, но пока не нужны (звука и моделей людей нет).
+/// Сообщение панели катсцены (`MsgInfo` из строк карты и `ui_pathToStrings`): текст, голос (`sound`), портрет.
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
 pub struct Msg {
@@ -478,6 +477,11 @@ pub struct Panel {
     skip: bool,
     /// Часы панели, мс (`GetCurTime` — настоящее время, без округления кадра).
     pub now_ms: f64,
+    /// Голос сообщения (`SetupSound`, `StopSound`): просьбы окну — `Some(файл)` играть, `None` — стихнуть; копятся, только
+    /// когда их забирают (`collect_voice`). Окно отвечает, звучит ли голос: сообщение держится, пока он звучит.
+    pub voice_events: Vec<Option<String>>,
+    pub collect_voice: bool,
+    pub voice_playing: bool,
 }
 
 impl Panel {
@@ -533,6 +537,10 @@ impl Panel {
 
     /// `Clear`: сообщение убирается (у обычной панели — текст и портрет).
     pub fn clear(&mut self) {
+        if self.showing.is_some() && self.collect_voice {
+            self.voice_events.push(None);
+        }
+        self.voice_playing = false;
         self.showing = None;
         self.end_ms = self.now_ms;
     }
@@ -556,8 +564,12 @@ impl Panel {
         self.scroll = msg.as_ref().is_some_and(|m| m.scroll);
         self.clear();
         let Some(msg) = msg else { return };
-        // Звука пока нет: сообщение держится своё время (`SetupTime`).
+        // `SetupTime`, `SetupSound`: не меньше своего времени и пока звучит голос.
         self.min_time = if msg.time == -1 { 10 } else { msg.time.max(0) as u32 };
+        if !msg.sound.trim().is_empty() && self.collect_voice {
+            self.voice_events.push(Some(msg.sound.trim().to_string()));
+            self.voice_playing = true;
+        }
         self.start_ms = self.now_ms;
         self.showing = Some(id);
         if self.scroll {
@@ -1069,7 +1081,7 @@ impl Cinematic {
             }
         }
         let p = &mut self.panel;
-        if p.showing.is_some() && p.now_ms - p.start_ms >= 1000.0 * p.min_time as f64 {
+        if p.showing.is_some() && p.now_ms - p.start_ms >= 1000.0 * p.min_time as f64 && !p.voice_playing {
             p.clear();
         }
         if p.showing.is_none() {

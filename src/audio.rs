@@ -37,8 +37,9 @@ pub struct Audio {
     next_once: u64,
     /// `rand()` для вариантов `multi`-эффектов: свой, чтобы звук окна не менял случайности игры.
     seed: u32,
-    /// Канал звука перезарядки (`m_soundRechargeChannelId`).
+    /// Канал звука перезарядки (`m_soundRechargeChannelId`) и голоса сообщения катсцены.
     recharge: Option<u64>,
+    voice: Option<u64>,
 }
 
 /// Источник звука узла эффекта (`SgSoundSourceNode`): звук, петля, играющая часть, канал.
@@ -74,7 +75,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None };
         a.apply_volumes(game, settings);
         a
     }
@@ -361,6 +362,19 @@ impl Audio {
             return;
         }
         self.recharge = self.sound.play("S_RECHARGE_WEAPON", 0, None, false);
+    }
+
+    /// Голос сообщения катсцены (`CinemaPanel::SetupSound`: файл двумерно, без петли; `StopSound`). Ответ — звучит ли он.
+    pub fn voice(&mut self, game: &Game, events: Vec<Option<String>>) -> bool {
+        for e in events {
+            if let Some(ch) = self.voice.take() {
+                self.sound.stop(ch);
+            }
+            if let Some(file) = e {
+                self.voice = self.sound.play_file(&game.resolve(&file), GROUP_2D, None, false);
+            }
+        }
+        self.voice.is_some_and(|c| self.sound.is_playing(c))
     }
 
     /// Ушедшие узлы, чьи каналы доиграли, забываются.

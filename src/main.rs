@@ -1125,6 +1125,16 @@ impl App {
             if std::mem::take(&mut drive.recharge_sound) {
                 audio.recharge();
             }
+            // Голос сообщений катсцены: панель ждёт его конца.
+            if let Some(s) = drive.script.as_ref() {
+                let mut sh = s.shared.borrow_mut();
+                let p = &mut sh.cine.panel;
+                p.collect_voice = true;
+                let playing = audio.voice(&self.game, std::mem::take(&mut p.voice_events));
+                if p.showing.is_some() {
+                    p.voice_playing = playing;
+                }
+            }
         }
         let cam = &state.camera;
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
