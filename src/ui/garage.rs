@@ -18,7 +18,7 @@
 
 use super::{Rect, Sprite, Ui};
 use crate::game::Game;
-use crate::garage::{Stats, TradeKind};
+use crate::garage::TradeKind;
 use crate::world::World;
 use std::path::PathBuf;
 
@@ -38,6 +38,8 @@ pub enum Action {
     TradeCancel,
     /// «Перенести всё»: `true` — от игрока мастерской.
     Transfer(bool),
+    /// Орудие гнезда машины игрока — в группу оружия (`WeaponGroupButtonList`).
+    WeaponGroup(String, usize),
 }
 
 /// Кнопка с картинками: обычная, нажатая, под мышью, выключенная; у кнопки службы — ещё
@@ -82,13 +84,11 @@ struct CbList {
 /// Окно машин мастерской (`WorkshopVehicleWnd`).
 struct Showroom {
     wnd: usize,
-    name: Option<usize>,
     price: Option<usize>,
     prev: Option<usize>,
     next: Option<usize>,
     buy: Option<usize>,
     exit: Option<usize>,
-    vals: Vec<(&'static str, usize)>,
     /// Машины прилавка (`m_vehicleObjIdList`) и показанная (`m_vehicleId`, −1 — никакой).
     list: Vec<i32>,
     cur: i32,
@@ -110,10 +110,9 @@ pub struct GarageView {
     /// `GarageWnd` (справа) и окно характеристик (слева).
     pub wnd: usize,
     pub left: Option<usize>,
-    left_name: Option<usize>,
-    vchar: Option<usize>,
-    vals: Vec<(&'static str, usize)>,
-    tabs: [Option<usize>; 3],
+    /// Окно машины игрока слева (`IW_WND_CHARACTERISTICS_LEFT`) и окно машин прилавка (`WorkshopVehicleWnd`).
+    pub left_view: Option<super::vehicle::VehicleView>,
+    room_view: Option<super::vehicle::VehicleView>,
     buttons: Vec<(&'static str, Button)>,
     /// Цены «всего»: заправка, ремонт, перезарядка.
     prices: [Option<usize>; 3],
@@ -126,11 +125,6 @@ pub struct GarageView {
     pub showroom_open: bool,
     /// Нажатое окно (ждёт отпускания над собой).
     pressed: Option<usize>,
-    /// Машина в окне характеристик и в окне машин (`wndTruckPicture` → `ComplexModelWnd`) и что в них показано.
-    left_model: Option<super::model::ModelWnd>,
-    left_shown: String,
-    room_model: Option<super::model::ModelWnd>,
-    room_shown: String,
 }
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
@@ -146,9 +140,6 @@ const GARAGE_BUTTONS: [(&str, Option<&str>); 10] = [
     ("btnRechargeAll", None),
     ("btnRechargeList", Some("ServiceBtnRechargeList_")),
 ];
-
-/// Значения окна характеристик машины (`VehicleCharacteristicsWnd::AuxInfo`).
-const VCHAR_VALUES: [&str; 11] = ["wndMaxHealthVal", "wndMaxFuelVal", "wndPiercingVal", "wndBlastVal", "wndEnergyVal", "wndMaxDurabilityVal", "wndBasketCapacityVal", "wndMaxSpeedVal", "wndTorqueVal", "wndWeightVal", "wndControlVal"];
 
 /// Значения строки детали (`CBButton::AuxInfo`, `CabinButton`, `BasketButton`).
 const ROW_VALUES: [&str; 10] = ["wndName", "wndDurabilityVal", "wndResistPiercingVal", "wndResistBlastVal", "wndResistEnergyVal", "wndWeightVal", "wndPrice", "wndSpeedVal", "wndTorqueVal", "wndControlVal"];
@@ -198,28 +189,9 @@ impl GarageView {
             let pattern_pane = ui.wnds[pattern].pane.clone();
             lists.push(CbList { kind, wnd: l, list_bg, prev, next, pattern, pattern_pane, rows: Vec::new(), first: -1, last: -1, bounds, sel: None });
         }
-        // Характеристики машины: модель машины (`VehicleWnd::GameDataSetup`: `wndTruckPicture` → `ComplexModelWnd`),
-        // вкладка — характеристики.
-        let left = ui.load(game, "data\\if\\dialogs_16_9\\characteristicwnd_left.xml", panel);
-        let (mut left_name, mut vchar, mut tabs) = (None, None, [None; 3]);
-        let mut left_model = None;
-        if let Some(l) = left {
-            if let Some(w) = ui.find(l, "wndTruckPicture") {
-                let m = ui.from_pattern(w, "ComplexModelWnd");
-                left_model = Some(super::model::ModelWnd::complex(ui, m));
-            }
-            if let Some(w) = ui.find(l, "wndCBCharacteristics") {
-                ui.detach(w);
-            }
-            left_name = ui.find(l, "lblName");
-            vchar = ui.load(game, "data\\if\\dialogs_16_9\\vehiclecharacteristicswnd.xml", l);
-            tabs = ["tabBtnVehicleCharacteristics", "tabBtnCBCharacteristics", "tabBtnWeaponGroups"].map(|n| ui.find(l, n));
-            for t in tabs.into_iter().flatten() {
-                ui.wnds[t].style |= super::WS_NOFRAME;
-            }
-            ui.detach(l);
-        }
-        let vals = vchar.map_or(Vec::new(), |v| VCHAR_VALUES.iter().filter_map(|&n| Some((n, ui.find(v, n)?))).collect());
+        // Окно машины игрока слева (`PlayerVehicleWnd`: модель, имя, вкладки, повреждения).
+        let left_view = super::vehicle::VehicleView::new(game, ui, panel, "characteristicwnd_left.xml", true);
+        let left = left_view.as_ref().map(|v| v.wnd);
         // Сделка.
         let trade = ui.load(game, "data\\if\\dialogs_16_9\\znayukakprodatwnd.xml", panel).map(|t| {
             let f = |n: &str| ui.find(t, n);
@@ -227,17 +199,9 @@ impl GarageView {
             ui.detach(t);
             tw
         });
-        // Машины мастерской (`WorkshopVehicleWnd::GameDataSetup`): модель машины, вкладка — характеристики
-        // (`ShowTab(TAB_ID_VEHICLE_CHARACTERISTICS)`), окно кабины и кузова — отцеплено.
-        let mut room_model = None;
-        let showroom = ui.load(game, "data\\if\\dialogs_16_9\\workshopvehiclewnd.xml", panel).map(|w| {
-            if let Some(c) = ui.find(w, "wndTruckPicture") {
-                let m = ui.from_pattern(c, "ComplexModelWnd");
-                room_model = Some(super::model::ModelWnd::complex(ui, m));
-            }
-            if let Some(c) = ui.find(w, "wndCBCharacteristics") {
-                ui.detach(c);
-            }
+        // Машины мастерской (`WorkshopVehicleWnd::GameDataSetup`): окно машины прилавка, кнопки листания и покупки.
+        let room_view = super::vehicle::VehicleView::new(game, ui, panel, "workshopvehiclewnd.xml", false);
+        let showroom = room_view.as_ref().map(|v| v.wnd).map(|w| {
             for (name, key) in [("btnPrev", "showPrev"), ("btnNext", "showNext"), ("btnSkinPrev", "showSkin"), ("btnSkinNext", "showSkin")] {
                 if let Some(b) = ui.find(w, name) {
                     ui.wnds[b].style |= super::WS_NOFRAME;
@@ -245,15 +209,11 @@ impl GarageView {
                     buttons.push((key, Button { wnd: b, images, selected: None, is_selected: false }));
                 }
             }
-            let vchar = ui.load(game, "data\\if\\dialogs_16_9\\vehiclecharacteristicswnd.xml", w);
-            let vals = vchar.map_or(Vec::new(), |v| VCHAR_VALUES.iter().filter_map(|&n| Some((n, ui.find(v, n)?))).collect());
             let f = |n: &str| ui.find(w, n);
-            let room = Showroom { wnd: w, name: f("lblName"), price: f("wndPrice"), prev: f("btnPrev"), next: f("btnNext"), buy: f("btnBuy"), exit: f("btnCancel"), vals, list: Vec::new(), cur: -1 };
-            ui.detach(w);
-            room
+            Showroom { wnd: w, price: f("wndPrice"), prev: f("btnPrev"), next: f("btnNext"), buy: f("btnBuy"), exit: f("btnCancel"), list: Vec::new(), cur: -1 }
         });
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_name, vchar, vals, tabs, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, left_model, left_shown: String::new(), room_model, room_shown: String::new() })
+        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
@@ -327,15 +287,12 @@ impl GarageView {
     fn update_showroom(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32) {
         let Some(room) = self.showroom.as_ref() else { return };
         let cur = world.get(room.cur).filter(|_| room.cur != -1);
-        if let Some(n) = room.name {
-            ui.wnds[n].caption = cur.map_or(String::new(), |e| ui.model_names.get(&e.prototype.to_ascii_lowercase()).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| e.prototype.clone()));
-        }
         if let Some(p) = room.price {
             ui.wnds[p].caption = cur.map_or(String::new(), |_| crate::shop::object_sell_price(game, world, building, room.cur).to_string());
         }
-        let s: Stats = if cur.is_some() { crate::garage::vehicle_stats(game, world, room.cur) } else { Stats::default() };
-        for &(name, w) in &room.vals {
-            ui.wnds[w].caption = if cur.is_none() { String::new() } else { stat(&s, name).to_string() };
+        // Окно машины прилавка (`VehicleWnd::SetVehicleId`): имя, модель, характеристики, кабина и кузов, орудия.
+        if let Some(v) = self.room_view.as_mut() {
+            v.update(ui, game, world, if cur.is_some() { room.cur } else { -1 }, None, 0);
         }
         // `UpdateNextPrevButtonsStates`; раскрасок нет — кнопки скинов выключены.
         for (b, on) in [(room.prev, step(&room.list, room.cur, false) != -1), (room.next, step(&room.list, room.cur, true) != -1), (room.buy, room.cur != -1)] {
@@ -372,6 +329,10 @@ impl GarageView {
 
     /// Закрыть открытый список (`CloseCurrentList`).
     pub fn close_list(&mut self, ui: &mut Ui) {
+        // Примерка кончается со списком: слева снова своя машина.
+        if let Some(v) = self.left_view.as_mut() {
+            v.hack = None;
+        }
         if let Some(i) = self.cur.take() {
             ui.detach(self.lists[i].wnd);
             for (name, b) in &mut self.buttons {
@@ -544,7 +505,8 @@ impl GarageView {
 
     /// Кадр: цены и доступность служб (`GarageWnd::OnNewFrame`, `UpdateActiveStates`), значения
     /// открытого списка, характеристики машины.
-    pub fn update(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, st: Option<&crate::drive::PlayerStatus>, now: u64) {
         use crate::garage as g;
         let services = [
             (g::units_to_refuel(world, vehicle), g::possible_refuel(world, vehicle)),
@@ -593,25 +555,9 @@ impl GarageView {
             self.refresh_showroom(world, building);
             self.update_showroom(ui, game, world, building);
         }
-        // Характеристики (`VehicleWnd::UpdateVehicleName`, `VehicleCharacteristicsWnd::UpdateCharacteristics`):
-        // у своей машины разницы нет — значения без цвета.
-        if let Some(n) = self.left_name {
-            let proto = world.get(vehicle).map_or(String::new(), |e| e.prototype.clone());
-            ui.wnds[n].caption = ui.model_names.get(&proto.to_ascii_lowercase()).filter(|v| !v.is_empty()).cloned().unwrap_or(proto);
-        }
-        let s: Stats = g::vehicle_stats(game, world, vehicle);
-        for &(name, w) in &self.vals {
-            ui.wnds[w].caption = stat(&s, name).to_string();
-        }
-        let _ = self.vchar;
-        // Модели машин: своя слева, показанная в окне машин справа (`SetObjId`; смена частей — `SetupModel`).
-        if let Some(m) = self.left_model.as_mut() {
-            m.show_vehicle(game, world, vehicle, &mut self.left_shown);
-            m.tick(ui);
-        }
-        if let (Some(m), Some(room)) = (self.room_model.as_mut(), self.showroom.as_ref()) {
-            m.show_vehicle(game, world, room.cur, &mut self.room_shown);
-            m.tick(ui);
+        // Машина игрока слева (`PlayerVehicleWnd`): своя или примерка выбранной в списке части.
+        if let Some(v) = self.left_view.as_mut() {
+            v.update(ui, game, world, vehicle, st, now);
         }
     }
 
@@ -651,9 +597,9 @@ impl GarageView {
     pub fn press(&mut self, ui: &Ui, x: f32, y: f32) -> bool {
         self.pressed = self.hit(ui, x, y);
         if self.pressed.is_none() {
-            // Вращение машины мышью (`ComplexModelWnd::OnMouseButton0`).
-            for m in [self.left_model.as_mut(), self.room_model.as_mut()].into_iter().flatten() {
-                if on_screen(ui, m.wnd) && m.press(ui, x, y) {
+            // Окна машин: вкладки, кнопки групп, вращение модели (`ComplexModelWnd::OnMouseButton0`).
+            for v in [self.left_view.as_mut(), self.room_view.as_mut()].into_iter().flatten() {
+                if v.shown(ui) && v.press(ui, x, y) {
                     return true;
                 }
             }
@@ -663,16 +609,23 @@ impl GarageView {
 
     /// `ComplexModelWnd::OnMouseMove` при вращении мышью.
     pub fn motion(&mut self, x: f32, y: f32) {
-        for m in [self.left_model.as_mut(), self.room_model.as_mut()].into_iter().flatten() {
-            m.motion(x, y);
+        for v in [self.left_view.as_mut(), self.room_view.as_mut()].into_iter().flatten() {
+            v.motion(x, y);
         }
     }
 
     /// Отпускание: щелчок по кнопке, нажатой над ней же, — действие (`OnWndNotify`).
     #[allow(clippy::too_many_arguments)]
     pub fn release(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, x: f32, y: f32) -> Option<Action> {
-        for m in [self.left_model.as_mut(), self.room_model.as_mut()].into_iter().flatten() {
-            m.release();
+        let mut group = None;
+        for v in [self.left_view.as_mut(), self.room_view.as_mut()].into_iter().flatten() {
+            if let Some(super::vehicle::Action::Group(slot, g)) = v.release(ui, x, y) {
+                group = Some(Action::WeaponGroup(slot, g));
+            }
+        }
+        if group.is_some() {
+            self.pressed = None;
+            return group;
         }
         let hit = self.hit(ui, x, y).filter(|&w| self.pressed == Some(w));
         self.pressed = None;
@@ -714,9 +667,14 @@ impl GarageView {
                 return Some(Action::Buy(r.obj));
             }
             if let Some(k) = self.lists[i].rows.iter().position(|r| r.wnd == w) {
-                // `CBList::SelectItem`: выбранная строка — своей панелью.
+                // `CBList::SelectItem`: выбранная строка — своей панелью; машина слева показывает её на себе
+                // (`GarageWnd::OnWndNotify(107)` → `PlayerVehicleWnd::SetVehicleId(VEHICLE_HACKED)`).
                 let l = &mut self.lists[i];
                 l.sel = Some(k);
+                let slot = if l.kind == TradeKind::Cabin { "CABIN" } else { "BASKET" };
+                if let Some(v) = self.left_view.as_mut() {
+                    v.hack = Some((slot.to_string(), l.rows[k].obj));
+                }
                 for (n, r) in l.rows.iter().enumerate() {
                     ui.wnds[r.wnd].pane = if n == k { "PaneCBButtonSel".into() } else { l.pattern_pane.clone() };
                 }
@@ -780,10 +738,8 @@ impl GarageView {
             };
             ui.imaged(original, clipped, &local(id), white, tex, [0.0, 0.0, 1.0, 1.0], out);
         }
-        if let Some(k) = self.tabs.iter().position(|&t| t == Some(id)) {
-            // `SelectTabButton`: выбрана первая вкладка — характеристики.
-            let name = ["tabBtnVehicleCharacteristics", "tabBtnCBCharacteristics", "tabBtnWeaponGroups"][k];
-            ui.imaged(original, clipped, &local(id), white, ui.icon_at(name, if k == 0 { 1 } else { 0 }), [0.0, 0.0, 1.0, 1.0], out);
+        for v in [self.left_view.as_ref(), self.room_view.as_ref()].into_iter().flatten() {
+            v.paint(ui, id, original, clipped, mouse, out);
         }
         if let Some(i) = self.cur {
             if let Some(r) = self.lists[i].rows.iter().find(|r| r.picture == Some(id)) {
@@ -800,23 +756,6 @@ impl GarageView {
     pub fn row_obj_at(&self, ui: &Ui, x: f32, y: f32) -> Option<i32> {
         let i = self.cur?;
         self.lists[i].rows.iter().find(|r| r.picture.is_some_and(|p| on_screen(ui, p) && inside(&ui.screen_rect(p), x, y))).map(|r| r.obj)
-    }
-}
-
-/// Значение характеристики по имени окна (`VehicleCharacteristicsWnd::AuxInfo`).
-fn stat(s: &Stats, name: &str) -> i32 {
-    match name {
-        "wndMaxHealthVal" => s.max_health,
-        "wndMaxFuelVal" => s.max_fuel,
-        "wndPiercingVal" => s.piercing,
-        "wndBlastVal" => s.blast,
-        "wndEnergyVal" => s.energy,
-        "wndMaxDurabilityVal" => s.max_durability,
-        "wndBasketCapacityVal" => s.basket_capacity,
-        "wndMaxSpeedVal" => s.max_speed,
-        "wndTorqueVal" => s.torque,
-        "wndWeightVal" => s.weight,
-        _ => s.control,
     }
 }
 

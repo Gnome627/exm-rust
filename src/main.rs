@@ -42,6 +42,7 @@ mod towns;
 mod ui;
 mod world;
 mod vehicle;
+mod weapongroups;
 
 use anyhow::{bail, Context, Result};
 use camera::Camera;
@@ -452,6 +453,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         camera.look_at(ct);
                     }
                     drive.firing = args.fire && now >= args.fire_from;
+                    // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
+                    drive.fire_groups = [drive.firing; crate::weapongroups::GROUPS];
                     for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {imp}");
                         // Меню: открытое забирает `Esc` и `Enter`; в езде `Esc` (`IM_MODE_GAME_MENU`) его открывает.
@@ -1113,8 +1116,12 @@ impl App {
             // сам становится долгим, и игра застревает на низкой частоте кадров.
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
             // Огонь — любой импульс огня по раскладке, клавишами или кнопками мыши (`KEY_LBUTTON` у
-            // `IM_CAR_FIRE_0`); групп орудий пока нет — стреляют все.
-            let fire = ["IM_CAR_FIRE_0", "IM_CAR_FIRE_1", "IM_CAR_FIRE_2", "IM_CAR_FIRE_3", "IM_CAR_FIRE_4", "IM_CAR_FIRE_ALL"].iter().any(|i| self.bindings.held_with(i, &self.keys, self.buttons));
+            // `IM_CAR_FIRE_0`); группа стреляет своим импульсом или `IM_CAR_FIRE_ALL` (`WeaponGroup::CanFire`).
+            let all = self.bindings.held_with("IM_CAR_FIRE_ALL", &self.keys, self.buttons);
+            for (g, imp) in crate::weapongroups::IMPULSES.iter().enumerate() {
+                drive.fire_groups[g] = all || self.bindings.held_with(imp, &self.keys, self.buttons);
+            }
+            let fire = drive.fire_groups.iter().any(|&f| f);
             drive.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;

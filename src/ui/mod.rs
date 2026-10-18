@@ -19,6 +19,7 @@ pub mod journal;
 pub mod map;
 pub mod menu;
 pub mod model;
+pub mod vehicle;
 pub mod msgbox;
 pub mod shop;
 pub mod slots;
@@ -476,6 +477,17 @@ impl Ui {
             out = format!("{}{}{}", &out[..pos], insert, &out[end..]);
         }
         out
+    }
+
+    /// Клавиши импульса (`GetKeysForImpulse`): «"I", "E"», сочетание — через « + ».
+    pub fn impulse_keys_text(&self, impulse: &str) -> String {
+        let keys = self.impulse_keys.get(impulse).cloned().unwrap_or_default();
+        keys.iter().map(|set| set.iter().map(|k| format!("\"{}\"", self.string(k))).collect::<Vec<_>>().join(" + ")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Подсказка кнопки действия (`CreateTooltipForImpulse`): «Клавиши: …».
+    pub fn impulse_tip(&self, impulse: &str) -> String {
+        format!("{}: {}", self.string("KeySet"), self.impulse_keys_text(impulse))
     }
 
     /// Иконка по имени.

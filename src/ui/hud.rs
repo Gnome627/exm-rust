@@ -432,9 +432,6 @@ struct WeaponList {
     /// Полоса заряда: готово и перезарядка (иконка `ChargeBar`).
     bar_ready: Option<PathBuf>,
     bar_recharging: Option<PathBuf>,
-    /// Тип ресурса гнезда (`vehicleparttypes.xml`) и дерево типов — для группы по умолчанию.
-    part_resources: HashMap<String, String>,
-    resources: crate::generator::Resources,
 }
 
 /// Промежуток между группами (`m_bigSpace`), групп всего (`GetNumOfGroups`).
@@ -443,7 +440,7 @@ const WEAPON_GROUPS: usize = 5;
 
 impl WeaponList {
     /// `GameDataSetup` и `WeaponInfoWnd::LoadPattern`: украшения, заготовка строки и её дети.
-    fn new(game: &Game, ui: &mut Ui, wnd: usize) -> Option<WeaponList> {
+    fn new(ui: &mut Ui, wnd: usize) -> Option<WeaponList> {
         let decor_top = ui.find(wnd, "wndDecorTop")?;
         let decor_bottom = ui.find(wnd, "wndDecorBottom")?;
         let base = ui.find(wnd, "WeaponInfoWnd")?;
@@ -457,14 +454,6 @@ impl WeaponList {
             Some(c)
         };
         let pattern = WeaponPattern { ico: take("wndIco")?, charge: take("wndCharge")?, ammo: take("wndAmmo")?, bg: take("wndBg")?, can_shot_bg: take("wndCanShotBg")?, group: take("wndGroup")?, base };
-        let mut part_resources = HashMap::new();
-        if let Ok(doc) = xml::load(&game.root.join("data/gamedata/vehicleparttypes.xml")) {
-            for p in doc.children_named("VehiclePart") {
-                if let (Some(part), Some(res)) = (p.attr("PartName"), p.attr("ResourceName")) {
-                    part_resources.insert(part.trim().to_string(), res.trim().to_string());
-                }
-            }
-        }
         Some(WeaponList {
             wnd,
             decor_top,
@@ -474,21 +463,7 @@ impl WeaponList {
             built: None,
             bar_ready: ui.icon_at("ChargeBar", 0),
             bar_recharging: ui.icon_at("ChargeBar", 1),
-            part_resources,
-            resources: crate::generator::Resources::load(&game.root),
         })
-    }
-
-    /// Группа орудия по умолчанию (`GetDefaultWeaponGroupIdForWeapon`): по типу ресурса гнезда —
-    /// малые 1, большие 2, огромные 3, боковые 4, особые 5; орудие без подтипа — во вторую.
-    fn default_group(&self, slot: &str) -> Option<usize> {
-        let res = self.part_resources.get(slot)?;
-        let r = &self.resources;
-        if !r.kind_of(res, "GUN") {
-            return None;
-        }
-        let groups = ["SMALL_GUN", "BIG_GUN", "GIANT_GUN", "SIDE_GUN", "SPECIAL_WEAPON"];
-        Some(groups.iter().position(|g| r.kind_of(res, g)).unwrap_or(1))
     }
 
     /// `CreateItems`: строки по орудиям в порядке имён гнёзд (части машины лежат в словаре по
@@ -500,7 +475,9 @@ impl WeaponList {
         let mut order: Vec<&GunStatus> = guns.iter().collect();
         order.sort_by(|a, b| a.slot.as_bytes().cmp(b.slot.as_bytes()));
         for g in order {
-            let Some(group) = self.default_group(&g.slot) else { continue };
+            // Строки — по группам оружия (`WeaponInfoList::CreateItems` по менеджеру групп); орудие вне групп не
+            // показывается.
+            let Some(group) = g.group else { continue };
             // `SetupForGun` и `CreateChildren`: каждый ребёнок встаёт поверх прежних.
             let p = &self.pattern;
             let wnd = ui.clone_under(p.base, "WeaponInfoWnd", self.wnd);
@@ -554,7 +531,7 @@ impl WeaponList {
     /// Кадр: строки пересобираются, если сменились орудия (`UpdateOnVehiclePartChanged`); у каждой —
     /// заряд, запас и подсветка «можно стрелять» (`WeaponInfoWnd::UpdateOnNewFrame`).
     fn update(&mut self, ui: &mut Ui, guns: &[GunStatus]) {
-        let key: Vec<(String, String)> = guns.iter().map(|g| (g.slot.clone(), g.prototype.clone())).collect();
+        let key: Vec<(String, String)> = guns.iter().map(|g| (g.slot.clone(), format!("{}:{:?}", g.prototype, g.group))).collect();
         if self.built.as_ref() != Some(&key) {
             self.rebuild(ui, guns);
             self.built = Some(key);
@@ -862,6 +839,53 @@ impl Gauge {
     }
 }
 
+/// Окно повреждений (`DamageInfoWnd`: на главной панели и в окне характеристик машины игрока): здоровье и
+/// топливо — индикаторы, прочность кабины и кузова — цветом картинки.
+#[derive(Default)]
+pub struct DamageInfo {
+    health: Option<Gauge>,
+    fuel: Option<Gauge>,
+    cabin: Option<usize>,
+    basket: Option<usize>,
+}
+
+impl DamageInfo {
+    /// `DamageInfoWnd::GameDataSetup`: здоровье, прочность кабины и кузова, топливо; потом они подняты наверх в
+    /// порядке здоровье, топливо, кабина, кузов.
+    pub fn setup(ui: &mut Ui, root: usize) -> DamageInfo {
+        let health = ui.find(root, "wndHealth").and_then(|p| Gauge::from_pattern(ui, p, "wndLowHpLamp", "wndHpProgressBar", "wndHpValue", "wndHpProgressBarOverlay"));
+        let cabin = ui.find(root, "wndCabinDurability").filter(|&c| ui.wnds[c].class == "ImageWnd").map(|c| ui.from_pattern(c, "ImageWnd"));
+        let basket = ui.find(root, "wndBasketDurability").filter(|&c| ui.wnds[c].class == "ImageWnd").map(|c| ui.from_pattern(c, "ImageWnd"));
+        let fuel = ui.find(root, "wndFuel").and_then(|p| Gauge::from_pattern(ui, p, "wndLowFuelLamp", "wndFuelProgressBar", "wndFuelValue", "wndFuelProgressBarOverlay"));
+        for w in [health.as_ref().map(|h| h.0), fuel.as_ref().map(|f| f.0), cabin, basket].into_iter().flatten() {
+            let parent = ui.wnds[w].parent.unwrap_or(root);
+            ui.move_first(parent, w);
+        }
+        DamageInfo { health: health.map(|h| h.1), fuel: fuel.map(|f| f.1), cabin, basket }
+    }
+
+    /// Кадр (`OnNewFrame`): индикаторы, лампы, цвет прочности частей.
+    pub fn update(&mut self, ui: &mut Ui, st: &crate::drive::PlayerStatus, now: u64) {
+        if let Some(g) = self.health.as_mut() {
+            g.update(ui, st.health.0, st.health.1);
+        }
+        if let Some(g) = self.fuel.as_mut() {
+            g.update(ui, st.fuel.0, st.fuel.1);
+        }
+        for g in [self.health.as_ref(), self.fuel.as_ref()].into_iter().flatten() {
+            if let Some(l) = &g.lamp {
+                l.tick(ui, now);
+            }
+        }
+        for (w, part) in [(self.cabin, st.cabin), (self.basket, st.basket)] {
+            if let Some(w) = w {
+                let (cur, max) = part.unwrap_or((0.0, 0.0));
+                ui.wnds[w].color = durability_color(cur, max);
+            }
+        }
+    }
+}
+
 /// Цвет прочности части (`DurabilityIndicatorInMainInterfaceWnd::GetColorByValue`).
 fn durability_color(cur: f32, max: f32) -> u32 {
     if max == 0.0 {
@@ -1122,10 +1146,7 @@ pub struct Hud {
     pub ui: Ui,
     /// Окна по `id` из `uiwindows.xml`.
     pub windows: HashMap<String, usize>,
-    health: Option<Gauge>,
-    fuel: Option<Gauge>,
-    cabin: Option<usize>,
-    basket: Option<usize>,
+    damage: DamageInfo,
     speedometer: Option<Speedometer>,
     cursor: Option<Cursor>,
     target: Option<TargetInfo>,
@@ -1212,7 +1233,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, health: None, fuel: None, cabin: None, basket: None, speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema };
+        let mut hud = Hud { ui, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1220,7 +1241,7 @@ impl Hud {
         hud.target = hud.windows.get("IW_WND_TARGET_INFO_IN_MAIN_INTERFACE").and_then(|&w| TargetInfo::new(&hud.ui, w));
         hud.radar = hud.windows.get("IW_WND_RADAR").map(|&w| Radar::new(game, &mut hud.ui, w, level));
         hud.weapons = hud.windows.get("IW_WND_WEAPON_INFO_LIST").and_then(|&w| {
-            let list = WeaponList::new(game, &mut hud.ui, w);
+            let list = WeaponList::new(&mut hud.ui, w);
             if list.is_none() {
                 println!("интерфейс: в списке оружия нет заготовок");
             }
@@ -1235,20 +1256,9 @@ impl Hud {
         hud
     }
 
-    /// `DamageInfoWnd::GameDataSetup`: здоровье, прочность кабины и кузова, топливо; потом они
-    /// подняты наверх в порядке здоровье, топливо, кабина, кузов.
     fn setup_damage_info(&mut self) {
         let Some(&root) = self.windows.get("IW_WND_DAMAGEINFO") else { return };
-        let ui = &mut self.ui;
-        let health = ui.find(root, "wndHealth").and_then(|p| Gauge::from_pattern(ui, p, "wndLowHpLamp", "wndHpProgressBar", "wndHpValue", "wndHpProgressBarOverlay"));
-        let cabin = ui.find(root, "wndCabinDurability").filter(|&c| ui.wnds[c].class == "ImageWnd").map(|c| ui.from_pattern(c, "ImageWnd"));
-        let basket = ui.find(root, "wndBasketDurability").filter(|&c| ui.wnds[c].class == "ImageWnd").map(|c| ui.from_pattern(c, "ImageWnd"));
-        let fuel = ui.find(root, "wndFuel").and_then(|p| Gauge::from_pattern(ui, p, "wndLowFuelLamp", "wndFuelProgressBar", "wndFuelValue", "wndFuelProgressBarOverlay"));
-        for w in [health.as_ref().map(|h| h.0), fuel.as_ref().map(|f| f.0), cabin, basket].into_iter().flatten() {
-            let parent = ui.wnds[w].parent.unwrap_or(root);
-            ui.move_first(parent, w);
-        }
-        (self.health, self.fuel, self.cabin, self.basket) = (health.map(|h| h.1), fuel.map(|f| f.1), cabin, basket);
+        self.damage = DamageInfo::setup(&mut self.ui, root);
     }
 
     /// `SpeedometerWnd::GameDataSetup`: табло скорости из `wndSpeedNumber`, стрелка — иконка
@@ -1380,23 +1390,7 @@ impl Hud {
             b.tick(drive.clock_ms());
         }
         let ui = &mut self.ui;
-        if let Some(g) = self.health.as_mut() {
-            g.update(ui, st.health.0, st.health.1);
-        }
-        if let Some(g) = self.fuel.as_mut() {
-            g.update(ui, st.fuel.0, st.fuel.1);
-        }
-        for g in [self.health.as_ref(), self.fuel.as_ref()].into_iter().flatten() {
-            if let Some(l) = &g.lamp {
-                l.tick(ui, now);
-            }
-        }
-        for (w, part) in [(self.cabin, st.cabin), (self.basket, st.basket)] {
-            if let Some(w) = w {
-                let (cur, max) = part.unwrap_or((0.0, 0.0));
-                ui.wnds[w].color = durability_color(cur, max);
-            }
-        }
+        self.damage.update(ui, &st, now);
         if let Some(s) = self.speedometer.as_mut() {
             Self::update_speedometer(ui, s, &st);
         }
@@ -1509,8 +1503,10 @@ impl Hud {
             return;
         };
         match name {
-            // В городе вкладка снаряжения — магазин (`ToggleTab`), его пока нет.
-            "IM_UI_INVENTORY" if inv.town.is_some() => {}
+            // В городе (`ToggleTab(TAB_INVENTORY_VS_SHOP)`): магазин или характеристики; во время разговора — ничего.
+            "IM_UI_INVENTORY" if inv.town.is_some() => {
+                inv.toggle_tab(&mut self.ui, drive, game, "Inventory");
+            }
             // Открыта другая вкладка — на снаряжение (`ToggleTab(TAB_INVENTORY_VS_SHOP)`).
             "IM_UI_INVENTORY" if inv.open && inv.current_tab() != Some("Inventory") && !inv.talking() => inv.open_tab(&mut self.ui, drive, game, "Inventory"),
             "IM_UI_INVENTORY" if inv.open => inv.hide(&mut self.ui, drive),
@@ -1520,6 +1516,14 @@ impl Hud {
             }
             "IM_UI_JOURNAL" => {
                 inv.toggle_tab(&mut self.ui, drive, game, "Journal");
+            }
+            // Характеристики машины (`MotherPanel::GameDataUpdate` 7: `ToggleTab(TAB_CHARACTERISTIC_VS_WORKSHOP)`).
+            "IM_UI_VEHICLE_INFO" => {
+                if inv.toggle_tab(&mut self.ui, drive, game, "Characteristic") {
+                    println!("окно снаряжения закрыто");
+                } else if inv.open {
+                    println!("характеристики машины");
+                }
             }
             // Карта (`MotherPanel::GameDataUpdate` 6: `ToggleTab(TAB_MAP)`).
             "IM_UI_MAP" => {

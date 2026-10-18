@@ -1156,6 +1156,8 @@ pub struct GunStatus {
     pub recharging: f32,
     pub with_charging: bool,
     pub pool: Option<u32>,
+    /// Группа оружия гнезда (`GetWeaponGroupIdForWeapon`).
+    pub group: Option<usize>,
 }
 
 /// Удар по машине игрока для интерфейса (сообщение 66561 из `Vehicle::InflictDamage`): где
@@ -1235,6 +1237,8 @@ pub struct Drive {
     pub locked: Option<Who>,
     /// Гашетка нажата.
     pub firing: bool,
+    /// Нажаты ли импульсы групп оружия (`IM_CAR_FIRE_0`…`4` или `IM_CAR_FIRE_ALL`).
+    pub fire_groups: [bool; crate::weapongroups::GROUPS],
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
     tracers: Vec<(Vec3, Vec3, f32)>,
     seed: u32,
@@ -1524,6 +1528,7 @@ impl Drive {
             seen_for: 0.0,
             locked: None,
             firing: false,
+            fire_groups: [false; crate::weapongroups::GROUPS],
             tracers: Vec::new(),
             seed: 0x2545_f491,
             shots: 0,
@@ -2069,6 +2074,22 @@ impl Drive {
         }
     }
 
+    /// `Gun::OnEvent(GE_CINEMATIC_ENTER_FADE_IN)`: орудие, застигнутое катсценой посреди очереди, встаёт в `STAND1`
+    /// и перестаёт стрелять.
+    fn cinematic_guns(&mut self) {
+        let fade_in = self.script.as_ref().is_some_and(|s| s.shared.borrow().cine_events.iter().any(|e| *e == crate::cinematic::Event::EnterFadeIn));
+        if !fade_in {
+            return;
+        }
+        let guns = std::iter::once(&mut self.player).chain(self.others.iter_mut()).flat_map(|u| u.guns.iter_mut()).chain(self.turrets.iter_mut().map(|t| &mut t.gun));
+        for g in guns {
+            if g.node_action != crate::anim::STAND1 {
+                g.set_node_action(crate::anim::STAND1);
+                g.is_firing = false;
+            }
+        }
+    }
+
     /// Точки пути на земле.
     fn path_points(&self, path: &[glam::Vec2], level: &Level) -> Vec<Vec3> {
         path.iter().map(|p| Vec3::new(p.x, level.terrain.height(p.x, p.y), p.y)).collect()
@@ -2388,7 +2409,14 @@ impl Drive {
             _ => self.unit(who).map_or(0, |u| u.guns.len()),
         };
         let belong = self.belong(who, level);
+        // Орудия игрока стреляют группами (`WeaponGroupManager::KeepFire`): орудие вне групп молчит.
+        let groups = (who == Who::Player).then(|| self.script.as_ref().map(|s| s.shared.borrow().world.weapon_groups.clone()).unwrap_or_default());
+        let all_firing = firing;
         for index in 0..count {
+            let firing = match &groups {
+                Some(g) => all_firing && g.group_of(&self.gun(who, index).spec.slot).is_some_and(|i| self.fire_groups[i]),
+                None => all_firing,
+            };
             // Прочность орудия на нуле — оно молчит (`IsDurabilityEnoughForFiring`).
             let durable = self.unit(who).is_none_or(|u| {
                 let p = &u.parts[u.guns[index].base];
@@ -4042,6 +4070,7 @@ impl Drive {
         self.run_scripts(game, level);
         self.met_targets();
         self.town_cinematic_events(level);
+        self.cinematic_guns();
         self.spawn_convoys(game, level);
         self.fight(game, level);
         self.infect(game, level);
@@ -4634,6 +4663,7 @@ impl Drive {
     /// Орудия игрока, что стоят на машине.
     pub fn player_guns(&self) -> Vec<GunStatus> {
         let u = &self.player;
+        let groups = self.script.as_ref().map(|s| s.shared.borrow().world.weapon_groups.clone()).unwrap_or_default();
         u.guns
             .iter()
             .filter(|g| u.parts[g.base].attached())
@@ -4651,6 +4681,7 @@ impl Drive {
                     recharging: g.charging.unwrap_or(0.0),
                     with_charging: g.spec.with_charging,
                     pool: g.pool,
+                    group: groups.group_of(&g.spec.slot),
                 }
             })
             .collect()

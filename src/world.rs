@@ -269,6 +269,8 @@ pub struct World {
     pub met_objs: Vec<i32>,
     /// Ворота городов (`GateState`, `GateTime`): их ведёт бой, сейв пишет отсюда.
     pub gates: HashMap<i32, (u8, f32)>,
+    /// Группы оружия машины игрока (`WeaponGroupManager`).
+    pub weapon_groups: crate::weapongroups::WeaponGroups,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
     pub part_ids: HashMap<String, i32>,
 }
@@ -905,6 +907,16 @@ impl World {
 
     pub fn get_mut(&mut self, id: i32) -> Option<&mut Entity> {
         self.entities.get_mut(usize::try_from(id).ok()?)
+    }
+
+    /// Гнёзда с орудиями машины игрока (`help::GetGunsForVehicle`: орудия и составные орудия).
+    pub fn player_gun_slots(&self) -> Vec<String> {
+        let Some(v) = self.player_vehicle() else { return Vec::new() };
+        self.parts_of(v)
+            .into_iter()
+            .filter(|(_, o)| self.get(*o).is_some_and(|e| crate::affix::GUN_CLASSES.contains(&e.class.as_str()) || e.class == "CompoundGun"))
+            .map(|(s, _)| s)
+            .collect()
     }
 
     /// Машина игрока — первая машина среди детей игрока.

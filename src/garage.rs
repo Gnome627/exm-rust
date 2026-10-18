@@ -485,7 +485,7 @@ pub struct Stats {
 }
 
 /// Коэффициенты прочности части против видов урона (`DurCoeffsForDamageTypes`).
-fn dur_coeffs(game: &Game, proto: &str) -> [f32; 4] {
+pub fn dur_coeffs(game: &Game, proto: &str) -> [f32; 4] {
     let mut out = [0.0; 4];
     if let Some(text) = game.prototype_attr(proto, "DurCoeffsForDamageTypes") {
         for (c, t) in out.iter_mut().zip(text.split(|ch: char| "(), ;\t".contains(ch)).filter(|t| !t.is_empty())) {
@@ -499,10 +499,20 @@ fn dur_coeffs(game: &Game, proto: &str) -> [f32; 4] {
 /// с кузовом (`GetFullDurabilityCoeffForDamageType`, `GetMaxFullDurability`), вместимость кузова,
 /// скорость, мощность и управление кабины, масса (части, груз, колёса — `Vehicle::GetMass`).
 pub fn vehicle_stats(game: &Game, world: &World, vehicle: i32) -> Stats {
+    vehicle_stats_with(game, world, vehicle, &world.parts_of(vehicle))
+}
+
+/// База для сравнения (`GetBasePropertyValFromVehicle`): характеристики без изменений гаджетов.
+pub fn vehicle_base_stats(game: &Game, world: &World, vehicle: i32) -> Stats {
+    vehicle_stats(game, world, vehicle)
+}
+
+/// То же с другими частями в гнёздах (примерка кабины или кузова — `VEHICLE_HACKED`).
+pub fn vehicle_stats_with(game: &Game, world: &World, vehicle: i32, parts: &std::collections::BTreeMap<String, i32>) -> Stats {
     use crate::affix::{CONTROL, MAX_DURABILITY, MAX_SPEED, MAX_TORQUE};
     let Some(v) = world.get(vehicle) else { return Stats::default() };
-    let cabin = world.part_in(vehicle, "CABIN");
-    let basket = world.part_in(vehicle, "BASKET");
+    let cabin = parts.get("CABIN").copied();
+    let basket = parts.get("BASKET").copied();
     let mut s = Stats {
         max_health: v.health.map_or(0.0, |h| h.1) as i32,
         max_fuel: world.fuel.get(&vehicle).map_or_else(|| world.part_in(vehicle, "CHASSIS").and_then(|c| world.get(c)).and_then(|e| game.prototype_f32(&e.prototype, "MaxFuel")).unwrap_or(0.0), |f| f.1) as i32,
@@ -525,7 +535,7 @@ pub fn vehicle_stats(game: &Game, world: &World, vehicle: i32) -> Stats {
         s.torque = crate::affix::get(world, c, MAX_TORQUE) as i32;
         s.control = (crate::affix::get(world, c, CONTROL) as i32).clamp(0, 100);
     }
-    let parts: f32 = world.parts_of(vehicle).values().filter_map(|&o| world.get(o)).map(|e| game.prototype_f32(&e.prototype, "Mass").unwrap_or(0.0)).sum();
+    let parts: f32 = parts.values().filter_map(|&o| world.get(o)).map(|e| game.prototype_f32(&e.prototype, "Mass").unwrap_or(0.0)).sum();
     let wheels: f32 = game
         .prototype_chain(&v.prototype)
         .iter()

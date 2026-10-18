@@ -393,6 +393,16 @@ const PHYSICAL: &[&str] = &[
 ];
 
 impl Catalog {
+    /// Размер типа ресурса гнезда в клетках (`Resource::GetGeomSize`).
+    pub fn slot_geom(&self, slot: &str) -> Option<(i32, i32)> {
+        self.part_resource.get(slot).and_then(|r| self.geom.get(r)).copied()
+    }
+
+    /// Тип ресурса гнезда машины (`GetResourceNameByVehiclePartName`), нижним регистром.
+    pub fn part_resource(&self, slot: &str) -> Option<&str> {
+        self.part_resource.get(slot).map(String::as_str)
+    }
+
     pub fn load(game: &Game) -> Self {
         let mut c = Catalog { max_size: (13, 12), ground_size: (18, 300), resources: crate::generator::Resources::load(&game.root), ..Default::default() };
         // Размер типа: свой `geomsize` или родителя (`Resource::Resource(parent)`).

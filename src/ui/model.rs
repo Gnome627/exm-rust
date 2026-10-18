@@ -374,29 +374,6 @@ impl ModelWnd {
         true
     }
 
-    /// Машина реестра (`ComplexModelWnd::SetObjId` → `SetupModel`): прототип и части в гнёздах, пустое гнездо —
-    /// без части, как пересборка машины игрока. Возвращает, что показано (сменилось — поставить заново).
-    pub fn show_vehicle(&mut self, game: &Game, world: &crate::world::World, vehicle: i32, shown: &mut String) {
-        let Some(proto) = world.get(vehicle).map(|e| e.prototype.clone()) else {
-            if !shown.is_empty() {
-                shown.clear();
-                self.nodes.clear();
-            }
-            return;
-        };
-        let parts = world.parts_of(vehicle);
-        let refit: Vec<(String, String)> = crate::generator::slots(game, &proto)
-            .iter()
-            .filter(|s| s.parent.is_some())
-            .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| world.get(o)).map_or(String::new(), |e| e.prototype.clone())))
-            .collect();
-        let key = format!("{vehicle}:{proto}:{refit:?}");
-        if *shown != key {
-            *shown = key;
-            self.set_vehicle(game, &proto, &refit);
-        }
-    }
-
     /// `ComplexModelWnd::SetupForGun` (тело и ствол в точке `LP_GUN` относительно середины их габаритов) и
     /// `SetupForCompoundGun` (все орудия установки — в начале координат, без сдвига к середине).
     pub fn set_gun(&mut self, game: &Game, prototype: &str) -> bool {

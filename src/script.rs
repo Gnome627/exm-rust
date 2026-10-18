@@ -1240,6 +1240,19 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
         // просьба уходит интерфейсу (`Shared::ask`), сопрограмма уступает, а ответ (номер кнопки)
         // возвращает её к жизни (`Script::answer`). Сообщения без строки — -1, как в оригинале; вне
         // сопрограммы ждать нельзя — «Отмена» (3).
+        // Группы оружия: запомнить перед тем, как отнять машину, вернуть после (`WeaponGroupManager`).
+        (Handle::Global(g), "SaveWeaponGroups") if g == "WeaponGroupManager" => f!(move |lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().world.weapon_groups.save();
+            Ok(())
+        }),
+        (Handle::Global(g), "RestoreWeaponGroups") if g == "WeaponGroupManager" => f!(move |lua, _: Variadic<Value>| {
+            let sh = shared(lua);
+            let mut sh = sh.borrow_mut();
+            let w = &mut sh.world;
+            let (guns, catalog) = (w.player_gun_slots(), w.items.clone());
+            w.weapon_groups.restore(&catalog, &guns);
+            Ok(())
+        }),
         (Handle::Global(g), "ShowMsgBox") if g == "MsgManager" => {
             lua.load("return function(self, id, pause) local co = coroutine.running() local r = __AskMsgBox(id, pause, co ~= nil) if r then return r end return coroutine.yield('msgbox') end")
                 .set_name("ShowMsgBox")
@@ -2056,6 +2069,10 @@ impl Script {
                 sh.world.relations.borrow_mut().load_format1(rel);
             }
             if let Some(g) = &l.gui {
+                // Группы оружия (`WeaponGroupManager::LoadFromXml`).
+                if let Some(wg) = g.child("WeaponGroupManager") {
+                    sh.world.weapon_groups = crate::weapongroups::WeaponGroups::load_xml(wg);
+                }
                 if let Some(li) = g.child("LevelInfoManager") {
                     sh.levels.load_save(li);
                 }
@@ -2622,6 +2639,16 @@ impl Script {
         let teams = std::mem::take(&mut self.shared.borrow_mut().world.dynamic.new_teams);
         for t in teams {
             attach_ai(&self.lua, t);
+        }
+        // Группы оружия по машине игрока (`ValidateWeaponGroups` при смене машины, `OnVehiclePartChanged`).
+        {
+            let mut sh = self.shared.borrow_mut();
+            let w = &mut sh.world;
+            let guns = w.player_gun_slots();
+            let catalog = w.items.clone();
+            if w.player_vehicle().is_some() {
+                w.weapon_groups.validate(&catalog, &guns);
+            }
         }
         // Встреченное за шаг — в энциклопедию (`EncyclopaediaWnd::GameDataUpdate`).
         {

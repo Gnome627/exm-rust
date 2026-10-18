@@ -336,6 +336,8 @@ pub struct Inventory {
     bags_shown: bool,
     /// Мастерская (`GarageWnd`, характеристики, сделка) и идущая сделка.
     garage: Option<super::garage::GarageView>,
+    /// Окно машины игрока справа (`IW_WND_CHARACTERISTICS_RIGHT`, `OnCharacteristics`).
+    chars: Option<super::vehicle::VehicleView>,
     trade: Option<crate::garage::Trade>,
     /// Машина мастерской в сделке (`IW_WND_WORKSHOP_INVENTORY`): окно, кабина, кузов и его сетка.
     ws_inv: Option<usize>,
@@ -479,6 +481,7 @@ impl Inventory {
             ui.detach(w);
         }
         let garage = super::garage::GarageView::new(game, ui, panel);
+        let chars = super::vehicle::VehicleView::new(game, ui, panel, "characteristicwnd_right.xml", true);
         let mut shop = ShopView::new(game, ui, panel);
         // Сетка прилавка орудий из заготовки вкладки; на экран её ставит выбор вкладки.
         let counter = shop.as_mut().and_then(|s| {
@@ -505,7 +508,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -571,9 +574,13 @@ impl Inventory {
         // Мастерская (`OnWorkshop`); сделка — машины игрока и мастерской и окно сделки (`OnStartTrade`).
         let workshop = tab == Some("Characteristic") && self.town.is_some() && self.workshop_building.is_some();
         let trade = workshop && self.trade.is_some();
-        attach(ui, self.inv_wnd, field || shop || trade, self.panel);
+        // Характеристики (`OnCharacteristics`): вкладка без мастерской или «Инвентарь» в городе без магазина —
+        // кузов слева, окно машины игрока справа (площадь города остаётся).
+        let chars = (tab == Some("Characteristic") && !workshop) || (tab == Some("Inventory") && self.town.is_some() && self.shop_building.is_none());
+        attach(ui, self.inv_wnd, field || shop || trade || chars, self.panel);
         attach(ui, self.ws_inv, trade, self.panel);
-        self.bags_shown = field || shop || trade;
+        attach(ui, self.chars.as_ref().map(|c| c.wnd), chars, self.panel);
+        self.bags_shown = field || shop || trade || chars;
         if let Some(g) = self.garage.as_mut() {
             // Мастерская снова открывается с `GarageWnd` (`OnWorkshop`), а не с окна машин.
             if !workshop {
@@ -762,6 +769,10 @@ impl Inventory {
             return true;
         }
         if self.town.is_some() {
+            if tab == "Inventory" && self.shop_building.is_some() {
+                self.open_shop(ui, drive, game);
+                return false;
+            }
             // В городе вкладок журнала нет, но клавиши их открывают поверх площади (`OnQuestLog`).
             self.set_view(ui, Some(tab));
             if tab == "Questlog" {
@@ -773,6 +784,7 @@ impl Inventory {
             } else if let Some(j) = self.journal.as_mut().filter(|_| tab == "Journal") {
                 j.shown(ui, drive, game);
             }
+            self.refresh(ui, drive, game);
             return false;
         }
         self.open_tab(ui, drive, game, tab);
@@ -1005,9 +1017,16 @@ impl Inventory {
                 ui.wnds[tm].caption = ui.wnds[m].caption.clone();
             }
         }
+        // Окно машины игрока (`VehicleWnd::OnNewFrame`, `DamageInfoWnd`).
+        if let (Some(c), Some(script)) = (self.chars.as_mut().filter(|c| c.shown(ui)), drive.script.as_ref()) {
+            let st = drive.player_status();
+            c.update(ui, game, &script.shared.borrow().world, self.vehicle.unwrap_or(-1), Some(&st), drive.clock_ms());
+        }
         if self.in_workshop() && self.trade.is_none() {
+            let st = drive.player_status();
+            let now = drive.clock_ms();
             if let (Some(g), Some(script), Some(b), Some(v)) = (self.garage.as_mut(), drive.script.as_ref(), self.workshop_building, self.vehicle) {
-                g.update(ui, game, &script.shared.borrow().world, b, v);
+                g.update(ui, game, &script.shared.borrow().world, b, v, Some(&st), now);
             }
             return;
         }
@@ -1268,6 +1287,9 @@ impl Inventory {
         if let Some(g) = self.garage.as_mut() {
             g.motion(x, y);
         }
+        if let Some(c) = self.chars.as_mut() {
+            c.motion(x, y);
+        }
         if self.talking {
             if let Some(t) = self.talk.as_mut() {
                 t.mouse_move(ui, x, y);
@@ -1463,6 +1485,9 @@ impl Inventory {
             if self.held.is_none() && self.garage.as_mut().is_some_and(|g| g.press(ui, x, y)) {
                 return false;
             }
+            if self.held.is_none() && self.chars.as_mut().is_some_and(|c| c.shown(ui) && c.press(ui, x, y)) {
+                return false;
+            }
             self.pressed = self.button_at(ui, x, y);
             if self.in_shop() && self.held.is_none() {
                 if let Some(s) = self.shop.as_ref() {
@@ -1535,6 +1560,12 @@ impl Inventory {
             }
             self.refresh(ui, drive, game);
         }
+        if let Some(c) = self.chars.as_mut() {
+            if let Some(super::vehicle::Action::Group(slot, g)) = c.release(ui, x, y) {
+                weapon_group(drive, &slot, g);
+                return false;
+            }
+        }
         if self.held.is_none() {
             let action = match (self.garage.as_mut(), drive.script.as_ref(), self.workshop_building, self.vehicle) {
                 (Some(g), Some(script), Some(b), Some(v)) => g.release(ui, game, &script.shared.borrow().world, b, v, x, y),
@@ -1584,10 +1615,10 @@ impl Inventory {
         if button.is_some() && button == self.exit {
             return self.escape(ui, drive);
         }
-        // Вкладка (`OnTabBtnClick`): в пути — снаряжение, в городе — магазин; прочие здания
-        // города пока не сделаны.
+        // Вкладка (`OnTabBtnClick` → `SetCurTab`): в пути — снаряжение, характеристики, журналы, карта; в городе —
+        // магазин или характеристики, мастерская или характеристики, бар, второе здание.
         if let Some(tab) = self.tab_at(ui, x, y) {
-            if self.town.is_none() && matches!(tab, "Inventory" | "Questlog" | "Journal" | "Map") && self.cur_tab != Some(tab) {
+            if self.town.is_none() && matches!(tab, "Inventory" | "Characteristic" | "Questlog" | "Journal" | "Map") && self.cur_tab != Some(tab) {
                 self.open_tab(ui, drive, game, tab);
             } else if self.town.is_some() && matches!(tab, "Questlog" | "Journal" | "Map") && self.cur_tab != Some(tab) {
                 // В городе журнал заданий и журнал ложатся поверх площади (`SetCurTab` → `OnQuestLog`,
@@ -1595,6 +1626,9 @@ impl Inventory {
                 self.toggle_tab(ui, drive, game, tab);
             } else if tab == "Inventory" && self.shop_building.is_some() && !self.in_shop() {
                 self.open_shop(ui, drive, game);
+            } else if self.town.is_some() && ((tab == "Inventory" && self.shop_building.is_none()) || (tab == "Characteristic" && self.workshop_building.is_none())) && self.cur_tab != Some(tab) {
+                self.set_view(ui, Some(tab));
+                self.refresh(ui, drive, game);
             } else if tab == "Characteristic" && self.workshop_building.is_some() && self.town.is_some() && !self.in_workshop() {
                 self.set_view(ui, Some("Characteristic"));
                 println!("мастерская открыта");
@@ -1690,6 +1724,7 @@ impl Inventory {
                 }
             }
             Action::TradeCancel => self.trade_cancel(ui, drive),
+            Action::WeaponGroup(slot, g) => weapon_group(drive, &slot, g),
             Action::TradeBuy => {
                 // `CheckGold`, потом `CheckLeftItems`: остались предметы на продаваемой части — вопрос.
                 let Some(t) = self.trade.as_ref() else { return };
@@ -1957,6 +1992,9 @@ impl Inventory {
         if let Some(g) = self.garage.as_ref() {
             g.paint(ui, id, original, clipped, self.mouse, out);
         }
+        if let Some(c) = self.chars.as_ref() {
+            c.paint(ui, id, original, clipped, self.mouse, out);
+        }
         let hidden = self.held.as_ref().filter(|h| h.started).and_then(|h| Some((h.from, h.slot.as_deref()?)));
         self.slots.paint(ui, id, original, clipped, hidden, out);
         if let Some(s) = self.shop.as_ref().filter(|_| self.in_shop()) {
@@ -2122,4 +2160,15 @@ fn overlap(a: &Rect, b: &Rect) -> bool {
     let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
     let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
     w > 0.001 && h > 0.001
+}
+
+/// Кнопка группы оружия в окне машины игрока (`WeaponGroupButtonList::AddWeaponToGroup` →
+/// `AddWeaponToWeaponGroup`): орудие гнезда — в группу `g`.
+fn weapon_group(drive: &Drive, slot: &str, g: usize) {
+    let Some(script) = drive.script.as_ref() else { return };
+    let mut sh = script.shared.borrow_mut();
+    let w = &mut sh.world;
+    let has_gun = w.player_gun_slots().iter().any(|s| s == slot);
+    let catalog = w.items.clone();
+    w.weapon_groups.add(&catalog, slot, Some(g), has_gun);
 }
