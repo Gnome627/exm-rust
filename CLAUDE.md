@@ -110,7 +110,7 @@ engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1
 `EXM_DEBUG_WANDER=1` — их же каждый шаг.
 
 Звука в прогоне со снимком нет (только в окне): смены музыки боя прогон печатает сам (`музыка боя — тревога`),
-`EXM_DEBUG_RADIO=1` — сообщения радио; кадр ролика — `exm --shot к.png --video dataideo\intro_rus_field.wmv --drive 45`.
+`EXM_DEBUG_RADIO=1` — сообщения радио; кадр ролика — `exm --shot к.png --video data/video/intro_rus_field.wmv --drive 45`.
 
 Снимок читать инструментом Read. Лог `--drive` печатает позицию, высоту опоры под машиной,
 скорость, число колёс на земле и число сбитых объектов. Высоту рельефа для сверки даёт
