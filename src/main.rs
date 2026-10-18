@@ -43,6 +43,7 @@ mod ui;
 mod world;
 mod vehicle;
 mod skins;
+mod breakage;
 mod weapongroups;
 
 use anyhow::{bail, Context, Result};
@@ -1756,7 +1757,7 @@ fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
     let sh = script.shared.borrow();
     let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
     println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new() })
+    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new() })
 }
 
 /// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
@@ -1793,7 +1794,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if level.player.is_none() {
         if let Some(p) = carry.passed.as_ref() {
             let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
-            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new() });
+            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new() });
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;

@@ -202,6 +202,22 @@ pub struct PlayerStart {
     pub id: Option<i32>,
     /// Анимации частей из сейва (`PhysicBody::LoadRuntimeValues`: `AnimAction`, `CurAnimTime` в `Runtime` гнезда).
     pub anims: Vec<(String, usize, i32)>,
+    /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
+    pub groups: Vec<(String, Vec<Option<f32>>, usize)>,
+}
+
+/// Повреждения мешей частей машины сейва.
+pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize)> {
+    let Some(ps) = obj.child("Parts") else { return Vec::new() };
+    ps.children
+        .iter()
+        .filter_map(|p| {
+            let rt = p.child("Runtime")?;
+            let health: Vec<Option<f32>> = (0..).map_while(|i| rt.attr(&format!("MpHealth{i}")).map(|v| v.trim().parse().ok())).collect();
+            let cfg = rt.attr("Cfg").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            (!health.is_empty() || cfg != 0).then(|| (p.name.clone(), health, cfg))
+        })
+        .collect()
 }
 
 /// Анимации частей машины сейва: гнездо, действие, сколько сыграно.
@@ -547,6 +563,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         absent: Vec::new(),
         absent_wheels: Vec::new(),
         anims: scene_anims(car),
+        groups: scene_groups(car),
         id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
         name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
@@ -577,6 +594,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                 absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
                 id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
                 anims: scene_anims(obj),
+                groups: scene_groups(obj),
                 name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),

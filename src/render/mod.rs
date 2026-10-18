@@ -1513,6 +1513,40 @@ impl Renderer {
         self.dynamic_keys[handle].0 = new;
     }
 
+    /// Конфигурация мешей подвижной (`PROP_DM_CFG`: разбитые варианты групп): меши и материалы той же модели и скина
+    /// с другим набором мешей; анимация (её кадр и действие) и место остаются.
+    pub fn set_dynamic_cfg(&mut self, game: &Game, handle: usize, cfg: usize) {
+        let Some((key, _)) = self.dynamic_keys.get(handle).cloned() else { return };
+        if key.2 == cfg || key.0.is_empty() {
+            return;
+        }
+        let new = (key.0.clone(), key.1, cfg);
+        if self.cached(game, &new).is_none() {
+            return;
+        }
+        let (mut meshes, materials, _, model) = self.dynamic_cache[&new].clone();
+        let old = self.dynamic[handle].anim.take();
+        let anim = old.and_then(|a| {
+            let mut n = Animated::new(model.clone(), &meshes)?;
+            for &i in &n.meshes {
+                if let Some(m) = model.meshes.get(meshes[i].source) {
+                    meshes[i].vertices = vertex_buffer(&self.device, &m.vertices);
+                }
+            }
+            n.info = a.info;
+            n.manual = a.manual;
+            Some(Box::new(n))
+        });
+        let d = &mut self.dynamic[handle];
+        d.meshes = meshes;
+        d.materials = materials;
+        d.anim = anim;
+        if let Some(a) = d.anim.as_mut() {
+            a.upload(&self.queue, &d.meshes);
+        }
+        self.dynamic_keys[handle].0 = new;
+    }
+
     /// Скин подвижной сейчас.
     pub fn dynamic_skin(&self, handle: usize) -> Option<usize> {
         self.dynamic_keys.get(handle).map(|k| k.0 .1)

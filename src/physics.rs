@@ -88,6 +88,9 @@ pub struct Impact {
     pub collider: ColliderHandle,
     pub obstacle: Obstacle,
     pub speed: f32,
+    /// Точка и нормаль касания (`DamageInfo::hitPos`, `hitDir` удара).
+    pub point: glam::Vec3,
+    pub normal: glam::Vec3,
 }
 
 /// Во что попала пуля.
@@ -798,10 +801,11 @@ impl Physics {
                     } else {
                         Obstacle::Fixed
                     };
-                    self.impacts.push(Impact { collider: own, obstacle, speed });
+                    let (p, n) = (glam::Vec3::new(point.x, point.y, point.z), glam::Vec3::new(manifold.data.normal.x, manifold.data.normal.y, manifold.data.normal.z));
+                    self.impacts.push(Impact { collider: own, obstacle, speed, point: p, normal: n });
                     // Вторая машина получает свой удар от того же касания.
                     if other_is_car {
-                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed });
+                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed, point: p, normal: -n });
                     }
                 }
             }

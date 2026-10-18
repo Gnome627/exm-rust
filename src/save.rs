@@ -210,6 +210,8 @@ pub struct Snapshot<'a> {
     pub unit_parts: HashMap<i32, UnitState>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
     pub part_anims: &'a HashMap<i32, Vec<(String, usize, i32)>>,
+    /// Повреждения мешей частей машин боя (`VehiclePart::SaveRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
+    pub part_groups: HashMap<i32, Vec<(String, Vec<f32>, usize)>>,
     /// Менеджеры странников, их команды в бою и состояния команд скриптов (путь, строй).
     pub wanderers: &'a [crate::wanderers::Manager],
     pub wander_teams: &'a HashMap<i32, crate::wanderers::Team>,
@@ -230,6 +232,15 @@ fn fmt_quat(q: glam::Quat) -> String {
 
 /// Анимация части (`PhysicBody::SaveRuntimeValues`): `AnimAction`, если не 0, и `CurAnimTime`, если больше 0.
 fn write_anim(s: &Snapshot, vehicle: i32, slot: &str, rt: &mut Element) {
+    // Повреждения мешей (`VehiclePart::SaveRuntimeValues`: `MpHealth<i>` каждой группы; `PhysicBody`: `Cfg`, если не 0).
+    if let Some((_, health, cfg)) = s.part_groups.get(&vehicle).and_then(|g| g.iter().find(|(p, _, _)| p.eq_ignore_ascii_case(slot))) {
+        if *cfg != 0 {
+            rt.set("Cfg", *cfg);
+        }
+        for (i, h) in health.iter().enumerate() {
+            rt.set(&format!("MpHealth{i}"), format!("{h:.3}"));
+        }
+    }
     let Some(&(_, action, ms)) = s.part_anims.get(&vehicle).and_then(|a| a.iter().find(|(p, _, _)| p.eq_ignore_ascii_case(slot))) else { return };
     if action != 0 {
         rt.set("AnimAction", action);

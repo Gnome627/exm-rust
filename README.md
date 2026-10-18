@@ -526,6 +526,16 @@ IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в 
 `GetNodeElapsedAnimationTimeInMs`); загрузка ставит действие узлу орудия и стволу и догоняет время. Ворота городов —
 своими `GateState`/`GateTime`. Подвеска колёс — кадр по ходу колеса (`_UpdateSuspensions`), время её не двигает.
 
+Повреждения частей по группам мешей — **сделаны** (18.10.2026; `src/breakage.rs`), по `VehiclePart::BreakModel`,
+`_CalcMeshToBreak`, `_OnDurabilityValueAfterChange`, `_InitModelMeshes`: здоровье каждой группы мешей части — из
+`<GroupsHealth>` прототипа или прочность поровну; удар (снаряд — точка и полёт, волна — часть к центру волны, таран —
+касание, не вода) лучом 8 м в осях части выбирает видимый меш, его группа теряет износ прочности, вариант меша
+сдвигается к разбитому (смена конфигурации у подвижной — `Renderer::set_dynamic_cfg`, анимация остаётся); ремонт
+лечит каждую группу на прирост прочности; машина игрока при пересборке сохраняет повреждения. Сейв — `MpHealth<i>`
+и `Cfg` в `Runtime` гнезда. Тест `breakage::tests::bug_cabin_breaks_and_repairs`; лог — `EXM_DEBUG_BREAK=1`.
+Ещё нет (их нет без частиц и звука): дым разбитой группы (`JadedEffect`), вспышка `ET_PS_VEH_PART_BROKEN`, следы
+попаданий (`_AddDecal`), реплика радио на `GE_PART_BROKEN`.
+
 Окна машины и группы оружия — **сделаны** (18.10.2026; окно — `src/ui/vehicle.rs`, группы —
 `src/weapongroups.rs`), по `VehicleWnd`, `PlayerVehicleWnd`, `WorkshopVehicleWnd`,
 `VehicleCharacteristicsWnd`, `CBCharacteristicsWnd`, `WeaponSlotList`, `WeaponGroupButtonList`,
