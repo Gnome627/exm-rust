@@ -89,12 +89,16 @@ struct Page {
     text: String,
     font_size: f32,
     show_time: f32,
+    /// Портрет говорящего: модель, скин, конфигурация (`modelName`, `modelSkin`, `modelCfg`).
+    model: String,
+    skin: usize,
+    cfg: usize,
 }
 
 /// Титры (`CreditsWnd`): страницы из `pathToCredits`, перерыв между ними (`breakTime`), фон показа и
 /// перерыва (`CreditsBg`: `file` и `file1`), стрелка-часы (`CreditsPointer`) качается от −45° до 45° за
-/// страницу и обратно за перерыв. Портрет говорящего (`ItemModelWnd` с моделью человека) не показывается:
-/// моделей с анимацией в интерфейсе пока нет.
+/// страницу и обратно за перерыв. Портрет говорящего — `ItemModelWnd` (стоит по габаритам, поворот — образца)
+/// со случайной стоячей анимацией.
 struct Credits {
     wnd: usize,
     text: Option<usize>,
@@ -106,6 +110,8 @@ struct Credits {
     start: f32,
     back: [Option<PathBuf>; 2],
     pointer: Option<PathBuf>,
+    portrait: Option<super::model::ModelWnd>,
+    rand: crate::combat::Rand,
 }
 
 /// Стрелка титров для интерфейса 1920×1080 (`s_uiLayoutWide`): размер, ось на текстуре, ось на экране.
@@ -590,9 +596,15 @@ impl Menu {
         }
         // Титры (`CreditsWnd::GameDataSetup`, `LoadPageInfo`).
         if let Some(w) = credits_wnd {
-            if let Some(portrait) = menu.ui.find(w, "wndPortrait") {
-                menu.ui.detach(portrait);
-            }
+            // `ItemModelWnd::CreateFromPattern`: портрет первым ребёнком. Событий кадра окну не дают
+            // (`SetEventsForWindow` нет) — само не вращается, крутится только мышью.
+            let portrait = menu.ui.find(w, "wndPortrait").map(|p| {
+                let m = menu.ui.from_pattern(p, "ItemModelWnd");
+                menu.ui.move_first(w, m);
+                let mut v = super::model::ModelWnd::item(&menu.ui, m);
+                v.rotate = false;
+                v
+            });
             let text = menu.ui.find(w, "wndText");
             let path = game.config_str("pathToCredits").unwrap_or("data\\if\\dialogs\\credits.xml").to_string();
             let doc = super::game_path(game, &path).and_then(|p| crate::formats::xml::load(&p).ok());
@@ -601,11 +613,22 @@ impl Menu {
             let break_time = root.map_or(0.5, |r| num(r, "breakTime", 0.5));
             let pages = root
                 .and_then(|r| r.child("Pages"))
-                .map(|p| p.children_named("Page").map(|e| Page { text: e.attr("text").unwrap_or("").to_string(), font_size: num(e, "fontSize", 12.0), show_time: num(e, "showTime", 3.0) }).collect())
+                .map(|p| {
+                    p.children_named("Page")
+                        .map(|e| Page {
+                            text: e.attr("text").unwrap_or("").to_string(),
+                            font_size: num(e, "fontSize", 12.0),
+                            show_time: num(e, "showTime", 3.0),
+                            model: e.attr("modelName").unwrap_or("").to_string(),
+                            skin: num(e, "modelSkin", 0.0) as usize,
+                            cfg: num(e, "modelCfg", 0.0) as usize,
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             let back = [menu.ui.icon_at("CreditsBg", 0), menu.ui.icon_at("CreditsBg", 1)];
             let pointer = menu.ui.icon("CreditsPointer");
-            menu.credits = Some(Credits { wnd: w, text, pages, break_time, cur: None, in_break: false, start: 0.0, back, pointer });
+            menu.credits = Some(Credits { wnd: w, text, pages, break_time, cur: None, in_break: false, start: 0.0, back, pointer, portrait, rand: crate::combat::Rand::new(1) });
         }
         // Заготовки строк списка сохранений — не окна (`SaveButton::LoadPattern` их вынимает).
         for (w, save) in [(menu.save, true), (menu.load, false)] {
@@ -2343,6 +2366,13 @@ impl Menu {
     fn credits_frame(&mut self) {
         let clock = self.clock;
         let Some(c) = self.credits.as_mut() else { return };
+        // `UpdatePortraitAnimation`: к концу анимации — случайная стоячая; кадр портрета.
+        if let Some(p) = c.portrait.as_mut() {
+            if !c.in_break {
+                p.npc_update(&mut c.rand);
+            }
+            p.tick(&mut self.ui);
+        }
         let Some(i) = c.cur else {
             self.hide(Top::Credits);
             return;
@@ -2366,6 +2396,21 @@ impl Menu {
 
     /// `UpdateBg`, `UpdateText`: фон показа или перерыва, текст страницы своим кеглем.
     fn update_credits(&mut self) {
+        // `UpdatePortrait`: модель страницы со случайной стоячей анимацией; в перерыве — пусто.
+        if let Some(c) = self.credits.as_mut() {
+            let page = c.cur.filter(|_| !c.in_break).and_then(|i| c.pages.get(i)).map(|p| (p.model.clone(), p.skin, p.cfg));
+            if let Some(p) = c.portrait.as_mut() {
+                match page.filter(|(m, ..)| !m.is_empty()) {
+                    Some((m, skin, cfg)) if p.set_model_look(&m, skin, cfg) => {
+                        let stand = [crate::anim::STAND1, crate::anim::STAND2, crate::anim::MOVE1][c.rand.next() as usize % 3];
+                        if !p.set_action(stand) {
+                            p.set_action(crate::anim::STAND1);
+                        }
+                    }
+                    _ => p.clear(&mut self.ui),
+                }
+            }
+        }
         let Some(c) = self.credits.as_ref() else { return };
         let (wnd, text, in_break) = (c.wnd, c.text, c.in_break);
         let page = c.cur.map(|i| (c.pages[i].text.clone(), c.pages[i].font_size));

@@ -1,0 +1,376 @@
+//! Анимация моделей `.gam` (`m3d::AnimInfo`, `AnimatedModel::Update`): ход кадров, переход к следующему
+//! действию, плавная смена анимации за 7 кадров, матрицы костей и вершины мешей в текущей позе.
+//!
+//! Действия — 32 имени (`actions` в `skelmodel.cpp`); действие берёт первую анимацию модели со своим
+//! именем. Модели грузятся с переходом к следующему действию (`bForceNextAnimation` у сервера моделей):
+//! `STAND1` и `MOVE1` повторяются, `DEATH1` останавливается на последнем кадре, `ATTACK1` переходит в `BLOCK1`.
+//! Время кадра у анимации — в миллисекундах (`m_fps`), шаг (`MoveFrame`) — тоже.
+
+use crate::formats::gam::{Model, Vertex, MESH_SKIN, MESH_TRI};
+use glam::{Mat4, Quat, Vec3};
+
+/// Имена действий по номерам (`ActionType`).
+pub const ACTIONS: [&str; 32] = [
+    "STAND1", "STAND2", "MOVE1", "MOVE2", "ATTACK1", "ATTACK2", "PAIN1", "PAIN2", "DEATH1", "DEATH2", "BLOCK1", "BLOCK2", "RESERVED1", "RESERVED2", "RESERVED3", "RESERVED4", "SEL1RUS", "SEL2RUS",
+    "SEL3RUS", "SEL4RUS", "AT1RUS", "AT2RUS", "AT3RUS", "AT4RUS", "WALK1RUS", "WALK2RUS", "WALK3RUS", "WALK4RUS", "MOVE1A", "MOVE2A", "UNREACH1RUS", "ALLFRAMES",
+];
+pub const STAND1: usize = 0;
+pub const STAND2: usize = 1;
+pub const MOVE1: usize = 2;
+pub const MOVE2: usize = 3;
+pub const DEATH1: usize = 8;
+pub const DEATH2: usize = 9;
+/// Ворота города: открываются и закрываются (`RESERVED3`, `RESERVED4`).
+pub const RESERVED3: usize = 14;
+pub const RESERVED4: usize = 15;
+
+/// Следующее действие после конца анимации (`nextAnims_0`); -1 — встать на последнем кадре.
+const NEXT_ACTION: [i32; 32] = [0, -1, 2, 3, 10, 10, 10, 0, -1, -1, 10, 11, -1, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Анимации модели по действиям (`m_animRemap`) и следующая анимация каждой (`m_nextAnimation`).
+#[derive(Clone, Debug)]
+pub struct Clips {
+    pub remap: [i32; 32],
+    pub next: Vec<i32>,
+}
+
+impl Clips {
+    /// `LoadGAM` с `bForceNextAnimation`: действие — первая анимация своего имени; следующая — анимация
+    /// следующего действия, или ничего (анимация без действия, действие без продолжения).
+    pub fn new(model: &Model) -> Clips {
+        let mut remap = [-1; 32];
+        for (i, name) in ACTIONS.iter().enumerate() {
+            remap[i] = model.animations.iter().position(|a| a.name == *name).map_or(-1, |j| j as i32);
+        }
+        let next = (0..model.animations.len())
+            .map(|i| match remap.iter().position(|&r| r == i as i32) {
+                Some(action) if NEXT_ACTION[action] >= 0 => remap[NEXT_ACTION[action] as usize],
+                _ => -1,
+            })
+            .collect();
+        Clips { remap, next }
+    }
+
+    pub fn has(&self, action: usize) -> bool {
+        self.remap.get(action).is_some_and(|&r| r >= 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoneAnim {
+    rotation: Quat,
+    translation: Vec3,
+    parent: i32,
+}
+
+/// Состояние анимации одного экземпляра модели (`AnimInfo`).
+#[derive(Clone, Debug)]
+pub struct AnimInfo {
+    cur: Option<usize>,
+    frame: usize,
+    /// Сколько мс до следующего кадра (`m_timeOutToNextFrame`).
+    timeout: i32,
+    stick: bool,
+    /// Поза костей устарела (`m_lastInterpolationUpdate` = -1).
+    dirty: bool,
+    bones: Vec<BoneAnim>,
+    prev: Vec<BoneAnim>,
+    blending: bool,
+    blend_frames: i32,
+    /// Матрицы костей в осях модели в текущей позе.
+    matrices: Vec<Mat4>,
+}
+
+impl AnimInfo {
+    /// `CreateFor`: кости в позе покоя; у модели без анимаций состояния нет (`m_Empty`).
+    pub fn new(model: &Model) -> Option<AnimInfo> {
+        if model.animations.is_empty() {
+            return None;
+        }
+        let bones: Vec<BoneAnim> = model
+            .bones
+            .iter()
+            .map(|b| BoneAnim { rotation: Quat::from_array(b.rotation), translation: Vec3::from(b.translation), parent: b.parent })
+            .collect();
+        let mut a = AnimInfo { cur: None, frame: 0, timeout: 0, stick: false, dirty: true, prev: bones.clone(), bones, blending: false, blend_frames: 0, matrices: Vec::new() };
+        a.matrices = vec![Mat4::IDENTITY; a.bones.len()];
+        Some(a)
+    }
+
+    pub fn current(&self) -> Option<usize> {
+        self.cur
+    }
+
+    /// Текущий кадр (`CurAnimFrame`).
+    pub fn frame(&self) -> usize {
+        self.frame
+    }
+
+    /// Встала ли анимация на последнем кадре (`GetStickToLastFrame`).
+    pub fn stuck(&self) -> bool {
+        self.stick
+    }
+
+    /// `SetAnimation`: анимация действия; нет такой — `false`.
+    pub fn set_action(&mut self, model: &Model, clips: &Clips, action: usize) -> bool {
+        let idx = clips.remap.get(action).copied().unwrap_or(-1);
+        idx >= 0 && self.set_index(model, idx as usize)
+    }
+
+    /// `SetAnimationIdx`: с первого кадра, кости — в позе покоя с перестановками родителей анимации; если прежняя
+    /// уже рисовалась, её поза уходит за 7 кадров.
+    pub fn set_index(&mut self, model: &Model, idx: usize) -> bool {
+        let Some(anim) = model.animations.get(idx) else { return false };
+        if self.cur.is_none() || self.dirty {
+            self.blending = false;
+        } else {
+            self.prev = self.bones.clone();
+            self.blend_frames = 7;
+            self.blending = true;
+        }
+        self.cur = Some(idx);
+        self.frame = 0;
+        self.stick = false;
+        self.dirty = true;
+        for (b, bone) in self.bones.iter_mut().zip(&model.bones) {
+            b.parent = bone.parent;
+            b.rotation = Quat::from_array(bone.rotation);
+            b.translation = Vec3::from(bone.translation);
+        }
+        for &(kind, own, parent) in &anim.changes {
+            if kind == 0 {
+                if let Some(b) = self.bones.get_mut(own as usize) {
+                    b.parent = parent as i32;
+                }
+            }
+        }
+        self.timeout = anim.fps;
+        true
+    }
+
+    /// `MoveFrame`: шаг на `dt` мс; все наступившие кадры — за раз (правка ComMod), в конце — следующая
+    /// анимация, повтор или остановка на последнем кадре.
+    pub fn move_frame(&mut self, model: &Model, clips: &Clips, dt: u32) {
+        let Some(anim) = self.cur.and_then(|c| model.animations.get(c)).filter(|a| a.fps >= 1) else {
+            self.frame = 0;
+            return;
+        };
+        self.dirty = true;
+        self.timeout -= dt as i32;
+        if self.timeout > 0 {
+            return;
+        }
+        let fps = anim.fps;
+        let steps = 1 - self.timeout / fps;
+        self.frame += steps as usize;
+        self.timeout += fps * steps;
+        let frames = anim.frames;
+        if self.frame + 1 >= frames {
+            let cur = self.cur.unwrap_or(0);
+            let next = clips.next.get(cur).copied().unwrap_or(-1);
+            if next < 0 {
+                self.stick = true;
+                self.frame = frames.saturating_sub(1);
+            } else if next as usize == cur {
+                self.frame %= frames.max(1);
+            } else {
+                self.set_index(model, next as usize);
+            }
+        }
+        self.blend_frames -= steps;
+        if self.blending && self.blend_frames < 0 {
+            self.blending = false;
+        }
+    }
+
+    /// `SetCurFrame`: место в анимации долей 0…1.
+    pub fn set_progress(&mut self, model: &Model, progress: f32) {
+        let Some(anim) = self.cur.and_then(|c| model.animations.get(c)) else { return };
+        let p = progress.clamp(0.0, 1.0);
+        let (fps, frames) = (anim.fps, anim.frames as i32);
+        let t = ((fps * frames) as f32 * p) as i32;
+        self.frame = if fps > 0 { (t / fps).clamp(0, (frames - 2).max(0)) as usize } else { 0 };
+        self.timeout = if fps > 0 { fps - t % fps - 1 } else { 0 };
+        self.dirty = true;
+    }
+
+    /// `InterpolateBones`: поза между текущим кадром и следующим, при смене анимации — от прежней позы.
+    fn interpolate(&mut self, model: &Model) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let Some(anim) = self.cur.and_then(|c| model.animations.get(c)) else { return };
+        if anim.nodes == 0 || anim.frames == 0 {
+            return;
+        }
+        let clamp01 = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let frame = self.frame.min(anim.frames - 1);
+        let cur = &anim.keys[frame * anim.nodes..(frame + 1) * anim.nodes];
+        let (next, t) = if self.stick {
+            (cur, 0.0)
+        } else {
+            let n = (frame + 1) % anim.frames;
+            (&anim.keys[n * anim.nodes..(n + 1) * anim.nodes], clamp01(1.0 - self.timeout as f32 / anim.fps as f32))
+        };
+        for (a, b) in cur.iter().zip(next) {
+            let Some(bone) = self.bones.get_mut(a.bone as usize) else { continue };
+            bone.rotation = lerp(Quat::from_array(a.rotation), Quat::from_array(b.rotation), t);
+            bone.translation = Vec3::from(a.translation).lerp(Vec3::from(b.translation), t);
+        }
+        if !self.blending {
+            return;
+        }
+        let blend = clamp01(1.0 - (self.timeout + anim.fps * (self.blend_frames - 1)) as f32 / (7 * anim.fps) as f32);
+        // Кости, сменившие родителя между анимациями, встают сразу.
+        for i in 0..anim.nodes.min(self.bones.len()) {
+            let prev = self.prev[i];
+            let bone = &mut self.bones[i];
+            if prev.parent != bone.parent {
+                continue;
+            }
+            bone.rotation = lerp(prev.rotation, bone.rotation, blend);
+            bone.translation = prev.translation.lerp(bone.translation, blend);
+        }
+    }
+
+    /// Поза на этот кадр (`AnimatedModel::Update` без вершин): матрицы костей в осях модели
+    /// (`MatrixForBone`: своя поверх родителя).
+    pub fn pose(&mut self, model: &Model) -> &[Mat4] {
+        self.interpolate(model);
+        let n = self.bones.len();
+        let mut done = vec![false; n];
+        for i in 0..n {
+            self.matrix(i, &mut done, 0);
+        }
+        &self.matrices
+    }
+
+    fn matrix(&mut self, i: usize, done: &mut [bool], depth: usize) -> Mat4 {
+        if done[i] || depth > 64 {
+            return self.matrices[i];
+        }
+        let b = self.bones[i];
+        let own = Mat4::from_rotation_translation(b.rotation, b.translation);
+        let m = match usize::try_from(b.parent).ok().filter(|&p| p < self.bones.len() && p != i) {
+            Some(p) => self.matrix(p, done, depth + 1) * own,
+            None => own,
+        };
+        self.matrices[i] = m;
+        done[i] = true;
+        m
+    }
+}
+
+/// `Quaternion::Lerp` оригинала: сферическая по кратчайшему пути, почти совпавшие — линейно.
+fn lerp(q1: Quat, q2: Quat, k: f32) -> Quat {
+    let mut cos = q1.x * q2.x + q1.y * q2.y + q1.z * q2.z + q1.w * q2.w;
+    let flip = cos < 0.0;
+    if flip {
+        cos = -cos;
+    }
+    let (mut b, a) = if 1.0 - cos >= 0.001 {
+        let angle = cos.acos();
+        let inv = 1.0 / (1.0 - cos * cos).sqrt();
+        (((angle * k).sin()) * inv, ((angle - angle * k).sin()) * inv)
+    } else {
+        (k, 1.0 - k)
+    };
+    if flip {
+        b = -b;
+    }
+    Quat::from_xyzw(q1.x * a + q2.x * b, q1.y * a + q2.y * b, q1.z * a + q2.z * b, q1.w * a + q2.w * b)
+}
+
+/// Вершины меша в позе (`RenderMesh`, `VertsForSkinmesh`) в осях модели: меш на кости — его вершины в осях кости
+/// через её матрицу; меш с весами — взвешенная сумма по костям. Неподвижный меш — `None` (рисуется как есть).
+pub fn deform(model: &Model, mesh: usize, bones: &[Mat4]) -> Option<Vec<Vertex>> {
+    let m = model.meshes.get(mesh)?;
+    match m.mesh_type {
+        MESH_TRI if !m.local.is_empty() => {
+            let b = *usize::try_from(m.node).ok().and_then(|n| bones.get(n))?;
+            Some(m.vertices.iter().zip(&m.local).map(|(v, (p, n))| Vertex { pos: b.transform_point3(Vec3::from(*p)).into(), normal: b.transform_vector3(Vec3::from(*n)).into(), ..*v }).collect())
+        }
+        MESH_SKIN if m.node != -1 && !m.influences.is_empty() => Some(
+            m.vertices
+                .iter()
+                .zip(&m.influences)
+                .map(|(v, inf)| {
+                    let (mut p, mut n) = (Vec3::ZERO, Vec3::ZERO);
+                    for i in &inf.list[..inf.count as usize] {
+                        let Some(b) = usize::try_from(i.bone).ok().and_then(|k| bones.get(k)) else { continue };
+                        p += b.transform_point3(Vec3::from(i.offset)) * i.weight;
+                        n += b.transform_vector3(Vec3::from(i.normal)) * i.weight;
+                    }
+                    Vertex { pos: p.into(), normal: n.into(), ..*v }
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Меши, которые анимация двигает.
+pub fn animated_meshes(model: &Model) -> Vec<usize> {
+    (0..model.meshes.len()).filter(|&i| matches!(model.meshes[i].mesh_type, MESH_TRI | MESH_SKIN)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::Game;
+
+    /// Все модели игры: чанк анимаций читается, поза покоя через кости совпадает с вершинами в осях модели.
+    #[test]
+    fn all_models_animate() {
+        let Ok(root) = Game::locate(None) else { return };
+        let mut files = Vec::new();
+        let mut stack = vec![root.join("data/models")];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gam")) {
+                    files.push(p);
+                }
+            }
+        }
+        let (mut animated, mut checked, mut off) = (0, 0, 0);
+        for f in &files {
+            let model = Model::load(f).unwrap_or_else(|e| panic!("{}: {e:#}", f.display()));
+            for a in &model.animations {
+                assert_eq!(a.keys.len(), a.frames * a.nodes, "{}: {}", f.display(), a.name);
+            }
+            let Some(mut info) = AnimInfo::new(&model) else { continue };
+            animated += 1;
+            // Поза покоя (до первой анимации) даёт вершины мешей на костях в осях модели.
+            let bones = info.pose(&model).to_vec();
+            for i in animated_meshes(&model) {
+                if model.meshes[i].mesh_type != MESH_TRI {
+                    continue;
+                }
+                if let Some(v) = deform(&model, i, &bones) {
+                    let mut w = 0.0f32;
+                    for (a, b) in v.iter().zip(&model.meshes[i].vertices) {
+                        w = w.max((Vec3::from(a.pos) - Vec3::from(b.pos)).length());
+                    }
+                    // У нескольких моделей (качалки `oilmine1/2`) первая копия вершин — не поза покоя костей: оригинал
+                    // рисует вторую копию через кость, как и мы.
+                    if w > 0.05 {
+                        off += 1;
+                    }
+                    checked += 1;
+                }
+            }
+            let clips = Clips::new(&model);
+            if clips.has(STAND1) {
+                assert!(info.set_action(&model, &clips, STAND1));
+                info.move_frame(&model, &clips, 5000);
+                info.pose(&model);
+            }
+        }
+        println!("моделей {}, с анимациями {animated}, мешей на костях проверено {checked}, с другой позой покоя {off}", files.len());
+        assert!(off * 50 < checked, "поза покоя через кости расходится с вершинами модели у {off} мешей из {checked}");
+    }
+}

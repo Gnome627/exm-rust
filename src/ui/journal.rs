@@ -971,6 +971,10 @@ struct StatsView {
     scroll: f32,
     diz: TextBox,
     precision: usize,
+    /// Портрет игрока (`m_wndPlayerPortrait`: `ItemModelWnd` без вращения и подгонки), чей он и случайности.
+    portrait: Option<super::model::ModelWnd>,
+    portrait_of: Option<String>,
+    rand: crate::combat::Rand,
 }
 
 impl StatsView {
@@ -980,13 +984,45 @@ impl StatsView {
         let list = ui.from_pattern(pattern, "StatsList");
         ui.wnds[list].caption.clear();
         let diz = TextBox::new(ui, ui.find(wnd, "wndPlayerDiz")?);
+        let portrait = ui.find(wnd, "wndPlayerPortrait").map(|p| {
+            // `ItemModelWnd::CreateFromPattern`: первым ребёнком (`MoveChildToFirstPosition`).
+            let m = ui.from_pattern(p, "ItemModelWnd");
+            ui.move_first(wnd, m);
+            let mut v = super::model::ModelWnd::item(ui, m);
+            v.rotate = false;
+            v.hand_x = false;
+            v.hand_y = false;
+            v.autosized = false;
+            v
+        });
         ui.detach(wnd);
         let precision = game.config_str("guiFloatPrecision").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(0, 10) as usize;
-        let mut v = StatsView { wnd, list, rows: Vec::new(), scroll: 0.0, diz, precision };
+        let mut v = StatsView { wnd, list, rows: Vec::new(), scroll: 0.0, diz, precision, portrait, portrait_of: None, rand: crate::combat::Rand::new(1) };
         for s in STATS_INIT {
             v.add(ui, s);
         }
         Some(v)
+    }
+
+    /// `UpdatePlayerPortrait` (при смене игрока и начале карты): модель прототипа игрока (`ModelFile`, `SkinNum`,
+    /// `CfgNum`) со случайной стоячей анимацией; каждый кадр — `RandomizeCurAnimationOnFinish`.
+    fn update_portrait(&mut self, ui: &mut Ui, game: &Game, player_proto: &str) {
+        let Some(p) = self.portrait.as_mut() else { return };
+        if self.portrait_of.as_deref() != Some(player_proto) {
+            self.portrait_of = Some(player_proto.to_string());
+            let model = game.prototype_attr(player_proto, "ModelFile").unwrap_or("");
+            let num = |k: &str| game.prototype_attr(player_proto, k).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+            if model.is_empty() || !p.set_model_look(model, num("SkinNum"), num("CfgNum")) {
+                p.clear(ui);
+            } else {
+                let stand = [crate::anim::STAND1, crate::anim::STAND2, crate::anim::MOVE1][self.rand.next() as usize % 3];
+                if !p.set_action(stand) {
+                    p.set_action(crate::anim::STAND1);
+                }
+            }
+        }
+        p.npc_update(&mut self.rand);
+        p.tick(ui);
     }
 
     /// `StatsList::AddButtonByStatsName` (`StatsButton::SetUpForStats`): имя — строкой `stat_<имя>`, значение — заглушкой.
@@ -1408,6 +1444,7 @@ impl JournalView {
             let model_names = ui.model_names.clone();
             st.update(ui, &sh.world.stats, &model_names);
             let proto = sh.world.player.and_then(|p| sh.world.get(p)).map(|e| e.prototype.clone()).unwrap_or_default();
+            st.update_portrait(ui, game, &proto);
             let diz = if proto.is_empty() { String::new() } else { ui.string(&format!("{proto}_diz")) };
             if diz != st.diz.text {
                 st.diz.set(ui, &diz, false);

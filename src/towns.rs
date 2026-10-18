@@ -10,7 +10,7 @@
 use crate::formats::xml;
 use crate::game::Game;
 use crate::world::World;
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use std::path::Path;
 
 /// Путь въезда или выезда (`CinematicPath`): точки машины и точки камеры (относительно города).
@@ -46,6 +46,107 @@ impl CinematicPath {
     }
 }
 
+/// Состояние ворот (`Town::GateState`).
+pub const GATE_CLOSED: u8 = 0;
+pub const GATE_OPENING: u8 = 1;
+pub const GATE_OPEN: u8 = 2;
+pub const GATE_CLOSING: u8 = 3;
+
+/// Ворота города (`m_gateNode`): модель `GateModelFile` в точке `LP_GATE` модели города, время открытия и
+/// закрытия — длина анимаций 15 и 14 модели ворот (`GetAnimationLength`), состояние и сколько ему осталось.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    pub model: String,
+    /// Место ворот в осях города.
+    pub local: Mat4,
+    pub opening: f32,
+    pub closing: f32,
+    pub state: u8,
+    pub time: f32,
+    /// Состояние сменилось — рендеру поставить анимацию заново (`_SynchronizeGatesState`).
+    pub dirty: bool,
+}
+
+impl Gate {
+    /// Действие анимации и сколько её уже сыграно, мс (`_SynchronizeGatesState`).
+    pub fn animation(&self) -> (usize, i32) {
+        let (action, elapsed) = match self.state {
+            GATE_OPENING => (crate::anim::RESERVED4, self.opening - self.time),
+            GATE_OPEN => (crate::anim::RESERVED4, self.opening),
+            GATE_CLOSING => (crate::anim::RESERVED3, self.closing - self.time),
+            _ => (crate::anim::RESERVED3, self.closing),
+        };
+        (action, (elapsed * 1000.0) as i32)
+    }
+
+    /// Столкновения ворот включены, пока они не открыты до конца.
+    pub fn solid(&self) -> bool {
+        self.state != GATE_OPEN
+    }
+
+    /// `Town::Update`: время состояния идёт; кончилось — ворота закрыты или открыты. Возвращает, сменилось ли
+    /// состояние.
+    pub fn update(&mut self, dt: f32) -> bool {
+        if self.time <= 0.0 {
+            return false;
+        }
+        self.time = (self.time - dt).max(0.0);
+        if self.time > 0.0 {
+            return false;
+        }
+        match self.state {
+            GATE_CLOSING => self.state = GATE_CLOSED,
+            GATE_OPENING => self.state = GATE_OPEN,
+            _ => return false,
+        }
+        true
+    }
+
+    /// `_OpenGates`.
+    pub fn open(&mut self) {
+        if matches!(self.state, GATE_OPENING | GATE_OPEN) {
+            return;
+        }
+        self.state = GATE_OPENING;
+        self.time = self.opening;
+        self.dirty = true;
+    }
+
+    /// `_CloseGates`.
+    pub fn close(&mut self) {
+        if matches!(self.state, GATE_CLOSED | GATE_CLOSING) {
+            return;
+        }
+        self.state = GATE_CLOSING;
+        self.time = self.closing;
+        self.dirty = true;
+    }
+
+    /// Пропуск въезда (`_OnSkipCinematic`): ворота сразу открыты.
+    pub fn set_open(&mut self) {
+        self.state = GATE_OPEN;
+        self.time = 0.0;
+        self.dirty = true;
+    }
+}
+
+/// `TownPrototypeInfo::RefreshFromXml` и `Town::_InternalCreateVisualPart`: ворота прототипа города.
+fn gate_of(game: &Game, proto: &str, runtime: Option<&xml::Element>) -> Option<Gate> {
+    let model = game.prototype_attr(proto, "GateModelFile").map(str::trim).filter(|m| !m.is_empty())?.to_string();
+    let gate = crate::formats::gam::Model::load(&game.model_file(&model)?).ok()?;
+    let clips = crate::anim::Clips::new(&gate);
+    // `PROP_SRV_ACTION_TIME`: кадров без последнего, умноженных на время кадра.
+    let length = |action: usize| {
+        let idx = clips.remap[action];
+        usize::try_from(idx).ok().and_then(|i| gate.animations.get(i)).map_or(0.0, |a| (a.fps * (a.frames as i32 - 1).max(0)) as f32 * 0.001)
+    };
+    let town_model = game.prototype_model(proto).and_then(|m| game.model_file(m)).and_then(|f| crate::formats::gam::Model::load(&f).ok());
+    let local = town_model.and_then(|m| m.load_point("LP_GATE")).unwrap_or(Mat4::IDENTITY);
+    let state = runtime.and_then(|r| r.attr("GateState")).and_then(|v| v.trim().parse::<u8>().ok()).filter(|&s| s < 4).unwrap_or(GATE_CLOSED);
+    let time = runtime.and_then(|r| r.attr_f32("GateTime")).unwrap_or(0.0).max(0.0);
+    Some(Gate { model, local, opening: length(crate::anim::RESERVED4), closing: length(crate::anim::RESERVED3), state, time, dirty: true })
+}
+
 #[derive(Clone, Debug)]
 pub struct Town {
     /// Объект реестра, имя, прототип, группировка, место.
@@ -54,6 +155,7 @@ pub struct Town {
     pub prototype: String,
     pub belong: i32,
     pub pos: Vec3,
+    pub rot: glam::Quat,
     /// Камера в интерфейсе города — относительно города.
     pub pov: Vec3,
     pub entry: CinematicPath,
@@ -70,6 +172,10 @@ pub struct Town {
     pub workshop: Option<i32>,
     /// Торговля из сейва (`ShouldInitializeWorkshops="0"` в `Runtime` города): товары не генерируются.
     pub stock: Option<crate::shop::Stock>,
+    /// Ворота и счётчик въезда игрока (`m_playerEnteringTownCount`), номер пути машины игрока (`m_PlayerPathIndex`).
+    pub gate: Option<Gate>,
+    pub entering: i32,
+    pub player_path: i32,
 }
 
 /// Города карты из `dynamicscene.xml` (в реестре они уже есть — здесь их пути и здания) и
@@ -110,6 +216,7 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
             prototype: proto.to_string(),
             belong: e.belong,
             pos: e.pos,
+            rot: e.rot,
             pov: vec3("PointOfViewInInterface").unwrap_or(Vec3::new(50.0, 50.0, 50.0)),
             entry: CinematicPath::read(obj.child("EntryPath")),
             exit: CinematicPath::read(obj.child("ExitPath")),
@@ -121,6 +228,9 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
             shop: None,
             workshop: None,
             stock: None,
+            gate: gate_of(game, proto, obj.child("Runtime")),
+            entering: 0,
+            player_path: -1,
         };
         let runtime = obj.child("Runtime");
         if runtime.and_then(|r| r.attr("ShouldInitializeWorkshops")).is_some_and(|v| v.trim() == "0") {

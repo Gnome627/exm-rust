@@ -14,18 +14,18 @@
 use super::{Ui, WS_DISABLE};
 use crate::formats::gam;
 use crate::game::Game;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Что рисует окно в этот кадр: ключ текстуры для спрайта и модели с матрицами.
 #[derive(Clone, Debug)]
 pub struct WndModel {
     pub key: PathBuf,
-    pub items: Vec<(String, usize, Mat4)>,
+    pub items: Vec<crate::render::ViewItem>,
     /// Текстура во всё окно (дочернее окно `ContextModelWnd` размером с хозяина) или в его клиент.
     pub full: bool,
     /// Цвет, с которым выводится текстура (`m_curClr`).
@@ -39,22 +39,45 @@ fn new_key() -> PathBuf {
     PathBuf::from(format!("$model:{}", NEXT_KEY.fetch_add(1, Ordering::Relaxed)))
 }
 
-/// Габариты моделей из `.gam`: по всей модели (`m_box`) и по видимой геометрии.
-type Bounds = (Vec3, Vec3);
-static BOUNDS: Mutex<Option<HashMap<String, Option<(Bounds, Bounds)>>>> = Mutex::new(None);
+/// Модели `.gam` окон: читаются с диска один раз (сервер моделей оригинала); файлы моделей — из `animmodels.xml`
+/// (`register` при создании интерфейса).
+static MODELS: Mutex<Option<HashMap<String, Option<Arc<gam::Model>>>>> = Mutex::new(None);
+static FILES: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
 
-fn bounds(game: &Game, model: &str) -> Option<(Bounds, Bounds)> {
-    let key = model.to_ascii_lowercase();
-    if let Some(b) = BOUNDS.lock().ok()?.get_or_insert_with(HashMap::new).get(&key) {
-        return *b;
+pub fn register(game: &Game) {
+    if let Ok(mut f) = FILES.lock() {
+        if f.is_none() {
+            *f = Some(game.model_files().into_iter().collect());
+        }
     }
-    let b = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()).map(|m| {
-        let all = (Vec3::from(m.bbox_min), Vec3::from(m.bbox_max));
-        let seen = m.visible_bounds().map_or(all, |(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-        (all, seen)
-    });
-    BOUNDS.lock().ok()?.get_or_insert_with(HashMap::new).insert(key, b);
-    b
+}
+
+pub fn load(model: &str) -> Option<Arc<gam::Model>> {
+    let key = model.to_ascii_lowercase();
+    if let Some(m) = MODELS.lock().ok()?.get_or_insert_with(HashMap::new).get(&key) {
+        return m.clone();
+    }
+    let file = FILES.lock().ok()?.as_ref()?.get(&key).cloned();
+    let m = file.and_then(|f| gam::Model::load(&f).ok()).map(Arc::new);
+    MODELS.lock().ok()?.get_or_insert_with(HashMap::new).insert(key, m.clone());
+    m
+}
+
+/// Габариты модели: по всей модели (`m_box`) и по видимой геометрии.
+type Bounds = (Vec3, Vec3);
+
+fn bounds(model: &str) -> Option<(Bounds, Bounds)> {
+    let m = load(model)?;
+    let all = (Vec3::from(m.bbox_min), Vec3::from(m.bbox_max));
+    let seen = m.visible_bounds().map_or(all, |(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+    Some((all, seen))
+}
+
+/// Анимация модели окна (`ModelWnd::m_Animation`): ведёт её окно, рендер двигает вершины по позе.
+struct WndAnim {
+    model: Arc<gam::Model>,
+    clips: crate::anim::Clips,
+    info: crate::anim::AnimInfo,
 }
 
 /// Как ставится модель перед камерой.
@@ -71,8 +94,11 @@ enum Framing {
 pub struct ModelWnd {
     pub wnd: usize,
     key: PathBuf,
-    /// Модели в осях сборки (у одной модели — единичная матрица).
-    nodes: Vec<(String, usize, Mat4)>,
+    /// Модели в осях сборки (у одной модели — единичная матрица): модель, скин, конфигурация, место.
+    nodes: Vec<(String, usize, usize, Mat4)>,
+    /// Анимация одной модели (портреты); дробные миллисекунды шага.
+    anim: Option<WndAnim>,
+    anim_ms: f32,
     framing: Framing,
     /// Габариты: модели (`m_box`) или сборки (`m_aabb`).
     aabb: Bounds,
@@ -88,6 +114,10 @@ pub struct ModelWnd {
     pub autosized: bool,
     pub default_translation: Vec3,
     pub scale: Vec3,
+    /// Поворот и сдвиг модели (`m_Rotation`, `m_Translation`): из образца, пересчитываются `UpdateCamera`, пока
+    /// модель вращается.
+    rot: Quat,
+    trans: Vec3,
     /// Вращение мышью (`m_bInRotationByHandMode`): где была мышь.
     drag: Option<(f32, f32)>,
     last: Option<Instant>,
@@ -107,6 +137,8 @@ impl ModelWnd {
             wnd,
             key: new_key(),
             nodes: Vec::new(),
+            anim: None,
+            anim_ms: 0.0,
             framing,
             aabb: (Vec3::ZERO, Vec3::ZERO),
             angle: (DEFAULT_X, 0.0),
@@ -119,6 +151,8 @@ impl ModelWnd {
             autosized: true,
             default_translation: Vec3::ZERO,
             scale: Vec3::ONE,
+            rot: Quat::IDENTITY,
+            trans: Vec3::ZERO,
             drag: None,
             last: None,
             full,
@@ -130,18 +164,84 @@ impl ModelWnd {
     pub fn item(ui: &Ui, wnd: usize) -> ModelWnd {
         let w = &ui.wnds[wnd];
         let mut m = ModelWnd::new(wnd, Framing::Item, ITEM_HAND_VELOCITY, false, ui.resolve(w.color));
-        // `ModelWnd::ReadFromXmlNode`: `Translation`, `Scale` образца.
-        let v = |k: &str| -> Option<Vec3> {
-            let n: Vec<f32> = w.attr(k)?.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-            (n.len() >= 3).then(|| Vec3::new(n[0], n[1], n[2]))
-        };
-        if let Some(t) = v("Translation") {
-            m.default_translation = t;
+        // `ModelWnd::ReadFromXmlNode`: `ModelTranslation`, `ModelRotation`, `ModelScale` образца.
+        let nums = |k: &str| -> Vec<f32> { w.attr(k).map(|v| v.split_whitespace().filter_map(|s| s.parse().ok()).collect()).unwrap_or_default() };
+        if let [x, y, z, ..] = nums("ModelTranslation")[..] {
+            m.default_translation = Vec3::new(x, y, z);
+            m.trans = m.default_translation;
         }
-        if let Some(s) = v("Scale") {
-            m.scale = s;
+        if let [x, y, z, ..] = nums("ModelScale")[..] {
+            m.scale = Vec3::new(x, y, z);
+        }
+        // Поворот записан рыском, тангажом и креном (`rotYPR(rot.y, rot.x, rot.z)`: рыск * тангаж * крен строками
+        // D3D — крен * тангаж * рыск столбцами).
+        if let [x, y, z, ..] = nums("ModelRotation")[..] {
+            m.rot = Quat::from_rotation_z(z) * Quat::from_rotation_x(x) * Quat::from_rotation_y(y);
         }
         m
+    }
+
+    /// `CinemaPanel::SetupPortrait`: тангаж поворота — наклон окна (подогнанная модель) или 0, рыск и крен прежние
+    /// (`getYPR`, `rotYPR`).
+    pub fn set_pitch(&mut self, pitch: f32) {
+        let (roll, _, yaw) = self.rot.to_euler(glam::EulerRot::ZXY);
+        self.rot = Quat::from_rotation_z(roll) * Quat::from_rotation_x(pitch) * Quat::from_rotation_y(yaw);
+    }
+
+    /// `ItemModelWnd::SetAutosized`: сдвиг по габаритам или из образца.
+    pub fn set_autosized(&mut self, on: bool) {
+        self.autosized = on;
+        if self.framing == Framing::Item {
+            self.trans = self.framing_translation();
+        }
+    }
+
+    pub fn default_pitch(&self) -> f32 {
+        self.default_x
+    }
+
+    /// `NpcModelWnd` (портреты людей в баре и разговоре) из образца `ModelWnd`: не вращается ни сама, ни мышью,
+    /// наклона нет, стоит в сдвиге и повороте образца.
+    pub fn npc(ui: &Ui, wnd: usize) -> ModelWnd {
+        let mut m = ModelWnd::item(ui, wnd);
+        m.rotate = false;
+        m.hand_y = false;
+        m.default_x = 0.0;
+        m.angle = (0.0, 0.0);
+        m.autosized = false;
+        m
+    }
+
+    /// `ItemModelWnd::UpdateCamera`, `ComplexModelWnd::UpdateCamera`: поворот — наклон и рыск окна, сдвиг — по
+    /// габаритам (или из образца).
+    fn update_camera(&mut self) {
+        self.trans = self.framing_translation();
+        self.rot = Quat::from_rotation_x(self.angle.0) * Quat::from_rotation_y(self.angle.1);
+    }
+
+    fn framing_translation(&self) -> Vec3 {
+        match self.framing {
+            Framing::Item if self.autosized => self.autosize(),
+            Framing::Item => self.default_translation,
+            Framing::Vehicle | Framing::Gun => {
+                let s = self.aabb.1 - self.aabb.0;
+                let max = s.z.max(s.x);
+                if self.framing == Framing::Vehicle {
+                    Vec3::new(0.0, s.y * 0.2, max * 1.8)
+                } else {
+                    Vec3::new(0.0, s.y * 0.1, 2.0 / max + max * 2.0)
+                }
+            }
+        }
+    }
+
+    /// Новая модель (`OnBeforeAddToWndStation`, `SetupModel`): у одной модели сдвиг по габаритам или из образца,
+    /// у сборки — `UpdateCamera`.
+    fn placed(&mut self) {
+        match self.framing {
+            Framing::Item => self.trans = self.framing_translation(),
+            _ => self.update_camera(),
+        }
     }
 
     /// `ComplexModelWnd` из образца `SgNodeArrayWnd` (машина в окнах характеристик): в клиент окна его цветом.
@@ -162,22 +262,67 @@ impl ModelWnd {
     /// Ничего не показывать (`ClearCurrentModelWnd`, `GameDataClear`).
     pub fn clear(&mut self, ui: &mut Ui) {
         self.nodes.clear();
+        self.anim = None;
         self.angle = (self.default_x, 0.0);
         self.drag = None;
         ui.wnds[self.wnd].model = None;
     }
 
     /// `ItemModelWnd::SetModelByName`: одна модель со скином.
-    pub fn set_model(&mut self, game: &Game, model: &str, skin: usize) -> bool {
-        let Some((all, _)) = bounds(game, model) else {
+    pub fn set_model(&mut self, model: &str, skin: usize) -> bool {
+        self.set_model_look(model, skin, 0)
+    }
+
+    /// То же с конфигурацией мешей (`SetModelByName(имя, скин, cfg)`): анимация — с позы покоя, пока её не
+    /// зададут (`ModelWnd::SetModel` → `AnimInfo::CreateFor`).
+    pub fn set_model_look(&mut self, model: &str, skin: usize, cfg: usize) -> bool {
+        let (Some((all, _)), Some(m)) = (bounds(model), load(model)) else {
             self.nodes.clear();
+            self.anim = None;
             return false;
         };
         self.framing = Framing::Item;
         self.hand_velocity = ITEM_HAND_VELOCITY;
         self.aabb = all;
-        self.nodes = vec![(model.to_string(), skin, Mat4::IDENTITY)];
+        self.nodes = vec![(model.to_string(), skin, cfg, Mat4::IDENTITY)];
+        self.anim = crate::anim::AnimInfo::new(&m).map(|info| WndAnim { clips: crate::anim::Clips::new(&m), model: m, info });
+        self.placed();
         true
+    }
+
+    /// `AnimInfo::SetAnimation` модели окна: нет такой анимации — `false`.
+    pub fn set_action(&mut self, action: usize) -> bool {
+        self.anim.as_mut().is_some_and(|a| a.info.set_action(&a.model, &a.clips, action))
+    }
+
+    /// `AnimInfo::MoveFrame` вне кадра (`RandomizeAnimationFrame`).
+    pub fn move_frame(&mut self, ms: u32) {
+        if let Some(a) = self.anim.as_mut() {
+            a.info.move_frame(&a.model, &a.clips, ms);
+        }
+    }
+
+    /// Есть ли у модели анимация действия.
+    pub fn has_action(&self, action: usize) -> bool {
+        self.anim.as_ref().is_some_and(|a| a.clips.has(action))
+    }
+
+    /// Действие текущей анимации, её кадр и число кадров (`GetCurAnimation`, `CurAnimFrame`).
+    pub fn anim_state(&self) -> Option<(Option<usize>, usize, usize)> {
+        let a = self.anim.as_ref()?;
+        let cur = a.info.current()?;
+        let action = a.clips.remap.iter().position(|&r| r == cur as i32);
+        Some((action, a.info.frame(), a.model.animations.get(cur).map_or(0, |x| x.frames)))
+    }
+
+    /// `AnimatedModel::SetNextForAnimation`: после анимации действия `action` — анимация действия `next`.
+    pub fn set_next(&mut self, action: usize, next: Option<usize>) {
+        let Some(a) = self.anim.as_mut() else { return };
+        let Some(&idx) = a.clips.remap.get(action) else { return };
+        let to = next.and_then(|n| a.clips.remap.get(n).copied()).unwrap_or(-1);
+        if let Some(slot) = usize::try_from(idx).ok().and_then(|i| a.clips.next.get_mut(i)) {
+            *slot = to;
+        }
     }
 
     /// `ComplexModelWnd::SetupForVehicle`: части и колёса машины относительно середины их габаритов; орудия —
@@ -191,7 +336,7 @@ impl ModelWnd {
         let mut nodes: Vec<(String, Mat4)> = Vec::new();
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         let mut embrace = |m: &str, at: Mat4| {
-            if let Some((_, (a, b))) = bounds(game, m) {
+            if let Some((_, (a, b))) = bounds(m) {
                 for i in 0..8 {
                     let c = Vec3::new(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z });
                     let p = at.transform_point3(c);
@@ -223,7 +368,9 @@ impl ModelWnd {
         self.framing = Framing::Vehicle;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, inv * at)).collect();
+        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, 0, inv * at)).collect();
+        self.anim = None;
+        self.placed();
         true
     }
 
@@ -267,13 +414,13 @@ impl ModelWnd {
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         for g in &guns {
             let Some(model) = game.prototype_model(g) else { continue };
-            let Some(((_, _), (a, b))) = bounds(game, model) else { continue };
+            let Some(((_, _), (a, b))) = bounds(model) else { continue };
             lo = lo.min(a);
             hi = hi.max(b);
             nodes.push((model.to_string(), Mat4::IDENTITY));
             let barrel = format!("{model}Gun");
             let lp = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()).and_then(|m| m.load_point("LP_GUN")).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
-            if let Some(((ba, bb), _)) = bounds(game, &barrel) {
+            if let Some(((ba, bb), _)) = bounds(&barrel) {
                 lo = lo.min(ba + lp);
                 hi = hi.max(bb + lp);
                 nodes.push((barrel, Mat4::from_translation(lp)));
@@ -288,7 +435,9 @@ impl ModelWnd {
         self.framing = Framing::Gun;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, inv * at)).collect();
+        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, 0, inv * at)).collect();
+        self.anim = None;
+        self.placed();
         true
     }
 
@@ -299,15 +448,15 @@ impl ModelWnd {
         let class = game.prototype_attr(prototype, "Class").unwrap_or("");
         let model = game.prototype_model(prototype);
         let ok = match class {
-            "Cabin" | "Basket" => model.is_some_and(|m| self.set_model(game, m, 0)),
+            "Cabin" | "Basket" => model.is_some_and(|m| self.set_model(m, 0)),
             "Vehicle" => self.set_vehicle(game, prototype, &[]),
             "CompoundGun" => self.set_gun(game, prototype),
             c if is_gun_class(c) => self.set_gun(game, prototype),
             "Gadget" => {
                 let skin = game.prototype_attr(prototype, "SkinNum").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                model.is_some_and(|m| self.set_model(game, m, skin))
+                model.is_some_and(|m| self.set_model(m, skin))
             }
-            "Ware" | "QuestItem" => model.is_some_and(|m| self.set_model(game, m, 0)),
+            "Ware" | "QuestItem" => model.is_some_and(|m| self.set_model(m, 0)),
             _ => false,
         };
         if !ok {
@@ -337,25 +486,26 @@ impl ModelWnd {
             ui.wnds[self.wnd].model = None;
             return;
         }
+        // `OnNewFrame`: вращается сама, пока не крутят мышью.
         if self.rotate && self.drag.is_none() && !disabled {
             self.angle.1 += dt * self.velocity;
+            self.update_camera();
         }
-        let translation = match self.framing {
-            Framing::Item if self.autosized => self.autosize(),
-            Framing::Item => self.default_translation,
-            Framing::Vehicle | Framing::Gun => {
-                let s = self.aabb.1 - self.aabb.0;
-                let max = s.z.max(s.x);
-                if self.framing == Framing::Vehicle {
-                    Vec3::new(0.0, s.y * 0.2, max * 1.8)
-                } else {
-                    Vec3::new(0.0, s.y * 0.1, 2.0 / max + max * 2.0)
-                }
-            }
-        };
         let yaw180 = Mat4::from_scale(Vec3::new(-1.0, 1.0, -1.0));
-        let wnd = Mat4::from_translation(translation) * Mat4::from_rotation_x(self.angle.0) * Mat4::from_rotation_y(self.angle.1) * Mat4::from_scale(self.scale) * yaw180;
-        let items = self.nodes.iter().map(|(m, skin, at)| (m.clone(), *skin, wnd * *at)).collect();
+        let wnd = Mat4::from_translation(self.trans) * Mat4::from_quat(self.rot) * Mat4::from_scale(self.scale) * yaw180;
+        // `ModelWnd::OnPaint`: анимация идёт настоящим временем с прошлого кадра окна.
+        let bones = self.anim.as_mut().filter(|a| a.info.current().is_some()).map(|a| {
+            self.anim_ms += dt * 1000.0;
+            let ms = self.anim_ms.floor();
+            self.anim_ms -= ms;
+            a.info.move_frame(&a.model, &a.clips, ms as u32);
+            Arc::new(a.info.pose(&a.model).to_vec())
+        });
+        let items = self
+            .nodes
+            .iter()
+            .map(|(m, skin, cfg, at)| crate::render::ViewItem { model: m.clone(), skin: *skin, cfg: *cfg, matrix: wnd * *at, bones: bones.clone() })
+            .collect();
         ui.wnds[self.wnd].model = Some(WndModel { key: self.key.clone(), items, full: self.full, color: self.color });
     }
 
@@ -379,11 +529,64 @@ impl ModelWnd {
         self.angle.0 += dy * self.hand_velocity;
         self.angle.1 += dx * self.hand_velocity;
         self.drag = Some((x, y));
+        self.update_camera();
     }
 }
 
 fn inside(r: &super::Rect, x: f32, y: f32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// Стоячие анимации портрета (`GetAllStandAnimations`) и «жесты» на реплику (`GetAllMoveAnimations`).
+const STAND_ANIMS: [usize; 3] = [crate::anim::STAND1, crate::anim::STAND2, crate::anim::MOVE1];
+const MOVE_ANIMS: [usize; 4] = [10, 11, crate::anim::DEATH1, crate::anim::DEATH2];
+
+impl ModelWnd {
+    /// `NpcModelWnd::SetUpForNpc`: модель человека со скином и конфигурацией, случайная стоячая анимация
+    /// (нет такой — `STAND1`), сдвинутая на случайное время до секунды (`RandomizeAnimationFrame`).
+    pub fn npc_setup(&mut self, model: &str, skin: usize, cfg: usize, rand: &mut crate::combat::Rand) -> bool {
+        if !self.set_model_look(model, skin, cfg) {
+            return false;
+        }
+        let stand = STAND_ANIMS[rand.next() as usize % STAND_ANIMS.len()];
+        if !self.set_action(stand) {
+            self.set_action(crate::anim::STAND1);
+        }
+        self.move_frame(rand.next() % 1000);
+        true
+    }
+
+    /// `OnNpcReplyShown`: человек сказал реплику — случайный «жест» (нет такого — `MOVE1`).
+    pub fn npc_reply(&mut self, rand: &mut crate::combat::Rand) {
+        let mv = MOVE_ANIMS[rand.next() as usize % MOVE_ANIMS.len()];
+        if !self.set_action(mv) {
+            self.set_action(crate::anim::MOVE1);
+        }
+    }
+
+    /// `CinemaPanel::UpdateAnimation`: к концу анимации следующим назначается случайный «жест».
+    pub fn talk_update(&mut self, rand: &mut crate::combat::Rand) {
+        let Some((action, frame, frames)) = self.anim_state() else { return };
+        if frames != 0 && frame + 2 < frames {
+            return;
+        }
+        if let Some(a) = action {
+            let next = MOVE_ANIMS[rand.next() as usize % MOVE_ANIMS.len()];
+            self.set_next(a, Some(next));
+        }
+    }
+
+    /// `NpcModelWnd::UpdateAnimation`: к концу анимации следующей назначается случайная стоячая.
+    pub fn npc_update(&mut self, rand: &mut crate::combat::Rand) {
+        let Some((action, frame, frames)) = self.anim_state() else { return };
+        if frames != 0 && frame + 2 < frames {
+            return;
+        }
+        if let Some(a) = action {
+            let next = STAND_ANIMS[rand.next() as usize % STAND_ANIMS.len()];
+            self.set_next(a, Some(next));
+        }
+    }
 }
 
 /// Классы орудий (`ai::Gun` и потомки).

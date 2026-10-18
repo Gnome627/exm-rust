@@ -99,6 +99,46 @@ struct MeshGpu {
     indices: wgpu::Buffer,
     index_count: u32,
     material: usize,
+    /// Номер меша в модели `.gam` (анимация пересчитывает его вершины).
+    source: usize,
+}
+
+/// Анимация модели (`AnimInfo` узла): модель, её анимации по действиям, состояние и меши, которые она двигает
+/// (номер в `ModelGpu::meshes`). У статики мира поза общая на все экземпляры модели: узлы мира начинают `STAND1`
+/// при загрузке и идут одним временем, как у оригинала.
+struct Animated {
+    model: std::sync::Arc<gam::Model>,
+    clips: crate::anim::Clips,
+    info: crate::anim::AnimInfo,
+    meshes: Vec<usize>,
+}
+
+impl Animated {
+    /// Состояние анимации модели с действием по умолчанию (`SetNodeAnimAction(0, true)` при создании узла);
+    /// модели без анимаций или без `STAND1` двигать нечего.
+    fn new(model: std::sync::Arc<gam::Model>, gpu: &[MeshGpu]) -> Option<Animated> {
+        let mut info = crate::anim::AnimInfo::new(&model)?;
+        let clips = crate::anim::Clips::new(&model);
+        info.set_action(&model, &clips, crate::anim::STAND1);
+        let moving = crate::anim::animated_meshes(&model);
+        let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
+        Some(Animated { model, clips, info, meshes })
+    }
+
+    /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
+    fn step(&mut self, queue: &wgpu::Queue, gpu: &[MeshGpu], dt: u32) {
+        self.info.move_frame(&self.model, &self.clips, dt);
+        self.upload(queue, gpu);
+    }
+
+    fn upload(&mut self, queue: &wgpu::Queue, gpu: &[MeshGpu]) {
+        let bones = self.info.pose(&self.model).to_vec();
+        for &i in &self.meshes {
+            if let Some(v) = crate::anim::deform(&self.model, gpu[i].source, &bones) {
+                queue.write_buffer(&gpu[i].vertices, 0, bytemuck::cast_slice(&v));
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -107,14 +147,28 @@ struct MaterialGpu {
     two_sided: bool,
 }
 
+/// Модель подвижной: id из `animmodels.xml` (строчными), скин, конфигурация мешей.
+type ModelKey = (String, usize, usize);
+
+/// Модель в окне интерфейса: модель, скин, конфигурация, матрица; у анимированной — матрицы костей позы
+/// (анимацию ведёт окно, как `ModelWnd` оригинала, рендер двигает вершины).
+#[derive(Clone, Debug)]
+pub struct ViewItem {
+    pub model: String,
+    pub skin: usize,
+    pub cfg: usize,
+    pub matrix: Mat4,
+    pub bones: Option<std::sync::Arc<Vec<Mat4>>>,
+}
+
 /// Модель в окне интерфейса (`ModelWnd`): что рисовать в текстуру окна. Спрайт окна ссылается на неё
 /// по `key`.
 pub struct ModelView {
     pub key: PathBuf,
     /// Клиент окна в единицах интерфейса: по нему размер текстуры в пикселях (`GetFitTargetTextureSize`).
     pub size: (f32, f32),
-    /// Модели (`ComplexModelWnd` — несколько частей): модель, скин, матрица.
-    pub items: Vec<(String, usize, Mat4)>,
+    /// Модели (`ComplexModelWnd` — несколько частей).
+    pub items: Vec<ViewItem>,
 }
 
 /// Текстура окна с моделью: размер, цели (MSAA-цвет, глубина), общие данные кадра окна, экземпляры.
@@ -125,7 +179,10 @@ struct Preview {
     resolve: wgpu::TextureView,
     globals: wgpu::Buffer,
     bind: Option<wgpu::BindGroup>,
-    items: Vec<((String, usize), wgpu::Buffer)>,
+    /// Модели окна: ключ, буфер экземпляра, свои меши анимированной модели.
+    items: Vec<(ModelKey, wgpu::Buffer, Option<Vec<MeshGpu>>)>,
+    /// Свои буферы вершин анимированных моделей окна (по номеру элемента и ключу) — живут, пока окно рисуется.
+    own: HashMap<(usize, ModelKey), Vec<MeshGpu>>,
 }
 
 struct ModelGpu {
@@ -136,6 +193,8 @@ struct ModelGpu {
     casts_shadow: bool,
     /// Экземпляры по клеткам земли — для отсечения невидимого; пусто — рисовать все всегда.
     chunks: Vec<Chunk>,
+    /// Анимация модели (у подвижной — своя, со своими буферами вершин двигающихся мешей).
+    anim: Option<Box<Animated>>,
 }
 
 /// Клетка экземпляров модели: диапазон в буфере экземпляров и описывающий шар.
@@ -276,11 +335,11 @@ pub struct Renderer {
     /// не рисуется вовсе.
     dynamic: Vec<ModelGpu>,
     /// Модель и скин каждой подвижной и её радиус.
-    dynamic_keys: Vec<((String, usize), f32)>,
+    dynamic_keys: Vec<(ModelKey, f32)>,
     /// Загруженные модели для подвижных: геометрия и материалы общие у всех экземпляров.
-    dynamic_cache: HashMap<(String, usize), (Vec<MeshGpu>, Vec<MaterialGpu>, f32)>,
+    dynamic_cache: HashMap<ModelKey, (Vec<MeshGpu>, Vec<MaterialGpu>, f32, std::sync::Arc<gam::Model>)>,
     /// Освобождённые подвижные по модели и скину — их отдают снова, а не заводят новые.
-    dynamic_free: HashMap<(String, usize), Vec<usize>>,
+    dynamic_free: HashMap<ModelKey, Vec<usize>>,
     material_layout: wgpu::BindGroupLayout,
     repeat_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
@@ -308,6 +367,9 @@ pub struct Renderer {
     lightmap_view: wgpu::TextureView,
     /// Окна с моделями на ближайший кадр (`ModelWnd::OnPaint`).
     previews: HashMap<PathBuf, Preview>,
+    /// Расстановки, получившие своё действие анимации (турели): их экземпляр спрятан в статике и рисуется
+    /// подвижной моделью со своей анимацией.
+    placement_dynamic: HashMap<usize, usize>,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -419,7 +481,8 @@ fn vertex_buffer<T: bytemuck::Pod>(device: &wgpu::Device, data: &[T]) -> wgpu::B
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(data),
-        usage: wgpu::BufferUsages::VERTEX,
+        // Вершины анимированных мешей переписываются каждый кадр.
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     })
 }
 
@@ -546,6 +609,11 @@ impl MaterialFactory<'_> {
 
     /// Меши и материалы модели в видеопамяти (нулевой скин, вариант мешей по умолчанию).
     fn model(&mut self, model: &gam::Model, skin: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
+        self.model_cfg(model, skin, 0, shading, stats)
+    }
+
+    /// То же с конфигурацией мешей (`Configuration`).
+    fn model_cfg(&mut self, model: &gam::Model, skin: usize, cfg: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
         let skin = model.skins.get(skin).or(model.skins.first())?;
         let mut materials = Vec::with_capacity(skin.len());
         for mat in skin {
@@ -580,17 +648,19 @@ impl MaterialFactory<'_> {
                 two_sided: cutout,
             });
         }
-        let visible = model.default_visible();
+        let visible = model.visible_cfg(cfg);
         let meshes = model
             .meshes
             .iter()
             .zip(&visible)
-            .filter(|(mesh, &v)| v && !mesh.indices.is_empty() && mesh.material < materials.len())
-            .map(|(mesh, _)| MeshGpu {
+            .enumerate()
+            .filter(|(_, (mesh, &v))| v && !mesh.indices.is_empty() && mesh.material < materials.len())
+            .map(|(source, (mesh, _))| MeshGpu {
                 vertices: vertex_buffer(self.device, &mesh.vertices),
                 indices: index_buffer(self.device, &mesh.indices),
                 index_count: mesh.indices.len() as u32,
                 material: mesh.material,
+                source,
             })
             .collect();
         Some((meshes, materials))
@@ -922,10 +992,12 @@ impl Renderer {
             let Some(path) = game.model_file(id) else { continue };
             let loaded = gam::Model::load(&path).map_err(|e| format!("{e:#}")).and_then(|model| {
                 let radius = model_radius(&model);
-                factory.model(&model, 0, Shading::Lit, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
+                let m = factory.model(&model, 0, Shading::Lit, &mut stats).ok_or_else(|| "нет скинов".to_string())?;
+                Ok((m, radius, model))
             });
             match loaded {
-                Ok(((meshes, materials), radius)) => {
+                Ok(((meshes, materials), radius, model)) => {
+                    let anim = Animated::new(std::sync::Arc::new(model), &meshes).map(Box::new);
                     stats.models += 1;
                     stats.instances += instances.len();
                     let (order, chunks) = chunk_instances(instances, radius);
@@ -942,7 +1014,7 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id), chunks });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id), chunks, anim });
                 }
                 Err(e) => stats.failed_models.push(format!("{id}: {e}")),
             }
@@ -970,6 +1042,7 @@ impl Renderer {
                                 instance_count: kind.instances.len() as u32,
                                 casts_shadow: false,
                                 chunks,
+                                anim: None,
                             });
                         }
                         Err(e) => stats.failed_models.push(format!("{}: {e}", kind.model.display())),
@@ -1094,6 +1167,7 @@ impl Renderer {
             film_on: false,
             lightmap_view: lightmap,
             previews: HashMap::new(),
+            placement_dynamic: HashMap::new(),
             device,
             queue,
         })
@@ -1175,19 +1249,37 @@ impl Renderer {
     /// (`set_dynamic`), она не рисуется. Модель с диска читается один раз; освобождённая подвижная
     /// той же модели отдаётся снова.
     pub fn add_dynamic_skin(&mut self, game: &Game, model_id: &str, skin: usize) -> Option<usize> {
-        let key = (model_id.to_ascii_lowercase(), skin);
+        self.add_dynamic_look(game, model_id, skin, 0)
+    }
+
+    /// То же со скином и конфигурацией мешей (люди: голова, одежда — `cfg` объекта).
+    pub fn add_dynamic_look(&mut self, game: &Game, model_id: &str, skin: usize, cfg: usize) -> Option<usize> {
+        let key = (model_id.to_ascii_lowercase(), skin, cfg);
         if let Some(handle) = self.dynamic_free.get_mut(&key).and_then(Vec::pop) {
+            // Новый узел — заново с `STAND1` (`SetNodeAnimAction(0, true)`).
+            if let Some(a) = self.dynamic[handle].anim.as_mut() {
+                a.info.set_action(&a.model, &a.clips, crate::anim::STAND1);
+            }
             return Some(handle);
         }
         self.cached(game, &key)?;
-        let (meshes, materials, radius) = self.dynamic_cache[&key].clone();
+        let (mut meshes, materials, radius, model) = self.dynamic_cache[&key].clone();
+        // Анимированной модели — свои буферы вершин двигающихся мешей.
+        let anim = Animated::new(model.clone(), &meshes).map(|a| {
+            for &i in &a.meshes {
+                if let Some(m) = model.meshes.get(meshes[i].source) {
+                    meshes[i].vertices = vertex_buffer(&self.device, &m.vertices);
+                }
+            }
+            Box::new(a)
+        });
         let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks, anim });
         self.dynamic_keys.push((key, radius));
         Some(self.dynamic.len() - 1)
     }
@@ -1231,22 +1323,47 @@ impl Renderer {
                     globals,
                     bind: None,
                     items: Vec::new(),
+                    own: HashMap::new(),
                 };
                 self.previews.insert(v.key.clone(), preview);
             }
             let mut items = Vec::new();
-            for (model, skin, m) in &v.items {
-                let key = (model.to_ascii_lowercase(), *skin);
+            let mut own = self.previews.get_mut(&v.key).map(|p| std::mem::take(&mut p.own)).unwrap_or_default();
+            let mut keep_own = HashMap::new();
+            for (n, it) in v.items.iter().enumerate() {
+                let key = (it.model.to_ascii_lowercase(), it.skin, it.cfg);
                 if self.cached(game, &key).is_none() {
                     continue;
                 }
                 let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: None,
-                    contents: bytemuck::cast_slice(&[m.to_cols_array()]),
+                    contents: bytemuck::cast_slice(&[it.matrix.to_cols_array()]),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
-                items.push((key, buffer));
+                // Анимированная: свои буферы двигающихся мешей, вершины — в позе окна.
+                let meshes = it.bones.as_ref().map(|bones| {
+                    let (shared, _, _, model) = &self.dynamic_cache[&key];
+                    let moving = crate::anim::animated_meshes(model);
+                    let mine = own.remove(&(n, key.clone())).unwrap_or_else(|| {
+                        let mut m = shared.clone();
+                        for g in m.iter_mut().filter(|g| moving.contains(&g.source)) {
+                            if let Some(src) = model.meshes.get(g.source) {
+                                g.vertices = vertex_buffer(&self.device, &src.vertices);
+                            }
+                        }
+                        m
+                    });
+                    for g in mine.iter().filter(|g| moving.contains(&g.source)) {
+                        if let Some(v) = crate::anim::deform(model, g.source, bones) {
+                            self.queue.write_buffer(&g.vertices, 0, bytemuck::cast_slice(&v));
+                        }
+                    }
+                    keep_own.insert((n, key.clone()), mine.clone());
+                    mine
+                });
+                items.push((key, buffer, meshes));
             }
+            drop(own);
             // `SetTargetTextureLens`: 45° по длинной стороне текстуры, ближняя и дальняя плоскости 1 и 1000,
             // камера в начале координат смотрит вдоль +z. Свет — один направленный (-1, -1, -1); его цвета
             // оригинал не задаёт (в памяти что было), берём рассеянный свет сцены и белый направленный.
@@ -1278,6 +1395,7 @@ impl Renderer {
             self.queue.write_buffer(&p.globals, 0, bytemuck::bytes_of(&g));
             p.bind = Some(bind);
             p.items = items;
+            p.own = keep_own;
         }
     }
 
@@ -1304,8 +1422,9 @@ impl Renderer {
             pass.set_bind_group(0, bind, &[]);
             for two_sided in [false, true] {
                 pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
-                for (key, instances) in &p.items {
-                    let Some((meshes, materials, _)) = self.dynamic_cache.get(key) else { continue };
+                for (key, instances, own) in &p.items {
+                    let Some((shared, materials, _, _)) = self.dynamic_cache.get(key) else { continue };
+                    let meshes = own.as_ref().unwrap_or(shared);
                     pass.set_vertex_buffer(1, instances.slice(..));
                     for mesh in meshes {
                         let material = &materials[mesh.material];
@@ -1323,8 +1442,8 @@ impl Renderer {
     }
 
     /// Модель и скин — в кэш подвижных (с диска читается один раз).
-    fn cached(&mut self, game: &Game, key: &(String, usize)) -> Option<()> {
-        let (model_id, skin) = (key.0.as_str(), key.1);
+    fn cached(&mut self, game: &Game, key: &ModelKey) -> Option<()> {
+        let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
             let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
             let mut factory = MaterialFactory {
@@ -1336,10 +1455,84 @@ impl Renderer {
                 clamp: &self.clamp_sampler,
                 textures: &mut self.textures,
             };
-            let (meshes, materials) = factory.model(&model, skin, Shading::Lit, &mut self.stats)?;
-            self.dynamic_cache.insert(key.clone(), (meshes, materials, model_radius(&model)));
+            let (meshes, materials) = factory.model_cfg(&model, skin, cfg, Shading::Lit, &mut self.stats)?;
+            let radius = model_radius(&model);
+            self.dynamic_cache.insert(key.clone(), (meshes, materials, radius, std::sync::Arc::new(model)));
         }
         Some(())
+    }
+
+    /// Действие подвижной (`PhysicBody::SetNodeAction`): без `restart` уже играющее (и не вставшее на последнем
+    /// кадре) не начинается заново. Нет такой анимации у модели — ничего.
+    pub fn set_dynamic_action(&mut self, handle: usize, action: usize, restart: bool) {
+        let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
+        if !restart && !a.info.stuck() && a.info.current().is_some_and(|c| a.clips.remap.get(action) == Some(&(c as i32))) {
+            return;
+        }
+        a.info.set_action(&a.model, &a.clips, action);
+    }
+
+    /// Действие анимации расстановки (узел турели): у статики поза общая на модель, поэтому экземпляр уходит в
+    /// подвижную модель со своей анимацией (место ей дальше задаёт `set_placement`).
+    pub fn set_placement_action(&mut self, placement: usize, action: usize, restart: bool) {
+        if let Some(&handle) = self.placement_dynamic.get(&placement) {
+            self.set_dynamic_action(handle, action, restart);
+            return;
+        }
+        let Some(&Some((mi, inst))) = self.placement_slots.get(placement) else { return };
+        let Some(src) = self.models.get(mi) else { return };
+        let Some(a) = src.anim.as_ref() else { return };
+        let model = a.model.clone();
+        let mut meshes = src.meshes.clone();
+        let materials = src.materials.clone();
+        let Some(anim) = Animated::new(model.clone(), &meshes) else { return };
+        for &i in &anim.meshes {
+            if let Some(m) = model.meshes.get(meshes[i].source) {
+                meshes[i].vertices = vertex_buffer(&self.device, &m.vertices);
+            }
+        }
+        let radius = model_radius(&model);
+        let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let casts_shadow = src.casts_shadow;
+        let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
+        // Экземпляр в статике сжимается в точку и не виден.
+        self.queue.write_buffer(&self.models[mi].instances, inst as u64 * 64, bytemuck::cast_slice(&Mat4::from_scale(Vec3::ZERO).to_cols_array()));
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, chunks, anim: Some(Box::new(anim)) });
+        self.dynamic_keys.push(((String::new(), usize::MAX, 0), radius));
+        let handle = self.dynamic.len() - 1;
+        self.placement_dynamic.insert(placement, handle);
+        self.set_dynamic_action(handle, action, true);
+    }
+
+    /// Сколько уже сыграно (`SetNodeElapsedAnimationTimeInMs`): недостающее время — шагом анимации.
+    pub fn set_dynamic_elapsed(&mut self, handle: usize, ms: i32) {
+        let Some(m) = self.dynamic.get_mut(handle) else { return };
+        let Some(a) = m.anim.as_mut() else { return };
+        let Some(fps) = a.info.current().and_then(|c| a.model.animations.get(c)).map(|c| c.fps) else { return };
+        let dt = ms - a.info.frame() as i32 * fps;
+        if dt > 0 {
+            a.step(&self.queue, &m.meshes, dt as u32);
+        }
+    }
+
+    /// Анимации на кадр (`SgAnimatedModelNode::Think`): статика мира и подвижные идут на `dt` мс.
+    pub fn animate(&mut self, dt: u32) {
+        let queue = &self.queue;
+        // Время идёт у всех, вершины пересчитываются у показанных (у оригинала узел вне кадра не обновляется, а
+        // догоняет время, когда снова виден).
+        for m in self.models.iter_mut().chain(self.dynamic.iter_mut()) {
+            let shown = m.instance_count > 0;
+            if let Some(a) = m.anim.as_mut() {
+                a.info.move_frame(&a.model, &a.clips, dt);
+                if shown {
+                    a.upload(queue, &m.meshes);
+                }
+            }
+        }
     }
 
     /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
@@ -1351,6 +1544,10 @@ impl Renderer {
 
     /// Передвинуть объект уровня (по номеру его расстановки).
     pub fn set_placement(&mut self, placement: usize, transform: Mat4) {
+        if let Some(&handle) = self.placement_dynamic.get(&placement) {
+            self.set_dynamic(handle, transform);
+            return;
+        }
         if let Some(Some((model, instance))) = self.placement_slots.get(placement) {
             self.queue.write_buffer(&self.models[*model].instances, *instance as u64 * 64, bytemuck::cast_slice(&transform.to_cols_array()));
         }

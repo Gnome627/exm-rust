@@ -267,6 +267,8 @@ pub struct World {
     pub met_clans: Vec<i32>,
     /// Встреченные объекты (`SM_OBJ_MET` → `AddObj`): машина — с частями и группировкой, прочее — прототипом.
     pub met_objs: Vec<i32>,
+    /// Ворота городов (`GateState`, `GateTime`): их ведёт бой, сейв пишет отсюда.
+    pub gates: HashMap<i32, (u8, f32)>,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
     pub part_ids: HashMap<String, i32>,
 }

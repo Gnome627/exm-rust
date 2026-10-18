@@ -450,6 +450,10 @@ pub struct Msg {
     pub sound: String,
     pub model: String,
     pub slot: i32,
+    /// Скин и конфигурация модели портрета, ставить ли её по габаритам (`modelSkin`, `modelCfg`, `modelAutosized`).
+    pub skin: usize,
+    pub cfg: usize,
+    pub autosized: bool,
     pub font_size: f32,
     pub scroll_speed: f32,
     /// Кнопки окна сообщения (`numButtons` → `m_mbFlags`): 1 — «ОК», 2 — «Да» и «Нет», 3 — с «Отменой».
@@ -497,6 +501,9 @@ impl Panel {
                         sound: a("sound"),
                         model: a("modelName"),
                         slot: s.attr("modelSlot").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                        skin: s.attr("modelSkin").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                        cfg: s.attr("modelCfg").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                        autosized: s.attr("modelAutosized").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
                         font_size: s.attr_f32("fontSize").unwrap_or(-1.0),
                         scroll_speed: s.attr_f32("scrollSpeed").unwrap_or(2.0),
                         buttons: match s.attr("numButtons").and_then(|v| v.trim().parse::<i32>().ok()) {
@@ -1116,6 +1123,7 @@ impl Cinematic {
             panel: self.panel_shown,
             scroll: p.scroll,
             text: p.showing.filter(|_| !p.scroll).and_then(|id| p.msgs.get(&id)).map(|m| m.text.clone()),
+            message: p.showing.filter(|_| !p.scroll).and_then(|id| p.msgs.get(&id).map(|m| (id, m.clone()))),
             scroll_msg: p.scroll_msg.filter(|_| p.scroll).and_then(|id| p.msgs.get(&id)).cloned(),
             scroll_time: p.scroll_time,
             fade: self.fade_shown.then(|| self.fade_alpha() as u8),
@@ -1132,6 +1140,8 @@ pub struct View {
     pub panel: bool,
     pub scroll: bool,
     pub text: Option<String>,
+    /// Показываемое обычное сообщение (номер и описание) — для портрета говорящего.
+    pub message: Option<(i32, Msg)>,
     pub scroll_msg: Option<Msg>,
     pub scroll_time: f32,
     pub fade: Option<u8>,

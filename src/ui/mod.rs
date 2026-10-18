@@ -390,6 +390,7 @@ impl Ui {
             progress: None,
             model: None,
         };
+        model::register(game);
         let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
         ui.load_frames(game);
         ui
@@ -800,7 +801,11 @@ impl Ui {
         }
         // `ModelWnd::OnPaint`: рамка, поверх — текстура с моделью в клиент окна (у `ContextModelWnd` — во всё окно).
         if let Some(m) = w.model.as_ref().filter(|m| !m.items.is_empty()) {
+            // Картинка окна в клиенте (`m_texture`), рамка, поверх — модель.
             if !m.full {
+                if let Some(img) = w.image.clone() {
+                    self.imaged(original, clipped, &w.client(), m.color, Some(img), [0.0, 0.0, 1.0, 1.0], out);
+                }
                 self.paint_frame(w, original, clipped, out);
             }
             let c = if m.full { Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h) } else { w.client() };

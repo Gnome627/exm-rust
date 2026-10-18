@@ -21,6 +21,7 @@ mod render;
 mod repository;
 mod roads;
 mod affix;
+mod anim;
 mod ai;
 mod combat;
 mod dialogs;
@@ -609,6 +610,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &level, &mut renderer);
+                    // Анимации моделей идут временем игры; в паузе стоят (в городе — идут, как катсцена).
+                    renderer.animate(if paused { 0 } else { (physics::STEP * 1000.0).round() as u32 });
                     // Экран отемнел перед другой картой — переезд (`/nextmap`): новая карта, её рендер,
                     // бой и интерфейс, игрок со всем, что при нём.
                     // Затемнение идёт по настоящему времени и под окном сообщения, а переезд — когда оно закрыто.
@@ -780,6 +783,8 @@ struct State {
     free: bool,
     /// Непрожитое физикой время кадра.
     pending: f32,
+    /// Дробные миллисекунды анимаций, не отданные рендеру (шаг анимации — целые мс).
+    anim_ms: f32,
     /// Экран отемнел перед другой картой: следующий кадр — заставка и переезд.
     loading: Option<drive::Carry>,
     /// Меню велело загрузить карту заново (новая игра, главное меню): следующий кадр — заставка и карта.
@@ -884,7 +889,7 @@ impl App {
         }
         let free = drive.is_none() || self.args.cam.is_some();
         let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
-        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, loading: None, restart: None, load_save: None })
+        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None })
     }
 
     /// Нажатый импульс интерфейса. `IM_UI_INVENTORY` у ящиков сначала поднимает груз в кузов
@@ -1129,6 +1134,11 @@ impl App {
             }
             drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
             drive.sync(&self.game, &self.level, &mut state.renderer);
+            // Анимации моделей (`SgAnimatedModelNode::Think`): в паузе вне города стоят.
+            state.anim_ms += if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt * 1000.0 };
+            let whole = state.anim_ms.floor();
+            state.anim_ms -= whole;
+            state.renderer.animate(whole as u32);
             // Экран темнеет перед другой картой (по настоящему времени); стемнел — переезд следующим кадром.
             if drive.passage_frame(dt) && !drive.modal() {
                 state.loading = drive.take_carry(&self.level);

@@ -398,7 +398,8 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         let coeffs = e.children.iter().find_map(|c| w.town_coeffs.get(c));
         let generated = w.dynamic.towns.get(&id).is_some_and(|t| t.generated);
         let rt = n.child_or_add("Runtime");
-        rt.set("ShouldInitializeWorkshops", 0).set("QuestsGenerated", generated as i32).set("GateState", 0).set("GateTime", "0.000");
+        let (gate_state, gate_time) = w.gates.get(&id).copied().unwrap_or((0, 0.0));
+        rt.set("ShouldInitializeWorkshops", 0).set("QuestsGenerated", generated as i32).set("GateState", gate_state as i32).set("GateTime", format!("{gate_time:.3}"));
         for (res, k) in coeffs.into_iter().flatten() {
             rt.add(Element::new("ResourceCoeff")).set("Resource", res).set("Coeff", format!("{k:.3}"));
         }

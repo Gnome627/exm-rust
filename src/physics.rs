@@ -333,6 +333,26 @@ impl Physics {
         count
     }
 
+    /// Твёрдая модель, которую включают и выключают (ворота города): её коллайдеры.
+    pub fn add_switchable_solid(&mut self, game: &Game, model: &str, at: Mat4) -> Vec<ColliderHandle> {
+        let Some(m) = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()) else { return Vec::new() };
+        let (scale, rot, pos) = at.to_scale_rotation_translation();
+        let before: std::collections::HashSet<ColliderHandle> = self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().collect()).unwrap_or_default();
+        self.add_model_solid(&m, pos, rot, scale, None);
+        self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().filter(|c| !before.contains(c)).collect()).unwrap_or_default()
+    }
+
+    /// Включить или выключить коллайдеры (`SetNodeCollisionGeomsEnabled`).
+    pub fn set_solid_enabled(&mut self, colliders: &[ColliderHandle], on: bool) {
+        for &c in colliders {
+            if let Some(co) = self.colliders.get_mut(c) {
+                if co.is_enabled() != on {
+                    co.set_enabled(on);
+                }
+            }
+        }
+    }
+
     /// Твёрдая модель, поставленная скриптом (`CreateNewDummyObject`).
     pub fn add_solid(&mut self, game: &Game, model: &str, pos: Vec3, rot: Quat, scale: Vec3) {
         if let Some(m) = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()) {

@@ -124,11 +124,56 @@ struct Gun {
     muzzle: usize,
     tracer: u32,
     volley: u32,
+    /// Анимация узла орудия (`_UpdateNodeFiringAction`): действие узла, жмут ли спуск (`m_bIsFiring`), был ли
+    /// выстрел только что и вообще (`m_bJustShot`, `m_bWasShot`); новое действие ждёт рендера.
+    node_action: usize,
+    is_firing: bool,
+    just_shot: bool,
+    was_shot: bool,
+    pending_action: Option<usize>,
 }
 
 impl Gun {
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0 }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None }
+    }
+
+    /// `SetNodeAction(action, true)` узла орудия и его ствола.
+    fn set_node_action(&mut self, action: usize) {
+        self.node_action = action;
+        self.pending_action = Some(action);
+    }
+
+    /// `Gun::_UpdateNodeFiringAction`: залповая — `MOVE1`, пока идёт залп; прочие — `MOVE1` с каждым выстрелом
+    /// (медленные — с начала), назад в `STAND1` — когда спуск отпущен и прошёл промежуток между выстрелами
+    /// или идёт перезарядка.
+    fn update_node_action(&mut self) {
+        let action = self.node_action;
+        let rapid = self.spec.firing_rate > 299.899_99;
+        if matches!(self.spec.kind, GunKind::Rocket { volley: true }) {
+            if self.volley > 0 {
+                if action != crate::anim::MOVE1 {
+                    self.set_node_action(crate::anim::MOVE1);
+                }
+                return;
+            }
+            if action != crate::anim::STAND1 {
+                self.set_node_action(crate::anim::STAND1);
+            }
+        } else if self.is_firing {
+            if self.just_shot {
+                self.just_shot = false;
+                if !rapid {
+                    self.set_node_action(crate::anim::STAND1);
+                }
+                if action != crate::anim::MOVE1 || !rapid {
+                    self.set_node_action(crate::anim::MOVE1);
+                }
+            }
+        } else if self.was_shot && (self.since_shot >= 60.0 / self.spec.firing_rate.max(1e-3) || self.charging.is_some()) {
+            self.was_shot = false;
+            self.set_node_action(crate::anim::STAND1);
+        }
     }
 
     /// Довернуть орудие к точке мира со своей скоростью; `owner` — положение носителя
@@ -330,6 +375,8 @@ struct Piece {
     /// Полуразмеры коробки для обломка.
     half: Vec3,
     fate: Fate,
+    /// Действие анимации, ждущее рендера (`SetNodeAction`).
+    action: Option<usize>,
 }
 
 impl Piece {
@@ -453,6 +500,7 @@ impl Unit {
             slot: String::new(),
             half,
             fate: Fate::Attached,
+            action: None,
         };
         let parts: Vec<Piece> = spec
             .parts
@@ -712,6 +760,7 @@ impl Unit {
         for i in group {
             let offset = at.inverse() * self.part_matrix(i, chassis);
             self.parts[i].fate = Fate::Flying(body, offset, DEBRIS_LIFE);
+            self.parts[i].action = Some(crate::anim::DEATH1);
         }
     }
 
@@ -731,6 +780,7 @@ impl Unit {
         let velocity = deviate(away.normalize_or(Vec3::Y), 1.0, seed) * speed * (0.5 + uniform(seed));
         let body = physics.spawn_debris(place, self.wheels[index].half, velocity, Vec3::ZERO, 10.0);
         self.wheels[index].fate = Fate::Flying(body, Mat4::IDENTITY, DEBRIS_LIFE);
+        self.wheels[index].action = Some(crate::anim::DEATH1);
     }
 
     /// Части, которым больше не на чем стоять (орудия оторванной кабины), отлетают следом
@@ -774,6 +824,22 @@ impl Unit {
             if let (Fate::Gone, Some(handle)) = (&piece.fate, piece.handle) {
                 renderer.release_dynamic(handle);
                 piece.handle = None;
+            }
+        }
+        // Действия анимации: орудия (стрельба) — узлу основания и стволу; оторванные части — гибель
+        // (`_CreateSplinterFromSgNode`: `SetNodeAction(DEATH1, true)`).
+        for g in &mut self.guns {
+            if let Some(a) = g.pending_action.take() {
+                for p in [g.base, g.barrel] {
+                    if let Some(h) = self.parts.get(p).and_then(|p| p.handle) {
+                        renderer.set_dynamic_action(h, a, true);
+                    }
+                }
+            }
+        }
+        for piece in self.parts.iter_mut().chain(&mut self.wheels) {
+            if let (Some(a), Some(h)) = (piece.action.take(), piece.handle) {
+                renderer.set_dynamic_action(h, a, true);
             }
         }
         let chassis = physics.car_transform(&self.car);
@@ -1233,6 +1299,9 @@ pub struct Drive {
     /// Что было в окне сведений, на захвате и захвачено в прошлый шаг (энциклопедия).
     met_prev: [Option<Who>; 3],
     gun_names: Vec<String>,
+    /// Ворота городов: модель в рендере и коллайдеры (по номеру города в `towns`).
+    gate_handles: HashMap<usize, usize>,
+    gate_colliders: HashMap<usize, Vec<rapier3d::prelude::ColliderHandle>>,
     breakable_objects: HashMap<usize, String>,
     turret_ids: Vec<Option<i32>>,
     turret_of: HashMap<i32, usize>,
@@ -1403,6 +1472,8 @@ impl Drive {
             turret_ids: Vec::new(),
             gun_names: Vec::new(),
             met_prev: [None; 3],
+            gate_handles: HashMap::new(),
+            gate_colliders: HashMap::new(),
             breakable_objects: level.placements.iter().enumerate().filter(|(_, p)| p.breakable.is_some() && !p.object.is_empty()).map(|(i, p)| (i, p.object.clone())).collect(),
             turret_of: HashMap::new(),
             wanderers: Vec::new(),
@@ -1821,6 +1892,37 @@ impl Drive {
         }
     }
 
+    /// `_OpenGates`.
+    fn open_gate(&mut self, t: usize) {
+        if let Some(g) = self.towns[t].gate.as_mut() {
+            g.open();
+        }
+        self.gate_solid(t);
+    }
+
+    /// Столкновения ворот по их состоянию (`SetNodeCollisionGeomsEnabled`) и состояние — в реестр для сейва.
+    fn gate_solid(&mut self, t: usize) {
+        let Some(g) = self.towns[t].gate.as_ref() else { return };
+        if let Some(c) = self.gate_colliders.get(&t) {
+            self.physics.set_solid_enabled(c, g.solid());
+        }
+        if let Some(script) = self.script.as_ref() {
+            script.shared.borrow_mut().world.gates.insert(self.towns[t].entity, (g.state, g.time));
+        }
+    }
+
+    /// Ворота идут своим временем (`Town::Update`).
+    fn update_gates(&mut self) {
+        for t in 0..self.towns.len() {
+            let Some(g) = self.towns[t].gate.as_mut() else { continue };
+            if g.time <= 0.0 {
+                continue;
+            }
+            g.update(physics::STEP);
+            self.gate_solid(t);
+        }
+    }
+
     /// Горит ли значок «рядом город» (сообщение 66568 из `_OnObjectEntersLocation`).
     pub fn town_nearby(&self) -> bool {
         self.in_town.is_none() && self.town_ride.is_none() && self.near_town.map(|i| &self.towns[i]).is_some_and(|t| !t.ruined && t.open_gate && self.tolerance(t.belong, self.player.belong) > game::ENEMY)
@@ -1842,10 +1944,16 @@ impl Drive {
     fn send_in(&mut self, t: usize, level: &Level) {
         let town = self.towns[t].clone();
         if town.entry.vehicle.is_empty() {
+            // `SendVehicleIn` без пути: ворота открываются, счётчик въезда — 1.
+            self.open_gate(t);
+            self.towns[t].entering = 1;
             self.enter_town(t);
             return;
         }
         let index = self.set_ext_path(Who::Player, &town.entry.vehicle, level);
+        self.towns[t].player_path = index;
+        self.towns[t].entering = 2;
+        self.open_gate(t);
         self.town_ride = Some(TownRide { town: t, entering: true, index, placement: Some(town.entry.vehicle.clone()) });
         self.start_town_cinematic(town.entry.camera.iter().map(|c| *c + town.pos).collect(), false);
         println!("въезд в {}", town.name);
@@ -1909,11 +2017,14 @@ impl Drive {
             let map = sh.world.level_name.clone();
             sh.levels.save_prices(&map, &town.name, prices);
         }
+        // `SendVehicleOff`: счётчик въезда — 0, путь выезда — путь игрока (по его концу ворота закроются).
+        self.towns[t].entering = 0;
         if town.exit.vehicle.is_empty() {
             return;
         }
         self.put_on_path(&town.exit.vehicle, level);
         let index = self.set_ext_path(Who::Player, &town.exit.vehicle, level);
+        self.towns[t].player_path = index;
         if quick {
             self.place_to_end_of_path(Who::Player, level);
             return;
@@ -1939,6 +2050,16 @@ impl Drive {
                 Event::End | Event::Skip => {
                     let Some(r) = self.town_ride.take() else { continue };
                     self.place_to_end_of_path(Who::Player, level);
+                    // `_OnSkipCinematic`: на въезде ворота сразу открыты, счётчик въезда — на один меньше.
+                    if e == Event::Skip {
+                        if self.towns[r.town].entering > 0 {
+                            if let Some(g) = self.towns[r.town].gate.as_mut() {
+                                g.set_open();
+                            }
+                            self.gate_solid(r.town);
+                        }
+                        self.towns[r.town].entering -= 1;
+                    }
                     if r.entering {
                         self.enter_town(r.town);
                     }
@@ -1994,6 +2115,16 @@ impl Drive {
     fn path_done(&mut self, id: i32) {
         let Some(path) = self.ext_paths.remove(&id) else { return };
         if Some(id) == self.entities.first().copied().flatten() {
+            // `Town::_OnTargetReached`: машина игрока доехала свой путь города; после выезда — ворота закрываются.
+            if let Some(t) = self.towns.iter().position(|t| t.player_path == path.index) {
+                if self.towns[t].entering <= 0 {
+                    if let Some(g) = self.towns[t].gate.as_mut() {
+                        g.close();
+                    }
+                    self.gate_solid(t);
+                }
+                self.towns[t].entering -= 1;
+            }
             self.held = physics::Input::default();
             if let Some(script) = self.script.as_ref() {
                 let mut sh = script.shared.borrow_mut();
@@ -2278,6 +2409,7 @@ impl Drive {
             };
             let gun = self.gun_mut(who, index);
             gun.step();
+            gun.update_node_action();
             if let Some(point) = aim {
                 gun.aim_at(owner, point);
             }
@@ -2301,11 +2433,15 @@ impl Drive {
                 trigger = self.gun_sees(who, index, owner, point, target);
             }
             let gun = self.gun_mut(who, index);
+            gun.is_firing = trigger;
             if !(trigger && gun.can_fire(durable)) {
                 continue;
             }
             let recoil_axis = gun.recoil_axis(owner);
             let Some((from, dir)) = gun.fire(owner) else { continue };
+            // `Gun::_Shot`: выстрел был только что.
+            gun.just_shot = true;
+            gun.was_shot = true;
             gun.volley = gun.volley.saturating_sub(1);
             gun.tracer += 1;
             let traced = gun.tracer >= gun.spec.tracer_range;
@@ -2897,7 +3033,18 @@ impl Drive {
                     }
                 };
                 if !self.towns.is_empty() {
-                    println!("городов: {}", self.towns.len());
+                    let gates: Vec<String> = self.towns.iter().filter_map(|t| t.gate.as_ref().map(|g| format!("{} ({}, {:.1}/{:.1} с)", t.name, g.model, g.opening, g.closing))).collect();
+                    println!("городов: {}, ворота: {}", self.towns.len(), if gates.is_empty() { "нет".to_string() } else { gates.join(", ") });
+                }
+                // Ворота городов (`_InternalCreateVisualPart`): коллайдеры модели на месте `LP_GATE`.
+                self.gate_handles.clear();
+                self.gate_colliders.clear();
+                for (i, t) in self.towns.iter().enumerate() {
+                    let Some(g) = t.gate.as_ref() else { continue };
+                    let at = Mat4::from_rotation_translation(t.rot, t.pos) * g.local;
+                    let colliders = self.physics.add_switchable_solid(game, &g.model, at);
+                    self.physics.set_solid_enabled(&colliders, g.solid());
+                    self.gate_colliders.insert(i, colliders);
                 }
                 self.script = Some(script);
                 if let Some(s) = self.script.as_ref() {
@@ -3904,6 +4051,7 @@ impl Drive {
         self.update_chests(level);
         self.chest_hint(game);
         self.update_towns();
+        self.update_gates();
         // Товары городов пополняются и расходуются (`Workshop::Update`).
         if let Some(script) = self.script.as_ref() {
             for shop in script.shared.borrow_mut().world.shops.values_mut() {
@@ -4071,6 +4219,30 @@ impl Drive {
         }
         self.chests.retain(|c| !c.gone);
         renderer.set_tracers(self.tracers.iter().map(|t| (t.0, t.1)));
+        // Ворота городов: модель на месте, анимация — по состоянию, когда оно сменилось (`_SynchronizeGatesState`).
+        for t in 0..self.towns.len() {
+            let town_at = Mat4::from_rotation_translation(self.towns[t].rot, self.towns[t].pos);
+            let Some(g) = self.towns[t].gate.as_mut() else { continue };
+            let handle = match self.gate_handles.get(&t) {
+                Some(&h) => Some(h),
+                None => renderer.add_dynamic(game, &g.model).inspect(|&h| {
+                    self.gate_handles.insert(t, h);
+                }),
+            };
+            let Some(h) = handle else { continue };
+            renderer.set_dynamic(h, town_at * g.local);
+            if std::mem::take(&mut g.dirty) {
+                let (action, elapsed) = g.animation();
+                renderer.set_dynamic_action(h, action, true);
+                renderer.set_dynamic_elapsed(h, elapsed);
+            }
+        }
+        for turret in self.turrets.iter_mut() {
+            if let Some(a) = turret.gun.pending_action.take() {
+                renderer.set_placement_action(turret.gun.base, a, true);
+                renderer.set_placement_action(turret.gun.barrel, a, true);
+            }
+        }
         for turret in self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0) {
             renderer.set_placement(turret.gun.base, turret.gun.base_matrix(turret.world));
             renderer.set_placement(turret.gun.barrel, turret.gun.barrel(turret.world));

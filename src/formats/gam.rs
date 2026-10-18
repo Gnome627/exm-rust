@@ -1,6 +1,6 @@
 //! Модель `.gam` — скомпилированная модель движка m3d (контейнер `ecbnt`, тип `IVR`).
 //!
-//! Чанки: 1 заголовок, 2 кости, 4 меши и bbox, 8 анимации, 15 скины с материалами,
+//! Чанки: 1 заголовок, 2 кости, 4 меши и bbox, 8 анимации (`AnimatedModel::LoadGAM`), 15 скины с материалами,
 //! 16 сетка столкновений, 32 примитивы столкновений, 240 группы мешей. Примитивы на костях
 //! (64) и габариты костей (128) пока не читаются.
 //! Раскладка проверена на всех 1232 моделях игры: каждый чанк мешей кончается ровно на bbox.
@@ -41,6 +41,49 @@ pub struct Mesh {
     pub material: usize,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u16>,
+    /// Меш на кости (`MESH_TRI`): вторая копия вершин — в осях кости (позиция и нормаль); её оригинал и
+    /// рисует, поставив матрицу кости (`RenderMesh`).
+    pub local: Vec<([f32; 3], [f32; 3])>,
+    /// Меш с весами (`MESH_SKIN`): у каждой вершины до четырёх костей (`Influences`).
+    pub influences: Vec<Influences>,
+}
+
+/// Влияние кости на вершину: номер кости, вес, вершина и нормаль в осях кости.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Influence {
+    pub bone: i16,
+    pub weight: f32,
+    pub offset: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Influences {
+    pub count: u16,
+    pub list: [Influence; 4],
+}
+
+/// Ключ кадра анимации (`AnimationTransform`): кость, перенос, поворот.
+#[derive(Clone, Copy, Debug)]
+pub struct Key {
+    pub bone: i16,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
+/// Анимация модели (`AnimatedModel::Animation`).
+pub struct Animation {
+    pub name: String,
+    pub frames: usize,
+    /// Длительность кадра в миллисекундах (`m_fps` оригинала — несмотря на имя).
+    pub fps: i32,
+    pub next: i32,
+    /// Смены родителя костей на время анимации (`HierarchyChange`, `NEW_PARENT` = 0): кость, новый родитель.
+    pub changes: Vec<(i32, i16, i16)>,
+    /// Ключей в кадре (`m_numNodes`).
+    pub nodes: usize,
+    /// Ключи кадр за кадром: `frames * nodes`.
+    pub keys: Vec<Key>,
 }
 
 pub struct MaterialTexture {
@@ -79,6 +122,8 @@ pub struct Bone {
     pub parent: i32,
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
+    /// Обратная матрица кости в позе покоя (`m_initialBoneInvMatrices`), строки D3D.
+    pub inv_bind: [f32; 16],
 }
 
 /// Вид примитива столкновений.
@@ -125,6 +170,7 @@ pub struct Model {
     pub limits: Vec<(u32, [f32; 3], [f32; 3])>,
     pub bbox_min: [f32; 3],
     pub bbox_max: [f32; 3],
+    pub animations: Vec<Animation>,
 }
 
 impl Model {
@@ -142,7 +188,7 @@ impl Model {
         let tri = r.i16()?;
         let skin = r.i16()?;
         let stat = r.i16()?;
-        let _animations = r.i16()?;
+        let animation_count = r.i16()?.max(0) as usize;
         let material_count = r.i16()?.max(0) as usize;
         let node_count = r.i16()?.max(0) as usize;
 
@@ -153,8 +199,11 @@ impl Model {
             let parent = r.i32()?;
             let translation = r.vec3()?;
             let rotation = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
-            r.bytes(64)?; // обратная матрица позы покоя — понадобится для анимации
-            bones.push(Bone { name, parent, translation, rotation });
+            let mut inv_bind = [0.0; 16];
+            for v in &mut inv_bind {
+                *v = r.f32()?;
+            }
+            bones.push(Bone { name, parent, translation, rotation, inv_bind });
         }
 
         let mut r = file.require(4)?;
@@ -165,6 +214,31 @@ impl Model {
         }
         let bbox_min = r.vec3()?;
         let bbox_max = r.vec3()?;
+
+        let mut animations = Vec::with_capacity(animation_count);
+        if let (Some(mut r), true) = (file.chunk(8), animation_count > 0) {
+            for _ in 0..animation_count {
+                let name = r.fixed_str(25)?;
+                let frames = r.i16()?.max(0) as usize;
+                let fps = r.i16()? as i32;
+                let next = r.i16()? as i32;
+                let change_count = r.i16()?.max(0) as usize;
+                let nodes = r.i16()?.max(0) as usize;
+                let _action = r.i32()?;
+                let mut changes = Vec::with_capacity(change_count);
+                for _ in 0..change_count {
+                    changes.push((r.i32()?, r.i16()?, r.i16()?));
+                }
+                let mut keys = Vec::with_capacity(frames * nodes);
+                for _ in 0..frames * nodes {
+                    let bone = r.i16()?;
+                    let translation = r.vec3()?;
+                    let rotation = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+                    keys.push(Key { bone, translation, rotation });
+                }
+                animations.push(Animation { name, frames, fps, next, changes, nodes, keys });
+            }
+        }
 
         let mut skins = Vec::new();
         if let Some(mut r) = file.chunk(15) {
@@ -236,7 +310,7 @@ impl Model {
             }
         }
 
-        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, limits, bbox_min, bbox_max })
+        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, limits, bbox_min, bbox_max, animations })
     }
 
     /// Положение кости в осях модели: своя трансформация поверх цепочки родителей.
@@ -282,12 +356,26 @@ impl Model {
     }
 
     pub fn default_visible(&self) -> Vec<bool> {
+        self.visible_cfg(0)
+    }
+
+    /// Меши конфигурации `cfg` (`FromCfgNum`, `CalculateMeshes`): номер — смешанная запись вариантов групп,
+    /// первая группа старшая; номер больше наибольшего — наибольший. Без групп видны все меши.
+    pub fn visible_cfg(&self, cfg: usize) -> Vec<bool> {
         if self.groups.is_empty() {
             return vec![true; self.meshes.len()];
         }
+        let size: usize = self.groups.iter().map(|g| g.variants.len().max(1)).product();
+        let (mut num, mut rest) = (cfg.min(size.saturating_sub(1)), size);
         let mut visible = vec![false; self.meshes.len()];
         for group in &self.groups {
-            for &slot in group.variants.first().into_iter().flatten() {
+            let step = rest / group.variants.len().max(1);
+            let variant = if step > 0 { num / step } else { 0 };
+            if step > 0 {
+                num %= step;
+            }
+            rest = step;
+            for &slot in group.variants.get(variant).into_iter().flatten() {
                 let Some(&id) = group.meshes.get(slot as usize) else { continue };
                 if let Some(v) = visible.get_mut(id as usize) {
                     *v = true;
@@ -332,14 +420,27 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
         })
         .collect();
 
+    let mut local = Vec::new();
+    let mut influences = Vec::new();
     match mesh_type {
-        // У анимируемых мешей вершины записаны дважды: рабочая копия и исходная.
+        // У мешей на кости вершины записаны дважды: в осях модели (поза покоя) и в осях кости.
         MESH_TRI => {
-            r.bytes(vertex_size * vertex_count)?;
+            local = r.bytes(vertex_size * vertex_count)?.chunks_exact(vertex_size).map(|v| ([f(v, 0), f(v, 4), f(v, 8)], [f(v, 12), f(v, 16), f(v, 20)])).collect();
         }
         // Веса костей: счётчик и четыре влияния по 30 байт на вершину.
         MESH_SKIN => {
-            r.bytes(vertex_count * 122)?;
+            influences.reserve(vertex_count);
+            for _ in 0..vertex_count {
+                let count = r.u16()?;
+                let mut list = [Influence::default(); 4];
+                for i in &mut list {
+                    i.bone = r.i16()?;
+                    i.weight = r.f32()?;
+                    i.offset = r.vec3()?;
+                    i.normal = r.vec3()?;
+                }
+                influences.push(Influences { count: count.min(4), list });
+            }
         }
         _ => {}
     }
@@ -350,7 +451,7 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
 
-    Ok(Mesh { name, mesh_type, node, material, vertices, indices })
+    Ok(Mesh { name, mesh_type, node, material, vertices, indices, local, influences })
 }
 
 fn read_material(r: &mut Reader) -> Result<Material> {

@@ -969,6 +969,13 @@ impl Inventory {
             return;
         }
         self.update_video(ui, drive, game);
+        // Портреты людей бара и собеседника.
+        if let Some(b) = self.bar.as_mut().filter(|b| ui.wnds[b.wnd].parent.is_some()) {
+            b.tick(ui);
+        }
+        if let Some(t) = self.talk.as_mut().filter(|_| self.talking) {
+            t.tick(ui);
+        }
         self.report_met(drive);
         match self.cur_tab {
             Some("Questlog") => {

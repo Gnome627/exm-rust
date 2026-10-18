@@ -3,8 +3,8 @@
 //! только её вид.
 //!
 //! Обычная панель — полосы кадра сверху и снизу (`UpPanel`, `DownPanel`), тень под текстом
-//! (`wndPortraitOverlay`), текст сообщения (`wndText`) и портреты говорящих (`wndPortrait_0/1` —
-//! модели людей с анимацией, их пока нет). Панель прокрутки (`msgType="SCROLL"`, вступление
+//! (`wndPortraitOverlay`), текст сообщения (`wndText`) и портреты говорящих (`wndPortrait_0/1` — `ItemModelWnd`
+//! с моделью сообщения и «жестами»; событий кадра им не дают — сами не вращаются). Панель прокрутки (`msgType="SCROLL"`, вступление
 //! рассказчика) — картинка во весь кадр с тенями сверху и снизу и текст, который едет вверх
 //! (`AutoScrollTextWnd`).
 
@@ -26,6 +26,10 @@ pub struct Cinema {
     scroll_msg: Option<(String, usize, f32, f32)>,
     /// Прозрачность затемнения.
     pub fade: Option<u8>,
+    /// Портреты (`m_wndsPortraits`), показанное сообщение, случайности анимации.
+    portraits: [Option<super::model::ModelWnd>; 2],
+    shown_msg: Option<i32>,
+    rand: crate::combat::Rand,
 }
 
 impl Cinema {
@@ -34,16 +38,23 @@ impl Cinema {
         let find = |ui: &Ui, n: &str| ui.find(wnd, n);
         let text = find(ui, "wndText");
         let portraits = [find(ui, "wndPortrait_0"), find(ui, "wndPortrait_1")];
-        let normal: Vec<usize> = [text, find(ui, "wndPortraitOverlay"), find(ui, "UpPanel"), find(ui, "DownPanel")].into_iter().flatten().collect();
+        // Портреты — `ItemModelWnd` из образцов; окна стоят в панели, пустой портрет не рисуется.
+        let portraits = portraits.map(|p| {
+            p.map(|p| {
+                let m = ui.from_pattern(p, "ItemModelWnd");
+                ui.detach(m);
+                let mut v = super::model::ModelWnd::item(ui, m);
+                v.rotate = false;
+                v
+            })
+        });
+        let pw = portraits.each_ref().map(|p| p.as_ref().map(|p| p.wnd));
+        let normal: Vec<usize> = [text, find(ui, "wndPortraitOverlay"), pw[0], pw[1], find(ui, "UpPanel"), find(ui, "DownPanel")].into_iter().flatten().collect();
         let scroll_image = [find(ui, "wndScrollImage"), find(ui, "wndScrollImageUpOverlay"), find(ui, "wndScrollImageDownOverlay")];
         let scroll_text = find(ui, "wndScrollText");
         let scroll: Vec<usize> = [scroll_image[1], scroll_image[2], scroll_text, scroll_image[0]].into_iter().flatten().collect();
-        // Моделей людей в окнах пока нет — портреты не показываются.
-        for p in portraits.into_iter().flatten() {
-            ui.detach(p);
-        }
         ui.detach(wnd);
-        let mut c = Cinema { wnd, text, normal, scroll, scroll_image, scroll_text, showing_scroll: None, scroll_msg: None, fade: None };
+        let mut c = Cinema { wnd, text, normal, scroll, scroll_image, scroll_text, showing_scroll: None, scroll_msg: None, fade: None, portraits, shown_msg: None, rand: crate::combat::Rand::new(1) };
         c.show_controls(ui, false);
         c
     }
@@ -77,6 +88,31 @@ impl Cinema {
         self.show_controls(ui, v.scroll);
         if let Some(t) = self.text {
             ui.wnds[t].caption = v.text.clone().unwrap_or_default();
+        }
+        // Портреты: новое сообщение — `SetupPortrait`, конец сообщения — `ClearNormal` (оба пусты).
+        let id = v.message.as_ref().map(|m| m.0);
+        if id != self.shown_msg {
+            self.shown_msg = id;
+            for p in self.portraits.iter_mut().flatten() {
+                p.clear(ui);
+            }
+            if let Some((_, m)) = v.message.as_ref().filter(|(_, m)| !m.model.is_empty()) {
+                if let Some(p) = self.portraits[m.slot.clamp(0, 1) as usize].as_mut() {
+                    if p.set_model_look(&m.model, m.skin, m.cfg) {
+                        let mv = [10, 11, crate::anim::DEATH1, crate::anim::DEATH2][self.rand.next() as usize % 4];
+                        if !p.set_action(mv) {
+                            p.set_action(crate::anim::MOVE1);
+                        }
+                    }
+                    p.set_autosized(m.autosized);
+                    let pitch = if m.autosized { p.default_pitch() } else { 0.0 };
+                    p.set_pitch(pitch);
+                }
+            }
+        }
+        for p in self.portraits.iter_mut().flatten() {
+            p.talk_update(&mut self.rand);
+            p.tick(ui);
         }
         self.scroll_msg = None;
         if let Some(m) = &v.scroll_msg {

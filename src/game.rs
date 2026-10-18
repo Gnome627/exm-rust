@@ -138,6 +138,11 @@ impl Game {
         self.root.join(game_path.replace('\\', "/"))
     }
 
+    /// Все модели `animmodels.xml`: id и файл.
+    pub fn model_files(&self) -> Vec<(String, PathBuf)> {
+        self.models.iter().map(|(k, f)| (k.clone(), self.resolve(f))).collect()
+    }
+
     pub fn model_file(&self, id: &str) -> Option<PathBuf> {
         self.models.get(&id.to_ascii_lowercase()).map(|f| self.resolve(f))
     }

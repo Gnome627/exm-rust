@@ -3,8 +3,8 @@
 //! (`talkwithnpcdlg.xml`) с `ConversationWnd` — текстом человека и списком ответов игрока
 //! (`PlayerRepliesListBoxWnd` из `PlayerReplyButton`). Ход разговора — `crate::dialogs`.
 //!
-//! Портрет человека (`NpcModelWnd`: модель со скином и стоячей анимацией) пока не рисуется —
-//! моделей людей и анимации нет; видна только подложка.
+//! Портрет человека — `NpcModelWnd` (`ui::model`): модель со скином и конфигурацией, стоячая анимация, на реплику —
+//! «жест». Случайности портретов — свой `rand()`, не общий с игрой.
 
 use super::{text, Rect, Sprite, Ui, WS_DISABLE, WS_NOFRAME};
 use crate::dialogs::Conversation;
@@ -23,6 +23,8 @@ struct NpcButton {
     npc: i32,
     wnd: usize,
     name: usize,
+    /// Портрет (`m_wndNpcIco`).
+    portrait: super::model::ModelWnd,
     /// Подпись кнопки имени: рисует её сам бар поверх панели состояния.
     caption: String,
 }
@@ -45,6 +47,7 @@ pub struct BarView {
     /// Бар, который показан (`m_barId`).
     pub bar: Option<i32>,
     pressed: Option<usize>,
+    rand: crate::combat::Rand,
 }
 
 impl BarView {
@@ -82,7 +85,7 @@ impl BarView {
             ui.wnds[list].bounds.w -= client_w - ui.wnds[p.button].bounds.w;
         }
         ui.detach(wnd);
-        Some(BarView { wnd, list, pattern, buttons: Vec::new(), bar: None, pressed: None })
+        Some(BarView { wnd, list, pattern, buttons: Vec::new(), bar: None, pressed: None, rand: crate::combat::Rand::new(1) })
     }
 
     /// `NpcList::CreateItems`: кнопка на каждого человека бара, у которого есть первая реплика
@@ -114,23 +117,34 @@ impl BarView {
             // Дети в порядке `CreateChildren` (последний рисуется первым): портрет, подложка
             // портрета, кнопка имени, подложка имени.
             let mut kids = Vec::new();
-            // Портрет (`NpcModelWnd`) пока пуст: окно без рамки.
-            for (pat, class) in [(p.ico, "Wnd"), (p.ico_bg, "ImageWnd"), (p.name, "ButtonWnd"), (p.name_bg, "ImageWnd")] {
+            for (pat, class) in [(p.ico, "NpcModelWnd"), (p.ico_bg, "ImageWnd"), (p.name, "ButtonWnd"), (p.name_bg, "ImageWnd")] {
                 let mut w = ui.wnds[pat].clone();
                 w.class = class.into();
                 w.children = Vec::new();
                 kids.push(ui.add(w, wnd));
             }
-            ui.wnds[kids[0]].style |= WS_NOFRAME;
+            // Портрет: модель, скин и конфигурация человека (`NpcButton::SetUpForNpc`).
+            let mut portrait = super::model::ModelWnd::npc(ui, kids[0]);
+            if let Some(n) = script.shared.borrow().world.npcs.get(&npc) {
+                portrait.npc_setup(&n.model, n.skin as usize, n.cfg as usize, &mut self.rand);
+            }
             let name = kids[2];
             // Кнопка без картинок (`SetRegular`): панель по состоянию и подпись рисует сам бар.
             ui.wnds[name].style |= WS_NOFRAME;
             ui.wnds[name].caption.clear();
             let caption = full_name(ui, &script.shared.borrow().world, npc);
-            self.buttons.push(NpcButton { npc, wnd, name, caption });
+            self.buttons.push(NpcButton { npc, wnd, name, portrait, caption });
         }
         let names: Vec<&str> = self.buttons.iter().map(|b| b.caption.as_str()).collect();
         println!("бар: люди {names:?}");
+    }
+
+    /// Кадр портретов (`NpcModelWnd::OnNewFrame`).
+    pub fn tick(&mut self, ui: &mut Ui) {
+        for b in &mut self.buttons {
+            b.portrait.npc_update(&mut self.rand);
+            b.portrait.tick(ui);
+        }
     }
 
     fn name_at(&self, ui: &Ui, x: f32, y: f32) -> Option<usize> {
@@ -179,6 +193,9 @@ impl BarView {
 pub struct TalkView {
     pub dlg: usize,
     npc_image: Option<usize>,
+    /// Портрет собеседника (`m_wndNpcImage` — `NpcModelWnd` из образца) и случайности его анимации.
+    portrait: Option<super::model::ModelWnd>,
+    rand: crate::combat::Rand,
     name: Option<usize>,
     npc_text: usize,
     list: usize,
@@ -218,7 +235,8 @@ impl TalkView {
         let list = child(ui, list_pat, "PlayerRepliesListBoxWnd");
         let color = ui.wnds[list].text_color;
         // Портрет (`NpcModelWnd` из `ModelWnd`): пока только подложка-картинка.
-        let npc_image = ui.find(dlg, "wndNpcImage").map(|p| ui.from_pattern(p, "ImageWnd"));
+        let npc_image = ui.find(dlg, "wndNpcImage").map(|p| ui.from_pattern(p, "NpcModelWnd"));
+        let portrait = npc_image.map(|w| super::model::ModelWnd::npc(ui, w));
         let default_bg = npc_image.and_then(|w| ui.wnds[w].image.clone());
         let name = ui.find(dlg, "lblNpcName");
         let money_wnd = ui.load(game, "data\\if\\dialogs_16_9\\playermoneywndinnpcdialog.xml", dlg);
@@ -233,12 +251,23 @@ impl TalkView {
             ui.move_first(dst, c);
         }
         ui.detach(dlg);
-        Some(TalkView { dlg, npc_image, name, npc_text, list, answers: Vec::new(), hover: None, pressed: None, money, color, default_bg })
+        Some(TalkView { dlg, npc_image, portrait, rand: crate::combat::Rand::new(1), name, npc_text, list, answers: Vec::new(), hover: None, pressed: None, money, color, default_bg })
     }
 
     /// `UpdateOnStartConversation`: подложка портрета (`GetNpcBg`: иконка по имени человека, по
     /// имени его родителя, иначе `NpcBgBar` у бара и `NpcBgLocation` у локации) и имя.
     pub fn start(&mut self, ui: &mut Ui, world: &World, npc: i32) {
+        // `m_wndNpcImage->SetUpForNpc`.
+        if let Some(p) = self.portrait.as_mut() {
+            match world.npcs.get(&npc) {
+                Some(n) => {
+                    if !p.npc_setup(&n.model, n.skin as usize, n.cfg as usize, &mut self.rand) {
+                        p.clear(ui);
+                    }
+                }
+                None => p.clear(ui),
+            }
+        }
         if let Some(w) = self.npc_image {
             let e = world.get(npc);
             let parent = e.and_then(|e| e.parent).and_then(|p| world.get(p));
@@ -260,6 +289,10 @@ impl TalkView {
     /// Текст человека и ответы игрока (`m_txtNpcReply->SetText`, `SetUpForNpcReply`): кнопки
     /// ответов друг под другом, высота — по тексту (`RecalcHeight`), между ними `REPLY_SPACE`.
     pub fn show(&mut self, ui: &mut Ui, c: &Conversation) {
+        // Реплика человека на экране (событие 23 → `OnNpcReplyShown`).
+        if let Some(p) = self.portrait.as_mut() {
+            p.npc_reply(&mut self.rand);
+        }
         // С выбранной темой поручения — подстановка его данных (`FormatStringForDynamicQuest`).
         ui.wnds[self.npc_text].caption = ui.format(&c.npc_text, &c.npc_params);
         for w in self.answers.drain(..) {
@@ -289,6 +322,14 @@ impl TalkView {
             let id = ui.add(w, self.list);
             self.answers.push(id);
             y += h + REPLY_SPACE;
+        }
+    }
+
+    /// Кадр портрета (`NpcModelWnd::OnNewFrame`).
+    pub fn tick(&mut self, ui: &mut Ui) {
+        if let Some(p) = self.portrait.as_mut() {
+            p.npc_update(&mut self.rand);
+            p.tick(ui);
         }
     }
 
