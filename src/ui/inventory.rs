@@ -1382,6 +1382,8 @@ impl Inventory {
         if let Some(h) = self.held.as_mut() {
             if !h.started && ((x - h.press.0).abs() > DRAG_START || (y - h.press.1).abs() > DRAG_START) {
                 h.started = true;
+                // `DragDropItemsWnd::StartDrag` → `PlayStartDragSound`.
+                ui.play_control("SOUND_START_DRAG_ITEM", Some(false));
             }
         }
         self.update_bunches(ui, drive, game);
@@ -1667,6 +1669,7 @@ impl Inventory {
             if !h.started {
                 // Щелчок по предмету: он едет за курсором до следующего щелчка.
                 self.held.as_mut().unwrap().started = true;
+                ui.play_control("SOUND_START_DRAG_ITEM", Some(false));
             } else {
                 self.drop_held(ui, drive, game);
             }
@@ -1730,6 +1733,10 @@ impl Inventory {
     /// иначе он возвращается на место.
     fn drop_held(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let Some(h) = self.held.take() else { return };
+        // `DragDropItemsWnd::Drop` → `PlayDropSound`.
+        if h.started {
+            ui.play_control("SOUND_DROP_ITEM", Some(false));
+        }
         // На гнездо машины (`ItemWnd::AddItem` после `GiveUpItem` источника).
         if let Some(i) = self.slots.at(ui, self.mouse.0, self.mouse.1) {
             let (vehicle, slot) = (self.slots.list[i].vehicle, self.slots.list[i].slot.clone());
