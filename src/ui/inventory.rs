@@ -355,6 +355,8 @@ pub struct Inventory {
     replies: crate::dialogs::Replies,
     conversation: Option<crate::dialogs::Conversation>,
     talking: bool,
+    /// Разговор в пути (`SHOWTYPE_IN_FIELD`): панель открыта ради него и закроется с ним.
+    field_talk: bool,
     bar_building: Option<i32>,
     other_bar: Option<i32>,
     decor_bar: Option<usize>,
@@ -508,7 +510,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -1134,6 +1136,42 @@ impl Inventory {
     }
 
     /// Начать разговор (`TalkWithNpcDlg::SetupForNpc` → `ConversationWnd::UpdateOnBeginConversation`).
+    /// Разговор, о котором попросил мир вне разговора: скрипт (`TalkWithNpcDlg:Show` — в городе и в баре там же,
+    /// иначе в пути) или въезд в локацию с людьми (`OnLocationNpc`: первый человек локации, у которого есть первая
+    /// реплика). В пути панель открывается только с окном разговора (`M3D_APP->Pause()`).
+    pub fn poll_world_talk(&mut self, ui: &mut Ui, drive: &Drive) {
+        let Some(script) = drive.script.as_ref() else { return };
+        if self.talking {
+            script.shared.borrow_mut().talk.location = None;
+            return;
+        }
+        let (show, location) = {
+            let mut sh = script.shared.borrow_mut();
+            (sh.talk.show.take(), sh.talk.location.take())
+        };
+        let npc = show.or_else(|| {
+            let loc = location?;
+            let kids: Vec<i32> = script.shared.borrow().world.get(loc).map_or(Vec::new(), |e| e.children.clone());
+            kids.into_iter().find(|&n| script.shared.borrow().world.npcs.contains_key(&n) && self.replies.first_npc_reply(n, script).is_some())
+        });
+        let Some(npc) = npc else { return };
+        if !self.open {
+            self.vehicle = drive.player_entity();
+            self.attach_panel(ui);
+            self.open = true;
+            self.held = None;
+            self.field_talk = true;
+            self.cur_tab = None;
+            self.set_view(ui, None);
+        }
+        self.begin_talk(ui, drive, npc);
+        if self.field_talk && !self.talking {
+            // Разговор не начался — панель уходит.
+            self.field_talk = false;
+            self.hide(ui, drive);
+        }
+    }
+
     fn begin_talk(&mut self, ui: &mut Ui, drive: &Drive, npc: i32) {
         let Some(script) = drive.script.as_ref() else { return };
         if let Some(t) = self.talk.as_mut() {
@@ -1223,6 +1261,11 @@ impl Inventory {
             t.clear(ui);
         }
         println!("разговор окончен");
+        // В пути панель была открыта ради разговора (`Hide` при `SHOWTYPE_IN_FIELD`: `UM_HIDE_WINDOW`).
+        if std::mem::take(&mut self.field_talk) && !leave_town {
+            self.hide(ui, drive);
+            return;
+        }
         if leave_town {
             self.leave_town = Some(false);
             self.leave(ui);

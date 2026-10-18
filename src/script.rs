@@ -187,6 +187,9 @@ pub struct Talk {
     pub leave_town: Option<bool>,
     /// Выбранная тема поручения бармена (`ConversationWnd::m_curDynamicQuest`).
     pub dyn_quest: Option<i32>,
+    /// Машина игрока въехала в локацию с людьми (`Location::_CheckIncomingOutgoingObjects` → сообщение 66554,
+    /// `TalkWithNpcDlg::OnLocationNpc`): номер локации.
+    pub location: Option<i32>,
 }
 
 /// Что показывает радар (`RadarWnd`): точки маршрута, машины, турели, расстояния и радиус обзора
@@ -2593,7 +2596,11 @@ impl Script {
             // Локации перехода с включённым проездом (`LOCATION_PASSAGE`, `m_bPassageActive`) переносят игрока сами.
             let passages: Vec<i32> = sh.world.passages.keys().copied().filter(|id| !sh.world.inactive.contains(id) && !sh.world.passage_off.contains(id) && sh.world.get(*id).is_some_and(|e| e.alive)).collect();
             locations.extend(passages.iter().copied());
+            // Локации с людьми (`Location::m_npcs` — дети-люди): въезд машины игрока зовёт их к разговору.
+            let npc_locations: HashSet<i32> = sh.world.npcs.keys().filter_map(|&n| sh.world.get(n).filter(|e| e.alive).and_then(|e| e.parent)).filter(|&l| sh.world.get(l).is_some_and(|e| e.alive && e.kind == Kind::Location)).collect();
+            locations.extend(npc_locations.iter().copied());
             let player_vehicle = sh.world.player_vehicle();
+            let mut talk_location = None;
             let mut pass_to: Option<String> = None;
             for &loc in &locations {
                 let (center, radius, belong, name) = sh.world.get(loc).map(|e| (e.pos, e.radius, e.belong, e.name.clone())).unwrap_or_default();
@@ -2617,6 +2624,9 @@ impl Script {
                         if Some(who) == player_vehicle && passages.contains(&loc) {
                             pass_to = sh.world.passages.get(&loc).cloned();
                         }
+                        if Some(who) == player_vehicle && npc_locations.contains(&loc) && !sh.world.inactive.contains(&loc) {
+                            talk_location = Some(loc);
+                        }
                     } else if !now_in && was_in {
                         list.push(("GE_OBJECT_LEAVES_LOCATION", who));
                         inside.remove(&(loc, who));
@@ -2625,6 +2635,9 @@ impl Script {
                         list.push(("GE_OBJECT_IN_LOCATION", who));
                     }
                 }
+            }
+            if talk_location.is_some() {
+                sh.talk.location = talk_location;
             }
             // `Location::Update`: въезд машины игрока в проезд — статистика карты с нуля
             // (`ZeroStatisticsForLevel`) и переезд (`PassToMap(карта, локация, -1, false)`).

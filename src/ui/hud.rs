@@ -1293,6 +1293,7 @@ impl Hud {
             if let Some(yes) = inv.answered.take() {
                 inv.answer(&mut self.ui, drive, game, yes);
             }
+            inv.poll_world_talk(&mut self.ui, drive);
             inv.refresh(&mut self.ui, drive, game);
             inv.update_info(&self.ui, drive, game);
         }
