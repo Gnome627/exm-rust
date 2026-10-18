@@ -65,7 +65,7 @@ impl Pilot {
         }
         // Застряв, машина рулит и едет наоборот.
         let flip = if self.was_stuck { -1.0 } else { 1.0 };
-        physics::Input { throttle: force.length().clamp(0.0, 1.0) * flip * throttle, steer: steer.clamp(-1.0, 1.0) * flip, handbrake: false }
+        physics::Input { throttle: force.length().clamp(0.0, 1.0) * flip * throttle, steer: steer.clamp(-1.0, 1.0) * flip, handbrake: false, auto_brake: true }
     }
 
     /// Проверка застревания: за секунду ровного руления сдвинулась меньше чем на 0,3 м — 2 секунды

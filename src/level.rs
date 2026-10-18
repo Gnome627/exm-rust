@@ -16,6 +16,7 @@ pub const TILE: f32 = 32.0;
 /// Квант высоты воды в `water.raw`.
 pub const WATER_STEP: f32 = 0.12;
 
+#[derive(Clone)]
 pub struct Terrain {
     /// Сторона сетки высот в вершинах.
     pub n: usize,
@@ -43,6 +44,7 @@ impl Terrain {
     }
 }
 
+#[derive(Clone)]
 pub struct Water {
     pub side: usize,
     /// Уровень в квантах `WATER_STEP`; ноль — воды в тайле нет.

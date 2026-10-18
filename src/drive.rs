@@ -261,6 +261,18 @@ impl Gun {
         }
     }
 
+    /// `Gun::Recharge`: неполная обойма и есть чем дозарядить (`getShellsForRecharge`) — перезарядка, если ещё не идёт
+    /// (`BeginReCharge`: только у орудий с перезарядкой и, при запасе, с непустым запасом). `true` — началась.
+    fn recharge(&mut self) -> bool {
+        let need = self.spec.charge_size.saturating_sub(self.shells);
+        let can = self.pool.map_or(need, |p| need.min(p));
+        if can == 0 || self.charging.is_some() || !self.spec.with_charging || self.pool == Some(0) {
+            return false;
+        }
+        self.charging = Some(0.0);
+        true
+    }
+
     /// Можно ли стрелять (`Gun::CanFire`); `durable` — прочность орудия не на нуле.
     fn can_fire(&self, durable: bool) -> bool {
         self.charging.is_none() && self.shells > 0 && (self.spec.ignore_stops || self.reachable) && durable
@@ -1479,6 +1491,10 @@ pub struct Drive {
     /// Гудок держится (`IM_CAR_HORN` каждый кадр, `Vehicle::SetHorn`); началась перезарядка орудия игрока.
     pub horn_held: bool,
     pub recharge_sound: bool,
+    /// Погибшие объекты без машины боя (опустевшие команды) — к гибелям шага для триггеров.
+    dead_names: Vec<String>,
+    /// Команды скриптов объектам, которые ещё не встали в бой.
+    deferred: Vec<Command>,
     /// Радио (`RadioManager`): машины ИИ в шаре игрока (подписаны на радио) и сообщения окну (`SM_SOUND_MESSAGE`:
     /// группировка, вид, имя реплики).
     radio_near: Vec<bool>,
@@ -1674,6 +1690,8 @@ impl Drive {
             collect_effects: false,
             horn_held: false,
             recharge_sound: false,
+            dead_names: Vec::new(),
+            deferred: Vec::new(),
             radio_near: Vec::new(),
             radio: Vec::new(),
             fight_sent: FIGHT_NONE,
@@ -1939,6 +1957,18 @@ impl Drive {
                     sh.world.entities[team as usize].children.retain(|&c| c != id);
                     sh.world.entities[id as usize].parent = None;
                     sh.team_state(team).need_adjust = true;
+                    // Опустевшая команда с `RemoveWhenChildrenDead` (по умолчанию да) исчезает — `GE_OBJECT_DIE`
+                    // команды для триггеров (засада r1m1: `trFirstDie` по команде `FirstB`).
+                    let t = &sh.world.entities[team as usize];
+                    let empty = !t.children.iter().any(|&c| sh.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, crate::world::Kind::Vehicle(_))));
+                    let remove = sh.world.src.get(&team).and_then(|e| e.attr("RemoveWhenChildrenDead")).or_else(|| game.prototype_attr(&t.prototype, "RemoveWhenChildrenDead")).is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
+                    if empty && remove {
+                        let name = t.name.clone();
+                        sh.world.entities[team as usize].alive = false;
+                        if !name.is_empty() {
+                            self.dead_names.push(name);
+                        }
+                    }
                 }
             }
             // Вариант эффекта взрыва — `3 * rand() / 0x8000` до ящика: `DestroyEffect<вид урона>`, с вариантом 1 или 2
@@ -2361,7 +2391,8 @@ impl Drive {
                 }
                 self.towns[t].entering -= 1;
             }
-            self.held = physics::Input::default();
+            // `MOVE_IDLE` по концу пути: `SetThrottle(0, true)` — машина игрока тормозит до остановки.
+            self.held = physics::Input { auto_brake: true, ..Default::default() };
             if let Some(script) = self.script.as_ref() {
                 let mut sh = script.shared.borrow_mut();
                 sh.world.events.push(("GE_TARGET_REACHED".into(), id));
@@ -2402,8 +2433,18 @@ impl Drive {
         Some(unit.pilot.drive(place, velocity, force))
     }
 
-    /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
-    /// что держала машина, иначе — клавиши.
+    /// `IM_RELOAD_WEAPON` → `WeaponGroupManager::ReloadAllWeapon`: все орудия игрока перезаряжаются (`Gun::Recharge`).
+    pub fn reload_weapons(&mut self) {
+        let mut started = false;
+        for g in &mut self.player.guns {
+            started |= g.recharge();
+        }
+        // `BeginReCharge` → `PlaySoundOnRechargeWeapon`.
+        if started {
+            self.recharge_sound = true;
+        }
+    }
+
     /// Моторы живых видимых машин для звука: номер машины, заготовка, место шасси, множитель частоты
     /// (`Vehicle::Update`: 0,5 до 500 об/мин, дальше +0,0002 на оборот — по средним оборотам за 10 шагов). Машина игрока
     /// в городе стоит невидимой (`SetInvisible` гасит мотор).
@@ -2522,7 +2563,8 @@ impl Drive {
     /// `Vehicle::_UpdateAlarmStatus`, пока игрок ведёт машину сам: враждебная машина или турель в шаре обзора —
     /// `GE_NOTICE_ENEMY` (тревога для музыки).
     fn notice_enemies(&mut self) {
-        if self.player.dead || self.fight_state >= FIGHT_ALARM || self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id)) {
+        // Машину ведёт не игрок: внешний путь или управление скрипта (`playerDrives && !m_bCustomControl`).
+        if self.player.dead || self.fight_state >= FIGHT_ALARM || self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id) || self.custom.contains(&id)) {
             return;
         }
         let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
@@ -2570,6 +2612,8 @@ impl Drive {
         self.fight_state = FIGHT_CLEAR;
     }
 
+    /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
+    /// что держала машина, иначе — клавиши.
     fn player_input(&mut self, keys: physics::Input) -> physics::Input {
         let cinematic = self.cinematic_mode();
         if !cinematic {
@@ -2581,7 +2625,7 @@ impl Drive {
             }
         }
         if self.in_town.is_some() {
-            return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true };
+            return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true, auto_brake: false };
         }
         if cinematic { self.held } else { keys }
     }
@@ -3759,6 +3803,7 @@ impl Drive {
             }
         }
         self.deaths.clear();
+        deaths.append(&mut self.dead_names);
         script.update(physics::STEP, &deaths, &mut self.inside);
         // Машины ИИ едут к своему месту назначения (`MOVE_MOVING_BY_STEERING_FORCE`), объезжая
         // препятствия.
@@ -3815,7 +3860,7 @@ impl Drive {
             let input = if self.ext_paths.contains_key(&id) {
                 self.ext_path_input(who)
             } else if self.custom.contains(&id) {
-                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: 0.0, handbrake: false })
+                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: 0.0, handbrake: false, auto_brake: false })
             } else {
                 continue;
             };
@@ -3830,7 +3875,12 @@ impl Drive {
             (std::mem::take(&mut sh.world.commands), std::mem::take(&mut sh.world.created))
         };
         self.spawn.extend(created);
-        for command in commands {
+        // Команды машине, которая ещё не встала в бой (создана скриптом на этом шаге — `CreateVehicleEx`, `SetThrottle`,
+        // `SetExternalPathByName` подряд), ждут её: у оригинала объект готов сразу.
+        let mut commands = std::mem::take(&mut self.deferred).into_iter().chain(commands).collect::<Vec<_>>();
+        let (wait, now): (Vec<_>, Vec<_>) = commands.drain(..).partition(|c| !matches!(c, Command::Kill(_)) && self.spawn.contains(&c.target()));
+        self.deferred = wait;
+        for command in now {
             match command {
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.entities.iter().any(|e| *e == Some(id)) => {
                     let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
@@ -3855,8 +3905,14 @@ impl Drive {
                         Some(n) => self.others.get_mut(n - 1),
                         None => None,
                     };
+                    let mut killed = false;
                     if let Some(u) = unit.filter(|u| !u.dead) {
                         u.health = h.clamp(0.0, u.max_health);
+                        killed = u.health <= 0.0;
+                    }
+                    // Здоровье на нуле — машина гибнет (`IsHealthZero` → `_EvaluateToDead`).
+                    if let (true, Some(who)) = (killed, self.who_of(id)) {
+                        self.kill_unit(game, who, None);
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
@@ -3883,7 +3939,9 @@ impl Drive {
                 // клавиши); газ отпускает ручной тормоз.
                 Command::Throttle(id, t) => match self.who_of(id) {
                     Some(Who::Player) => {
+                        // `SetThrottle(t)` скрипта: без автотормоза (второй аргумент не задан).
                         self.held.throttle = t;
+                        self.held.auto_brake = false;
                         if t.abs() > 0.001 {
                             self.held.handbrake = false;
                         }
@@ -4111,9 +4169,14 @@ impl Drive {
             shots.push((i, chassis, aim, enable, enable.then_some((point, target_who))));
         }
         drop(guard);
-        for (i, chassis, aim, enable, gate) in shots {
+        for (i, chassis, mut aim, mut enable, gate) in shots {
             if self.others[i].dead {
                 continue;
+            }
+            // На внешнем пути роль машины не ведёт (`!m_bIsMovingAlongExternalPath || m_bCanBeDistractedFromMoving`):
+            // орудия не наводятся и не стреляют.
+            if self.entity_of(Who::Other(i)).is_some_and(|id| self.ext_paths.contains_key(&id)) {
+                (aim, enable) = (None, false);
             }
             self.work_guns(game, level, Who::Other(i), chassis, aim, enable, gate);
         }
@@ -4550,8 +4613,11 @@ impl Drive {
 
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
         let alive = !self.player.dead;
+        // Целится машина, только пока её ведёт игрок (`playerDrives && !m_bCustomControl` → `_UpdateSeenObjAndWeapons`):
+        // на внешнем пути и на управлении скрипта орудия стоят.
+        let drives = self.entity_of(Who::Player).is_none_or(|id| !self.ext_paths.contains_key(&id) && !self.custom.contains(&id));
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive, None);
+        self.work_guns(game, level, Who::Player, chassis, (alive && drives).then_some(self.aim), self.firing && alive && drives, None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;

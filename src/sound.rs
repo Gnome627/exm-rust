@@ -571,6 +571,21 @@ impl Sound {
         self.music.is_some_and(|m| self.is_playing(m))
     }
 
+    /// Файл играющей музыки (для проверок).
+    #[cfg(test)]
+    pub fn music_file(&self) -> Option<PathBuf> {
+        self.music_src.as_ref().map(|m| m.0.path.clone())
+    }
+
+    /// Микшер без устройства: каналы живут, пока их не выведут (для проверок).
+    #[cfg(test)]
+    pub fn with_test_mixer(game: &Game) -> Sound {
+        let mut s = Sound::new(game, false);
+        s.mixer = Some(Arc::new(Mutex::new(Mixer { rate: 48000, voices: Vec::new(), groups: s.groups.clone(), listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false })));
+        s.set_music_volume(100);
+        s
+    }
+
     /// Следующая музыка ждёт, пока затихнет нынешняя.
     pub fn music_pending(&self) -> bool {
         self.next_music.is_some()

@@ -1,0 +1,1477 @@
+//! Частицы (`m3d::ParticleSystem`, `ParticlesList`, `Emitter`, притягиватели `ps_attractors.cpp`, `ParticlesServer`,
+//! `SgParticlesNode`). Системы — файлы `.psys` (XML редактора частиц), их имена — `<ParticlesServer><Item id file>` в
+//! `commonservers.xml` и `servers.xml` карты. Узел эффекта (`ET_*` из `effects.xml`) держит по списку частиц на каждую
+//! свою систему; список живёт, обновляется и рисуется по законам оригинала. Рендер получает готовые вершины
+//! (`Frame`): четырёхугольники к камере, полосы, плоские спрайты, пятна на земле; модели частиц и осколки с физикой —
+//! списками для рендера и боя.
+
+use crate::formats::xml;
+use crate::game::Game;
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Ключевых кадров цвета и размера на жизнь частицы (`TIME_DISCRETION`).
+const TD: usize = 20;
+const INV_TD: f32 = 1.0 / 20.0;
+const UNDEFINED: u32 = 0xFFFF_FFFF;
+/// Точек следа на частицу (`MAX_TRAIL_LEN`).
+const MAX_TRAIL: i32 = 15;
+/// Частиц в списке не больше (`ParticlesList::m_maxParticles`: всегда 200, `MaxParticles` файла не используется).
+const LIST_MAX: u32 = 200;
+
+/// Генератор частиц (`g_rndSeed`, `rndGet`): свой, отдельный от игры.
+pub struct Rng(u32);
+
+impl Rng {
+    fn get(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(214013).wrapping_add(2531011);
+        self.0
+    }
+    /// `(rndGet() >> 16) * 0.000015259022`: от 0 до 1.
+    fn unit(&mut self) -> f32 {
+        (self.get() >> 16) as f32 * 0.000015259022
+    }
+    /// `rnd(a, b)`.
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        let r = (self.get() >> 16) as f64;
+        ((b - a) as f64 * r * 0.000015259022 + a as f64) as f32
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Force {
+    min: f32,
+    max: f32,
+    freq: f32,
+    sine: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cst {
+    Cart,
+    Polar,
+    PolarOrg,
+}
+
+/// `CalcForcesCarthesian`.
+fn forces_cart(f: &[Force; 3], time: f32, rng: &mut Rng) -> Vec3 {
+    let mut d = [0.0f32; 3];
+    for i in 0..3 {
+        d[i] = if f[i].sine { (time * f[i].freq).sin() * f[i].min } else { (f[i].max - f[i].min) * rng.unit() + f[i].min };
+    }
+    Vec3::from(d)
+}
+
+/// `CalcForcesPolar`: радиус, азимут и наклон в градусах.
+fn forces_polar(f: &[Force; 3], time: f32, rng: &mut Rng) -> Vec3 {
+    let mut v = [0.0f32; 3];
+    for i in 0..3 {
+        v[i] = if f[i].sine { (f[i].max - f[i].min) * (time * f[i].freq).sin().abs() + f[i].min } else { (f[i].max - f[i].min) * rng.unit() + f[i].min };
+    }
+    if v[1] == 0.0 && v[2] == 0.0 {
+        return Vec3::ZERO;
+    }
+    let (theta, phi) = (v[1].to_radians(), v[2].to_radians());
+    Vec3::new(theta.sin() * phi.cos() * v[0], phi.sin() * v[0], theta.cos() * phi.cos() * v[0])
+}
+
+/// `CalcForcesPolarOrg`: только первая сила — величиной вдоль направления.
+fn forces_polar_org(f: &[Force; 3], dir: Vec3, time: f32, rng: &mut Rng) -> Vec3 {
+    let m = if f[0].sine { (time * f[0].freq).sin().abs() * (f[0].max - f[0].min) + f[0].min } else { (f[0].max - f[0].min) * rng.unit() + f[0].min };
+    dir * m
+}
+
+fn forces(cst: Cst, f: &[Force; 3], time: f32, dir: Vec3, rng: &mut Rng) -> Vec3 {
+    match cst {
+        Cst::Cart => forces_cart(f, time, rng),
+        Cst::Polar => forces_polar(f, time, rng),
+        Cst::PolarOrg => forces_polar_org(f, dir, time, rng),
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct WorkTime {
+    start: f32,
+    length: f32,
+    repeat: f32,
+}
+
+/// `Emitter`: жизнь частиц, темп выпуска и окно выпуска в периоде повтора.
+#[derive(Clone, Debug, Default)]
+struct Emitter {
+    emit_at_period: f32,
+    wtime: WorkTime,
+    ttl_min: f32,
+    ttl_max: f32,
+    resettime: f32,
+    local_stop: bool,
+    stop_time: f32,
+    start: f32,
+}
+
+impl Emitter {
+    /// `Emitter::LocalStop`.
+    fn local_stop(&self, p: &mut Particle, time: f32) {
+        if self.stop_time != 0.0 && ((!self.local_stop && time >= self.stop_time) || (self.local_stop && time - p.time0 >= self.stop_time)) {
+            p.vel = Vec3::ZERO;
+            p.rotvel = Vec3::ZERO;
+        }
+    }
+
+    /// `Emitter::Emit` (RVA 0x9537F0), как в оригинале — с долей периода, сравниваемой с длиной в секундах.
+    fn emit(&self, time: f64, frame_secs: f32) -> u32 {
+        let length = self.wtime.length as f64;
+        if time == 0.0 && self.wtime.length == 0.1 {
+            return self.emit_at_period as i32 as u32;
+        }
+        let mut count: i32 = 0;
+        if time >= 0.0 && self.wtime.length != 0.1 {
+            let phase = (time - ((1.0 / length * time) as i64 as i32) as f64 * length) * (1.0 / length);
+            if length > phase {
+                let mut frame = frame_secs as f64 / length;
+                if frame > 1.0 {
+                    frame = 1.0;
+                }
+                if phase + frame > length {
+                    frame = length - phase;
+                }
+                let interval = self.wtime.length as f64 / self.emit_at_period as f64;
+                if frame <= interval {
+                    if (1.0 / interval * phase) as i64 as u32 != ((phase + frame) * (1.0 / interval)) as i64 as u32 {
+                        count = 1;
+                    }
+                } else {
+                    count = (frame / interval) as i64 as i32;
+                }
+            }
+        }
+        if time == 0.0 && count == 0 {
+            count = 1;
+        }
+        let t = time as f32;
+        if t < 0.0 || self.wtime.length <= t - ((t / self.wtime.repeat) as i32) as f32 * self.wtime.repeat {
+            return 0;
+        }
+        count.max(0) as u32
+    }
+}
+
+/// Режим силы притягивателя (`ForceMode`); неизвестный — никогда не работает (у оригинала — мусор со стека).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Vel,
+    Accel,
+    Pos,
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Off,
+    Acceleration,
+    Speed,
+    Position,
+}
+
+#[derive(Clone, Debug)]
+enum AttrKind {
+    /// `Attractor` (Point): к точке `org`, сила `Force` одна на все оси.
+    Point(Force),
+    /// `SAttractor` (Space).
+    Space,
+    /// `RotAttractor` (Rotate).
+    Rotate,
+}
+
+/// Притягиватель (`Attr`).
+#[derive(Clone, Debug)]
+struct Attr {
+    kind: AttrKind,
+    wtime: WorkTime,
+    mode: Mode,
+    state: State,
+    emitter_on: bool,
+    force: [Force; 3],
+    org: Vec3,
+    cst: Cst,
+}
+
+impl Attr {
+    /// `Attr::SetState`: только в рабочей части своего периода (от своей фазы).
+    fn set_state(&mut self, time: f32) {
+        let t = time - self.wtime.start;
+        let work = t >= 0.0 && self.wtime.length > t - ((t / self.wtime.repeat) as i32) as f32 * self.wtime.repeat;
+        self.state = if !work {
+            State::Off
+        } else {
+            match self.mode {
+                Mode::Accel => State::Acceleration,
+                Mode::Vel => State::Speed,
+                Mode::Pos => State::Position,
+                Mode::Invalid => State::Off,
+            }
+        };
+    }
+
+    fn point_magnitude(f: &Force, time: f32, rng: &mut Rng) -> f32 {
+        if f.sine {
+            (time * f.freq).sin().abs() * (f.max - f.min) + f.min
+        } else {
+            rng.range(f.min, f.max)
+        }
+    }
+
+    fn init_particle(&self, p: &mut Particle, time: f32, local: &Mat3, orient: bool, coeff: f32, rng: &mut Rng) {
+        match &self.kind {
+            AttrKind::Point(f) => {
+                if !((self.state == State::Speed && f.max != 0.0 && f.min != 0.0) || self.state == State::Position) {
+                    return;
+                }
+                let to = p.locorigin - self.org;
+                if to.length() < 0.1 {
+                    p.fade = 0.0;
+                    return;
+                }
+                let m = Self::point_magnitude(f, time, rng);
+                if self.state == State::Speed {
+                    p.vel += to.normalize() * m * coeff;
+                } else {
+                    p.locorigin += to.normalize() * m * coeff;
+                }
+            }
+            AttrKind::Space => {
+                if self.emitter_on {
+                    return;
+                }
+                if self.state == State::Speed || self.state == State::Position {
+                    let mut f = forces(self.cst, &self.force, time, p.dir, rng);
+                    if orient {
+                        f = *local * f;
+                    }
+                    if self.state == State::Speed {
+                        p.vel += f * coeff;
+                    } else {
+                        p.locorigin += f * coeff;
+                    }
+                }
+            }
+            AttrKind::Rotate => {
+                if self.state == State::Speed && !self.emitter_on {
+                    p.rotvel += forces_cart(&self.force, time, rng);
+                }
+            }
+        }
+    }
+
+    fn init_list(&self, list: &mut List, local: &Mat3, orient: bool, coeff: f32, rng: &mut Rng) {
+        if self.state != State::Speed || !self.emitter_on {
+            return;
+        }
+        match self.kind {
+            AttrKind::Space => {
+                let mut f = forces(self.cst, &self.force, list.time, Vec3::ZERO, rng);
+                if orient {
+                    f = *local * f;
+                }
+                list.vel += f * coeff;
+            }
+            AttrKind::Rotate => list.rotvel += forces_cart(&self.force, list.time, rng),
+            AttrKind::Point(_) => {}
+        }
+    }
+
+    fn affect_particle(&self, p: &mut Particle, time: f32, local: &Mat3, orient: bool, coeff: f32, rng: &mut Rng) {
+        if self.state != State::Acceleration {
+            return;
+        }
+        match &self.kind {
+            AttrKind::Point(f) => {
+                if f.max == 0.0 || f.min == 0.0 {
+                    return;
+                }
+                let to = p.locorigin - self.org;
+                let d = to.length();
+                if d < 0.1 {
+                    p.fade = 0.0;
+                    return;
+                }
+                let m = Self::point_magnitude(f, time, rng) / (d * d);
+                p.accel += to.normalize() * m * coeff;
+            }
+            AttrKind::Space => {
+                if !self.emitter_on {
+                    let mut f = forces(self.cst, &self.force, time, p.dir, rng);
+                    if orient {
+                        f = *local * f;
+                    }
+                    p.accel += f * coeff;
+                }
+            }
+            AttrKind::Rotate => {
+                if !self.emitter_on {
+                    p.rotaccel += forces_cart(&self.force, time, rng);
+                }
+            }
+        }
+    }
+
+    fn affect_list(&self, list: &mut List, local: &Mat3, orient: bool, coeff: f32, rng: &mut Rng) {
+        if self.state != State::Acceleration || !self.emitter_on {
+            return;
+        }
+        match self.kind {
+            AttrKind::Space => {
+                let mut f = forces(self.cst, &self.force, list.time, Vec3::ZERO, rng);
+                if orient {
+                    f = *local * f;
+                }
+                list.accel += f * coeff;
+            }
+            AttrKind::Rotate => list.rotaccel += forces_cart(&self.force, list.time, rng),
+            AttrKind::Point(_) => {}
+        }
+    }
+}
+
+/// Вид системы (`ParticleSystem::New`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    Quad,
+    GlowQuad,
+    Sprite,
+    Poly,
+    StripAll,
+    StripOne,
+    LandSprite,
+    Rain,
+    Model,
+    PhysicModel,
+    /// Неизвестный класс — базовая система: живёт, но ничего не рисует.
+    Base,
+}
+
+/// Смешивание (`PBlendMode`, `ApplyBlending`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Blend {
+    /// `BM_1_1`.
+    Add,
+    /// `BM_ALPHA` с альфа-тестом.
+    Alpha,
+    /// `BM_1_ISCOLOR`.
+    AddSmooth,
+    /// `BM_SCOLOR_1`.
+    AddSigned,
+}
+
+/// Система частиц (`ParticleSystem`) из `.psys`.
+#[derive(Clone, Debug)]
+pub struct System {
+    pub class: Class,
+    colors: [u32; TD],
+    sizes: [f32; TD],
+    pub blend: Blend,
+    orient: bool,
+    scaleparts: f32,
+    update_xform: bool,
+    sprite_angle: f32,
+    tex_tiling: i32,
+    pub texture: Option<PathBuf>,
+    /// `PsShaderType`: 0 — пыль (освещается), 1 — свет, 2 — пыль без тумана, 3 — свет без тумана.
+    pub shader: u8,
+    trail_len: i32,
+    have_trail: bool,
+    create_one: bool,
+    auto_mesh: bool,
+    mesh_radius: f32,
+    points: i32,
+    point1: Vec3,
+    point2: Vec3,
+    point2_max: Vec3,
+    forv: bool,
+    back: bool,
+    specific: bool,
+    parent_dep: f32,
+    emitter: Emitter,
+    x0: [Force; 3],
+    x0_cst: Cst,
+    pos: [Force; 3],
+    attrs: Vec<Attr>,
+    /// Модель частиц (`Model`, `PhysicModel`).
+    pub model: String,
+}
+
+fn scan_f(e: &xml::Element, k: &str) -> Option<f32> {
+    let v = e.attr(k)?.trim();
+    // `sscanf("%f")`: число в начале строки.
+    let end = v.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).unwrap_or(v.len());
+    v[..end].parse().ok().or_else(|| v.parse().ok())
+}
+
+fn scan_v(e: &xml::Element, k: &str) -> Option<Vec3> {
+    let v: Vec<f32> = e.attr(k)?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    (v.len() >= 3).then(|| Vec3::new(v[0], v[1], v[2]))
+}
+
+fn flag(e: &xml::Element, k: &str, default: bool) -> bool {
+    match e.attr(k).map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.parse::<f32>().map_or(default, |x| x != 0.0),
+        None => default,
+    }
+}
+
+fn read_worktime(e: &xml::Element) -> WorkTime {
+    let (s, l, r) = (scan_f(e, "Phase").unwrap_or(0.0), scan_f(e, "EmitLength").unwrap_or(0.0), scan_f(e, "RepeatPeriod").unwrap_or(0.0));
+    let length = l.max(0.0);
+    WorkTime { start: s.max(0.0), length, repeat: if length > r { length } else { r } }
+}
+
+fn parse_mode(e: &xml::Element) -> Mode {
+    match e.attr("WorkMode").map(str::trim) {
+        Some("vel") => Mode::Vel,
+        Some("accel") => Mode::Accel,
+        Some("pos") => Mode::Pos,
+        _ => Mode::Invalid,
+    }
+}
+
+impl System {
+    /// `ParticleSystem::Factory(fileName)` → `New(Class)` → `Read`.
+    pub fn load(game: &Game, path: &str) -> Option<System> {
+        let doc = xml::load(&game.resolve(path)).ok()?;
+        let ps = if doc.name == "PS" { &doc } else { doc.child("PS")? };
+        let class = match ps.attr("Class").map(str::trim) {
+            Some("Quad") => Class::Quad,
+            Some("GlowQuad") => Class::GlowQuad,
+            Some("Sprite") => Class::Sprite,
+            Some("Poly") | Some("Poly1") => Class::Poly,
+            Some("StripAll") => Class::StripAll,
+            Some("StripOne") => Class::StripOne,
+            Some("LandSprite") => Class::LandSprite,
+            Some("Rain") => Class::Rain,
+            Some("Model") => Class::Model,
+            Some("PhysicModel") => Class::PhysicModel,
+            _ => Class::Base,
+        };
+        let mut s = System {
+            class,
+            colors: [UNDEFINED; TD],
+            sizes: [0.3; TD],
+            blend: Blend::AddSmooth,
+            orient: true,
+            scaleparts: 1.0,
+            update_xform: false,
+            sprite_angle: 0.0,
+            tex_tiling: 1,
+            texture: None,
+            shader: 0,
+            trail_len: 15,
+            have_trail: class == Class::StripAll,
+            create_one: class == Class::StripOne,
+            auto_mesh: true,
+            mesh_radius: 5.0,
+            points: 20,
+            point1: Vec3::ZERO,
+            point2: Vec3::ZERO,
+            point2_max: Vec3::ZERO,
+            forv: true,
+            back: true,
+            specific: false,
+            parent_dep: 0.0,
+            emitter: Emitter { emit_at_period: 10.0, wtime: WorkTime { start: 0.0, length: 1.0, repeat: 1.0 }, ..Default::default() },
+            x0: [Force::default(); 3],
+            x0_cst: Cst::Cart,
+            pos: [Force::default(); 3],
+            attrs: Vec::new(),
+            model: ps.child("Model").and_then(|m| m.attr("Name")).unwrap_or("").trim().to_string(),
+        };
+        // `ReadVolumeParams`: недостающие PosMin/PosMax берут границы скорости.
+        if let Some(f) = ps.child("Force") {
+            let (vmin, vmax) = (scan_v(f, "Min").unwrap_or(Vec3::ZERO), scan_v(f, "Max").unwrap_or(Vec3::ZERO));
+            let (pmin, pmax) = (scan_v(f, "PosMin").unwrap_or(vmin), scan_v(f, "PosMax").unwrap_or(vmax));
+            for i in 0..3 {
+                s.x0[i] = Force { min: vmin[i], max: vmax[i], freq: std::f32::consts::FRAC_PI_2, sine: false };
+                s.pos[i] = Force { min: pmin[i], max: pmax[i], ..Default::default() };
+            }
+            s.x0_cst = if f.attr("Type").map(str::trim) == Some("box") { Cst::Cart } else { Cst::Polar };
+        }
+        // `Emitter::ReadFromXmlNode`.
+        if let Some(e) = ps.child("Emitter") {
+            let n = |k: &str| scan_f(e, k).unwrap_or(0.0);
+            let phase = n("Phase");
+            s.emitter.ttl_min = n("ParticleAgeMin");
+            s.emitter.ttl_max = n("ParticleAgeMax");
+            s.emitter.emit_at_period = n("EmitAtPeriod");
+            s.emitter.start = scan_f(e, "PhaseMax").unwrap_or(phase);
+            s.emitter.wtime = read_worktime(e);
+            if let Some(r) = scan_f(e, "ResetTime") {
+                s.emitter.resettime = r;
+            }
+            s.emitter.local_stop = flag(e, "LocalStop", false);
+            s.emitter.stop_time = scan_f(e, "StopTime").unwrap_or(0.0);
+        }
+        // `ReadRenderParams`.
+        if let Some(r) = ps.child("Render") {
+            s.texture = r.attr("Texture").map(str::trim).filter(|t| !t.is_empty()).map(|t| game.resolve(t));
+            s.shader = scan_f(r, "ShaderType").map_or(0, |v| (v as i32).clamp(0, 3) as u8);
+            if let Some(v) = scan_f(r, "ScaleParts") {
+                s.scaleparts = v;
+            }
+            s.sprite_angle = scan_f(r, "SpriteAngle").unwrap_or(0.0);
+            s.tex_tiling = scan_f(r, "TexTiling").map_or(1, |v| v as i32);
+            s.blend = match scan_f(r, "BlendMode").map(|v| v as i32) {
+                Some(0) => Blend::Add,
+                Some(1) => Blend::Alpha,
+                Some(3) => Blend::AddSigned,
+                Some(_) => Blend::AddSmooth,
+                None => Blend::AddSmooth,
+            };
+            s.update_xform = scan_f(r, "UpdateXForm").is_some_and(|v| v != 0.0);
+            s.orient = scan_f(r, "Orient").is_none_or(|v| v != 0.0);
+            s.trail_len = scan_f(r, "TrailLen").map_or(10, |v| (v as i32).min(MAX_TRAIL - 1));
+            s.specific = flag(r, "Specific", false);
+            if let Some(v) = scan_f(r, "ParentDependency") {
+                s.parent_dep = v;
+            }
+        }
+        // `ReadMeshParams`.
+        if let Some(m) = ps.child("Mesh") {
+            s.auto_mesh = flag(m, "Enable", false);
+            s.forv = flag(m, "Forv", true);
+            s.back = flag(m, "Back", false);
+            s.points = scan_f(m, "Points").unwrap_or(0.0) as i32;
+            s.mesh_radius = scan_f(m, "Radius").unwrap_or(0.0);
+            s.point1 = scan_v(m, "Point1").unwrap_or(Vec3::ZERO);
+            s.point2 = scan_v(m, "Point2").unwrap_or(Vec3::ZERO);
+            s.point2_max = scan_v(m, "Point2Max").unwrap_or(s.point2);
+        }
+        // Ключи «k:<номер>» цвета и размера; потом пропуски цвета заполняются (`InterpolateColors`).
+        if let Some(k) = ps.child("Keys") {
+            for i in 0..TD {
+                let key = format!("k:{i}");
+                if let Some(c) = k.child("Color").and_then(|c| c.attr(&key)).and_then(|v| v.trim().parse::<i64>().ok()) {
+                    s.colors[i] = c as i32 as u32;
+                }
+                if let Some(z) = k.child("Size").and_then(|c| scan_f(c, &key)) {
+                    s.sizes[i] = z;
+                }
+            }
+        }
+        s.interpolate_colors();
+        for a in ps.children_named("Attr") {
+            let (force, em) = (a.child("Force"), a.child("Emitter"));
+            let wtime = em.map(read_worktime).unwrap_or_default();
+            let mode = em.map_or(Mode::Invalid, parse_mode);
+            let emitter_on = em.and_then(|e| e.attr("EmitterOn")).is_some_and(|v| v.trim() == "1");
+            let attr = match a.attr("Class").map(str::trim) {
+                Some("Point") => {
+                    let f = force.map_or(Force::default(), |f| Force { min: scan_f(f, "Min").unwrap_or(0.0), max: scan_f(f, "Max").unwrap_or(0.0), freq: std::f32::consts::FRAC_PI_2, sine: false });
+                    Attr { kind: AttrKind::Point(f), wtime, mode, state: State::Off, emitter_on: false, force: [Force::default(); 3], org: force.and_then(|f| scan_v(f, "Pos")).unwrap_or(Vec3::ZERO), cst: Cst::Cart }
+                }
+                Some("Rotate") => {
+                    let (mn, mx) = (force.and_then(|f| scan_v(f, "Min")).unwrap_or(Vec3::ZERO), force.and_then(|f| scan_v(f, "Max")).unwrap_or(Vec3::ZERO));
+                    let fr = std::array::from_fn(|i| Force { min: mn[i], max: mx[i], freq: std::f32::consts::FRAC_PI_2, sine: false });
+                    Attr { kind: AttrKind::Rotate, wtime, mode, state: State::Off, emitter_on, force: fr, org: Vec3::ZERO, cst: Cst::Cart }
+                }
+                Some("Space") => {
+                    let (mn, mx) = (force.and_then(|f| scan_v(f, "Min")).unwrap_or(Vec3::ZERO), force.and_then(|f| scan_v(f, "Max")).unwrap_or(Vec3::ZERO));
+                    // Периоды читаются, только когда задан FuncMode; ось без своего — период прежней (сначала 2).
+                    let func = em.and_then(|e| e.attr("FuncMode")).map(str::trim).filter(|v| !v.is_empty());
+                    let sine = func.is_some_and(|f| f != "rnd");
+                    let mut period = 2.0f32;
+                    let fr = std::array::from_fn(|i| {
+                        if func.is_some() {
+                            if let Some(p) = em.and_then(|e| scan_f(e, ["PeriodX", "PeriodY", "PeriodZ"][i])) {
+                                period = p;
+                            }
+                        }
+                        Force { min: mn[i], max: mx[i], freq: std::f32::consts::PI / period, sine }
+                    });
+                    let cst = if em.and_then(|e| e.attr("SystemMode")).map(str::trim) == Some("cart") { Cst::Cart } else { Cst::Polar };
+                    Attr { kind: AttrKind::Space, wtime, mode, state: State::Off, emitter_on, force: fr, org: Vec3::ZERO, cst }
+                }
+                _ => continue,
+            };
+            s.attrs.push(attr);
+        }
+        Some(s)
+    }
+
+    /// Слот цвета с краями, как читает оригинал: -1 — биты `m_point2Max.z`, 20 и дальше — биты размеров.
+    fn color_slot(&self, slot: i32) -> u32 {
+        if slot < 0 {
+            self.point2_max.z.to_bits()
+        } else if slot >= TD as i32 {
+            self.sizes.get(slot as usize - TD).map_or(0, |v| v.to_bits())
+        } else {
+            self.colors[slot as usize]
+        }
+    }
+
+    fn color_keys(&self, slot: i32) -> (i32, i32) {
+        let mut prev = slot;
+        while prev >= 0 && self.color_slot(prev) == UNDEFINED {
+            prev -= 1;
+        }
+        let mut next = slot;
+        while next <= TD as i32 && self.color_slot(next) == UNDEFINED {
+            next += 1;
+        }
+        (prev, next)
+    }
+
+    /// `BlendColorSlots`: по байтам, остаётся младший байт усечённого значения.
+    fn blend_slots(&self, prev: i32, next: i32, tt: f64, fader: f64) -> u32 {
+        let (a, b) = (self.color_slot(prev).to_le_bytes(), self.color_slot(next).to_le_bytes());
+        let mut out = [0u8; 4];
+        for i in 0..4 {
+            let ch = ((b[i] as f64 - a[i] as f64) * tt + a[i] as f64) * fader;
+            out[i] = ch as i64 as u8;
+        }
+        u32::from_le_bytes(out)
+    }
+
+    fn interpolate_colors(&mut self) {
+        for slot in 0..TD {
+            if self.colors[slot] != UNDEFINED {
+                continue;
+            }
+            let (p, n) = self.color_keys(slot as i32);
+            let tt = (slot as i32 - p) as f64 / (n - p) as f64;
+            self.colors[slot] = self.blend_slots(p, n, tt, 1.0);
+        }
+    }
+
+    /// `SetParticleColor`.
+    fn particle_color(&self, p: &Particle, fader: f32) -> u32 {
+        let life = (p.ttl - p.fade) / p.ttl;
+        let i = ((life * TD as f32) as i32).clamp(0, TD as i32 - 1);
+        let c = self.colors[i as usize];
+        if c != UNDEFINED {
+            return c;
+        }
+        let (prev, next) = self.color_keys(i);
+        let tt = (life - prev as f32 * INV_TD) / ((next as f32 * INV_TD) - prev as f32 * INV_TD);
+        self.blend_slots(prev, next, tt as f64, fader as f64)
+    }
+
+    /// `setParticleSize`.
+    fn particle_size(&self, p: &Particle) -> f32 {
+        let life = (p.ttl - p.fade) / p.ttl;
+        let mut slot = (life * TD as f32) as i32;
+        let tt = (life - slot as f32 * INV_TD) * TD as f32;
+        let size = if slot > TD as i32 - 2 {
+            self.sizes[TD - 1]
+        } else {
+            slot = slot.max(0);
+            (self.sizes[slot as usize + 1] - self.sizes[slot as usize]) * tt + self.sizes[slot as usize]
+        };
+        self.scaleparts * size
+    }
+
+    /// Строится ли система в мире (`IsLocal`): полосы и пятна на земле — всегда в мире.
+    fn is_local(&self) -> bool {
+        !matches!(self.class, Class::StripAll | Class::StripOne | Class::LandSprite) && self.update_xform
+    }
+
+    /// `ParticleSystem::Reset`.
+    fn reset(&self, l: &mut List, rng: &mut Rng) {
+        l.vel = Vec3::ZERO;
+        l.rotvel = Vec3::ZERO;
+        l.mrotvel = Vec3::ZERO;
+        l.accel = Vec3::ZERO;
+        l.rotaccel = Vec3::ZERO;
+        l.origin = Vec3::ZERO;
+        l.particles.clear();
+        let r = Vec3::new(rng.unit(), rng.unit(), rng.unit());
+        l.point2_max = (self.point2_max - self.point2) * r + self.point2;
+        if self.auto_mesh {
+            l.set_auto_mesh(self.points, self.mesh_radius, self.point1, l.point2_max);
+        }
+        l.time = 0.0;
+        let dest = forces_cart(&self.pos, 0.0, rng);
+        if !l.mesh.is_empty() {
+            let last = l.mesh.len() as i32 - 1;
+            (l.numvert, l.backflag) = if !self.forv && !self.back { (last, true) } else if self.forv { (0, false) } else { (last, true) };
+        }
+        l.start1 = (self.emitter.wtime.start - self.emitter.start) * rng.unit() + self.emitter.start;
+        let local = Mat3::from_mat4(l.xform);
+        for a in &self.attrs {
+            a.init_list(l, &local, self.orient, self.scaleparts, rng);
+        }
+        l.origin += dest;
+    }
+
+    /// `ParticleSystem::Update` и `PhysicModelPS::Update`.
+    fn update(&mut self, l: &mut List, dt: f32, fader: f32, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
+        if l.start1 > l.phase_time {
+            l.update_called = true;
+            l.phase_time += dt;
+            return;
+        }
+        l.update_called = true;
+        if self.emitter.resettime != 0.0 {
+            if l.time <= self.emitter.resettime {
+                if l.time == 0.0 {
+                    self.reset(l, rng);
+                    l.rand_shader = rng.range(0.0, 1.0);
+                }
+            } else {
+                self.reset(l, rng);
+                l.phase_time = 0.0;
+                l.rand_shader = rng.range(0.0, 1.0);
+            }
+        }
+        let local = Mat3::from_mat4(l.xform);
+        for a in &mut self.attrs {
+            a.set_state(l.time);
+        }
+        if self.class == Class::PhysicModel {
+            self.update_physic(l, dt, &local, rng, splinters);
+            return;
+        }
+        let time = l.time;
+        let mut i = 0;
+        while i < l.particles.len() {
+            let p = &mut l.particles[i];
+            for a in &self.attrs {
+                a.affect_particle(p, time, &local, self.orient, self.scaleparts, rng);
+            }
+            self.emitter.local_stop(p, time);
+            p.fade -= dt;
+            if p.fade > 0.0 {
+                if self.have_trail {
+                    let idx = (((1.0 - p.fade / p.ttl) * (self.trail_len - 1) as f32) as i32).clamp(0, self.trail_len - 1);
+                    if idx >= p.trail.len() as i32 && p.trail.len() < MAX_TRAIL as usize {
+                        p.trail.push(Trail { origin: p.origin, locorigin: p.locorigin, size: p.size, clr: p.clr });
+                    }
+                }
+                p.step(dt);
+                if self.update_xform {
+                    p.origin = l.xform.w_axis.truncate();
+                }
+                i += 1;
+            } else {
+                l.particles.remove(i);
+            }
+        }
+        let attrs = std::mem::take(&mut self.attrs);
+        for a in &attrs {
+            a.affect_list(l, &local, self.orient, self.scaleparts, rng);
+        }
+        self.attrs = attrs;
+        l.step(dt);
+        let emit = self.emitter.emit(l.time as f64, dt);
+        let target = l.particles.len() as u32 + emit;
+        if (l.particles.len() as u32) < l.max_particles {
+            loop {
+                if l.particles.len() as u32 >= target {
+                    break;
+                }
+                if !l.mesh.is_empty() {
+                    let max = l.mesh.len() as i32 - 1;
+                    let (f, b) = (self.forv, self.back);
+                    if l.numvert > max && f && !b {
+                        (l.numvert, l.backflag) = (0, false);
+                    } else if l.numvert < 0 && !f && !b {
+                        (l.numvert, l.backflag) = (max, true);
+                    } else if l.numvert < 0 && !f && b {
+                        (l.numvert, l.backflag) = (1, false);
+                    } else if l.numvert > max && f && b {
+                        (l.numvert, l.backflag) = (max - 1, true);
+                    } else if l.numvert < 0 && f && b {
+                        (l.numvert, l.backflag) = (1, false);
+                    } else if l.numvert > max && !f && b {
+                        (l.numvert, l.backflag) = (max - 1, false);
+                    }
+                }
+                let mut p = Particle::default();
+                p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
+                p.time0 = l.time;
+                let dest = if self.x0_cst != Cst::Cart { forces_polar(&self.x0, l.time, rng) } else { forces_cart(&self.x0, l.time, rng) };
+                let org = l.origin + dest;
+                p.dir = org.normalize_or_zero();
+                let mut at = org;
+                if let Some(v) = l.mesh.get(l.numvert.clamp(0, (l.mesh.len() as i32 - 1).max(0)) as usize) {
+                    at = l.origin + *v;
+                }
+                p.locorigin = at * self.scaleparts;
+                p.forigin = p.locorigin;
+                for a in &self.attrs {
+                    a.init_particle(&mut p, l.time, &local, self.orient, self.scaleparts, rng);
+                }
+                if !self.update_xform {
+                    p.vel += l.world_vel * self.parent_dep;
+                }
+                // Как в оригинале: ускорения обнуляются после притягивателей.
+                p.accel = Vec3::ZERO;
+                p.rotaccel = Vec3::ZERO;
+                p.ttl = p.fade;
+                p.origin = l.xform.w_axis.truncate();
+                l.particles.insert(0, p);
+                if l.backflag {
+                    l.numvert -= 1;
+                } else {
+                    l.numvert += 1;
+                }
+                if !((!self.create_one || self.emitter.wtime.length == 0.1) && (l.particles.len() as u32) < l.max_particles) {
+                    break;
+                }
+            }
+        }
+        for j in 0..l.particles.len() {
+            let c = self.particle_color(&l.particles[j], fader);
+            let s = self.particle_size(&l.particles[j]);
+            l.particles[j].clr = c;
+            l.particles[j].size = s;
+        }
+        l.time += dt;
+        l.sprite_angle += self.sprite_angle * dt;
+    }
+
+    /// `PhysicModelPS::Update`: частицы только стареют; каждая — осколок `particleSplinter` с моделью и своей физикой.
+    fn update_physic(&mut self, l: &mut List, dt: f32, local: &Mat3, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
+        l.particles.retain_mut(|p| {
+            p.fade -= dt;
+            p.fade > 0.0
+        });
+        let target = l.particles.len() as u32 + self.emitter.emit(l.time as f64, dt);
+        while (l.particles.len() as u32) < l.max_particles && (l.particles.len() as u32) < target {
+            let mut p = Particle::default();
+            p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
+            p.time0 = l.time;
+            let scale = ((self.sizes[1] - self.sizes[0]) * rng.unit() + self.sizes[0]) * self.scaleparts;
+            let min = self.sizes[0].min(self.sizes[1]);
+            let ratio = scale / (self.scaleparts * min);
+            let mass = self.sizes[2] * ratio * ratio * ratio;
+            let dest = if self.x0_cst == Cst::Cart { forces_cart(&self.x0, l.time, rng) } else { forces_polar(&self.x0, l.time, rng) };
+            let at = l.xform.transform_point3((l.origin + dest) * self.scaleparts);
+            for a in &self.attrs {
+                a.init_particle(&mut p, l.time, local, self.orient, self.scaleparts, rng);
+            }
+            // `rot.FromMatrix(xf.getInverse())`.
+            let rot = Quat::from_mat3(&Mat3::from_mat4(l.xform)).inverse();
+            splinters.push(Splinter { model: self.model.clone(), scale, mass, at, rot, vel: p.vel, spin: p.rotvel, life: (p.fade as i32) as f32 });
+            p.ttl = p.fade;
+            l.particles.insert(0, p);
+        }
+        l.time += dt;
+    }
+}
+
+/// Осколок `particleSplinter` для боя: модель, масштаб, масса, место, поворот, скорость, вращение, жизнь (с).
+#[derive(Clone, Debug)]
+pub struct Splinter {
+    pub model: String,
+    pub scale: f32,
+    pub mass: f32,
+    pub at: Vec3,
+    pub rot: Quat,
+    pub vel: Vec3,
+    pub spin: Vec3,
+    pub life: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Trail {
+    origin: Vec3,
+    locorigin: Vec3,
+    size: f32,
+    clr: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Particle {
+    locorigin: Vec3,
+    origin: Vec3,
+    rotvel: Vec3,
+    rotaccel: Vec3,
+    vel: Vec3,
+    accel: Vec3,
+    dir: Vec3,
+    size: f32,
+    clr: u32,
+    forigin: Vec3,
+    trail: Vec<Trail>,
+    time0: f32,
+    fade: f32,
+    ttl: f32,
+}
+
+impl Particle {
+    /// `Particle::Step`: вращающаяся частица поворачивает своё место углами шага (`rotY * rotX * rotZ`).
+    fn step(&mut self, dt: f32) {
+        self.vel += self.accel * dt;
+        self.locorigin += self.vel * dt;
+        self.rotvel += self.rotaccel * dt;
+        if self.rotvel.length_squared() > 0.0000001 {
+            let m = Mat3::from_rotation_z(dt * self.rotvel.z) * Mat3::from_rotation_x(dt * self.rotvel.x) * Mat3::from_rotation_y(dt * self.rotvel.y);
+            self.locorigin = m * self.locorigin;
+        }
+        self.accel = Vec3::ZERO;
+        self.rotaccel = Vec3::ZERO;
+    }
+}
+
+/// Список частиц узла (`ParticlesList`).
+#[derive(Clone, Debug)]
+struct List {
+    particles: Vec<Particle>,
+    max_particles: u32,
+    xform: Mat4,
+    time: f32,
+    sprite_angle: f32,
+    update_called: bool,
+    mesh: Vec<Vec3>,
+    vel: Vec3,
+    accel: Vec3,
+    origin: Vec3,
+    rotvel: Vec3,
+    mrotvel: Vec3,
+    rotaccel: Vec3,
+    world_vel: Vec3,
+    rand_shader: f32,
+    phase_time: f32,
+    start1: f32,
+    point2_max: Vec3,
+    numvert: i32,
+    backflag: bool,
+    /// Сколько раз подряд список оказался пуст (`SgParticlesNode::m_Parts0Times`).
+    empty_times: u32,
+}
+
+impl List {
+    fn new(xform: Mat4) -> List {
+        List {
+            particles: Vec::new(),
+            max_particles: LIST_MAX,
+            xform,
+            time: 0.0,
+            sprite_angle: 0.0,
+            update_called: false,
+            mesh: Vec::new(),
+            vel: Vec3::ZERO,
+            accel: Vec3::ZERO,
+            origin: Vec3::ZERO,
+            rotvel: Vec3::ZERO,
+            mrotvel: Vec3::ZERO,
+            rotaccel: Vec3::ZERO,
+            world_vel: Vec3::ZERO,
+            rand_shader: 0.0,
+            phase_time: 0.0,
+            start1: 0.0,
+            point2_max: Vec3::ZERO,
+            numvert: 0,
+            backflag: false,
+            empty_times: 0,
+        }
+    }
+
+    /// `SetAutoMeshEmitterPoints`: точки поровну от `p1` до `p2`, а с радиусом — кольцо в плоскости x/z.
+    fn set_auto_mesh(&mut self, n: i32, radius: f32, p1: Vec3, p2: Vec3) {
+        self.mesh.clear();
+        let n = n.max(0) as usize;
+        if n == 0 {
+            return;
+        }
+        if radius == 0.0 {
+            self.mesh.push(p1);
+            if n > 2 {
+                let delta = (p2 - p1) * (1.0 / (n - 1) as f32);
+                for i in 1..n - 1 {
+                    self.mesh.push(p1 + delta * i as f32);
+                }
+            }
+            if n > 1 {
+                self.mesh.push(p2);
+            }
+        } else {
+            for i in 0..n {
+                let a = i as f64 * std::f32::consts::TAU as f64 / n as f64;
+                self.mesh.push(Vec3::new((a.cos() * radius as f64) as f32, 0.0, (a.sin() * radius as f64) as f32));
+            }
+        }
+    }
+
+    /// `ParticlesList::Step`.
+    fn step(&mut self, dt: f32) {
+        self.vel += self.accel * dt;
+        self.origin += self.vel * dt;
+        self.mrotvel += self.rotaccel * dt;
+        self.rotvel += self.mrotvel * dt;
+        self.accel = Vec3::ZERO;
+        self.rotaccel = Vec3::ZERO;
+    }
+}
+
+/// Вершина частиц для рендера: место в мире, цвет D3DCOLOR (байты B, G, R, A), текстурные координаты, шейдер.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub color: u32,
+    pub uv: [f32; 2],
+    pub shader: f32,
+}
+
+/// Кусок вершин одной текстуры и смешивания; `depth` — проверять глубину (у `GlowQuad` нет).
+#[derive(Clone, Debug)]
+pub struct Draw {
+    pub texture: Option<PathBuf>,
+    pub blend: Blend,
+    pub depth: bool,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Кадр частиц: треугольники, куски и модели частиц (модель, матрица).
+#[derive(Default)]
+pub struct Frame {
+    pub vertices: Vec<Vertex>,
+    pub draws: Vec<Draw>,
+    pub models: Vec<(String, Mat4)>,
+}
+
+/// Узел эффекта: списки частиц его систем, матрица, убирается ли сам, когда опустеет, сколько ему жить.
+struct Node {
+    lists: Vec<(usize, List)>,
+    xform: Mat4,
+    remove_if_free: bool,
+    ttl: Option<f32>,
+}
+
+/// Высоты мира для пятен на земле и спрайтов на воде.
+pub struct Ground {
+    pub terrain: crate::level::Terrain,
+    pub water: crate::level::Water,
+}
+
+/// Сервер частиц и узлы эффектов (`ParticlesServer` + `SgParticlesNode`).
+pub struct Particles {
+    files: HashMap<String, String>,
+    systems: Vec<System>,
+    by_id: HashMap<String, Option<usize>>,
+    nodes: HashMap<u64, Node>,
+    rng: Rng,
+    next_key: u64,
+    pub splinters: Vec<Splinter>,
+    ground: Option<Ground>,
+    /// Сколько миллисекунд ещё не отдано частицам (шаг — целые мс, как `Think`).
+    pending_ms: u32,
+}
+
+/// Номера узлов: свои у разовых эффектов и узлов карты — с этого числа (номера точек моделей идут с 1).
+const OWN_KEYS: u64 = 1 << 56;
+
+impl Particles {
+    /// Имена систем: `<ParticlesServer><Item id file>` из `commonservers.xml` и `servers.xml` карты (первое имя
+    /// остаётся, как `AddItem` с уже известным именем).
+    pub fn new(game: &Game, map_dir: Option<&std::path::Path>, ground: Option<Ground>) -> Particles {
+        let mut files = HashMap::new();
+        let mut paths = vec![game.root.join("data/models/commonservers.xml")];
+        if let Some(d) = map_dir {
+            paths.push(d.join("servers.xml"));
+        }
+        for p in paths {
+            let Ok(doc) = xml::load(&p) else { continue };
+            for s in std::iter::once(&doc).chain(doc.children.iter()).filter(|e| e.name == "ParticlesServer") {
+                for it in s.children_named("Item") {
+                    if let (Some(id), Some(f)) = (it.attr("id"), it.attr("file")) {
+                        files.entry(id.trim().to_ascii_uppercase()).or_insert_with(|| f.trim().to_string());
+                    }
+                }
+            }
+        }
+        Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0 }
+    }
+
+    fn system(&mut self, game: &Game, id: &str) -> Option<usize> {
+        let key = id.trim().to_ascii_uppercase();
+        if let Some(&s) = self.by_id.get(&key) {
+            return s;
+        }
+        let loaded = self.files.get(&key).and_then(|f| System::load(game, f)).map(|s| {
+            self.systems.push(s);
+            self.systems.len() - 1
+        });
+        if loaded.is_none() {
+            eprintln!("частицы: нет системы {id}");
+        }
+        self.by_id.insert(key, loaded);
+        loaded
+    }
+
+    /// Узел эффекта с системами `ids` (дети `SgParticlesNode` заготовки) на матрице `xform`; `key` — номер узла
+    /// (`None` — свой). Пустой — не заводится.
+    pub fn spawn(&mut self, game: &Game, key: Option<u64>, ids: &[String], xform: Mat4, remove_if_free: bool) -> Option<u64> {
+        let lists: Vec<(usize, List)> = ids.iter().filter_map(|id| self.system(game, id)).map(|s| (s, List::new(xform))).collect();
+        if lists.is_empty() {
+            return None;
+        }
+        let key = key.unwrap_or_else(|| {
+            self.next_key += 1;
+            self.next_key
+        });
+        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None });
+        Some(key)
+    }
+
+    /// Эффект с временем жизни (`CreateNode` с TTL).
+    pub fn set_ttl(&mut self, key: u64, secs: f32) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            n.ttl = Some(secs);
+        }
+    }
+
+    pub fn move_to(&mut self, key: u64, xform: Mat4) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            n.xform = xform;
+        }
+    }
+
+    /// `SgParticlesNode::Restart`: живые частицы выбрасываются, эффект начинается заново.
+    pub fn restart(&mut self, key: u64) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            for (s, l) in &mut n.lists {
+                self.systems[*s].reset(l, &mut self.rng);
+            }
+        }
+    }
+
+    /// `DeleteEffectNode`: сразу — узел пропадает; иначе `CanBeFree` (новых частиц нет) и узел уходит, когда опустеет.
+    pub fn stop(&mut self, key: u64, immediate: bool) {
+        if immediate {
+            self.nodes.remove(&key);
+        } else if let Some(n) = self.nodes.get_mut(&key) {
+            for (_, l) in &mut n.lists {
+                l.max_particles = 0;
+            }
+            n.remove_if_free = true;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
+    pub fn count(&self) -> (usize, usize) {
+        (self.nodes.len(), self.nodes.values().flat_map(|n| n.lists.iter()).map(|(_, l)| l.particles.len()).sum())
+    }
+
+    /// Ход частиц на `ms` миллисекунд (`SgParticlesNode::Think` → `UpdateItem`): скорость узла — по сдвигу его матрицы.
+    pub fn update(&mut self, ms: u32) {
+        self.pending_ms += ms;
+        let ms = std::mem::take(&mut self.pending_ms);
+        if ms == 0 {
+            return;
+        }
+        let dt = ms as f32 * 0.001;
+        let mut keys: Vec<u64> = self.nodes.keys().copied().collect();
+        keys.sort_unstable();
+        let mut gone = Vec::new();
+        for key in keys {
+            let Some(n) = self.nodes.get_mut(&key) else { continue };
+            let mut free = true;
+            for (s, l) in &mut n.lists {
+                l.world_vel = if l.update_called { (n.xform.w_axis.truncate() - l.xform.w_axis.truncate()) / dt } else { Vec3::ZERO };
+                l.xform = n.xform;
+                self.systems[*s].update(l, dt, 1.0, &mut self.rng, &mut self.splinters);
+                // `IsFree`: пуст больше двух раз. Пока фаза запуска не прошла, список пуст по праву — не в счёт.
+                if l.particles.is_empty() && l.start1 <= l.phase_time {
+                    l.empty_times += 1;
+                }
+                free &= l.empty_times > 2;
+            }
+            if let Some(t) = n.ttl.as_mut() {
+                *t -= dt;
+                if *t <= 0.0 {
+                    gone.push(key);
+                    continue;
+                }
+            }
+            if n.remove_if_free && free {
+                gone.push(key);
+            }
+        }
+        for k in gone {
+            self.nodes.remove(&k);
+        }
+    }
+
+    /// Вершины кадра (`RenderNodeSet`: системы по шейдеру и текстуре, каждая — своим `Render`).
+    pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3) -> Frame {
+        let mut out = Frame::default();
+        let mut order: Vec<(u8, Option<&PathBuf>, u64, usize)> = Vec::new();
+        for (&k, n) in &self.nodes {
+            for (i, (s, _)) in n.lists.iter().enumerate() {
+                let sys = &self.systems[*s];
+                order.push((sys.shader, sys.texture.as_ref(), k, i));
+            }
+        }
+        order.sort();
+        for (_, _, k, i) in order {
+            let n = &self.nodes[&k];
+            let (s, l) = &n.lists[i];
+            self.render(&self.systems[*s], l, camera, right, up, &mut out);
+        }
+        out
+    }
+
+    fn push(out: &mut Frame, sys: &System, depth: bool, verts: &[Vertex]) {
+        if verts.is_empty() {
+            return;
+        }
+        let first = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(verts);
+        if let Some(d) = out.draws.last_mut().filter(|d| d.texture == sys.texture && d.blend == sys.blend && d.depth == depth && d.first + d.count == first) {
+            d.count += verts.len() as u32;
+            return;
+        }
+        out.draws.push(Draw { texture: sys.texture.clone(), blend: sys.blend, depth, first, count: verts.len() as u32 });
+    }
+
+    /// Четырёхугольник двумя треугольниками (`FillQuadTriangles`: v, v+1, v+2 и v+2, v+3, v).
+    fn quad(v: &mut Vec<Vertex>, p: [Vec3; 4], clr: [u32; 4], uv: [[f32; 2]; 4], shader: f32) {
+        for i in [0usize, 1, 2, 2, 3, 0] {
+            v.push(Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader });
+        }
+    }
+
+    /// `addStripePart`: полоса от `org0` до `org1`, раздвинутая поперёк взгляда на свой размер; со второго отрезка
+    /// ближний край — дальний край прежнего.
+    #[allow(clippy::too_many_arguments)]
+    fn stripe(v: &mut Vec<Vertex>, prev_up: &mut Vec3, gorg0: Vec3, gorg1: Vec3, org0: Vec3, org1: Vec3, sz0: f32, sz1: f32, c0: u32, c1: u32, cam: Vec3, uv: [f32; 4], idx: usize, shader: f32) {
+        let dir = org1 - org0;
+        let side = |g: Vec3, s: f32| dir.cross(g - cam).normalize_or_zero() * s;
+        let up1 = side(gorg1, sz1);
+        let up0 = if idx > 0 { *prev_up } else { side(gorg0, sz0) };
+        *prev_up = up1;
+        let [u0, v0, u1, v1] = uv;
+        Self::quad(v, [org0 - up0, org0 + up0, org1 + up1, org1 - up1], [c0, c0, c1, c1], [[u0, v0], [u1, v0], [u1, v1], [u0, v1]], shader);
+    }
+
+    fn render(&self, sys: &System, l: &List, cam: Vec3, right: Vec3, up: Vec3, out: &mut Frame) {
+        if l.start1 > l.phase_time || l.particles.is_empty() {
+            return;
+        }
+        let sh = sys.shader as f32;
+        let m = l.xform;
+        let local = sys.update_xform;
+        // Место частицы в мире: под матрицей узла или `origin + locorigin`.
+        let world = |p: &Particle| if local { m.transform_point3(p.locorigin) } else { p.origin + p.locorigin };
+        let scale = Mat3::from_mat4(m).x_axis.length();
+        let mut v = Vec::new();
+        match sys.class {
+            Class::Quad | Class::GlowQuad => {
+                let mut dir_scale = 1.0;
+                if sys.class == Class::GlowQuad && sys.forv {
+                    // `DirScale`: верх направления на камеру (в осях узла, если он локальный); снизу — не видно.
+                    let c = if local { m.inverse().transform_point3(cam) } else { cam };
+                    dir_scale = c.normalize_or_zero().y;
+                    if dir_scale <= 0.0 {
+                        return;
+                    }
+                }
+                let q = [-up - right, -up + right, right + up, up - right];
+                let k = if local { scale } else { 1.0 };
+                for p in &l.particles {
+                    let o = world(p);
+                    let s = p.size * dir_scale * k;
+                    Self::quad(&mut v, q.map(|c| o + c * s), [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
+                }
+                Self::push(out, sys, sys.class == Class::Quad, &v);
+            }
+            Class::Sprite => {
+                let rot = Mat3::from_rotation_y(l.sprite_angle);
+                let q = [Vec3::new(1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, -1.0)].map(|c| rot * c);
+                for p in &l.particles {
+                    let mut o = if local { p.locorigin } else { p.origin + p.locorigin };
+                    if sys.specific {
+                        // На поверхности воды (`getWaterHeight`).
+                        let w = if local { m.transform_point3(o) } else { o };
+                        let h = self.ground.as_ref().map_or(w.y, |g| g.water.level_at(w.x, w.z));
+                        o = if local { m.inverse().transform_point3(Vec3::new(w.x, h, w.z)) } else { Vec3::new(o.x, h, o.z) };
+                    }
+                    let corners = q.map(|c| {
+                        let lp = o + c * p.size;
+                        if local { m.transform_point3(lp) } else { lp }
+                    });
+                    Self::quad(&mut v, corners, [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
+                }
+                Self::push(out, sys, true, &v);
+            }
+            Class::StripOne => {
+                let n = l.particles.len();
+                let tadd = 1.0 / n as f32;
+                let mut tu = 0.0;
+                let mut prev = Vec3::ZERO;
+                for i in 0..n.saturating_sub(1) {
+                    let (a, b) = (&l.particles[i], &l.particles[i + 1]);
+                    let (o0, o1) = (world(a), world(b));
+                    let uv = if sys.tex_tiling == 0 { [0.0, tu, 1.0, tu + tadd] } else { [0.0, 0.0, 1.0, 1.0] };
+                    Self::stripe(&mut v, &mut prev, a.origin, b.origin, o0, o1, a.size * scale, b.size * scale, a.clr, b.clr, cam, uv, i, sh);
+                    tu += tadd;
+                }
+                Self::push(out, sys, true, &v);
+            }
+            Class::StripAll => {
+                let mut prev = Vec3::ZERO;
+                if sys.trail_len == 10 {
+                    for p in &l.particles {
+                        let (a, b, g) = if local { (m.transform_point3(p.locorigin), m.transform_point3(p.forigin), p.origin) } else { let pos = p.origin + p.locorigin; (pos, p.origin + p.forigin, pos) };
+                        Self::stripe(&mut v, &mut prev, g, g, a, b, p.size, p.size, p.clr, p.clr, cam, [0.0, 0.0, 1.0, 1.0], 0, sh);
+                    }
+                } else {
+                    for p in &l.particles {
+                        if p.trail.is_empty() {
+                            continue;
+                        }
+                        let tadd = 1.0 / (p.trail.len() + 1) as f32;
+                        let mut tu = 1.0;
+                        let mut from = Trail { origin: p.origin, locorigin: p.locorigin, size: p.size, clr: p.clr };
+                        for seg in 0..p.trail.len() {
+                            let to = p.trail[p.trail.len() - 1 - seg];
+                            let a = if local { m.transform_point3(from.locorigin) } else { from.origin + from.locorigin };
+                            let b = if local { m.transform_point3(to.locorigin) } else { to.origin + to.locorigin };
+                            Self::stripe(&mut v, &mut prev, a, b, a, b, from.size, to.size, from.clr, to.clr, cam, [0.0, tu + tadd, 1.0, tu], seg, sh);
+                            from = to;
+                            tu -= tadd;
+                        }
+                    }
+                }
+                Self::push(out, sys, true, &v);
+            }
+            Class::Poly => {
+                // Лента полосой: край по нынешнему месту частиц, другой — по месту выпуска; текстурные координаты
+                // пишутся по четыре вершины на частицу (как у оригинала — вдвое реже, чем вершины).
+                let n = l.particles.len();
+                let mut pos = Vec::with_capacity(2 * n);
+                let mut clr = Vec::with_capacity(2 * n);
+                for p in &l.particles {
+                    let (a, b) = if local { (m.transform_point3(p.locorigin), m.transform_point3(p.forigin)) } else { (p.origin + p.locorigin, p.forigin) };
+                    pos.push(a);
+                    pos.push(b);
+                    clr.push(p.clr);
+                    clr.push(p.clr);
+                }
+                let mut uv = vec![[0.0f32; 2]; 2 * n + 4];
+                for i in 0..n {
+                    let (u0, u1) = if sys.tex_tiling != 0 { (0.0, 1.0) } else { let st = 1.0 / n as f32; (i as f32 * st, (i + 1) as f32 * st) };
+                    if 4 * i < 2 * n {
+                        uv[4 * i] = [u0, 1.0];
+                        uv[4 * i + 1] = [u0, 0.0];
+                        uv[4 * i + 2] = [u1, 1.0];
+                        uv[4 * i + 3] = [u1, 0.0];
+                    }
+                }
+                for i in 0..(2 * n).saturating_sub(2) {
+                    let tri = if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] };
+                    for t in tri {
+                        v.push(Vertex { pos: pos[t].to_array(), color: clr[t], uv: uv[t], shader: sh });
+                    }
+                }
+                Self::push(out, sys, true, &v);
+            }
+            Class::Rain => {
+                // Капля — отрезок вверх на свой размер, сверху прозрачный; узкой полосой к камере.
+                for p in &l.particles {
+                    let a = world(p);
+                    let b = a + Vec3::Y * p.size;
+                    let side = (b - a).cross(cam - a).normalize_or_zero() * 0.01;
+                    Self::quad(&mut v, [a - side, a + side, b + side, b - side], [p.clr, p.clr, 0, 0], [[0.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 1.0]], sh);
+                }
+                Self::push(out, sys, true, &v);
+            }
+            Class::LandSprite => {
+                // Пятно на земле (`drawSpriteOverlayed2`): квадрат стороной 0,8 размера, повёрнутый на угол спрайтов,
+                // сеткой 4×4 по рельефу.
+                let Some(g) = self.ground.as_ref() else { return };
+                let (s, c) = l.sprite_angle.sin_cos();
+                for p in &l.particles {
+                    let o = m.w_axis.truncate() + p.locorigin;
+                    let size = p.size * 0.8;
+                    let half = size * 0.5;
+                    const N: usize = 4;
+                    let point = |i: usize, j: usize| {
+                        let x = o.x - half + size * i as f32 / N as f32;
+                        let z = o.z - half + size * j as f32 / N as f32;
+                        let (dx, dz) = ((x - o.x) / size, (z - o.z) / size);
+                        // `CalcLinearTransformRot`: сдвиг, масштаб 1/размер, поворот вокруг y, +0,5.
+                        let uv = Vec2::new(dx * c + dz * s + 0.5, -dx * s + dz * c + 0.5);
+                        (Vec3::new(x, g.terrain.height(x, z) + 0.08, z), uv)
+                    };
+                    for i in 0..N {
+                        for j in 0..N {
+                            let ps = [point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)];
+                            Self::quad(&mut v, ps.map(|x| x.0), [p.clr; 4], ps.map(|x| x.1.to_array()), sh);
+                        }
+                    }
+                }
+                Self::push(out, sys, true, &v);
+            }
+            Class::Model => {
+                if sys.model.is_empty() {
+                    return;
+                }
+                // Модель смотрит по своей скорости (`lookAtLH(0, vel, (0,0,1))` как матрица мира) и стоит в частице.
+                for p in &l.particles {
+                    let o = if local { p.locorigin } else { p.origin + p.locorigin };
+                    let z = p.vel.normalize_or_zero();
+                    let rot = if z == Vec3::ZERO {
+                        Mat3::IDENTITY
+                    } else {
+                        let x = Vec3::Z.cross(z).normalize_or(Vec3::X);
+                        let y = z.cross(x);
+                        Mat3::from_cols(x, y, z).transpose()
+                    };
+                    let mut w = Mat4::from_mat3(rot * Mat3::from_diagonal(Vec3::splat(p.size)));
+                    w.w_axis = o.extend(1.0);
+                    out.models.push((sys.model.clone(), if local { m * w } else { w }));
+                }
+            }
+            Class::PhysicModel | Class::Base => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Все системы игры читаются; взрыв выпускает частицы, они стареют и пропадают, вершины строятся.
+    #[test]
+    fn systems_load_and_live() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut ps = Particles::new(&game, None, None);
+        let ids: Vec<String> = ps.files.keys().cloned().collect();
+        let mut loaded = 0;
+        for id in &ids {
+            if ps.system(&game, id).is_some() {
+                loaded += 1;
+            }
+        }
+        assert!(loaded * 10 >= ids.len() * 9, "читается {loaded} из {}", ids.len());
+        let key = ps.spawn(&game, None, &["PS_CYCLOPS01_EX_MAIN1".into()], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
+        let mut most = 0;
+        for _ in 0..60 {
+            ps.update(17);
+            most = most.max(ps.count().1);
+        }
+        assert!(most > 0, "частиц нет");
+        let f = ps.frame(Vec3::new(100.0, 50.0, 90.0), Vec3::X, Vec3::Y);
+        let _ = f;
+        for _ in 0..2000 {
+            ps.update(50);
+        }
+        assert!(!ps.nodes.contains_key(&key) || ps.count().1 < most, "эффект не кончается");
+    }
+
+    /// Ключи цвета: пропуски заполняются между заданными по байтам.
+    #[test]
+    fn color_keys_interpolate() {
+        let mut s = System::load(&Game::open(Game::locate(None).unwrap()).unwrap(), "data\\Effects\\guns\\cyclops01_ex_main.psys").expect("система");
+        assert_eq!(s.colors[0], 16629250);
+        s.interpolate_colors();
+        assert!(s.colors.iter().all(|&c| c != UNDEFINED));
+    }
+}

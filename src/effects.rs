@@ -21,10 +21,20 @@ pub struct SoundNode {
 #[derive(Clone, Debug, Default)]
 pub struct Prefab {
     pub variants: Vec<Vec<SoundNode>>,
+    /// Системы частиц вариантов (`SgParticlesNode`: `id` сервера частиц).
+    pub particles: Vec<Vec<String>>,
 }
 
 impl Prefab {
     /// Источники звука варианта по случайному числу `r`.
+    /// Системы частиц варианта по случайному числу `r`.
+    pub fn particle_ids(&self, r: u32) -> &[String] {
+        if self.particles.is_empty() {
+            return &[];
+        }
+        &self.particles[r as usize % self.particles.len()]
+    }
+
     pub fn sounds(&self, r: u32) -> &[SoundNode] {
         if self.variants.is_empty() {
             return &[];
@@ -71,16 +81,20 @@ impl Library {
                 let Some(name) = n.attr("name") else { continue };
                 let multi = n.attr("multi").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
                 let mut p = Prefab::default();
+                let mut add = |node: &xml::Element| {
+                    let mut v = Vec::new();
+                    collect_sounds(node, &mut v);
+                    p.variants.push(v);
+                    let mut ps = Vec::new();
+                    collect_particles(node, &mut ps);
+                    p.particles.push(ps);
+                };
                 if multi {
                     for c in n.children_named("Node") {
-                        let mut v = Vec::new();
-                        collect_sounds(c, &mut v);
-                        p.variants.push(v);
+                        add(c);
                     }
                 } else {
-                    let mut v = Vec::new();
-                    collect_sounds(n, &mut v);
-                    p.variants.push(v);
+                    add(n);
                 }
                 // Повтор имени: берётся последняя заготовка (`fxRemap[name] = i`).
                 prefabs.insert(name.trim().to_ascii_uppercase(), p);
@@ -122,6 +136,18 @@ impl Library {
         let mut v = self.actions.get(&model.to_ascii_lowercase()).and_then(|a| a.get(action)).cloned().unwrap_or_default();
         v.sort_by(|a, b| (&a.lp, &a.effect).cmp(&(&b.lp, &b.effect)));
         v
+    }
+}
+
+/// Системы частиц в заготовке: сам узел и потомки (`class="SgParticlesNode"`).
+fn collect_particles(n: &xml::Element, out: &mut Vec<String>) {
+    if n.attr("class").map(str::trim) == Some("SgParticlesNode") {
+        if let Some(id) = n.attr("id") {
+            out.push(id.trim().to_string());
+        }
+    }
+    for c in n.children_named("Node") {
+        collect_particles(c, out);
     }
 }
 

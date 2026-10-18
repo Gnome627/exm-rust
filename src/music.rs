@@ -256,6 +256,33 @@ impl Music {
 mod tests {
     use super::*;
 
+    /// Своя музыка катсцены и `StopPlayingCustomMusic`: через смену (2 с) снова играет музыка езды блока карты.
+    #[test]
+    fn custom_music_stops() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut snd = Sound::with_test_mixer(&game);
+        let mut m = Music::new(&game);
+        let blocks = vec!["block0".to_string()];
+        m.force_hacked(Hacked::Game);
+        m.reset(&blocks);
+        m.set_music_type(DRIVING, &blocks);
+        let run = |m: &mut Music, snd: &mut Sound, secs: f32| {
+            for _ in 0..(secs * 30.0) as usize {
+                m.frame(snd);
+                snd.update(1.0 / 30.0);
+            }
+        };
+        run(&mut m, &mut snd, 1.0);
+        let driving = snd.music_file().expect("музыка езды");
+        assert!(m.play_custom(&mut snd, "Battle02", &blocks));
+        run(&mut m, &mut snd, 3.0);
+        let custom = snd.music_file().expect("своя музыка");
+        assert_ne!(custom, driving, "своя музыка не заиграла");
+        m.set_hacked(Hacked::Game, &blocks);
+        run(&mut m, &mut snd, 3.0);
+        assert_eq!(snd.music_file(), Some(driving), "после StopPlayingCustomMusic музыка не вернулась");
+    }
+
     /// Блоки карты, смена вида по бою и имена музыки — по файлам игры.
     #[test]
     fn blocks_and_types() {

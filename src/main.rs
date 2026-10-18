@@ -47,6 +47,7 @@ mod sound;
 mod music;
 mod audio;
 mod effects;
+mod particles;
 mod radio;
 mod video;
 mod breakage;
@@ -401,7 +402,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     hud = ui::hud::Hud::new(game, &level.name);
                     menu.start_game();
                 }
-                let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false };
+                let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
                 // Время шага за последний промежуток лога: видно, тяжелеет ли игра со временем.
@@ -505,6 +506,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         }
                         if drive.cinematic_mode() {
                             continue;
+                        }
+                        if imp == "IM_RELOAD_WEAPON" {
+                            drive.reload_weapons();
                         }
                         if imp == "IM_CAR_HORN" {
                             drive.horn(&level);
@@ -981,6 +985,9 @@ impl App {
         if name == "IM_CAR_HORN" {
             drive.horn(&self.level);
         }
+        if name == "IM_RELOAD_WEAPON" && !drive.cinematic_mode() {
+            drive.reload_weapons();
+        }
         if name == "IM_CAR_SWITCHCAMERA" {
             drive.switch_camera(&self.game);
         }
@@ -1335,6 +1342,7 @@ impl App {
                     throttle: if imp("IM_CAR_ACC") { 1.0 } else if imp("IM_CAR_BREAK") { -1.0 } else { 0.0 },
                     steer: if imp("IM_CAR_LEFT") { -1.0 } else if imp("IM_CAR_RIGHT") { 1.0 } else { 0.0 },
                     handbrake: imp("IM_CAR_HAND_BREAK"),
+                    auto_brake: false,
                 }
             };
             // Не больше `MAX_STEPS_PER_FRAME` шагов за кадр: отставшее время отбрасывается, иначе

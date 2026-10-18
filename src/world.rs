@@ -109,6 +109,16 @@ pub enum Command {
     CustomControl(i32, bool),
 }
 
+impl Command {
+    /// Кому команда.
+    pub fn target(&self) -> i32 {
+        match *self {
+            Command::SetPosition(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
+            Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
+        }
+    }
+}
+
 /// Игровое время оригинала (`GameTime`): миллисекунды; в году 12 месяцев по 31 дню (но
 /// `SetGameTime` зажимает день в 1…30), год 372 дня.
 #[derive(Clone, Copy, Default, Debug)]

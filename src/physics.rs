@@ -124,6 +124,8 @@ pub struct Input {
     /// -1 — влево, 1 — вправо.
     pub steer: f32,
     pub handbrake: bool,
+    /// `m_bAutoBrake` (`SetThrottle(x, true)`): педаль против хода и стоящая без газа машина тормозят.
+    pub auto_brake: bool,
 }
 
 fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
@@ -976,7 +978,7 @@ impl Physics {
         let towed = car.towed_by.is_some() && !car.dead;
         let (mut throttle, mut brake, auto_brake) = if towed {
             (0.0, 0.0, false)
-        } else if !live || piloted || pedal != 0.0 {
+        } else if !live || piloted || pedal != 0.0 || input.auto_brake {
             (pedal, 0.0, true)
         } else {
             (0.0, e.self_braking, false)
