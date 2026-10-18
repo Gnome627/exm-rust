@@ -146,6 +146,8 @@ pub struct WheelSpec {
     pub steering: f32,
     /// Ход подвески из прототипа колеса.
     pub suspension_range: f32,
+    /// Деталь подвески колеса (`SuspensionModelFile` в `LP_SSP<ось><сторона>`): номер в `parts`.
+    pub suspension: Option<usize>,
     /// Масса колеса, мягкость и упругость подвески (`SuspensionCFM`, `SuspensionERP` шарнира ODE).
     pub mass: f32,
     pub cfm: f32,
@@ -322,9 +324,11 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
         let Some(model_id) = game.prototype_model(proto) else { continue };
         let Some(model) = game.model_file(model_id).and_then(|f| gam::Model::load(&f).ok()) else { continue };
         spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
-        // Подвеска пока рисуется неподвижной деталью шасси.
+        // Подвеска — деталь шасси; её анимацию ведёт ход колеса (`Wheel::CreateSuspensionNode`).
+        let mut suspension = None;
         if let (Some(susp), Some(at)) = (game.prototype_attr(proto, "SuspensionModelFile"), chassis.load_point(&format!("LP_SSP{axle:02}{side}"))) {
             if game.model_file(susp).is_some() {
+                suspension = Some(spec.parts.len());
                 spec.parts.push(detail(susp, at, 0));
             }
         }
@@ -338,6 +342,7 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
                 _ => 0.0,
             },
             suspension_range: game.prototype_f32(proto, "SuspensionRange").unwrap_or(1.0),
+            suspension,
             mass: game.prototype_f32(proto, "Mass").unwrap_or(10.0).max(0.1),
             cfm: game.prototype_f32(proto, "SuspensionCFM").unwrap_or(0.1).max(0.000_01),
             erp: game.prototype_f32(proto, "SuspensionERP").unwrap_or(0.8).clamp(0.01, 1.0),

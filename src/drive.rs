@@ -390,6 +390,8 @@ pub struct Unit {
     pub car: physics::Car,
     parts: Vec<Piece>,
     wheels: Vec<Piece>,
+    /// Подвеска каждого колеса: номер детали в `parts` и `SuspensionRange`.
+    suspensions: Vec<Option<(usize, f32)>>,
     guns: Vec<Gun>,
     /// Здоровье машины — `MaxHealth` шасси.
     pub health: f32,
@@ -528,6 +530,7 @@ impl Unit {
             real_parts: parts.iter().filter(|p| p.role != Role::Detail).count().max(1),
             parts,
             wheels,
+            suspensions: spec.wheels.iter().map(|w| w.suspension.map(|p| (p, w.suspension_range))).collect(),
             guns: spec.guns.iter().map(|g| Gun::new(g, g.base, g.barrel)).collect(),
             health: spec.max_health.max(1.0),
             max_health: spec.max_health.max(1.0),
@@ -869,6 +872,18 @@ impl Unit {
                 Fate::Gone => hidden,
             };
             renderer.set_dynamic(handle, at);
+        }
+        // Подвески (`Vehicle::_UpdateSuspensions`): кадр — ход колеса в осях машины от положения при сборке, в
+        // пределах `±SuspensionRange`, середина анимации — колесо в покое; время анимацию не двигает.
+        let rise = physics.wheel_rise(&self.car);
+        for (w, wheel) in self.wheels.iter().enumerate() {
+            let Some((p, range)) = self.suspensions.get(w).copied().flatten() else { continue };
+            let Some(h) = self.parts.get(p).filter(|p| p.attached()).and_then(|p| p.handle) else { continue };
+            renderer.set_dynamic_manual(h, true);
+            if wheel.attached() && range > 0.0 {
+                let delta = rise.get(w).copied().unwrap_or(0.0).clamp(-range, range);
+                renderer.set_dynamic_progress(h, (delta + range) / (range * 2.0));
+            }
         }
         let places = physics.wheel_transforms(&self.car);
         for (wheel, place) in self.wheels.iter().zip(places) {

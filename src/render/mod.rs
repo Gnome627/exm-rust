@@ -111,6 +111,8 @@ struct Animated {
     clips: crate::anim::Clips,
     info: crate::anim::AnimInfo,
     meshes: Vec<usize>,
+    /// Кадр ставит хозяин, время его не двигает (`PROP_DM_MANUAL_ANIMCONTROL`: подвеска колеса).
+    manual: bool,
 }
 
 impl Animated {
@@ -122,7 +124,7 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes })
+        Some(Animated { model, clips, info, meshes, manual: false })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -1273,6 +1275,7 @@ impl Renderer {
             // Новый узел — заново с `STAND1` (`SetNodeAnimAction(0, true)`).
             if let Some(a) = self.dynamic[handle].anim.as_mut() {
                 a.info.set_action(&a.model, &a.clips, crate::anim::STAND1);
+                a.manual = false;
             }
             return Some(handle);
         }
@@ -1553,6 +1556,20 @@ impl Renderer {
         self.set_dynamic_action(game, handle, action, true);
     }
 
+    /// Кадр анимации подвижной ставит хозяин (`PROP_DM_MANUAL_ANIMCONTROL`): время его больше не двигает.
+    pub fn set_dynamic_manual(&mut self, handle: usize, on: bool) {
+        if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
+            a.manual = on;
+        }
+    }
+
+    /// Кадр текущей анимации подвижной долей её длины (`AnimInfo::SetCurFrame`).
+    pub fn set_dynamic_progress(&mut self, handle: usize, progress: f32) {
+        if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
+            a.info.set_progress(&a.model, progress);
+        }
+    }
+
     /// Сколько уже сыграно (`SetNodeElapsedAnimationTimeInMs`): недостающее время — шагом анимации.
     pub fn set_dynamic_elapsed(&mut self, handle: usize, ms: i32) {
         let Some(m) = self.dynamic.get_mut(handle) else { return };
@@ -1572,7 +1589,9 @@ impl Renderer {
         for m in self.models.iter_mut().chain(self.dynamic.iter_mut()) {
             let shown = m.instance_count > 0;
             if let Some(a) = m.anim.as_mut() {
-                a.info.move_frame(&a.model, &a.clips, dt);
+                if !a.manual {
+                    a.info.move_frame(&a.model, &a.clips, dt);
+                }
                 if shown {
                     a.upload(queue, &m.meshes);
                 }

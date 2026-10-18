@@ -1202,6 +1202,11 @@ impl Physics {
             .collect()
     }
 
+    /// Ход колёс вверх от точки крепления в осях машины (как `wheel_transforms`: опускание со знаком минус).
+    pub fn wheel_rise(&self, car: &Car) -> Vec<f32> {
+        car.controller.wheels().iter().map(|w| -(w.raycast_info().suspension_length - SUSPENSION_REST - RAY_HEADROOM)).collect()
+    }
+
     pub fn wheels_on_ground(&self, car: &Car) -> usize {
         car.controller.wheels().iter().filter(|w| w.raycast_info().is_in_contact).count()
     }
