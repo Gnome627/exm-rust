@@ -129,11 +129,13 @@ struct Gun {
     just_shot: bool,
     was_shot: bool,
     pending_action: Option<usize>,
+    /// Сколько сыграно анимации, назначенной с `pending_action` (сейв).
+    pending_elapsed: Option<i32>,
 }
 
 impl Gun {
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None, pending_elapsed: None }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
@@ -655,6 +657,30 @@ impl Unit {
         }
     }
 
+    /// Анимации частей из сейва (`PhysicBody::LoadRuntimeValues` → `SetNodeAnimAction(AnimAction, true)`, потом
+    /// `CurAnimTime`): у орудия — его узлу и стволу.
+    fn load_anims(&mut self, anims: &[(String, usize, i32)]) {
+        for g in &mut self.guns {
+            let slot = self.parts.get(g.base).map(|p| p.slot.clone()).unwrap_or_default();
+            if let Some(&(_, action, ms)) = anims.iter().find(|(s, _, _)| !slot.is_empty() && s.eq_ignore_ascii_case(&slot)) {
+                g.set_node_action(action);
+                g.pending_elapsed = (ms > 0).then_some(ms);
+            }
+        }
+    }
+
+    /// Анимации орудий для сейва (`PhysicBody::SaveRuntimeValues`): гнездо, действие, сколько сыграно.
+    fn part_anims(&self, renderer: &Renderer) -> Vec<(String, usize, i32)> {
+        self.guns
+            .iter()
+            .filter_map(|g| {
+                let p = self.parts.get(g.base)?;
+                let ms = p.handle.map_or(0, |h| renderer.dynamic_elapsed(h));
+                (!p.slot.is_empty() && (g.node_action != 0 || ms > 0)).then(|| (p.slot.clone(), g.node_action, ms))
+            })
+            .collect()
+    }
+
     /// Модели частей машины по гнёздам (`m_vehicleParts`).
     fn part_models(&self) -> crate::skins::PartModels {
         let mut parts: crate::skins::PartModels = self.parts.iter().filter(|p| !p.slot.is_empty()).map(|p| (p.slot.to_ascii_uppercase(), p.model.to_ascii_lowercase())).collect();
@@ -851,9 +877,14 @@ impl Unit {
         // (`_CreateSplinterFromSgNode`: `SetNodeAction(DEATH1, true)`).
         for g in &mut self.guns {
             if let Some(a) = g.pending_action.take() {
+                let elapsed = g.pending_elapsed.take();
                 for p in [g.base, g.barrel] {
                     if let Some(h) = self.parts.get(p).and_then(|p| p.handle) {
                         renderer.set_dynamic_action(game, h, a, true);
+                        // Время из сейва (`SetNodeElapsedAnimationTimeInMs` в `PostLoad`).
+                        if let Some(ms) = elapsed {
+                            renderer.set_dynamic_elapsed(h, ms);
+                        }
                     }
                 }
             }
@@ -1401,7 +1432,8 @@ impl Drive {
         let solids = physics.add_statics(game, level);
         // Сцена хранит высоту машины приблизительно; ставим её над землёй, дальше сядет сама.
         let grounded = |pos: Vec3| Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
-        let player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
+        let mut player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
+        player.load_anims(&start.anims);
         let mut others = Vec::new();
         for other in &level.vehicles {
             // Части из сцены (сейв: что выдал генератор), здоровье — из сейва.
@@ -1414,6 +1446,7 @@ impl Drive {
                     if let Some((since, damage, blown)) = other.wreck {
                         unit.wreck_loaded(&mut physics, since, damage, blown, &other.absent, &other.absent_wheels);
                     }
+                    unit.load_anims(&other.anims);
                     others.push(unit);
                 }
                 Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
@@ -3142,7 +3175,20 @@ impl Drive {
     /// Записать игру в папку сейва (`SavesManager::SaveGame`): реестр и скрипты (они знают всё, что
     /// пишет сейв: бой каждый шаг отражает в реестре место, здоровье, части, патроны и бак машин), погода,
     /// камера и снимок.
-    pub fn save_game(&self, game: &Game, dir: &std::path::Path, name: &str, camera: (Vec3, f32, f32), screenshot: Option<(&[u8], u32, u32)>) -> anyhow::Result<()> {
+    /// Анимации орудий машин боя для сейва по номерам машин (`part_anims` в `save_game`).
+    pub fn part_anims(&self, renderer: &Renderer) -> HashMap<i32, Vec<(String, usize, i32)>> {
+        std::iter::once(Who::Player)
+            .chain((0..self.others.len()).map(Who::Other))
+            .filter_map(|who| {
+                let id = self.entity_of(who)?;
+                let u = if let Who::Other(i) = who { &self.others[i] } else { &self.player };
+                let a = u.part_anims(renderer);
+                (!a.is_empty()).then_some((id, a))
+            })
+            .collect()
+    }
+
+    pub fn save_game(&self, game: &Game, dir: &std::path::Path, name: &str, camera: (Vec3, f32, f32), screenshot: Option<(&[u8], u32, u32)>, anims: &HashMap<i32, Vec<(String, usize, i32)>>) -> anyhow::Result<()> {
         let script = self.script.as_ref().ok_or_else(|| anyhow::anyhow!("скрипты не загружены"))?;
         let triggers = script.trigger_states();
         let sh = script.shared.borrow();
@@ -3175,6 +3221,7 @@ impl Drive {
                 })
                 .collect(),
             ais: &sh.ais,
+            part_anims: anims,
             recollections: std::iter::once(Who::Player)
                 .chain((0..self.others.len()).map(Who::Other))
                 .filter_map(|who| {

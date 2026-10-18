@@ -521,6 +521,11 @@ IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в 
   показанную машину; не доступный ей (у оригинала — номер от `SKIN_LIMIT` 8) — 0. Проверка: рецепт мастерской
   ниже со щелчками `--mouse 12.3 1086 650` (ведро), `1310 607` (вперёд), `1500 607` (купить).
 
+Анимация частей в сейве — **сделана** (18.10.2026), по `PhysicBody::SaveRuntimeValues`/`LoadRuntimeValues`: у орудий
+машин боя в `Runtime` гнезда — `AnimAction` (если не 0) и `CurAnimTime` (кадр × время кадра, если больше 0, как
+`GetNodeElapsedAnimationTimeInMs`); загрузка ставит действие узлу орудия и стволу и догоняет время. Ворота городов —
+своими `GateState`/`GateTime`. Подвеска колёс — кадр по ходу колеса (`_UpdateSuspensions`), время её не двигает.
+
 Окна машины и группы оружия — **сделаны** (18.10.2026; окно — `src/ui/vehicle.rs`, группы —
 `src/weapongroups.rs`), по `VehicleWnd`, `PlayerVehicleWnd`, `WorkshopVehicleWnd`,
 `VehicleCharacteristicsWnd`, `CBCharacteristicsWnd`, `WeaponSlotList`, `WeaponGroupButtonList`,

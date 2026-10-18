@@ -536,7 +536,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         let (pos, target) = drive.chase(0.0, &level);
                         let d = target - pos;
                         let cam = (pos, d.x.atan2(d.z), (d.y / d.length().max(1e-3)).asin());
-                        match drive.save_game(&game, dir, "Проверка", cam, None) {
+                        let anims = drive.part_anims(&renderer);
+                        match drive.save_game(&game, dir, "Проверка", cam, None, &anims) {
                             Ok(()) => println!("t={now:.1} с: сейв записан в {}", dir.display()),
                             Err(e) => println!("t={now:.1} с: сейв не записан: {e:#}"),
                         }
@@ -1691,7 +1692,8 @@ fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &
     let (w, h) = screenshot_size(game);
     let rgba = renderer.capture(camera, w, h);
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
-    drive.save_game(game, &dir, name, cam, Some((&rgba, w, h)))?;
+    let anims = drive.part_anims(renderer);
+    drive.save_game(game, &dir, name, cam, Some((&rgba, w, h)), &anims)?;
     if let Some(sc) = drive.script.as_ref() {
         sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasSaved".into(), params: vec![script::MsgParam::Str(name.to_string())] });
     }
@@ -1754,7 +1756,7 @@ fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
     let sh = script.shared.borrow();
     let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
     println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id) })
+    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new() })
 }
 
 /// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
@@ -1791,7 +1793,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if level.player.is_none() {
         if let Some(p) = carry.passed.as_ref() {
             let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
-            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id) });
+            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new() });
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;

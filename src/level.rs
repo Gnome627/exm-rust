@@ -200,6 +200,22 @@ pub struct PlayerStart {
     /// Номер объекта из сейва (`ObjectId`): по нему, а не по имени, машина связывается с реестром —
     /// у странников имена одинаковые (`Wanderer`).
     pub id: Option<i32>,
+    /// Анимации частей из сейва (`PhysicBody::LoadRuntimeValues`: `AnimAction`, `CurAnimTime` в `Runtime` гнезда).
+    pub anims: Vec<(String, usize, i32)>,
+}
+
+/// Анимации частей машины сейва: гнездо, действие, сколько сыграно.
+pub fn scene_anims(obj: &xml::Element) -> Vec<(String, usize, i32)> {
+    let Some(ps) = obj.child("Parts") else { return Vec::new() };
+    ps.children
+        .iter()
+        .filter_map(|p| {
+            let rt = p.child("Runtime")?;
+            let num = |k: &str| rt.attr(k).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+            let (action, ms) = (num("AnimAction"), num("CurAnimTime"));
+            (action != 0 || ms > 0).then(|| (p.name.clone(), action.max(0) as usize, ms))
+        })
+        .collect()
 }
 
 /// Остов из сейва: `TimeAfterDeath` в `Runtime` (у живой машины его нет или он меньше нуля) или здоровье шасси 0.
@@ -530,6 +546,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         wreck: None,
         absent: Vec::new(),
         absent_wheels: Vec::new(),
+        anims: scene_anims(car),
         id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
         name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
@@ -559,6 +576,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                     .map_or(Vec::new(), |w| w.children_named("WheelInfo").filter(|i| i.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).filter_map(|i| i.attr("Id")?.trim().parse().ok()).collect()),
                 absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
                 id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
+                anims: scene_anims(obj),
                 name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),

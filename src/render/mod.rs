@@ -1556,6 +1556,12 @@ impl Renderer {
         self.set_dynamic_action(game, handle, action, true);
     }
 
+    /// Сколько сыграно анимации подвижной (`GetNodeElapsedAnimationTimeInMs`: кадр × время кадра).
+    pub fn dynamic_elapsed(&self, handle: usize) -> i32 {
+        let Some(a) = self.dynamic.get(handle).and_then(|m| m.anim.as_ref()) else { return 0 };
+        a.info.current().and_then(|c| a.model.animations.get(c)).map_or(0, |c| c.fps * a.info.frame() as i32)
+    }
+
     /// Кадр анимации подвижной ставит хозяин (`PROP_DM_MANUAL_ANIMCONTROL`): время его больше не двигает.
     pub fn set_dynamic_manual(&mut self, handle: usize, on: bool) {
         if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {

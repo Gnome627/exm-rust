@@ -208,6 +208,8 @@ pub struct Snapshot<'a> {
     pub ais: &'a HashMap<i32, crate::ai::Ai>,
     /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
     pub unit_parts: HashMap<i32, UnitState>,
+    /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
+    pub part_anims: &'a HashMap<i32, Vec<(String, usize, i32)>>,
     /// Менеджеры странников, их команды в бою и состояния команд скриптов (путь, строй).
     pub wanderers: &'a [crate::wanderers::Manager],
     pub wander_teams: &'a HashMap<i32, crate::wanderers::Team>,
@@ -224,6 +226,17 @@ fn fmt_vec(v: Vec3) -> String {
 
 fn fmt_quat(q: glam::Quat) -> String {
     format!("{:.3} {:.3} {:.3} {:.3}", q.x, q.y, q.z, q.w)
+}
+
+/// Анимация части (`PhysicBody::SaveRuntimeValues`): `AnimAction`, если не 0, и `CurAnimTime`, если больше 0.
+fn write_anim(s: &Snapshot, vehicle: i32, slot: &str, rt: &mut Element) {
+    let Some(&(_, action, ms)) = s.part_anims.get(&vehicle).and_then(|a| a.iter().find(|(p, _, _)| p.eq_ignore_ascii_case(slot))) else { return };
+    if action != 0 {
+        rt.set("AnimAction", action);
+    }
+    if ms > 0 {
+        rt.set("CurAnimTime", ms);
+    }
 }
 
 /// `GameTime::SaveToXML`.
@@ -434,6 +447,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
                 if slot.eq_ignore_ascii_case("CHASSIS") {
                     rt.set("Health", format!("{health:.3}"));
                 }
+                write_anim(s, id, slot, rt);
             }
         }
         for &p in &parts {
@@ -441,8 +455,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             let mut pn = object_node(w, p, s);
             pn.name = part.slot.clone().unwrap_or_default();
             pn.attrs.insert(0, ("present".into(), "1".into()));
-            // Ход части: здоровье и бак шасси, патроны орудия.
+            // Ход части: здоровье и бак шасси, патроны орудия, анимация.
             let rt = pn.child_or_add("Runtime");
+            write_anim(s, id, part.slot.as_deref().unwrap_or(""), rt);
             if part.class == "Chassis" {
                 if let Some((h, _)) = e.health {
                     rt.set("Health", format!("{h:.3}"));
