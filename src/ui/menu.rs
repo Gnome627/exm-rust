@@ -384,6 +384,9 @@ struct Options {
     video: Option<(u32, u32)>,
 }
 
+/// `WS_EDIT_QUICK_ERASE_ON_ACTIVATION`: при активации поле выделяет текст, первая буква его заменяет.
+const WS_EDIT_QUICK_ERASE: u32 = 0x20_0000;
+
 pub struct Menu {
     pub ui: Ui,
     root_dir: PathBuf,
@@ -414,6 +417,10 @@ pub struct Menu {
     /// Режимы экрана для списка разрешений (`GetDisplayMode`).
     pub modes: Vec<(u32, u32)>,
     started: Instant,
+    /// Курсор полей ввода (`EditWnd::m_cursorPosition`, в символах) и поля в «быстром стирании»
+    /// (`m_bQuickEraseState`: текст выделен, первая буква его заменяет).
+    edit_cursor: HashMap<usize, usize>,
+    quick_erase: std::collections::HashSet<usize>,
     slider_tex: [Option<PathBuf>; 4],
     slider_ratio: f32,
     /// Полоса прокрутки списка раскладки и тянется ли её бегунок (смещение хвата).
@@ -545,6 +552,8 @@ impl Menu {
             in_game: false,
             modes: Vec::new(),
             started: Instant::now(),
+            edit_cursor: HashMap::new(),
+            quick_erase: Default::default(),
             slider_tex,
             slider_ratio,
             level_names: Vec::new(),
@@ -1918,10 +1927,60 @@ impl Menu {
         };
     }
 
+    /// `EditWnd::SetText`: курсор — в конец; поле с `WS_EDIT_QUICK_ERASE_ON_ACTIVATION` — в «быстрое стирание»
+    /// (`OnActivate`: окно показано с новым текстом).
     fn set_edit(&mut self, id: Option<usize>, text: String) {
-        if let Some(Widget { kind: Kind::Edit(t), .. }) = id.and_then(|i| self.widgets.get_mut(&i)) {
+        let Some(i) = id else { return };
+        let len = text.chars().count();
+        if let Some(Widget { kind: Kind::Edit(t), .. }) = self.widgets.get_mut(&i) {
+            *t = text;
+        } else {
+            return;
+        }
+        self.edit_cursor.insert(i, len);
+        if self.ui.wnds[i].style & WS_EDIT_QUICK_ERASE != 0 {
+            self.quick_erase.insert(i);
+        }
+    }
+
+    /// Поле ввода верхнего окна.
+    fn top_edit(&self) -> Option<usize> {
+        let top = self.top().and_then(|t| self.wnd_of(t))?;
+        self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).find(|&i| self.attached_under(i, top))
+    }
+
+    /// Текст поля без перевода курсора.
+    fn put_edit(&mut self, id: usize, text: String) {
+        if let Some(Widget { kind: Kind::Edit(t), .. }) = self.widgets.get_mut(&id) {
             *t = text;
         }
+    }
+
+    /// `EditWnd::OnKey`: Home, End, стрелки, Delete (в «быстром стирании» — стирает всё).
+    fn edit_key(&mut self, code: KeyCode) -> bool {
+        let Some(id) = self.top_edit() else { return false };
+        let text = self.edit_text(Some(id));
+        let len = text.chars().count();
+        let mut cur = self.edit_cursor.get(&id).copied().unwrap_or(len).min(len);
+        match code {
+            KeyCode::Home => cur = 0,
+            KeyCode::End => cur = len,
+            KeyCode::ArrowLeft => cur = cur.saturating_sub(1),
+            KeyCode::ArrowRight => cur = (cur + 1).min(len),
+            KeyCode::Delete => {
+                if self.quick_erase.contains(&id) {
+                    self.put_edit(id, String::new());
+                    cur = 0;
+                } else if cur < len {
+                    let t: String = text.chars().enumerate().filter(|&(i, _)| i != cur).map(|(_, c)| c).collect();
+                    self.put_edit(id, t);
+                }
+            }
+            _ => return false,
+        }
+        self.quick_erase.remove(&id);
+        self.edit_cursor.insert(id, cur);
+        true
     }
 
     fn edit_text(&self, id: Option<usize>) -> String {
@@ -2045,16 +2104,25 @@ impl Menu {
     /// Буквы с клавиатуры — в поле ввода верхнего окна (`EditWnd::OnChar`); длиннее поля — не влезает
     /// (`NewProfileWnd::OnEditChange`).
     pub fn text(&mut self, s: &str) {
-        let Some(top) = self.top().and_then(|t| self.wnd_of(t)) else { return };
-        let Some(id) = self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).find(|&i| self.attached_under(i, top)) else { return };
+        let Some(id) = self.top_edit() else { return };
         let (font, width) = (self.ui.wnds[id].font, self.ui.wnds[id].client().w);
         for c in s.chars().filter(|c| !c.is_control()) {
-            let cur = self.edit_text(Some(id));
-            let next = format!("{cur}{c}");
+            // `EditWnd::OnChar`: в «быстром стирании» буква заменяет весь текст; вставка — у курсора.
+            if self.quick_erase.remove(&id) {
+                self.put_edit(id, String::new());
+                self.edit_cursor.insert(id, 0);
+            }
+            let cur_text = self.edit_text(Some(id));
+            let len = cur_text.chars().count();
+            let at = self.edit_cursor.get(&id).copied().unwrap_or(len).min(len);
+            let mut next: String = cur_text.chars().take(at).collect();
+            next.push(c);
+            next.extend(cur_text.chars().skip(at));
             if self.ui.measure(&next, font, 0, 0.0).0 > width - 8.0 {
                 break;
             }
-            self.set_edit(Some(id), next);
+            self.put_edit(id, next);
+            self.edit_cursor.insert(id, at + 1);
         }
     }
 
@@ -2071,11 +2139,18 @@ impl Menu {
 
     /// Стереть последнюю букву поля верхнего окна.
     fn backspace(&mut self) {
-        let Some(top) = self.top().and_then(|t| self.wnd_of(t)) else { return };
-        let Some(id) = self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).find(|&i| self.attached_under(i, top)) else { return };
-        let mut t = self.edit_text(Some(id));
-        t.pop();
-        self.set_edit(Some(id), t);
+        let Some(id) = self.top_edit() else { return };
+        // `KBD_BKSPACE`: буква перед курсором.
+        self.quick_erase.remove(&id);
+        let text = self.edit_text(Some(id));
+        let len = text.chars().count();
+        let cur = self.edit_cursor.get(&id).copied().unwrap_or(len).min(len);
+        if cur == 0 {
+            return;
+        }
+        let t: String = text.chars().enumerate().filter(|&(i, _)| i + 1 != cur).map(|(_, c)| c).collect();
+        self.put_edit(id, t);
+        self.edit_cursor.insert(id, cur - 1);
     }
 
     /// `MainMenuUI::OnWndNotify`.
@@ -2301,6 +2376,9 @@ impl Menu {
         match code {
             KeyCode::Escape => self.escape(game),
             KeyCode::Backspace => self.backspace(),
+            KeyCode::Home | KeyCode::End | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Delete if self.top_edit().is_some() => {
+                self.edit_key(code);
+            }
             KeyCode::Enter | KeyCode::NumpadEnter => match self.top() {
                 Some(Top::Difficulty) => self.close_difficulty(true),
                 Some(Top::Profiles) => self.chose_profile(game),
@@ -2545,17 +2623,35 @@ impl Menu {
                     text::draw_line(font, &line, w.format, &clip, out);
                 }
             }
-            // `EditWnd`: рамка, текст, мигающий курсор в конце.
+            // `EditWnd::OnPaint`: рамка; в «быстром стирании» — выделение шириной текста; текст; курсор `_` цветом
+            // `cursorColor` у своей позиции (мигает: секунда, видно вторую половину).
             Kind::Edit(t) => {
                 self.ui.paint_pane(&w.pane, w.pane_flags, &full, self.ui.resolve(w.color), original, clipped, out);
-                let blink = (self.started.elapsed().as_millis() / 500) % 2 == 0;
-                let shown = if blink { format!("{t}|") } else { t.clone() };
                 let mut e = w.clone();
-                e.caption = shown;
+                e.caption = t.clone();
                 e.format = text::TF_LEFT;
                 e.style |= 0x800;
                 e.client_edges = [8.0, 0.0, 8.0, 0.0];
+                let (tw, th) = self.ui.measure(t, w.font, 0, 0.0);
+                let line_h = if t.is_empty() { self.ui.measure("A", w.font, 0, 0.0).1 } else { th };
+                let y = ((full.h - line_h) * 0.5).clamp(0.0, full.h);
+                if self.quick_erase.contains(&id) {
+                    self.ui.imaged(original, clipped, &Rect::new(8.0, y, tw, line_h), self.ui.resolve(1), None, [0.0, 0.0, 1.0, 1.0], out);
+                }
                 self.ui.draw_wnd_text(&e, original, clipped, out);
+                if (self.started.elapsed().as_millis() % 1000) > 500 {
+                    let len = t.chars().count();
+                    let at = self.edit_cursor.get(&id).copied().unwrap_or(len).min(len);
+                    let prefix: String = t.chars().take(at).collect();
+                    let x = self.ui.measure(&prefix, w.font, 0, 0.0).0;
+                    let color = self.ui.resolve(w.attr("cursorColor").and_then(|c| u32::from_str_radix(c.trim(), 16).ok()).unwrap_or(1));
+                    let mut c = w.clone();
+                    c.caption = format!("@{color:08x}_");
+                    c.format = text::TF_LEFT;
+                    c.style |= 0x800;
+                    c.client_edges = [8.0 + x, 0.0, 0.0, 0.0];
+                    self.ui.draw_wnd_text(&c, original, clipped, out);
+                }
             }
             Kind::Key { .. } => {
                 // `KeySetButton::OnNcPaint`: под мышью или в ожидании — заливка, текст мигает в ожидании.
@@ -2725,6 +2821,33 @@ mod tests {
             m.frame(&game, 0.5);
         }
         assert_eq!(m.top(), Some(Top::Main));
+    }
+
+    /// Поле ввода (`EditWnd::OnKey`, `OnChar`): курсор стрелками и Home/End, вставка и Backspace у курсора, Delete.
+    #[test]
+    fn edit_cursor_keys() {
+        let (game, mut m) = menu();
+        m.open_main(&game);
+        let w = find(&m, Top::Main, "btnChangeProfile");
+        click(&mut m, &game, w);
+        let w = find(&m, Top::Profiles, "btnCreate");
+        click(&mut m, &game, w);
+        let edit = find(&m, Top::NewProfile, "editName");
+        m.set_edit(Some(edit), "Ваня".into());
+        m.quick_erase.remove(&edit);
+        m.key(&game, KeyCode::Home, true);
+        m.text("И");
+        assert_eq!(m.edit_text(Some(edit)), "ИВаня");
+        m.key(&game, KeyCode::End, true);
+        m.key(&game, KeyCode::ArrowLeft, true);
+        m.backspace();
+        assert_eq!(m.edit_text(Some(edit)), "ИВая");
+        m.key(&game, KeyCode::Delete, true);
+        assert_eq!(m.edit_text(Some(edit)), "ИВа");
+        // «Быстрое стирание»: первая буква заменяет весь текст.
+        m.quick_erase.insert(edit);
+        m.text("П");
+        assert_eq!(m.edit_text(Some(edit)), "П");
     }
 
     #[test]
