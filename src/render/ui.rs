@@ -50,7 +50,9 @@ pub struct UiPass {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     white: wgpu::BindGroup,
-    textures: HashMap<PathBuf, Option<wgpu::BindGroup>>,
+    /// Текстуры по пути: привязка со сэмплером «до края» и с повтором.
+    textures: HashMap<PathBuf, Option<(wgpu::BindGroup, wgpu::BindGroup)>>,
+    repeat_sampler: wgpu::Sampler,
     /// Текстуры, нарисованные на видеокарте (окна с моделями): ключ спрайта и привязка.
     pub gpu: HashMap<PathBuf, wgpu::BindGroup>,
     /// Спрайты на ближайший кадр и размер пространства интерфейса.
@@ -124,8 +126,17 @@ impl UiPass {
             multiview: None,
             cache: None,
         });
-        // Текстуры интерфейса растягиваются линейно и повторяются (`TM_WRAP` 3).
+        // Текстуры интерфейса растягиваются линейно. Повтор (`TM_WRAP` 3) нужен только спрайтам, чьи координаты текстуры
+        // выходят за 0…1 (полосы с повтором): у остальных линейная выборка на краю подмешивала бы противоположный край
+        // текстуры — тонкие тёмные линии по краям окон. Им — сэмплер «до края».
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
@@ -134,7 +145,7 @@ impl UiPass {
         });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: (1920.0, 1080.0) }
+        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: (1920.0, 1080.0) }
     }
 
     /// Привязка текстуры с видеокарты для спрайтов (`gpu`).
@@ -162,13 +173,16 @@ impl UiPass {
             if self.textures.contains_key(path) || self.gpu.contains_key(path) {
                 continue;
             }
+            let pair = |tex: &dds::Texture| {
+                let view = super::upload_texture(device, queue, tex);
+                (Self::bind(device, &self.layout, &self.sampler, &view), Self::bind(device, &self.layout, &self.repeat_sampler, &view))
+            };
             if let Some(tex) = memory_texture(path) {
-                let bind = Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &tex));
-                self.textures.insert(path.clone(), Some(bind));
+                self.textures.insert(path.clone(), Some(pair(&tex)));
                 continue;
             }
             let bind = match dds::load(path) {
-                Ok(tex) => Some(Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &tex))),
+                Ok(tex) => Some(pair(&tex)),
                 Err(e) => {
                     eprintln!("интерфейс: {}: {e:#}", path.display());
                     None
@@ -187,7 +201,7 @@ impl UiPass {
         let (sw, sh) = self.space;
         let mut vertices: Vec<Vertex> = Vec::with_capacity(self.sprites.len() * 6);
         // Подряд идущие спрайты с одной текстурой — одним вызовом.
-        let mut batches: Vec<(Option<&PathBuf>, std::ops::Range<u32>)> = Vec::new();
+        let mut batches: Vec<(Option<&PathBuf>, bool, std::ops::Range<u32>)> = Vec::new();
         for s in &self.sprites {
             if s.texture.as_ref().is_some_and(|p| !self.gpu.contains_key(p) && self.textures.get(p).is_none_or(|b| b.is_none())) {
                 continue;
@@ -198,13 +212,14 @@ impl UiPass {
             let corners = s.quad.unwrap_or([[s.rect.x, s.rect.y], [s.rect.x + s.rect.w, s.rect.y], [s.rect.x + s.rect.w, s.rect.y + s.rect.h], [s.rect.x, s.rect.y + s.rect.h]]);
             let [a, b, c2, d] = corners.map(|p| to_clip(p[0], p[1]));
             let [u0, v0, u1, v1] = s.uv;
+            let repeat = [u0, v0, u1, v1].iter().any(|&t| !(-0.001..=1.001).contains(&t));
             let start = vertices.len() as u32;
             let quad = [(a, [u0, v0]), (b, [u1, v0]), (c2, [u1, v1]), (a, [u0, v0]), (c2, [u1, v1]), (d, [u0, v1])];
             vertices.extend(quad.iter().map(|&(pos, uv)| Vertex { pos, uv, color }));
             let end = vertices.len() as u32;
             match batches.last_mut() {
-                Some((t, r)) if *t == s.texture.as_ref() && r.end == start => r.end = end,
-                _ => batches.push((s.texture.as_ref(), start..end)),
+                Some((t, rp, r)) if *t == s.texture.as_ref() && *rp == repeat && r.end == start => r.end = end,
+                _ => batches.push((s.texture.as_ref(), repeat, start..end)),
             }
         }
         if vertices.is_empty() {
@@ -220,9 +235,9 @@ impl UiPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, buffer.slice(..));
-        for (tex, range) in batches {
+        for (tex, repeat, range) in batches {
             let bind = match tex {
-                Some(p) => self.gpu.get(p).or_else(|| self.textures.get(p).and_then(|b| b.as_ref())).unwrap_or(&self.white),
+                Some(p) => self.gpu.get(p).or_else(|| self.textures.get(p).and_then(|b| b.as_ref()).map(|(c, r)| if repeat { r } else { c })).unwrap_or(&self.white),
                 None => &self.white,
             };
             pass.set_bind_group(0, bind, &[]);
