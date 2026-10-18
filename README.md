@@ -547,6 +547,13 @@ IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в 
 (`GadgetAntiMissileRadius`) сбивает наведение ракеты внутри радиуса. Сейв — гаджет ребёнком машины со `SlotNum`.
 Тест `garage::tests::gadget_on_cabin`.
 
+Баррикады — **сделаны** (18.10.2026), по `Barricade::LoadFromXML` и `CServer::LoadVisitedMap`: при загрузке карты из её
+сцены (`SAVE_LEVEL`) баррикада (заготовка с турелями) остаётся с вероятностью `Probability`
+(`rand() / 32767 > Probability` — убрана), бросок — в порядке объектов сцены вместе со случайными скинами машин; из
+сейва (`SAVE_FULL`, `level::scene_is_saved`) — без броска; на посещённой карте все баррикады бросаются заново и встают
+целыми. Убранная пропадает из реестра, её расстановки — из физики (`Physics::remove_placement`) и рендера, турели
+молчат. `GE_GAME_START` скрипты получают при каждой загрузке карты (и посещённой), как `Server::Load` вне `SAVE_FULL`.
+
 Окна машины и группы оружия — **сделаны** (18.10.2026; окно — `src/ui/vehicle.rs`, группы —
 `src/weapongroups.rs`), по `VehicleWnd`, `PlayerVehicleWnd`, `WorkshopVehicleWnd`,
 `VehicleCharacteristicsWnd`, `CBCharacteristicsWnd`, `WeaponSlotList`, `WeaponGroupButtonList`,
@@ -1217,7 +1224,8 @@ KEY_ESCAPE --mouse 2.2 960 388 down --mouse 2.25 960 388 up` — окно сох
 место воды. Примеры на `r1m1`: чужой багги — `--car 3025 1425 55 --throttle 0 --fire --look 55.6 -9
 --part CABIN_SMALL_GUN hurricane01` (или `rapier01`, `elephant01`, `odin01`, `bumblebee01`); боковые —
 `--vehicle Ural01 --part BASKET_SIDE_GUN_0 hailSideGun` (`zeusSideGun`, `marsSideGun`); вода —
-`--car 880 1968 0`; турель — `--car 2071 3600 0`.
+`--car 880 1968 0`; турель — `--car 2126 3270 0` (турель Ивановки; турель баррикады у `2071 3600` стоит с вероятностью
+0,5 — см. «Баррикады»).
 
 **Чего в бою ещё нет** (и к какому этапу относится):
 - груз: его нет у машин, поэтому в ящик падают только орудия и урон грузу не считается (этап 5);

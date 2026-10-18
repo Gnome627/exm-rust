@@ -1438,6 +1438,8 @@ pub struct Drive {
     gate_colliders: HashMap<usize, Vec<rapier3d::prelude::ColliderHandle>>,
     breakable_objects: HashMap<usize, String>,
     turret_ids: Vec<Option<i32>>,
+    /// Расстановки убранных объектов (баррикады): рендер их прячет в `sync`.
+    hidden_placements: Vec<usize>,
     turret_of: HashMap<i32, usize>,
     /// Отношения группировок: общая со скриптами таблица, урон от игрока её снижает.
     relations: game::SharedRelations,
@@ -1608,6 +1610,7 @@ impl Drive {
                 crate::level::sky_dome_width(level.terrain.n as f32 / 16.0) / divider
             },
             turret_ids: Vec::new(),
+            hidden_placements: Vec::new(),
             gun_names: Vec::new(),
             met_prev: [None; 3],
             gate_handles: HashMap::new(),
@@ -3026,6 +3029,21 @@ impl Drive {
             None => w.relations = self.relations.clone(),
         }
         let again = visited.is_some();
+        // Посещённая карта (`LoadVisitedMap`): баррикады убираются и читаются из сцены карты заново — каждая снова
+        // проходит `Probability` (`Barricade::LoadFromXML` в `SAVE_LEVEL`) и встаёт целой.
+        let mut gone_barricades: Vec<String> = Vec::new();
+        if again {
+            if let Some(c) = carry.as_ref() {
+                let mut sh = c.script.shared.borrow_mut();
+                for id in barricades(game, &w) {
+                    revive(&mut w, id);
+                    if !roll_barricade(game, &w, id, &mut sh.rand) {
+                        gone_barricades.push(w.entities[id as usize].name.clone());
+                        w.remove(id);
+                    }
+                }
+            }
+        }
         self.zones = zones::load(game, &map_dir);
         // Банда зоны из сейва — её ребёнок-команда (`InfectionZone::AddChild`); номер для имени следующей — дальше.
         for z in &mut self.zones {
@@ -3083,6 +3101,11 @@ impl Drive {
             .iter()
             .map(|t| {
                 // Безымянная заготовка даёт детям имена `_Child<N>`, одинаковые у всех таких — их не ищем.
+                // Турели убранной баррикады заново не заводятся.
+                let lower = t.name.to_ascii_lowercase();
+                if gone_barricades.iter().any(|g| lower == g.to_ascii_lowercase() || lower.starts_with(&format!("{}_child", g.to_ascii_lowercase()))) {
+                    return None;
+                }
                 let named = !t.name.is_empty() && !t.name.starts_with("_Child");
                 let id = w.find(&t.name).filter(|_| named).or_else(|| {
                     let (class, kind) = w.class_of(&t.prototype);
@@ -3196,7 +3219,18 @@ impl Drive {
                 // узла — `Skin`, если он есть); посещённый мир не создаётся заново.
                 if !again {
                     let sh = &mut *sh;
+                    // Баррикады новой карты (`Barricade::LoadFromXML` в `SAVE_LEVEL`; из сейва — `SAVE_FULL`, без
+                    // броска) — в том же порядке объектов сцены, что и случайные скины машин.
+                    let from_save = crate::level::scene_is_saved(&map_dir);
+                    let bars: HashSet<i32> = if from_save { HashSet::new() } else { barricades(game, &sh.world).into_iter().collect() };
                     for id in 0..sh.world.entities.len() as i32 {
+                        if bars.contains(&id) {
+                            if !roll_barricade(game, &sh.world, id, &mut sh.rand) {
+                                gone_barricades.push(sh.world.entities[id as usize].name.clone());
+                                sh.world.remove(id);
+                            }
+                            continue;
+                        }
                         let had = sh.world.get(id).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))).map(|e| e.skin);
                         let Some(had) = had else { continue };
                         random_skin(game, &mut sh.world, &mut sh.rand, id, &[]);
@@ -3208,6 +3242,7 @@ impl Drive {
                     }
                 }
                 drop(sh);
+                self.remove_barricades(level, &gone_barricades);
                 self.towns = {
                     let mut sh = script.shared.borrow_mut();
                     let sh = &mut *sh;
@@ -3345,6 +3380,30 @@ impl Drive {
 
     /// Шаг скриптов: реестр узнаёт, где машины и кто погиб, триггеры срабатывают, просьбы
     /// скриптов исполняются.
+    /// Убранные баррикады (`Remove` при загрузке): их расстановки — из физики сразу, из рендера — в `sync`; турели
+    /// заготовки молчат.
+    fn remove_barricades(&mut self, level: &Level, names: &[String]) {
+        for name in names {
+            let child = format!("{}_child", name.to_ascii_lowercase());
+            let mine = |o: &str| {
+                let o = o.to_ascii_lowercase();
+                o == name.to_ascii_lowercase() || o.starts_with(&child)
+            };
+            for (i, p) in level.placements.iter().enumerate().filter(|(_, p)| !p.object.is_empty() && mine(&p.object)) {
+                let _ = p;
+                self.physics.remove_placement(i);
+                self.hidden_placements.push(i);
+            }
+            for (t, target) in level.targets.iter().enumerate().filter(|(_, t)| mine(&t.name)) {
+                let _ = target;
+                if let Some(h) = self.target_health.get_mut(t) {
+                    *h = 0.0;
+                }
+            }
+            println!("баррикада {name} убрана (Probability)");
+        }
+    }
+
     /// Скины машин: случайные по просьбе (`SetRandomSkin`, новые объекты), номер реестра — машине боя (при первой —
     /// через `CheckSkin`, `_InternalCreateVisualPart`), надетый — обратно в реестр (остов — номером остова).
     fn sync_skins(&mut self, game: &Game) {
@@ -4382,6 +4441,9 @@ impl Drive {
 
     /// Передать рендеру всё, что сдвинулось или сменило вид.
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        for p in std::mem::take(&mut self.hidden_placements) {
+            renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
+        }
         self.rebuild_player(game, renderer);
         self.spawn_scripted(game, level, renderer);
         for h in self.unplaced.drain(..) {
@@ -5634,6 +5696,31 @@ fn random_parts(game: &Game, sh: &mut Shared, vehicle: &str) -> (Vec<(String, St
     let models = crate::skins::proto_parts(game, vehicle, &refit);
     let skin = crate::skins::random(game, &sh.world.skins_to_load, &models, &mut sh.rand);
     (refit, skin)
+}
+
+/// Баррикады реестра (`Barricade`: заготовка с детьми-турелями), по номерам.
+fn barricades(game: &Game, world: &world::World) -> Vec<i32> {
+    world.entities.iter().filter(|e| !e.name.is_empty() && game.prototype_attr(&e.prototype, "Class") == Some("Barricade")).map(|e| e.id).collect()
+}
+
+/// `Barricade::LoadFromXML`: `rand() / 32767 > Probability` — баррикады нет. `true` — стоит.
+fn roll_barricade(game: &Game, world: &world::World, id: i32, rand: &mut combat::Rand) -> bool {
+    let e = &world.entities[id as usize];
+    let p = world.src.get(&id).and_then(|n| n.attr_f32("Probability")).or_else(|| game.prototype_f32(&e.prototype, "Probability")).unwrap_or(1.0);
+    rand.next() as f32 * 0.000_030_518_509 <= p
+}
+
+/// Объект и его дети снова живы и целы (баррикада, прочитанная из сцены заново).
+fn revive(world: &mut world::World, id: i32) {
+    let Some(e) = world.get_mut(id) else { return };
+    e.alive = true;
+    if let Some((_, max)) = e.health {
+        e.health = Some((max, max));
+    }
+    let children = e.children.clone();
+    for c in children {
+        revive(world, c);
+    }
 }
 
 /// `Vehicle::SetRandomSkin` машине реестра: части — из реестра, а у машин без частей в реестре — прототипа с

@@ -294,6 +294,11 @@ pub fn set_scene(map_dir: &std::path::Path, scene: Option<xml::Element>) {
     });
 }
 
+/// Сцена карты подменена сейвом (загрузка `SAVE_FULL`), а не своя (`SAVE_LEVEL`).
+pub fn scene_is_saved(map_dir: &std::path::Path) -> bool {
+    SCENES.with(|s| s.borrow().contains_key(&scene_key(map_dir)))
+}
+
 /// Сцена карты (`dynamicscene.xml` или подменённая сейвом): её читают уровень, реестр, города,
 /// странники и зоны.
 pub fn read_scene(file: &std::path::Path) -> Result<xml::Element> {

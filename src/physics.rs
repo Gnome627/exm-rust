@@ -464,6 +464,17 @@ impl Physics {
     }
 
     /// Убрать из мира ломаемый объект, уничтоженный выстрелом.
+    /// Убрать расстановку из мира целиком (объект сцены удалён — баррикада, не прошедшая `Probability`): её
+    /// твёрдые коллайдеры и ломаемое тело.
+    pub fn remove_placement(&mut self, placement: usize) {
+        let handles: Vec<ColliderHandle> = self.solid_colliders.iter().filter(|(_, &p)| p == placement).map(|(&h, _)| h).collect();
+        for h in handles {
+            self.solid_colliders.remove(&h);
+            self.colliders.remove(h, &mut self.islands, &mut self.bodies, true);
+        }
+        self.remove_breakable(placement);
+    }
+
     pub fn remove_breakable(&mut self, placement: usize) {
         let Some(b) = self.breakables.iter_mut().find(|b| b.placement == placement && !b.removed) else { return };
         b.removed = true;
