@@ -343,6 +343,14 @@ pub struct Renderer {
     dynamic: Vec<ModelGpu>,
     /// Модель и скин каждой подвижной и её радиус.
     dynamic_keys: Vec<(ModelKey, f32)>,
+    /// Матрица каждой подвижной в мире и эффекты на её точках (`ModelEffectList`); события эффектов — звуку.
+    dynamic_world: Vec<Mat4>,
+    dynamic_effects: Vec<crate::effects::ModelEffects>,
+    effects_lib: std::sync::Arc<crate::effects::Library>,
+    next_effect: u64,
+    pub effect_events: Vec<crate::effects::Event>,
+    /// Копить события эффектов (в окне их забирает звук; в прогоне со снимком некому).
+    pub collect_effects: bool,
     /// Загруженные модели для подвижных: геометрия и материалы общие у всех экземпляров.
     dynamic_cache: HashMap<ModelKey, (Vec<MeshGpu>, Vec<MaterialGpu>, f32, std::sync::Arc<gam::Model>)>,
     /// Освобождённые подвижные по модели и скину — их отдают снова, а не заводят новые.
@@ -1160,6 +1168,12 @@ impl Renderer {
             static_keys,
             dynamic: Vec::new(),
             dynamic_keys: Vec::new(),
+            dynamic_world: Vec::new(),
+            dynamic_effects: Vec::new(),
+            effects_lib: std::sync::Arc::new(crate::effects::Library::load(game)),
+            next_effect: 1,
+            effect_events: Vec::new(),
+            collect_effects: false,
             dynamic_cache: HashMap::new(),
             dynamic_free: HashMap::new(),
             material_layout,
@@ -1298,6 +1312,8 @@ impl Renderer {
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
         self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks, anim });
         self.dynamic_keys.push((key, radius));
+        self.dynamic_world.push(Mat4::IDENTITY);
+        self.dynamic_effects.push(Default::default());
         Some(self.dynamic.len() - 1)
     }
 
@@ -1491,11 +1507,31 @@ impl Renderer {
             let death = matches!(action, crate::anim::DEATH1 | crate::anim::DEATH2);
             self.set_dynamic_skin(game, handle, if death { SKIN_WRECK } else { skin as usize });
         }
+        if let Some(a) = self.dynamic.get(handle).and_then(|m| m.anim.as_ref()) {
+            if !restart && !a.info.stuck() && a.info.current().is_some_and(|c| a.clips.remap.get(action) == Some(&(c as i32))) {
+                return;
+            }
+        }
+        // `PROP_SRV_NODE_ACTION` (8708): эффекты точек действия, потом анимация (8709).
+        self.adjust_effects(handle, &model, action);
         let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
-        if !restart && !a.info.stuck() && a.info.current().is_some_and(|c| a.clips.remap.get(action) == Some(&(c as i32))) {
+        a.info.set_action(&a.model, &a.clips, action);
+    }
+
+    /// `ModelEffectList::adjustModelEffects` подвижной: эффекты рождаются на точках модели (`GetBoneMatrix(lp)`).
+    fn adjust_effects(&mut self, handle: usize, model: &str, action: usize) {
+        let new = self.effects_lib.action_effects(model, action);
+        let Some(effects) = self.dynamic_effects.get_mut(handle) else { return };
+        if new.is_empty() && effects.current.is_empty() {
             return;
         }
-        a.info.set_action(&a.model, &a.clips, action);
+        let world = self.dynamic_world[handle];
+        let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
+        let at = |lp: &str| world.transform_point3(gam.as_ref().and_then(|g| g.load_point(lp)).map_or(Vec3::ZERO, |m| m.w_axis.truncate()));
+        effects.adjust(new, &mut self.next_effect, at, &mut self.effect_events);
+        if !self.collect_effects {
+            self.effect_events.clear();
+        }
     }
 
     /// Скин подвижной (`PhysicBody::SetSkin` → `PROP_DM_SKIN`): материалы другого скина той же модели, анимация
@@ -1642,6 +1678,10 @@ impl Renderer {
     /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
     pub fn release_dynamic(&mut self, handle: usize) {
         let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
+        self.dynamic_effects[handle].clear(&mut self.effect_events);
+        if !self.collect_effects {
+            self.effect_events.clear();
+        }
         self.dynamic[handle].instance_count = 0;
         self.dynamic_free.entry(key.clone()).or_default().push(handle);
     }
@@ -1664,6 +1704,17 @@ impl Renderer {
     }
 
     pub fn set_dynamic(&mut self, handle: usize, transform: Mat4) {
+        // Эффекты на точках едут с моделью.
+        if self.dynamic_world.get(handle).is_some_and(|w| *w != transform) {
+            self.dynamic_world[handle] = transform;
+            if self.collect_effects && !self.dynamic_effects[handle].current.is_empty() {
+                let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
+                for (e, key) in &self.dynamic_effects[handle].current {
+                    let at = transform.transform_point3(gam.as_ref().and_then(|g| g.load_point(&e.lp)).map_or(Vec3::ZERO, |m| m.w_axis.truncate()));
+                    self.effect_events.push(crate::effects::Event::Move { key: *key, at });
+                }
+            }
+        }
         let (Some(model), Some((_, radius))) = (self.dynamic.get_mut(handle), self.dynamic_keys.get(handle)) else { return };
         let scale = transform.x_axis.truncate().length().max(transform.y_axis.truncate().length()).max(transform.z_axis.truncate().length());
         if scale < 1e-6 {
@@ -1679,7 +1730,9 @@ impl Renderer {
     /// Рендер другой карты на том же устройстве, той же цели и размере (переезд, `/nextmap`): ресурсы
     /// прежней карты уходят вместе с прежним рендером.
     pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
-        Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)
+        let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)?;
+        r.collect_effects = self.collect_effects;
+        Ok(r)
     }
 
     /// Кадр с камеры без интерфейса, уменьшенный до `w`×`h` (`AddTextureFromBackBuffer` для снимка сейва):

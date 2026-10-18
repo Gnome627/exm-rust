@@ -91,13 +91,24 @@ pub struct Impact {
     /// Точка и нормаль касания (`DamageInfo::hitPos`, `hitDir` удара).
     pub point: glam::Vec3,
     pub normal: glam::Vec3,
+    /// Неподвижная преграда — что это (для эффекта удара), и ломаемый объект — его расстановка.
+    pub surface: Surface,
+    pub breakable: Option<usize>,
+}
+
+/// Неподвижная преграда: рельеф, дорога, постройка.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Land,
+    Road,
+    Statics,
 }
 
 /// Во что попала пуля.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
     /// Рельеф, дорога, обстановка без владельца.
-    World,
+    World(Surface),
     /// Твёрдая расстановка уровня (например, часть турели): её номер.
     Placement(usize),
     /// Ломаемый объект: номер расстановки и разрушаем ли он.
@@ -155,6 +166,9 @@ pub struct Physics {
     /// Грунт под колесом: трение и сопротивление качению по ячейкам карты тайлов
     /// (`data/tiles/TilesProps.xml`).
     soil: Vec<(f32, f32)>,
+    /// Брызги грунта клеток почвы: номер в `splash_names`.
+    soil_splash: Vec<u16>,
+    splash_names: Vec<String>,
     soil_side: usize,
     soil_cell: f32,
 }
@@ -181,6 +195,9 @@ pub struct Car {
     /// Передача, обороты, ручной тормоз, сколько колёс касается земли.
     pub gear: usize,
     pub rpm: f32,
+    /// Обороты за 10 последних шагов и их среднее (`m_recentEngineRpms`, `m_averageEngineRpm`): по нему звук мотора.
+    recent_rpm: std::collections::VecDeque<f32>,
+    pub avg_rpm: f32,
     handbrake: bool,
     on_ground: usize,
     /// Топливо в баке; кончилось — машина игрока ползёт.
@@ -255,6 +272,8 @@ impl Physics {
             terrain: Some(terrain_collider),
             roads: HashSet::new(),
             soil: Vec::new(),
+            soil_splash: Vec::new(),
+            splash_names: Vec::new(),
             soil_side: 0,
             soil_cell: 1.0,
         }
@@ -265,9 +284,11 @@ impl Physics {
     fn load_soil(&mut self, game: &Game, level: &Level) {
         let Ok(doc) = crate::formats::xml::load(&game.root.join("data/tiles/TilesProps.xml")) else { return };
         let mut types: HashMap<String, (f32, f32)> = HashMap::new();
+        let mut splashes: HashMap<String, String> = HashMap::new();
         for t in doc.children_named("types").flat_map(|ts| ts.children_named("type")) {
             if let Some(name) = t.attr("name") {
                 types.insert(name.to_string(), (t.attr_f32("friction").unwrap_or(1.0), t.attr_f32("resistance").unwrap_or(0.0)));
+                splashes.insert(name.to_string(), t.attr("splash").unwrap_or("").trim().to_string());
             }
         }
         let tiles = doc.child("tiles");
@@ -283,6 +304,26 @@ impl Physics {
                 (el.and_then(|e| e.attr_f32("friction")).unwrap_or(base.0), el.and_then(|e| e.attr_f32("resistance")).unwrap_or(base.1))
             })
             .collect();
+        // Брызги тайла: свой `splash`, иначе типа тайла.
+        let splash: Vec<String> = level
+            .tiles
+            .palette
+            .iter()
+            .map(|path| {
+                let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let name = file.split('.').next().unwrap_or(file);
+                let el = tiles.and_then(|ts| ts.children.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+                el.and_then(|e| e.attr("splash").map(|v| v.trim().to_string()))
+                    .or_else(|| el.and_then(|e| e.attr("type")).and_then(|t| splashes.get(t).cloned()))
+                    .unwrap_or_else(|| splashes.get("GRASS_GENERAL").cloned().unwrap_or_default())
+            })
+            .collect();
+        let mut names: Vec<String> = splash.clone();
+        names.sort();
+        names.dedup();
+        let index: Vec<u16> = splash.iter().map(|s| names.iter().position(|n| n == s).unwrap_or(0) as u16).collect();
+        self.soil_splash = level.tiles.cells.iter().map(|&c| index.get(c as usize).copied().unwrap_or(0)).collect();
+        self.splash_names = names;
         self.soil = level.tiles.cells.iter().map(|&c| props.get(c as usize).copied().unwrap_or((1.0, 0.3))).collect();
         self.soil_side = level.tiles.side;
         self.soil_cell = level.terrain.world_size() / level.tiles.side.max(1) as f32;
@@ -429,6 +470,28 @@ impl Physics {
         self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter).map(|(_, toi)| toi)
     }
 
+    /// Что за неподвижная преграда (`GeomObjectLandscape`, `GeomObjectRoad`, `GeomObjectStatics`).
+    fn surface(&self, collider: ColliderHandle) -> Surface {
+        if self.terrain == Some(collider) {
+            Surface::Land
+        } else if self.roads.contains(&collider) {
+            Surface::Road
+        } else {
+            Surface::Statics
+        }
+    }
+
+    /// Брызги грунта клетки (`SoilProps::m_splashTypeName`: `splash` типа тайла в `TilesProps.xml`).
+    pub fn splash_at(&self, x: f32, z: f32) -> &str {
+        if self.soil_side == 0 {
+            return "GRASS";
+        }
+        let side = self.soil_side as i32;
+        let cx = ((x / self.soil_cell) as i32).clamp(0, side - 1) as usize;
+        let cz = ((z / self.soil_cell) as i32).clamp(0, side - 1) as usize;
+        self.soil_splash.get(cz * self.soil_side + cx).and_then(|&i| self.splash_names.get(i as usize)).map_or("GRASS", String::as_str)
+    }
+
     /// Путь пули: расстояние до первой преграды и что это. Ломаемые объекты и машины пулю
     /// останавливают; машина стрелка (`shooter`) и его собственные расстановки (`own` — части
     /// стреляющей турели) — нет.
@@ -448,7 +511,7 @@ impl Physics {
         } else if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) {
             Hit::Car(collider)
         } else {
-            Hit::World
+            Hit::World(self.surface(collider))
         };
         Some((distance, hit))
     }
@@ -459,7 +522,7 @@ impl Physics {
         let pass = |handle: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| except.contains(&b)) && !self.solid_colliders.get(&handle).is_some_and(|p| own.contains(p));
         let filter = QueryFilter::default().predicate(&pass);
         let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter)?;
-        let hit = if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) { Hit::Car(collider) } else { Hit::World };
+        let hit = if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) { Hit::Car(collider) } else { Hit::World(self.surface(collider)) };
         Some((distance, hit))
     }
 
@@ -737,6 +800,8 @@ impl Physics {
             wheel_props: spec.wheels.iter().map(|w| (w.radius, w.mass, true)).collect(),
             gear: 0,
             rpm: 0.0,
+            recent_rpm: std::collections::VecDeque::new(),
+            avg_rpm: 0.0,
             handbrake: false,
             on_ground: 0,
             fuel: spec.engine.max_fuel,
@@ -802,6 +867,8 @@ impl Physics {
                     let closing = point_velocity(Some(c.body), &point) - point_velocity(other_body, &point);
                     let speed = closing.dot(&manifold.data.normal).abs();
                     let other_is_car = other_body.is_some_and(|b| before.contains_key(&b));
+                    let breakable = self.breakable_colliders.get(&other).map(|&i| self.breakables[i].placement);
+                    let surface = self.surface(other);
                     let obstacle = if other_is_car {
                         Obstacle::Car(other)
                     } else if let Some(&index) = self.breakable_colliders.get(&other) {
@@ -813,10 +880,10 @@ impl Physics {
                         Obstacle::Fixed
                     };
                     let (p, n) = (glam::Vec3::new(point.x, point.y, point.z), glam::Vec3::new(manifold.data.normal.x, manifold.data.normal.y, manifold.data.normal.z));
-                    self.impacts.push(Impact { collider: own, obstacle, speed, point: p, normal: n });
+                    self.impacts.push(Impact { collider: own, obstacle, speed, point: p, normal: n, surface, breakable });
                     // Вторая машина получает свой удар от того же касания.
                     if other_is_car {
-                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed, point: p, normal: -n });
+                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed, point: p, normal: -n, surface: Surface::Statics, breakable: None });
                     }
                 }
             }
@@ -891,6 +958,11 @@ impl Physics {
         // Средние обороты колёс и двигателя (`_CalcRpms`): колесо катится без проскальзывания.
         let wheel_spin = along / etalon;
         car.rpm = GEAR_RATIOS[car.gear] * e.diff_ratio * 108.0 * wheel_spin / std::f32::consts::TAU;
+        if car.recent_rpm.len() >= 10 {
+            car.recent_rpm.pop_front();
+        }
+        car.recent_rpm.push_back(car.rpm);
+        car.avg_rpm = if car.recent_rpm.len() == 10 { car.recent_rpm.iter().sum::<f32>() * 0.1 } else { 0.0 };
         let rough_sign = |x: f32| if x > 0.000_001 { 1.0 } else if x < -0.000_001 { -1.0 } else { 0.0 };
 
         // Педали (`view32.cpp`): газ и тормоз — `SetThrottle(±1, autoBrake)`, отпущены —

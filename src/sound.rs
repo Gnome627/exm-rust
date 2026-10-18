@@ -390,6 +390,16 @@ impl Sound {
         self.with(ch, |v| v.volume = volume.clamp(0.0, 1.0));
     }
 
+    /// `SetChannelLoopMode`.
+    pub fn set_looped(&self, ch: u64, looped: bool) {
+        self.with(ch, |v| v.looped = looped);
+    }
+
+    /// Частей у звука `sounds.xml` (у `DOUBLE` — 2, у `TRIPLE` — 3).
+    pub fn parts(&self, id: &str) -> usize {
+        self.items.get(&id.to_ascii_lowercase()).map_or(0, |i| i.files.len())
+    }
+
     pub fn stop(&self, ch: u64) {
         if let Some(m) = &self.mixer {
             m.lock().unwrap().voices.retain(|v| v.id != ch);

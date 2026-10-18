@@ -40,6 +40,8 @@ pub struct Blast {
     pub radius: f32,
     pub force: f32,
     pub damage: f32,
+    /// Номер прототипа волны (`Effect` — её эффект).
+    pub proto: Option<usize>,
 }
 
 impl Blast {
@@ -264,6 +266,7 @@ impl Game {
             radius: self.prototype_f32(prototype, "Radius").filter(|r| *r > 0.0)?,
             force: self.prototype_f32(prototype, "WaveForceIntensity").unwrap_or(0.0),
             damage: self.prototype_f32(prototype, "WaveDamageIntensity").unwrap_or(0.0),
+            proto: self.prototype_id(prototype),
         })
     }
 

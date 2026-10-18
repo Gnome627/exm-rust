@@ -427,6 +427,10 @@ pub struct Unit {
     since_death: f32,
     since_blow: f32,
     blown: usize,
+    /// Звук мотора — заготовка `EngineHighSound` кабины (`m_engineHighSoundNode` на шасси).
+    engine_sound: Option<String>,
+    /// Когда был последний эффект удара (`m_timeFromLastCollisionEffect`), секунды прогона.
+    last_fx: f64,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
     /// Водитель ИИ: разворот, застревание; радиусы препятствия и обзора (`IntersectionRadius`, `LookRadius`).
@@ -561,6 +565,8 @@ impl Unit {
             since_death: 0.0,
             since_blow: 0.0,
             blown: 0,
+            last_fx: -1.0,
+            engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
             prototype: spec.prototype.clone(),
             pilot: Pilot::default(),
@@ -1463,6 +1469,9 @@ pub struct Drive {
     fight_prev: u8,
     no_battle: f32,
     pub fight_events: Vec<u8>,
+    /// Разовые эффекты в мире (`CreateEffectNode`) для звука окна; копятся, только когда их забирают.
+    pub effects: Vec<(String, Vec3)>,
+    pub collect_effects: bool,
     fight_sent: u8,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
@@ -1650,6 +1659,8 @@ impl Drive {
             fight_prev: FIGHT_NONE,
             no_battle: 0.0,
             fight_events: Vec::new(),
+            effects: Vec::new(),
+            collect_effects: false,
             fight_sent: FIGHT_NONE,
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
@@ -1907,8 +1918,19 @@ impl Drive {
                     sh.team_state(team).need_adjust = true;
                 }
             }
-            // Вариант эффекта взрыва — `3 * rand() / 0x8000` до ящика.
-            sh.rand.next();
+            // Вариант эффекта взрыва — `3 * rand() / 0x8000` до ящика: `DestroyEffect<вид урона>`, с вариантом 1 или 2
+            // — с цифрой (по умолчанию `ET_PS_VEH_EXP`).
+            let variant = 3 * sh.rand.next() / 0x8000;
+            drop(sh);
+            if let Some(u) = self.unit(victim) {
+                let key = ["DestroyEffectPiercing", "DestroyEffectBlast", "DestroyEffectEnergy", "DestroyEffectWater"][u.last_damage.min(WATER)];
+                let mut name = game.prototype_attr(&u.prototype, key).unwrap_or("ET_PS_VEH_EXP").trim().to_string();
+                if variant > 0 {
+                    name += &variant.to_string();
+                }
+                let at = self.physics.car_transform(&u.car).w_axis.truncate();
+                self.effect(&name, at);
+            }
         }
         self.drop_chest(game, victim);
         let mut seed = self.seed;
@@ -2354,6 +2376,31 @@ impl Drive {
 
     /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
     /// что держала машина, иначе — клавиши.
+    /// Моторы живых видимых машин для звука: номер машины, заготовка, место шасси, множитель частоты
+    /// (`Vehicle::Update`: 0,5 до 500 об/мин, дальше +0,0002 на оборот — по средним оборотам за 10 шагов). Машина игрока
+    /// в городе стоит невидимой (`SetInvisible` гасит мотор).
+    pub fn engine_sounds(&self) -> Vec<(u64, String, Vec3, f32)> {
+        let mut out = Vec::new();
+        for (i, u) in std::iter::once(&self.player).chain(&self.others).enumerate() {
+            let Some(name) = u.engine_sound.as_ref() else { continue };
+            if u.dead || u.gone || (i == 0 && self.in_town.is_some()) {
+                continue;
+            }
+            let rpm = u.car.avg_rpm.abs();
+            let pitch = if rpm <= 500.0 { 0.5 } else { (rpm - 500.0) * 0.0002 + 0.5 };
+            let at = self.physics.car_transform(&u.car).w_axis.truncate();
+            out.push((i as u64, name.clone(), at, pitch));
+        }
+        out
+    }
+
+    /// `PhysicBody::CreateEffectNode`: разовый эффект в мире (для звука; без окна не копится).
+    fn effect(&mut self, name: &str, at: Vec3) {
+        if self.collect_effects {
+            self.effects.push((name.to_string(), at));
+        }
+    }
+
     /// `Vehicle::_UpdateAlarmStatus`, пока игрок ведёт машину сам: враждебная машина или турель в шаре обзора —
     /// `GE_NOTICE_ENEMY` (тревога для музыки).
     fn notice_enemies(&mut self) {
@@ -2508,6 +2555,10 @@ impl Drive {
         if *health > 0.0 {
             *health -= raw;
             if *health <= 0.0 {
+                // `StaticAutoGun::_OnDeath`: `ET_PS_AUTOGUN_EXP`.
+                if let Some(at) = self.turrets.iter().find(|t| t.target == target).map(|t| t.world.w_axis.truncate()) {
+                    self.effect("ET_PS_AUTOGUN_EXP", at);
+                }
                 self.kills.push(Kill::Turret(target));
                 self.deaths.push(Who::Turret(target));
             }
@@ -2517,13 +2568,14 @@ impl Drive {
     /// Снаряд во что-то попал (`ProcessShellAndBody`): волна орудия и волна снаряда в точке
     /// попадания, прямой урон — чужим (другой группировки) машинам и турелям.
     fn shell_hit(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, dir: Vec3, hit: physics::Hit) {
+        self.shell_effect(game, level, shot.gun, at, &hit);
         for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
             self.waves.push(Wave { at, blast, attacker: Some(shot.who), gun: Some(shot.gun) });
         }
         if shot.who == Who::Player {
             self.hits += 1;
             self.hit_kinds[match hit {
-                physics::Hit::World => 0,
+                physics::Hit::World(_) => 0,
                 physics::Hit::Placement(_) => 1,
                 physics::Hit::Breakable(_) => 2,
                 physics::Hit::Car(_) => 3,
@@ -2569,8 +2621,34 @@ impl Drive {
                 // Снаряд: точка попадания и направление полёта (`DamageInfo::hitPos`, `hitDir`).
                 self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false, Some((at, dir, -dir)));
             }
-            physics::Hit::World => {}
+            physics::Hit::World(_) => {}
         }
+    }
+
+    /// Тип взрыва орудия (`ExplosionType`, `DynamicScene::GetExplosionType`).
+    fn explosion_type(&self, game: &Game, gun: usize) -> String {
+        self.gun_names.get(gun).and_then(|g| game.prototype_attr(g, "ExplosionType")).unwrap_or("").trim().to_string()
+    }
+
+    /// Эффект попадания снаряда (`ProcessShellAndBody`): рельеф — `ET_PS_<взрыв><брызги грунта>EXPLOSION`, дорога —
+    /// `…ROADEXPLOSION`, постройка — `…STATICSEXPLOSION`, машина и прочие тела — `…VEHICLEEXPLOSION`, ломаемый объект —
+    /// `ET_PS_<взрыв><EffectType>HIT` (`GetBoShellEffectName`).
+    fn shell_effect(&mut self, game: &Game, level: &Level, gun: usize, at: Vec3, hit: &physics::Hit) {
+        if !self.collect_effects {
+            return;
+        }
+        let e = self.explosion_type(game, gun);
+        let name = match hit {
+            physics::Hit::World(physics::Surface::Land) => format!("ET_PS_{e}{}EXPLOSION", self.physics.splash_at(at.x, at.z)),
+            physics::Hit::World(physics::Surface::Road) => format!("ET_PS_{e}ROADEXPLOSION"),
+            physics::Hit::World(physics::Surface::Statics) | physics::Hit::Placement(_) => format!("ET_PS_{e}STATICSEXPLOSION"),
+            physics::Hit::Car(_) => format!("ET_PS_{e}VEHICLEEXPLOSION"),
+            physics::Hit::Breakable(index) => {
+                let t = game.prototype_attr(&level.placements[*index].prototype, "EffectType").unwrap_or("").trim();
+                format!("ET_PS_{e}{t}HIT")
+            }
+        };
+        self.effect(&name, at);
     }
 
     /// Взрывная волна (`BlastWave::CollideBlastWaveAndPhysicObj`): каждой задетой части машины —
@@ -2579,6 +2657,10 @@ impl Drive {
     fn blast(&mut self, game: &Game, level: &Level, wave: Wave) {
         self.wave_count += 1;
         let Wave { at, blast, attacker, gun } = wave;
+        // `BlastWave::Update`: эффект волны (`Effect`) на первом шаге.
+        if let Some(effect) = blast.proto.and_then(|p| game.prototype_order().get(p)).and_then(|p| game.prototype_attr(p, "Effect")).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
+            self.effect(&effect, at);
+        }
         for hit in self.physics.sphere_hits(at, blast.radius) {
             match hit {
                 physics::Hit::Car(collider) => {
@@ -2612,7 +2694,7 @@ impl Drive {
                     let dist = level.placements[index].pos.distance(at);
                     self.hurt_turret(level, target, blast.damage_at(dist) / parts, attacker, true);
                 }
-                physics::Hit::World => {}
+                physics::Hit::World(_) => {}
             }
         }
     }
@@ -2928,9 +3010,11 @@ impl Drive {
                 }
             }
             p.pos = next;
-            // В воде снаряд гаснет (`CollideShellAndWater`).
+            // В воде снаряд гаснет (`CollideShellAndWater`): всплеск `ET_PS_<взрыв>WATERSPLASH`.
             let water = level.water.level_at(p.pos.x, p.pos.z);
             if water > 0.0 && p.pos.y < water {
+                let name = format!("ET_PS_{}WATERSPLASH", self.explosion_type(game, p.shot.gun));
+                self.effect(&name, Vec3::new(p.pos.x, water, p.pos.z));
                 self.retire(p);
                 return false;
             }
@@ -4478,6 +4562,7 @@ impl Drive {
         // В оригинале коэффициент растёт на коротких кадрах: удар приходится на один кадр.
         let coeff = game.config_f32("ai_min_frame_time", 0.05) / physics::STEP * game.config_f32("ai_clash_coeff", 0.01);
         for impact in std::mem::take(&mut self.physics.impacts) {
+            self.crash_effect(game, level, &impact);
             let over = (impact.speed - floor).max(0.0);
             let Some((victim, part)) = self.owner_of(impact.collider).filter(|_| over > 0.0) else { continue };
             let Some(mass) = self.unit(victim).map(|u| self.physics.car_mass(&u.car)) else { continue };
@@ -4496,6 +4581,49 @@ impl Drive {
                 self.crash_damage += lost;
             }
         }
+    }
+
+    /// Эффект удара машины (`vehiclecolliders.cpp`): о машину и свободное тело — `ET_PS_VEHICLESPARKLE` (до 10 м/с —
+    /// `_SLOW`, до 1 м/с — ничего), о постройку — `ET_PS_STATICSSPARKLE`, о дорогу — `ET_PS_ROADSPARKLE`, о рельеф быстрее
+    /// 10 м/с — `ET_PS_<брызги грунта>SPARKLE`, об устоявший ломаемый объект быстрее 1 м/с — `ET_PS_<EffectType>VEHICLEHIT`.
+    /// У каждой машины эффект удара не чаще раза в 0,1 с (`CanCreateCollisionEffect`).
+    fn crash_effect(&mut self, game: &Game, level: &Level, impact: &physics::Impact) {
+        if !self.collect_effects {
+            return;
+        }
+        let Some((victim, _)) = self.owner_of(impact.collider) else { return };
+        let can = |d: &Drive, w: Who| d.unit(w).is_some_and(|u| d.clock - u.last_fx > 0.1);
+        if !can(self, victim) {
+            return;
+        }
+        let (speed, at) = (impact.speed, impact.point);
+        let pick = |fast: &str| if speed > 10.0 { fast.to_string() } else { format!("{fast}_SLOW") };
+        let name = match impact.obstacle {
+            physics::Obstacle::Car(c) => {
+                let other = self.owner_of(c).map(|o| o.0);
+                if speed <= 1.0 || other.is_some_and(|o| !can(self, o)) {
+                    return;
+                }
+                pick("ET_PS_VEHICLESPARKLE")
+            }
+            physics::Obstacle::Loose(..) if speed > 1.0 => pick("ET_PS_VEHICLESPARKLE"),
+            physics::Obstacle::Fixed => match (impact.breakable, impact.surface) {
+                (Some(p), _) if speed > 1.0 => {
+                    let t = game.prototype_attr(&level.placements[p].prototype, "EffectType").unwrap_or("").trim();
+                    format!("ET_PS_{t}VEHICLEHIT")
+                }
+                (None, physics::Surface::Land) if speed > 10.0 => format!("ET_PS_{}SPARKLE", self.physics.splash_at(at.x, at.z)),
+                (None, physics::Surface::Road) if speed > 1.0 => pick("ET_PS_ROADSPARKLE"),
+                (None, physics::Surface::Statics) if speed > 1.0 => pick("ET_PS_STATICSSPARKLE"),
+                _ => return,
+            },
+            _ => return,
+        };
+        let clock = self.clock;
+        if let Some(u) = self.unit_mut(victim) {
+            u.last_fx = clock;
+        }
+        self.effect(&name, at);
     }
 
     /// Вода (`CollideVehicleAndWater`, `_TakeWaterIntoAccount`): тормозит машину, а ушедшую под

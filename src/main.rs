@@ -46,6 +46,7 @@ mod skins;
 mod sound;
 mod music;
 mod audio;
+mod effects;
 mod breakage;
 mod gadgets;
 mod weapongroups;
@@ -1112,6 +1113,12 @@ impl App {
             audio.script_music(requests);
             let music = drive.in_town.and_then(|t| self.game.prototype_attr(&drive.towns[t].prototype, "MusicName")).map(|m| m.trim().to_string());
             audio.town(drive.in_town, music);
+            // Звуки мира: эффекты точек моделей (выстрелы), разовые эффекты боя (попадания, взрывы, удары), моторы.
+            drive.collect_effects = true;
+            state.renderer.collect_effects = true;
+            audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
+            audio.once(std::mem::take(&mut drive.effects));
+            audio.engines(drive.engine_sounds());
         }
         let cam = &state.camera;
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);

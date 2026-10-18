@@ -1,6 +1,7 @@
 //! Звук окна игры: звуковая система (`sound.rs`), музыка (`music.rs`) и просьбы к ним от интерфейса, скриптов, боя и
 //! города. Живёт только в окне: в прогоне со снимком и в тестах звука нет.
 
+use crate::effects::{Event, Library};
 use crate::game::Game;
 use crate::music::{Hacked, Music};
 use crate::settings::Settings;
@@ -30,7 +31,34 @@ pub struct Audio {
     inactive: bool,
     /// Играет музыка титров.
     credits: bool,
+    /// Заготовки эффектов и живые узлы звука эффектов: события рендера, разовые эффекты боя, моторы машин.
+    effects: Library,
+    nodes: HashMap<u64, FxNode>,
+    next_once: u64,
+    /// `rand()` для вариантов `multi`-эффектов: свой, чтобы звук окна не менял случайности игры.
+    seed: u32,
 }
+
+/// Источник звука узла эффекта (`SgSoundSourceNode`): звук, петля, играющая часть, канал.
+struct Src {
+    id: String,
+    looped: bool,
+    part: usize,
+    ch: Option<u64>,
+}
+
+/// Узел эффекта со звуком: место, множитель частоты (`PROP_SND_PLAYBACK_COEFF`), уходит ли (`CanBeFree`).
+struct FxNode {
+    effect: String,
+    srcs: Vec<Src>,
+    at: Vec3,
+    freq: f32,
+    freeing: bool,
+}
+
+/// Номера узлов: эффекты рендера — свои (с 1), разовые эффекты боя и моторы — отсюда вверх.
+const ONCE_KEYS: u64 = 1 << 60;
+const ENGINE_KEYS: u64 = 1 << 61;
 
 impl Audio {
     pub fn new(game: &Game, settings: &Settings) -> Audio {
@@ -43,7 +71,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1 };
         a.apply_volumes(game, settings);
         a
     }
@@ -89,6 +117,10 @@ impl Audio {
     pub fn level_started(&mut self, blocks: Vec<String>) {
         self.blocks = blocks;
         self.town = None;
+        // Узлы прежней карты уходят с ней.
+        for key in self.nodes.keys().copied().collect::<Vec<_>>() {
+            self.stop_node(key, true);
+        }
         self.music.force_hacked(Hacked::Game);
         self.music.reset(&self.blocks);
     }
@@ -160,6 +192,144 @@ impl Audio {
         }
     }
 
+    /// `Sound3DServer::RenderItem`: часть звука в месте узла, петля — узла.
+    fn play_src(sound: &mut Sound, src: &mut Src, at: Vec3, freq: f32) {
+        if let Some(ch) = src.ch.take() {
+            sound.stop(ch);
+        }
+        src.ch = sound.play(&src.id, src.part, Some(at), src.looped);
+        if let (Some(ch), true) = (src.ch, freq != 1.0) {
+            sound.set_frequency(ch, freq);
+        }
+    }
+
+    fn start_node(&mut self, key: u64, effect: &str, at: Vec3, freq: f32) -> bool {
+        self.seed = self.seed.wrapping_mul(214013).wrapping_add(2531011);
+        let r = (self.seed >> 16) & 0x7fff;
+        let Some(p) = self.effects.prefab(effect) else { return false };
+        let sounds = p.sounds(r);
+        if sounds.is_empty() {
+            return false;
+        }
+        let mut node = FxNode { effect: effect.to_string(), srcs: sounds.iter().map(|s| Src { id: s.id.clone(), looped: s.looped, part: 0, ch: None }).collect(), at, freq, freeing: false };
+        for s in &mut node.srcs {
+            Self::play_src(&mut self.sound, s, at, freq);
+        }
+        self.nodes.insert(key, node);
+        true
+    }
+
+    /// `DeleteEffectNode`: сразу — каналы стихают; иначе `SgSoundSourceNode::CanBeFree` — тройной звук переходит на
+    /// последнюю часть, двойной — на вторую, прочие доигрывают без петли.
+    fn stop_node(&mut self, key: u64, immediate: bool) {
+        if immediate {
+            if let Some(n) = self.nodes.remove(&key) {
+                for ch in n.srcs.iter().filter_map(|s| s.ch) {
+                    self.sound.stop(ch);
+                }
+            }
+            return;
+        }
+        let Some(n) = self.nodes.get_mut(&key) else { return };
+        n.freeing = true;
+        let (at, freq) = (n.at, n.freq);
+        for s in &mut n.srcs {
+            let parts = self.sound.parts(&s.id);
+            if (parts == 3 && s.part < 2) || (parts == 2 && s.part < 1) {
+                s.part = parts - 1;
+                s.looped = false;
+                Self::play_src(&mut self.sound, s, at, freq);
+            } else {
+                s.looped = false;
+                if let Some(ch) = s.ch {
+                    self.sound.set_looped(ch, false);
+                }
+            }
+        }
+    }
+
+    /// События эффектов рендера (эффекты точек действий моделей: выстрелы орудий).
+    pub fn effect_events(&mut self, events: Vec<Event>) {
+        for e in events {
+            match e {
+                Event::Start { key, effect, at } => {
+                    self.start_node(key, &effect, at, 1.0);
+                }
+                Event::Move { key, at } => {
+                    if let Some(n) = self.nodes.get_mut(&key) {
+                        n.at = at;
+                        for ch in n.srcs.iter().filter(|s| s.looped).filter_map(|s| s.ch) {
+                            self.sound.set_position(ch, at);
+                        }
+                    }
+                }
+                Event::Restart { key } => {
+                    if let Some(n) = self.nodes.get_mut(&key) {
+                        let (at, freq) = (n.at, n.freq);
+                        for s in &mut n.srcs {
+                            Self::play_src(&mut self.sound, s, at, freq);
+                        }
+                    }
+                }
+                Event::Stop { key, immediate } => self.stop_node(key, immediate),
+            }
+        }
+    }
+
+    /// Разовые эффекты боя (`PhysicBody::CreateEffectNode`: взрывы, искры, всплески): звучат и уходят сами.
+    pub fn once(&mut self, effects: impl IntoIterator<Item = (String, Vec3)>) {
+        for (effect, at) in effects {
+            let key = self.next_once;
+            self.next_once += 1;
+            if self.start_node(key, &effect, at, 1.0) {
+                self.stop_node(key, false);
+            }
+        }
+    }
+
+    /// Моторы машин (`m_engineHighSoundNode` на шасси): номер машины, заготовка, место, множитель частоты по оборотам.
+    /// Машины, которых нет в списке (погибли, пропали), умолкают.
+    pub fn engines(&mut self, list: Vec<(u64, String, Vec3, f32)>) {
+        let alive: std::collections::HashSet<u64> = list.iter().map(|e| ENGINE_KEYS + e.0).collect();
+        let gone: Vec<u64> = self.nodes.keys().copied().filter(|&k| k >= ENGINE_KEYS && !alive.contains(&k)).collect();
+        for k in gone {
+            self.stop_node(k, true);
+        }
+        for (id, effect, at, freq) in list {
+            let key = ENGINE_KEYS + id;
+            // Другая кабина — другой мотор.
+            if self.nodes.get(&key).is_some_and(|n| n.effect != effect) {
+                self.stop_node(key, true);
+            }
+            match self.nodes.get_mut(&key) {
+                Some(n) => {
+                    n.at = at;
+                    n.freq = freq;
+                    for s in &mut n.srcs {
+                        match s.ch.filter(|&c| self.sound.is_playing(c)) {
+                            Some(ch) => {
+                                self.sound.set_position(ch, at);
+                                self.sound.set_frequency(ch, freq);
+                            }
+                            // Петля без канала (отнят) — заново (`RenderItem`).
+                            None if s.looped => Self::play_src(&mut self.sound, s, at, freq),
+                            None => {}
+                        }
+                    }
+                }
+                None => {
+                    self.start_node(key, &effect, at, freq);
+                }
+            }
+        }
+    }
+
+    /// Ушедшие узлы, чьи каналы доиграли, забываются.
+    fn free_nodes(&mut self) {
+        let sound = &self.sound;
+        self.nodes.retain(|_, n| !n.freeing || n.srcs.iter().any(|s| s.ch.is_some_and(|c| sound.is_playing(c))));
+    }
+
     /// Кадр: пауза игры и окна, слушатель — камера, вид музыки (`PlayHackedMusic`), угасание смены музыки.
     pub fn frame(&mut self, dt: f32, camera: (Vec3, Vec3, Vec3), paused: bool, inactive: bool) {
         if paused != self.paused {
@@ -171,6 +341,7 @@ impl Audio {
             self.sound.pause_all(inactive);
         }
         self.sound.set_listener(camera.0, camera.1, camera.2);
+        self.free_nodes();
         self.music.frame(&mut self.sound);
         self.sound.update(dt);
     }
