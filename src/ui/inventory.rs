@@ -652,18 +652,30 @@ impl Inventory {
             }
         }
         attach(ui, self.town_dlg, self.town.is_some(), self.panel);
-        // Площадь — под окнами зданий: последней в детях.
-        if let Some(t) = self.town_dlg.filter(|&t| ui.wnds[t].parent == Some(self.panel)) {
-            let c = &mut ui.wnds[self.panel].children;
-            c.retain(|&x| x != t);
-            c.push(t);
-        }
+        self.adjust_order(ui);
         self.cur_tab = tab;
         // `OnShop`, `OnWorkshop` — шум здания; другая вкладка (`SetCurTab`) и закрытая панель (`OnHidePanel`) — тишина.
         let ambient = if shop && self.open { Some(false) } else if workshop && self.open { Some(true) } else { None };
         if ambient != self.ambient {
             self.ambient = ambient;
             self.ambient_changes.push(ambient);
+        }
+    }
+
+    /// `AdjustChildOrder` (и после отложенного показа окна — `OnEndWndAnimation`): панель модели предмета — поверх
+    /// окон, площадь города — под окнами зданий, последней в детях. Окно, показанное позже (ждавшее, пока уедет
+    /// прежнее), встаёт в конец детей — без этого оно оказывалось под площадью и не было видно.
+    pub fn adjust_order(&self, ui: &mut Ui) {
+        if let Some(v) = self.video.as_ref().map(|v| v.0).filter(|&v| ui.wnds[v].parent == Some(self.panel)) {
+            ui.move_first(self.panel, v);
+        }
+        if let Some(t) = self.talk.as_ref().map(|t| t.dlg).filter(|&t| ui.wnds[t].parent == Some(self.panel)) {
+            ui.move_first(self.panel, t);
+        }
+        if let Some(t) = self.town_dlg.filter(|&t| ui.wnds[t].parent == Some(self.panel)) {
+            let c = &mut ui.wnds[self.panel].children;
+            c.retain(|&x| x != t);
+            c.push(t);
         }
     }
 
@@ -1297,6 +1309,14 @@ impl Inventory {
             }
             tab => self.set_view(ui, tab),
         }
+    }
+
+    /// Все сетки складов окна, без условий вкладки — для рисования окна, которое на экране.
+    fn all_grids(&self) -> impl Iterator<Item = (i32, &Grid)> {
+        let v = self.vehicle.unwrap_or(-1);
+        let c = self.counter_owner.unwrap_or(-1);
+        let hacked = self.trade.as_ref().map_or(-3, |t| t.hacked);
+        self.basket.iter().map(move |g| (v, g)).chain(self.ground.iter().map(|g| (GROUND, g))).chain(self.counter.iter().map(move |g| (c, g))).chain(self.ws_basket.iter().map(move |g| (hacked, g)))
     }
 
     fn grids(&self) -> impl Iterator<Item = (i32, &Grid)> {
@@ -2075,28 +2095,25 @@ impl Inventory {
 
     /// Свои рисунки окна поверх фона (`OnPaint` сеток и кнопок).
     pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        // Рисуется всё, что сейчас на экране (`OnPaint` окна), в том числе уезжающее после смены вкладки или закрытия
+        // панели: содержимое уходит вместе с окном, а не в момент нажатия.
         if let Some(b) = self.bar.as_ref() {
             b.paint(ui, id, original, clipped, self.mouse, out);
         }
-        if !self.open {
-            return;
-        }
-        if let Some((owner, g)) = self.grids().find(|(_, g)| g.wnd == id) {
+        if let Some((owner, g)) = self.all_grids().find(|(_, g)| g.wnd == id) {
             self.paint_grid(ui, owner, g, original, clipped, out);
         }
-        if let Some(q) = self.questlog.as_ref().filter(|_| self.cur_tab == Some("Questlog")) {
+        if let Some(q) = self.questlog.as_ref() {
             q.paint(ui, id, original, clipped, self.mouse, out);
         }
-        if let Some(j) = self.journal.as_ref().filter(|_| self.cur_tab == Some("Journal")) {
+        if let Some(j) = self.journal.as_ref() {
             j.paint(ui, id, original, clipped, self.mouse, out);
         }
-        if self.cur_tab == Some("Map") {
-            if let Some(m) = self.local_map.as_ref().filter(|_| self.map_local) {
-                m.paint(ui, id, original, clipped, self.mouse, out);
-            }
-            if let Some(g) = self.global_map.as_ref().filter(|_| !self.map_local) {
-                g.paint(ui, id, original, clipped, self.mouse, out);
-            }
+        if let Some(m) = self.local_map.as_ref() {
+            m.paint(ui, id, original, clipped, self.mouse, out);
+        }
+        if let Some(g) = self.global_map.as_ref() {
+            g.paint(ui, id, original, clipped, self.mouse, out);
         }
         if let Some(g) = self.garage.as_ref() {
             g.paint(ui, id, original, clipped, self.mouse, out);
@@ -2106,7 +2123,7 @@ impl Inventory {
         }
         let hidden = self.held.as_ref().filter(|h| h.started).and_then(|h| Some((h.from, h.slot.as_deref()?)));
         self.slots.paint(ui, id, original, clipped, hidden, out);
-        if let Some(s) = self.shop.as_ref().filter(|_| self.in_shop()) {
+        if let Some(s) = self.shop.as_ref() {
             s.paint(ui, id, original, clipped, self.mouse, self.row_pressed, out);
         }
         if let Some(tab) = self.tabs.iter().find(|t| t.wnd == id) {
@@ -2227,13 +2244,10 @@ impl Inventory {
 
     /// Поверх всего — предмет в руке, серединой у курсора.
     pub fn paint_over(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
-        if !self.open {
-            return;
-        }
-        if let Some(s) = self.shop.as_ref().filter(|_| self.in_shop()) {
+        if let Some(s) = self.shop.as_ref() {
             s.paint_over(ui, id, original, clipped, out);
         }
-        if id != self.panel {
+        if id != self.panel || !self.open {
             return;
         }
         if self.held.is_none() {

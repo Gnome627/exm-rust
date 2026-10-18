@@ -783,7 +783,8 @@ impl Ui {
     /// Ход анимаций окон на `dt` мс (`Wnd::ProcessAnimation`): после задержки окно едет к концу с растущей
     /// (убывающей) скоростью и встаёт в конец, когда проскочило его или почти доехало; уехавшее — отцепляется,
     /// ждавшие места окна — показываются.
-    pub fn animate(&mut self, dt: f32) {
+    /// Ответ — показано ли ждавшее окно (порядок детей родителя надо навести заново).
+    pub fn animate(&mut self, dt: f32) -> bool {
         let ids: Vec<usize> = self.running.keys().copied().collect();
         let mut ended = Vec::new();
         for id in ids {
@@ -836,9 +837,13 @@ impl Ui {
             }
         }
         // `MotherPanel::OnEndWndAnimation`: отложенные показы.
-        for (parent, id, front) in std::mem::take(&mut self.pending) {
+        let waiting = std::mem::take(&mut self.pending);
+        let mut shown = false;
+        for &(parent, id, front) in &waiting {
             self.show_animated(parent, id, front);
+            shown |= self.wnds[id].parent == Some(parent);
         }
+        shown
     }
 
     /// Перенести окно под `new_parent` в конец детей; место — от левого верха `new_parent`, как

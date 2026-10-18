@@ -1492,7 +1492,11 @@ impl Hud {
 
     /// Ход анимаций окон интерфейса на `dt` секунд (`Wnd::ProcessAnimation` по таймеру без замедления).
     pub fn animate(&mut self, dt: f32) {
-        self.ui.animate(dt * 1000.0);
+        if self.ui.animate(dt * 1000.0) {
+            if let Some(inv) = self.inventory.as_ref() {
+                inv.adjust_order(&mut self.ui);
+            }
+        }
     }
 
     /// Открыто ли окно снаряжения.
