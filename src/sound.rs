@@ -395,6 +395,12 @@ impl Sound {
         self.with(ch, |v| v.looped = looped);
     }
 
+    /// Дальше этого звук не слышен (`maxDist` его группы).
+    pub fn max_dist(&self, id: &str) -> Option<f32> {
+        let item = self.items.get(&id.to_ascii_lowercase())?;
+        (!item.files.is_empty()).then(|| self.groups.get(item.group).map_or(1500.0, |g| g.max_dist))
+    }
+
     /// Частей у звука `sounds.xml` (у `DOUBLE` — 2, у `TRIPLE` — 3).
     pub fn parts(&self, id: &str) -> usize {
         self.items.get(&id.to_ascii_lowercase()).map_or(0, |i| i.files.len())

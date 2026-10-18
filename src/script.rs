@@ -123,6 +123,8 @@ pub struct Shared {
     pub weather: Vec<Option<usize>>,
     /// Просьбы скриптов к музыке: `Some(имя)` — `PlayCustomMusic`, `None` — `StopPlayingCustomMusic`.
     pub music: Vec<Option<String>>,
+    /// Эффекты от скриптов (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): заготовка, место, время жизни, с.
+    pub effects: Vec<(String, glam::Vec3, Option<f32>)>,
     /// Радар (`Radar:Allow…`, `SetScanRadius`).
     pub radar: RadarSettings,
     /// Скрипт попросил автосохранение (`SavesManager:AutoSave(имя)`): имя сейва (пусто — имя карты).
@@ -1879,6 +1881,7 @@ impl Script {
             forced_fire: HashMap::new(),
             weather: Vec::new(),
             music: Vec::new(),
+            effects: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
             save_allowed: true,
@@ -2398,6 +2401,22 @@ impl Script {
                 Ok(())
             })?,
         )?;
+        // Эффект в мире (`n_CreateEffectTTLed`: живёт TTL мс; `n_CreateEffectInsertedInRemove`: уходит, отыграв).
+        for (name, ttl) in [("CreateEffectTTLed", true), ("CreateEffectInsertedInRemove", false)] {
+            g.set(
+                name,
+                lua.create_function(move |lua, (model, pos, _rot, last): (Value, Value, Value, Value)| {
+                    let (Value::String(m), Some(p)) = (model, read_vector(&pos)) else { return Ok(()) };
+                    let life = match last {
+                        Value::Integer(i) if ttl => Some(i as f32 / 1000.0),
+                        Value::Number(f) if ttl => Some(f as f32 / 1000.0),
+                        _ => None,
+                    };
+                    shared(lua).borrow_mut().effects.push((m.to_string_lossy().to_string(), p, life));
+                    Ok(())
+                })?,
+            )?;
+        }
         g.set("StopPlayingCustomMusic", lua.create_function(|lua, _: Variadic<Value>| {
             shared(lua).borrow_mut().music.push(None);
             Ok(())

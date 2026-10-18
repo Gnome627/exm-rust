@@ -1134,9 +1134,11 @@ impl App {
                 if p.showing.is_some() {
                     p.voice_playing = playing;
                 }
+                audio.script_effects(std::mem::take(&mut sh.effects));
             }
         }
         let cam = &state.camera;
+        audio.world_sounds(&self.level.sounds, cam.pos);
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
     }
 

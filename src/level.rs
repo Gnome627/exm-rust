@@ -168,6 +168,8 @@ pub struct Level {
     pub roads: Vec<crate::roads::RoadBatch>,
     pub grass: PathBuf,
     pub placements: Vec<Placement>,
+    /// Источники звука обстановки из `world.xml` (`SgSoundSourceNode`: ветер, вода): звук, место, петля.
+    pub sounds: Vec<(String, Vec3, bool)>,
     /// Стартовая камера из секции CAMERA: позиция и углы в градусах.
     pub camera: Option<(Vec3, f32, f32)>,
     /// Машина игрока из `dynamicscene.xml`.
@@ -355,10 +357,11 @@ impl Level {
         let grass = dir.join("grass.xml");
 
         let mut placements = Vec::new();
+        let mut sounds = Vec::new();
         match xml::load(&dir.join("world.xml")) {
             Ok(world) => {
                 for node in &world.children {
-                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, &terrain, game, &mut placements);
+                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, &terrain, game, &mut placements, &mut sounds);
                 }
             }
             Err(e) => eprintln!("world.xml: {e:#}"),
@@ -400,6 +403,7 @@ impl Level {
             roads,
             grass,
             placements,
+            sounds,
             camera,
             player,
             vehicles,
@@ -529,7 +533,7 @@ fn parse_rot(v: Option<Vec<f32>>) -> Quat {
 }
 
 /// Статичная обстановка из `world.xml`: дерево узлов, координаты детей — от родителя.
-fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>) {
+fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>, sounds: &mut Vec<(String, Vec3, bool)>) {
     if !node.name.eq_ignore_ascii_case("Node") {
         return;
     }
@@ -550,8 +554,14 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
             }
         }
     }
+    if class == "SgSoundSourceNode" {
+        if let Some(id) = node.attr("id") {
+            let looped = node.attr("looped").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(1) != 0;
+            sounds.push((id.trim().to_string(), pos, looped));
+        }
+    }
     for child in &node.children {
-        collect_world(child, pos, rot, terrain, game, out);
+        collect_world(child, pos, rot, terrain, game, out, sounds);
     }
 }
 

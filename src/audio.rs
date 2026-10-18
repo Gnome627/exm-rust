@@ -37,6 +37,8 @@ pub struct Audio {
     next_once: u64,
     /// `rand()` для вариантов `multi`-эффектов: свой, чтобы звук окна не менял случайности игры.
     seed: u32,
+    /// Разовые источники обстановки, что уже отзвучали (без петли звучат один раз).
+    world_done: std::collections::HashSet<usize>,
     /// Канал звука перезарядки (`m_soundRechargeChannelId`) и голоса сообщения катсцены.
     recharge: Option<u64>,
     voice: Option<u64>,
@@ -57,12 +59,15 @@ struct FxNode {
     at: Vec3,
     freq: f32,
     freeing: bool,
+    /// Осталось жить, с (`CreateNode` с TTL): по концу узел убирается сразу.
+    ttl: Option<f32>,
 }
 
 /// Номера узлов: эффекты рендера — свои (с 1), разовые эффекты боя и моторы — отсюда вверх.
 const ONCE_KEYS: u64 = 1 << 60;
 const ENGINE_KEYS: u64 = 1 << 61;
 const HORN_KEY: u64 = (1 << 61) - 1;
+const WORLD_KEYS: u64 = 1 << 59;
 
 impl Audio {
     pub fn new(game: &Game, settings: &Settings) -> Audio {
@@ -75,7 +80,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default() };
         a.apply_volumes(game, settings);
         a
     }
@@ -121,6 +126,7 @@ impl Audio {
     pub fn level_started(&mut self, blocks: Vec<String>) {
         self.blocks = blocks;
         self.town = None;
+        self.world_done.clear();
         // Узлы прежней карты уходят с ней.
         for key in self.nodes.keys().copied().collect::<Vec<_>>() {
             self.stop_node(key, true);
@@ -215,7 +221,7 @@ impl Audio {
         if sounds.is_empty() {
             return false;
         }
-        let mut node = FxNode { effect: effect.to_string(), srcs: sounds.iter().map(|s| Src { id: s.id.clone(), looped: s.looped, part: 0, ch: None }).collect(), at, freq, freeing: false };
+        let mut node = FxNode { effect: effect.to_string(), srcs: sounds.iter().map(|s| Src { id: s.id.clone(), looped: s.looped, part: 0, ch: None }).collect(), at, freq, freeing: false, ttl: None };
         for s in &mut node.srcs {
             Self::play_src(&mut self.sound, s, at, freq);
         }
@@ -287,6 +293,25 @@ impl Audio {
             self.next_once += 1;
             if self.start_node(key, &effect, at, 1.0) {
                 self.stop_node(key, false);
+            }
+        }
+    }
+
+    /// Эффекты скриптов: со временем жизни — живут столько, потом убираются; без него — отыграв.
+    pub fn script_effects(&mut self, effects: Vec<(String, Vec3, Option<f32>)>) {
+        for (effect, at, ttl) in effects {
+            let key = self.next_once;
+            self.next_once += 1;
+            if !self.start_node(key, &effect, at, 1.0) {
+                continue;
+            }
+            match ttl {
+                Some(t) => {
+                    if let Some(n) = self.nodes.get_mut(&key) {
+                        n.ttl = Some(t);
+                    }
+                }
+                None => self.stop_node(key, false),
             }
         }
     }
@@ -364,6 +389,27 @@ impl Audio {
         self.recharge = self.sound.play("S_RECHARGE_WEAPON", 0, None, false);
     }
 
+    /// Источники звука обстановки карты (`world.xml`): играют, пока слушатель ближе `maxDist` их группы (дальше их не
+    /// слышно); с петлёй — по кругу, без неё — один раз.
+    pub fn world_sounds(&mut self, sounds: &[(String, Vec3, bool)], listener: Vec3) {
+        for (i, (id, at, looped)) in sounds.iter().enumerate() {
+            let key = WORLD_KEYS + i as u64;
+            let Some(max) = self.sound.max_dist(id) else { continue };
+            let near = at.distance(listener) < max;
+            let playing = self.nodes.contains_key(&key);
+            if near && !playing && !self.world_done.contains(&i) {
+                let mut src = Src { id: id.clone(), looped: *looped, part: 0, ch: None };
+                Self::play_src(&mut self.sound, &mut src, *at, 1.0);
+                if !looped {
+                    self.world_done.insert(i);
+                }
+                self.nodes.insert(key, FxNode { effect: id.clone(), srcs: vec![src], at: *at, freq: 1.0, freeing: !looped, ttl: None });
+            } else if !near && playing && *looped {
+                self.stop_node(key, true);
+            }
+        }
+    }
+
     /// Голос сообщения катсцены (`CinemaPanel::SetupSound`: файл двумерно, без петли; `StopSound`). Ответ — звучит ли он.
     pub fn voice(&mut self, game: &Game, events: Vec<Option<String>>) -> bool {
         for e in events {
@@ -378,7 +424,19 @@ impl Audio {
     }
 
     /// Ушедшие узлы, чьи каналы доиграли, забываются.
-    fn free_nodes(&mut self) {
+    fn free_nodes(&mut self, dt: f32) {
+        let expired: Vec<u64> = self
+            .nodes
+            .iter_mut()
+            .filter_map(|(k, n)| {
+                let t = n.ttl.as_mut()?;
+                *t -= dt;
+                (*t <= 0.0).then_some(*k)
+            })
+            .collect();
+        for k in expired {
+            self.stop_node(k, true);
+        }
         let sound = &self.sound;
         self.nodes.retain(|_, n| !n.freeing || n.srcs.iter().any(|s| s.ch.is_some_and(|c| sound.is_playing(c))));
     }
@@ -394,7 +452,7 @@ impl Audio {
             self.sound.pause_all(inactive);
         }
         self.sound.set_listener(camera.0, camera.1, camera.2);
-        self.free_nodes();
+        self.free_nodes(dt);
         self.music.frame(&mut self.sound);
         self.sound.update(dt);
     }
