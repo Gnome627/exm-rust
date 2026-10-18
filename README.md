@@ -417,7 +417,7 @@ LOG(tostring(v:AddItemsToRepository("potato",3)))'`.
 по нему под катсцену без затемнения входа (`HandleCinematic(cinematicFadePeriod)`), время суток
 пересчитывается (`OnLeaveTown`). Камеры — по `IM_CAR_SWITCHCAMERA` (C), как
 `OnGameSwitchCamera`: за машиной, с бампера (`m_bumperPoint` по коробке частей машины), свободная
-(стрелки со скоростью `camSpeed` 200 м/с, смотрит сначала на восток). Проверка: `r1m1 --skip-intro --car 1212 2970 90 --drive 18 --throttle 0 --press 1.5
+(стрелки со скоростью `camSpeed` 200 м/с, смотрит сначала на восток). Проверка: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --drive 18 --throttle 0 --press 1.5
 IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в Южный (площадь — с 8,1 с) и выезд.
 Магазин (`src/shop.rs`, `src/ui/shop.rs`; `Article`, `Workshop`, `ShopWnd`/`WareWnd`): вкладка
 «Инвентарь» в городе — слева кузов, справа товары из `WorkshopWnd.xml`. Товары здания — `<Article>`
@@ -427,7 +427,7 @@ IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в 
 из кузова на окно товаров или правый щелчок по нему — продать (деньги по текущей цене × прочность).
 Кнопка режима — все товары или только продаваемые (начальный — из `profile.xml`, `PP_WARELIST_MODE`).
 Отказа «город не покупает» в игре по сути нет: без `Import` город платит треть. Проверка:
-`r1m1 --skip-intro --car 1212 2970 90 --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(5000)' --mouse 12 1600 50 down
+`r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(5000)' --mouse 12 1600 50 down
 --mouse 12.1 1600 50 up --mouse 13.1 1200 600 down --mouse 13.2 1200 600 up --drive 14 --throttle 0`
 (мышь — в координатах 1920×1080, снимок — 1600×900).
 Вкладка «Оружие и гаджеты» — **сделана** (15.10.2026; прилавки — `World::counters`, генерация и
@@ -460,7 +460,7 @@ IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в 
   «Недостаточно места»; из кузова на прилавок — продажа, предмет встаёт на своё место по сортировке,
   чинится и заряжается (`help::RepairObj`). Правая кнопка в кузове отправляет товар в окно товаров,
   орудие и гаджет — на прилавок, переключая вкладку (`ShopWnd::OnDDItemQuickDrop`). Колесо
-  прокручивает прилавок. Проверка: `r1m1 --skip-intro --car 1212 2970 90 --press 1.5 IM_CAR_HORN --lua
+  прокручивает прилавок. Проверка: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --press 1.5 IM_CAR_HORN --lua
   'g_Player:AddMoney(5000)' --mouse 12 1600 50 down --mouse 12.1 1600 50 up --mouse 12.5 1230 340 down
   --mouse 12.6 1230 340 up --mouse 12.9 1292 570 right --drive 13.5 --throttle 0` — вкладка орудий и
   покупка; тест `shop::tests::south_town_guns` печатает прилавок Южного с аффиксами и ценами.
@@ -564,7 +564,7 @@ IM_CAR_HORN --mouse 10 1878 39 down --mouse 10.05 1878 39 up` — въезд в 
   только у машины игрока, подсказки — клавиши импульса; список оружия главной панели — по группам;
   `WeaponGroupManager:SaveWeaponGroups`/`RestoreWeaponGroups` из Lua; группы — в сейве (`WeaponGroupManager`
   в разделе интерфейса). `WeaponGroupChoiceDlg` в оригинале нигде не открывается — не делался.
-Проверка: `r1m1 --skip-intro --car 1212 2970 90 --drive 3 --throttle 0 --press 1.5 IM_UI_VEHICLE_INFO` —
+Проверка: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --drive 3 --throttle 0 --press 1.5 IM_UI_VEHICLE_INFO` —
 окно справа; `--mouse 2 1656 728 down --mouse 2.05 1656 728 up` — вкладка групп, `--mouse 2.3 1620 790
 down --mouse 2.35 1620 790 up` — Шершень в группу 3. Примерка: рецепт мастерской ниже со щелчком
 `--mouse 12.6 1656 864 down --mouse 12.7 1656 864 up` по строке «Скорпион». Тест `weapongroups::tests::xml_round_trip`.
@@ -596,7 +596,7 @@ down --mouse 2.35 1620 790 up` — Шершень в группу 3. Приме�
   найтись место в кузове. Из гнезда — на клетку склада или на прилавок (продажа). Пока несут
   подходящий предмет, все гнёзда, куда он встанет, в зелёной рамке. Правая кнопка на гнезде ничего не
   делает — как в оригинале.
-Проверка: `r1m1 --skip-intro --car 1212 2970 90 --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(50000)' --mouse 12
+Проверка: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(50000)' --mouse 12
 1600 50 down --mouse 12.1 1600 50 up --mouse 12.5 1230 340 down --mouse 12.6 1230 340 up --mouse 12.9
 1466 584 right --mouse 13.0 474 696 down --mouse 13.2 780 236 move --mouse 13.3 780 236 up --mouse 14
 1878 39 down --mouse 14.05 1878 39 up --mouse 14.5 1878 39 down --mouse 14.55 1878 39 up --fire
@@ -648,14 +648,16 @@ down --mouse 2.35 1620 790 up` — Шершень в группу 3. Приме�
   ней осталось, — на прилавок машин, починенной; окно машин закрывается. Бой пересобирает машину игрока
   новым прототипом (`Drive::rebuild_player` видит, что машина игрока в реестре сменилась). Отмена — всё на
   места, машина остаётся на прилавке, окно машин — на экране.
-Проверка: `r1m1 --skip-intro --car 1212 2970 90 --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(50000)' --mouse 12
+Проверка: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(50000)' --mouse 12
 1762 46 down --mouse 12.1 1762 46 up --mouse 12.3 1086 210 down --mouse 12.4 1086 210 up --mouse 12.6
 1356 402 down --mouse 12.7 1356 402 up --mouse 12.9 780 236 down --mouse 13.0 1740 236 move --mouse 13.1
 1740 236 up --mouse 13.3 720 1028 down --mouse 13.4 720 1028 up --drive 13.5 --throttle 0` — мастерская,
 список кабин, сделка за «Работягу», Шершень переносится на новую кабину, покупка за 650; ремонт —
 `--lua 'GetPlayerVehicle():SetHealth(500)'` и щелчок по `1050 862` во вкладке мастерской. Тесты
 `garage::tests::repair_in_south_workshop`, `cabin_trade_in_south_workshop`, `cabin_trade_cancel`.
-Покупка машины: `r1m1 --skip-intro --car 1212 2970 90 --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(50000)' --mouse
+Рецепты Южного (`--car 1212 2970 90`) выключают ролик встречи с Лисой (`TDeactivate("loc_lisa")`): путь въезда идёт через
+его локацию, а после ролика открывается разговор.
+Покупка машины: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --press 1.5 IM_CAR_HORN --lua 'g_Player:AddMoney(50000)' --mouse
 12 1762 46 down --mouse 12.1 1762 46 up --mouse 12.5 1088 413 down --mouse 12.6 1088 413 up --drive 13
 --throttle 0` — окно машин Южного («Вэн», `BugForSale`, 1401); дальше `--mouse 12.9 1222 726 down --mouse 13.0
 1222 726 up` — сделка, `--mouse 13.3 359 1042 down --mouse 13.4 359 1042 up` — Шершень переносится на новую
@@ -700,7 +702,7 @@ BugForSale», на прилавке — прежний Bug01; с выездом 
   (темы поручений — см. «Динамические квесты»), у людей — `GetSpokenCount`, `SetSpokenCount`,
   `HasDynamicQuests`, `HasNotTakenDynamicQuests`.
 Приветствия посетителей зависят от квестов (`IsQuestTaken`, `QuestStatus`): на старте `r1m1` в баре
-Южного бармен, Серго и Гриша, после сдачи посылки Серго — ещё Фермер Дик. Проверка: `r1m1 --skip-intro --car 1212 2970 90
+Южного бармен, Серго и Гриша, после сдачи посылки Серго — ещё Фермер Дик. Проверка: `r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")'
 --press 1.5 IM_CAR_HORN --mouse 12 1440 50 down --mouse 12.1 1440 50 up --mouse 12.4 1714 292 down --mouse
 12.5 1714 292 up --mouse 12.8 528 820 down --mouse 12.9 528 820 up --drive 13 --throttle 0` — бар Южного,
 разговор с барменом, «Какие новости?»; с Серго — `--mouse 12.4 1714 456 …` и три щелчка по первому ответу
@@ -929,7 +931,7 @@ down --mouse 14.3 1878 38 up --mouse 14.6 1878 38 down --mouse 14.7 1878 38 up -
   ждать), см. «Въезд в город».
 Проверка: `r1m1 --shot к.png --drive 76` (вступление: рассказчик до 69 с, потом 8 роликов с отцом до 162 с,
 `Finish00` ставит машину и камеру за неё), кадры на 5, 76, 100, 116, 140, 152, 175 с; въезд —
-`r1m1 --skip-intro --car 1212 2970 90 --throttle 0 --press 1.5 IM_CAR_HORN --drive 4.5` (затемнение 1,5–2,6 с,
+`r1m1 --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --throttle 0 --press 1.5 IM_CAR_HORN --drive 4.5` (затемнение 1,5–2,6 с,
 полёт, на 8,1 с — площадь); Лиза — `r1m1 --skip-intro --car 1100 2700 0 --throttle 0 --lua-at 2
 'GetPlayerVehicle():SetPosition(CVector(1227,301,2900))' --drive 10` (`Fly` и `FlyLinked`, `RolikEnd_Lisa` на
 14 с); `--press сек IM_CINEMATIC_SKIP` — пропуск. Лог печатает события катсцены со временем. Проверочный
