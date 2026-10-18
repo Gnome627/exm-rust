@@ -125,6 +125,8 @@ pub struct Shared {
     pub music: Vec<Option<String>>,
     /// `PauseRadio` / `ResumeRadio`: радио молчит.
     pub radio_paused: bool,
+    /// `PlayVideo(файл)`: ролик окну.
+    pub video: Option<String>,
     /// Эффекты от скриптов (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): заготовка, место, время жизни, с.
     pub effects: Vec<(String, glam::Vec3, Option<f32>)>,
     /// Радар (`Radar:Allow…`, `SetScanRadius`).
@@ -1884,6 +1886,7 @@ impl Script {
             weather: Vec::new(),
             music: Vec::new(),
             radio_paused: false,
+            video: None,
             effects: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
@@ -2420,6 +2423,15 @@ impl Script {
                 })?,
             )?;
         }
+        g.set(
+            "PlayVideo",
+            lua.create_function(|lua, file: Value| {
+                if let Value::String(f) = file {
+                    shared(lua).borrow_mut().video = Some(f.to_string_lossy().to_string());
+                }
+                Ok(())
+            })?,
+        )?;
         for (name, pause) in [("PauseRadio", true), ("ResumeRadio", false)] {
             g.set(name, lua.create_function(move |lua, _: Variadic<Value>| {
                 shared(lua).borrow_mut().radio_paused = pause;

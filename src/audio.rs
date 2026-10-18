@@ -26,9 +26,11 @@ pub struct Audio {
     blocks: Vec<String>,
     /// Город, в котором стоит игрок (`SetCurrentTown`).
     town: Option<usize>,
-    /// Пауза игры (`PauseSound`: группа трёхмерных звуков) и окна (`PauseAllSounds`).
+    /// Пауза игры (`PauseSound`: группа трёхмерных звуков) и окна (`PauseAllSounds`); идёт ролик (`StartPlayingVideo`:
+    /// `PauseAllSounds(true)`, звук ролика идёт своим потоком).
     paused: bool,
     inactive: bool,
+    pub video: bool,
     /// Играет музыка титров.
     credits: bool,
     /// Заготовки эффектов и живые узлы звука эффектов: события рендера, разовые эффекты боя, моторы машин.
@@ -82,7 +84,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game) };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game) };
         a.apply_volumes(game, settings);
         a
     }
@@ -463,8 +465,8 @@ impl Audio {
         }
         if inactive != self.inactive {
             self.inactive = inactive;
-            self.sound.pause_all(inactive);
         }
+        self.sound.pause_all(self.inactive || self.video);
         self.sound.set_listener(camera.0, camera.1, camera.2);
         self.free_nodes(dt);
         self.music.frame(&mut self.sound);

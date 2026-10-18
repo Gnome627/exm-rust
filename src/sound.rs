@@ -47,6 +47,18 @@ struct Pcm {
 enum Source {
     Sample(Arc<Pcm>),
     Stream(Box<OggStream>),
+    /// Звук ролика: отсчёты подкладывает проигрыватель; играет и при `PauseAllSounds`, громкостью без групп игры
+    /// (у оригинала звук ролика выводит DirectShow, мимо FMOD).
+    Queue(Arc<Mutex<Feed>>),
+}
+
+/// Очередь отсчётов ролика: частота, каналы, отсчёты вперемешку, кончился ли поток.
+#[derive(Default)]
+pub struct Feed {
+    pub rate: u32,
+    pub channels: u16,
+    pub data: std::collections::VecDeque<f32>,
+    pub ended: bool,
 }
 
 struct OggStream {
@@ -117,6 +129,9 @@ struct Mixer {
 impl Mixer {
     /// Громкость и панорама канала: группа (0…255 → 0…1), своя, 3D — затухание FMOD 3 и сторона.
     fn gains(&self, v: &Voice) -> (f32, f32) {
+        if matches!(v.source, Source::Queue(_)) {
+            return (v.volume, v.volume);
+        }
         let g = &self.groups[v.group];
         let base = g.volume as f32 / 255.0 * v.volume;
         let Some(at) = v.at else { return (base, base) };
@@ -133,16 +148,14 @@ impl Mixer {
 
     fn render(&mut self, out: &mut [f32], channels: usize) {
         out.iter_mut().for_each(|s| *s = 0.0);
-        if self.all_paused {
-            return;
-        }
         let frames = out.len() / channels;
         let rate = self.rate as f64;
         let mut done = Vec::new();
         for i in 0..self.voices.len() {
             let (gl, gr) = self.gains(&self.voices[i]);
+            let all_paused = self.all_paused;
             let v = &mut self.voices[i];
-            if v.paused {
+            if v.paused || (all_paused && !matches!(v.source, Source::Queue(_))) {
                 continue;
             }
             for f in 0..frames {
@@ -188,6 +201,31 @@ impl Mixer {
                             break;
                         }
                         last
+                    }
+                    Source::Queue(q) => {
+                        let mut q = q.lock().unwrap();
+                        let c = q.channels.max(1) as usize;
+                        if q.data.len() < c {
+                            if q.ended {
+                                done.push(v.id);
+                                break;
+                            }
+                            // Проигрыватель не успел — тишина.
+                            [0.0; 2]
+                        } else {
+                            v.pos += q.rate as f64 / rate;
+                            let mut last = [0.0; 2];
+                            while v.pos >= 1.0 && q.data.len() >= c {
+                                v.pos -= 1.0;
+                                let l = q.data.pop_front().unwrap_or(0.0);
+                                let r = if c > 1 { q.data.pop_front().unwrap_or(l) } else { l };
+                                for _ in 2..c {
+                                    q.data.pop_front();
+                                }
+                                last = [l, r];
+                            }
+                            last
+                        }
                     }
                 };
                 // Моно образец в 3D — по панораме; стерео — каналы как есть.
@@ -425,6 +463,16 @@ impl Sound {
                 v.paused = pause;
             }
         }
+    }
+
+    /// Поток отсчётов ролика: канал и очередь, куда их класть.
+    pub fn play_feed(&mut self, rate: u32, channels: u16) -> Option<(u64, Arc<Mutex<Feed>>)> {
+        let mixer = self.mixer.clone()?;
+        let feed = Arc::new(Mutex::new(Feed { rate, channels, ..Default::default() }));
+        let id = self.next_id;
+        self.next_id += 1;
+        mixer.lock().unwrap().voices.push(Voice { id, source: Source::Queue(feed.clone()), pos: 0.0, looped: false, group: 0, volume: 1.0, freq: 1.0, at: None, paused: false });
+        Some((id, feed))
     }
 
     /// `PauseAllSounds`.

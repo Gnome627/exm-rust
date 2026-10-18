@@ -48,6 +48,7 @@ mod music;
 mod audio;
 mod effects;
 mod radio;
+mod video;
 mod breakage;
 mod gadgets;
 mod weapongroups;
@@ -147,6 +148,8 @@ struct Args {
     lua_at: Vec<(f32, String)>,
     /// Катсцены первой секунды карты кончаются сразу (`--skip-intro`).
     skip_intro: bool,
+    /// Проверка ролика: `--video файл` — снимок его кадра на секунде `--drive` (по умолчанию 1).
+    video: Option<String>,
     /// Записать сейв в папку на такой секунде (`--save-to сек папка`).
     save_to: Vec<(f32, PathBuf)>,
     /// Загрузить сейв из папки при старте (`--load папка`).
@@ -154,7 +157,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -168,6 +171,7 @@ fn parse_args() -> Result<Args> {
             "--info" => args.info = true,
             "--scripts" => args.scripts = true,
             "--skip-intro" => args.skip_intro = true,
+            "--video" => args.video = Some(value("--video")?),
             "--save-to" => {
                 let at = value("--save-to")?.parse().context("--save-to ждёт секунды и папку")?;
                 args.save_to.push((at, value("--save-to")?.into()));
@@ -348,7 +352,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, video: None, intro_num: 0 };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -764,6 +768,22 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
         println!("кадр отрисовки: процессор {:.2} мс, с видеокартой {:.2} мс", cpu / 20.0 * 1000.0, all / 20.0 * 1000.0);
     }
 
+    // `--video`: кадр ролика поверх всего, как его рисует проигрыватель.
+    if let Some(file) = &args.video {
+        let mut v = video::Video::open(&game.resolve(file))?;
+        let until = args.drive.unwrap_or(1.0);
+        let mut t = 0.0;
+        while t < until && v.advance(0.1) {
+            v.samples.clear();
+            t += 0.1;
+        }
+        println!("ролик {file}: {}x{}, звук {:?}, {t:.1} с", v.width, v.height, v.audio);
+        if let Some(f) = v.frame.take() {
+            renderer.video_frame(v.width, v.height, &f);
+        }
+        renderer.video_sprites();
+        renderer.render(&target.create_view(&Default::default()), &camera);
+    }
     // Строки в буфере выровнены на 256 байт.
     let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
@@ -855,6 +875,18 @@ struct App {
     audio: Option<audio::Audio>,
     /// Окно в фокусе (`PauseAllSounds`, когда нет).
     focused: bool,
+    /// Идущий ролик (`m_playingVideo`): проигрыватель, поток звука, что делать по концу.
+    video: Option<Playing>,
+    /// Ролики запуска (`video00…video03` при `autoPlayVideo`): следующий номер (`videoNum`).
+    intro_num: usize,
+}
+
+/// Идущий ролик.
+struct Playing {
+    video: video::Video,
+    feed: Option<(u64, std::sync::Arc<std::sync::Mutex<sound::Feed>>)>,
+    /// Ролик запуска (`OnFinishIntroVideoPlaying`: следующий) или по просьбе (`OnFinishVideoPlaying`).
+    intro: bool,
 }
 
 impl App {
@@ -882,6 +914,8 @@ impl App {
         }
         self.audio = Some(audio::Audio::new(&self.game, &menu.settings));
         self.menu = Some(menu);
+        // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`).
+        self.next_intro_video();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
@@ -1063,6 +1097,11 @@ impl App {
                     }
                 }
                 ui::menu::Act::Bindings => self.bindings = input::Bindings::load(&self.game),
+                // `MainMenuUI` (кнопка 600104): ролик `intro` из `config.cfg`.
+                ui::menu::Act::Intro => {
+                    let file = self.game.config_str("intro").unwrap_or("").to_string();
+                    self.start_video(&file, false);
+                }
                 ui::menu::Act::Save { folder, name } => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
                     if let Some(st) = self.state.as_mut() {
@@ -1098,6 +1137,15 @@ impl App {
     /// Звук за кадр: просьбы интерфейса и меню, музыка карты (новая карта, бой игрока, город, скрипты, титры), шум
     /// зданий, пауза, слушатель — камера.
     fn audio_frame(&mut self, dt: f32) {
+        let mut video_request = None;
+        self.audio_frame_inner(dt, &mut video_request);
+        // Lua `PlayVideo(файл)` (`OnFinishVideoPlaying` по концу).
+        if let Some(file) = video_request {
+            self.start_video(&file, false);
+        }
+    }
+
+    fn audio_frame_inner(&mut self, dt: f32, video_request: &mut Option<String>) {
         let Some(audio) = self.audio.as_mut() else { return };
         let mut paused = false;
         if let Some(menu) = self.menu.as_mut() {
@@ -1144,6 +1192,7 @@ impl App {
                     p.voice_playing = playing;
                 }
                 audio.script_effects(std::mem::take(&mut sh.effects));
+                *video_request = sh.video.take();
                 // Радио: реплика звучит в обычном режиме игры (не катсцена, не город), текст — в сообщения.
                 let normal = sh.cine.mode == crate::cinematic::Mode::Game && drive.in_town.is_none();
                 let coeff = self.menu.as_ref().map_or(1.0, |m| m.settings.replies);
@@ -1155,6 +1204,91 @@ impl App {
         let cam = &state.camera;
         audio.world_sounds(&self.level.sounds, cam.pos);
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
+    }
+
+    /// `StartPlayingVideo`: пустое имя — «сыграно» сразу; не открылся — сразу конец.
+    fn start_video(&mut self, file: &str, intro: bool) {
+        let file = file.trim();
+        let opened = (!file.is_empty()).then(|| video::Video::open(&self.game.resolve(file)));
+        match opened {
+            Some(Ok(v)) => {
+                let feed = match (v.audio, self.audio.as_mut()) {
+                    (Some((rate, ch)), Some(a)) => a.sound.play_feed(rate, ch),
+                    _ => None,
+                };
+                if let Some(a) = self.audio.as_mut() {
+                    a.video = true;
+                    a.sound.pause_all(true);
+                }
+                self.keys.clear();
+                self.video = Some(Playing { video: v, feed, intro });
+            }
+            Some(Err(e)) => {
+                eprintln!("ролик {file}: {e:#}");
+                self.video_finished(intro);
+            }
+            None => self.video_finished(intro),
+        }
+    }
+
+    /// Ролик кончился: ролики запуска — следующий (`OnFinishIntroVideoPlaying`), прочие — `OnFinishVideoPlaying`
+    /// (звук снова идёт).
+    fn video_finished(&mut self, intro: bool) {
+        if let Some(a) = self.audio.as_mut() {
+            a.video = false;
+            a.sound.pause_all(!self.focused);
+        }
+        if intro {
+            self.next_intro_video();
+        }
+    }
+
+    /// `OnFinishIntroVideoPlaying`: при `autoPlayVideo` — `video00…video03` по очереди, потом главное меню.
+    fn next_intro_video(&mut self) {
+        let auto = self.game.config_str("autoPlayVideo").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+        if auto && self.intro_num < 4 {
+            let file = self.game.config_str(&format!("video{:02}", self.intro_num)).unwrap_or("").to_string();
+            self.intro_num += 1;
+            self.start_video(&file, true);
+        }
+    }
+
+    /// Кадр ролика (`Application::OneFrame` → `mVideoPlayer::Update`): игра стоит, кадр — во весь экран.
+    fn video_frame(&mut self, dt: f32) -> bool {
+        let Some(p) = self.video.as_mut() else { return false };
+        let going = p.video.advance(dt);
+        if let Some((_, feed)) = &p.feed {
+            let mut f = feed.lock().unwrap();
+            f.data.extend(p.video.samples.drain(..));
+            f.ended = p.video.audio_done();
+        } else {
+            p.video.samples.clear();
+        }
+        let frame = p.video.frame.take().map(|f| (p.video.width, p.video.height, f));
+        if let Some(state) = self.state.as_mut() {
+            if let Some((w, h, f)) = frame {
+                state.renderer.video_frame(w, h, &f);
+            }
+            state.renderer.video_sprites();
+            if let Ok(out) = state.surface.get_current_texture() {
+                let view = out.texture.create_view(&Default::default());
+                state.renderer.render(&view, &state.camera);
+                out.present();
+            }
+        }
+        if !going {
+            self.stop_video();
+        }
+        true
+    }
+
+    /// Ролик прерван (`Esc`, при отпускании) или доиграл.
+    fn stop_video(&mut self) {
+        let Some(p) = self.video.take() else { return };
+        if let (Some((ch, _)), Some(a)) = (p.feed, self.audio.as_mut()) {
+            a.sound.stop(ch);
+        }
+        self.video_finished(p.intro);
     }
 
     fn capture(&mut self, on: bool) {
@@ -1333,6 +1467,26 @@ impl ApplicationHandler for App {
 
 impl App {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        // Пока идёт ролик, ввод — только ему: `Esc` при отпускании прерывает его (`EV_KEY_UP` → `M3dVideoPlayer->Stop`).
+        if self.video.is_some() {
+            match event {
+                WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released && event.physical_key == PhysicalKey::Code(KeyCode::Escape) => self.stop_video(),
+                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {}
+                WindowEvent::RedrawRequested => {
+                    let now = Instant::now();
+                    let dt = (now - self.last).as_secs_f32().min(0.1);
+                    self.last = now;
+                    self.video_frame(dt);
+                    if let Some(s) = self.state.as_ref() {
+                        s.window.request_redraw();
+                    }
+                }
+                WindowEvent::Focused(f) => self.focused = f,
+                _ => {}
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1495,6 +1649,12 @@ impl App {
                 let now = Instant::now();
                 let dt = (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
+                if self.video_frame(dt) {
+                    if let Some(s) = self.state.as_ref() {
+                        s.window.request_redraw();
+                    }
+                    return;
+                }
                 self.update(dt);
                 self.frame_dt = dt;
                 self.menu_frame(event_loop);

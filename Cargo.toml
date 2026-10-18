@@ -23,6 +23,8 @@ winit = "0.30"
 # Шрифты окон — растеризация TTF средствами Windows (GDI), как в `Font::CreateFromTtf` оригинала.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
+# Ролики (WMV) — Windows Media Foundation вместо DirectShow оригинала.
+windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Foundation"] }
 
 [profile.dev]
 opt-level = 1

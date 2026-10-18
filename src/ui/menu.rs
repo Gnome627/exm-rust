@@ -35,6 +35,8 @@ pub enum Act {
     Settings,
     /// «Применить» в видео: разрешение или полноэкранность.
     Video,
+    /// «Вступление» главного меню (`StartPlayingVideo(intro)`).
+    Intro,
     /// Раскладка клавиш записана: перечитать.
     Bindings,
     /// Записать игру (`SaveWnd::OnSave` → `SavesManager::SaveGame`) в свою папку сейва с этим именем.
@@ -2191,6 +2193,7 @@ impl Menu {
             "itemOptions" => self.show(game, Top::Options),
             "itemQuit" => self.quit_to_windows(game),
             "itemCredits" => self.show(game, Top::Credits),
+            "itemIntro" => self.acts.push(Act::Intro),
             "btnChangeProfile" => self.show(game, Top::Profiles),
             _ => {}
         }
