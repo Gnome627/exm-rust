@@ -46,13 +46,12 @@ struct Pcm {
 
 enum Source {
     Sample(Arc<Pcm>),
-    Stream(Box<OggStream>),
-    /// Звук ролика: отсчёты подкладывает проигрыватель; играет и при `PauseAllSounds`, громкостью без групп игры
-    /// (у оригинала звук ролика выводит DirectShow, мимо FMOD).
+    /// Поток: отсчёты подкладывает главный поток (музыка — `Sound::update`, ролик — проигрыватель). Декодировать в
+    /// потоке вывода нельзя: он держит замок микшера и не успевает — в звуке щелчки и шум.
     Queue(Arc<Mutex<Feed>>),
 }
 
-/// Очередь отсчётов ролика: частота, каналы, отсчёты вперемешку, кончился ли поток.
+/// Очередь отсчётов потока: частота, каналы, отсчёты вперемешку, кончился ли поток.
 #[derive(Default)]
 pub struct Feed {
     pub rate: u32,
@@ -78,26 +77,37 @@ impl OggStream {
         Some(OggStream { reader, path: path.to_path_buf(), rate, channels, buf: Vec::new(), at: 0 })
     }
 
-    /// Следующий кадр (по отсчёту на канал); конец — `None`.
-    fn frame(&mut self, looped: bool) -> Option<[f32; 2]> {
-        while self.at + self.channels as usize > self.buf.len() {
+    /// Дописать в очередь, пока в ней меньше `want` отсчётов; по концу файла — сначала (петля) или конец потока.
+    fn fill(&mut self, feed: &Mutex<Feed>, looped: bool, want: usize) {
+        loop {
+            {
+                let mut f = feed.lock().unwrap();
+                if f.ended || f.data.len() >= want {
+                    return;
+                }
+                if self.at < self.buf.len() {
+                    f.data.extend(self.buf[self.at..].iter().map(|&x| x as f32 / 32768.0));
+                    self.at = self.buf.len();
+                    continue;
+                }
+            }
             match self.reader.read_dec_packet_itl() {
                 Ok(Some(p)) => {
                     self.buf = p;
                     self.at = 0;
                 }
                 _ => {
-                    if !looped {
-                        return None;
+                    let reopened = if looped { OggStream::open(&self.path) } else { None };
+                    match reopened {
+                        Some(o) => *self = o,
+                        None => {
+                            feed.lock().unwrap().ended = true;
+                            return;
+                        }
                     }
-                    *self = OggStream::open(&self.path)?;
                 }
             }
         }
-        let l = self.buf[self.at] as f32 / 32768.0;
-        let r = if self.channels > 1 { self.buf[self.at + 1] as f32 / 32768.0 } else { l };
-        self.at += self.channels as usize;
-        Some([l, r])
     }
 }
 
@@ -115,6 +125,10 @@ struct Voice {
     freq: f32,
     at: Option<Vec3>,
     paused: bool,
+    /// Мимо групп игры и `PauseAllSounds` (звук ролика).
+    raw: bool,
+    /// Поток: два соседних кадра для линейной интерполяции между ними (`pos` — доля пути от первого ко второму).
+    pair: Option<[[f32; 2]; 2]>,
 }
 
 struct Mixer {
@@ -129,7 +143,7 @@ struct Mixer {
 impl Mixer {
     /// Громкость и панорама канала: группа (0…255 → 0…1), своя, 3D — затухание FMOD 3 и сторона.
     fn gains(&self, v: &Voice) -> (f32, f32) {
-        if matches!(v.source, Source::Queue(_)) {
+        if v.raw {
             return (v.volume, v.volume);
         }
         let g = &self.groups[v.group];
@@ -155,7 +169,7 @@ impl Mixer {
             let (gl, gr) = self.gains(&self.voices[i]);
             let all_paused = self.all_paused;
             let v = &mut self.voices[i];
-            if v.paused || (all_paused && !matches!(v.source, Source::Queue(_))) {
+            if v.paused || (all_paused && !v.raw) {
                 continue;
             }
             for f in 0..frames {
@@ -175,23 +189,60 @@ impl Mixer {
                             v.pos %= n as f64;
                             idx = v.pos as usize;
                         }
+                        // Линейная интерполяция между соседними кадрами (частота образца и вывода разные: без неё — звон).
                         let c = p.channels as usize;
-                        let l = p.data[idx * c] as f32 / 32768.0;
-                        let r = if c > 1 { p.data[idx * c + 1] as f32 / 32768.0 } else { l };
+                        let next = if idx + 1 < n { idx + 1 } else if v.looped { 0 } else { idx };
+                        let t = (v.pos - idx as f64) as f32;
+                        let get = |i: usize, ch: usize| p.data[i * c + ch.min(c - 1)] as f32 / 32768.0;
+                        let l = get(idx, 0) + (get(next, 0) - get(idx, 0)) * t;
+                        let r = get(idx, 1) + (get(next, 1) - get(idx, 1)) * t;
                         v.pos += p.rate as f64 / rate * v.freq as f64;
                         [l, r]
                     }
-                    Source::Stream(s) => {
-                        // Поток — без смены частоты: кадры источника по частоте вывода.
-                        v.pos += s.rate as f64 / rate;
-                        let mut last = [0.0; 2];
+                    Source::Queue(q) => {
+                        let mut q = q.lock().unwrap();
+                        let c = q.channels.max(1) as usize;
+                        let mut pop = |q: &mut Feed| -> Option<[f32; 2]> {
+                            if q.data.len() < c {
+                                return None;
+                            }
+                            let l = q.data.pop_front().unwrap_or(0.0);
+                            let r = if c > 1 { q.data.pop_front().unwrap_or(l) } else { l };
+                            for _ in 2..c {
+                                q.data.pop_front();
+                            }
+                            Some([l, r])
+                        };
+                        if v.pair.is_none() {
+                            match (pop(&mut q), pop(&mut q)) {
+                                (Some(a), Some(b)) => v.pair = Some([a, b]),
+                                (Some(a), None) => v.pair = Some([a, a]),
+                                _ => {
+                                    if q.ended {
+                                        done.push(v.id);
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let [a, b] = v.pair.unwrap_or_default();
+                        let t = v.pos as f32;
+                        let out = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                        v.pos += q.rate as f64 / rate;
                         let mut ended = false;
                         while v.pos >= 1.0 {
                             v.pos -= 1.0;
-                            match s.frame(v.looped) {
-                                Some(x) => last = x,
-                                None => {
+                            let [_, b] = v.pair.unwrap_or_default();
+                            match pop(&mut q) {
+                                Some(n) => v.pair = Some([b, n]),
+                                // Очередь пуста: конец потока — или главный поток не успел (ждём на месте).
+                                None if q.ended => {
                                     ended = true;
+                                    break;
+                                }
+                                None => {
+                                    v.pos = 0.0;
                                     break;
                                 }
                             }
@@ -200,32 +251,7 @@ impl Mixer {
                             done.push(v.id);
                             break;
                         }
-                        last
-                    }
-                    Source::Queue(q) => {
-                        let mut q = q.lock().unwrap();
-                        let c = q.channels.max(1) as usize;
-                        if q.data.len() < c {
-                            if q.ended {
-                                done.push(v.id);
-                                break;
-                            }
-                            // Проигрыватель не успел — тишина.
-                            [0.0; 2]
-                        } else {
-                            v.pos += q.rate as f64 / rate;
-                            let mut last = [0.0; 2];
-                            while v.pos >= 1.0 && q.data.len() >= c {
-                                v.pos -= 1.0;
-                                let l = q.data.pop_front().unwrap_or(0.0);
-                                let r = if c > 1 { q.data.pop_front().unwrap_or(l) } else { l };
-                                for _ in 2..c {
-                                    q.data.pop_front();
-                                }
-                                last = [l, r];
-                            }
-                            last
-                        }
+                        out
                     }
                 };
                 // Моно образец в 3D — по панораме; стерео — каналы как есть.
@@ -262,6 +288,13 @@ pub struct Sound {
     fade: Option<f32>,
     max_music: i32,
     fade_time: f32,
+    /// Файл играющей музыки, её очередь и петля: `update` декодирует наперёд.
+    music_src: Option<(OggStream, Arc<Mutex<Feed>>, bool)>,
+}
+
+/// Сколько отсчётов музыки держать готовыми: секунда (кадр игры может затянуться).
+fn music_ahead(rate: u32, channels: u16) -> usize {
+    rate as usize * channels.max(1) as usize
 }
 
 impl Sound {
@@ -291,7 +324,7 @@ impl Sound {
                 items.insert(id.to_ascii_lowercase(), Item { files, group });
             }
         }
-        let mut s = Sound { mixer: None, _stream: None, groups, group_ids, items, cache: HashMap::new(), next_id: 1, music: None, next_music: None, fade: None, max_music: 255, fade_time: 2.0 };
+        let mut s = Sound { mixer: None, _stream: None, groups, group_ids, items, cache: HashMap::new(), next_id: 1, music: None, next_music: None, fade: None, max_music: 255, fade_time: 2.0, music_src: None };
         if enabled && game.config_str("snd_Enable").is_none_or(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1") {
             s.open_device();
         }
@@ -403,7 +436,7 @@ impl Sound {
         let pcm = self.pcm(path)?;
         let id = self.next_id;
         self.next_id += 1;
-        let v = Voice { id, source: Source::Sample(pcm), pos: 0.0, looped, group, volume: 1.0, freq: 1.0, at, paused: false };
+        let v = Voice { id, source: Source::Sample(pcm), pos: 0.0, looped, group, volume: 1.0, freq: 1.0, at, paused: false, raw: false, pair: None };
         self.mixer.as_ref()?.lock().unwrap().voices.push(v);
         Some(id)
     }
@@ -471,7 +504,7 @@ impl Sound {
         let feed = Arc::new(Mutex::new(Feed { rate, channels, ..Default::default() }));
         let id = self.next_id;
         self.next_id += 1;
-        mixer.lock().unwrap().voices.push(Voice { id, source: Source::Queue(feed.clone()), pos: 0.0, looped: false, group: 0, volume: 1.0, freq: 1.0, at: None, paused: false });
+        mixer.lock().unwrap().voices.push(Voice { id, source: Source::Queue(feed.clone()), pos: 0.0, looped: false, group: 0, volume: 1.0, freq: 1.0, at: None, paused: false, raw: true, pair: None });
         Some((id, feed))
     }
 
@@ -516,14 +549,18 @@ impl Sound {
         self.fade = None;
         self.stop_group(GROUP_MUSIC);
         self.music = None;
+        self.music_src = None;
         let Some(mixer) = self.mixer.clone() else { return };
-        let Some(stream) = OggStream::open(path) else {
+        let Some(mut stream) = OggStream::open(path) else {
             eprintln!("музыка: не открыть {}", path.display());
             return;
         };
         let id = self.next_id;
         self.next_id += 1;
-        mixer.lock().unwrap().voices.push(Voice { id, source: Source::Stream(Box::new(stream)), pos: 0.0, looped, group: GROUP_MUSIC, volume: 1.0, freq: 1.0, at: None, paused: false });
+        let feed = Arc::new(Mutex::new(Feed { rate: stream.rate, channels: stream.channels, ..Default::default() }));
+        stream.fill(&feed, looped, music_ahead(stream.rate, stream.channels));
+        mixer.lock().unwrap().voices.push(Voice { id, source: Source::Queue(feed.clone()), pos: 0.0, looped, group: GROUP_MUSIC, volume: 1.0, freq: 1.0, at: None, paused: false, raw: false, pair: None });
+        self.music_src = Some((stream, feed, looped));
         self.music = Some(id);
         let max = self.max_music;
         self.set_group_volume(GROUP_MUSIC, max);
@@ -541,6 +578,7 @@ impl Sound {
 
     pub fn stop_music(&mut self) {
         self.stop_group(GROUP_MUSIC);
+        self.music_src = None;
         self.music = None;
         self.next_music = None;
         self.fade = None;
@@ -548,6 +586,11 @@ impl Sound {
 
     /// `CM3DSoundManager::Update`: затухание смены музыки.
     pub fn update(&mut self, dt: f32) {
+        // Декодировать музыку наперёд (в главном потоке).
+        if let Some((stream, feed, looped)) = self.music_src.as_mut() {
+            let want = music_ahead(stream.rate, stream.channels);
+            stream.fill(feed, *looped, want);
+        }
         let Some(cur) = self.fade else { return };
         let v = cur - self.max_music as f32 / self.fade_time * dt;
         if v <= 0.0 {
@@ -633,6 +676,30 @@ fn parse_wav(b: &[u8]) -> Option<Pcm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Поток 44,1 кГц на вывод 48 кГц — с интерполяцией: синус 1 кГц выходит гладким (у «ступенчатого» пересчёта
+    /// часть шагов нулевые, часть — двойные; это слышно как звон).
+    #[test]
+    fn stream_resamples_smoothly() {
+        let feed = Arc::new(Mutex::new(Feed { rate: 44100, channels: 2, ..Default::default() }));
+        {
+            let mut f = feed.lock().unwrap();
+            for i in 0..44100 {
+                let x = (i as f32 * std::f32::consts::TAU * 1000.0 / 44100.0).sin() * 0.5;
+                f.data.push_back(x);
+                f.data.push_back(x);
+            }
+            f.ended = true;
+        }
+        let voice = Voice { id: 1, source: Source::Queue(feed), pos: 0.0, looped: false, group: 0, volume: 1.0, freq: 1.0, at: None, paused: false, raw: true, pair: None };
+        let mut m = Mixer { rate: 48000, voices: vec![voice], groups: vec![], listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false };
+        let mut out = vec![0.0f32; 2 * 4800];
+        m.render(&mut out, 2);
+        let ideal = std::f32::consts::TAU * 1000.0 / 48000.0 * 0.5;
+        let steps: Vec<f32> = out.chunks(2).map(|c| c[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+        let max = steps.iter().cloned().fold(0.0, f32::max);
+        assert!(max < ideal * 1.15, "шаг {max} при идеале {ideal}");
+    }
 
     /// Группы и звуки игры читаются; громкость группы — настройка × множитель; WAV читается.
     #[test]
