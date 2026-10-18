@@ -10,6 +10,11 @@ pub struct Game {
     pub root: PathBuf,
     /// id модели (в нижнем регистре) -> путь к `.gam` от корня игры.
     models: HashMap<String, String>,
+    /// Скин и конфигурация, которые модели задаёт действие (`<action name skin cfg>` в `animmodels.xml`,
+    /// `DynamicModel::m_effects[action].skinNum/cfgNum`; -1 — не задаёт).
+    looks: HashMap<String, Vec<(usize, i32, i32)>>,
+    /// Число скинов модели (`AnimatedModel::GetNumSkins`): файл читается один раз.
+    skin_counts: std::sync::Mutex<HashMap<String, usize>>,
     /// Имя прототипа (в нижнем регистре) -> его описание из `gamedata/gameobjects`.
     prototypes: HashMap<String, xml::Element>,
     /// Имена прототипов (в нижнем регистре) по их номерам: в порядке загрузки из `gameobjects.xml`
@@ -89,11 +94,25 @@ impl Game {
 
     pub fn open(root: PathBuf) -> Result<Self> {
         let mut models = HashMap::new();
+        let mut looks = HashMap::new();
         let registry = xml::load(&root.join("data/models/animmodels.xml"))?;
         for m in registry.children_named("model") {
             if let (Some(id), Some(file)) = (m.attr("id"), m.attr("file")) {
                 // Повтор id: движок берёт первую запись.
-                models.entry(id.to_ascii_lowercase()).or_insert_with(|| file.to_string());
+                let id = id.to_ascii_lowercase();
+                if models.contains_key(&id) {
+                    continue;
+                }
+                models.insert(id.clone(), file.to_string());
+                let num = |a: &xml::Element, k: &str| a.attr(k).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(-1);
+                let acts: Vec<(usize, i32, i32)> = m
+                    .children_named("action")
+                    .filter_map(|a| Some((crate::anim::ACTIONS.iter().position(|&n| Some(n) == a.attr("name"))?, num(a, "skin"), num(a, "cfg"))))
+                    .filter(|&(_, s, c)| s >= 0 || c >= 0)
+                    .collect();
+                if !acts.is_empty() {
+                    looks.insert(id, acts);
+                }
             }
         }
 
@@ -130,7 +149,7 @@ impl Game {
             .unwrap_or(100.0);
         let config = read_config(&root);
         let order_ids = order.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
-        Ok(Self { root, models, prototypes, order, order_ids, textures, relations, difficulty, death, article_period, config })
+        Ok(Self { root, models, looks, skin_counts: Default::default(), prototypes, order, order_ids, textures, relations, difficulty, death, article_period, config })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
@@ -141,6 +160,35 @@ impl Game {
     /// Все модели `animmodels.xml`: id и файл.
     pub fn model_files(&self) -> Vec<(String, PathBuf)> {
         self.models.iter().map(|(k, f)| (k.clone(), self.resolve(f))).collect()
+    }
+
+    /// Скин и конфигурация, которые модели задаёт действие (-1 — не задаёт); последняя запись действия побеждает.
+    pub fn action_look(&self, id: &str, action: usize) -> (i32, i32) {
+        let mut out = (-1, -1);
+        for &(a, s, c) in self.looks.get(&id.to_ascii_lowercase()).map_or(&[][..], |v| v.as_slice()) {
+            if a == action {
+                out = (if s >= 0 { s } else { out.0 }, if c >= 0 { c } else { out.1 });
+            }
+        }
+        out
+    }
+
+    /// Число скинов модели; нет модели — 0.
+    pub fn skin_count(&self, id: &str) -> usize {
+        let id = id.to_ascii_lowercase();
+        if let Some(&n) = self.skin_counts.lock().unwrap().get(&id) {
+            return n;
+        }
+        let n = self.model_file(&id).and_then(|p| crate::formats::gam::Model::load(&p).ok()).map_or(0, |m| m.skins.len());
+        self.skin_counts.lock().unwrap().insert(id, n);
+        n
+    }
+
+    /// Скин остова модели из `skins` (`AnimatedModel::GetWreckSkin`): всегда последний скин модели (решение
+    /// пользователя 18.10.2026, а не скин действия `DEATH1`, как у retruxxextra) — так у колеса может быть два
+    /// скина, а у кабины для раскраски сколько угодно.
+    pub fn wreck_skin(&self, _id: &str, skins: usize) -> usize {
+        skins.saturating_sub(1)
     }
 
     pub fn model_file(&self, id: &str) -> Option<PathBuf> {

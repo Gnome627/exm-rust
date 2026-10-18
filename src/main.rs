@@ -42,6 +42,7 @@ mod towns;
 mod ui;
 mod world;
 mod vehicle;
+mod skins;
 mod weapongroups;
 
 use anyhow::{bail, Context, Result};

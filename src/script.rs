@@ -701,8 +701,13 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 moving: false,
                 holder: None,
                 slot: None,
+                skin: 0,
             });
             sh.world.created.push(id);
+            // Машина: `CreateObject` → `SetRandomSkin` (выбирает бой: ему известны модели частей).
+            if sh.world.get(id).is_some_and(|e| matches!(e.kind, Kind::Vehicle(_))) {
+                sh.world.random_skins.push(id);
+            }
             let team = sh.world.get(id).is_some_and(|e| is_team(&e.class));
             drop(sh);
             if team {
@@ -882,8 +887,41 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
-                // Раскраски из сцены пока нет (долг `Skin`) — случайная тоже не выбирается.
-                "SetRandomSkin" | "SetSkin" => f!(move |_, _: Variadic<Value>| Ok(())),
+                // Скин (`PhysicObj::GetSkin`, `SetSkin`; `Vehicle::SetRandomSkin`). Машину, про модели частей
+                // которой бой ещё не знает (только что создана), случайным скином наделит бой в своём шаге.
+                "GetSkin" => f!(move |lua, _: Variadic<Value>| Ok(shared(lua).borrow().world.get(id).map_or(0, |e| e.skin))),
+                "SetSkin" => f!(move |lua, (_, skin): (Value, i32)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let w = &mut sh.world;
+                    let skin = match w.skin_cache.parts(id) {
+                        Some(parts) => crate::skins::set(&w.skin_cache, parts, skin),
+                        None => skin,
+                    };
+                    if let Some(e) = w.get_mut(id) {
+                        e.skin = skin;
+                    }
+                    Ok(())
+                }),
+                "SetRandomSkin" => f!(move |lua, _: Variadic<Value>| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let sh = &mut *sh;
+                    if !sh.world.get(id).is_some_and(|e| matches!(e.kind, Kind::Vehicle(_))) {
+                        return Ok(());
+                    }
+                    match sh.world.skin_cache.parts(id).cloned() {
+                        Some(parts) => {
+                            if let Some(skin) = crate::skins::random(&sh.world.skin_cache, &sh.world.skins_to_load, &parts, &mut sh.rand) {
+                                if let Some(e) = sh.world.get_mut(id) {
+                                    e.skin = skin;
+                                }
+                            }
+                        }
+                        None => sh.world.random_skins.push(id),
+                    }
+                    Ok(())
+                }),
                 // Очередь команд ИИ (`Obj::StackOpen`, `StackClose`, `StackLoop`, `Team::SetDestination`).
                 "StackOpen" | "StackClose" | "StackLoop" | "SetDestination" => {
                     let key = key.to_string();
@@ -2495,6 +2533,7 @@ impl Script {
                 moving: false,
                 holder: None,
                 slot: None,
+                skin: 0,
             });
             sh.triggers.push(trigger);
         }

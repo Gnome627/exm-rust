@@ -58,6 +58,8 @@ pub struct Entity {
     /// Гнездо машины, в котором стоит часть (`VehiclePart::m_partName`): тогда родитель — машина
     /// (`ComplexPhysicObj::m_vehicleParts`).
     pub slot: Option<String>,
+    /// Номер скина (`PhysicObj::m_skinNumber`; свойство `Skin` сцены, `SetSkin`, `SetRandomSkin`; -1 — остов).
+    pub skin: i32,
 }
 
 impl Entity {
@@ -85,6 +87,7 @@ impl Entity {
             moving: false,
             holder: None,
             slot: None,
+            skin: 0,
         }
     }
 }
@@ -269,6 +272,13 @@ pub struct World {
     pub met_objs: Vec<i32>,
     /// Ворота городов (`GateState`, `GateTime`): их ведёт бой, сейв пишет отсюда.
     pub gates: HashMap<i32, (u8, f32)>,
+    /// Скины, которые карта грузит моделям (`servers.xml`, `params="skins: …;"`); нет модели — все.
+    pub skins_to_load: HashMap<String, Vec<usize>>,
+    /// Машины, которым скрипт просит случайный скин (`SetRandomSkin`, `CreateNewObject` машины): выбирает бой,
+    /// ему нужны модели частей.
+    pub random_skins: Vec<i32>,
+    /// Скины моделей частей машин, которые знает бой (`skins::SkinCache`).
+    pub skin_cache: crate::skins::SkinCache,
     /// Группы оружия машины игрока (`WeaponGroupManager`).
     pub weapon_groups: crate::weapongroups::WeaponGroups,
     /// Номера частей машины из сейва по гнёздам (верхним регистром) для `create_vehicle`.
@@ -451,6 +461,7 @@ impl World {
                 moving: false,
                 holder: None,
                 slot: None,
+                skin: obj.attr("Skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             });
             if let Some(exit) = obj.attr("ExitLocation").map(str::trim).filter(|x| !x.is_empty()) {
                 self.exit_locations.insert(id, exit.to_string());

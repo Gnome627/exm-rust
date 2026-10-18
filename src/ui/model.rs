@@ -327,13 +327,26 @@ impl ModelWnd {
 
     /// `ComplexModelWnd::SetupForVehicle`: части и колёса машины относительно середины их габаритов; орудия —
     /// без своего поворота (`AddOneNode(..., false, ...)`), колёса — в повороте крепления.
-    pub fn set_vehicle(&mut self, game: &Game, prototype: &str, refit: &[(String, String)]) -> bool {
+    pub fn set_vehicle(&mut self, game: &Game, prototype: &str, refit: &[(String, String)], skin: i32) -> bool {
         let Ok(spec) = crate::vehicle::build_with(game, prototype, refit) else {
             self.nodes.clear();
             return false;
         };
+        // Скин машины частям и колёсам — если их модель его носит (`Vehicle::SetSkin`, `HasPartSkin`).
+        let mut parts: crate::skins::PartModels = spec.parts.iter().filter(|p| !p.slot.is_empty()).map(|p| (p.slot.to_ascii_uppercase(), p.model.to_ascii_lowercase())).collect();
+        parts.sort();
+        let part_skin = crate::skins::part_skin(game, &parts, crate::skins::set(game, &parts, skin));
+        let skin_of = |m: &str| -> usize {
+            if !crate::skins::has_part_skin(game, m, part_skin) {
+                0
+            } else if part_skin == crate::skins::WRECK {
+                crate::render::SKIN_WRECK
+            } else {
+                part_skin as usize
+            }
+        };
         let guns: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
-        let mut nodes: Vec<(String, Mat4)> = Vec::new();
+        let mut nodes: Vec<(String, usize, Mat4)> = Vec::new();
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         let mut embrace = |m: &str, at: Mat4| {
             if let Some((_, (a, b))) = bounds(m) {
@@ -353,11 +366,11 @@ impl ModelWnd {
             if p.role != crate::vehicle::Role::Detail || gun {
                 embrace(&p.model, at);
             }
-            nodes.push((p.model.clone(), at));
+            nodes.push((p.model.clone(), skin_of(&p.model), at));
         }
         for w in &spec.wheels {
             embrace(&w.model, w.mount);
-            nodes.push((w.model.clone(), w.mount));
+            nodes.push((w.model.clone(), skin_of(&w.model), w.mount));
         }
         if nodes.is_empty() || lo.x > hi.x {
             self.nodes.clear();
@@ -368,7 +381,7 @@ impl ModelWnd {
         self.framing = Framing::Vehicle;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, 0, inv * at)).collect();
+        self.nodes = nodes.into_iter().map(|(m, s, at)| (m, s, 0, inv * at)).collect();
         self.anim = None;
         self.placed();
         true
@@ -421,12 +434,18 @@ impl ModelWnd {
     /// `ContextModelWnd::ShowImageByPrototypeId0`: кабина и кузов — моделью (скин 0), машина и орудие — сборкой,
     /// гаджет — моделью со своим скином (`SkinNum`), товар и квестовый предмет — моделью. Прочее не показывается.
     pub fn show_prototype(&mut self, game: &Game, prototype: &str) -> bool {
+        self.show_painted(game, prototype, 0)
+    }
+
+    /// То же со скином машины (`ShowImageByObjId0`: машина — своим, кабина и кузов — машины, на которой стоят,
+    /// снятые — машины игрока).
+    pub fn show_painted(&mut self, game: &Game, prototype: &str, skin: i32) -> bool {
         self.angle = (self.default_x, 0.0);
         let class = game.prototype_attr(prototype, "Class").unwrap_or("");
         let model = game.prototype_model(prototype);
         let ok = match class {
-            "Cabin" | "Basket" => model.is_some_and(|m| self.set_model(m, 0)),
-            "Vehicle" => self.set_vehicle(game, prototype, &[]),
+            "Cabin" | "Basket" => model.is_some_and(|m| self.set_model(m, if skin == crate::skins::WRECK { crate::render::SKIN_WRECK } else { skin.max(0) as usize })),
+            "Vehicle" => self.set_vehicle(game, prototype, &[], skin),
             "CompoundGun" => self.set_gun(game, prototype),
             c if is_gun_class(c) => self.set_gun(game, prototype),
             "Gadget" => {

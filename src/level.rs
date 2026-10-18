@@ -96,6 +96,9 @@ pub struct Placement {
     /// Прототип и группировка объекта (детям заготовок по ним заводятся объекты реестра).
     pub prototype: String,
     pub belong: i32,
+    /// Скин и конфигурация мешей узла (`skin`, `cfg` в `world.xml`).
+    pub skin: usize,
+    pub cfg: usize,
 }
 
 /// Цель со здоровьем, собранная из нескольких расстановок: турель (дот и орудие).
@@ -158,6 +161,9 @@ pub struct Level {
     /// Высота купола неба над камерой в его середине.
     pub sky_dome_height: f32,
     pub light: Light,
+    /// Скины, которые карта грузит моделям (`servers.xml`: `AnimatedModelsServer`, `params="skins: …;"`,
+    /// `DefineSkinsToLoad`); нет модели — все скины.
+    pub skins_to_load: HashMap<String, Vec<usize>>,
     /// Дороги и обрывы готовой геометрией: по ней и рисуют, и ездят.
     pub roads: Vec<crate::roads::RoadBatch>,
     pub grass: PathBuf,
@@ -341,7 +347,9 @@ impl Level {
             _ => None,
         };
 
+        let skins_to_load = skins_to_load(&dir);
         Ok(Self {
+            skins_to_load,
             name: name.to_string(),
             dir,
             keys,
@@ -455,6 +463,24 @@ fn load_light(game: &Game, keys: &HashMap<String, String>, weather: &str, time: 
     light
 }
 
+/// `servers.xml` карты: скины моделей из `params` (`skins: 0 1 2;`); пустой список — все.
+fn skins_to_load(dir: &std::path::Path) -> HashMap<String, Vec<usize>> {
+    let mut out = HashMap::new();
+    let Ok(doc) = xml::load(&dir.join("servers.xml")) else { return out };
+    for server in doc.children_named("AnimatedModelsServer") {
+        for item in server.children_named("Item") {
+            let (Some(id), Some(params)) = (item.attr("id"), item.attr("params")) else { continue };
+            let Some(start) = params.find("skins:") else { continue };
+            let Some(len) = params[start + 6..].find(';') else { continue };
+            let list: Vec<usize> = params[start + 6..start + 6 + len].split(|c: char| "(), ;\t".contains(c)).filter_map(|t| t.trim().parse().ok()).collect();
+            if !list.is_empty() {
+                out.insert(id.to_ascii_lowercase(), list);
+            }
+        }
+    }
+    out
+}
+
 fn parse_rot(v: Option<Vec<f32>>) -> Quat {
     match v.as_deref() {
         Some([x, y, z, w]) => {
@@ -482,7 +508,8 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
         if let Some(id) = node.attr("id") {
             let scale = node.attr_floats("scale").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ONE);
             if game.model_file(id).is_some() {
-                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner: None, wreck: None, object: String::new(), loose: false, prototype: String::new(), belong: -1 });
+                let num = |k: &str| node.attr(k).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner: None, wreck: None, object: String::new(), loose: false, prototype: String::new(), belong: -1, skin: num("skin"), cfg: num("cfg") });
             }
         }
     }
@@ -573,7 +600,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
     }
     if let Some(model) = game.prototype_model(proto) {
         if game.model_file(model).is_some() {
-            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, wreck: wreck("DestroyedModel"), object: name.to_string(), loose: false, prototype: proto.to_string(), belong });
+            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, wreck: wreck("DestroyedModel"), object: name.to_string(), loose: false, prototype: proto.to_string(), belong, skin: 0, cfg: 0 });
         }
         return;
     }
@@ -600,7 +627,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
                 let owner = Some(targets.len() - 1);
                 for part in spec.parts {
                     let (scale, rot, pos) = (base * part.local).to_scale_rotation_translation();
-                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, wreck: None, object: String::new(), loose: false, prototype: String::new(), belong: -1 });
+                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, wreck: None, object: String::new(), loose: false, prototype: String::new(), belong: -1, skin: 0, cfg: 0 });
                 }
             }
             Err(e) => eprintln!("объект {proto}: {e:#}"),
@@ -671,6 +698,8 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
                     loose: false,
                     prototype: String::new(),
                     belong: -1,
+                    skin: 0,
+                    cfg: 0,
                 }),
                 None => {
                     // Стены и турели баррикад стоят на земле, каждая на своей высоте.
@@ -729,6 +758,8 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
             loose: false,
             prototype: String::new(),
             belong: -1,
+            skin: 0,
+            cfg: 0,
         });
     }
 }

@@ -28,8 +28,6 @@ use std::f32::consts::{PI, TAU};
 const AIM_REACH: f32 = 600.0;
 /// Сколько секунд виден трассер.
 const TRACER_LIFE: f32 = 0.06;
-/// Скин обгоревшего остова (`SetSkin(8)` при гибели машины).
-const WRECK_SKIN: usize = 8;
 /// Обломки и отлетевшие колёса исчезают через минуту (`SetDeadTimer(60000)`).
 const DEBRIS_LIFE: f32 = 60.0;
 /// Ящик из убитой машины лежит две минуты (`LifeTime` прототипа `vanishingChest`).
@@ -401,8 +399,13 @@ pub struct Unit {
     /// Часть, в которую пришлось последнее попадание, и вид урона: от них зависит, как машина гибнет.
     last_hit_part: usize,
     last_damage: usize,
-    /// После гибели модели надо заменить на обгоревшие — это делает `sync`.
-    reskin: bool,
+    /// Скин машины (`m_skinNumber`) и тот, что надо надеть частям и колёсам в `sync` (`SetSkin`; гибель —
+    /// остов); надетый уходит в реестр (`skin_applied`), `skin_seen` — номер реестра, который машина уже взяла
+    /// (`None` — ещё ни одного: первый проходит `CheckSkin`).
+    skin: i32,
+    skin_pending: Option<i32>,
+    skin_applied: bool,
+    skin_seen: Option<i32>,
     /// Секунд после гибели и после того, как от остова в последний раз что-то отгорело; сколько
     /// частей уже отгорело (гибель от энергии).
     since_death: f32,
@@ -532,7 +535,10 @@ impl Unit {
             dead: false,
             last_hit_part: 0,
             last_damage: PIERCING,
-            reskin: false,
+            skin: 0,
+            skin_pending: None,
+            skin_applied: false,
+            skin_seen: None,
             since_death: 0.0,
             since_blow: 0.0,
             blown: 0,
@@ -628,7 +634,7 @@ impl Unit {
     /// отгорают части (`dead_step`). От воды — просто остов.
     /// Остов из сейва: машина уже мертва (без вспышки, обломков и подброса), часы гибели идут дальше.
     fn wreck_loaded(&mut self, physics: &mut physics::Physics, since: f32, damage: usize, blown: usize, absent: &[String], absent_wheels: &[usize]) {
-        (self.dead, self.reskin, self.health) = (true, true, 0.0);
+        (self.dead, self.skin_pending, self.health) = (true, Some(crate::skins::WRECK), 0.0);
         (self.last_damage, self.since_death, self.blown) = (damage.min(WATER), since, blown);
         physics.kill_car(&mut self.car, 0.0);
         // Слетевшие с остова части (`present="0"`): их нет — без обломков.
@@ -646,12 +652,20 @@ impl Unit {
         }
     }
 
+    /// Модели частей машины по гнёздам (`m_vehicleParts`).
+    fn part_models(&self) -> crate::skins::PartModels {
+        let mut parts: crate::skins::PartModels = self.parts.iter().filter(|p| !p.slot.is_empty()).map(|p| (p.slot.to_ascii_uppercase(), p.model.to_ascii_lowercase())).collect();
+        parts.sort();
+        parts
+    }
+
     fn die(&mut self, game: &Game, physics: &mut physics::Physics, seed: &mut u32) {
         if self.dead {
             return;
         }
         self.dead = true;
-        self.reskin = true;
+        // `Vehicle::OnDie`: `SetSkin(SKIN_WRECK)` — каждая часть надевает свой остов.
+        self.skin_pending = Some(crate::skins::WRECK);
         let chassis = physics.car_transform(&self.car);
         let death = &game.death;
         match self.last_damage {
@@ -810,14 +824,18 @@ impl Unit {
     /// Передать рендеру положения частей и колёс.
     fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer) {
         let hidden = Mat4::from_scale(Vec3::ZERO);
-        if std::mem::take(&mut self.reskin) {
-            // Остов: те же модели с обгоревшим скином. У кого такого скина нет — остаётся прежним.
-            for piece in self.parts.iter_mut().chain(&mut self.wheels) {
-                if let Some(old) = piece.handle {
-                    renderer.release_dynamic(old);
+        if let Some(skin) = self.skin_pending.take() {
+            // `Vehicle::SetSkin`: номер объекта, частям и колёсам — если их модель его носит (`HasPartSkin`).
+            let parts = self.part_models();
+            let skin = crate::skins::set(game, &parts, skin);
+            let part_skin = crate::skins::part_skin(game, &parts, skin);
+            for piece in self.parts.iter().chain(&self.wheels) {
+                if let Some(h) = piece.handle.filter(|_| crate::skins::has_part_skin(game, &piece.model, part_skin)) {
+                    renderer.set_dynamic_skin(game, h, if part_skin == crate::skins::WRECK { crate::render::SKIN_WRECK } else { part_skin as usize });
                 }
-                piece.handle = renderer.add_dynamic_skin(game, &piece.model, WRECK_SKIN);
             }
+            self.skin = skin;
+            self.skin_applied = true;
         }
         // Пропавшие насовсем части больше не рисуются: их модели уходят другим.
         for piece in self.parts.iter_mut().chain(&mut self.wheels) {
@@ -832,14 +850,14 @@ impl Unit {
             if let Some(a) = g.pending_action.take() {
                 for p in [g.base, g.barrel] {
                     if let Some(h) = self.parts.get(p).and_then(|p| p.handle) {
-                        renderer.set_dynamic_action(h, a, true);
+                        renderer.set_dynamic_action(game, h, a, true);
                     }
                 }
             }
         }
         for piece in self.parts.iter_mut().chain(&mut self.wheels) {
             if let (Some(a), Some(h)) = (piece.action.take(), piece.handle) {
-                renderer.set_dynamic_action(h, a, true);
+                renderer.set_dynamic_action(game, h, a, true);
             }
         }
         let chassis = physics.car_transform(&self.car);
@@ -2875,6 +2893,7 @@ impl Drive {
             }
         };
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
+        w.skins_to_load = level.skins_to_load.clone();
         match carry.as_mut().and_then(|c| c.passed.take()) {
             // Отношения переезжают с игроком (`Relationship` при `bContiniousMap` не перечитывается).
             Some(p) => {
@@ -3050,6 +3069,21 @@ impl Drive {
                     w.update_day_time(sh.world.time.list());
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
+                // Машины сцены (`ComplexPhysicObjPrototypeInfo::CreateObject` → `SetRandomSkin`, потом свойства
+                // узла — `Skin`, если он есть); посещённый мир не создаётся заново.
+                if !again {
+                    let sh = &mut *sh;
+                    for id in 0..sh.world.entities.len() as i32 {
+                        let had = sh.world.get(id).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))).map(|e| e.skin);
+                        let Some(had) = had else { continue };
+                        random_skin(game, &mut sh.world, &mut sh.rand, id, &[]);
+                        if sh.world.src.get(&id).is_some_and(|n| n.attr("Skin").is_some()) {
+                            if let Some(e) = sh.world.get_mut(id) {
+                                e.skin = had;
+                            }
+                        }
+                    }
+                }
                 drop(sh);
                 self.towns = {
                     let mut sh = script.shared.borrow_mut();
@@ -3166,7 +3200,34 @@ impl Drive {
 
     /// Шаг скриптов: реестр узнаёт, где машины и кто погиб, триггеры срабатывают, просьбы
     /// скриптов исполняются.
+    /// Скины машин: случайные по просьбе (`SetRandomSkin`, новые объекты), номер реестра — машине боя (при первой —
+    /// через `CheckSkin`, `_InternalCreateVisualPart`), надетый — обратно в реестр (остов — номером остова).
+    fn sync_skins(&mut self, game: &Game) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let sh = &mut *sh;
+        for id in std::mem::take(&mut sh.world.random_skins) {
+            random_skin(game, &mut sh.world, &mut sh.rand, id, &[]);
+        }
+        let to_load = sh.world.skins_to_load.clone();
+        for (n, id) in self.entities.iter().enumerate() {
+            let Some(id) = *id else { continue };
+            let Some(unit) = (if n == 0 { Some(&mut self.player) } else { self.others.get_mut(n - 1) }) else { continue };
+            sh.world.skin_cache.remember(game, id, &unit.part_models());
+            let Some(e) = sh.world.get_mut(id) else { continue };
+            if std::mem::take(&mut unit.skin_applied) {
+                e.skin = unit.skin;
+                unit.skin_seen = Some(unit.skin);
+            } else if !unit.dead && unit.skin_seen != Some(e.skin) {
+                let skin = if unit.skin_seen.is_none() { crate::skins::check(game, &to_load, &unit.part_models(), e.skin, n == 0) } else { e.skin };
+                unit.skin_seen = Some(e.skin);
+                unit.skin_pending = Some(skin);
+            }
+        }
+    }
+
     fn run_scripts(&mut self, game: &Game, level: &Level) {
+        self.sync_skins(game);
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
         {
@@ -4262,14 +4323,14 @@ impl Drive {
             renderer.set_dynamic(h, town_at * g.local);
             if std::mem::take(&mut g.dirty) {
                 let (action, elapsed) = g.animation();
-                renderer.set_dynamic_action(h, action, true);
+                renderer.set_dynamic_action(game, h, action, true);
                 renderer.set_dynamic_elapsed(h, elapsed);
             }
         }
         for turret in self.turrets.iter_mut() {
             if let Some(a) = turret.gun.pending_action.take() {
-                renderer.set_placement_action(turret.gun.base, a, true);
-                renderer.set_placement_action(turret.gun.barrel, a, true);
+                renderer.set_placement_action(game, turret.gun.base, a, true);
+                renderer.set_placement_action(game, turret.gun.barrel, a, true);
             }
         }
         for turret in self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0) {
@@ -4995,6 +5056,9 @@ impl Drive {
             let id = sh.world.add(e);
             sh.world.created.push(id);
             refit_basket(&mut sh.world, id, &refit);
+            // `ComplexPhysicObjPrototypeInfo::CreateObject`: `SetRandomSkin`.
+            let sh = &mut *sh;
+            random_skin(game, &mut sh.world, &mut sh.rand, id, &refit);
             if !refit.is_empty() {
                 self.refits.insert(id, refit);
             }
@@ -5064,10 +5128,12 @@ impl Drive {
         }
         {
             let mut sh = shared.borrow_mut();
+            let sh = &mut *sh;
             for &v in &members {
-                // `SetRandomSkin`: `skins.size() * rand() / 0x8000`.
-                sh.rand.next();
-                Self::join_team(&mut sh, team, v);
+                // `CaravanTeam::GenerateAndPlace`, `VagabondTeam`: `SetRandomSkin`.
+                let refit = self.refits.get(&v).cloned().unwrap_or_default();
+                random_skin(game, &mut sh.world, &mut sh.rand, v, &refit);
+                Self::join_team(sh, team, v);
             }
         }
         if kind == wanderers::Kind::Vagabond && !members.is_empty() {
@@ -5163,7 +5229,7 @@ impl Drive {
                 continue;
             };
             pos.y = level.terrain.height(pos.x, pos.z) + 2.0;
-            let refit = {
+            let (refit, skin) = {
                 let mut sh = shared.borrow_mut();
                 random_parts(game, &mut sh, &ask.vehicle)
             };
@@ -5171,6 +5237,7 @@ impl Drive {
             let (class, kind) = sh.world.class_of(&ask.vehicle);
             let mut e = world::Entity::new(String::new(), ask.vehicle.clone(), class, kind, ask.belong, None);
             e.pos = pos;
+            e.skin = skin.unwrap_or(0);
             let id = sh.world.add(e);
             sh.world.created.push(id);
             refit_basket(&mut sh.world, id, &refit);
@@ -5379,8 +5446,8 @@ fn next_path_point(points: &[Vec3], i: usize) -> Vec3 {
 /// Части машины, созданной `CreateRandomTargetObject`: каждое гнездо без части прототипа, куда
 /// часть встанет, получает случайный прототип, чей тип ресурса подходит гнезду (по номерам
 /// прототипов, `rand() * (n - 1) / 32767 + 0,5`); гнёзда обходятся стеком, как в оригинале. Скин —
-/// тоже `rand()` (скинов пока нет). Возвращает отличия от частей прототипа.
-fn random_parts(game: &Game, sh: &mut Shared, vehicle: &str) -> Vec<(String, String)> {
+/// случайный (`SetRandomSkin` в `CreateObject`). Возвращает отличия от частей прототипа и скин.
+fn random_parts(game: &Game, sh: &mut Shared, vehicle: &str) -> (Vec<(String, String)>, Option<i32>) {
     let slots = generator::slots(game, vehicle);
     let mut parts = generator::default_parts(game, vehicle);
     let fixed: HashSet<String> = parts.keys().cloned().collect();
@@ -5407,8 +5474,24 @@ fn random_parts(game: &Game, sh: &mut Shared, vehicle: &str) -> Vec<(String, Str
             }
         }
     }
-    sh.rand.next();
-    refit
+    let models = crate::skins::proto_parts(game, vehicle, &refit);
+    let skin = crate::skins::random(game, &sh.world.skins_to_load, &models, &mut sh.rand);
+    (refit, skin)
+}
+
+/// `Vehicle::SetRandomSkin` машине реестра: части — из реестра, а у машин без частей в реестре — прототипа с
+/// заменами `refit`. Нет кабины — скин прежний.
+fn random_skin(game: &Game, world: &mut world::World, rand: &mut combat::Rand, id: i32, refit: &[(String, String)]) {
+    let Some(proto) = world.get(id).filter(|e| matches!(e.kind, Kind::Vehicle(_))).map(|e| e.prototype.clone()) else { return };
+    let mut parts = crate::skins::world_parts(game, world, id);
+    if parts.is_empty() {
+        parts = crate::skins::proto_parts(game, &proto, refit);
+    }
+    if let Some(s) = crate::skins::random(game, &world.skins_to_load, &parts, rand) {
+        if let Some(e) = world.get_mut(id) {
+            e.skin = s;
+        }
+    }
 }
 
 fn refit_basket(world: &mut world::World, id: i32, refit: &[(String, String)]) {

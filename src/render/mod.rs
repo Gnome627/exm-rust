@@ -150,6 +150,9 @@ struct MaterialGpu {
 /// Модель подвижной: id из `animmodels.xml` (строчными), скин, конфигурация мешей.
 type ModelKey = (String, usize, usize);
 
+/// Скин остова (`m3d::SKIN_WRECK`): у каждой модели свой (`Game::wreck_skin`).
+pub const SKIN_WRECK: usize = usize::MAX;
+
 /// Модель в окне интерфейса: модель, скин, конфигурация, матрица; у анимированной — матрицы костей позы
 /// (анимацию ведёт окно, как `ModelWnd` оригинала, рендер двигает вершины).
 #[derive(Clone, Debug)]
@@ -328,6 +331,8 @@ pub struct Renderer {
     model_pipeline: wgpu::RenderPipeline,
     model_pipeline_two_sided: wgpu::RenderPipeline,
     models: Vec<ModelGpu>,
+    /// Модель, скин и конфигурация каждой статики.
+    static_keys: Vec<ModelKey>,
     /// Где лежит матрица каждой расстановки уровня: номер модели и номер её экземпляра.
     placement_slots: Vec<Option<(usize, u32)>>,
     /// Модели, которые двигаются: у каждой один экземпляр, матрица меняется каждый кадр. Шар
@@ -614,7 +619,8 @@ impl MaterialFactory<'_> {
 
     /// То же с конфигурацией мешей (`Configuration`).
     fn model_cfg(&mut self, model: &gam::Model, skin: usize, cfg: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
-        let skin = model.skins.get(skin).or(model.skins.first())?;
+        // Скин больше последнего — последний (`SgAnimatedModelNode::SetProperty(PROP_DM_SKIN)`).
+        let skin = model.skins.get(skin.min(model.skins.len().saturating_sub(1)))?;
         let mut materials = Vec::with_capacity(skin.len());
         for mat in skin {
             let shader = mat.shader.to_ascii_lowercase();
@@ -972,27 +978,33 @@ impl Renderer {
             textures: &mut textures,
         };
 
-        let mut by_model: HashMap<&str, Vec<[f32; 16]>> = HashMap::new();
+        // Статика по модели, скину и конфигурации (`SgAnimatedModelNode::ReadFromXmlNode`: `skin`, `cfg`; узел
+        // встаёт в `STAND1`, а действие задаёт свои скин и конфигурацию, если они у него есть).
+        type StaticKey<'a> = (&'a str, usize, usize);
+        let mut by_model: HashMap<StaticKey, Vec<[f32; 16]>> = HashMap::new();
         let shadowless: std::collections::HashSet<&str> = level.placements.iter().filter(|p| !p.casts_shadow).map(|p| p.model.as_str()).collect();
         let mut placement_keys = Vec::with_capacity(level.placements.len());
         for p in &level.placements {
             let m = Mat4::from_scale_rotation_translation(p.scale, p.rot, p.pos);
-            let list = by_model.entry(p.model.as_str()).or_default();
-            placement_keys.push((p.model.as_str(), list.len() as u32));
+            let (s, c) = game.action_look(&p.model, crate::anim::STAND1);
+            let key = (p.model.as_str(), if s >= 0 { s as usize } else { p.skin }, if c >= 0 { c as usize } else { p.cfg });
+            let list = by_model.entry(key).or_default();
+            placement_keys.push((key, list.len() as u32));
             list.push(m.to_cols_array());
         }
-        let mut model_index: HashMap<&str, usize> = HashMap::new();
+        let mut model_index: HashMap<StaticKey, usize> = HashMap::new();
         // Куда переехал каждый экземпляр после сортировки по клеткам.
-        let mut new_slot: HashMap<&str, Vec<u32>> = HashMap::new();
+        let mut new_slot: HashMap<StaticKey, Vec<u32>> = HashMap::new();
         let mut ids: Vec<_> = by_model.keys().copied().collect();
         ids.sort_unstable();
         let mut models = Vec::new();
+        let mut static_keys = Vec::new();
         for id in ids {
-            let instances = &by_model[id];
-            let Some(path) = game.model_file(id) else { continue };
+            let instances = &by_model[&id];
+            let Some(path) = game.model_file(id.0) else { continue };
             let loaded = gam::Model::load(&path).map_err(|e| format!("{e:#}")).and_then(|model| {
                 let radius = model_radius(&model);
-                let m = factory.model(&model, 0, Shading::Lit, &mut stats).ok_or_else(|| "нет скинов".to_string())?;
+                let m = factory.model_cfg(&model, id.1, id.2, Shading::Lit, &mut stats).ok_or_else(|| "нет скинов".to_string())?;
                 Ok((m, radius, model))
             });
             match loaded {
@@ -1014,9 +1026,10 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id), chunks, anim });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id.0), chunks, anim });
+                    static_keys.push((id.0.to_string(), id.1, id.2));
                 }
-                Err(e) => stats.failed_models.push(format!("{id}: {e}")),
+                Err(e) => stats.failed_models.push(format!("{}: {e}", id.0)),
             }
         }
 
@@ -1142,6 +1155,7 @@ impl Renderer {
             model_pipeline_two_sided,
             models,
             placement_slots,
+            static_keys,
             dynamic: Vec::new(),
             dynamic_keys: Vec::new(),
             dynamic_cache: HashMap::new(),
@@ -1446,6 +1460,7 @@ impl Renderer {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
             let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
+            let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 device: &self.device,
                 queue: &self.queue,
@@ -1463,8 +1478,16 @@ impl Renderer {
     }
 
     /// Действие подвижной (`PhysicBody::SetNodeAction`): без `restart` уже играющее (и не вставшее на последнем
-    /// кадре) не начинается заново. Нет такой анимации у модели — ничего.
-    pub fn set_dynamic_action(&mut self, handle: usize, action: usize, restart: bool) {
+    /// кадре) не начинается заново. Нет такой анимации у модели — анимация не меняется. Скин действия
+    /// (`<action skin>`: у остовов `DEATH1`, `DEATH2`) ставится всегда (`AnimatedModelsServer::SetItemProperty(8708)`).
+    pub fn set_dynamic_action(&mut self, game: &Game, handle: usize, action: usize, restart: bool) {
+        let model = self.dynamic_keys.get(handle).map(|k| k.0 .0.clone()).unwrap_or_default();
+        let (skin, _) = game.action_look(&model, action);
+        if skin >= 0 {
+            // Скин гибели (`DEATH1`, `DEATH2`) — остов, то есть последний скин модели.
+            let death = matches!(action, crate::anim::DEATH1 | crate::anim::DEATH2);
+            self.set_dynamic_skin(game, handle, if death { SKIN_WRECK } else { skin as usize });
+        }
         let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
         if !restart && !a.info.stuck() && a.info.current().is_some_and(|c| a.clips.remap.get(action) == Some(&(c as i32))) {
             return;
@@ -1472,11 +1495,31 @@ impl Renderer {
         a.info.set_action(&a.model, &a.clips, action);
     }
 
+    /// Скин подвижной (`PhysicBody::SetSkin` → `PROP_DM_SKIN`): материалы другого скина той же модели, анимация
+    /// и место остаются. `SKIN_WRECK` — скин остова модели.
+    pub fn set_dynamic_skin(&mut self, game: &Game, handle: usize, skin: usize) {
+        let Some((key, _)) = self.dynamic_keys.get(handle).cloned() else { return };
+        if key.1 == skin || key.0.is_empty() {
+            return;
+        }
+        let new = (key.0.clone(), skin, key.2);
+        if self.cached(game, &new).is_none() {
+            return;
+        }
+        self.dynamic[handle].materials = self.dynamic_cache[&new].1.clone();
+        self.dynamic_keys[handle].0 = new;
+    }
+
+    /// Скин подвижной сейчас.
+    pub fn dynamic_skin(&self, handle: usize) -> Option<usize> {
+        self.dynamic_keys.get(handle).map(|k| k.0 .1)
+    }
+
     /// Действие анимации расстановки (узел турели): у статики поза общая на модель, поэтому экземпляр уходит в
     /// подвижную модель со своей анимацией (место ей дальше задаёт `set_placement`).
-    pub fn set_placement_action(&mut self, placement: usize, action: usize, restart: bool) {
+    pub fn set_placement_action(&mut self, game: &Game, placement: usize, action: usize, restart: bool) {
         if let Some(&handle) = self.placement_dynamic.get(&placement) {
-            self.set_dynamic_action(handle, action, restart);
+            self.set_dynamic_action(game, handle, action, restart);
             return;
         }
         let Some(&Some((mi, inst))) = self.placement_slots.get(placement) else { return };
@@ -1502,10 +1545,12 @@ impl Renderer {
         // Экземпляр в статике сжимается в точку и не виден.
         self.queue.write_buffer(&self.models[mi].instances, inst as u64 * 64, bytemuck::cast_slice(&Mat4::from_scale(Vec3::ZERO).to_cols_array()));
         self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, chunks, anim: Some(Box::new(anim)) });
-        self.dynamic_keys.push(((String::new(), usize::MAX, 0), radius));
+        // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
+        // не уходит (её не отпускают).
+        self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
         let handle = self.dynamic.len() - 1;
         self.placement_dynamic.insert(placement, handle);
-        self.set_dynamic_action(handle, action, true);
+        self.set_dynamic_action(game, handle, action, true);
     }
 
     /// Сколько уже сыграно (`SetNodeElapsedAnimationTimeInMs`): недостающее время — шагом анимации.

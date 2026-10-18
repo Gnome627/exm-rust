@@ -953,21 +953,29 @@ impl Inventory {
     fn update_video(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let Some((wnd, _)) = self.video.as_ref() else { return };
         let shown = ui.wnds[*wnd].parent.is_some();
-        let want: Option<(String, String)> = if !shown {
+        let want: Option<(String, String, i32)> = if !shown {
             None
         } else if let Some(o) = self.hover {
-            let proto = drive.script.as_ref().and_then(|s| s.shared.borrow().world.get(o).map(|e| e.prototype.clone()));
-            proto.map(|p| (format!("o{o}"), p))
+            // Скин: машины — свой, кабины и кузова — машины, на которой стоят, или машины игрока.
+            let found = drive.script.as_ref().and_then(|s| {
+                let sh = s.shared.borrow();
+                let w = &sh.world;
+                let e = w.get(o)?;
+                let owner = e.parent.filter(|&p| w.get(p).is_some_and(|v| matches!(v.kind, crate::world::Kind::Vehicle(_)))).or_else(|| w.player_vehicle());
+                let skin = if matches!(e.kind, crate::world::Kind::Vehicle(_)) { e.skin } else { owner.and_then(|v| w.get(v)).map_or(0, |v| v.skin) };
+                Some((e.prototype.clone(), skin))
+            });
+            found.map(|(p, skin)| (format!("o{o}:{skin}"), p, skin))
         } else {
-            self.shop.as_ref().and_then(|s| s.row_at(ui, self.mouse.0, self.mouse.1)).map(|(_, p)| (format!("p{p}"), p))
+            self.shop.as_ref().and_then(|s| s.row_at(ui, self.mouse.0, self.mouse.1)).map(|(_, p)| (format!("p{p}"), p, 0))
         };
         let Some((_, view)) = self.video.as_mut() else { return };
         let key = want.as_ref().map(|w| w.0.clone());
         if key != self.video_shown {
             self.video_shown = key;
-            // `ShowImageByObjId0`: машина и орудие — сборкой, кабина и кузов — моделью (скин машины, у нас 0),
+            // `ShowImageByObjId0`: машина и орудие — сборкой, кабина и кузов — моделью со скином машины,
             // прочее — по прототипу.
-            let ok = want.is_some_and(|(_, p)| view.show_prototype(game, &p));
+            let ok = want.is_some_and(|(_, p, skin)| view.show_painted(game, &p, skin));
             if !ok {
                 view.clear(ui);
             }

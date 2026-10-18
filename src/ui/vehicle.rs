@@ -239,10 +239,12 @@ impl VehicleView {
                         .filter(|s| s.parent.is_some())
                         .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| world.get(o)).map_or(String::new(), |p| p.prototype.clone())))
                         .collect();
-                    let key = format!("{vehicle}:{}:{refit:?}", e.prototype);
+                    // Скин — машины (у примерки — машины игрока: `SetPartSkin(hackedVeh->GetSkin())`).
+                    let skin = world.get(base_vehicle).map_or(e.skin, |b| b.skin);
+                    let key = format!("{vehicle}:{}:{refit:?}:{skin}", e.prototype);
                     if self.model_shown != key {
                         self.model_shown = key;
-                        m.set_vehicle(game, &e.prototype, &refit);
+                        m.set_vehicle(game, &e.prototype, &refit, skin);
                     }
                 }
                 None => {
