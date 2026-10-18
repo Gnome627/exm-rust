@@ -91,5 +91,9 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.flags.z > 0.5) {
         color = color * in.color.rgb;
     }
+    // Окно с моделью интерфейса: непрозрачная поверх прозрачного фона текстуры.
+    if (g.weather.w > 0.5) {
+        return vec4<f32>(color, 1.0);
+    }
     return vec4<f32>(apply_fog(color, in.world), tex.a);
 }

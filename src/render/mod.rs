@@ -107,6 +107,27 @@ struct MaterialGpu {
     two_sided: bool,
 }
 
+/// Модель в окне интерфейса (`ModelWnd`): что рисовать в текстуру окна. Спрайт окна ссылается на неё
+/// по `key`.
+pub struct ModelView {
+    pub key: PathBuf,
+    /// Клиент окна в единицах интерфейса: по нему размер текстуры в пикселях (`GetFitTargetTextureSize`).
+    pub size: (f32, f32),
+    /// Модели (`ComplexModelWnd` — несколько частей): модель, скин, матрица.
+    pub items: Vec<(String, usize, Mat4)>,
+}
+
+/// Текстура окна с моделью: размер, цели (MSAA-цвет, глубина), общие данные кадра окна, экземпляры.
+struct Preview {
+    size: (u32, u32),
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    resolve: wgpu::TextureView,
+    globals: wgpu::Buffer,
+    bind: Option<wgpu::BindGroup>,
+    items: Vec<((String, usize), wgpu::Buffer)>,
+}
+
 struct ModelGpu {
     meshes: Vec<MeshGpu>,
     materials: Vec<MaterialGpu>,
@@ -283,6 +304,10 @@ pub struct Renderer {
     /// Плёнка под меню игры (`OldFilm`) и включена ли она.
     film: film::FilmPass,
     pub film_on: bool,
+    /// Лайтмап карты — привязки общих данных окон с моделями строятся с ним.
+    lightmap_view: wgpu::TextureView,
+    /// Окна с моделями на ближайший кадр (`ModelWnd::OnPaint`).
+    previews: HashMap<PathBuf, Preview>,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -1067,6 +1092,8 @@ impl Renderer {
             ui: ui::UiPass::new(&device, &queue, format),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             film_on: false,
+            lightmap_view: lightmap,
+            previews: HashMap::new(),
             device,
             queue,
         })
@@ -1099,6 +1126,7 @@ impl Renderer {
             }
         };
         let view = upload_texture(&self.device, &self.queue, &tex);
+        self.lightmap_view = view.clone();
         self.globals_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &self.globals_layout,
@@ -1151,7 +1179,153 @@ impl Renderer {
         if let Some(handle) = self.dynamic_free.get_mut(&key).and_then(Vec::pop) {
             return Some(handle);
         }
-        if !self.dynamic_cache.contains_key(&key) {
+        self.cached(game, &key)?;
+        let (meshes, materials, radius) = self.dynamic_cache[&key].clone();
+        let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks });
+        self.dynamic_keys.push((key, radius));
+        Some(self.dynamic.len() - 1)
+    }
+
+    /// Окна с моделями на ближайший кадр (`ModelWnd::OnPaint`): текстура окна в его размер на экране,
+    /// модели — в общий кэш подвижных. Окна, которых нет в списке, забываются вместе с текстурой.
+    pub fn set_model_views(&mut self, game: &Game, views: Vec<ModelView>) {
+        let keep: std::collections::HashSet<&PathBuf> = views.iter().map(|v| &v.key).collect();
+        let gone: Vec<PathBuf> = self.previews.keys().filter(|k| !keep.contains(k)).cloned().collect();
+        for k in gone {
+            self.previews.remove(&k);
+            self.ui.gpu.remove(&k);
+        }
+        let (sw, sh) = self.ui.space;
+        for v in views {
+            let px = ((v.size.0 * self.size.0 as f32 / sw).ceil().max(1.0) as u32, (v.size.1 * self.size.1 as f32 / sh).ceil().max(1.0) as u32);
+            if self.previews.get(&v.key).is_none_or(|p| p.size != px) {
+                let resolve = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("model wnd"),
+                    size: wgpu::Extent3d { width: px.0, height: px.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let resolve = resolve.create_view(&Default::default());
+                self.ui.gpu.insert(v.key.clone(), self.ui.bind_view(&self.device, &resolve));
+                let globals = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("model wnd globals"),
+                    size: std::mem::size_of::<Globals>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let preview = Preview {
+                    size: px,
+                    color: attachment(&self.device, self.format, px.0, px.1),
+                    depth: attachment(&self.device, DEPTH_FORMAT, px.0, px.1),
+                    resolve,
+                    globals,
+                    bind: None,
+                    items: Vec::new(),
+                };
+                self.previews.insert(v.key.clone(), preview);
+            }
+            let mut items = Vec::new();
+            for (model, skin, m) in &v.items {
+                let key = (model.to_ascii_lowercase(), *skin);
+                if self.cached(game, &key).is_none() {
+                    continue;
+                }
+                let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&[m.to_cols_array()]),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                items.push((key, buffer));
+            }
+            // `SetTargetTextureLens`: 45° по длинной стороне текстуры, ближняя и дальняя плоскости 1 и 1000,
+            // камера в начале координат смотрит вдоль +z. Свет — один направленный (-1, -1, -1); его цвета
+            // оригинал не задаёт (в памяти что было), берём рассеянный свет сцены и белый направленный.
+            // Тумана и теней нет, альфа — 1 (`weather.w`).
+            let aspect = px.0 as f32 / px.1 as f32;
+            let half = 0.785_398_2f32 * 0.5;
+            let fov_y = if px.0 >= px.1 { 2.0 * (half.tan() / aspect).atan() } else { half * 2.0 };
+            let mut g = self.globals;
+            g.view_proj = Mat4::perspective_lh(fov_y, aspect, 1.0, 1000.0).to_cols_array_2d();
+            g.camera = [0.0, 0.0, 0.0, 1.0];
+            g.forward = [0.0, 0.0, 1.0, 0.0];
+            g.sun = Vec3::ONE.normalize().extend(0.0).into();
+            g.diffuse = [1.0, 1.0, 1.0, 1.0];
+            g.params[2] = 1.0e6;
+            g.params[3] = 2.0e6;
+            g.weather = [0.0, 0.0, 0.0, 1.0];
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("model wnd globals"),
+                layout: &self.globals_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.previews[&v.key].globals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.lightmap_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+                ],
+            });
+            let p = self.previews.get_mut(&v.key).expect("окно с моделью заведено выше");
+            self.queue.write_buffer(&p.globals, 0, bytemuck::bytes_of(&g));
+            p.bind = Some(bind);
+            p.items = items;
+        }
+    }
+
+    /// Нарисовать окна с моделями в их текстуры (`RenderToTexStart` … `RenderToTexFinish`).
+    fn draw_previews(&self, encoder: &mut wgpu::CommandEncoder) {
+        for p in self.previews.values() {
+            let Some(bind) = &p.bind else { continue };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("model wnd"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &p.color,
+                    resolve_target: Some(&p.resolve),
+                    // `ClearViewport(M3DCLEAR_CZ, 0)`: прозрачный чёрный.
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &p.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, bind, &[]);
+            for two_sided in [false, true] {
+                pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
+                for (key, instances) in &p.items {
+                    let Some((meshes, materials, _)) = self.dynamic_cache.get(key) else { continue };
+                    pass.set_vertex_buffer(1, instances.slice(..));
+                    for mesh in meshes {
+                        let material = &materials[mesh.material];
+                        if material.two_sided != two_sided {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &material.bind_group, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Модель и скин — в кэш подвижных (с диска читается один раз).
+    fn cached(&mut self, game: &Game, key: &(String, usize)) -> Option<()> {
+        let (model_id, skin) = (key.0.as_str(), key.1);
+        if !self.dynamic_cache.contains_key(key) {
             let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
             let mut factory = MaterialFactory {
                 device: &self.device,
@@ -1165,16 +1339,7 @@ impl Renderer {
             let (meshes, materials) = factory.model(&model, skin, Shading::Lit, &mut self.stats)?;
             self.dynamic_cache.insert(key.clone(), (meshes, materials, model_radius(&model)));
         }
-        let (meshes, materials, radius) = self.dynamic_cache[&key].clone();
-        let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks });
-        self.dynamic_keys.push((key, radius));
-        Some(self.dynamic.len() - 1)
+        Some(())
     }
 
     /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
@@ -1494,6 +1659,9 @@ impl Renderer {
         }
         if self.film_on {
             self.film.draw(&self.device, &self.queue, &mut encoder, target);
+        }
+        if !self.ui.sprites.is_empty() {
+            self.draw_previews(&mut encoder);
         }
         self.ui.draw(&self.device, &self.queue, &mut encoder, target);
         self.queue.submit([encoder.finish()]);

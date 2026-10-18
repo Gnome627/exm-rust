@@ -322,6 +322,10 @@ pub struct Inventory {
     workshop_building: Option<i32>,
     /// Окно сведений (`ItemInfoWnd`): предмет под курсором, его строки, высота курсора.
     hover: Option<i32>,
+    /// Панель модели предмета (`VideoWnd`, `IW_WND_VIDEO`): окно, его `ContextModelWnd` и что в нём показано
+    /// (`o<номер>` — предмет склада, `p<прототип>` — строка магазина).
+    video: Option<(usize, super::model::ModelWnd)>,
+    video_shown: Option<String>,
     info: Vec<super::iteminfo::Row>,
     cursor_h: f32,
     /// Окна кабины и кузова (`CabinWnd`, `BasketWnd`) и гнёзда частей на них (`VehiclePartWnd`).
@@ -373,6 +377,14 @@ impl Inventory {
         let cabin = inventory.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\cabinwnd.xml", i));
         let basket = inventory.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\basketwnd.xml", i));
         let ground = ui.load(game, "data\\if\\dialogs_16_9\\groundwnd.xml", panel);
+        // `VideoWnd::GameDataSetup`: `wndModel` — образец `ContextModelWnd`.
+        let video = ui.load(game, "data\\if\\dialogs_16_9\\videownd.xml", panel).and_then(|v| {
+            let p = ui.find(v, "wndModel")?;
+            let m = ui.from_pattern(p, "ContextModelWnd");
+            ui.move_first(v, m);
+            ui.detach(v);
+            Some((v, super::model::ModelWnd::context(m)))
+        });
         // Картинка-заглушка и тёмный фон кабины и кузова (`wndDisabledBg`, `wndHidePictureBg`)
         // нужны, когда кабины или кузова нет; у нас они всегда есть.
         for w in [cabin, basket].into_iter().flatten() {
@@ -493,7 +505,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots: super::slots::Slots::new(ui), bags_shown: false, garage, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -571,6 +583,12 @@ impl Inventory {
             g.show_trade(ui, self.panel, trade);
         }
         attach(ui, self.ground_wnd, field, self.panel);
+        // `OnInventory`, `OnShop`: панель модели предмета (`PANEL_VIDEO`); сделка в мастерской её убирает.
+        attach(ui, self.video.as_ref().map(|v| v.0), field || shop, self.panel);
+        // Экран под модель нарисован в окне «земли» и магазина — панель модели лежит поверх них.
+        if let Some(v) = self.video.as_ref().map(|v| v.0).filter(|&v| ui.wnds[v].parent == Some(self.panel)) {
+            ui.move_first(self.panel, v);
+        }
         attach(ui, self.shop.as_ref().map(|s| s.wnd), shop, self.panel);
         // Журнал заданий и журнал (`OnQuestLog`, `OnJournal`: панель `PANEL_PALM`).
         attach(ui, self.questlog.as_ref().map(|q| q.wnd), tab == Some("Questlog"), self.panel);
@@ -656,7 +674,7 @@ impl Inventory {
             }
             "Journal" => {
                 if let Some(j) = self.journal.as_mut() {
-                    j.shown(ui, drive);
+                    j.shown(ui, drive, game);
                 }
             }
             "Map" => self.map_shown(ui, drive, game),
@@ -753,7 +771,7 @@ impl Inventory {
             } else if tab == "Map" {
                 self.map_shown(ui, drive, game);
             } else if let Some(j) = self.journal.as_mut().filter(|_| tab == "Journal") {
-                j.shown(ui, drive);
+                j.shown(ui, drive, game);
             }
             return false;
         }
@@ -917,11 +935,40 @@ impl Inventory {
         self.cur_tab = Some("Inventory");
     }
 
+    /// Панель модели предмета (`VideoWnd`): предмет склада или гнезда под курсором (`ItemWnd::ShowVideoWnd` →
+    /// `ShowModelByObjId`), иначе строка магазина под курсором (`WareList::ShowVideo` → `ShowModelByPrototypeId`);
+    /// ушёл курсор — пусто (`HideModel`). Модель вращается каждый кадр.
+    fn update_video(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        let Some((wnd, _)) = self.video.as_ref() else { return };
+        let shown = ui.wnds[*wnd].parent.is_some();
+        let want: Option<(String, String)> = if !shown {
+            None
+        } else if let Some(o) = self.hover {
+            let proto = drive.script.as_ref().and_then(|s| s.shared.borrow().world.get(o).map(|e| e.prototype.clone()));
+            proto.map(|p| (format!("o{o}"), p))
+        } else {
+            self.shop.as_ref().and_then(|s| s.row_at(ui, self.mouse.0, self.mouse.1)).map(|(_, p)| (format!("p{p}"), p))
+        };
+        let Some((_, view)) = self.video.as_mut() else { return };
+        let key = want.as_ref().map(|w| w.0.clone());
+        if key != self.video_shown {
+            self.video_shown = key;
+            // `ShowImageByObjId0`: машина и орудие — сборкой, кабина и кузов — моделью (скин машины, у нас 0),
+            // прочее — по прототипу.
+            let ok = want.is_some_and(|(_, p)| view.show_prototype(game, &p));
+            if !ok {
+                view.clear(ui);
+            }
+        }
+        view.tick(ui);
+    }
+
     /// Снимки складов под окна.
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         if !self.open {
             return;
         }
+        self.update_video(ui, drive, game);
         self.report_met(drive);
         match self.cur_tab {
             Some("Questlog") => {
@@ -931,7 +978,7 @@ impl Inventory {
             }
             Some("Journal") => {
                 if let Some(j) = self.journal.as_mut() {
-                    j.refresh(ui, drive);
+                    j.refresh(ui, drive, game);
                 }
             }
             Some("Map") if self.map_local => {
@@ -1202,6 +1249,18 @@ impl Inventory {
     /// Мышь сдвинулась (координаты интерфейса 1920×1080).
     pub fn mouse_move(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, x: f32, y: f32) {
         self.mouse = (x, y);
+        if let Some(j) = self.journal.as_mut() {
+            j.motion(x, y);
+        }
+        if let Some(q) = self.questlog.as_mut() {
+            q.model_motion(x, y);
+        }
+        if let Some((_, v)) = self.video.as_mut() {
+            v.motion(x, y);
+        }
+        if let Some(g) = self.garage.as_mut() {
+            g.motion(x, y);
+        }
         if self.talking {
             if let Some(t) = self.talk.as_mut() {
                 t.mouse_move(ui, x, y);
@@ -1371,6 +1430,12 @@ impl Inventory {
             if self.bar.as_mut().is_some_and(|b| ui.wnds[b.wnd].parent.is_some() && b.press(ui, x, y)) {
                 return false;
             }
+            if self.cur_tab == Some("Questlog") && self.questlog.as_mut().is_some_and(|q| q.model_press(ui, x, y)) {
+                return false;
+            }
+            if self.video.as_mut().is_some_and(|(w, v)| ui.wnds[*w].parent.is_some() && v.press(ui, x, y)) {
+                return false;
+            }
             if self.cur_tab == Some("Questlog") && self.questlog.as_mut().is_some_and(|q| q.press(ui, x, y)) {
                 return false;
             }
@@ -1425,6 +1490,12 @@ impl Inventory {
             return false;
         }
         // Отпущена.
+        if let Some(q) = self.questlog.as_mut() {
+            q.model_release();
+        }
+        if let Some((_, v)) = self.video.as_mut() {
+            v.release();
+        }
         if let Some(npc) = self.bar.as_mut().filter(|b| ui.wnds[b.wnd].parent.is_some()).and_then(|b| b.release(ui, x, y)) {
             self.begin_talk(ui, drive, npc);
             return false;

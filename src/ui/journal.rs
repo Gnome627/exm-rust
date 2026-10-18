@@ -346,6 +346,9 @@ pub struct QuestLogView {
     items_wnd: Option<usize>,
     items_list: Option<CheckList>,
     items_diz: Option<TextBox>,
+    /// Модель выбранного предмета (`wndPicture` → `ContextModelWnd`) и надо ли её поставить заново.
+    items_view: Option<super::model::ModelWnd>,
+    items_want: bool,
     item_mode: bool,
     complete_filter: u16,
     list: QuestList,
@@ -405,13 +408,16 @@ impl QuestLogView {
         // Квестовые предметы (`QuestItemsWnd`, отдельное окно `IW_WND_QUEST_ITEMS`).
         let items_wnd = ui.load(game, "data\\if\\dialogs_16_9\\questitemswnd.xml", wnd);
         let items_list = items_wnd.and_then(|w| ui.find(w, "wndItemsList")).map(|p| CheckList::new(ui, p));
+        let items_diz = items_wnd.and_then(|w| ui.find(w, "wndDiz")).map(|d| TextBox::new(ui, d));
+        // Картинка предмета — `ContextModelWnd` из образца (`QuestItemsWnd::GameDataSetup`): первым ребёнком окна.
+        let items_view = items_wnd.zip(items_wnd.and_then(|w| ui.find(w, "wndPicture"))).map(|(w, p)| {
+            let m = ui.from_pattern(p, "ContextModelWnd");
+            ui.wnds[m].caption.clear();
+            ui.move_first(w, m);
+            super::model::ModelWnd::context(m)
+        });
         if let (Some(w), Some(l)) = (items_wnd, items_list.as_ref()) {
             ui.move_first(w, l.wnd);
-        }
-        let items_diz = items_wnd.and_then(|w| ui.find(w, "wndDiz")).map(|d| TextBox::new(ui, d));
-        // Картинка предмета (`ContextModelWnd` — модель) пока не рисуется.
-        if let Some(p) = items_wnd.and_then(|w| ui.find(w, "wndPicture")) {
-            ui.wnds[p].style |= WS_NOFRAME;
         }
         if let Some(w) = items_wnd {
             ui.detach(w);
@@ -428,6 +434,8 @@ impl QuestLogView {
             items_wnd,
             items_list,
             items_diz,
+            items_view,
+            items_want: false,
             item_mode: false,
             complete_filter: FILTER_ALL,
             list: QuestList::default(),
@@ -455,6 +463,16 @@ impl QuestLogView {
 
     /// Журнал изменился (события квестов, метки) — список заново (`CreateItems`).
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        // `OnItemsListSelChanged`: модель выбранного предмета (`ShowImageByPrototypeId0`); вращается каждый кадр.
+        if let Some(v) = self.items_view.as_mut() {
+            if std::mem::take(&mut self.items_want) {
+                let name = self.items_list.as_ref().and_then(|l| l.sel.and_then(|i| l.items.get(i))).map(|i| i.name.clone());
+                if !name.is_some_and(|n| v.show_prototype(game, &n)) {
+                    v.clear(ui);
+                }
+            }
+            v.tick(ui);
+        }
         let version = drive.script.as_ref().map(|s| s.shared.borrow().journal.version);
         if self.seen.is_some() && self.seen == version {
             return;
@@ -590,9 +608,27 @@ impl QuestLogView {
     /// `OnItemsListSelChanged`: описание предмета — строка `<прототип>_diz`.
     fn show_item_diz(&mut self, ui: &Ui) {
         let name = self.items_list.as_ref().and_then(|l| l.sel.and_then(|i| l.items.get(i))).map(|i| i.name.clone());
+        self.items_want = true;
         if let Some(d) = self.items_diz.as_mut() {
             let s = name.map(|n| ui.string(&format!("{n}_diz"))).unwrap_or_default();
             d.set(ui, &s, false);
+        }
+    }
+
+    /// Вращение модели предмета мышью (`ItemModelWnd::OnMouseButton0`, `OnMouseMove`).
+    pub fn model_press(&mut self, ui: &Ui, x: f32, y: f32) -> bool {
+        self.item_mode && self.items_view.as_mut().is_some_and(|v| v.press(ui, x, y))
+    }
+
+    pub fn model_motion(&mut self, x: f32, y: f32) {
+        if let Some(v) = self.items_view.as_mut() {
+            v.motion(x, y);
+        }
+    }
+
+    pub fn model_release(&mut self) {
+        if let Some(v) = self.items_view.as_mut() {
+            v.release();
         }
     }
 
@@ -1134,6 +1170,9 @@ struct EncView {
     list: CheckList,
     diz: TextBox,
     model: usize,
+    /// Модель выбранного (`ContextModelWnd`) и надо ли её поставить заново (`OnSubjectChanged`).
+    view: super::model::ModelWnd,
+    want_model: bool,
     /// Что показано: тема и счётчик журнала (`SubjectList::Update` при смене).
     shown: Option<(usize, u64)>,
     combo_pressed: bool,
@@ -1150,21 +1189,40 @@ impl EncView {
         let diz = TextBox::new(ui, ui.find(wnd, "wndDiz")?);
         let model = ui.from_pattern(ui.find(wnd, "wndModel")?, "ContextModelWnd");
         ui.wnds[model].caption.clear();
-        // `MoveChildToFirstPosition`: список, над ним выбор темы.
+        // `ContextModelWnd::CreateFromPattern` ставит себя первым ребёнком (`MoveChildToFirstPosition`), потом
+        // `EncyclopaediaWnd` — список, над ним выбор темы.
+        ui.move_first(wnd, model);
         ui.move_first(wnd, list.wnd);
         if let Some(c) = combo.wnd {
             ui.move_first(wnd, c);
         }
         ui.detach(wnd);
-        Some(EncView { wnd, combo, list, diz, model, shown: None, combo_pressed: false })
+        let view = super::model::ModelWnd::context(model);
+        Some(EncView { wnd, combo, list, diz, model, view, want_model: false, shown: None, combo_pressed: false })
     }
 
     fn theme(&self) -> usize {
         self.combo.selected().map_or(0, |t| t.0 as usize)
     }
 
-    /// `SubjectList::Update`: строки темы, выбрана первая; описание и картинка выбранного.
-    fn update(&mut self, ui: &mut Ui, sh: &crate::script::Shared) {
+    /// `SubjectList::Update`: строки темы, выбрана первая; описание и картинка выбранного. Модель — каждый кадр
+    /// (`ItemModelWnd::OnNewFrame`).
+    fn update(&mut self, ui: &mut Ui, sh: &crate::script::Shared, game: &Game) {
+        self.update_list(ui, sh);
+        if std::mem::take(&mut self.want_model) {
+            let subject = self.list.sel.and_then(|i| self.list.items.get(i)).map(|i| i.name.clone()).unwrap_or_default();
+            use crate::journal::*;
+            let model = !subject.is_empty() && !matches!(self.theme(), THEME_AFFIXES | THEME_CLANS);
+            // `ShowImageByPrototypeId`: по классу прототипа; что не показывается — пусто.
+            let ok = model && self.view.show_prototype(game, &subject);
+            if !ok {
+                self.view.clear(ui);
+            }
+        }
+        self.view.tick(ui);
+    }
+
+    fn update_list(&mut self, ui: &mut Ui, sh: &crate::script::Shared) {
         let theme = self.theme();
         let key = (theme, sh.journal.version);
         if self.shown == Some(key) {
@@ -1225,6 +1283,7 @@ impl EncView {
             _ => None,
         };
         ui.wnds[self.model].class = if ui.wnds[self.model].image.is_some() { "ImageWnd".into() } else { "ContextModelWnd".into() };
+        self.want_model = true;
     }
 
     fn press(&mut self, ui: &mut Ui, x: f32, y: f32) -> bool {
@@ -1244,7 +1303,7 @@ impl EncView {
             self.subject_changed(ui);
             return true;
         }
-        false
+        self.view.press(ui, x, y)
     }
 }
 
@@ -1327,22 +1386,22 @@ impl JournalView {
     }
 
     /// Перед показом (`OnBeforeAddToWndStation` → `SetCurTab`).
-    pub fn shown(&mut self, ui: &mut Ui, drive: &Drive) {
+    pub fn shown(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let tab = self.cur;
         self.set_tab(ui, tab);
         self.seen = None;
-        self.refresh(ui, drive);
+        self.refresh(ui, drive, game);
     }
 
     /// История и книги по журналу скриптов.
-    pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
+    pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
         if let (Some(rep), 2) = (self.reputation.as_mut(), self.cur) {
             rep.update(ui, &sh);
         }
         if let (Some(e), 4) = (self.enc.as_mut(), self.cur) {
-            e.update(ui, &sh);
+            e.update(ui, &sh, game);
         }
         // Статистика — каждый кадр (`StatsWnd::OnNewFrame`); описание игрока — `<прототип>_diz`.
         if let (Some(st), 3) = (self.stats.as_mut(), self.cur) {
@@ -1422,7 +1481,17 @@ impl JournalView {
     }
 
     /// Кнопка вкладки (`OnWndNotify`): отношения, статистика и энциклопедия пока не сделаны.
+    /// Мышь двигается (`ItemModelWnd::OnMouseMove`: вращение модели мышью).
+    pub fn motion(&mut self, x: f32, y: f32) {
+        if let Some(e) = self.enc.as_mut() {
+            e.view.motion(x, y);
+        }
+    }
+
     pub fn release(&mut self, ui: &mut Ui, x: f32, y: f32) {
+        if let Some(e) = self.enc.as_mut() {
+            e.view.release();
+        }
         let hit = self.button_at(ui, x, y);
         if let (Some(i), true) = (hit, hit == self.pressed.take()) {
             if i < 5 {

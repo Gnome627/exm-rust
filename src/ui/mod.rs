@@ -18,6 +18,7 @@ pub mod iteminfo;
 pub mod journal;
 pub mod map;
 pub mod menu;
+pub mod model;
 pub mod msgbox;
 pub mod shop;
 pub mod slots;
@@ -195,6 +196,8 @@ pub struct Wnd {
     pub show_anim: Option<Anim>,
     pub hide_anim: Option<Anim>,
     pub progress: Option<Progress>,
+    /// Модель окна на этот кадр (`ModelWnd`): ставит `model::ModelWnd::tick`.
+    pub model: Option<model::WndModel>,
 }
 
 /// Подсказка (`m_toolTipTimeOut`, `m_toolTipWnd`): окно под курсором, сколько ещё ждать или держать (мс),
@@ -385,6 +388,7 @@ impl Ui {
             show_anim: None,
             hide_anim: None,
             progress: None,
+            model: None,
         };
         let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
         ui.load_frames(game);
@@ -592,6 +596,7 @@ impl Ui {
             offset: (0.0, 0.0),
             show_anim: node.children_named("Animations").flat_map(|a| a.children_named("AnimationOnShow")).next().map(Anim::read),
             hide_anim: node.children_named("Animations").flat_map(|a| a.children_named("AnimationOnHide")).next().map(Anim::read),
+            model: None,
             // `ProgressBarWnd::ReadFromXmlNode`; цвет полосы по умолчанию — цвет схемы 1.
             progress: (a("class") == "ProgressBarWnd").then(|| Progress {
                 min: 0.0,
@@ -793,6 +798,15 @@ impl Ui {
             }
             return;
         }
+        // `ModelWnd::OnPaint`: рамка, поверх — текстура с моделью в клиент окна (у `ContextModelWnd` — во всё окно).
+        if let Some(m) = w.model.as_ref().filter(|m| !m.items.is_empty()) {
+            if !m.full {
+                self.paint_frame(w, original, clipped, out);
+            }
+            let c = if m.full { Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h) } else { w.client() };
+            self.imaged(original, clipped, &c, m.color, Some(m.key.clone()), [0.0, 0.0, 1.0, 1.0], out);
+            return;
+        }
         if w.class == "ImageWnd" {
             let c = w.client();
             self.imaged(original, clipped, &c, self.resolve(w.color), w.image.clone(), [0.0, 0.0, 1.0, 1.0], out);
@@ -800,6 +814,19 @@ impl Ui {
         }
         self.paint_frame(w, original, clipped, out);
         self.draw_wnd_text(w, original, clipped, out);
+    }
+
+    /// Окна с моделями, чьи текстуры есть среди спрайтов кадра: что рисовать рендеру (`render::ModelView`).
+    pub fn model_views(&self, sprites: &[Sprite]) -> Vec<crate::render::ModelView> {
+        let used: std::collections::HashSet<&PathBuf> = sprites.iter().filter_map(|s| s.texture.as_ref()).collect();
+        self.wnds
+            .iter()
+            .filter_map(|w| {
+                let m = w.model.as_ref().filter(|m| used.contains(&m.key))?;
+                let size = if m.full { (w.bounds.w, w.bounds.h) } else { let c = w.client(); (c.w, c.h) };
+                Some(crate::render::ModelView { key: m.key.clone(), size, items: m.items.clone() })
+            })
+            .collect()
     }
 
     /// `Wnd::DrawWndText`: подпись цветом текста окна по его выравниванию и переносу.

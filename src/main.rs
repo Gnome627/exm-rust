@@ -708,6 +708,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };
                 let mouse = args.mouse.iter().last().map(|&(_, x, y, _)| (x, y));
                 ui.overlay(mouse, &mut renderer.ui.sprites);
+                let views = ui.model_views(&renderer.ui.sprites);
+                renderer.set_model_views(game, views);
                 renderer.film_on = menu.film();
             }
             None => {
@@ -1495,6 +1497,8 @@ impl App {
                                 ui.tick_tooltip(mouse, dt_ms);
                             }
                             ui.overlay((!self.captured).then_some(mouse), &mut state.renderer.ui.sprites);
+                            let views = ui.model_views(&state.renderer.ui.sprites);
+                            state.renderer.set_model_views(&self.game, views);
                         }
                         state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film());
                         state.renderer.render(&view, &state.camera);

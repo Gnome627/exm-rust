@@ -967,6 +967,7 @@ impl FadingList {
             show_anim: None,
             hide_anim: None,
             progress: None,
+            model: None,
         };
         let id = ui.add(item, self.wnd);
         let color = ui.resolve(0);

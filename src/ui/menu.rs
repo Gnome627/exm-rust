@@ -466,6 +466,7 @@ fn blank(class: &str, bounds: Rect, style: u32, pane: &str) -> Wnd {
         show_anim: None,
         hide_anim: None,
         progress: None,
+        model: None,
     }
 }
 

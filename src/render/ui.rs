@@ -51,6 +51,8 @@ pub struct UiPass {
     sampler: wgpu::Sampler,
     white: wgpu::BindGroup,
     textures: HashMap<PathBuf, Option<wgpu::BindGroup>>,
+    /// Текстуры, нарисованные на видеокарте (окна с моделями): ключ спрайта и привязка.
+    pub gpu: HashMap<PathBuf, wgpu::BindGroup>,
     /// Спрайты на ближайший кадр и размер пространства интерфейса.
     pub sprites: Vec<Sprite>,
     pub space: (f32, f32),
@@ -132,7 +134,12 @@ impl UiPass {
         });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, white, textures: HashMap::new(), sprites: Vec::new(), space: (1920.0, 1080.0) }
+        UiPass { pipeline, layout, sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: (1920.0, 1080.0) }
+    }
+
+    /// Привязка текстуры с видеокарты для спрайтов (`gpu`).
+    pub fn bind_view(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        Self::bind(device, &self.layout, &self.sampler, view)
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -152,7 +159,7 @@ impl UiPass {
         }
         for s in &self.sprites {
             let Some(path) = &s.texture else { continue };
-            if self.textures.contains_key(path) {
+            if self.textures.contains_key(path) || self.gpu.contains_key(path) {
                 continue;
             }
             if let Some(tex) = memory_texture(path) {
@@ -182,7 +189,7 @@ impl UiPass {
         // Подряд идущие спрайты с одной текстурой — одним вызовом.
         let mut batches: Vec<(Option<&PathBuf>, std::ops::Range<u32>)> = Vec::new();
         for s in &self.sprites {
-            if s.texture.as_ref().is_some_and(|p| self.textures.get(p).is_none_or(|b| b.is_none())) {
+            if s.texture.as_ref().is_some_and(|p| !self.gpu.contains_key(p) && self.textures.get(p).is_none_or(|b| b.is_none())) {
                 continue;
             }
             let c = s.color;
@@ -215,7 +222,7 @@ impl UiPass {
         pass.set_vertex_buffer(0, buffer.slice(..));
         for (tex, range) in batches {
             let bind = match tex {
-                Some(p) => self.textures.get(p).and_then(|b| b.as_ref()).unwrap_or(&self.white),
+                Some(p) => self.gpu.get(p).or_else(|| self.textures.get(p).and_then(|b| b.as_ref())).unwrap_or(&self.white),
                 None => &self.white,
             };
             pass.set_bind_group(0, bind, &[]);

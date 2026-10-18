@@ -15,7 +15,7 @@ struct Globals {
     splits: vec4<f32>,
     shadow_vp: array<mat4x4<f32>, 3>,
     // Погода: x — сдвиг облаков, y — сила тени (`ShadowTransparency` / 128), z — тени есть (1)
-    // или нет (0), w — не занято.
+    // или нет (0), w — окно с моделью интерфейса (1: альфа 1, `ModelWnd`).
     weather: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;

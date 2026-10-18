@@ -126,6 +126,11 @@ pub struct GarageView {
     pub showroom_open: bool,
     /// Нажатое окно (ждёт отпускания над собой).
     pressed: Option<usize>,
+    /// Машина в окне характеристик и в окне машин (`wndTruckPicture` → `ComplexModelWnd`) и что в них показано.
+    left_model: Option<super::model::ModelWnd>,
+    left_shown: String,
+    room_model: Option<super::model::ModelWnd>,
+    room_shown: String,
 }
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
@@ -193,14 +198,18 @@ impl GarageView {
             let pattern_pane = ui.wnds[pattern].pane.clone();
             lists.push(CbList { kind, wnd: l, list_bg, prev, next, pattern, pattern_pane, rows: Vec::new(), first: -1, last: -1, bounds, sel: None });
         }
-        // Характеристики машины: картинку машины (3D-модель) не рисуем, вкладка — характеристики.
+        // Характеристики машины: модель машины (`VehicleWnd::GameDataSetup`: `wndTruckPicture` → `ComplexModelWnd`),
+        // вкладка — характеристики.
         let left = ui.load(game, "data\\if\\dialogs_16_9\\characteristicwnd_left.xml", panel);
         let (mut left_name, mut vchar, mut tabs) = (None, None, [None; 3]);
+        let mut left_model = None;
         if let Some(l) = left {
-            for name in ["wndTruckPicture", "wndCBCharacteristics"] {
-                if let Some(w) = ui.find(l, name) {
-                    ui.detach(w);
-                }
+            if let Some(w) = ui.find(l, "wndTruckPicture") {
+                let m = ui.from_pattern(w, "ComplexModelWnd");
+                left_model = Some(super::model::ModelWnd::complex(ui, m));
+            }
+            if let Some(w) = ui.find(l, "wndCBCharacteristics") {
+                ui.detach(w);
             }
             left_name = ui.find(l, "lblName");
             vchar = ui.load(game, "data\\if\\dialogs_16_9\\vehiclecharacteristicswnd.xml", l);
@@ -218,13 +227,16 @@ impl GarageView {
             ui.detach(t);
             tw
         });
-        // Машины мастерской (`WorkshopVehicleWnd::GameDataSetup`): модели машины нет, вкладка —
-        // характеристики (`ShowTab(TAB_ID_VEHICLE_CHARACTERISTICS)`), окно кабины и кузова — отцеплено.
+        // Машины мастерской (`WorkshopVehicleWnd::GameDataSetup`): модель машины, вкладка — характеристики
+        // (`ShowTab(TAB_ID_VEHICLE_CHARACTERISTICS)`), окно кабины и кузова — отцеплено.
+        let mut room_model = None;
         let showroom = ui.load(game, "data\\if\\dialogs_16_9\\workshopvehiclewnd.xml", panel).map(|w| {
-            for name in ["wndTruckPicture", "wndCBCharacteristics"] {
-                if let Some(c) = ui.find(w, name) {
-                    ui.detach(c);
-                }
+            if let Some(c) = ui.find(w, "wndTruckPicture") {
+                let m = ui.from_pattern(c, "ComplexModelWnd");
+                room_model = Some(super::model::ModelWnd::complex(ui, m));
+            }
+            if let Some(c) = ui.find(w, "wndCBCharacteristics") {
+                ui.detach(c);
             }
             for (name, key) in [("btnPrev", "showPrev"), ("btnNext", "showNext"), ("btnSkinPrev", "showSkin"), ("btnSkinNext", "showSkin")] {
                 if let Some(b) = ui.find(w, name) {
@@ -241,7 +253,7 @@ impl GarageView {
             room
         });
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_name, vchar, vals, tabs, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None })
+        Some(GarageView { wnd, left, left_name, vchar, vals, tabs, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, left_model, left_shown: String::new(), room_model, room_shown: String::new() })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
@@ -592,6 +604,15 @@ impl GarageView {
             ui.wnds[w].caption = stat(&s, name).to_string();
         }
         let _ = self.vchar;
+        // Модели машин: своя слева, показанная в окне машин справа (`SetObjId`; смена частей — `SetupModel`).
+        if let Some(m) = self.left_model.as_mut() {
+            m.show_vehicle(game, world, vehicle, &mut self.left_shown);
+            m.tick(ui);
+        }
+        if let (Some(m), Some(room)) = (self.room_model.as_mut(), self.showroom.as_ref()) {
+            m.show_vehicle(game, world, room.cur, &mut self.room_shown);
+            m.tick(ui);
+        }
     }
 
     /// Подписи сделки (`UpdateOnCurTradeStateChanged`): сумма для игрока со знаком (платит — минус,
@@ -629,12 +650,30 @@ impl GarageView {
     /// Нажатие левой кнопки над мастерской: `true` — нажатие её.
     pub fn press(&mut self, ui: &Ui, x: f32, y: f32) -> bool {
         self.pressed = self.hit(ui, x, y);
+        if self.pressed.is_none() {
+            // Вращение машины мышью (`ComplexModelWnd::OnMouseButton0`).
+            for m in [self.left_model.as_mut(), self.room_model.as_mut()].into_iter().flatten() {
+                if on_screen(ui, m.wnd) && m.press(ui, x, y) {
+                    return true;
+                }
+            }
+        }
         self.pressed.is_some()
+    }
+
+    /// `ComplexModelWnd::OnMouseMove` при вращении мышью.
+    pub fn motion(&mut self, x: f32, y: f32) {
+        for m in [self.left_model.as_mut(), self.room_model.as_mut()].into_iter().flatten() {
+            m.motion(x, y);
+        }
     }
 
     /// Отпускание: щелчок по кнопке, нажатой над ней же, — действие (`OnWndNotify`).
     #[allow(clippy::too_many_arguments)]
     pub fn release(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, x: f32, y: f32) -> Option<Action> {
+        for m in [self.left_model.as_mut(), self.room_model.as_mut()].into_iter().flatten() {
+            m.release();
+        }
         let hit = self.hit(ui, x, y).filter(|&w| self.pressed == Some(w));
         self.pressed = None;
         let w = hit?;
