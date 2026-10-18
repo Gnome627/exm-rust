@@ -534,30 +534,42 @@ impl Inventory {
                 script.shared.borrow_mut().world.close_ground(v);
             }
         }
-        ui.detach(self.panel);
+        ui.hide_animated(self.panel);
         self.open = false;
     }
 
     /// Панель — поверх всего (`ShowWindow(IW_DLG_MOTHER_PANEL)`).
     fn attach_panel(&self, ui: &mut Ui) {
-        if ui.wnds[self.panel].parent.is_none() {
-            let root = ui.root;
-            ui.wnds[self.panel].parent = Some(root);
-            ui.wnds[root].children.insert(0, self.panel);
-        }
+        // `ShowWindow(IW_DLG_MOTHER_PANEL)`: панель въезжает (`AnimationOnShow`).
+        let root = ui.root;
+        ui.show_animated(root, self.panel, true);
     }
 
     /// Показать вкладку (`ShowPanels`): снаряжение — кузов и «землю», `None` — площадь города.
     fn set_view(&mut self, ui: &mut Ui, tab: Option<&'static str>) {
+        // Панели появляются и уходят своими анимациями (`AnimationOnShow`, `AnimationOnHide`); «ладонь», сменяющая
+        // «ладонь» (журналы, карты), — без анимации (`AdjustAnimationOnShowPanels`).
+        let palms = [self.questlog.as_ref().map(|q| q.wnd), self.journal.as_ref().map(|j| j.wnd), self.local_map.as_ref().map(|m| m.wnd), self.global_map.as_ref().map(|m| m.wnd)];
+        let palm_tab = |t: Option<&str>| matches!(t, Some("Questlog" | "Journal" | "Map"));
+        let palm_swap = palm_tab(self.cur_tab) && palm_tab(tab);
         let attach = |ui: &mut Ui, w: Option<usize>, on: bool, panel: usize| {
             let Some(w) = w else { return };
             let here = ui.wnds[w].parent == Some(panel);
-            if on && !here {
-                ui.wnds[w].parent = Some(panel);
+            let immediate = palm_swap && palms.contains(&Some(w));
+            if on && (!here || ui.is_hiding(w)) {
                 // Вкладки — под рамками и кнопками панели: в конец списка детей.
-                ui.wnds[panel].children.push(w);
+                if immediate {
+                    ui.detach(w);
+                    ui.attach_now(panel, w, false);
+                } else {
+                    ui.show_animated(panel, w, false);
+                }
             } else if !on && here {
-                ui.detach(w);
+                if immediate {
+                    ui.detach(w);
+                } else {
+                    ui.hide_animated(w);
+                }
             }
         };
         // В пути «Инвентарь» — кузов и «земля»; в городе — кузов и магазин поверх площади города
@@ -927,7 +939,7 @@ impl Inventory {
 
     /// Выезд из города (`LeaveTown` → `Hide`): панель закрывается, вкладки — снова для пути.
     fn leave(&mut self, ui: &mut Ui) {
-        ui.detach(self.panel);
+        ui.hide_animated(self.panel);
         self.open = false;
         self.town = None;
         self.leave_town = Some(self.leave_town.unwrap_or(false));

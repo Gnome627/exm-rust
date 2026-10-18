@@ -255,11 +255,33 @@ pub struct Pane {
 #[derive(Clone, Debug)]
 pub struct Anim {
     pub enabled: bool,
+    /// Вид (`AnimationType`): 0 — `USER` (точки из атрибутов), 1…16 — `TO_LEFT`, `TO_BEYOND_LEFT`, `TO_RIGHT`, … по
+    /// порядку оригинала; −1 — неизвестный (анимации нет).
+    pub kind: i32,
     pub start: (f32, f32),
     pub end: (f32, f32),
     pub speed: f32,
     pub accel: f32,
     pub delay: f32,
+}
+
+/// Виды анимации окна по порядку `AnimationType` (с `USER`).
+const ANIM_KINDS: [&str; 17] = [
+    "USER", "TO_LEFT", "TO_BEYOND_LEFT", "TO_RIGHT", "TO_BEYOND_RIGHT", "TO_TOP", "TO_BEYOND_TOP", "TO_BOTTOM", "TO_BEYOND_BOTTOM", "TO_LEFTTOP", "TO_BEYOND_LEFTTOP", "TO_LEFTBOTTOM",
+    "TO_BEYOND_LEFTBOTTOM", "TO_RIGHTTOP", "TO_BEYOND_RIGHTTOP", "TO_RIGHTBOTTOM", "TO_BEYOND_RIGHTBOTTOM",
+];
+
+/// Идущая анимация окна (`m_currentAnimation`): откуда, куда, скорость, ускорение, задержка, сколько прошло; у
+/// скрытия окно по концу отцепляется (`m_bSuspendedUnlink`).
+#[derive(Clone, Debug)]
+struct Running {
+    start: (f32, f32),
+    end: (f32, f32),
+    speed: f32,
+    accel: f32,
+    delay: f32,
+    elapsed: f32,
+    hide: bool,
 }
 
 impl Anim {
@@ -269,7 +291,13 @@ impl Anim {
             let v: Vec<f32> = e.attr(k).unwrap_or("").split_whitespace().filter_map(|t| t.parse().ok()).collect();
             (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0))
         };
-        Anim { enabled: num("animationEnabled") != 0.0, start: pt("animationStartPt"), end: pt("animationEndPt"), speed: num("animationSpeed"), accel: num("animationAccel"), delay: num("animationDelayTime") }
+        let kind = ANIM_KINDS.iter().position(|&k| Some(k) == e.attr("animationType").map(str::trim)).map_or(-1, |i| i as i32);
+        Anim { enabled: num("animationEnabled") != 0.0, kind, start: pt("animationStartPt"), end: pt("animationEndPt"), speed: num("animationSpeed"), accel: num("animationAccel"), delay: num("animationDelayTime") }
+    }
+
+    /// `AnimationInfo::CanAnimate`.
+    pub fn can_animate(&self) -> bool {
+        self.enabled && self.kind >= 0
     }
 }
 
@@ -354,6 +382,12 @@ pub struct Ui {
     /// Цвета схемы (`m_colors`): обычный, выбранный, под мышью, выключенное окно, выключенный и
     /// обычный текст.
     colors: [u32; 6],
+    /// Идущие анимации окон и их места без анимации (`m_baseOrigin`).
+    running: HashMap<usize, Running>,
+    base: HashMap<usize, (f32, f32)>,
+    /// Окна, ждущие показа, пока со своего места уезжает другое (`CanChildPanelBeLaunchedNow`): родитель, окно,
+    /// вперёд ли в детях.
+    pending: Vec<(usize, usize, bool)>,
 }
 
 impl Ui {
@@ -392,7 +426,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors };
+        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), pending: Vec::new() };
         ui.load_frames(game);
         ui
     }
@@ -522,8 +556,206 @@ impl Ui {
 
     /// Убрать окно из детей родителя (`RemoveChild`); само окно остаётся в списке, но не рисуется.
     pub fn detach(&mut self, id: usize) {
+        // Отцепленное сразу — без анимации, на своём месте.
+        self.stop_anim(id);
+        self.pending.retain(|&(_, w, _)| w != id);
         if let Some(p) = self.wnds[id].parent.take() {
             self.wnds[p].children.retain(|&c| c != id);
+        }
+    }
+
+    fn stop_anim(&mut self, id: usize) {
+        if self.running.remove(&id).is_some() {
+            if let Some(&(x, y)) = self.base.get(&id) {
+                (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = (x, y);
+            }
+        }
+    }
+
+    /// Окно в станции (цепочка родителей доходит до корня).
+    fn in_station(&self, mut id: usize) -> bool {
+        loop {
+            if id == self.root {
+                return true;
+            }
+            match self.wnds[id].parent {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// Окно уезжает (`m_bSuspendedUnlink`): ещё на экране, но уже скрыто.
+    pub fn is_hiding(&self, id: usize) -> bool {
+        self.running.get(&id).is_some_and(|r| r.hide)
+    }
+
+    /// Показать окно (`AddChild` → `OnAfterAddToWndStation` → `StartAnimation(m_onShowAnimation)`): уезжающее — едет
+    /// обратно с того места, где оно сейчас; новое ждёт, пока с его места уезжает другое окно того же родителя
+    /// (`CanChildPanelBeLaunchedNow`). `front` — первым в детях (поверх), иначе последним.
+    pub fn show_animated(&mut self, parent: usize, id: usize, front: bool) {
+        if self.is_hiding(id) && self.wnds[id].parent == Some(parent) {
+            self.start_anim(id, false, true);
+            return;
+        }
+        if self.wnds[id].parent == Some(parent) || self.pending.iter().any(|&(_, w, _)| w == id) {
+            return;
+        }
+        let r = self.base_rect(id);
+        let blocked = self.running.iter().any(|(&w, run)| run.hide && self.wnds[w].parent == Some(parent) && overlaps(&self.base_rect(w), &r));
+        if blocked {
+            self.pending.push((parent, id, front));
+            return;
+        }
+        self.attach_now(parent, id, front);
+        if self.in_station(id) {
+            self.start_tree(id);
+        }
+    }
+
+    /// `OnAfterAddToWndStation`: окно и все его потомки начинают свои анимации показа (дети — раньше родителя).
+    fn start_tree(&mut self, id: usize) {
+        for c in self.wnds[id].children.clone() {
+            self.start_tree(c);
+        }
+        let can = self.wnds[id].show_anim.as_ref().is_some_and(|a| a.can_animate());
+        if can && !self.running.get(&id).is_some_and(|r| !r.hide) {
+            self.start_anim(id, false, false);
+        }
+    }
+
+    /// Показать без анимации (`SetOnShowAnimationImmediate`).
+    pub fn attach_now(&mut self, parent: usize, id: usize, front: bool) {
+        self.base.entry(id).or_insert((self.wnds[id].bounds.x, self.wnds[id].bounds.y));
+        if self.wnds[id].parent == Some(parent) {
+            return;
+        }
+        if self.wnds[id].parent.is_some() {
+            self.detach(id);
+        }
+        self.wnds[id].parent = Some(parent);
+        if front {
+            self.wnds[parent].children.insert(0, id);
+        } else {
+            self.wnds[parent].children.push(id);
+        }
+    }
+
+    /// Скрыть окно (`RemoveChild`): с анимацией скрытия оно уезжает и отцепляется по её концу, без неё — сразу.
+    pub fn hide_animated(&mut self, id: usize) {
+        self.pending.retain(|&(_, w, _)| w != id);
+        if self.wnds[id].parent.is_none() || self.is_hiding(id) {
+            return;
+        }
+        let can = self.wnds[id].hide_anim.as_ref().is_some_and(|a| a.can_animate());
+        if !can || !self.in_station(id) {
+            self.detach(id);
+            return;
+        }
+        let animating = self.running.contains_key(&id);
+        self.start_anim(id, true, animating);
+    }
+
+    /// Место окна без анимации.
+    fn base_rect(&self, id: usize) -> Rect {
+        let b = self.wnds[id].bounds;
+        let (x, y) = self.base.get(&id).copied().unwrap_or((b.x, b.y));
+        Rect::new(x, y, b.w, b.h)
+    }
+
+    /// `Wnd::StartAnimation`: `TO_x` — въезд из-за края родителя на своё место, `TO_BEYOND_x` — выезд со своего
+    /// места за край; `interpolate` — от того места, где окно сейчас.
+    fn start_anim(&mut self, id: usize, hide: bool, interpolate: bool) {
+        let anim = if hide { self.wnds[id].hide_anim.clone() } else { self.wnds[id].show_anim.clone() };
+        let Some(a) = anim.filter(|a| a.can_animate()) else {
+            if hide {
+                self.detach(id);
+            }
+            return;
+        };
+        let Some(parent) = self.wnds[id].parent else { return };
+        let base = *self.base.entry(id).or_insert((self.wnds[id].bounds.x, self.wnds[id].bounds.y));
+        let (pw, ph) = (self.wnds[parent].bounds.w, self.wnds[parent].bounds.h);
+        let b = self.wnds[id].bounds;
+        let cur = (b.x, b.y);
+        let (bl, bt, br, bb) = (-b.w, -b.h, pw, ph);
+        let (x0, y0) = cur;
+        let into = |from: (f32, f32)| (if interpolate { cur } else { from }, base);
+        let out = |to: (f32, f32)| (if interpolate { cur } else { base }, to);
+        let (start, end) = match a.kind {
+            0 => (if interpolate { cur } else { a.start }, a.end),
+            1 => into((br, y0)),
+            2 => out((bl, y0)),
+            3 => into((bl, y0)),
+            4 => out((br, y0)),
+            5 => into((x0, bb)),
+            6 => out((x0, bt)),
+            7 => into((x0, bt)),
+            8 => out((x0, bb)),
+            9 => into((br, bb)),
+            10 => out((bl, bt)),
+            11 => into((br, bt)),
+            12 => out((bl, bb)),
+            13 => into((bl, bb)),
+            14 => out((br, bt)),
+            15 => into((bl, bt)),
+            _ => out((br, bb)),
+        };
+        (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = start;
+        self.running.insert(id, Running { start, end, speed: a.speed, accel: a.accel, delay: a.delay, elapsed: 0.0, hide });
+    }
+
+    /// Ход анимаций окон на `dt` мс (`Wnd::ProcessAnimation`): после задержки окно едет к концу с растущей
+    /// (убывающей) скоростью и встаёт в конец, когда проскочило его или почти доехало; уехавшее — отцепляется,
+    /// ждавшие места окна — показываются.
+    pub fn animate(&mut self, dt: f32) {
+        let ids: Vec<usize> = self.running.keys().copied().collect();
+        let mut ended = Vec::new();
+        for id in ids {
+            let Some(r) = self.running.get_mut(&id) else { continue };
+            r.elapsed += dt;
+            if r.elapsed < r.delay {
+                continue;
+            }
+            let eps = 1.192_092_9e-7f32;
+            let (bx, by) = (self.wnds[id].bounds.x, self.wnds[id].bounds.y);
+            let (ex, ey) = r.end;
+            let (tx, ty) = (ex - bx, ey - by);
+            r.speed += r.accel * dt * 0.001;
+            let step = r.speed * dt * 0.001;
+            let inv = 1.0 / (ty * ty + tx * tx + eps).sqrt();
+            let mut cur = (inv * tx * step + bx, ty * inv * step + by);
+            let (rx, ry) = (ex - cur.0, ey - cur.1);
+            let ir = 1.0 / (ry * ry + rx * rx + eps).sqrt();
+            let (dx, dy) = (ir * rx, ry * ir);
+            let (px, py) = (ex - r.start.0, ey - r.start.1);
+            let ip = 1.0 / (py * py + px * px + eps).sqrt();
+            let (fx, fy) = (ip * px - dx, py * ip - dy);
+            let overshot = fy * fy + fx * fx > 0.001;
+            let arrived = dy * dy + dx * dx <= 0.001;
+            let zero = r.start == r.end;
+            if overshot || arrived || zero {
+                cur = r.end;
+                ended.push(id);
+            }
+            (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = cur;
+        }
+        for id in ended {
+            if let Some(r) = self.running.remove(&id) {
+                if r.hide {
+                    // Уехавшее отцепляется и встаёт на своё место.
+                    if let Some(&(x, y)) = self.base.get(&id) {
+                        (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = (x, y);
+                    }
+                    if let Some(p) = self.wnds[id].parent.take() {
+                        self.wnds[p].children.retain(|&c| c != id);
+                    }
+                }
+            }
+        }
+        // `MotherPanel::OnEndWndAnimation`: отложенные показы.
+        for (parent, id, front) in std::mem::take(&mut self.pending) {
+            self.show_animated(parent, id, front);
         }
     }
 
@@ -1137,4 +1369,9 @@ fn impulse_keys(game: &Game) -> HashMap<String, Vec<Vec<String>>> {
         out.entry(x.impulse.clone()).or_default().push(x.keys.clone());
     }
     out
+}
+
+/// Места окон пересекаются.
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }

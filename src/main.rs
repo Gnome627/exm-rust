@@ -517,6 +517,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         println!("t={now:.1} с: lua {code}");
                         drive.run_lua(std::slice::from_ref(code));
                     }
+                    hud.animate(physics::STEP);
                     // Открытый наладонник живёт каждый шаг, как в окне каждый кадр (журнал, подсказки кнопок).
                     if hud.inventory_open() {
                         hud.update(&drive, game, &level);
@@ -1496,6 +1497,7 @@ impl App {
                         let view = frame.texture.create_view(&Default::default());
                         let drawing = Instant::now();
                         if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
+                            hud.animate(self.frame_dt);
                             hud.update(drive, &self.game, &self.level);
                             state.renderer.ui.sprites = hud.sprites();
                         }

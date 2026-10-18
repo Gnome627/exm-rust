@@ -1488,6 +1488,11 @@ impl Hud {
         }
     }
 
+    /// Ход анимаций окон интерфейса на `dt` секунд (`Wnd::ProcessAnimation` по таймеру без замедления).
+    pub fn animate(&mut self, dt: f32) {
+        self.ui.animate(dt * 1000.0);
+    }
+
     /// Открыто ли окно снаряжения.
     pub fn inventory_open(&self) -> bool {
         self.inventory.as_ref().is_some_and(|i| i.open)
