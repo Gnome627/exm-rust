@@ -1472,6 +1472,9 @@ pub struct Drive {
     /// Разовые эффекты в мире (`CreateEffectNode`) для звука окна; копятся, только когда их забирают.
     pub effects: Vec<(String, Vec3)>,
     pub collect_effects: bool,
+    /// Гудок держится (`IM_CAR_HORN` каждый кадр, `Vehicle::SetHorn`); началась перезарядка орудия игрока.
+    pub horn_held: bool,
+    pub recharge_sound: bool,
     fight_sent: u8,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
@@ -1661,6 +1664,8 @@ impl Drive {
             fight_events: Vec::new(),
             effects: Vec::new(),
             collect_effects: false,
+            horn_held: false,
+            recharge_sound: false,
             fight_sent: FIGHT_NONE,
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
@@ -2392,6 +2397,14 @@ impl Drive {
             out.push((i as u64, name.clone(), at, pitch));
         }
         out
+    }
+
+    /// Гудок машины игрока (`Vehicle::SetHorn`: `HornSound` прототипа машины с петлёй на шасси), пока держится клавиша
+    /// и машина едет сама (не по внешнему пути, жива, не в городе).
+    pub fn horn_sound(&self, game: &Game) -> Option<(String, Vec3)> {
+        let on = self.horn_held && !self.player.dead && self.in_town.is_none() && !self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id));
+        let name = game.prototype_attr(&self.player.prototype, "HornSound").map(str::trim).filter(|n| on && !n.is_empty())?;
+        Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
 
     /// `PhysicBody::CreateEffectNode`: разовый эффект в мире (для звука; без окна не копится).
@@ -4425,7 +4438,12 @@ impl Drive {
 
         // Орудия игрока: доворот к прицелу и огонь по гашетке.
         let alive = !self.player.dead;
+        let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
         self.work_guns(game, level, Who::Player, chassis, alive.then_some(self.aim), self.firing && alive, None);
+        // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
+        if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
+            self.recharge_sound = true;
+        }
         lap(3, &mut self.prof);
 
         // Турели (`StaticAutoGun::Update`): раз в 1–1,5 с берут первую живую вражескую машину в

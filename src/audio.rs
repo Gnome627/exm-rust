@@ -37,6 +37,8 @@ pub struct Audio {
     next_once: u64,
     /// `rand()` для вариантов `multi`-эффектов: свой, чтобы звук окна не менял случайности игры.
     seed: u32,
+    /// Канал звука перезарядки (`m_soundRechargeChannelId`).
+    recharge: Option<u64>,
 }
 
 /// Источник звука узла эффекта (`SgSoundSourceNode`): звук, петля, играющая часть, канал.
@@ -59,6 +61,7 @@ struct FxNode {
 /// Номера узлов: эффекты рендера — свои (с 1), разовые эффекты боя и моторы — отсюда вверх.
 const ONCE_KEYS: u64 = 1 << 60;
 const ENGINE_KEYS: u64 = 1 << 61;
+const HORN_KEY: u64 = (1 << 61) - 1;
 
 impl Audio {
     pub fn new(game: &Game, settings: &Settings) -> Audio {
@@ -71,7 +74,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1 };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None };
         a.apply_volumes(game, settings);
         a
     }
@@ -322,6 +325,42 @@ impl Audio {
                 }
             }
         }
+    }
+
+    /// Гудок: узел с петлёй, пока держится; отпущен — убран сразу (`RemoveNode`).
+    pub fn horn(&mut self, horn: Option<(String, Vec3)>) {
+        match horn {
+            Some((effect, at)) => {
+                if self.nodes.get(&HORN_KEY).is_some_and(|n| n.effect != effect) {
+                    self.stop_node(HORN_KEY, true);
+                }
+                if let Some(n) = self.nodes.get_mut(&HORN_KEY) {
+                    n.at = at;
+                    for ch in n.srcs.iter().filter_map(|s| s.ch) {
+                        self.sound.set_position(ch, at);
+                    }
+                } else if self.start_node(HORN_KEY, &effect, at, 1.0) {
+                    // `SetProperty(PROP_SND_LOOPED, 1)`: гудок всегда с петлёй.
+                    if let Some(n) = self.nodes.get_mut(&HORN_KEY) {
+                        for s in &mut n.srcs {
+                            s.looped = true;
+                            if let Some(ch) = s.ch {
+                                self.sound.set_looped(ch, true);
+                            }
+                        }
+                    }
+                }
+            }
+            None => self.stop_node(HORN_KEY, true),
+        }
+    }
+
+    /// `Vehicle::PlaySoundOnRechargeWeapon`: `S_RECHARGE_WEAPON` двумерно, если прежний уже отзвучал.
+    pub fn recharge(&mut self) {
+        if self.recharge.is_some_and(|c| self.sound.is_playing(c)) {
+            return;
+        }
+        self.recharge = self.sound.play("S_RECHARGE_WEAPON", 0, None, false);
     }
 
     /// Ушедшие узлы, чьи каналы доиграли, забываются.

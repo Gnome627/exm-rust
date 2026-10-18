@@ -1119,6 +1119,12 @@ impl App {
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
             audio.once(std::mem::take(&mut drive.effects));
             audio.engines(drive.engine_sounds());
+            let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
+            drive.horn_held = !state.free && !in_menu && !drive.cinematic_mode() && self.bindings.held("IM_CAR_HORN", &self.keys);
+            audio.horn(drive.horn_sound(&self.game));
+            if std::mem::take(&mut drive.recharge_sound) {
+                audio.recharge();
+            }
         }
         let cam = &state.camera;
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
