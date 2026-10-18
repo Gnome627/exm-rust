@@ -536,6 +536,9 @@ impl Inventory {
             return;
         }
         self.held = None;
+        if let Some(g) = self.garage.as_mut() {
+            g.close_skins(ui);
+        }
         if self.cur_tab == Some("Inventory") && self.town.is_none() {
             if let (Some(script), Some(v)) = (drive.script.as_ref(), self.vehicle) {
                 script.shared.borrow_mut().world.close_ground(v);
@@ -585,6 +588,8 @@ impl Inventory {
             // Мастерская снова открывается с `GarageWnd` (`OnWorkshop`), а не с окна машин.
             if !workshop {
                 g.showroom_open = false;
+                // Окно скинов уходит с мастерской (`SkinsWnd::OnAfterRemoveFromWndStation`): некупленный скин — прежний.
+                g.close_skins(ui);
             }
             g.show(ui, self.panel, workshop && !trade);
             g.show_trade(ui, self.panel, trade);
@@ -985,6 +990,14 @@ impl Inventory {
 
     /// Снимки складов под окна.
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        // Скины, поставленные окнами мастерской (`Vehicle::SetSkin`).
+        if let (Some(g), Some(script)) = (self.garage.as_mut(), drive.script.as_ref()) {
+            for (v, skin) in g.skin_changes.drain(..) {
+                if let Some(e) = script.shared.borrow_mut().world.get_mut(v) {
+                    e.skin = skin;
+                }
+            }
+        }
         if !self.open {
             return;
         }
@@ -1733,6 +1746,25 @@ impl Inventory {
             }
             Action::TradeCancel => self.trade_cancel(ui, drive),
             Action::WeaponGroup(slot, g) => weapon_group(drive, &slot, g),
+            // `SkinsWnd::BuySkin`: тот же скин — сообщение, не хватает денег — сообщение, иначе −10 и скин остаётся.
+            Action::BuySkin(skin, saved) => {
+                let mut sh = script.shared.borrow_mut();
+                let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+                if skin == saved {
+                    self.message = Some(ui.string("SkinAlreadySet"));
+                } else if money < super::garage::SKIN_PRICE {
+                    self.message = Some(ui.string("NotEnoughGold"));
+                } else {
+                    if let Some(e) = sh.world.player.and_then(|p| sh.world.get_mut(p)) {
+                        e.money -= super::garage::SKIN_PRICE;
+                    }
+                    drop(sh);
+                    if let Some(g) = self.garage.as_mut() {
+                        g.skin_bought(ui);
+                    }
+                    println!("мастерская: скин {skin} куплен");
+                }
+            }
             Action::TradeBuy => {
                 // `CheckGold`, потом `CheckLeftItems`: остались предметы на продаваемой части — вопрос.
                 let Some(t) = self.trade.as_ref() else { return };

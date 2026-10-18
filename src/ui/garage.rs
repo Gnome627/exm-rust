@@ -40,6 +40,25 @@ pub enum Action {
     Transfer(bool),
     /// Орудие гнезда машины игрока — в группу оружия (`WeaponGroupButtonList`).
     WeaponGroup(String, usize),
+    /// Купить показанный скин машины игрока (`SkinsWnd::BuySkin`): скин и тот, что был до окна.
+    BuySkin(i32, i32),
+}
+
+/// Цена скина (`SkinsWnd::GetSkinPrice`, `OnChangeSkin`): всегда 10.
+pub const SKIN_PRICE: i64 = 10;
+
+/// Окно скинов мастерской (`SkinsWnd`): листать скины машины игрока, купить показанный.
+struct SkinsList {
+    wnd: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+    buy: Option<usize>,
+    price: Option<usize>,
+    /// Машина, показанный скин (`SkinSwitcher::m_curSkin`) и скин, который вернётся при закрытии без покупки
+    /// (`m_savedSkinId`).
+    vehicle: i32,
+    cur: i32,
+    saved: i32,
 }
 
 /// Кнопка с картинками: обычная, нажатая, под мышью, выключенная; у кнопки службы — ещё
@@ -92,6 +111,12 @@ struct Showroom {
     /// Машины прилавка (`m_vehicleObjIdList`) и показанная (`m_vehicleId`, −1 — никакой).
     list: Vec<i32>,
     cur: i32,
+    /// Кнопки скинов (`btnSkinPrev`, `btnSkinNext`), машина, на которой стоял переключатель, и скин, который
+    /// переходит на следующую показанную (`m_curSkin`).
+    skin_prev: Option<usize>,
+    skin_next: Option<usize>,
+    shown: i32,
+    skin: i32,
 }
 
 /// Окно сделки (`ZnayuKakProdatWnd`).
@@ -125,6 +150,11 @@ pub struct GarageView {
     pub showroom_open: bool,
     /// Нажатое окно (ждёт отпускания над собой).
     pressed: Option<usize>,
+    /// Окно скинов и открыто ли оно (список `IW_WND_SKINS` на месте списков кабин и кузовов).
+    skins: Option<SkinsList>,
+    skins_open: bool,
+    /// Скины, которые окна поставили машинам (`Vehicle::SetSkin(CheckSkin(…))`): ставит в реестр окно снаряжения.
+    pub skin_changes: Vec<(i32, i32)>,
 }
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
@@ -202,7 +232,7 @@ impl GarageView {
         // Машины мастерской (`WorkshopVehicleWnd::GameDataSetup`): окно машины прилавка, кнопки листания и покупки.
         let room_view = super::vehicle::VehicleView::new(game, ui, panel, "workshopvehiclewnd.xml", false);
         let showroom = room_view.as_ref().map(|v| v.wnd).map(|w| {
-            for (name, key) in [("btnPrev", "showPrev"), ("btnNext", "showNext"), ("btnSkinPrev", "showSkin"), ("btnSkinNext", "showSkin")] {
+            for (name, key) in [("btnPrev", "showPrev"), ("btnNext", "showNext"), ("btnSkinPrev", "skinPrev"), ("btnSkinNext", "skinNext")] {
                 if let Some(b) = ui.find(w, name) {
                     ui.wnds[b].style |= super::WS_NOFRAME;
                     let images = button_images(game, ui, b);
@@ -210,10 +240,18 @@ impl GarageView {
                 }
             }
             let f = |n: &str| ui.find(w, n);
-            Showroom { wnd: w, price: f("wndPrice"), prev: f("btnPrev"), next: f("btnNext"), buy: f("btnBuy"), exit: f("btnCancel"), list: Vec::new(), cur: -1 }
+            Showroom { wnd: w, price: f("wndPrice"), prev: f("btnPrev"), next: f("btnNext"), buy: f("btnBuy"), exit: f("btnCancel"), list: Vec::new(), cur: -1, skin_prev: f("btnSkinPrev"), skin_next: f("btnSkinNext"), shown: -1, skin: -1 }
+        });
+        // Окно скинов (`SkinsWnd::GameDataSetup`): листать, купить, цена.
+        let skins = ui.load(game, "data\\if\\dialogs_16_9\\skinswnd.xml", wnd).map(|w| {
+            let f = |n: &str| ui.find(w, n);
+            let (prev, next, buy, price) = (f("btnPrev"), f("btnNext"), f("btnBuy"), f("wndPrice"));
+            // Кнопки окна — рамками (`btnIsImaged="0"`): их рисует общая отрисовка окон.
+            ui.detach(w);
+            SkinsList { wnd: w, prev, next, buy, price, vehicle: -1, cur: -1, saved: -1 }
         });
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None })
+        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new() })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
@@ -285,7 +323,23 @@ impl GarageView {
     /// `VehicleCharacteristicsWnd::UpdateCharacteristics` без сравнения — окно «обычное»): имя
     /// прототипа, цена города (`GetBuyPriceByObjId`), характеристики, можно ли листать.
     fn update_showroom(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32) {
-        let Some(room) = self.showroom.as_ref() else { return };
+        let Some(room) = self.showroom.as_mut() else { return };
+        // `WorkshopVehicleWnd::SetVehicleId`: скин прежней показанной машины — следующей; скин, которого у неё нет
+        // (у оригинала — `SKIN_LIMIT` 8 и больше), — 0.
+        if room.cur != room.shown {
+            if let Some(old) = world.get(room.shown).filter(|_| room.shown != -1) {
+                room.skin = old.skin;
+            }
+            room.shown = room.cur;
+            if room.cur != -1 && room.skin != -1 {
+                let parts = crate::skins::world_parts(game, world, room.cur);
+                let skin = if crate::skins::available(game, &parts, room.skin) { crate::skins::check(game, &world.skins_to_load, &parts, room.skin, false) } else { 0 };
+                if world.get(room.cur).is_some_and(|e| e.skin != skin) {
+                    self.skin_changes.push((room.cur, skin));
+                }
+            }
+        }
+        let room = self.showroom.as_ref().unwrap();
         let cur = world.get(room.cur).filter(|_| room.cur != -1);
         if let Some(p) = room.price {
             ui.wnds[p].caption = cur.map_or(String::new(), |_| crate::shop::object_sell_price(game, world, building, room.cur).to_string());
@@ -294,19 +348,17 @@ impl GarageView {
         if let Some(v) = self.room_view.as_mut() {
             v.update(ui, game, world, if cur.is_some() { room.cur } else { -1 }, None, 0);
         }
-        // `UpdateNextPrevButtonsStates`; раскрасок нет — кнопки скинов выключены.
-        for (b, on) in [(room.prev, step(&room.list, room.cur, false) != -1), (room.next, step(&room.list, room.cur, true) != -1), (room.buy, room.cur != -1)] {
+        // `UpdateNextPrevButtonsStates`, `SkinSwitcher::UpdateSkinButtonsStates`.
+        let parts = crate::skins::world_parts(game, world, room.cur);
+        let skin = cur.map_or(-1, |e| e.skin);
+        let skin_to = |fwd: bool| cur.is_some() && crate::skins::step(game, &world.skins_to_load, &parts, skin, fwd).is_some();
+        for (b, on) in [(room.prev, step(&room.list, room.cur, false) != -1), (room.next, step(&room.list, room.cur, true) != -1), (room.buy, room.cur != -1), (room.skin_prev, skin_to(false)), (room.skin_next, skin_to(true))] {
             if let Some(b) = b {
                 if on {
                     ui.wnds[b].style &= !super::WS_DISABLE;
                 } else {
                     ui.wnds[b].style |= super::WS_DISABLE;
                 }
-            }
-        }
-        for (name, b) in &self.buttons {
-            if *name == "showSkin" {
-                ui.wnds[b.wnd].style |= super::WS_DISABLE;
             }
         }
     }
@@ -333,6 +385,7 @@ impl GarageView {
         if let Some(v) = self.left_view.as_mut() {
             v.hack = None;
         }
+        self.close_skins(ui);
         if let Some(i) = self.cur.take() {
             ui.detach(self.lists[i].wnd);
             for (name, b) in &mut self.buttons {
@@ -341,6 +394,57 @@ impl GarageView {
                 }
             }
         }
+    }
+
+    /// Закрыть окно скинов (`SkinsWnd::OnAfterRemoveFromWndStation`): не купленный скин сменяется прежним.
+    pub fn close_skins(&mut self, ui: &mut Ui) {
+        if !std::mem::take(&mut self.skins_open) {
+            return;
+        }
+        if let Some(s) = self.skins.as_ref() {
+            ui.detach(s.wnd);
+            if s.vehicle != -1 && s.saved != -1 && s.cur != s.saved {
+                self.skin_changes.push((s.vehicle, s.saved));
+            }
+        }
+        for (n, b) in &mut self.buttons {
+            if *n == "btnSkin" {
+                b.is_selected = false;
+            }
+        }
+    }
+
+    /// Кнопка «Раскраска» (`OnSkin` → `OpenList`, `SkinsWnd::FullUpdate`): окно скинов машины игрока; открытое —
+    /// закрывается.
+    fn toggle_skins(&mut self, ui: &mut Ui, world: &World, vehicle: i32) {
+        if self.skins_open {
+            self.close_list(ui);
+            return;
+        }
+        self.close_list(ui);
+        let Some(s) = self.skins.as_mut() else { return };
+        ui.wnds[s.wnd].parent = Some(self.wnd);
+        ui.wnds[self.wnd].children.push(s.wnd);
+        self.skins_open = true;
+        s.vehicle = vehicle;
+        s.cur = world.get(vehicle).map_or(-1, |e| e.skin);
+        s.saved = s.cur;
+        if let Some(p) = s.price {
+            ui.wnds[p].caption = SKIN_PRICE.to_string();
+        }
+        for (n, b) in &mut self.buttons {
+            if *n == "btnSkin" {
+                b.is_selected = true;
+            }
+        }
+    }
+
+    /// Скин куплен (`OnBuySkin`): он остаётся, окно закрывается.
+    pub fn skin_bought(&mut self, ui: &mut Ui) {
+        if let Some(s) = self.skins.as_mut() {
+            s.saved = s.cur;
+        }
+        self.close_skins(ui);
     }
 
     /// Открыть или закрыть список деталей (`OnCabins`, `OnBaskets` → `OpenList`): строки заново
@@ -526,7 +630,10 @@ impl GarageView {
                 "btnBaskets" => has("BASKET"),
                 // `UpdateNewVehicleActiveState`: на прилавке машин что-то есть. Раскрасок пока нет.
                 "btnNewVehicle" => !g::workshop_vehicles(world, building).is_empty(),
-                "btnSkin" => false,
+                "btnSkin" => {
+                    let parts = crate::skins::world_parts(game, world, vehicle);
+                    (0..crate::skins::count(game, &parts) as i32).any(|s| crate::skins::applicable(game, &world.skins_to_load, &parts, s))
+                }
                 "btnRefuelAll" | "btnRefuelList" => services[0].0 != 0,
                 "btnRepairAll" | "btnRepairList" => services[1].0 != 0,
                 "btnRechargeAll" | "btnRechargeList" => services[2].0 != 0,
@@ -535,7 +642,7 @@ impl GarageView {
         };
         let mut close = false;
         for (name, b) in &self.buttons {
-            if matches!(*name, "scroll" | "showPrev" | "showNext" | "showSkin") {
+            if matches!(*name, "scroll" | "showPrev" | "showNext" | "skinPrev" | "skinNext") {
                 continue;
             }
             let on = enabled(name);
@@ -551,6 +658,20 @@ impl GarageView {
             self.close_list(ui);
         }
         self.update_rows(ui, game, world, building);
+        // Стрелки окна скинов (`SkinSwitcher::UpdateSkinButtonsStates`): есть куда листать.
+        if let Some(s) = self.skins.as_ref().filter(|_| self.skins_open) {
+            let parts = crate::skins::world_parts(game, world, s.vehicle);
+            for (b, fwd) in [(s.prev, false), (s.next, true)] {
+                let on = crate::skins::step(game, &world.skins_to_load, &parts, s.cur, fwd).is_some();
+                if let Some(b) = b {
+                    if on {
+                        ui.wnds[b].style &= !super::WS_DISABLE;
+                    } else {
+                        ui.wnds[b].style |= super::WS_DISABLE;
+                    }
+                }
+            }
+        }
         if self.showroom_open {
             self.refresh_showroom(world, building);
             self.update_showroom(ui, game, world, building);
@@ -589,6 +710,9 @@ impl GarageView {
         }
         if let Some(r) = self.showroom.as_ref() {
             cands.extend([r.buy, r.exit].into_iter().flatten());
+        }
+        if let Some(s) = self.skins.as_ref().filter(|_| self.skins_open) {
+            cands.extend([s.prev, s.next, s.buy].into_iter().flatten());
         }
         cands.into_iter().find(|&w| on_screen(ui, w) && ui.wnds[w].style & super::WS_DISABLE == 0 && inside(&ui.screen_rect(w), x, y))
     }
@@ -644,7 +768,30 @@ impl GarageView {
                 return Some(Action::Transfer(false));
             }
         }
+        if let Some(s) = self.skins.as_mut().filter(|_| self.skins_open) {
+            // `SkinsWnd::OnWndNotify`: листать — машина сразу в этом скине, купить.
+            if Some(w) == s.prev || Some(w) == s.next {
+                let parts = crate::skins::world_parts(game, world, s.vehicle);
+                if let Some(to) = crate::skins::step(game, &world.skins_to_load, &parts, s.cur, Some(w) == s.next) {
+                    s.cur = to;
+                    self.skin_changes.push((s.vehicle, to));
+                }
+                return None;
+            }
+            if Some(w) == s.buy {
+                return (s.cur != -1).then_some(Action::BuySkin(s.cur, s.saved));
+            }
+        }
         if let Some(r) = self.showroom.as_mut() {
+            // Скины машины прилавка (`SkinSwitcher` окна машин).
+            if Some(w) == r.skin_prev || Some(w) == r.skin_next {
+                let parts = crate::skins::world_parts(game, world, r.cur);
+                let cur = world.get(r.cur).map_or(-1, |e| e.skin);
+                if let Some(to) = crate::skins::step(game, &world.skins_to_load, &parts, cur, Some(w) == r.skin_next) {
+                    self.skin_changes.push((r.cur, crate::skins::check(game, &world.skins_to_load, &parts, to, false)));
+                }
+                return None;
+            }
             // `WorkshopVehicleWnd::OnWndNotify`: листать, «Выбрать» — сделка, «Отмена» — в мастерскую.
             if Some(w) == r.prev || Some(w) == r.next {
                 let to = step(&r.list, r.cur, Some(w) == r.next);
@@ -693,6 +840,7 @@ impl GarageView {
         match name {
             "btnCabins" => self.toggle_list(ui, game, world, building, vehicle, TradeKind::Cabin),
             "btnBaskets" => self.toggle_list(ui, game, world, building, vehicle, TradeKind::Basket),
+            "btnSkin" => self.toggle_skins(ui, world, vehicle),
             "btnNewVehicle" => {
                 self.close_list(ui);
                 self.set_showroom(ui, game, world, building, true);

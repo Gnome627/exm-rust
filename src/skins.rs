@@ -160,6 +160,35 @@ pub fn check<I: Info + ?Sized>(game: &I, skins_to_load: &HashMap<String, Vec<usi
     }
 }
 
+/// `SkinSwitcher::GetMaxSkinCount`: без кабины — 0, иначе наибольшее число скинов у частей.
+fn switch_count<I: Info + ?Sized>(info: &I, parts: &PartModels) -> usize {
+    if parts.iter().any(|(s, _)| s == "CABIN") { count(info, parts) } else { 0 }
+}
+
+/// `SkinSwitcher::IsSkinAvailable`: скин есть у машины и это не её остов.
+pub fn available<I: Info + ?Sized>(info: &I, parts: &PartModels, skin: i32) -> bool {
+    skin >= 0 && (skin as usize) < switch_count(info, parts) && skin != wreck_number(info, parts)
+}
+
+/// `SkinSwitcher::IsSkinApplicable`: доступен и загружен картой для модели кабины.
+pub fn applicable<I: Info + ?Sized>(info: &I, skins_to_load: &HashMap<String, Vec<usize>>, parts: &PartModels, skin: i32) -> bool {
+    let Some((_, cabin)) = parts.iter().find(|(s, _)| s == "CABIN") else { return false };
+    available(info, parts, skin) && loaded(skins_to_load, cabin).is_none_or(|l| l.contains(&(skin as usize)))
+}
+
+/// `SkinSwitcher::GetNextSkin` (`forward`) и `GetPrevSkin`: ближайший применимый скин за текущим.
+pub fn step<I: Info + ?Sized>(info: &I, skins_to_load: &HashMap<String, Vec<usize>>, parts: &PartModels, cur: i32, forward: bool) -> Option<i32> {
+    let n = switch_count(info, parts) as i32;
+    if forward {
+        (cur.max(-1) + 1..n).find(|&s| applicable(info, skins_to_load, parts, s))
+    } else {
+        if cur - 1 < 0 {
+            return None;
+        }
+        (0..=(cur - 1).min(n - 1)).rev().find(|&s| applicable(info, skins_to_load, parts, s))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
