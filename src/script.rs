@@ -121,6 +121,8 @@ pub struct Shared {
     /// Просьбы скриптов к погоде (`UpdateWeather`, `SetWeather`): `None` — пересчитать время суток,
     /// номер — сменить погоду и пересчитать.
     pub weather: Vec<Option<usize>>,
+    /// Просьбы скриптов к музыке: `Some(имя)` — `PlayCustomMusic`, `None` — `StopPlayingCustomMusic`.
+    pub music: Vec<Option<String>>,
     /// Радар (`Radar:Allow…`, `SetScanRadius`).
     pub radar: RadarSettings,
     /// Скрипт попросил автосохранение (`SavesManager:AutoSave(имя)`): имя сейва (пусто — имя карты).
@@ -1876,6 +1878,7 @@ impl Script {
             caravan_hits: Vec::new(),
             forced_fire: HashMap::new(),
             weather: Vec::new(),
+            music: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
             save_allowed: true,
@@ -2385,10 +2388,20 @@ impl Script {
             })?,
         )?;
         install_cinematic(lua, &g)?;
-        // Музыка (`PlayCustomMusic`, `StopPlayingCustomMusic`) — звук будет на этапе 6.
-        for name in ["PlayCustomMusic", "StopPlayingCustomMusic"] {
-            g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
-        }
+        // Музыка: своя музыка скрипта и возврат к музыке карты — окну (`music::Music`).
+        g.set(
+            "PlayCustomMusic",
+            lua.create_function(|lua, name: Value| {
+                if let Value::String(n) = name {
+                    shared(lua).borrow_mut().music.push(Some(n.to_string_lossy().to_string()));
+                }
+                Ok(())
+            })?,
+        )?;
+        g.set("StopPlayingCustomMusic", lua.create_function(|lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().music.push(None);
+            Ok(())
+        })?)?;
         Ok(())
     }
 

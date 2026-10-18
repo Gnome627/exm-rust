@@ -44,6 +44,8 @@ mod world;
 mod vehicle;
 mod skins;
 mod sound;
+mod music;
+mod audio;
 mod breakage;
 mod gadgets;
 mod weapongroups;
@@ -344,7 +346,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()) };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -615,6 +617,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         drive.step(if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     }
                     drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
+                    // Смены боя игрока (музыка: езда, тревога, бой) — в лог.
+                    for e in std::mem::take(&mut drive.fight_events) {
+                        println!("t={:.1} с: музыка боя — {}", i as f32 * physics::STEP, ["езда", "тревога", "бой"].get(e as usize).unwrap_or(&"?"));
+                    }
                     hud.close_modals(&drive);
                     let t1 = Instant::now();
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
@@ -835,6 +841,10 @@ struct App {
     /// Замер для заголовка окна: кадры, время игры (физика, скрипты) и подготовки отрисовки
     /// на процессоре с прошлого обновления заголовка.
     meter: (u32, f64, f64, Instant),
+    /// Звук и музыка (только в окне).
+    audio: Option<audio::Audio>,
+    /// Окно в фокусе (`PauseAllSounds`, когда нет).
+    focused: bool,
 }
 
 impl App {
@@ -860,6 +870,7 @@ impl App {
         } else {
             menu.start_game();
         }
+        self.audio = Some(audio::Audio::new(&self.game, &menu.settings));
         self.menu = Some(menu);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone())?;
@@ -1026,6 +1037,9 @@ impl App {
                 ui::menu::Act::Settings => {
                     if let Some(m) = self.menu.as_ref() {
                         self.game.difficulty.set(m.settings.difficulty);
+                        if let Some(a) = self.audio.as_mut() {
+                            a.apply_volumes(&self.game, &m.settings);
+                        }
                     }
                 }
                 ui::menu::Act::Video => {
@@ -1071,6 +1085,38 @@ impl App {
     }
 
     /// Забрать мышь под камеру или вернуть её системе.
+    /// Звук за кадр: просьбы интерфейса и меню, музыка карты (новая карта, бой игрока, город, скрипты, титры), шум
+    /// зданий, пауза, слушатель — камера.
+    fn audio_frame(&mut self, dt: f32) {
+        let Some(audio) = self.audio.as_mut() else { return };
+        let mut paused = false;
+        if let Some(menu) = self.menu.as_mut() {
+            audio.ui(&self.game, audio::FROM_MENU, std::mem::take(&mut menu.ui.sounds));
+            audio.credits(&self.game, std::mem::take(&mut menu.credits_music));
+            paused |= menu.pauses();
+        }
+        let Some(state) = self.state.as_mut() else { return };
+        if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_mut()) {
+            if std::mem::take(&mut hud.fresh) {
+                let blocks = drive.script.as_ref().and_then(|s| {
+                    let sh = s.shared.borrow();
+                    sh.levels.info(&sh.world.level_name).map(|i| i.music_blocks.clone())
+                });
+                audio.level_started(blocks.unwrap_or_default());
+            }
+            audio.ui(&self.game, audio::FROM_HUD, std::mem::take(&mut hud.ui.sounds));
+            audio.ambient(hud.take_ambient());
+            paused |= (hud.inventory_open() && drive.in_town.is_none()) || drive.modal();
+            audio.fight(std::mem::take(&mut drive.fight_events));
+            let requests = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().music)).unwrap_or_default();
+            audio.script_music(requests);
+            let music = drive.in_town.and_then(|t| self.game.prototype_attr(&drive.towns[t].prototype, "MusicName")).map(|m| m.trim().to_string());
+            audio.town(drive.in_town, music);
+        }
+        let cam = &state.camera;
+        audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
+    }
+
     fn capture(&mut self, on: bool) {
         let Some(state) = &self.state else { return };
         if on == self.captured {
@@ -1338,7 +1384,9 @@ impl App {
                     }
                 }
             }
+            WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 self.keys.clear();
                 self.looking = false;
                 self.capture(false);
@@ -1410,6 +1458,7 @@ impl App {
                 self.update(dt);
                 self.frame_dt = dt;
                 self.menu_frame(event_loop);
+                self.audio_frame(dt);
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
                 }

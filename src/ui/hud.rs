@@ -1144,6 +1144,8 @@ const SPEED_POINTER_RADIUS: f32 = 44.0;
 
 pub struct Hud {
     pub ui: Ui,
+    /// Интерфейс только что собран для карты (`LoadLevel`): окно сбрасывает музыку под карту.
+    pub fresh: bool,
     /// Окна по `id` из `uiwindows.xml`.
     pub windows: HashMap<String, usize>,
     damage: DamageInfo,
@@ -1233,7 +1235,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema };
+        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1623,6 +1625,11 @@ impl Hud {
         }
     }
 
+    /// Смены шума здания с прошлого раза (`Some(false)` — магазин, `Some(true)` — мастерская, `None` — тишина).
+    pub fn take_ambient(&mut self) -> Vec<Option<bool>> {
+        self.inventory.as_mut().map(|i| std::mem::take(&mut i.ambient_changes)).unwrap_or_default()
+    }
+
     /// Панель просит выехать из города (один раз): `Some(быстро)`.
     pub fn take_leave_town(&mut self) -> Option<bool> {
         self.inventory.as_mut().and_then(|i| i.leave_town.take())
@@ -1644,6 +1651,9 @@ impl Hud {
     /// Мышь в окне снаряжения (координаты интерфейса 1920×1080): `move`, `down`, `up`, `right`,
     /// `wheel` (на `steps` щелчков).
     pub fn inventory_mouse(&mut self, drive: &Drive, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
+        if action == "down" {
+            self.ui.click_at(x, y);
+        }
         // Окно сообщения модальное: мышь — только ему.
         if let Some(m) = self.msgbox.as_mut() {
             let down = match action {

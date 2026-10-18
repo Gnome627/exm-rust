@@ -263,7 +263,28 @@ pub struct Anim {
     pub speed: f32,
     pub accel: f32,
     pub delay: f32,
+    /// Звук движения (`soundMoveEnabled`, `soundMoveName`; по умолчанию `CONTROL_SOUND_ANIMATION_MOVE_DEFAULT`) и звук
+    /// остановки (`soundStopEnabled`, `soundStopName`; по умолчанию `CONTROL_SOUND_ANIMATION_STOP_DEFAULT`).
+    pub sound_move: Option<String>,
+    pub sound_stop: Option<String>,
 }
+
+/// Просьба интерфейса к звуку (`GfxServer::PlayControlSound`, `StopChannel`): канал — свой номер интерфейса, окно
+/// игры сопоставляет его с каналом звука.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiSound {
+    /// Звук схемы по имени (`SoundInfo` в `uiSchema2.xml`); `looped` — вместо своего `Looped`.
+    Control { key: u64, name: String, looped: Option<bool> },
+    /// Файл двумерным звуком (`PlaySound2D`).
+    File { key: u64, path: String, looped: bool },
+    Stop(u64),
+}
+
+/// Классы кнопок (`ButtonWnd` и наследники): щелчок по ним звучит (`ButtonWnd::OnMouseButton0`).
+const BUTTON_CLASSES: [&str; 17] = [
+    "ButtonWnd", "CheckWnd", "GlyphButton", "MotherPanelTabButton", "WareItem", "WeaponGroupButton", "KeySetButton", "SaveButton", "OptionTabButton",
+    "CheckButton", "NavPointButton", "QuestStatusBtn", "ReputationButton", "SaveSellButton", "StatsButton", "BuildingButton", "PlayerReplyButton",
+];
 
 /// Виды анимации окна по порядку `AnimationType` (с `USER`).
 const ANIM_KINDS: [&str; 17] = [
@@ -282,6 +303,9 @@ struct Running {
     delay: f32,
     elapsed: f32,
     hide: bool,
+    /// Канал звука движения и звук остановки.
+    move_sound: Option<u64>,
+    stop_sound: Option<String>,
 }
 
 impl Anim {
@@ -292,7 +316,18 @@ impl Anim {
             (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0))
         };
         let kind = ANIM_KINDS.iter().position(|&k| Some(k) == e.attr("animationType").map(str::trim)).map_or(-1, |i| i as i32);
-        Anim { enabled: num("animationEnabled") != 0.0, kind, start: pt("animationStartPt"), end: pt("animationEndPt"), speed: num("animationSpeed"), accel: num("animationAccel"), delay: num("animationDelayTime") }
+        let sound = |on: &str, name: &str, default: &str| (num(on) != 0.0).then(|| e.attr(name).map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_string());
+        Anim {
+            enabled: num("animationEnabled") != 0.0,
+            kind,
+            start: pt("animationStartPt"),
+            end: pt("animationEndPt"),
+            speed: num("animationSpeed"),
+            accel: num("animationAccel"),
+            delay: num("animationDelayTime"),
+            sound_move: sound("soundMoveEnabled", "soundMoveName", "CONTROL_SOUND_ANIMATION_MOVE_DEFAULT"),
+            sound_stop: sound("soundStopEnabled", "soundStopName", "CONTROL_SOUND_ANIMATION_STOP_DEFAULT"),
+        }
     }
 
     /// `AnimationInfo::CanAnimate`.
@@ -388,6 +423,9 @@ pub struct Ui {
     /// Окна, ждущие показа, пока со своего места уезжает другое (`CanChildPanelBeLaunchedNow`): родитель, окно,
     /// вперёд ли в детях.
     pending: Vec<(usize, usize, bool)>,
+    /// Просьбы к звуку с прошлого раза и следующий свой номер канала.
+    pub sounds: Vec<UiSound>,
+    next_sound: u64,
 }
 
 impl Ui {
@@ -426,7 +464,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), pending: Vec::new() };
+        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), pending: Vec::new(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -564,8 +602,40 @@ impl Ui {
         }
     }
 
+    /// `GfxServer::PlayControlSound`: свой номер канала.
+    pub fn play_control(&mut self, name: &str, looped: Option<bool>) -> u64 {
+        let key = self.next_sound;
+        self.next_sound += 1;
+        self.sounds.push(UiSound::Control { key, name: name.to_string(), looped });
+        key
+    }
+
+    /// Файл двумерным звуком (`PlaySound2D` окна): свой номер канала.
+    pub fn play_file(&mut self, path: &str, looped: bool) -> u64 {
+        let key = self.next_sound;
+        self.next_sound += 1;
+        self.sounds.push(UiSound::File { key, path: path.to_string(), looped });
+        key
+    }
+
+    pub fn stop_sound(&mut self, key: u64) {
+        self.sounds.push(UiSound::Stop(key));
+    }
+
+    /// `ButtonWnd::OnMouseButton0` при нажатии: кнопка под курсором щёлкает (`CONTROL_SOUND_BUTTON_CLICK_DEFAULT`).
+    pub fn click_at(&mut self, x: f32, y: f32) {
+        if let Some(id) = self.window_under(x, y) {
+            if BUTTON_CLASSES.contains(&self.wnds[id].class.as_str()) {
+                self.play_control("CONTROL_SOUND_BUTTON_CLICK_DEFAULT", None);
+            }
+        }
+    }
+
     fn stop_anim(&mut self, id: usize) {
-        if self.running.remove(&id).is_some() {
+        if let Some(r) = self.running.remove(&id) {
+            if let Some(k) = r.move_sound {
+                self.stop_sound(k);
+            }
             if let Some(&(x, y)) = self.base.get(&id) {
                 (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = (x, y);
             }
@@ -702,7 +772,12 @@ impl Ui {
             _ => out((br, bb)),
         };
         (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = start;
-        self.running.insert(id, Running { start, end, speed: a.speed, accel: a.accel, delay: a.delay, elapsed: 0.0, hide });
+        // `StopAnimationMoveSound` и звук движения новой анимации.
+        if let Some(k) = self.running.get(&id).and_then(|r| r.move_sound) {
+            self.stop_sound(k);
+        }
+        let move_sound = a.sound_move.as_deref().map(|n| self.play_control(n, None));
+        self.running.insert(id, Running { start, end, speed: a.speed, accel: a.accel, delay: a.delay, elapsed: 0.0, hide, move_sound, stop_sound: a.sound_stop.clone() });
     }
 
     /// Ход анимаций окон на `dt` мс (`Wnd::ProcessAnimation`): после задержки окно едет к концу с растущей
@@ -742,6 +817,13 @@ impl Ui {
         }
         for id in ended {
             if let Some(r) = self.running.remove(&id) {
+                // `OnEndAnimation`: звук движения стихает, звучит остановка (без петли).
+                if let Some(k) = r.move_sound {
+                    self.stop_sound(k);
+                }
+                if let Some(n) = r.stop_sound.as_deref() {
+                    self.play_control(n, Some(false));
+                }
                 if r.hide {
                     // Уехавшее отцепляется и встаёт на своё место.
                     if let Some(&(x, y)) = self.base.get(&id) {

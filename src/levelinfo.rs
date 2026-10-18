@@ -35,6 +35,8 @@ pub struct LevelInfo {
     pub image1: Option<PathBuf>,
     /// Куда на карте север (`north`, без него −Z).
     pub north: Vec3,
+    /// Блоки музыки карты (`musicBlocks`, через пробел): `BlockMusicManager::Reset` берёт случайный.
+    pub music_blocks: Vec<String>,
 }
 
 /// Объект на карте (`ObjectInfo`): город, логово или выезд.
@@ -269,6 +271,7 @@ impl LevelInfos {
                     image0: image("image0"),
                     image1: image("image1"),
                     north,
+                    music_blocks: n.attr("musicBlocks").unwrap_or("").split_whitespace().map(str::to_string).collect(),
                 });
             }
         }

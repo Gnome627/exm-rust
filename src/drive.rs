@@ -24,6 +24,14 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
+/// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
+const FIGHT_CLEAR: u8 = 0;
+const FIGHT_ALARM: u8 = 1;
+const FIGHT_BATTLE: u8 = 2;
+const FIGHT_JUST_FINISHED: u8 = 3;
+const FIGHT_NONE: u8 = 4;
+const NO_BATTLE_TIME: f32 = 7.0;
+
 /// Дальность луча прицела.
 const AIM_REACH: f32 = 600.0;
 /// Сколько секунд виден трассер.
@@ -1448,6 +1456,14 @@ pub struct Drive {
     clock: f64,
     under_fire: Vec<(Who, Who)>,
     pub ai_shots: u32,
+    /// Бой игрока для музыки (`Player::m_playerFightState`, `m_prevPlayerFightState`, `m_timeOfNoBattle`):
+    /// 0 — тихо, 1 — тревога, 2 — бой, 3 — бой только что кончился, 4 — ещё не считалось. Смены уходят в
+    /// `fight_events` (сообщение 66555 → `BlockMusicManager::SetMusicType`).
+    fight_state: u8,
+    fight_prev: u8,
+    no_battle: f32,
+    pub fight_events: Vec<u8>,
+    fight_sent: u8,
     /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
@@ -1630,6 +1646,11 @@ impl Drive {
             relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())),
             clock: 0.0,
             under_fire: Vec::new(),
+            fight_state: FIGHT_NONE,
+            fight_prev: FIGHT_NONE,
+            no_battle: 0.0,
+            fight_events: Vec::new(),
+            fight_sent: FIGHT_NONE,
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
             nearby_chests: 0,
@@ -1798,6 +1819,12 @@ impl Drive {
         let lost = before - unit.health;
         let share = lost / unit.max_health.max(1.0);
         let victim_belong = unit.belong;
+        // `Chassis::_OnHealthChange`: удар врага по машине игрока — `GE_UNDER_ATTACK` (бой для музыки).
+        if let (Who::Player, Some(a)) = (victim, attacker) {
+            if a != Who::Player && self.relations.borrow().value(self.belong(a, level), victim_belong) <= 2.0 && self.fight_state < FIGHT_BATTLE {
+                self.fight_state = FIGHT_BATTLE;
+            }
+        }
         if victim == Who::Player && lost > 0.0 {
             let from = attacker.map(|a| self.center(a, level));
             let seq = self.player_hits.last().map_or(self.player_hits_total, |h| h.seq + 1);
@@ -2327,6 +2354,57 @@ impl Drive {
 
     /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
     /// что держала машина, иначе — клавиши.
+    /// `Vehicle::_UpdateAlarmStatus`, пока игрок ведёт машину сам: враждебная машина или турель в шаре обзора —
+    /// `GE_NOTICE_ENEMY` (тревога для музыки).
+    fn notice_enemies(&mut self) {
+        if self.player.dead || self.fight_state >= FIGHT_ALARM || self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id)) {
+            return;
+        }
+        let at = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        let (look, belong) = (self.player.look_radius, self.player.belong);
+        let car = (0..self.others.len()).filter_map(|i| self.unit(Who::Other(i))).any(|u| {
+            !u.dead && !u.gone && self.physics.car_transform(&u.car).w_axis.truncate().distance(at) < look + u.radius && self.tolerance(belong, u.belong) <= game::ENEMY
+        });
+        let turret = self.turrets.iter().any(|t| self.target_health[t.target] > 0.0 && t.world.w_axis.truncate().distance(at) < look && self.tolerance(belong, t.belong) <= game::ENEMY);
+        if car || turret {
+            self.fight_state = FIGHT_ALARM;
+        }
+    }
+
+    /// `Player::Update`: после боя 7 с держится «бой только что кончился», смены состояния — в `fight_events`.
+    fn update_fight(&mut self) {
+        let current = self.fight_state;
+        if current != FIGHT_BATTLE && matches!(self.fight_prev, FIGHT_BATTLE | FIGHT_JUST_FINISHED) {
+            self.fight_state = FIGHT_JUST_FINISHED;
+            if self.fight_prev == FIGHT_BATTLE {
+                self.no_battle = 0.0;
+            }
+        }
+        let new = self.fight_state;
+        // Повтор того же вида (бой после «бой только что кончился») музыка всё равно отбрасывает (`SetMusicType`).
+        let mut send = |e: u8, events: &mut Vec<u8>, sent: &mut u8| {
+            if e != *sent {
+                *sent = e;
+                events.push(e);
+            }
+        };
+        if new <= FIGHT_BATTLE {
+            if new != self.fight_prev {
+                send(new, &mut self.fight_events, &mut self.fight_sent);
+            }
+        } else if new == FIGHT_JUST_FINISHED {
+            self.no_battle = (self.no_battle + physics::STEP).min(NO_BATTLE_TIME);
+            if self.no_battle >= NO_BATTLE_TIME {
+                self.fight_state = current;
+                if current != self.fight_prev {
+                    send(current, &mut self.fight_events, &mut self.fight_sent);
+                }
+            }
+        }
+        self.fight_prev = self.fight_state;
+        self.fight_state = FIGHT_CLEAR;
+    }
+
     fn player_input(&mut self, keys: physics::Input) -> physics::Input {
         let cinematic = self.cinematic_mode();
         if !cinematic {
@@ -4224,6 +4302,8 @@ impl Drive {
     }
 
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
+        self.notice_enemies();
+        self.update_fight();
         // Волны, поднятые на прошлом шаге.
         for wave in std::mem::take(&mut self.waves) {
             self.blast(game, level, wave);

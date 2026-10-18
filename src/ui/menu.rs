@@ -112,6 +112,10 @@ struct Credits {
     pointer: Option<PathBuf>,
     portrait: Option<super::model::ModelWnd>,
     rand: crate::combat::Rand,
+    /// Звуки (`breakSoundFile`, `showSoundFile`, `ambientSoundFile`, `musicFile`) и их каналы: смены страниц и шум.
+    sounds: [String; 4],
+    switch: Option<u64>,
+    ambient: Option<u64>,
 }
 
 /// Стрелка титров для интерфейса 1920×1080 (`s_uiLayoutWide`): размер, ось на текстуре, ось на экране.
@@ -434,6 +438,8 @@ pub struct Menu {
     /// Меню в игре надо разложить заново (ушли на уровень выше).
     relayout: bool,
     credits: Option<Credits>,
+    /// Музыка титров для окна: `Some(файл)` — играть (`CreditsWnd::PlayMusic`), `None` — стихнуть (`StopMusic`).
+    pub credits_music: Vec<Option<String>>,
     /// Списки сейвов окон сохранения и загрузки, порядок (по имени? по возрастанию?).
     save_list: Option<SaveList>,
     load_list: Option<SaveList>,
@@ -563,6 +569,7 @@ impl Menu {
             sens_range: (game.config_f32("mouseMinSensitivity", 0.5), game.config_f32("mouseMaxSensitivity", 3.0)),
             relayout: false,
             credits: None,
+            credits_music: Vec::new(),
             save_list: None,
             load_list: None,
             sort: (false, false),
@@ -635,9 +642,10 @@ impl Menu {
                         .collect()
                 })
                 .unwrap_or_default();
+            let sounds = ["breakSoundFile", "showSoundFile", "ambientSoundFile", "musicFile"].map(|k| root.and_then(|r| r.attr(k)).unwrap_or("").trim().to_string());
             let back = [menu.ui.icon_at("CreditsBg", 0), menu.ui.icon_at("CreditsBg", 1)];
             let pointer = menu.ui.icon("CreditsPointer");
-            menu.credits = Some(Credits { wnd: w, text, pages, break_time, cur: None, in_break: false, start: 0.0, back, pointer, portrait, rand: crate::combat::Rand::new(1) });
+            menu.credits = Some(Credits { wnd: w, text, pages, break_time, cur: None, in_break: false, start: 0.0, back, pointer, portrait, rand: crate::combat::Rand::new(1), sounds, switch: None, ambient: None });
         }
         // Заготовки строк списка сохранений — не окна (`SaveButton::LoadPattern` их вынимает).
         for (w, save) in [(menu.save, true), (menu.load, false)] {
@@ -733,6 +741,15 @@ impl Menu {
         if let Some(w) = self.wnd_of(top) {
             self.ui.detach(w);
         }
+        // `CreditsWnd::OnAfterRemoveFromWndStation` → `StopAllSoundsAndMusic`: музыка — снова игры.
+        if top == Top::Credits && self.shown.contains(&Top::Credits) {
+            if let Some(c) = self.credits.as_mut() {
+                for k in [c.switch.take(), c.ambient.take()].into_iter().flatten() {
+                    self.ui.stop_sound(k);
+                }
+                self.credits_music.push(None);
+            }
+        }
         self.shown.retain(|&t| t != top);
         self.pressed = None;
         self.tracking = None;
@@ -824,6 +841,16 @@ impl Menu {
                     c.start = clock;
                 }
                 self.update_credits();
+                // `DoBreak` (звук смены), `PlayAmbientSound`, `PlayMusic` (свой файл музыкой, вид музыки — `CUSTOM`).
+                self.credits_switch();
+                if let Some(c) = self.credits.as_mut() {
+                    if !c.sounds[2].is_empty() {
+                        c.ambient = Some(self.ui.play_file(&c.sounds[2], true));
+                    }
+                    if !c.sounds[3].is_empty() {
+                        self.credits_music.push(Some(c.sounds[3].clone()));
+                    }
+                }
             }
             Top::Save | Top::Load => self.refresh_saves(game, top),
             Top::Profiles => self.fill_profiles(game),
@@ -1414,6 +1441,9 @@ impl Menu {
     /// Мышь (координаты интерфейса 1920×1080): `move`, `down`, `up`, `wheel`.
     pub fn mouse(&mut self, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
         self.mouse = (x, y);
+        if action == "down" {
+            self.ui.click_at(x, y);
+        }
         if let Some((m, _)) = self.msgbox.as_mut() {
             let down = match action {
                 "down" => Some(true),
@@ -2470,6 +2500,19 @@ impl Menu {
         }
         c.start = clock;
         self.update_credits();
+        self.credits_switch();
+    }
+
+    /// `PlaySwitchSound`: прежний звук смены стихает, звучит звук перерыва или показа.
+    fn credits_switch(&mut self) {
+        let Some(c) = self.credits.as_mut() else { return };
+        if let Some(k) = c.switch.take() {
+            self.ui.stop_sound(k);
+        }
+        let file = &c.sounds[if c.in_break { 0 } else { 1 }];
+        if !file.is_empty() {
+            c.switch = Some(self.ui.play_file(file, false));
+        }
     }
 
     /// `UpdateBg`, `UpdateText`: фон показа или перерыва, текст страницы своим кеглем.

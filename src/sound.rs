@@ -110,6 +110,8 @@ struct Mixer {
     voices: Vec<Voice>,
     groups: Vec<Group>,
     listener: (Vec3, Vec3, Vec3),
+    /// `PauseAllSounds`: окно неактивно или идёт ролик — всё стоит.
+    all_paused: bool,
 }
 
 impl Mixer {
@@ -131,6 +133,9 @@ impl Mixer {
 
     fn render(&mut self, out: &mut [f32], channels: usize) {
         out.iter_mut().for_each(|s| *s = 0.0);
+        if self.all_paused {
+            return;
+        }
         let frames = out.len() / channels;
         let rate = self.rate as f64;
         let mut done = Vec::new();
@@ -265,7 +270,7 @@ impl Sound {
         let Ok(config) = device.default_output_config() else { return };
         let channels = config.channels() as usize;
         let rate = config.sample_rate().0;
-        let mixer = Arc::new(Mutex::new(Mixer { rate, voices: Vec::new(), groups: self.groups.clone(), listener: (Vec3::ZERO, Vec3::Z, Vec3::Y) }));
+        let mixer = Arc::new(Mutex::new(Mixer { rate, voices: Vec::new(), groups: self.groups.clone(), listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false }));
         let m = mixer.clone();
         let err = |e| eprintln!("звук: {e}");
         let stream = match config.sample_format() {
@@ -406,6 +411,13 @@ impl Sound {
         }
     }
 
+    /// `PauseAllSounds`.
+    pub fn pause_all(&self, pause: bool) {
+        if let Some(m) = &self.mixer {
+            m.lock().unwrap().all_paused = pause;
+        }
+    }
+
     /// `StopGroup`.
     pub fn stop_group(&self, group: usize) {
         if let Some(m) = &self.mixer {
@@ -456,6 +468,11 @@ impl Sound {
     /// Музыка играет.
     pub fn music_playing(&self) -> bool {
         self.music.is_some_and(|m| self.is_playing(m))
+    }
+
+    /// Следующая музыка ждёт, пока затихнет нынешняя.
+    pub fn music_pending(&self) -> bool {
+        self.next_music.is_some()
     }
 
     pub fn stop_music(&mut self) {
