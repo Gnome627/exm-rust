@@ -7,9 +7,12 @@ description = "Новый движок для ресурсов Ex Machina / Hard
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
+# Звук: вывод (вместо FMOD 3 оригинала — свой микшер) и декодер Vorbis.
+cpal = "0.15"
 encoding_rs = "0.8"
 glam = { version = "0.29", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
+lewton = "0.10"
 mlua = { version = "0.10", features = ["lua51", "vendored"] }
 pollster = "0.4"
 rapier3d = "0.22"

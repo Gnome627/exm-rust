@@ -43,6 +43,7 @@ mod ui;
 mod world;
 mod vehicle;
 mod skins;
+mod sound;
 mod breakage;
 mod gadgets;
 mod weapongroups;
