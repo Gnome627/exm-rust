@@ -3815,7 +3815,8 @@ impl Drive {
                             }
                             continue;
                         }
-                        let had = sh.world.get(id).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))).map(|e| e.skin);
+                        // Приехавшая с игроком машина не создаётся заново — её скин остаётся.
+                        let had = sh.world.get(id).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)) && !sh.world.passed.contains(&id)).map(|e| e.skin);
                         let Some(had) = had else { continue };
                         random_skin(game, &mut sh.world, &mut sh.rand, id, &[]);
                         if sh.world.src.get(&id).is_some_and(|n| n.attr("Skin").is_some() || n.attr("SkinNumber").is_some()) {

@@ -167,6 +167,9 @@ impl GameTime {
 
 #[derive(Default)]
 pub struct World {
+    /// Объекты, приехавшие с игроком с другой карты (`put_passed`): их не создают заново, и случайный скин
+    /// (`CreateObject` → `SetRandomSkin`) им не выпадает.
+    pub passed: std::collections::HashSet<i32>,
     pub entities: Vec<Entity>,
     by_name: HashMap<String, i32>,
     /// Прототипы по номеру (`GetPrototypeId`).
@@ -842,6 +845,7 @@ impl World {
         self.pad_ids(top);
         for e in p.entities {
             let id = e.id;
+            self.passed.insert(id);
             debug_assert!(!self.entities[id as usize].alive, "номер {id} занят на новой карте");
             if !e.name.is_empty() {
                 self.by_name.insert(e.name.to_ascii_lowercase(), id);

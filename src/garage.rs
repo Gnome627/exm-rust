@@ -322,10 +322,13 @@ pub fn possible_repair(game: &Game, world: &World, building: i32, vehicle: i32) 
 /// Починить `units` единиц (`GarageWnd::Repair`): сначала здоровье машины, остаток — частям по
 /// порядку гнёзд, кроме шасси.
 pub fn repair(world: &mut World, vehicle: i32, units: i32) {
+    // Единицы ремонта — целые (`lrintf` недостачи), а значение прочности не выходит за наибольшее: без этого недостача
+    // 0,6 чинилась единицей, прочность становилась больше наибольшей, и индикатор части в интерфейсе езды белел.
+    let add = |(cur, max): (f32, f32), n: i32| ((cur + n as f32).min(max), max);
     let health = world.get(vehicle).and_then(|e| e.health);
     let own = missing(health);
-    if let (Some((cur, max)), Some(e)) = (health, world.get_mut(vehicle)) {
-        e.health = Some((cur + own.min(units) as f32, max));
+    if let (Some(h), Some(e)) = (health, world.get_mut(vehicle)) {
+        e.health = Some(add(h, own.min(units)));
     }
     world.parts_changed.insert(vehicle);
     if own > units {
@@ -337,13 +340,13 @@ pub fn repair(world: &mut World, vehicle: i32, units: i32) {
             continue;
         }
         let Some(e) = world.get_mut(o) else { continue };
-        let Some((cur, max)) = e.health else { continue };
-        let n = missing(Some((cur, max)));
+        let Some(h) = e.health else { continue };
+        let n = missing(Some(h));
         if n > left {
-            e.health = Some((cur + left as f32, max));
+            e.health = Some(add(h, left));
             return;
         }
-        e.health = Some((cur + n as f32, max));
+        e.health = Some(add(h, n));
         left -= n;
     }
 }
