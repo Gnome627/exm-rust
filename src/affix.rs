@@ -453,3 +453,15 @@ mod tests {
         assert_eq!(property_id("CompoundGun", "Damage"), None);
     }
 }
+
+/// Запас снарядов орудия (`Gun::LoadFromXML`): размер `ShellsPoolSize`; без него (или 0) запас не ограничен и его размер
+/// 12, пока `WithShellsPoolLimit` не скажет иного. Ответ — размер и ограничен ли запас.
+pub fn shells_pool(game: &crate::game::Game, proto: &str) -> (u32, bool) {
+    let size = game.prototype_f32(proto, "ShellsPoolSize").unwrap_or(0.0).max(0.0) as u32;
+    let flag = game.prototype_attr(proto, "WithShellsPoolLimit").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
+    if size == 0 {
+        (12, flag.unwrap_or(false))
+    } else {
+        (size, flag.unwrap_or(true))
+    }
+}

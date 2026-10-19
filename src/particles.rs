@@ -917,6 +917,9 @@ struct List {
     mrotvel: Vec3,
     rotaccel: Vec3,
     world_vel: Vec3,
+    /// Сколько прошло с последнего сдвига узла: физика идёт ровным шагом, а кадры — чаще, и узел на машине стоит
+    /// по нескольку кадров и прыгает на шаг; скорость узла — сдвиг за время между сдвигами, а не за кадр.
+    since_move: f32,
     rand_shader: f32,
     phase_time: f32,
     start1: f32,
@@ -949,6 +952,7 @@ impl List {
             mrotvel: Vec3::ZERO,
             rotaccel: Vec3::ZERO,
             world_vel: Vec3::ZERO,
+            since_move: 0.0,
             rand_shader: 0.0,
             phase_time: 0.0,
             start1: 0.0,
@@ -1233,7 +1237,21 @@ impl Particles {
             let mut free = true;
             for (s, l) in &mut n.lists {
                 l.glow_age += dt;
-                l.world_vel = if l.update_called { (n.xform.w_axis.truncate() - l.xform.w_axis.truncate()) / dt } else { Vec3::ZERO };
+                // `m_worldVel` = сдвиг / время (`ServerParticles::UpdateItem`). У оригинала мир шагал каждый кадр; здесь
+                // физика — шагом 1/60 с, и сдвиг за кадр то нулевой, то целый шаг: скорость бралась то 0, то двойной, и
+                // частицы с `ParentDependency` (выхлоп) разлетались вперёд и назад. Сдвиг делится на время с прошлого сдвига,
+                // а между сдвигами скорость держится (стоящий дольше 0,1 с узел — стоит).
+                let moved = n.xform.w_axis.truncate() - l.xform.w_axis.truncate();
+                l.since_move += dt;
+                if !l.update_called {
+                    l.world_vel = Vec3::ZERO;
+                    l.since_move = 0.0;
+                } else if moved != Vec3::ZERO {
+                    l.world_vel = moved / l.since_move;
+                    l.since_move = 0.0;
+                } else if l.since_move > 0.1 {
+                    l.world_vel = Vec3::ZERO;
+                }
                 l.xform = n.xform;
                 self.systems[*s].update(l, dt, 1.0, &mut self.rng, &mut self.splinters);
                 // `IsFree`: пуст больше двух раз. Пока фаза запуска не прошла, список пуст по праву — не в счёт.

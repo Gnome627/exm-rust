@@ -415,11 +415,13 @@ fn gun_ammo(game: &Game, world: &World, obj: i32) -> Option<(i32, i32, i32, i32)
         return None;
     }
     let flag = |k: &str| !matches!(game.prototype_attr(&e.prototype, k).map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("false" | "0"));
-    if !flag("WithCharging") || !flag("WithShellsPoolLimit") {
+    // Без предела запаса (`IsWithShellsPoolLimit`: у пулемётов без `ShellsPoolSize`) перезаряжать нечего.
+    let (pool, limited) = crate::affix::shells_pool(game, &e.prototype);
+    if !flag("WithCharging") || !limited {
         return None;
     }
     let charge = crate::affix::get(world, obj, crate::affix::CHARGE_SIZE) as i32;
-    let pool = game.prototype_f32(&e.prototype, "ShellsPoolSize").unwrap_or(0.0).max(0.0) as i32;
+    let pool = pool as i32;
     let (in_pool, in_charge) = world.props.get(&obj).and_then(|p| p.shells).map_or((pool, charge), |(p, c)| (p as i32, c as i32));
     Some((charge, in_charge, pool, in_pool))
 }

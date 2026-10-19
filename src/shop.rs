@@ -511,9 +511,9 @@ pub fn object_price(game: &Game, world: &World, obj: i32, coeff: f32) -> i32 {
     let mut price = int_price(coeff * dur(0.0) * own);
     if gun {
         let flag = |k: &str| !matches!(game.prototype_attr(&e.prototype, k).map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("false" | "0"));
-        let pool_size = game.prototype_f32(&e.prototype, "ShellsPoolSize").unwrap_or(0.0).max(0.0) as u32;
+        let (pool_size, limited) = crate::affix::shells_pool(game, &e.prototype);
         let shell = game.prototype_attr(&e.prototype, "BulletPrototype").filter(|s| game.prototype(s).is_some());
-        if let (true, true, true, Some(shell)) = (flag("WithCharging"), pool_size > 0, flag("WithShellsPoolLimit"), shell) {
+        if let (true, true, Some(shell)) = (flag("WithCharging"), limited, shell) {
             let charge = game.prototype_f32(&e.prototype, "ChargeSize").unwrap_or(20.0).max(0.0) as u32;
             let (pool, cur) = world.props.get(&obj).and_then(|p| p.shells).unwrap_or((pool_size, charge));
             price += ((((pool + cur) * price_of(game, shell) as u32) as f64) * coeff as f64) as i32;

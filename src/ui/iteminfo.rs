@@ -246,10 +246,7 @@ struct GunAmmo {
 fn gun_ammo(game: &Game, world: &World, obj: i32, proto: &str) -> GunAmmo {
     let flag = |k: &str| game.prototype_attr(proto, k).map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
     let charge = affix::get(world, obj, affix::CHARGE_SIZE).max(0.0) as u32;
-    // `ShellsPoolSize` 0 или без него — запас без предела и размер 12, если `WithShellsPoolLimit`
-    // не сказал иного.
-    let size = game.prototype_f32(proto, "ShellsPoolSize").unwrap_or(0.0).max(0.0) as u32;
-    let (pool_size, pool_limit) = if size == 0 { (12, flag("WithShellsPoolLimit").unwrap_or(false)) } else { (size, flag("WithShellsPoolLimit").unwrap_or(true)) };
+    let (pool_size, pool_limit) = affix::shells_pool(game, proto);
     let (in_pool, in_charge) = world.props.get(&obj).and_then(|p| p.shells).unwrap_or((pool_size, charge));
     GunAmmo { charging: flag("WithCharging").unwrap_or(true), pool_limit, charge, pool_size, in_charge, in_pool }
 }
