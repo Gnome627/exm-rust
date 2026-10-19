@@ -249,6 +249,18 @@ impl GarageView {
         let left = left_view.as_ref().map(|v| v.wnd);
         // Сделка.
         let trade = ui.load(game, "data\\if\\dialogs_16_9\\znayukakprodatwnd.xml", panel).map(|t| {
+            // Кнопки, цены и значки нижней полосы едут вместе с ней: анимации показа и скрытия в заготовке есть только у
+            // её фона (`wndBottomPanel`), и без этого они стояли бы на месте, пока фон уезжает, и пропадали в конце.
+            if let Some(bottom) = ui.find(t, "wndBottomPanel") {
+                let band = ui.wnds[bottom].bounds;
+                let riders: Vec<usize> = ui.wnds[t].children.iter().copied().filter(|&c| {
+                    let b = ui.wnds[c].bounds;
+                    c != bottom && b.y >= band.y && b.y + b.h <= band.y + band.h + 0.5
+                }).collect();
+                for c in riders {
+                    ui.reparent(c, bottom);
+                }
+            }
             let f = |n: &str| ui.find(t, n);
             let tw = TradeWnd { wnd: t, cost: f("wndTradeCost"), player_cost: f("wndPlayerItemsCost"), workshop_cost: f("wndWorkshopItemsCost"), buy: f("btnBuy"), cancel: f("btnCancel"), to_workshop: f("btnMoveAllFromPlayerToWorkshop"), to_player: f("btnMoveAllFromWorkshopToPlayer") };
             ui.detach(t);

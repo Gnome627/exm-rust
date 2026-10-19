@@ -2195,7 +2195,21 @@ impl Inventory {
             }
         }
         self.held = None;
-        self.set_view(ui, Some("Characteristic"));
+        // Машина куплена — окно машин уходит, справа снова мастерская (`OnWorkshop`); кабина или кузов — уходят только
+        // панели сделки (`OnFinishTrade`), мастерская под ними остаётся на месте.
+        if t.kind == crate::garage::TradeKind::Vehicle {
+            self.set_view(ui, Some("Characteristic"));
+        } else {
+            self.finish_trade(ui);
+        }
+    }
+
+    /// `MotherPanel::OnFinishTrade`: уходят панели сделки (`m_secondPanelLevel`), остальное остаётся.
+    fn finish_trade(&mut self, ui: &mut Ui) {
+        for slot in [Slot::TradeRight, Slot::TradeLeft, Slot::TradeCommon] {
+            self.remove_panel_by_slot(ui, slot);
+        }
+        self.bags_shown = false;
     }
 
     /// Отменить сделку (`Cancel`): всё на места, обратно в мастерскую.
@@ -2203,7 +2217,7 @@ impl Inventory {
         let (Some(script), Some(t)) = (drive.script.as_ref(), self.trade.take()) else { return };
         crate::garage::trade_cancel(&mut script.shared.borrow_mut().world, &t);
         self.held = None;
-        self.set_view(ui, Some("Characteristic"));
+        self.finish_trade(ui);
     }
 
     /// Поставить предмет из руки в гнездо: со склада или другого гнезда — `garage::install`, с
