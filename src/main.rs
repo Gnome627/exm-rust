@@ -641,6 +641,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     }
                     hud.close_modals(&drive);
                     let t1 = Instant::now();
+                    // Лучи свечений идут к камере: в прогоне кадр рисуется только в конце, место камеры — каждый шаг.
+                    renderer.eye = match args.cam {
+                        Some([x, y, z, _, _]) => Vec3::new(x, y, z),
+                        None => drive.chase(0.0, &level).0,
+                    };
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &level, &mut renderer);
                     // Анимации моделей идут временем игры; в паузе стоят (в городе — идут, как катсцена).
@@ -772,6 +777,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
         println!("кадр отрисовки: процессор {:.2} мс, с видеокартой {:.2} мс", cpu / 20.0 * 1000.0, all / 20.0 * 1000.0);
     }
 
+    let (pn, pp) = renderer.particles.count();
+    println!("частицы: узлов эффектов {pn}, частиц {pp}");
     // `--video`: кадр ролика поверх всего, как его рисует проигрыватель.
     if let Some(file) = &args.video {
         let mut v = video::Video::open(&game.resolve(file))?;
@@ -1181,7 +1188,8 @@ impl App {
             drive.collect_effects = true;
             state.renderer.collect_effects = true;
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
-            audio.once(std::mem::take(&mut drive.effects));
+            audio.once(std::mem::take(&mut drive.effects).into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
+            audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             drive.horn_held = !state.free && !in_menu && !drive.cinematic_mode() && self.bindings.held("IM_CAR_HORN", &self.keys);
@@ -1198,7 +1206,6 @@ impl App {
                 if p.showing.is_some() {
                     p.voice_playing = playing;
                 }
-                audio.script_effects(std::mem::take(&mut sh.effects));
                 *video_request = sh.video.take();
                 // Радио: реплика звучит в обычном режиме игры (не катсцена, не город), текст — в сообщения.
                 let normal = sh.cine.mode == crate::cinematic::Mode::Game && drive.in_town.is_none();

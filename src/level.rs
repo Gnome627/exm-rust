@@ -172,6 +172,8 @@ pub struct Level {
     pub placements: Vec<Placement>,
     /// Источники звука обстановки из `world.xml` (`SgSoundSourceNode`: ветер, вода): звук, место, петля.
     pub sounds: Vec<(String, Vec3, bool)>,
+    /// Частицы обстановки из `world.xml` (`SgParticlesNode`: дым, огонь): система и матрица узла.
+    pub particles: Vec<(String, glam::Mat4)>,
     /// Стартовая камера из секции CAMERA: позиция и углы в градусах.
     pub camera: Option<(Vec3, f32, f32)>,
     /// Машина игрока из `dynamicscene.xml`.
@@ -206,12 +208,13 @@ pub struct PlayerStart {
     pub id: Option<i32>,
     /// Анимации частей из сейва (`PhysicBody::LoadRuntimeValues`: `AnimAction`, `CurAnimTime` в `Runtime` гнезда).
     pub anims: Vec<(String, usize, i32)>,
-    /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
-    pub groups: Vec<(String, Vec<Option<f32>>, usize)>,
+    /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`,
+    /// `JadedEffect<i>`.
+    pub groups: Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)>,
 }
 
 /// Повреждения мешей частей машины сейва.
-pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize)> {
+pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)> {
     let Some(ps) = obj.child("Parts") else { return Vec::new() };
     ps.children
         .iter()
@@ -219,7 +222,15 @@ pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize)
             let rt = p.child("Runtime")?;
             let health: Vec<Option<f32>> = (0..).map_while(|i| rt.attr(&format!("MpHealth{i}")).map(|v| v.trim().parse().ok())).collect();
             let cfg = rt.attr("Cfg").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            (!health.is_empty() || cfg != 0).then(|| (p.name.clone(), health, cfg))
+            // `JadedEffect<i>` — ребёнок `Runtime` с именем заготовки и местом в осях части.
+            let jaded: crate::breakage::Jaded = (0..health.len())
+                .map(|i| {
+                    let n = rt.child(&format!("JadedEffect{i}"))?;
+                    let pos = n.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+                    Some((n.attr("Name")?.trim().to_string(), pos))
+                })
+                .collect();
+            (!health.is_empty() || cfg != 0).then(|| (p.name.clone(), health, cfg, jaded))
         })
         .collect()
 }
@@ -360,10 +371,11 @@ impl Level {
 
         let mut placements = Vec::new();
         let mut sounds = Vec::new();
+        let mut particles = Vec::new();
         match xml::load(&dir.join("world.xml")) {
             Ok(world) => {
                 for node in &world.children {
-                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, &terrain, game, &mut placements, &mut sounds);
+                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, &terrain, game, &mut placements, &mut sounds, &mut particles);
                 }
             }
             Err(e) => eprintln!("world.xml: {e:#}"),
@@ -406,6 +418,7 @@ impl Level {
             grass,
             placements,
             sounds,
+            particles,
             camera,
             player,
             vehicles,
@@ -535,7 +548,8 @@ fn parse_rot(v: Option<Vec<f32>>) -> Quat {
 }
 
 /// Статичная обстановка из `world.xml`: дерево узлов, координаты детей — от родителя.
-fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>, sounds: &mut Vec<(String, Vec3, bool)>) {
+#[allow(clippy::too_many_arguments)]
+fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>, sounds: &mut Vec<(String, Vec3, bool)>, particles: &mut Vec<(String, glam::Mat4)>) {
     if !node.name.eq_ignore_ascii_case("Node") {
         return;
     }
@@ -562,8 +576,13 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
             sounds.push((id.trim().to_string(), pos, looped));
         }
     }
+    if class == "SgParticlesNode" {
+        if let Some(id) = node.attr("id") {
+            particles.push((id.trim().to_string(), glam::Mat4::from_rotation_translation(rot, pos)));
+        }
+    }
     for child in &node.children {
-        collect_world(child, pos, rot, terrain, game, out, sounds);
+        collect_world(child, pos, rot, terrain, game, out, sounds, particles);
     }
 }
 

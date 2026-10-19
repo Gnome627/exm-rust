@@ -7,7 +7,7 @@
 
 use crate::formats::xml;
 use crate::game::Game;
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -51,7 +51,6 @@ struct Force {
 enum Cst {
     Cart,
     Polar,
-    PolarOrg,
 }
 
 /// `CalcForcesCarthesian`.
@@ -76,17 +75,10 @@ fn forces_polar(f: &[Force; 3], time: f32, rng: &mut Rng) -> Vec3 {
     Vec3::new(theta.sin() * phi.cos() * v[0], phi.sin() * v[0], theta.cos() * phi.cos() * v[0])
 }
 
-/// `CalcForcesPolarOrg`: только первая сила — величиной вдоль направления.
-fn forces_polar_org(f: &[Force; 3], dir: Vec3, time: f32, rng: &mut Rng) -> Vec3 {
-    let m = if f[0].sine { (time * f[0].freq).sin().abs() * (f[0].max - f[0].min) + f[0].min } else { (f[0].max - f[0].min) * rng.unit() + f[0].min };
-    dir * m
-}
-
-fn forces(cst: Cst, f: &[Force; 3], time: f32, dir: Vec3, rng: &mut Rng) -> Vec3 {
+fn forces(cst: Cst, f: &[Force; 3], time: f32, rng: &mut Rng) -> Vec3 {
     match cst {
         Cst::Cart => forces_cart(f, time, rng),
         Cst::Polar => forces_polar(f, time, rng),
-        Cst::PolarOrg => forces_polar_org(f, dir, time, rng),
     }
 }
 
@@ -245,7 +237,7 @@ impl Attr {
                     return;
                 }
                 if self.state == State::Speed || self.state == State::Position {
-                    let mut f = forces(self.cst, &self.force, time, p.dir, rng);
+                    let mut f = forces(self.cst, &self.force, time, rng);
                     if orient {
                         f = *local * f;
                     }
@@ -270,7 +262,7 @@ impl Attr {
         }
         match self.kind {
             AttrKind::Space => {
-                let mut f = forces(self.cst, &self.force, list.time, Vec3::ZERO, rng);
+                let mut f = forces(self.cst, &self.force, list.time, rng);
                 if orient {
                     f = *local * f;
                 }
@@ -301,7 +293,7 @@ impl Attr {
             }
             AttrKind::Space => {
                 if !self.emitter_on {
-                    let mut f = forces(self.cst, &self.force, time, p.dir, rng);
+                    let mut f = forces(self.cst, &self.force, time, rng);
                     if orient {
                         f = *local * f;
                     }
@@ -322,7 +314,7 @@ impl Attr {
         }
         match self.kind {
             AttrKind::Space => {
-                let mut f = forces(self.cst, &self.force, list.time, Vec3::ZERO, rng);
+                let mut f = forces(self.cst, &self.force, list.time, rng);
                 if orient {
                     f = *local * f;
                 }
@@ -669,11 +661,6 @@ impl System {
         self.scaleparts * size
     }
 
-    /// Строится ли система в мире (`IsLocal`): полосы и пятна на земле — всегда в мире.
-    fn is_local(&self) -> bool {
-        !matches!(self.class, Class::StripAll | Class::StripOne | Class::LandSprite) && self.update_xform
-    }
-
     /// `ParticleSystem::Reset`.
     fn reset(&self, l: &mut List, rng: &mut Rng) {
         l.vel = Vec3::ZERO;
@@ -938,6 +925,11 @@ struct List {
     backflag: bool,
     /// Сколько раз подряд список оказался пуст (`SgParticlesNode::m_Parts0Times`).
     empty_times: u32,
+    /// Узел `SgParticlesOpaqueNode`: рисуется раньше прозрачных.
+    opaque: bool,
+    /// `m_TLM` свечения (`GlowQuad`): луч до камеры упёрся во что-то (`m_LastVerdict`) и сколько секунд с прошлого луча.
+    glow_hidden: bool,
+    glow_age: f32,
 }
 
 impl List {
@@ -964,6 +956,9 @@ impl List {
             numvert: 0,
             backflag: false,
             empty_times: 0,
+            opaque: false,
+            glow_hidden: false,
+            glow_age: f32::INFINITY,
         }
     }
 
@@ -1038,12 +1033,38 @@ struct Node {
     xform: Mat4,
     remove_if_free: bool,
     ttl: Option<f32>,
+    /// Подвижная модель, на точке которой стоит узел: её объект луч свечения не видит.
+    owner: Option<usize>,
 }
 
 /// Высоты мира для пятен на земле и спрайтов на воде.
 pub struct Ground {
     pub terrain: crate::level::Terrain,
     pub water: crate::level::Water,
+    /// Треугольники полотна дорог по клеткам 32 м (`RoadManager::RenderRoads` с `RRT_FOR_SPRITE`).
+    roads: HashMap<(i32, i32), Vec<[Vec3; 3]>>,
+}
+
+/// Клетка дорог для пятен на земле, м.
+const ROAD_CELL: f32 = 32.0;
+
+impl Ground {
+    pub fn new(level: &crate::level::Level) -> Ground {
+        let mut roads: HashMap<(i32, i32), Vec<[Vec3; 3]>> = HashMap::new();
+        for b in level.roads.iter().filter(|b| b.ground) {
+            for t in b.indices.chunks_exact(3) {
+                let tri = [0, 1, 2].map(|i| Vec3::from(b.vertices[t[i] as usize].pos));
+                let lo = tri[0].min(tri[1]).min(tri[2]);
+                let hi = tri[0].max(tri[1]).max(tri[2]);
+                for cx in (lo.x / ROAD_CELL).floor() as i32..=(hi.x / ROAD_CELL).floor() as i32 {
+                    for cz in (lo.z / ROAD_CELL).floor() as i32..=(hi.z / ROAD_CELL).floor() as i32 {
+                        roads.entry((cx, cz)).or_default().push(tri);
+                    }
+                }
+            }
+        }
+        Ground { terrain: level.terrain.clone(), water: level.water.clone(), roads }
+    }
 }
 
 /// Сервер частиц и узлы эффектов (`ParticlesServer` + `SgParticlesNode`).
@@ -1059,6 +1080,9 @@ pub struct Particles {
     /// Сколько миллисекунд ещё не отдано частицам (шаг — целые мс, как `Think`).
     pending_ms: u32,
 }
+
+/// Период луча свечения (`ParticlesList::m_TLM(0x1F4)`), с.
+const GLOW_TRACE_DT: f32 = 0.5;
 
 /// Номера узлов: свои у разовых эффектов и узлов карты — с этого числа (номера точек моделей идут с 1).
 const OWN_KEYS: u64 = 1 << 56;
@@ -1101,10 +1125,17 @@ impl Particles {
         loaded
     }
 
-    /// Узел эффекта с системами `ids` (дети `SgParticlesNode` заготовки) на матрице `xform`; `key` — номер узла
-    /// (`None` — свой). Пустой — не заводится.
-    pub fn spawn(&mut self, game: &Game, key: Option<u64>, ids: &[String], xform: Mat4, remove_if_free: bool) -> Option<u64> {
-        let lists: Vec<(usize, List)> = ids.iter().filter_map(|id| self.system(game, id)).map(|s| (s, List::new(xform))).collect();
+    /// Узел эффекта с системами `ids` (дети `SgParticlesNode` заготовки; `true` — `SgParticlesOpaqueNode`) на матрице
+    /// `xform`; `key` — номер узла (`None` — свой). Пустой — не заводится.
+    pub fn spawn(&mut self, game: &Game, key: Option<u64>, ids: &[(String, bool)], xform: Mat4, remove_if_free: bool) -> Option<u64> {
+        let lists: Vec<(usize, List)> = ids
+            .iter()
+            .filter_map(|(id, opaque)| {
+                let mut l = List::new(xform);
+                l.opaque = *opaque;
+                self.system(game, id).map(|s| (s, l))
+            })
+            .collect();
         if lists.is_empty() {
             return None;
         }
@@ -1112,8 +1143,40 @@ impl Particles {
             self.next_key += 1;
             self.next_key
         });
-        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None });
+        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None, owner: None });
         Some(key)
+    }
+
+    /// Узел — ребёнок подвижной модели `handle` (эффект точки модели).
+    pub fn set_owner(&mut self, key: u64, handle: usize) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            n.owner = Some(handle);
+        }
+    }
+
+    /// `TraceLineManager::TraceLine` свечений (`GlowQuadPS::Render`): у видимого свечения не чаще раза в 500 мс луч от
+    /// узла до камеры; упёрся (`trace(от, до, владелец)`) — свечение не рисуется до следующего луча.
+    pub fn trace_glows(&mut self, camera: Vec3, mut trace: impl FnMut(Vec3, Vec3, Option<usize>) -> bool) {
+        let mut keys: Vec<u64> = self.nodes.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let n = self.nodes.get_mut(&key).unwrap();
+            for (s, l) in &mut n.lists {
+                let sys = &self.systems[*s];
+                if sys.class != Class::GlowQuad || l.start1 > l.phase_time || l.particles.is_empty() || l.glow_age <= GLOW_TRACE_DT {
+                    continue;
+                }
+                let org = l.xform.w_axis.truncate();
+                if sys.forv {
+                    let c = if sys.update_xform { l.xform.inverse().transform_point3(camera) } else { camera };
+                    if c.normalize_or_zero().y <= 0.0 {
+                        continue;
+                    }
+                }
+                l.glow_age = 0.0;
+                l.glow_hidden = trace(org, camera, n.owner);
+            }
+        }
     }
 
     /// Эффект с временем жизни (`CreateNode` с TTL).
@@ -1150,10 +1213,6 @@ impl Particles {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.nodes.clear();
-    }
-
     pub fn count(&self) -> (usize, usize) {
         (self.nodes.len(), self.nodes.values().flat_map(|n| n.lists.iter()).map(|(_, l)| l.particles.len()).sum())
     }
@@ -1173,6 +1232,7 @@ impl Particles {
             let Some(n) = self.nodes.get_mut(&key) else { continue };
             let mut free = true;
             for (s, l) in &mut n.lists {
+                l.glow_age += dt;
                 l.world_vel = if l.update_called { (n.xform.w_axis.truncate() - l.xform.w_axis.truncate()) / dt } else { Vec3::ZERO };
                 l.xform = n.xform;
                 self.systems[*s].update(l, dt, 1.0, &mut self.rng, &mut self.splinters);
@@ -1198,18 +1258,34 @@ impl Particles {
         }
     }
 
+    /// Модели частиц (`ModelPS`) — модель и матрица на частицу.
+    pub fn models(&self) -> Vec<(String, Mat4)> {
+        let mut out = Frame::default();
+        let mut keys: Vec<&u64> = self.nodes.keys().collect();
+        keys.sort_unstable();
+        for k in keys {
+            for (s, l) in &self.nodes[k].lists {
+                if self.systems[*s].class == Class::Model {
+                    self.render(&self.systems[*s], l, Vec3::ZERO, Vec3::X, Vec3::Y, &mut out);
+                }
+            }
+        }
+        out.models
+    }
+
     /// Вершины кадра (`RenderNodeSet`: системы по шейдеру и текстуре, каждая — своим `Render`).
     pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3) -> Frame {
         let mut out = Frame::default();
-        let mut order: Vec<(u8, Option<&PathBuf>, u64, usize)> = Vec::new();
+        // Непрозрачные узлы — в проходе статики, раньше всех прозрачных (`SceneGraph::Render`).
+        let mut order: Vec<(bool, u8, Option<&PathBuf>, u64, usize)> = Vec::new();
         for (&k, n) in &self.nodes {
-            for (i, (s, _)) in n.lists.iter().enumerate() {
+            for (i, (s, l)) in n.lists.iter().enumerate() {
                 let sys = &self.systems[*s];
-                order.push((sys.shader, sys.texture.as_ref(), k, i));
+                order.push((!l.opaque, sys.shader, sys.texture.as_ref(), k, i));
             }
         }
         order.sort();
-        for (_, _, k, i) in order {
+        for (_, _, _, k, i) in order {
             let n = &self.nodes[&k];
             let (s, l) = &n.lists[i];
             self.render(&self.systems[*s], l, camera, right, up, &mut out);
@@ -1263,6 +1339,9 @@ impl Particles {
         let mut v = Vec::new();
         match sys.class {
             Class::Quad | Class::GlowQuad => {
+                if sys.class == Class::GlowQuad && l.glow_hidden {
+                    return;
+                }
                 let mut dir_scale = 1.0;
                 if sys.class == Class::GlowQuad && sys.forv {
                     // `DirScale`: верх направления на камеру (в осях узла, если он локальный); снизу — не видно.
@@ -1383,27 +1462,56 @@ impl Particles {
                 Self::push(out, sys, true, &v);
             }
             Class::LandSprite => {
-                // Пятно на земле (`drawSpriteOverlayed2`): квадрат стороной 0,8 размера, повёрнутый на угол спрайтов,
-                // сеткой 4×4 по рельефу.
+                // Пятно на земле (`LandSpritePS::Render`): шейдер `roadSprite.fx` (свет пыли и туман, подъём 0,05) —
+                // на полотне дорог в квадрате и на клетках рельефа под ним (`drawSpriteOverlayed2` → `DrawCells`), а
+                // текстура проецируется сверху квадратом стороной 0,8 размера, повёрнутым на угол спрайтов.
                 let Some(g) = self.ground.as_ref() else { return };
                 let (s, c) = l.sprite_angle.sin_cos();
+                let lit = 0.0;
+                let n = g.terrain.n as i32;
                 for p in &l.particles {
                     let o = m.w_axis.truncate() + p.locorigin;
                     let size = p.size * 0.8;
                     let half = size * 0.5;
-                    const N: usize = 4;
-                    let point = |i: usize, j: usize| {
-                        let x = o.x - half + size * i as f32 / N as f32;
-                        let z = o.z - half + size * j as f32 / N as f32;
-                        let (dx, dz) = ((x - o.x) / size, (z - o.z) / size);
-                        // `CalcLinearTransformRot`: сдвиг, масштаб 1/размер, поворот вокруг y, +0,5.
-                        let uv = Vec2::new(dx * c + dz * s + 0.5, -dx * s + dz * c + 0.5);
-                        (Vec3::new(x, g.terrain.height(x, z) + 0.08, z), uv)
+                    // `CalcLinearTransformRot`: сдвиг, масштаб 1/размер, поворот вокруг y, +0,5.
+                    let uv = |q: Vec3| {
+                        let (dx, dz) = ((q.x - o.x) / size, (q.z - o.z) / size);
+                        [dx * c + dz * s + 0.5, -dx * s + dz * c + 0.5]
                     };
-                    for i in 0..N {
-                        for j in 0..N {
-                            let ps = [point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)];
-                            Self::quad(&mut v, ps.map(|x| x.0), [p.clr; 4], ps.map(|x| x.1.to_array()), sh);
+                    let mut tri = |t: [Vec3; 3]| {
+                        for q in t {
+                            let q = q + Vec3::Y * 0.05;
+                            v.push(Vertex { pos: q.to_array(), color: p.clr, uv: uv(q), shader: lit });
+                        }
+                    };
+                    // `RoadInRadius2dTest`: куски дорог, задевающие квадрат.
+                    let mut seen = std::collections::HashSet::new();
+                    for cx in ((o.x - half) / ROAD_CELL).floor() as i32..=((o.x + half) / ROAD_CELL).floor() as i32 {
+                        for cz in ((o.z - half) / ROAD_CELL).floor() as i32..=((o.z + half) / ROAD_CELL).floor() as i32 {
+                            for t in g.roads.get(&(cx, cz)).into_iter().flatten() {
+                                let lo = t[0].min(t[1]).min(t[2]);
+                                let hi = t[0].max(t[1]).max(t[2]);
+                                if lo.x > o.x + half || hi.x < o.x - half || lo.z > o.z + half || hi.z < o.z - half {
+                                    continue;
+                                }
+                                if seen.insert(t.map(|q| q.to_array().map(f32::to_bits))) {
+                                    tri(*t);
+                                }
+                            }
+                        }
+                    }
+                    // Клетки рельефа под квадратом целиком, с той же диагональю, что у самого рельефа.
+                    let cell = crate::level::CELL;
+                    let at = |col: i32, row: i32| Vec3::new(col as f32 * cell, g.terrain.at(col as usize, row as usize), row as f32 * cell);
+                    let c0 = (((o.x - half) / cell).floor() as i32).clamp(0, n - 2);
+                    let c1 = (((o.x + half) / cell).floor() as i32).clamp(0, n - 2);
+                    let r0 = (((o.z - half) / cell).floor() as i32).clamp(0, n - 2);
+                    let r1 = (((o.z + half) / cell).floor() as i32).clamp(0, n - 2);
+                    for row in r0..=r1 {
+                        for col in c0..=c1 {
+                            let (a, b, cc, d) = (at(col, row), at(col + 1, row), at(col, row + 1), at(col + 1, row + 1));
+                            tri([a, cc, b]);
+                            tri([b, cc, d]);
                         }
                     }
                 }
@@ -1451,7 +1559,7 @@ mod tests {
             }
         }
         assert!(loaded * 10 >= ids.len() * 9, "читается {loaded} из {}", ids.len());
-        let key = ps.spawn(&game, None, &["PS_CYCLOPS01_EX_MAIN1".into()], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
+        let key = ps.spawn(&game, None, &[("PS_CYCLOPS01_EX_MAIN1".into(), false)], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
         let mut most = 0;
         for _ in 0..60 {
             ps.update(17);

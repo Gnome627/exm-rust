@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 pub mod film;
+mod particles;
 pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
@@ -377,6 +378,14 @@ pub struct Renderer {
     pub ui: ui::UiPass,
     /// Текстура кадра ролика (`CTextureRenderer`): спрайт интерфейса `video:frame`.
     video_tex: Option<wgpu::Texture>,
+    /// Частицы эффектов (`ParticlesServer`), их проход и подвижные модели частиц (`ModelPS`) по модели.
+    pub particles: crate::particles::Particles,
+    particle_pass: particles::ParticlePass,
+    particle_models: HashMap<String, Vec<usize>>,
+    /// Эффекты, прикреплённые к подвижной модели в своей точке (`AddChild` узла заготовки): номер узла и место.
+    attached: HashMap<usize, Vec<(u64, Mat4)>>,
+    /// Место камеры последнего кадра: к нему бой ведёт лучи свечений (`Particles::trace_glows`).
+    pub eye: Vec3,
     /// Плёнка под меню игры (`OldFilm`) и включена ли она.
     film: film::FilmPass,
     pub film_on: bool,
@@ -1134,6 +1143,7 @@ impl Renderer {
         });
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
+        let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout);
         Ok(Self {
             depth: attachment(&device, DEPTH_FORMAT, width, height),
             color: attachment(&device, format, width, height),
@@ -1199,6 +1209,18 @@ impl Renderer {
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
             video_tex: None,
+            particles: {
+                let mut p = crate::particles::Particles::new(game, Some(&game.root.join("data/maps").join(&level.name)), Some(crate::particles::Ground::new(level)));
+                // Частицы обстановки `world.xml` (дым труб, огни): живут всю карту.
+                for (id, at) in &level.particles {
+                    p.spawn(game, None, &[(id.clone(), false)], *at, false);
+                }
+                p
+            },
+            particle_pass,
+            particle_models: HashMap::new(),
+            eye: Vec3::ZERO,
+            attached: HashMap::new(),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             film_on: false,
             lightmap_view: lightmap,
@@ -1519,13 +1541,13 @@ impl Renderer {
             }
         }
         // `PROP_SRV_NODE_ACTION` (8708): эффекты точек действия, потом анимация (8709).
-        self.adjust_effects(handle, &model, action);
+        self.adjust_effects(game, handle, &model, action);
         let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
         a.info.set_action(&a.model, &a.clips, action);
     }
 
     /// `ModelEffectList::adjustModelEffects` подвижной: эффекты рождаются на точках модели (`GetBoneMatrix(lp)`).
-    fn adjust_effects(&mut self, handle: usize, model: &str, action: usize) {
+    fn adjust_effects(&mut self, game: &Game, handle: usize, model: &str, action: usize) {
         let new = self.effects_lib.action_effects(model, action);
         let Some(effects) = self.dynamic_effects.get_mut(handle) else { return };
         if new.is_empty() && effects.current.is_empty() {
@@ -1534,9 +1556,110 @@ impl Renderer {
         let world = self.dynamic_world[handle];
         let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
         let at = |lp: &str| world.transform_point3(gam.as_ref().and_then(|g| g.load_point(lp)).map_or(Vec3::ZERO, |m| m.w_axis.truncate()));
-        effects.adjust(new, &mut self.next_effect, at, &mut self.effect_events);
-        if !self.collect_effects {
-            self.effect_events.clear();
+        let mut events = Vec::new();
+        effects.adjust(new, &mut self.next_effect, at, &mut events);
+        let lps: HashMap<u64, (String, String)> = effects.current.iter().map(|(e, k)| (*k, (e.lp.clone(), e.effect.clone()))).collect();
+        // Частицы узла эффекта: он ребёнок модели и стоит на её точке.
+        for ev in &events {
+            match ev {
+                crate::effects::Event::Start { key, .. } => {
+                    if let Some((lp, effect)) = lps.get(key) {
+                        let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(*key as u32).to_vec()).unwrap_or_default();
+                        let m = self.lp_matrix(handle, lp);
+                        if let Some(k) = self.particles.spawn(game, Some(*key), &ids, m, false) {
+                            self.particles.set_owner(k, handle);
+                        }
+                    }
+                }
+                crate::effects::Event::Restart { key } => self.particles.restart(*key),
+                crate::effects::Event::Stop { key, immediate } => self.particles.stop(*key, *immediate),
+                crate::effects::Event::Move { .. } => {}
+            }
+        }
+        if self.collect_effects {
+            self.effect_events.extend(events);
+        }
+    }
+
+    /// Матрица точки `lp` подвижной модели в мире (`GetBoneMatrix(lp)` под матрицей модели).
+    fn lp_matrix(&self, handle: usize, lp: &str) -> Mat4 {
+        let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
+        self.dynamic_world[handle] * gam.and_then(|g| g.load_point(lp)).unwrap_or(Mat4::IDENTITY)
+    }
+
+    /// Разовый эффект в мире (`PhysicBody::CreateEffectNode`, `CreateEffectTTLed`): частицы заготовки; без времени жизни
+    /// узел уходит сам, когда опустеет.
+    pub fn spawn_effect(&mut self, game: &Game, effect: &str, at: Mat4, ttl: Option<f32>) {
+        let Some(p) = self.effects_lib.prefab(effect) else { return };
+        let ids = p.particle_ids(self.next_effect as u32).to_vec();
+        self.next_effect += 1;
+        if let Some(key) = self.particles.spawn(game, None, &ids, at, ttl.is_none()) {
+            if let Some(t) = ttl {
+                self.particles.set_ttl(key, t);
+            }
+        }
+    }
+
+    /// Эффект `effect` — ребёнок подвижной модели `handle` на месте `local` в её осях (`PhysicBody::CreateNode` +
+    /// `AddChild`): частицы и источники звука едут с моделью. Номер узла — для `detach_effect`.
+    pub fn attach_effect(&mut self, game: &Game, handle: usize, effect: &str, local: Mat4) -> Option<u64> {
+        let world = *self.dynamic_world.get(handle)?;
+        let key = self.next_effect;
+        self.next_effect += 1;
+        let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(key as u32).to_vec()).unwrap_or_default();
+        let m = world * local;
+        if let Some(k) = self.particles.spawn(game, Some(key), &ids, m, false) {
+            self.particles.set_owner(k, handle);
+        }
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Start { key, effect: effect.to_string(), at: m.w_axis.truncate() });
+        }
+        self.attached.entry(handle).or_default().push((key, local));
+        Some(key)
+    }
+
+    /// `RemoveNode` прикреплённого эффекта: пропадает сразу.
+    pub fn detach_effect(&mut self, handle: usize, key: u64) {
+        if let Some(v) = self.attached.get_mut(&handle) {
+            v.retain(|(k, _)| *k != key);
+        }
+        self.particles.stop(key, true);
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Stop { key, immediate: true });
+        }
+    }
+
+    /// Прикреплённые эффекты модели — снять, не гася (модель пересобирается, узлы переезжают на новую).
+    pub fn take_attached(&mut self, handle: usize) -> Vec<(u64, Mat4)> {
+        self.attached.remove(&handle).unwrap_or_default()
+    }
+
+    /// Снятый `take_attached` узел — на модель `handle`.
+    pub fn reattach(&mut self, handle: usize, key: u64, local: Mat4) {
+        self.particles.set_owner(key, handle);
+        if let Some(w) = self.dynamic_world.get(handle) {
+            self.particles.move_to(key, *w * local);
+        }
+        self.attached.entry(handle).or_default().push((key, local));
+    }
+
+    /// Модели частиц (`ModelPS::Render`): по подвижной модели на частицу, лишние прячутся.
+    pub fn place_particle_models(&mut self, game: &Game) {
+        let wanted = self.particles.models();
+        let mut used: HashMap<String, usize> = HashMap::new();
+        for (model, m) in wanted {
+            let n = used.entry(model.clone()).or_insert(0);
+            if self.particle_models.get(&model).is_none_or(|v| v.len() <= *n) {
+                let Some(h) = self.add_dynamic(game, &model) else { continue };
+                self.particle_models.entry(model.clone()).or_default().push(h);
+            }
+            let h = self.particle_models[&model][*n];
+            *n += 1;
+            self.set_dynamic(h, m);
+        }
+        let hide: Vec<usize> = self.particle_models.iter().flat_map(|(k, v)| v.iter().skip(used.get(k).copied().unwrap_or(0)).copied()).collect();
+        for h in hide {
+            self.set_dynamic(h, Mat4::from_scale(Vec3::ZERO));
         }
     }
 
@@ -1665,6 +1788,8 @@ impl Renderer {
 
     /// Анимации на кадр (`SgAnimatedModelNode::Think`): статика мира и подвижные идут на `dt` мс.
     pub fn animate(&mut self, dt: u32) {
+        // Частицы живут временем игры (`SgParticlesNode::Think`).
+        self.particles.update(dt);
         let queue = &self.queue;
         // Время идёт у всех, вершины пересчитываются у показанных (у оригинала узел вне кадра не обновляется, а
         // догоняет время, когда снова виден).
@@ -1684,6 +1809,13 @@ impl Renderer {
     /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
     pub fn release_dynamic(&mut self, handle: usize) {
         let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
+        for (_, k) in &self.dynamic_effects[handle].current {
+            self.particles.stop(*k, true);
+        }
+        for (k, _) in self.attached.remove(&handle).unwrap_or_default() {
+            self.particles.stop(k, true);
+            self.effect_events.push(crate::effects::Event::Stop { key: k, immediate: true });
+        }
         self.dynamic_effects[handle].clear(&mut self.effect_events);
         if !self.collect_effects {
             self.effect_events.clear();
@@ -1749,11 +1881,21 @@ impl Renderer {
         // Эффекты на точках едут с моделью.
         if self.dynamic_world.get(handle).is_some_and(|w| *w != transform) {
             self.dynamic_world[handle] = transform;
-            if self.collect_effects && !self.dynamic_effects[handle].current.is_empty() {
+            if !self.dynamic_effects[handle].current.is_empty() {
                 let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
                 for (e, key) in &self.dynamic_effects[handle].current {
-                    let at = transform.transform_point3(gam.as_ref().and_then(|g| g.load_point(&e.lp)).map_or(Vec3::ZERO, |m| m.w_axis.truncate()));
-                    self.effect_events.push(crate::effects::Event::Move { key: *key, at });
+                    let m = transform * gam.as_ref().and_then(|g| g.load_point(&e.lp)).unwrap_or(Mat4::IDENTITY);
+                    self.particles.move_to(*key, m);
+                    if self.collect_effects {
+                        self.effect_events.push(crate::effects::Event::Move { key: *key, at: m.w_axis.truncate() });
+                    }
+                }
+            }
+            for (key, local) in self.attached.get(&handle).into_iter().flatten() {
+                let m = transform * *local;
+                self.particles.move_to(*key, m);
+                if self.collect_effects {
+                    self.effect_events.push(crate::effects::Event::Move { key: *key, at: m.w_axis.truncate() });
                 }
             }
         }
@@ -1884,6 +2026,11 @@ impl Renderer {
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
+        // Частицы кадра: билборды к камере (её право и верх).
+        let (fwd, right) = (camera.forward(), camera.right());
+        self.eye = camera.pos;
+        let pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y));
+        self.particle_pass.prepare(&self.device, &self.queue, &pframe);
         // Полоса трассера шириной в несколько сантиметров, развёрнутая к камере.
         let mut tracer_vertices: Vec<[f32; 3]> = Vec::with_capacity(self.tracers.len() * 6);
         for &(a, b) in &self.tracers {
@@ -2052,6 +2199,9 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.tracer_buffer.slice(..));
                 pass.draw(0..tracer_vertices.len() as u32, 0..1);
             }
+            // Частицы — после всего прозрачного (`RenderNodeSet` частиц): глубина не пишется.
+            pass.set_bind_group(0, &self.globals_bind, &[]);
+            self.particle_pass.draw(&mut pass);
         }
         if self.film_on {
             self.film.draw(&self.device, &self.queue, &mut encoder, target);

@@ -21,14 +21,14 @@ pub struct SoundNode {
 #[derive(Clone, Debug, Default)]
 pub struct Prefab {
     pub variants: Vec<Vec<SoundNode>>,
-    /// Системы частиц вариантов (`SgParticlesNode`: `id` сервера частиц).
-    pub particles: Vec<Vec<String>>,
+    /// Системы частиц вариантов (`SgParticlesNode`: `id` сервера частиц) и узел ли это `SgParticlesOpaqueNode`.
+    pub particles: Vec<Vec<(String, bool)>>,
 }
 
 impl Prefab {
     /// Источники звука варианта по случайному числу `r`.
     /// Системы частиц варианта по случайному числу `r`.
-    pub fn particle_ids(&self, r: u32) -> &[String] {
+    pub fn particle_ids(&self, r: u32) -> &[(String, bool)] {
         if self.particles.is_empty() {
             return &[];
         }
@@ -139,11 +139,13 @@ impl Library {
     }
 }
 
-/// Системы частиц в заготовке: сам узел и потомки (`class="SgParticlesNode"`).
-fn collect_particles(n: &xml::Element, out: &mut Vec<String>) {
-    if n.attr("class").map(str::trim) == Some("SgParticlesNode") {
+/// Системы частиц в заготовке: сам узел и потомки (`SgParticlesNode` и его подкласс `SgParticlesOpaqueNode` —
+/// кольца взрывов на земле, их граф рисует в непрозрачном проходе).
+fn collect_particles(n: &xml::Element, out: &mut Vec<(String, bool)>) {
+    let class = n.attr("class").map(str::trim);
+    if matches!(class, Some("SgParticlesNode" | "SgParticlesOpaqueNode")) {
         if let Some(id) = n.attr("id") {
-            out.push(id.trim().to_string());
+            out.push((id.trim().to_string(), class == Some("SgParticlesOpaqueNode")));
         }
     }
     for c in n.children_named("Node") {

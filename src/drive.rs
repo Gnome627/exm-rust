@@ -376,6 +376,9 @@ enum Fate {
 }
 
 /// Модель части машины или колеса в рендере.
+/// Заготовки дыма разрушенной группы части (`JADED_EFFECT_NAMES`, выбор — `IntRandom(3)`).
+const JADED_EFFECTS: [&str; 3] = ["ET_PS_VEH_PART_JADED_FIRE", "ET_PS_VEH_PART_JADED_SMOKE", "ET_PS_VEH_PART_JADED_SPARKLE"];
+
 struct Piece {
     model: String,
     prototype: String,
@@ -399,6 +402,8 @@ struct Piece {
     action: Option<usize>,
     /// Здоровье групп мешей и их варианты (`m_modelParts`; `None` — ещё не заведены или групп нет).
     groups: Option<crate::breakage::Groups>,
+    /// Узлы рендера дыма разрушенных групп (`jadedEffect`): группа и номер узла.
+    jaded_keys: Vec<(usize, u64)>,
 }
 
 impl Piece {
@@ -445,6 +450,8 @@ pub struct Unit {
     last_fx: f64,
     /// Часть сменила вариант разбитости (`GE_PART_BROKEN`) — для радио.
     part_broken: bool,
+    /// Разовые эффекты частей (`ET_PS_VEH_PART_BROKEN`) с поворотом — бой забирает их в `Drive::effects`.
+    part_effects: Vec<(String, Mat4)>,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
     /// Водитель ИИ: разворот, застревание; радиусы препятствия и обзора (`IntersectionRadius`, `LookRadius`).
@@ -539,6 +546,7 @@ impl Unit {
             fate: Fate::Attached,
             action: None,
             groups: None,
+            jaded_keys: Vec::new(),
         };
         let parts: Vec<Piece> = spec
             .parts
@@ -581,6 +589,7 @@ impl Unit {
             blown: 0,
             last_fx: -1.0,
             part_broken: false,
+            part_effects: Vec::new(),
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
             prototype: spec.prototype.clone(),
@@ -710,9 +719,9 @@ impl Unit {
     }
 
     /// Повреждения мешей из сейва (`MpHealth<i>`, `Cfg`): здоровье групп и варианты.
-    fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[(String, Vec<Option<f32>>, usize)]) {
+    fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)]) {
         for piece in self.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
-            let Some((_, health, cfg)) = saved.iter().find(|(s, _, _)| s.eq_ignore_ascii_case(&piece.slot)) else { continue };
+            let Some((_, health, cfg, jaded)) = saved.iter().find(|(s, ..)| s.eq_ignore_ascii_case(&piece.slot)) else { continue };
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
             let Some(mut g) = crate::breakage::Groups::new(game, &model, &piece.prototype, piece.max_durability) else { continue };
             for (i, h) in health.iter().enumerate() {
@@ -724,20 +733,28 @@ impl Unit {
             if let Some(handle) = piece.handle {
                 renderer.set_dynamic_cfg(game, handle, g.cfg(&model));
             }
+            // Дым из сейва — снова ребёнок части на своём месте.
+            for (i, j) in jaded.iter().enumerate() {
+                let (Some((name, at)), Some(slot)) = (j, g.jaded.get_mut(i)) else { continue };
+                *slot = Some((name.clone(), *at));
+                if let Some(k) = piece.handle.and_then(|h| renderer.attach_effect(game, h, name, Mat4::from_translation(*at))) {
+                    piece.jaded_keys.push((i, k));
+                }
+            }
             piece.groups = Some(g);
         }
     }
 
     /// Повреждения мешей для сейва (`VehiclePart::SaveRuntimeValues`): гнездо, здоровье групп, номер конфигурации.
     /// У части без попаданий — полное здоровье (оригинал пишет `MpHealth<i>` всегда).
-    fn part_groups(&self, game: &Game) -> Vec<(String, Vec<f32>, usize)> {
+    fn part_groups(&self, game: &Game) -> Vec<(String, Vec<f32>, usize, crate::breakage::Jaded)> {
         self.parts
             .iter()
             .filter(|p| p.attached() && !p.slot.is_empty() && p.role != Role::Detail)
             .filter_map(|p| {
                 let model = crate::breakage::model(game, &p.model)?;
                 let g = p.groups.clone().or_else(|| crate::breakage::Groups::new(game, &model, &p.prototype, p.max_durability))?;
-                Some((p.slot.clone(), g.health.clone(), g.cfg(&model)))
+                Some((p.slot.clone(), g.health.clone(), g.cfg(&model), g.jaded.clone()))
             })
             .collect()
     }
@@ -924,7 +941,7 @@ impl Unit {
     }
 
     /// Передать рендеру положения частей и колёс.
-    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer) {
+    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32) {
         let hidden = Mat4::from_scale(Vec3::ZERO);
         if let Some(skin) = self.skin_pending.take() {
             // `Vehicle::SetSkin`: номер объекта, частям и колёсам — если их модель его носит (`HasPartSkin`).
@@ -988,7 +1005,7 @@ impl Unit {
                     piece.groups = crate::breakage::Groups::new(game, &model, &piece.prototype, piece.max_durability);
                 }
                 let Some(groups) = piece.groups.as_mut() else { continue };
-                let Some(group) = crate::breakage::pick(&model, groups, at, pos, dir, normal) else { continue };
+                let Some((group, lp, ln)) = crate::breakage::pick(&model, groups, at, pos, dir, normal) else { continue };
                 if groups.hit(&model, group, wear) {
                     self.part_broken = true;
                     if std::env::var("EXM_DEBUG_BREAK").is_ok() {
@@ -996,6 +1013,21 @@ impl Unit {
                     }
                     if let Some(h) = piece.handle {
                         renderer.set_dynamic_cfg(game, h, groups.cfg(&model));
+                    }
+                    // Вспышка на месте попадания: поворот — `Quaternion::FromMatrix` от `lookAtLH(0, -нормаль, вверх)`
+                    // (матрица вида, то есть обратный поворот «взгляда» вдоль `-нормали»).
+                    let z = -at.transform_vector3(ln).normalize_or(Vec3::Y);
+                    let x = Vec3::Y.cross(z).normalize_or(Vec3::X);
+                    let y = z.cross(x);
+                    let rot = Quat::from_mat3(&Mat3::from_cols(x, y, z).transpose());
+                    self.part_effects.push(("ET_PS_VEH_PART_BROKEN".to_string(), Mat4::from_rotation_translation(rot, at.transform_point3(lp))));
+                }
+                // Разрушенная группа (у неё есть разбитые варианты) горит, дымит или искрит до ремонта.
+                if model.groups[group].variants.len() > 1 && groups.health[group] < 0.01 && groups.max[group] > 0.01 && groups.jaded[group].is_none() {
+                    let name = JADED_EFFECTS[3 * rand() as usize / 0x8000];
+                    groups.jaded[group] = Some((name.to_string(), lp));
+                    if let Some(k) = piece.handle.and_then(|h| renderer.attach_effect(game, h, name, Mat4::from_translation(lp))) {
+                        piece.jaded_keys.push((group, k));
                     }
                 }
             }
@@ -1485,8 +1517,12 @@ pub struct Drive {
     fight_prev: u8,
     no_battle: f32,
     pub fight_events: Vec<u8>,
-    /// Разовые эффекты в мире (`CreateEffectNode`) для звука окна; копятся, только когда их забирают.
-    pub effects: Vec<(String, Vec3)>,
+    /// Разовые эффекты в мире (`CreateEffectNode`): рендер рождает их частицы в `sync`, звук окна забирает потом.
+    pub effects: Vec<(String, Mat4)>,
+    /// Эффекты скриптов (`CreateEffectTTLed`…) после того, как их частицы родились, — звуку окна.
+    pub script_effects: Vec<(String, Vec3, Option<f32>)>,
+    /// Осколки систем `PhysicModel` (`particleSplinter`): тело, модель, сколько жить, масштаб.
+    splinters: Vec<(physics::RigidBodyHandle, usize, f32, f32)>,
     pub collect_effects: bool,
     /// Гудок держится (`IM_CAR_HORN` каждый кадр, `Vehicle::SetHorn`); началась перезарядка орудия игрока.
     pub horn_held: bool,
@@ -1687,6 +1723,8 @@ impl Drive {
             no_battle: 0.0,
             fight_events: Vec::new(),
             effects: Vec::new(),
+            script_effects: Vec::new(),
+            splinters: Vec::new(),
             collect_effects: false,
             horn_held: false,
             recharge_sound: false,
@@ -2471,11 +2509,61 @@ impl Drive {
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
 
+    /// Частицы разовых эффектов боя и скриптов, модели частиц, осколки `PhysicModel` (`particleSplinter`: модель с
+    /// массой, своей физикой и таймером гибели).
+    fn sync_effects(&mut self, game: &Game, renderer: &mut Renderer) {
+        for (name, at) in &self.effects {
+            renderer.spawn_effect(game, name, *at, None);
+        }
+        if !self.collect_effects {
+            self.effects.clear();
+        }
+        let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().effects)).unwrap_or_default();
+        for (name, at, ttl) in &scripted {
+            renderer.spawn_effect(game, name, Mat4::from_translation(*at), *ttl);
+        }
+        if self.collect_effects {
+            self.script_effects.extend(scripted);
+        }
+        for s in std::mem::take(&mut renderer.particles.splinters) {
+            let Some(handle) = renderer.add_dynamic(game, &s.model.to_ascii_lowercase()) else { continue };
+            let half = crate::breakage::model(game, &s.model.to_ascii_lowercase())
+                .and_then(|m| m.visible_bounds().map(|(a, b)| (Vec3::from(b) - Vec3::from(a)) * 0.5))
+                .unwrap_or(Vec3::splat(0.3))
+                * s.scale;
+            let body = self.physics.spawn_debris(Mat4::from_rotation_translation(s.rot, s.at), half, s.vel, s.spin, s.mass);
+            self.splinters.push((body, handle, s.life, s.scale));
+        }
+        // `SetDeadTimer`: отжившие осколки пропадают.
+        let mut i = 0;
+        while i < self.splinters.len() {
+            let (body, handle, life, scale) = self.splinters[i];
+            if life <= 0.0 {
+                renderer.set_dynamic(handle, Mat4::from_scale(Vec3::ZERO));
+                renderer.release_dynamic(handle);
+                self.physics.remove_body(body);
+                self.splinters.swap_remove(i);
+                continue;
+            }
+            renderer.set_dynamic(handle, self.physics.body_transform(body) * Mat4::from_scale(Vec3::splat(scale)));
+            i += 1;
+        }
+        renderer.place_particle_models(game);
+        // Луч свечения — `ai::TraceLine` мимо объекта, на котором стоит узел.
+        let units: Vec<&Unit> = std::iter::once(&self.player).chain(&self.others).collect();
+        let physics = &self.physics;
+        let eye = renderer.eye;
+        renderer.particles.trace_glows(eye, |from, to, owner| {
+            let except: Vec<physics::RigidBodyHandle> = owner.and_then(|h| units.iter().find(|u| u.parts.iter().chain(&u.wheels).any(|p| p.handle == Some(h)))).map(|u| vec![u.car.body()]).unwrap_or_default();
+            let d = to - from;
+            let len = d.length();
+            len > 0.0 && physics.sight_ray(&except, &[], from, d / len, len).is_some()
+        });
+    }
+
     /// `PhysicBody::CreateEffectNode`: разовый эффект в мире (для звука; без окна не копится).
     fn effect(&mut self, name: &str, at: Vec3) {
-        if self.collect_effects {
-            self.effects.push((name.to_string(), at));
-        }
+        self.effects.push((name.to_string(), Mat4::from_translation(at)));
     }
 
     /// Радио молчит без окна и после `PauseRadio` скриптов.
@@ -2796,9 +2884,6 @@ impl Drive {
     /// `…ROADEXPLOSION`, постройка — `…STATICSEXPLOSION`, машина и прочие тела — `…VEHICLEEXPLOSION`, ломаемый объект —
     /// `ET_PS_<взрыв><EffectType>HIT` (`GetBoShellEffectName`).
     fn shell_effect(&mut self, game: &Game, level: &Level, gun: usize, at: Vec3, hit: &physics::Hit) {
-        if !self.collect_effects {
-            return;
-        }
         let e = self.explosion_type(game, gun);
         let name = match hit {
             physics::Hit::World(physics::Surface::Land) => format!("ET_PS_{e}{}EXPLOSION", self.physics.splash_at(at.x, at.z)),
@@ -4573,6 +4658,9 @@ impl Drive {
     }
 
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
+        for s in &mut self.splinters {
+            s.2 -= physics::STEP;
+        }
         self.notice_enemies();
         self.update_fight();
         self.radio_subscribe();
@@ -4784,9 +4872,6 @@ impl Drive {
     /// 10 м/с — `ET_PS_<брызги грунта>SPARKLE`, об устоявший ломаемый объект быстрее 1 м/с — `ET_PS_<EffectType>VEHICLEHIT`.
     /// У каждой машины эффект удара не чаще раза в 0,1 с (`CanCreateCollisionEffect`).
     fn crash_effect(&mut self, game: &Game, level: &Level, impact: &physics::Impact) {
-        if !self.collect_effects {
-            return;
-        }
         let Some((victim, _)) = self.owner_of(impact.collider) else { return };
         let can = |d: &Drive, w: Who| d.unit(w).is_some_and(|u| d.clock - u.last_fx > 0.1);
         if !can(self, victim) {
@@ -4845,6 +4930,7 @@ impl Drive {
 
     /// Передать рендеру всё, что сдвинулось или сменило вид.
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        self.sync_effects(game, renderer);
         for p in std::mem::take(&mut self.hidden_placements) {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
@@ -4886,9 +4972,15 @@ impl Drive {
                 }
             }
         }
-        self.player.sync(game, &self.physics, renderer);
+        // `IntRandom` дыма разрушенных групп — общий `rand()` боя.
+        let shared = self.script.as_ref().map(|s| s.shared.clone());
+        let mut rand = || shared.as_ref().and_then(|s| s.try_borrow_mut().ok().map(|mut sh| sh.rand.next())).unwrap_or(0);
+        self.player.sync(game, &self.physics, renderer, &mut rand);
         for unit in &mut self.others {
-            unit.sync(game, &self.physics, renderer);
+            unit.sync(game, &self.physics, renderer, &mut rand);
+        }
+        for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
+            self.effects.append(&mut u.part_effects);
         }
         self.player.part_broken = false;
         for i in 0..self.others.len() {
@@ -5240,6 +5332,13 @@ impl Drive {
         let fuel = w.fuel.get(&v).map_or(self.player.car.fuel, |f| f.0);
         let health = w.get(v).and_then(|e| e.health);
         self.physics.remove_car(&self.player.car);
+        // Дым разрушенных групп — узлы сцены части: переезжают на пересобранную часть, а не рождаются заново.
+        let mut carried: HashMap<usize, Vec<(u64, Mat4)>> = HashMap::new();
+        for (i, piece) in self.player.parts.iter().enumerate() {
+            if let Some(h) = piece.handle.filter(|_| !piece.jaded_keys.is_empty()) {
+                carried.insert(i, renderer.take_attached(h));
+            }
+        }
         for piece in self.player.parts.iter().chain(&self.player.wheels) {
             if let Some(h) = piece.handle {
                 renderer.release_dynamic(h);
@@ -5268,14 +5367,30 @@ impl Drive {
         // Повреждения мешей — с той же части в том же гнезде; выросшая прочность (ремонт) лечит каждую группу на
         // прирост (`_OnDurabilityValueAfterChange`).
         for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
-            let Some(old) = self.player.parts.iter().find(|o| o.slot.eq_ignore_ascii_case(&piece.slot) && o.prototype == piece.prototype && o.model == piece.model) else { continue };
+            let Some(oi) = self.player.parts.iter().position(|o| o.slot.eq_ignore_ascii_case(&piece.slot) && o.prototype == piece.prototype && o.model == piece.model) else { continue };
+            let old = &self.player.parts[oi];
             let Some(mut groups) = old.groups.clone() else { continue };
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
-            groups.repair(&model, piece.durability - old.durability);
+            let repaired = groups.repair(&model, piece.durability - old.durability);
+            // Дым группы, сменившей вариант при ремонте, гаснет (`RemoveNode`), остальной едет на новую часть.
+            let nodes = carried.remove(&oi).unwrap_or_default();
+            for &(g, k) in &old.jaded_keys {
+                match (nodes.iter().find(|(n, _)| *n == k), piece.handle) {
+                    (Some(&(_, local)), Some(h)) if !repaired.contains(&g) => {
+                        renderer.reattach(h, k, local);
+                        piece.jaded_keys.push((g, k));
+                    }
+                    _ => renderer.detach_effect(usize::MAX, k),
+                }
+            }
             if let Some(h) = piece.handle {
                 renderer.set_dynamic_cfg(game, h, groups.cfg(&model));
             }
             piece.groups = Some(groups);
+        }
+        // Части, которых больше нет, уносят свой дым.
+        for (k, _) in carried.into_values().flatten() {
+            renderer.detach_effect(usize::MAX, k);
         }
         self.player = unit;
         if v != old {

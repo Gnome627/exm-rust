@@ -25,12 +25,17 @@ pub fn model(game: &Game, id: &str) -> Option<Arc<Model>> {
     map.entry(id.clone()).or_insert_with(|| game.model_file(&id).and_then(|p| Model::load(&p).ok()).map(Arc::new)).clone()
 }
 
+/// Дым разрушенных групп по группам (`JadedEffect<i>` сейва): заготовка и место в осях части.
+pub type Jaded = Vec<Option<(String, Vec3)>>;
+
 /// Здоровье групп мешей части и их варианты (`m_modelParts`, `Configuration::m_groupVariants`).
 #[derive(Clone, Debug, Default)]
 pub struct Groups {
     pub health: Vec<f32>,
     pub max: Vec<f32>,
     pub variants: Vec<usize>,
+    /// Дым, огонь или искры разрушенной группы (`ModelPart::jadedEffect`): заготовка и место в осях части.
+    pub jaded: Jaded,
 }
 
 impl Groups {
@@ -43,7 +48,7 @@ impl Groups {
         let even = durability / n as f32;
         let node = game.prototype_chain(prototype).into_iter().find_map(|p| p.child("GroupsHealth"));
         let max: Vec<f32> = model.groups.iter().map(|g| node.and_then(|e| e.attr_f32(&g.name)).unwrap_or(even)).collect();
-        Some(Groups { health: max.clone(), max, variants: vec![0; n] })
+        Some(Groups { health: max.clone(), max, variants: vec![0; n], jaded: vec![None; n] })
     }
 
     /// Номер конфигурации (`FromGroupVariants`): смешанная запись вариантов, первая группа — старшая.
@@ -92,12 +97,13 @@ impl Groups {
     }
 
     /// `_OnDurabilityValueAfterChange` (только рост прочности — ремонт): каждая группа лечится на `delta`,
-    /// вариант — по доле потерянного здоровья. `true` — варианты сменились.
-    pub fn repair(&mut self, model: &Model, delta: f32) -> bool {
+    /// вариант — по доле потерянного здоровья; группа, сменившая вариант, теряет дым (`jadedEffect`). Итог —
+    /// группы, сменившие вариант.
+    pub fn repair(&mut self, model: &Model, delta: f32) -> Vec<usize> {
+        let mut changed = Vec::new();
         if delta <= 0.0 || self.health.len() != model.groups.len() {
-            return false;
+            return changed;
         }
-        let mut changed = false;
         for (i, g) in model.groups.iter().enumerate() {
             let max = self.max[i];
             self.health[i] = (self.health[i] + delta).max(0.0).min(max);
@@ -106,15 +112,21 @@ impl Groups {
             if var >= n {
                 var = n.saturating_sub(1);
             }
-            changed |= self.variants[i] != var;
+            if self.variants[i] != var {
+                changed.push(i);
+                if let Some(j) = self.jaded.get_mut(i) {
+                    *j = None;
+                }
+            }
             self.variants[i] = var;
         }
         changed
     }
 }
 
-/// `_CalcMeshToBreak`: удар в осях мира (`at` — матрица части) → группа видимого меша, в который попал луч.
-pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, normal: Vec3) -> Option<usize> {
+/// `_CalcMeshToBreak`: удар в осях мира (`at` — матрица части) → группа видимого меша, в который попал луч, точка
+/// попадания и нормаль меша в осях части (нормаль — от начала части, как у оригинала).
+pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, normal: Vec3) -> Option<(usize, Vec3, Vec3)> {
     let inv = at.inverse();
     let d = dir.normalize_or(Vec3::X);
     let start = inv.transform_point3(pos - d * HALF_RAY_LENGTH);
@@ -139,7 +151,7 @@ pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, norm
             }
         }
     }
-    let mut best: Option<(f32, usize)> = None;
+    let mut best: Option<(f32, usize, Vec3, Vec3)> = None;
     for (mi, mesh) in model.meshes.iter().enumerate() {
         let Some(gi) = group_of[mi].filter(|_| visible.get(mi).copied().unwrap_or(false)) else { continue };
         // Габарит меша — быстрый отсев; луч, начатый внутри, проверяется всегда.
@@ -157,12 +169,16 @@ pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, norm
             let Some(t) = ray_triangle(start, ray, a, b, c).filter(|&t| (0.0..=length).contains(&t)) else { continue };
             let p = start + ray * t;
             let dist = p.distance(cause);
-            if best.is_none_or(|(d, _)| dist < d) {
-                best = Some((dist, gi));
+            if best.is_none_or(|(d, ..)| dist < d) {
+                let mut n = (b - a).cross(c - a).normalize_or(Vec3::Y);
+                if n.dot(p) < 0.0 {
+                    n = -n;
+                }
+                best = Some((dist, gi, p, n));
             }
         }
     }
-    best.map(|(_, g)| g)
+    best.map(|(_, g, p, n)| (g, p, n))
 }
 
 fn segment_box(o: Vec3, d: Vec3, len: f32, lo: Vec3, hi: Vec3) -> bool {
@@ -228,7 +244,7 @@ mod tests {
         let mut back = Groups::new(&game, &m, "bugCab01", 4.5).unwrap();
         back.set_cfg(&m, cfg);
         assert_eq!(back.variants, g.variants);
-        assert!(g.repair(&m, 1e6));
+        assert!(!g.repair(&m, 1e6).is_empty());
         assert!(g.variants.iter().all(|&v| v == 0));
         let picked = pick(&m, &g, Mat4::IDENTITY, Vec3::new(0.0, 1.0, 3.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
         assert!(picked.is_some(), "удар спереди не задел меши");
