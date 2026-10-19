@@ -568,8 +568,11 @@ impl Ui {
     }
 
     /// Иконка по имени и номеру файла (`GetIcoByName(name, mode)`): 0 — `file`, 1 — `file1`.
+    /// Имя — с учётом регистра, как у оригинала; нет такого — то же имя в другом регистре (имена, которые движок
+    /// составляет сам).
     pub fn icon_at(&self, name: &str, mode: usize) -> Option<PathBuf> {
-        self.icons.get(&name.to_ascii_lowercase()).and_then(|i| i.get(mode).cloned().flatten())
+        let icon = self.icons.get(name).or_else(|| self.icons.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v));
+        icon.and_then(|i| i.get(mode).cloned().flatten())
     }
 
     /// Новое окно класса `class` по образцу (`CreateChildFromPattern`): свойства образца, без
@@ -1432,16 +1435,21 @@ fn load_icons(game: &Game, level: &str) -> HashMap<String, [Option<PathBuf>; 2]>
     let mut out = HashMap::new();
     let list = game.config_str("pathToUiIcons").unwrap_or("data\\if\\ico_hd\\uiicons.xml").to_string();
     let Some(doc) = game_path(game, &list).and_then(|p| xml::load(&p).ok()) else { return out };
-    for item in doc.children_named("Item") {
-        if item.attr("loadType") == Some("AT_LEVEL_START") && !item.attr("level").is_some_and(|l| l.eq_ignore_ascii_case(level)) {
-            continue;
-        }
-        let Some(file) = item.attr("file").and_then(|f| game_path(game, f)) else { continue };
-        let Ok(icons) = xml::load(&file) else { continue };
-        for i in icons.children_named("Item") {
-            if let Some(id) = i.attr("id") {
-                let file = |a: &str| i.attr(a).filter(|f| !f.trim().is_empty()).and_then(|f| game_path(game, f));
-                out.insert(id.to_ascii_lowercase(), [file("file"), file("file1")]);
+    // `ObjectsIcons`: имена с учётом регистра (`Oil` значка орудия и `oil` товара — разные), повтор заменяет прежнюю
+    // (`AddIcon`), иконки карты (`AT_LEVEL_START`) ищутся раньше общих.
+    for level_pass in [false, true] {
+        for item in doc.children_named("Item") {
+            let level_item = item.attr("loadType") == Some("AT_LEVEL_START");
+            if level_item != level_pass || (level_item && !item.attr("level").is_some_and(|l| l.eq_ignore_ascii_case(level))) {
+                continue;
+            }
+            let Some(file) = item.attr("file").and_then(|f| game_path(game, f)) else { continue };
+            let Ok(icons) = xml::load(&file) else { continue };
+            for i in icons.children_named("Item") {
+                if let Some(id) = i.attr("id").filter(|id| !id.is_empty()) {
+                    let file = |a: &str| i.attr(a).filter(|f| !f.trim().is_empty()).and_then(|f| game_path(game, f));
+                    out.insert(id.to_string(), [file("file"), file("file1")]);
+                }
             }
         }
     }

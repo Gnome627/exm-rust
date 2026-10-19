@@ -571,15 +571,22 @@ fn full_names(path: &Path) -> HashMap<String, String> {
 fn icon_file(root: &Path, config: &HashMap<String, String>, id: &str) -> Option<PathBuf> {
     let list = config.get("pathtouiicons").map(String::as_str).unwrap_or("data\\if\\ico_hd\\uiicons.xml");
     let doc = xml::load(&root.join(list.replace('\\', "/"))).ok()?;
+    // Как `ObjectsIcons`: имя с учётом регистра, повтор заменяет прежнюю; без точного — без учёта регистра.
+    let (mut exact, mut loose) = (None, None);
     for item in doc.children_named("Item").filter(|i| i.attr("loadType") != Some("AT_LEVEL_START")) {
         let Some(file) = item.attr("file") else { continue };
         let Ok(icons) = xml::load(&root.join(file.replace('\\', "/"))) else { continue };
-        let found = icons.children_named("Item").find(|i| i.attr("id").is_some_and(|v| v.eq_ignore_ascii_case(id))).and_then(|i| i.attr("file")).map(|f| root.join(f.trim().replace('\\', "/")));
-        if found.is_some() {
-            return found;
+        for i in icons.children_named("Item") {
+            let (Some(v), Some(f)) = (i.attr("id"), i.attr("file")) else { continue };
+            let path = root.join(f.trim().replace('\\', "/"));
+            if v == id {
+                exact = Some(path);
+            } else if loose.is_none() && v.eq_ignore_ascii_case(id) {
+                loose = Some(path);
+            }
         }
     }
-    None
+    exact.or(loose)
 }
 
 #[cfg(test)]
