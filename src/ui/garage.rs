@@ -184,6 +184,29 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
 }
 
 impl GarageView {
+    /// Справка экрана мастерской (`IsHelpIdValidForCurrentInterfaceState`): `GarageWnd` без открытого списка и без
+    /// сделки, списки кабин и кузовов, окно машин, скины; окна должны стоять (`IsWindowVisibleAndNotAnimating`).
+    pub fn help_id(&self, ui: &Ui) -> Option<&'static str> {
+        let trade = self.trade_shown(ui);
+        if self.skins_open && self.skins.as_ref().is_some_and(|s| ui.shown_still(s.wnd)) {
+            return Some("HELP_ID_WORKSHOP_SKIN");
+        }
+        if self.showroom_open {
+            return (!trade && self.showroom.as_ref().is_some_and(|s| ui.shown_still(s.wnd))).then_some("HELP_ID_WORKSHOP_VEHICLE");
+        }
+        match self.cur.map(|i| self.lists[i].kind) {
+            None => (ui.shown_still(self.wnd) && !trade).then_some("HELP_ID_WORKSHOP"),
+            Some(k) => {
+                let still = self.cur.is_some_and(|i| ui.shown_still(self.lists[i].wnd));
+                (still && !trade).then_some(match k {
+                    crate::garage::TradeKind::Cabin => "HELP_ID_WORKSHOP_CABINS",
+                    crate::garage::TradeKind::Basket => "HELP_ID_WORKSHOP_BASKETS",
+                    crate::garage::TradeKind::Vehicle => "HELP_ID_WORKSHOP_VEHICLE",
+                })
+            }
+        }
+    }
+
     /// Собрать окна — отцепленными от панели.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<GarageView> {
         let wnd = ui.load(game, "data\\if\\dialogs_16_9\\garagewnd.xml", panel)?;

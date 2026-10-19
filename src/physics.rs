@@ -201,6 +201,8 @@ pub struct Car {
     recent_rpm: std::collections::VecDeque<f32>,
     pub avg_rpm: f32,
     handbrake: bool,
+    /// Тормоз последнего хода (`m_brake` после `_KeepThrottle`): по нему кабина и кузов берут действие езды.
+    pub brake: f32,
     on_ground: usize,
     /// Топливо в баке; кончилось — машина игрока ползёт.
     pub fuel: f32,
@@ -216,6 +218,18 @@ impl Car {
     /// Полный бак (`MaxFuel` кабины).
     pub fn max_fuel(&self) -> f32 {
         self.engine.max_fuel
+    }
+
+    /// Самоторможение двигателя (`SelfBrakingCoeff`).
+    pub fn self_braking(&self) -> f32 {
+        self.engine.self_braking
+    }
+
+    /// Высота над землёй для `SetGamePositionOnGround`: у первого колеса на месте — его радиус ниже точки крепления
+    /// плюс 0,1; без колёс — `None` (половина высоты машины).
+    pub fn hover_height(&self) -> Option<f32> {
+        let i = (0..self.wheel_props.len()).find(|&i| self.wheel_props[i].2)?;
+        Some(self.wheel_props[i].0 - self.wheels[i].0.w_axis.y + 0.1)
     }
 
     pub fn body(&self) -> RigidBodyHandle {
@@ -805,6 +819,7 @@ impl Physics {
             recent_rpm: std::collections::VecDeque::new(),
             avg_rpm: 0.0,
             handbrake: false,
+            brake: 0.0,
             on_ground: 0,
             fuel: spec.engine.max_fuel,
             towed_by: None,
@@ -992,7 +1007,9 @@ impl Physics {
         // `_KeepThrottle`: педаль против хода — это тормоз; стоя без газа — ручник.
         if auto_brake {
             let sign = rough_sign(throttle);
-            let wrong_way = (wheel_spin.abs() * 9.549_296_6 > 5.0 && rough_sign(car.rpm) * sign <= 0.0) || (wheel_spin.abs() * 9.549_296_6 <= 5.0 && (sign == 0.0 || along * sign < -0.1));
+            // Community patch (ComMod «back sliding vehicle throttle lock»): откат назад до π/2 м/с против педали — не «не
+            // туда»; у оригинала −0,1 тормозило машину, чуть съехавшую назад на подъёме, и она не могла тронуться.
+            let wrong_way = (wheel_spin.abs() * 9.549_296_6 > 5.0 && rough_sign(car.rpm) * sign <= 0.0) || (wheel_spin.abs() * 9.549_296_6 <= 5.0 && (sign == 0.0 || along * sign < -std::f32::consts::FRAC_PI_2));
             if wrong_way {
                 throttle = 0.0;
                 brake = 1.0;
@@ -1005,6 +1022,7 @@ impl Physics {
             throttle = 0.0;
             brake = 1.0;
         }
+        car.brake = brake;
         let real_throttle = throttle - rough_sign(car.rpm) * brake * 10.0;
 
         // `_KeepGearBox`: момент по педали, отсечка на предельной скорости, автомат по оборотам.

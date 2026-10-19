@@ -1182,6 +1182,11 @@ pub struct Hud {
     counter: Option<(usize, Digital)>,
     /// Окна катсцены: панель с полосами и сообщениями, затемнение.
     cinema: Option<super::cinema::Cinema>,
+    /// Справка (`HelpManager`) и экран, для которого автосправка уже спрашивалась.
+    help: super::help::Help,
+    help_screen_seen: Option<&'static str>,
+    /// Интерфейс спрятан игроком (`IM_UI_TOGGLE_INTERFACE`, `m_bIsHiddenByUser`).
+    hidden_by_user: bool,
 }
 
 impl Hud {
@@ -1215,6 +1220,7 @@ impl Hud {
             load(&mut ui, id, main);
         }
         let cinema = load(&mut ui, "IW_WND_CINEMA_PANEL", root).map(|w| super::cinema::Cinema::new(&mut ui, w));
+        let help = super::help::Help::new(&mut ui, game, &files);
         // Окно прячется выниманием из родителя (`RemoveChild`), а не битом видимости: у окна со
         // снятым битом дети рисуются. Пока не нужны: значки «рядом ящики» и «рядом город»,
         // окно босса, таймер охоты (`CounterWnd::NeedShow`), сведения о цели (цели нет); индикатор
@@ -1235,7 +1241,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema };
+        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1307,15 +1313,30 @@ impl Hud {
             c.update(&mut self.ui, game, &cine);
         }
         self.close_modals(drive);
-        // В городе и в катсцене главного окна нет (`ShowWindow(155, false)`).
+        // В городе и в катсцене главного окна нет (`ShowWindow(155, false)`); спрятанный игроком интерфейс уезжает и
+        // приезжает анимацией (`toggle_interface`).
         let town_mode = drive.in_town.is_some() || cine.gui_hidden;
         let attached = self.ui.wnds[self.main].parent.is_some();
         if town_mode && attached {
             self.ui.detach(self.main);
-        } else if !town_mode && !attached {
+        } else if !town_mode && !attached && !self.hidden_by_user {
             let root = self.ui.root;
             self.ui.wnds[self.main].parent = Some(root);
             self.ui.wnds[root].children.push(self.main);
+        }
+        // Справка: просьбы скриптов (`HelpManager:ShowHelp`), автосправка экрана, который только что встал (`UM_HELP`).
+        if let Some(s) = drive.script.as_ref() {
+            let mut sh = s.shared.borrow_mut();
+            for (id, allow) in std::mem::take(&mut sh.help.requests) {
+                self.help.show(&mut self.ui, &id, allow, &mut sh.help);
+            }
+            let screen = if self.help.open() { None } else { self.help_screen(drive) };
+            if screen != self.help_screen_seen {
+                self.help_screen_seen = screen;
+                if screen.is_some_and(|s| s != super::help::HELP_IDS[0]) {
+                    self.help.auto(&mut self.ui, screen, &mut sh.help);
+                }
+            }
         }
         // Таймер охоты (`CounterWnd`): виден, пока идёт взятая охота (`CheckAndShowCounterWnd`);
         // каждый кадр — минуты и секунды до конца сезона (`UpdateCounter`).
@@ -1455,6 +1476,7 @@ impl Hud {
             if let Some(c) = self.cinema.as_ref() {
                 c.paint(&self.ui, id, original, clipped, out);
             }
+            self.help.paint(&self.ui, id, original, clipped, out);
         }, &|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
             if let Some(r) = self.radar.as_ref().filter(|r| r.wnd == id) {
                 r.sprites(&self.ui, original, clipped, out);
@@ -1548,6 +1570,14 @@ impl Hud {
                 }
             }
             "IM_UI_PICKUP_ALL" if inv.open && self.msgbox.is_none() => inv.pick_up_all(&mut self.ui, drive, game),
+            // Меню-книга (`GameDataUpdate` 3), бар и второе здание (12, 13: `ToggleTab(TAB_BAR)`…).
+            "IM_UI_MENUBOOK" => inv.menubook(&mut self.ui, drive, game),
+            "IM_UI_BAR" => {
+                inv.toggle_tab(&mut self.ui, drive, game, "Bar");
+            }
+            "IM_UI_ADDITIONAL_BUILDING" => {
+                inv.toggle_tab(&mut self.ui, drive, game, "AdditionalBuilding");
+            }
             _ => {}
         }
         self.show_message(game);
@@ -1606,6 +1636,53 @@ impl Hud {
         self.msgbox.is_some()
     }
 
+    /// Открыто окно справки (модальное, поверх всего).
+    pub fn help_open(&self) -> bool {
+        self.help.open()
+    }
+
+    /// Справка экрана, который сейчас на виду (`CalcHelpIdForCurrentInterfaceState`): первая подходящая по порядку.
+    fn help_screen(&self, drive: &Drive) -> Option<&'static str> {
+        let modal = self.inventory_open() || self.msgbox.is_some() || self.help.open() || drive.modal();
+        super::help::HELP_IDS[..28].iter().copied().find(|&id| match id {
+            "HELP_ID_MAIN_GAME_INTERFACE" => self.ui.shown_still(self.main) && !modal,
+            _ => self.inventory.as_ref().is_some_and(|i| i.help_valid(&self.ui, id)),
+        })
+    }
+
+    /// `IM_UI_HELP` (`OnHelpImpulse`): открытая справка закрывается, иначе — справка экрана.
+    pub fn help_impulse(&mut self, drive: &mut Drive, _game: &Game) {
+        let id = self.help_screen(drive);
+        let Some(s) = drive.script.as_ref() else { return };
+        let mut sh = s.shared.borrow_mut();
+        self.help.toggle(&mut self.ui, id, &mut sh.help);
+    }
+
+    /// `Esc` в справке — закрыть; `true` — справка была открыта.
+    pub fn help_escape(&mut self, drive: &Drive) -> bool {
+        let Some(s) = drive.script.as_ref() else { return false };
+        let mut sh = s.shared.borrow_mut();
+        self.help.escape(&mut self.ui, &mut sh.help)
+    }
+
+    /// `IM_UI_TOGGLE_INTERFACE` (`Show(IsHidden(), true)`, `GUI_ShowInterface`): окна интерфейса езды уезжают своей
+    /// анимацией скрытия или возвращаются анимацией показа; курсор прячется вместе с ними.
+    pub fn toggle_interface(&mut self) {
+        self.hidden_by_user = !self.hidden_by_user;
+        let root = self.ui.root;
+        if self.hidden_by_user {
+            self.ui.hide_animated(self.main);
+        } else if self.ui.wnds[self.main].parent.is_none() || self.ui.is_hiding(self.main) {
+            self.ui.show_animated(root, self.main, false);
+        }
+        println!("интерфейс {}", if self.hidden_by_user { "спрятан" } else { "показан" });
+    }
+
+    /// Интерфейс спрятан игроком: курсор не рисуется (`SetCursorShow(false)`).
+    pub fn interface_hidden(&self) -> bool {
+        self.hidden_by_user
+    }
+
     /// `Enter` или `Esc` в окне сообщения: оно закрывается (ответ — кнопка по умолчанию).
     pub fn msgbox_key(&mut self, enter: bool) {
         if let Some(m) = self.msgbox.take() {
@@ -1657,6 +1734,14 @@ impl Hud {
     pub fn inventory_mouse(&mut self, drive: &Drive, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
         if action == "down" {
             self.ui.click_at(x, y);
+        }
+        // Справка модальная и поверх всего: мышь — ей.
+        if self.help.open() {
+            if let Some(s) = drive.script.as_ref() {
+                let mut sh = s.shared.borrow_mut();
+                self.help.mouse(&mut self.ui, x, y, action, steps, &mut sh.help);
+            }
+            return;
         }
         // Окно сообщения модальное: мышь — только ему.
         if let Some(m) = self.msgbox.as_mut() {

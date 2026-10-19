@@ -109,7 +109,7 @@ pub struct Context<'a> {
 }
 
 /// Строка по `id` (`GetStringByStringId0`): нет такой — `<id>MISSING!`.
-fn loc(ui: &Ui, id: &str) -> String {
+pub(super) fn loc(ui: &Ui, id: &str) -> String {
     ui.strings.get(id).cloned().unwrap_or_else(|| format!("{id}MISSING!"))
 }
 

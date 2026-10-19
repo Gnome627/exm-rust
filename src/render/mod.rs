@@ -1541,14 +1541,39 @@ impl Renderer {
             }
         }
         // `PROP_SRV_NODE_ACTION` (8708): эффекты точек действия, потом анимация (8709).
-        self.adjust_effects(game, handle, &model, action);
+        let new = self.effects_lib.action_effects(&model, action);
+        self.adjust_effects(game, handle, new);
         let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
         a.info.set_action(&a.model, &a.clips, action);
     }
 
+    /// Список действий эффектов подвижной (`PhysicBody::SetEffectActions` → 8710): эффекты всех действий списка, потом
+    /// скин каждого действия по очереди — последний, что его задаёт, остаётся. Так кабина и кузов держат действие езды
+    /// (`STAND1`, `MOVE1`, `MOVE2`: выхлоп) вместе с фарами (`RESERVED1` — выключены, `RESERVED2` — включены).
+    pub fn set_dynamic_effect_actions(&mut self, game: &Game, handle: usize, actions: &[usize]) {
+        let model = self.dynamic_keys.get(handle).map(|k| k.0 .0.clone()).unwrap_or_default();
+        let mut new: Vec<crate::effects::LpEffect> = actions.iter().flat_map(|&a| self.effects_lib.action_effects(&model, a)).collect();
+        new.sort_by(|a, b| (&a.lp, &a.effect).cmp(&(&b.lp, &b.effect)));
+        self.adjust_effects(game, handle, new);
+        for &a in actions {
+            let (skin, _) = game.action_look(&model, a);
+            if skin >= 0 {
+                self.set_dynamic_skin(game, handle, skin as usize);
+            }
+        }
+    }
+
+    /// Только анимация подвижной (`SetNodeAnimAction`, 8709): эффекты не трогаются.
+    pub fn set_dynamic_anim_action(&mut self, handle: usize, action: usize, restart: bool) {
+        let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
+        if !restart && !a.info.stuck() && a.info.current().is_some_and(|c| a.clips.remap.get(action) == Some(&(c as i32))) {
+            return;
+        }
+        a.info.set_action(&a.model, &a.clips, action);
+    }
+
     /// `ModelEffectList::adjustModelEffects` подвижной: эффекты рождаются на точках модели (`GetBoneMatrix(lp)`).
-    fn adjust_effects(&mut self, game: &Game, handle: usize, model: &str, action: usize) {
-        let new = self.effects_lib.action_effects(model, action);
+    fn adjust_effects(&mut self, game: &Game, handle: usize, new: Vec<crate::effects::LpEffect>) {
         let Some(effects) = self.dynamic_effects.get_mut(handle) else { return };
         if new.is_empty() && effects.current.is_empty() {
             return;

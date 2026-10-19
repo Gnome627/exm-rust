@@ -20,6 +20,9 @@ pub const MOVE1: usize = 2;
 pub const MOVE2: usize = 3;
 pub const DEATH1: usize = 8;
 pub const DEATH2: usize = 9;
+/// Фары машины (`LIGHT_ACTION`): выключены и включены.
+pub const RESERVED1: usize = 12;
+pub const RESERVED2: usize = 13;
 /// Ворота города: открываются и закрываются (`RESERVED3`, `RESERVED4`).
 pub const RESERVED3: usize = 14;
 pub const RESERVED4: usize = 15;

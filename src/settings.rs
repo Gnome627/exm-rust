@@ -34,6 +34,8 @@ pub struct Settings {
     /// `PP_NUM_RADIO_REPLIES_COEFF` (0…1) и `PP_AUTOHELP_ENABLED`.
     pub replies: f32,
     pub autohelp: bool,
+    /// Экраны, справка которых уже показана (`PP_HELP_ID_*` = 1): имена справки (`HELP_ID_INVENTORY`…).
+    pub help_shown: std::collections::BTreeSet<String>,
 }
 
 /// Папка записи движка.
@@ -126,6 +128,7 @@ impl Settings {
             flip_y: false,
             replies: 1.0,
             autohelp: false,
+            help_shown: Default::default(),
         };
         if let Ok(doc) = xml::load(&dir(&game.root).join("config.xml")) {
             for (k, v) in &doc.attrs {
@@ -143,6 +146,7 @@ impl Settings {
     /// (`cp_defaultDifficulty` 1, чувствительность 0,5…), поверх — профиль игры и свой.
     pub fn load_profile(&mut self, game: &Game, root: &Path, profile: &str) {
         (self.difficulty, self.mouse_sensitivity, self.flip_x, self.flip_y, self.replies, self.autohelp) = (1, 0.5, false, false, 1.0, false);
+        self.help_shown.clear();
         for (id, v) in profile_params(&profile_file(game, profile)) {
             self.apply_param(&id, &v);
         }
@@ -174,7 +178,17 @@ impl Settings {
             "PP_MOUSE_YAXIS_FLIP" => self.flip_y = b,
             "PP_NUM_RADIO_REPLIES_COEFF" => self.replies = f.unwrap_or(self.replies),
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
-            _ => {}
+            _ => {
+                if let Some(h) = id.strip_prefix("PP_") {
+                    if h.starts_with("HELP_ID_") {
+                        if b {
+                            self.help_shown.insert(h.to_string());
+                        } else {
+                            self.help_shown.remove(h);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -214,8 +228,9 @@ impl Settings {
     pub fn save_profile(&self, root: &Path, profile: &str) -> std::io::Result<()> {
         let d = own_dir(root, profile);
         std::fs::create_dir_all(&d)?;
+        let shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
         let text = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<profile\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\" />\n",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<profile\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\"{shown} />\n",
             self.difficulty,
             self.mouse_sensitivity,
             self.flip_x as u8,

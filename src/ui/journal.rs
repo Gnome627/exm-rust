@@ -380,6 +380,11 @@ enum Hit {
 }
 
 impl QuestLogView {
+    /// Окно квестовых предметов (`IW_WND_QUEST_ITEMS`) — для справки экрана.
+    pub fn items_window(&self) -> Option<usize> {
+        self.items_wnd
+    }
+
     /// `TakSebeQuestLogWnd::GameDataSetup`.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<QuestLogView> {
         let wnd = ui.load(game, "data\\if\\dialogs_16_9\\taksebequestlog.xml", panel)?;
@@ -1419,6 +1424,11 @@ impl JournalView {
                 ui.wnds[b].pane = if i == tab { "PaneBtnGray1Selected" } else { "PaneBtnGray1" }.into();
             }
         }
+    }
+
+    /// Окна вкладок по порядку (история, книги, отношения, статистика, энциклопедия) — для справки экрана.
+    pub fn tab_windows(&self) -> [Option<usize>; 5] {
+        [self.history.as_ref().map(|h| h.0), self.books.as_ref().map(|b| b.0), self.reputation.as_ref().map(|r| r.wnd), self.stats.as_ref().map(|s| s.wnd), self.enc.as_ref().map(|e| e.wnd)]
     }
 
     /// Перед показом (`OnBeforeAddToWndStation` → `SetCurTab`).

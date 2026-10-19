@@ -208,6 +208,8 @@ pub struct Snapshot<'a> {
     pub ais: &'a HashMap<i32, crate::ai::Ai>,
     /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
     pub unit_parts: HashMap<i32, UnitState>,
+    /// Машины с включёнными фарами (`Headlights` в `Runtime`).
+    pub headlights: std::collections::HashSet<i32>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
     pub part_anims: &'a HashMap<i32, Vec<(String, usize, i32)>>,
     /// Повреждения мешей частей машин боя (`VehiclePart::SaveRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
@@ -411,6 +413,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         for (i, &on) in u.wheels.iter().enumerate() {
             ws.add(Element::new("WheelInfo")).set("Id", i).set("present", on as i32);
         }
+    }
+    // Фары (`Vehicle::SaveRuntimeValues`: `Headlights`, только включённые).
+    if s.headlights.contains(&id) {
+        n.child_or_add("Runtime").set("Headlights", 1);
     }
     // Остов (`Vehicle::SaveRuntimeValues`): сколько прошло с гибели, вид урона, сколько частей слетело.
     if let Some((since, damage, blown)) = s.unit_parts.get(&id).and_then(|u| u.wreck) {

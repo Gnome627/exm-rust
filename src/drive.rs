@@ -73,6 +73,15 @@ fn coin(seed: &mut u32) -> bool {
     random(seed) >= 0.0
 }
 
+/// Одна из двух анимаций гибели (`2 * rand() / 0x8000 == 1 ? DEATH1 : DEATH2`).
+fn death_action(seed: &mut u32) -> usize {
+    if coin(seed) {
+        crate::anim::DEATH1
+    } else {
+        crate::anim::DEATH2
+    }
+}
+
 /// Случайное направление не дальше `max_angle` от оси (`GetRandomDeviatedVector`): угол
 /// отклонения и поворот вокруг оси равномерны.
 fn deviate(axis: Vec3, max_angle: f32, seed: &mut u32) -> Vec3 {
@@ -400,6 +409,10 @@ struct Piece {
     fate: Fate,
     /// Действие анимации, ждущее рендера (`SetNodeAction`).
     action: Option<usize>,
+    /// Список действий эффектов, ждущий рендера (`SetEffectActions`, `SetNodeEffectAction`), и одна анимация без
+    /// эффектов (`SetNodeAnimAction`).
+    effects: Option<Vec<usize>>,
+    anim: Option<usize>,
     /// Здоровье групп мешей и их варианты (`m_modelParts`; `None` — ещё не заведены или групп нет).
     groups: Option<crate::breakage::Groups>,
     /// Узлы рендера дыма разрушенных групп (`jadedEffect`): группа и номер узла.
@@ -454,6 +467,9 @@ pub struct Unit {
     part_effects: Vec<(String, Mat4)>,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
+    /// Действия эффектов кабины и кузова (`Vehicle::m_effectActions`): езда (`STAND1`, `MOVE1`, `MOVE2`) и фары
+    /// (`RESERVED1`, `RESERVED2`).
+    effect_actions: [usize; 2],
     /// Водитель ИИ: разворот, застревание; радиусы препятствия и обзора (`IntersectionRadius`, `LookRadius`).
     pilot: Pilot,
     radius: f32,
@@ -545,6 +561,8 @@ impl Unit {
             half,
             fate: Fate::Attached,
             action: None,
+            effects: None,
+            anim: None,
             groups: None,
             jaded_keys: Vec::new(),
         };
@@ -565,8 +583,16 @@ impl Unit {
                 ..piece(&p.model, renderer.add_dynamic(game, &p.model), p.local, half_of(i))
             })
             .collect();
+        let mut parts = parts;
+        // `_InternalCreateVisualPart`: кабина и кузов получают действия эффектов машины (`STAND1`, фары выключены)
+        // и анимацию первого.
+        for p in parts.iter_mut().filter(|p| matches!(p.role, Role::Cabin | Role::Basket)) {
+            p.effects = Some(vec![crate::anim::STAND1, crate::anim::RESERVED1]);
+            p.anim = Some(crate::anim::STAND1);
+        }
         let wheels = spec.wheels.iter().map(|w| piece(&w.model, renderer.add_dynamic(game, &w.model), w.mount, Vec3::new(w.radius * 0.4, w.radius, w.radius))).collect();
         Unit {
+            effect_actions: [crate::anim::STAND1, crate::anim::RESERVED1],
             car,
             real_parts: parts.iter().filter(|p| p.role != Role::Detail).count().max(1),
             parts,
@@ -808,18 +834,75 @@ impl Unit {
             PIERCING => {
                 physics.kill_car(&mut self.car, death.throw_coeff);
                 let root = self.last_hit_part;
+                // Часть последнего попадания (не шасси) отлетает или взрывается, остальные играют гибель
+                // (`SetNodeEffectAction(DEATH1|DEATH2)`, `SetNodeAnimAction(DEATH1)`): огонь остова вместо выхлопа и фар.
+                for i in 0..self.parts.len() {
+                    if self.parts[i].role == Role::Detail || !self.parts[i].attached() || (i == root && root != 0) {
+                        continue;
+                    }
+                    self.parts[i].effects = Some(vec![death_action(seed)]);
+                    self.parts[i].anim = Some(crate::anim::DEATH1);
+                }
                 if root != 0 && self.parts[root].attached() {
                     self.shed(physics, root, coin(seed).then_some(death.flow_part_velocity), chassis, seed);
                 }
                 for i in 0..self.wheels.len() {
+                    // Подвеска — `SetProperty(8704, гибель)`; колесо отлетает или играет гибель само.
+                    if let Some((s, _)) = self.suspensions.get(i).copied().flatten() {
+                        self.parts[s].action = Some(death_action(seed));
+                    }
                     if coin(seed) {
                         self.shed_wheel(physics, i, Some(death.flow_wheel_velocity), chassis, seed);
+                    } else {
+                        self.wheels[i].action = Some(death_action(seed));
                     }
                 }
                 self.shed_orphans(physics, death.flow_wheel_velocity, chassis, seed);
             }
-            ENERGY => physics.kill_car(&mut self.car, death.throw_coeff),
+            ENERGY => {
+                physics.kill_car(&mut self.car, death.throw_coeff);
+                // Сгорает целиком: все части и колёса играют гибель.
+                for i in 0..self.parts.len() {
+                    if self.parts[i].role != Role::Detail && self.parts[i].attached() {
+                        self.parts[i].effects = Some(vec![death_action(seed)]);
+                        self.parts[i].anim = Some(crate::anim::DEATH1);
+                    }
+                }
+                for i in 0..self.wheels.len() {
+                    if let Some((s, _)) = self.suspensions.get(i).copied().flatten() {
+                        self.parts[s].action = Some(death_action(seed));
+                    }
+                    if self.wheels[i].attached() {
+                        self.wheels[i].action = Some(death_action(seed));
+                    }
+                }
+            }
             _ => physics.kill_car(&mut self.car, 0.0),
+        }
+    }
+
+    /// Фары (`Vehicle::ActivateHeadLights`): второе действие эффектов — `RESERVED2` или `RESERVED1`, кабине и кузову.
+    pub fn set_headlights(&mut self, on: bool) {
+        let wanted = if on { crate::anim::RESERVED2 } else { crate::anim::RESERVED1 };
+        if self.effect_actions[1] != wanted {
+            self.effect_actions[1] = wanted;
+            self.push_effect_actions(false);
+        }
+    }
+
+    /// Фары включены (`m_effectActions[1] == AT_RESERVED2`, `Headlights` сейва).
+    pub fn headlights(&self) -> bool {
+        self.effect_actions[1] == crate::anim::RESERVED2
+    }
+
+    /// `SetEffectActions` кабине и кузову (и `SetNodeAnimAction` первого действия).
+    fn push_effect_actions(&mut self, anim: bool) {
+        let list = self.effect_actions.to_vec();
+        for p in self.parts.iter_mut().filter(|p| p.attached() && matches!(p.role, Role::Cabin | Role::Basket)) {
+            p.effects = Some(list.clone());
+            if anim {
+                p.anim = Some(list[0]);
+            }
         }
     }
 
@@ -979,9 +1062,32 @@ impl Unit {
                 }
             }
         }
+        // `_KeepThrottle(true)` → `doApplyActions`: действие езды кабины и кузова — `MOVE1`, пока не тормозит, `MOVE2` —
+        // тормозит на ходу, `STAND1` — стоит; сменилось — эффекты и анимация заново.
+        if !self.dead {
+            let v = physics.car_velocity(&self.car);
+            let a = if self.car.brake <= self.car.self_braking() + 0.000_1 {
+                crate::anim::MOVE1
+            } else if v.length_squared() >= 0.1 {
+                crate::anim::MOVE2
+            } else {
+                crate::anim::STAND1
+            };
+            if a != self.effect_actions[0] {
+                self.effect_actions[0] = a;
+                self.push_effect_actions(true);
+            }
+        }
         for piece in self.parts.iter_mut().chain(&mut self.wheels) {
-            if let (Some(a), Some(h)) = (piece.action.take(), piece.handle) {
+            let Some(h) = piece.handle else { continue };
+            if let Some(a) = piece.action.take() {
                 renderer.set_dynamic_action(game, h, a, true);
+            }
+            if let Some(list) = piece.effects.take() {
+                renderer.set_dynamic_effect_actions(game, h, &list);
+            }
+            if let Some(a) = piece.anim.take() {
+                renderer.set_dynamic_anim_action(h, a, true);
             }
         }
         let chassis = physics.car_transform(&self.car);
@@ -1526,6 +1632,11 @@ pub struct Drive {
     pub collect_effects: bool,
     /// Гудок держится (`IM_CAR_HORN` каждый кадр, `Vehicle::SetHorn`); началась перезарядка орудия игрока.
     pub horn_held: bool,
+    /// `IM_CAR_TURNTOWHEELS` держится (и `ai_turntowheels_allowed`): машину игрока тянет вверх; `IM_PAUSE` — мир стоит
+    /// (`CServer::SetPause`); машину игрока надо вытащить (`m_bMustGetOutOfDifficultPlace`).
+    pub turn_to_wheels: bool,
+    pub paused: bool,
+    unstuck: bool,
     pub recharge_sound: bool,
     /// Погибшие объекты без машины боя (опустевшие команды) — к гибелям шага для триггеров.
     dead_names: Vec<String>,
@@ -1589,6 +1700,7 @@ impl Drive {
         // Сцена хранит высоту машины приблизительно; ставим её над землёй, дальше сядет сама.
         let grounded = |pos: Vec3| Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
         let mut player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
+        player.set_headlights(start.headlights);
         player.load_anims(&start.anims);
         player.load_groups(game, renderer, &start.groups);
         let mut others = Vec::new();
@@ -1597,6 +1709,7 @@ impl Drive {
             match vehicle::build_with(game, &other.prototype, &other.parts) {
                 Ok(spec) => {
                     let mut unit = Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong);
+                    unit.set_headlights(other.headlights);
                     if let Some(h) = other.health {
                         unit.health = h.min(unit.max_health);
                     }
@@ -1727,6 +1840,9 @@ impl Drive {
             splinters: Vec::new(),
             collect_effects: false,
             horn_held: false,
+            turn_to_wheels: false,
+            paused: false,
+            unstuck: false,
             recharge_sound: false,
             dead_names: Vec::new(),
             deferred: Vec::new(),
@@ -2716,6 +2832,64 @@ impl Drive {
             return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true, auto_brake: false };
         }
         if cinematic { self.held } else { keys }
+    }
+
+    /// `IM_CAR_LIGHTS`: фары машины игрока переключаются (`ActivateHeadLights`).
+    pub fn toggle_headlights(&mut self) {
+        let on = !self.player.headlights();
+        self.player.set_headlights(on);
+    }
+
+    /// `IM_CAR_GET_OUT_OF_DIFFICULT_PLACE` → `Vehicle::GetOutOfDifficultPlace`: машину вытащат на её ходе.
+    pub fn request_unstuck(&mut self) {
+        self.unstuck = true;
+    }
+
+    /// `_GetOutOfDifficlultPlaceInternal`: ближайшее свободное место для шара машины (`GetValidPosition` без себя);
+    /// перевёрнутую (верх ниже −0,2) или сдвинутую дальше метра машину ставят туда на землю.
+    fn get_out_of_difficult_place(&mut self, level: &Level) {
+        let place = self.physics.car_transform(&self.player.car);
+        let my = place.w_axis.truncate();
+        let radius = self.player.radius;
+        let taken: Vec<(Vec3, f32)> = match self.script.as_ref() {
+            Some(s) => {
+                let sh = s.shared.borrow();
+                collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &sh.world).into_iter().filter(|o| o.owner != Some(0)).map(|o| (o.pos, o.radius)).collect()
+            }
+            None => Vec::new(),
+        };
+        let found = self.valid_position(my, radius, &taken);
+        let overturned = place.y_axis.truncate().y < -0.2;
+        let pos = found.unwrap_or(my);
+        if (found.is_some() || overturned) && ((my.x - pos.x).hypot(my.z - pos.z) > 1.0 || overturned) {
+            self.set_player_on_ground(level, pos);
+        }
+    }
+
+    /// `Vehicle::SetGamePositionOnGround(pos, true, false)`: на землю под точкой (с постройками и дорогами), на высоту
+    /// колеса, курс — по склону рельефа.
+    fn set_player_on_ground(&mut self, level: &Level, pos: Vec3) {
+        let terrain = level.terrain.height(pos.x, pos.z);
+        let top = pos.y.max(terrain) + 3.0;
+        let ground = self.physics.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top - terrain + 1.0).map_or(terrain, |d| top - d);
+        let hover = self.player.car.hover_height().unwrap_or(self.player.size.y * 0.5);
+        // Нормаль рельефа (`getNormal`).
+        let h = |x: f32, z: f32| level.terrain.height(x, z);
+        let normal = Vec3::new(h(pos.x - 1.0, pos.z) - h(pos.x + 1.0, pos.z), 2.0, h(pos.x, pos.z - 1.0) - h(pos.x, pos.z + 1.0)).normalize();
+        let place = self.physics.car_transform(&self.player.car);
+        let dir = place.z_axis.truncate();
+        let projected = dir - normal * dir.dot(normal);
+        let rot = (projected.length_squared() > 0.001).then(|| {
+            let z = projected.normalize();
+            Quat::from_mat3(&Mat3::from_cols(normal.cross(z), normal, z))
+        });
+        let body = self.player.car.body();
+        self.physics.place_car(body, Vec3::new(pos.x, ground + hover, pos.z), rot);
+    }
+
+    /// Машина игрока едет по внешнему пути (`bIsMovingAlongExternalPath`): клавиши её не ведут.
+    pub fn player_on_ext_path(&self) -> bool {
+        self.entities.first().copied().flatten().is_some_and(|id| self.ext_paths.contains_key(&id))
     }
 
     /// Идёт катсцена (`GS_CINEMATIC`): клавиши игры не действуют.
@@ -3741,6 +3915,7 @@ impl Drive {
                 })
                 .collect(),
             ais: &sh.ais,
+            headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
             part_anims: anims,
             part_groups: std::iter::once(Who::Player)
                 .chain((0..self.others.len()).map(Who::Other))
@@ -4677,6 +4852,15 @@ impl Drive {
             clock = now;
         };
         lap(0, &mut self.prof);
+        // `Vehicle::Update` машины игрока: вытащить из ямы (`_GetOutOfDifficlultPlaceInternal`).
+        if std::mem::take(&mut self.unstuck) && !self.player.dead {
+            self.get_out_of_difficult_place(level);
+        }
+        // `IM_CAR_TURNTOWHEELS` → `SetTurningToGroundForceAndTorque((1,0,0), (0,1,0), 0)`: сила вверх 5/6 веса.
+        if self.turn_to_wheels && !self.player.dead {
+            let lift = Vec3::Y * (self.physics.car_mass(&self.player.car) * 9.81 * 0.833_333_3);
+            self.physics.force_car_at(self.player.car.body(), lift, Vec3::ZERO);
+        }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
         let input = self.player_input(input);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
@@ -5346,6 +5530,7 @@ impl Drive {
             }
         }
         let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, self.player.belong);
+        unit.set_headlights(self.player.headlights());
         unit.car.fuel = if spec.engine.max_fuel > 0.0 { fuel.min(spec.engine.max_fuel) } else { fuel };
         if let Some((now, max)) = health {
             unit.health = now;

@@ -353,7 +353,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, video: None, intro_num: 0 };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, video: None, intro_num: 0 };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -403,6 +403,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     menu.start_game();
                 }
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
+                // Импульсы раскладки (`GameImpulse`): `--press` нажимает их так же, как клавиши в окне.
+                let mut imp = input::Impulses::new(&input::Bindings::load(game));
                 let steps = (seconds / physics::STEP) as usize;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
                 // Время шага за последний промежуток лога: видно, тяжелеет ли игра со временем.
@@ -468,55 +470,75 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     drive.firing = args.fire && now >= args.fire_from;
                     // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
                     drive.fire_groups = [drive.firing; crate::weapongroups::GROUPS];
-                    for (_, imp) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
-                        println!("t={now:.1} с: нажат {imp}");
-                        // Меню: открытое забирает `Esc` и `Enter`; в езде `Esc` (`IM_MODE_GAME_MENU`) его открывает.
-                        let esc = imp == "KEY_ESCAPE" || imp == "IM_MODE_GAME_MENU";
-                        if !hud.msgbox_open() && menu.open() && (esc || imp == "KEY_ENTER") {
-                            menu.key(game, if imp == "KEY_ENTER" { KeyCode::Enter } else { KeyCode::Escape }, true);
-                            continue;
-                        }
-                        if imp == "IM_QUICK_SAVE" || imp == "IM_QUICK_LOAD" {
-                            let profile = menu.profile.clone();
-                            let root = game.root.clone();
-                            if imp == "IM_QUICK_SAVE" {
-                                slot_save(game, &root, profile.as_deref(), &drive, &mut renderer, &camera, None);
-                            } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p), "quick_")) {
-                                (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
-                                hud = ui::hud::Hud::new(game, &level.name);
+                    let mode = if !menu.in_game { 2 } else { usize::from(drive.cinematic_mode()) };
+                    for (_, name) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
+                        println!("t={now:.1} с: нажат {name}");
+                        // Клавиша `KEY_…`: сначала окну, которое её ждёт (меню, справка, окно сообщения, панель), иначе —
+                        // как с клавиатуры: нажатие и отпускание по раскладке. Имя импульса — `RaiseOneTimeImpulse`.
+                        let mut keys: Vec<(i32, bool)> = Vec::new();
+                        if name.starts_with("KEY_") {
+                            if !hud.msgbox_open() && menu.open() && matches!(name.as_str(), "KEY_ESCAPE" | "KEY_ENTER") {
+                                menu.key(game, if name == "KEY_ENTER" { KeyCode::Enter } else { KeyCode::Escape }, true);
+                                continue;
                             }
-                            continue;
+                            if name == "KEY_ESCAPE" && hud.help_escape(&drive) {
+                                continue;
+                            }
+                            if hud.msgbox_open() && matches!(name.as_str(), "KEY_ESCAPE" | "KEY_ENTER") {
+                                hud.msgbox_key(name == "KEY_ENTER");
+                                hud.poll_ask(&mut drive, game);
+                                continue;
+                            }
+                            if name == "KEY_ESCAPE" && hud.inventory_open() {
+                                hud.close_inventory(&drive);
+                                continue;
+                            }
+                            let Some(k) = input::key_id(name) else { continue };
+                            keys = vec![(k, true), (k, false)];
+                        } else {
+                            imp.raise_once(name, mode);
                         }
-                        if !hud.msgbox_open() && esc && menu.in_game && !hud.inventory_open() && !drive.cinematic_mode() {
-                            prepare_menu_save(game, &mut menu, &drive, &mut renderer, &camera);
-                            menu.open_game_menu(game, "main");
-                            println!("t={now:.1} с: меню игры");
-                            continue;
+                        let polled = POLLED_IMPULSES.contains(&name.as_str());
+                        for round in 0..2 {
+                            if let Some(&(k, down)) = keys.get(round) {
+                                imp.key(k, down, mode, 0.0);
+                            } else if round == 1 && keys.is_empty() && !polled {
+                                // Разовый импульс окна отпускается сразу (окна читают только нажатие).
+                                imp.state_and_reset(name);
+                            }
+                            for ev in imp.take_events() {
+                                let menu_open = menu.open() || !menu.in_game;
+                                match handle_impulse(ev, &mut imp, game, &level, &mut drive, &mut hud, menu_open) {
+                                    ImpulseAsk::QuickSave => {
+                                        let (profile, root) = (menu.profile.clone(), game.root.clone());
+                                        slot_save(game, &root, profile.as_deref(), &drive, &mut renderer, &camera, None);
+                                    }
+                                    ImpulseAsk::QuickLoad => {
+                                        let (profile, root) = (menu.profile.clone(), game.root.clone());
+                                        if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p), "quick_")) {
+                                            (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
+                                            hud = ui::hud::Hud::new(game, &level.name);
+                                        }
+                                    }
+                                    ImpulseAsk::GameMenu => {
+                                        prepare_menu_save(game, &mut menu, &drive, &mut renderer, &camera);
+                                        menu.open_game_menu(game, "main");
+                                        println!("t={now:.1} с: меню игры");
+                                    }
+                                    ImpulseAsk::None => {}
+                                }
+                            }
                         }
-                        // Клавиши окна сообщения: `KEY_ENTER` — кнопка по умолчанию («Да»), `KEY_ESCAPE` — отказ.
-                        if imp == "KEY_ENTER" || imp == "KEY_ESCAPE" {
-                            hud.msgbox_key(imp == "KEY_ENTER");
-                            hud.poll_ask(&mut drive, game);
-                            continue;
+                    }
+                    // Опрос импульсов езды (гудок, фары, «выбраться», переворот, пауза).
+                    poll_impulses(&mut imp, game, &mut drive, menu.in_game && !menu.pauses(), mode);
+                    // Справка профиля — скриптам из настроек (прогон профиль не пишет).
+                    if let Some(sc) = drive.script.as_ref() {
+                        let mut sh = sc.shared.borrow_mut();
+                        if !sh.help.inited {
+                            (sh.help.autohelp, sh.help.shown, sh.help.inited) = (menu.settings.autohelp, menu.settings.help_shown.clone(), true);
                         }
-                        // Клавиши режима катсцены (`GS_CINEMATIC`): Esc — пропуск, пробел — сообщение.
-                        if imp == "IM_CINEMATIC_SKIP" || imp == "IM_CINEMATIC_SKIP_MSG" {
-                            drive.skip_cinematic(imp == "IM_CINEMATIC_SKIP_MSG");
-                            continue;
-                        }
-                        if drive.cinematic_mode() {
-                            continue;
-                        }
-                        if imp == "IM_RELOAD_WEAPON" {
-                            drive.reload_weapons();
-                        }
-                        if imp == "IM_CAR_HORN" {
-                            drive.horn(&level);
-                        }
-                        if imp == "IM_CAR_SWITCHCAMERA" {
-                            drive.switch_camera(game);
-                        }
-                        hud.impulse(imp, &mut drive, game);
+                        sh.help.dirty = false;
                     }
                     if std::mem::take(&mut drive.town_entered) {
                         if let Some(t) = drive.in_town {
@@ -620,7 +642,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит. Окно
                     // сообщения триггера держит всё (`DoModal` с паузой).
                     // Меню игры ставит на паузу всё (`SetGameMenuMode`, модальное окно).
-                    let modal = drive.modal() || menu.pauses();
+                    let modal = drive.modal() || menu.pauses() || drive.paused;
                     let paused = (hud.inventory_open() && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if !hud.inventory_open() && !modal {
@@ -871,8 +893,11 @@ struct App {
     ui_tick: Instant,
     /// Отпустить мышь (открылась панель города) — после кадра.
     release: bool,
-    /// Раскладка клавиш профиля игрока (`keybindings.lua`).
+    /// Раскладка клавиш профиля игрока (`keybindings.lua`) и ход импульсов по ней (`GameImpulse`).
     bindings: input::Bindings,
+    imp: input::Impulses,
+    /// Сдвиг мыши, ждущий импульса `IM_GAME_MS_MOVE` (`OnGameMouse`).
+    mouse_delta: (f32, f32),
     looking: bool,
     fire: bool,
     /// Мышь захвачена окном: её движение вращает камеру без зажатой кнопки.
@@ -967,51 +992,75 @@ impl App {
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None })
     }
 
-    /// Нажатый импульс интерфейса. `IM_UI_INVENTORY` у ящиков сначала поднимает груз в кузов
-    /// (`MotherPanel::PickUpItemsFromGround`); `IM_UI_PICKUP_ALL` работает только в открытом окне
-    /// снаряжения (`OnPickUpAll`), в езде — ничего.
-    fn impulse(&mut self, name: &str) {
-        // Быстрое сохранение и загрузка (`IM_QUICK_SAVE`, `IM_QUICK_LOAD`).
-        if name == "IM_QUICK_SAVE" || name == "IM_QUICK_LOAD" {
-            let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
-            let Some(st) = self.state.as_mut() else { return };
-            if name == "IM_QUICK_SAVE" {
-                if let Some(d) = st.drive.as_ref() {
-                    slot_save(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, None);
-                }
-            } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p), "quick_")) {
-                st.load_save = Some(si.dir);
+    /// Режим игры для раскладки (`GetCurGameMode`, номер в `input::MODES`): главное меню, катсцена, игра.
+    fn game_mode(&self) -> usize {
+        if self.menu.as_ref().is_some_and(|m| !m.in_game) {
+            return 2;
+        }
+        usize::from(self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.cinematic_mode()))
+    }
+
+    /// Модальное окно на экране (`GUI_IsModalEqualWndRunning`): меню, окно сообщения, панель снаряжения и города.
+    fn modal_running(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game) || self.inventory_open() || self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.modal())
+    }
+
+    /// Всё нажатое отпускается молча и забывается (`ResetAllImpulses(true)`): модальное окно, потеря фокуса.
+    fn release_input(&mut self) {
+        self.imp.reset_all(true);
+        self.keys.clear();
+        self.fire = false;
+        self.buttons = [false; 3];
+    }
+
+    /// Смены импульсов по порядку (`GameImpulse::SetImpulseState` → `HandleImpulse`).
+    fn dispatch_impulses(&mut self) {
+        for ev in self.imp.take_events() {
+            let menu_open = self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game);
+            let Some(state) = self.state.as_mut() else { continue };
+            let (Some(drive), Some(hud)) = (state.drive.as_mut(), state.hud.as_mut()) else { continue };
+            if state.free {
+                continue;
             }
-            return;
-        }
-        let Some(state) = &mut self.state else { return };
-        let (Some(drive), Some(hud)) = (state.drive.as_mut(), state.hud.as_mut()) else { return };
-        if state.free {
-            return;
-        }
-        if name == "IM_CAR_HORN" {
-            drive.horn(&self.level);
-        }
-        if name == "IM_RELOAD_WEAPON" && !drive.cinematic_mode() {
-            drive.reload_weapons();
-        }
-        if name == "IM_CAR_SWITCHCAMERA" {
-            drive.switch_camera(&self.game);
-        }
-        hud.impulse(name, drive, &self.game);
-        // Окно снаряжения модальное: игра стоит, мышь — системе, нажатое сбрасывается
-        // (`GUI_BeginModalDlg`: `ResetAllImpulses`).
-        if hud.inventory_open() {
-            self.keys.clear();
-            self.fire = false;
-            self.buttons = [false; 3];
-            self.capture(false);
+            let was_open = hud.inventory_open();
+            let ask = handle_impulse(ev, &mut self.imp, &self.game, &self.level, drive, hud, menu_open);
+            let moved = ev.name() == "IM_GAME_MS_MOVE" && ev.state && (self.imp.peek("IM_GAME_DRAG_CAMERA") || !menu_open && !hud.inventory_open() && !drive.modal());
+            // `OnGameMouse`: сдвиг мыши вращает камеру — по движению мыши, когда нет модального окна, или с зажатым
+            // `IM_GAME_DRAG_CAMERA`.
+            if moved {
+                let (dx, dy) = std::mem::take(&mut self.mouse_delta);
+                drive.turn_camera(dx, dy);
+            }
+            // Открылась панель (модальное окно): нажатое сбрасывается, мышь — окну (`GUI_BeginModalDlg`).
+            let opened = !was_open && hud.inventory_open();
+            match ask {
+                ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad => {
+                    let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+                    if matches!(ask, ImpulseAsk::QuickSave) {
+                        slot_save(&self.game, &self.game.root, profile.as_deref(), drive, &mut state.renderer, &state.camera, None);
+                    } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p), "quick_")) {
+                        state.load_save = Some(si.dir);
+                    }
+                }
+                ImpulseAsk::GameMenu => {
+                    // `IM_MODE_GAME_MENU` → `OnChangeMode(0)` → `UM_SHOWGAMEMENU`: игра стоит, мышь — меню.
+                    if let Some(menu) = self.menu.as_mut() {
+                        prepare_menu_save(&self.game, menu, drive, &mut state.renderer, &state.camera);
+                        menu.open_game_menu(&self.game, "main");
+                    }
+                }
+                ImpulseAsk::None => {}
+            }
+            if opened || matches!(ask, ImpulseAsk::GameMenu) {
+                self.release_input();
+                self.capture(false);
+            }
         }
     }
 
-    /// Окно снаряжения или окно сообщения открыто (мышь — им).
+    /// Окно снаряжения, окно сообщения или справка открыты (мышь — им).
     fn inventory_open(&self) -> bool {
-        self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.inventory_open() || h.msgbox_open())
+        self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.inventory_open() || h.msgbox_open() || h.help_open())
     }
 
     /// Идёт разговор с человеком.
@@ -1110,7 +1159,10 @@ impl App {
                         let _ = st.window.request_inner_size(winit::dpi::PhysicalSize::new(s.width, s.height));
                     }
                 }
-                ui::menu::Act::Bindings => self.bindings = input::Bindings::load(&self.game),
+                ui::menu::Act::Bindings => {
+                    self.bindings = input::Bindings::load(&self.game);
+                    self.imp.rebind(&self.bindings);
+                }
                 // `MainMenuUI` (кнопка 600104): ролик `intro` из `config.cfg`.
                 ui::menu::Act::Intro => {
                     let file = self.game.config_str("intro").unwrap_or("").to_string();
@@ -1192,7 +1244,9 @@ impl App {
             audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
-            drive.horn_held = !state.free && !in_menu && !drive.cinematic_mode() && self.bindings.held("IM_CAR_HORN", &self.keys);
+            if state.free || in_menu {
+                drive.horn_held = false;
+            }
             audio.horn(drive.horn_sound(&self.game));
             if std::mem::take(&mut drive.recharge_sound) {
                 audio.recharge();
@@ -1327,11 +1381,27 @@ impl App {
     fn update(&mut self, dt: f32) {
         let Some(state) = &mut self.state else { return };
         if let Some(drive) = &mut state.drive {
+            // Справка профиля (`PP_AUTOHELP_ENABLED`, `PP_HELP_ID_*`): скриптам — из настроек, изменённое — в профиль.
+            if let (Some(sc), Some(menu)) = (drive.script.as_ref(), self.menu.as_mut()) {
+                let mut sh = sc.shared.borrow_mut();
+                if !sh.help.inited {
+                    (sh.help.autohelp, sh.help.shown, sh.help.inited) = (menu.settings.autohelp, menu.settings.help_shown.clone(), true);
+                }
+                if std::mem::take(&mut sh.help.dirty) {
+                    (menu.settings.autohelp, menu.settings.help_shown) = (sh.help.autohelp, sh.help.shown.clone());
+                    if let Some(p) = menu.profile.clone() {
+                        if let Err(e) = menu.settings.save_profile(&self.game.root, &p) {
+                            eprintln!("профиль {p}: {e}");
+                        }
+                    }
+                }
+            }
             // Окно сообщения триггера (`DoModal`): игра стоит, мышь — системе, нажатое сбрасывается.
             if let Some(hud) = state.hud.as_mut() {
                 let had = hud.msgbox_open();
                 hud.poll_ask(drive, &self.game);
                 if !had && hud.msgbox_open() {
+                    self.imp.reset_all(true);
                     self.keys.clear();
                     self.fire = false;
                     self.buttons = [false; 3];
@@ -1340,15 +1410,19 @@ impl App {
             }
             // Физика идёт своим ровным шагом, сколько бы ни длился кадр. Педали и руль — по
             // импульсам раскладки, как `View32`: газ важнее тормоза, влево важнее вправо.
-            let imp = |name: &str| self.bindings.held(name, &self.keys);
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
-            let input = if state.free || in_menu {
+            // Опрос импульсов езды (`CMiracle3d`, каждый кадр): гудок, переворот, фары, «выбраться», пауза.
+            let mode = usize::from(drive.cinematic_mode());
+            poll_impulses(&mut self.imp, &self.game, drive, !state.free && !in_menu, mode);
+            let imp = &mut self.imp;
+            let input = if state.free || in_menu || drive.player_on_ext_path() {
                 physics::Input::default()
             } else {
+                let (acc, brk, left, right) = (imp.state("IM_CAR_ACC"), imp.state("IM_CAR_BREAK"), imp.state("IM_CAR_LEFT"), imp.state("IM_CAR_RIGHT"));
                 physics::Input {
-                    throttle: if imp("IM_CAR_ACC") { 1.0 } else if imp("IM_CAR_BREAK") { -1.0 } else { 0.0 },
-                    steer: if imp("IM_CAR_LEFT") { -1.0 } else if imp("IM_CAR_RIGHT") { 1.0 } else { 0.0 },
-                    handbrake: imp("IM_CAR_HAND_BREAK"),
+                    throttle: if acc { 1.0 } else if brk { -1.0 } else { 0.0 },
+                    steer: if left { -1.0 } else if right { 1.0 } else { 0.0 },
+                    handbrake: imp.state("IM_CAR_HAND_BREAK"),
                     auto_brake: false,
                 }
             };
@@ -1358,20 +1432,21 @@ impl App {
             state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
             // Огонь — любой импульс огня по раскладке, клавишами или кнопками мыши (`KEY_LBUTTON` у
             // `IM_CAR_FIRE_0`); группа стреляет своим импульсом или `IM_CAR_FIRE_ALL` (`WeaponGroup::CanFire`).
-            let all = self.bindings.held_with("IM_CAR_FIRE_ALL", &self.keys, self.buttons);
-            for (g, imp) in crate::weapongroups::IMPULSES.iter().enumerate() {
-                drive.fire_groups[g] = all || self.bindings.held_with(imp, &self.keys, self.buttons);
+            let all = self.imp.state("IM_CAR_FIRE_ALL");
+            for (g, name) in crate::weapongroups::IMPULSES.iter().enumerate() {
+                drive.fire_groups[g] = self.imp.state(name) || all;
             }
             let fire = drive.fire_groups.iter().any(|&f| f);
             drive.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
-            let held = |name: &str| self.bindings.held(name, &self.keys) as u8 as f32;
+            let mut held = |name: &str| self.imp.state(name) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
             // Окно снаряжения ставит игру на паузу, окно сообщения триггера — тоже, и катсцену с ней.
             // Меню игры держит всё, как окно сообщения триггера (`SetGameMenuMode`, модальное окно).
             let waits = drive.modal() || self.menu.as_ref().is_some_and(|m| m.pauses());
             let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open()) || waits;
-            if modal {
+            // Пауза (`IM_PAUSE` → `CServer::SetPause`): мир не идёт, как под модальным окном.
+            if modal || drive.paused {
                 state.pending = 0.0;
             }
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
@@ -1396,6 +1471,7 @@ impl App {
                 if std::mem::take(&mut drive.town_entered) {
                     if let Some(t) = drive.in_town {
                         hud.show_town(drive, t);
+                        self.imp.reset_all(true);
                         self.keys.clear();
                         self.fire = false;
                         self.buttons = [false; 3];
@@ -1452,19 +1528,27 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
         let DeviceEvent::MouseMotion { delta } = event else { return };
-        let Some(state) = &mut self.state else { return };
-        if !(self.looking || self.captured) {
-            return;
-        }
         let (mut dx, mut dy) = (delta.0 as f32, delta.1 as f32);
         // `OnFlyMouse`: поворот — 0,003 рад × `PP_MOUSE_SENSITIVITY`, оси переворачиваются флажками.
         if let Some(s) = self.menu.as_ref().map(|m| &m.settings) {
             dx *= s.mouse_sensitivity * if s.flip_x { -1.0 } else { 1.0 };
             dy *= s.mouse_sensitivity * if s.flip_y { -1.0 } else { 1.0 };
         }
-        match &mut state.drive {
-            Some(drive) if !state.free => drive.turn_camera(dx, dy),
-            _ => state.camera.turn(dx * drive::MOUSE_SENSITIVITY, -dy * drive::MOUSE_SENSITIVITY),
+        let Some(state) = &mut self.state else { return };
+        if state.drive.is_none() || state.free {
+            if self.looking || self.captured {
+                state.camera.turn(dx * drive::MOUSE_SENSITIVITY, -dy * drive::MOUSE_SENSITIVITY);
+            }
+            return;
+        }
+        // Езда: движение мыши — `KEY_MOUSE_MOVE` (`IM_GAME_MS_MOVE` → `OnGameMouse`), пока мышь у камеры или зажат
+        // `IM_GAME_DRAG_CAMERA`.
+        if self.captured || self.imp.peek("IM_GAME_DRAG_CAMERA") {
+            self.mouse_delta = (self.mouse_delta.0 + dx, self.mouse_delta.1 + dy);
+            let mode = self.game_mode();
+            self.imp.key(input::KEY_MOUSE_MOVE, true, mode, 0.0);
+            self.dispatch_impulses();
+            self.mouse_delta = (0.0, 0.0);
         }
     }
 
@@ -1474,7 +1558,7 @@ impl ApplicationHandler for App {
         let was_open = self.inventory_open();
         self.handle_window_event(event_loop, id, event);
         if was_open && !self.inventory_open() {
-            self.keys.clear();
+            self.release_input();
             self.capture(true);
         }
     }
@@ -1506,6 +1590,27 @@ impl App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    let pressed = event.state == ElementState::Pressed;
+                    // Клавиша — сначала импульсам (`GameImpulse::HandleKeyboardMouseEvent` видит каждое нажатие, а
+                    // открытые окна гасят импульсы сами, `TruxxUiManager::HandleImpulse`), потом окну, которое было
+                    // открыто до неё (`OnKey` меню, окна сообщения, разговора, панели).
+                    let modal_before = self.modal_running() || self.talking();
+                    let mode = self.game_mode();
+                    self.imp.keyboard(code, pressed, mode);
+                    if pressed {
+                        self.keys.insert(code);
+                    } else {
+                        self.keys.remove(&code);
+                    }
+                    self.dispatch_impulses();
+                    let modifier = matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::AltLeft | KeyCode::AltRight);
+                    if !modal_before {
+                        // Модификаторы меню (наборы раскладки) знают и при закрытом меню.
+                        if let (true, Some(menu)) = (modifier, self.menu.as_mut()) {
+                            menu.key(&self.game, code, pressed);
+                        }
+                        return;
+                    }
                     let msgbox = self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.msgbox_open());
                     // Открытое меню (и главное меню целиком) забирает клавиши, буквы — в поле ввода.
                     if let (false, Some(menu), Some(t), ElementState::Pressed) = (msgbox, self.menu.as_mut(), event.text.as_ref(), event.state) {
@@ -1516,7 +1621,7 @@ impl App {
                     if !msgbox && (!event.repeat || code == KeyCode::Backspace) {
                         if let Some(menu) = self.menu.as_mut() {
                             if menu.key(&self.game, code, event.state == ElementState::Pressed) {
-                                self.keys.clear();
+                                self.release_input();
                                 return;
                             }
                         }
@@ -1542,20 +1647,13 @@ impl App {
                                 }
                             }
                         }
-                    } else if self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.cinematic_mode()) {
-                        // Катсцена (`GS_CINEMATIC`): действуют только её клавиши — пропуск при нажатии,
-                        // следующее сообщение при отпускании (`OnSkipCinematicMessage`).
-                        let impulses: Vec<String> = self.bindings.impulses_in("GS_CINEMATIC", code).map(str::to_string).collect();
-                        if let Some(drive) = self.state.as_mut().and_then(|s| s.drive.as_mut()) {
-                            for imp in impulses {
-                                match (imp.as_str(), event.state) {
-                                    ("IM_CINEMATIC_SKIP", ElementState::Pressed) if !event.repeat => drive.skip_cinematic(false),
-                                    ("IM_CINEMATIC_SKIP_MSG", ElementState::Released) => drive.skip_cinematic(true),
-                                    _ => {}
-                                }
+                    } else if code == KeyCode::Escape && pressed && self.state.as_ref().and_then(|s| s.hud.as_ref()).is_some_and(|h| h.help_open()) {
+                        // Справка (`ModalWnd::OnKey`): `Esc` закрывает её.
+                        if let Some(st) = self.state.as_mut() {
+                            if let (Some(hud), Some(drive)) = (st.hud.as_mut(), st.drive.as_ref()) {
+                                hud.help_escape(drive);
                             }
                         }
-                        self.keys.remove(&code);
                     } else if code == KeyCode::Escape && self.inventory_open() {
                         if event.state == ElementState::Pressed {
                             if let Some(state) = &mut self.state {
@@ -1564,39 +1662,13 @@ impl App {
                                 }
                             }
                         }
-                    } else if code == KeyCode::Escape {
-                        // `Esc` в езде — меню игры (`IM_MODE_GAME_MENU` → `UM_SHOWGAMEMENU`): игра стоит, мышь — меню.
-                        if event.state == ElementState::Pressed && !event.repeat {
-                            if let (Some(menu), Some(st)) = (self.menu.as_mut(), self.state.as_mut()) {
-                                if let Some(d) = st.drive.as_ref() {
-                                    prepare_menu_save(&self.game, menu, d, &mut st.renderer, &st.camera);
-                                }
-                                menu.open_game_menu(&self.game, "main");
-                            }
-                            self.keys.clear();
-                            self.fire = false;
-                            self.buttons = [false; 3];
-                            self.capture(false);
-                        }
-                    } else if code == KeyCode::Tab && event.state == ElementState::Pressed {
-                        self.capture(false);
-                    } else if event.state == ElementState::Pressed {
-                        if !event.repeat {
-                            let impulses: Vec<String> = self.bindings.impulses(code).map(str::to_string).collect();
-                            for imp in impulses {
-                                self.impulse(&imp);
-                            }
-                        }
-                        self.keys.insert(code);
-                    } else {
-                        self.keys.remove(&code);
                     }
                 }
             }
             WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
                 self.focused = false;
-                self.keys.clear();
+                self.release_input();
                 self.looking = false;
                 self.capture(false);
             }
@@ -1608,6 +1680,22 @@ impl App {
                     self.inventory_mouse("move", 0.0);
                 }
             }
+            // Кнопки мыши — импульсам (`KEY_LBUTTON`…): нажатие, пока мышь у камеры (первый щелчок только забирает
+            // её), отпускание — всегда; окнам — как прежде.
+            WindowEvent::MouseInput { button, state: st, .. } if self.state.as_ref().is_some_and(|s| s.drive.is_some() && !s.free) && {
+                let key = match button {
+                    MouseButton::Left => Some(input::KEY_LBUTTON),
+                    MouseButton::Right => Some(input::KEY_RBUTTON),
+                    MouseButton::Middle => Some(input::KEY_MBUTTON),
+                    _ => None,
+                };
+                if let Some(k) = key.filter(|_| st == ElementState::Released || self.captured) {
+                    let mode = self.game_mode();
+                    self.imp.key(k, st == ElementState::Pressed, mode, 0.0);
+                    self.dispatch_impulses();
+                }
+                false
+            } => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } if self.menu_open() => {
                 self.menu_mouse(if state == ElementState::Pressed { "down" } else { "up" }, 0.0);
             }
@@ -1642,12 +1730,17 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
                 };
+                // Колесо — `KEY_MWHEEL` (`IM_GAME_ZOOM_CAMERA` → `OnGameZoom`); открытые окна гасят импульс и крутят своё.
+                if self.state.as_ref().is_some_and(|s| s.drive.is_some() && !s.free) {
+                    let mode = self.game_mode();
+                    self.imp.key(input::KEY_MWHEEL, true, mode, steps);
+                    self.dispatch_impulses();
+                }
                 if self.menu_mouse("wheel", steps) || self.inventory_mouse("wheel", steps) {
                     return;
                 }
-                match self.state.as_mut().and_then(|s| if s.free { None } else { s.drive.as_mut() }) {
-                    Some(drive) => drive.zoom_camera(steps),
-                    None => self.speed = (self.speed * 1.25f32.powf(steps)).clamp(5.0, 2000.0),
+                if self.state.as_ref().is_some_and(|s| s.free || s.drive.is_none()) {
+                    self.speed = (self.speed * 1.25f32.powf(steps)).clamp(5.0, 2000.0);
                 }
             }
             WindowEvent::Resized(size) => {
@@ -1775,6 +1868,8 @@ impl App {
                         let mouse = (self.cursor.0 * 1920.0 / w, self.cursor.1 * 1080.0 / h);
                         let dt_ms = self.ui_tick.elapsed().as_secs_f32() * 1000.0;
                         self.ui_tick = Instant::now();
+                        // Спрятанный игроком интерфейс прячет и курсор (`SetCursorShow(false)`), пока не откроется окно.
+                        let hidden = state.hud.as_ref().is_some_and(|h| h.interface_hidden() && !h.inventory_open() && !h.msgbox_open() && !h.help_open());
                         let menu_ui = self.menu.as_mut().filter(|m| m.open() || !m.in_game).map(|m| &mut m.ui);
                         let ui = match menu_ui {
                             Some(u) => Some(u),
@@ -1784,7 +1879,7 @@ impl App {
                             if !self.captured {
                                 ui.tick_tooltip(mouse, dt_ms);
                             }
-                            ui.overlay((!self.captured).then_some(mouse), &mut state.renderer.ui.sprites);
+                            ui.overlay((!self.captured && !hidden).then_some(mouse), &mut state.renderer.ui.sprites);
                             let views = ui.model_views(&state.renderer.ui.sprites);
                             state.renderer.set_model_views(&self.game, views);
                         }
@@ -2004,6 +2099,110 @@ fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: 
 }
 
 /// Числа выбранного уровня сложности — в итог прогона.
+/// Импульсы, которые езда опрашивает каждый кадр (`GetImpulseState`): прогон держит их до опроса.
+const POLLED_IMPULSES: [&str; 20] = [
+    "IM_CAR_ACC",
+    "IM_CAR_BREAK",
+    "IM_CAR_HAND_BREAK",
+    "IM_CAR_LEFT",
+    "IM_CAR_RIGHT",
+    "IM_CAR_HORN",
+    "IM_CAR_TURNTOWHEELS",
+    "IM_CAR_LIGHTS",
+    "IM_CAR_GET_OUT_OF_DIFFICULT_PLACE",
+    "IM_PAUSE",
+    "IM_FWD",
+    "IM_BK",
+    "IM_LEFT",
+    "IM_RIGHT",
+    "IM_CAR_FIRE_ALL",
+    "IM_CAR_FIRE_0",
+    "IM_CAR_FIRE_1",
+    "IM_CAR_FIRE_2",
+    "IM_CAR_FIRE_3",
+    "IM_CAR_FIRE_4",
+];
+
+/// Что смена импульса просит у окна или прогона.
+enum ImpulseAsk {
+    None,
+    QuickSave,
+    QuickLoad,
+    GameMenu,
+}
+
+/// Смена импульса (`TruxxImpulse::HandleImpulse`): сначала окнам (`TruxxUiManager::HandleImpulse`), потом игре.
+///
+/// Окнам — только нажатие и только без модального окна, а при модальном — его верхнему окну: панели снаряжения и города
+/// её импульсы (`MotherPanel::GameDataUpdate`), справка — всегда. При модальном окне импульс гасится молча
+/// (`ResetImpulseWithoutNotification`), игра его не видит. В катсцене без модального окна окна пропускают импульс к игре.
+fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Game, level: &Level, drive: &mut Drive, hud: &mut ui::hud::Hud, menu_open: bool) -> ImpulseAsk {
+    let name = ev.name();
+    let msgbox = hud.msgbox_open() || drive.modal() || hud.help_open();
+    let panel = hud.inventory_open();
+    let modal = menu_open || msgbox || panel;
+    let mut ask = ImpulseAsk::None;
+    if !(drive.cinematic_mode() && !modal) {
+        if ev.state {
+            // Верхнее модальное окно — панель (не окно сообщения и не меню поверх неё).
+            let to_panel = !modal || (panel && !msgbox && !menu_open);
+            match name {
+                "IM_UI_INVENTORY" | "IM_UI_MENUBOOK" | "IM_UI_QUESTLOG" | "IM_UI_JOURNAL" | "IM_UI_MAP" | "IM_UI_VEHICLE_INFO" | "IM_UI_BAR" | "IM_UI_ADDITIONAL_BUILDING" | "IM_UI_PICKUP_ALL" if to_panel => {
+                    hud.impulse(name, drive, game);
+                }
+                "IM_UI_HELP" if !menu_open => hud.help_impulse(drive, game),
+                "IM_UI_TOGGLE_INTERFACE" if !modal => hud.toggle_interface(),
+                "IM_QUICK_SAVE" if !modal => ask = ImpulseAsk::QuickSave,
+                "IM_QUICK_LOAD" if !modal => ask = ImpulseAsk::QuickLoad,
+                "IM_RELOAD_WEAPON" if !modal => drive.reload_weapons(),
+                "IM_MODE_GAME_MENU" if !modal => ask = ImpulseAsk::GameMenu,
+                _ => {}
+            }
+        }
+        if modal {
+            imp.reset(name);
+            return ask;
+        }
+    }
+    // Игре (`causeWnd == M3D_APP`).
+    match name {
+        "IM_GAME_ZOOM_CAMERA" if ev.state => drive.zoom_camera(ev.wheel),
+        "IM_CAR_SWITCHCAMERA" if ev.state => drive.switch_camera(game),
+        "IM_CINEMATIC_SKIP" if ev.state => drive.skip_cinematic(false),
+        // `OnSkipCinematicMessage`: следующее сообщение — при отпускании.
+        "IM_CINEMATIC_SKIP_MSG" if !ev.state => drive.skip_cinematic(true),
+        // Въезд в город по гудку (`Town`: гудок у ворот).
+        "IM_CAR_HORN" if ev.state => drive.horn(level),
+        _ => {}
+    }
+    ask
+}
+
+/// Опрос импульсов езды каждый кадр (`CMiracle3d`, `view32.cpp`): гудок, переворот (`ai_turntowheels_allowed`), фары и
+/// «выбраться» (разовые: импульс гасится), пауза в `GS_GAME`. Машину на внешнем пути и в катсцене клавиши не ведут.
+fn poll_impulses(imp: &mut input::Impulses, game: &Game, drive: &mut Drive, active: bool, mode: usize) {
+    if active && mode == 0 && !drive.player_on_ext_path() {
+        drive.horn_held = imp.state("IM_CAR_HORN");
+        let allowed = game.config_str("ai_turntowheels_allowed").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "1" | "true"));
+        drive.turn_to_wheels = imp.state("IM_CAR_TURNTOWHEELS") && allowed;
+        if imp.state("IM_CAR_LIGHTS") {
+            imp.reset("IM_CAR_LIGHTS");
+            drive.toggle_headlights();
+        }
+        if imp.state("IM_CAR_GET_OUT_OF_DIFFICULT_PLACE") {
+            imp.reset("IM_CAR_GET_OUT_OF_DIFFICULT_PLACE");
+            drive.request_unstuck();
+        }
+    } else {
+        drive.horn_held = false;
+        drive.turn_to_wheels = false;
+    }
+    if active && mode == 0 && imp.state_and_reset("IM_PAUSE") {
+        drive.paused = !drive.paused;
+        println!("пауза: {}", if drive.paused { "да" } else { "нет" });
+    }
+}
+
 fn print_difficulty(game: &Game) {
     let d = &game.difficulty;
     let c = d.coeffs();
@@ -2025,7 +2224,7 @@ fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
     let sh = script.shared.borrow();
     let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
     println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new() })
+    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new() })
 }
 
 /// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
@@ -2062,7 +2261,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if level.player.is_none() {
         if let Some(p) = carry.passed.as_ref() {
             let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
-            level.player = car.map(|e| level::PlayerStart { prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new() });
+            level.player = car.map(|e| level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new() });
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;

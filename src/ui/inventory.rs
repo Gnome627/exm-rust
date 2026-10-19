@@ -304,6 +304,8 @@ pub struct Inventory {
     /// Город, в котором игрок (номер в `Drive::towns`), и открытая вкладка (`None` — площадь города).
     pub town: Option<usize>,
     cur_tab: Option<&'static str>,
+    /// Вкладка, открытая перед тем, как панель ушла (`m_lastTabId`): её открывает меню-книга (`IM_UI_MENUBOOK`).
+    last_tab: Option<&'static str>,
     /// Игрок уезжает из города (`MotherPanel::LeaveTown`) — это сделает `Drive::leave_town`;
     /// `true` — сразу в конец пути выезда, без катсцены.
     pub leave_town: Option<bool>,
@@ -502,7 +504,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
+        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -540,6 +542,7 @@ impl Inventory {
         }
         ui.hide_animated(self.panel);
         self.open = false;
+        self.last_tab = self.cur_tab;
         self.stop_ambient();
     }
 
@@ -797,6 +800,19 @@ impl Inventory {
         if self.talking {
             return false;
         }
+        // Бар и второе здание (`TAB_BAR`, `TAB_ADDITIONAL_BUILDING`): только в городе, где здание есть (`OnBar`,
+        // `OnAdditionalBuilding`); открытое — снова площадь (`OnTown`).
+        if matches!(tab, "Bar" | "AdditionalBuilding") {
+            if self.town.is_none() || !self.open {
+                return false;
+            }
+            if self.cur_tab == Some(tab) {
+                self.set_view(ui, None);
+            } else {
+                self.open_bar(ui, drive, tab);
+            }
+            return false;
+        }
         if self.open && self.cur_tab == Some(tab) {
             if self.town.is_some() {
                 self.set_view(ui, None);
@@ -944,6 +960,24 @@ impl Inventory {
         self.open = true;
     }
 
+    /// `IM_UI_MENUBOOK` (`MotherPanel::GameDataUpdate` 3): открытая панель в пути закрывается (в городе и в разговоре —
+    /// ничего), закрытая открывается последней вкладкой (`ValidateLastTab`: без неё — журнал заданий).
+    pub fn menubook(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        if self.open {
+            if self.town.is_none() && !self.talking {
+                self.hide(ui, drive);
+            }
+            return;
+        }
+        // `ValidateLastTab` сверяет с баром текущую вкладку, а не последнюю, — у снятой панели её нет, и бар проходит;
+        // бар без здания ничего не открывает.
+        let tab = self.last_tab.unwrap_or("Questlog");
+        if matches!(tab, "Bar" | "AdditionalBuilding") {
+            return;
+        }
+        self.toggle_tab(ui, drive, game, tab);
+    }
+
     /// Крестик и `Esc` (`MotherPanel::OnEscape`): в здании города — на площадь, на площади —
     /// выезд из города; в пути — закрыть панель. `true` — панель закрылась.
     pub fn escape(&mut self, ui: &mut Ui, drive: &Drive) -> bool {
@@ -971,6 +1005,7 @@ impl Inventory {
     fn leave(&mut self, ui: &mut Ui) {
         ui.hide_animated(self.panel);
         self.open = false;
+        self.last_tab = self.cur_tab;
         self.stop_ambient();
         self.town = None;
         self.leave_town = Some(self.leave_town.unwrap_or(false));
@@ -1159,6 +1194,49 @@ impl Inventory {
             script.shared.borrow_mut().world.met_clans.extend(npcs);
         }
         println!("бар открыт");
+    }
+
+    /// Подходит ли справка экрану панели (`HelpManager::IsHelpIdValidForCurrentInterfaceState`): окно экрана на виду и
+    /// не едет.
+    pub fn help_valid(&self, ui: &Ui, id: &str) -> bool {
+        if !self.open {
+            return false;
+        }
+        let still = |w: Option<usize>| w.is_some_and(|w| ui.shown_still(w));
+        let journal = self.journal.as_ref().map(|j| j.tab_windows()).unwrap_or_default();
+        match id {
+            "HELP_ID_INVENTORY" => still(self.ground_wnd),
+            "HELP_ID_VEHICLE_CHARACTERISTICS" => still(self.chars.as_ref().map(|c| c.wnd)),
+            "HELP_ID_QUESTLOG_QUESTS" => still(self.questlog.as_ref().map(|q| q.wnd)) && !still(self.questlog.as_ref().and_then(|q| q.items_window())),
+            "HELP_ID_QUESTLOG_QUEST_ITEMS" => still(self.questlog.as_ref().and_then(|q| q.items_window())),
+            "HELP_ID_LOCAL_MAP" => still(self.local_map.as_ref().map(|m| m.wnd)),
+            "HELP_ID_GLOBAL_MAP" => still(self.global_map.as_ref().map(|m| m.wnd)),
+            "HELP_ID_HISTORY" => still(journal[0]),
+            "HELP_ID_BOOKS" => still(journal[1]),
+            "HELP_ID_RELATIONS" => still(journal[2]),
+            "HELP_ID_STATS" => still(journal[3]),
+            "HELP_ID_ENCYCLOPAEDIA" => still(journal[4]),
+            "HELP_ID_SHOP_GUNS" | "HELP_ID_SHOP_GOODS" => {
+                let want = if id == "HELP_ID_SHOP_GUNS" { super::shop::Tab::Guns } else { super::shop::Tab::Goods };
+                self.in_shop() && self.shop.as_ref().is_some_and(|s| ui.shown_still(s.wnd) && s.current() == want)
+            }
+            "HELP_ID_WORKSHOP" | "HELP_ID_WORKSHOP_CABINS" | "HELP_ID_WORKSHOP_BASKETS" | "HELP_ID_WORKSHOP_VEHICLE" | "HELP_ID_WORKSHOP_SKIN" => {
+                self.in_workshop() && self.garage.as_ref().and_then(|g| g.help_id(ui)) == Some(id)
+            }
+            "HELP_ID_BUY_CABIN" | "HELP_ID_BUY_BASKET" | "HELP_ID_BUY_VEHICLE" => {
+                let kind = match id {
+                    "HELP_ID_BUY_CABIN" => crate::garage::TradeKind::Cabin,
+                    "HELP_ID_BUY_BASKET" => crate::garage::TradeKind::Basket,
+                    _ => crate::garage::TradeKind::Vehicle,
+                };
+                self.trade.as_ref().is_some_and(|t| t.kind == kind) && self.garage.as_ref().is_some_and(|g| g.trade_shown(ui))
+            }
+            // `IsInTownRoot`: площадь города.
+            "HELP_ID_TOWN" => self.town.is_some() && self.cur_tab.is_none() && ui.in_tree(self.panel),
+            "HELP_ID_BAR" => matches!(self.cur_tab, Some("Bar" | "AdditionalBuilding")) && still(self.bar.as_ref().map(|b| b.wnd)),
+            "HELP_ID_TALK_WITH_NPC" => self.talking && still(self.talk.as_ref().map(|t| t.dlg)),
+            _ => false,
+        }
     }
 
     /// Разговор идёт (окно `TalkWithNpcDlg` на экране).

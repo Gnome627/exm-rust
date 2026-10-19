@@ -12,6 +12,7 @@ pub mod bar;
 pub mod cinema;
 pub mod combo;
 pub mod garage;
+pub mod help;
 pub mod hud;
 pub mod inventory;
 pub mod iteminfo;
@@ -656,6 +657,29 @@ impl Ui {
                 None => return false,
             }
         }
+    }
+
+    /// Окно в станции (`IsChildOf(M3D_APP)`).
+    pub fn in_tree(&self, id: usize) -> bool {
+        self.in_station(id)
+    }
+
+    /// `id` — потомок `under` (или он сам).
+    pub fn is_under(&self, mut id: usize, under: usize) -> bool {
+        loop {
+            if id == under {
+                return true;
+            }
+            match self.wnds[id].parent {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// `IsWindowVisibleAndNotAnimating`: окно в станции и само сейчас не едет.
+    pub fn shown_still(&self, id: usize) -> bool {
+        self.in_station(id) && !self.running.contains_key(&id)
     }
 
     /// Окно уезжает (`m_bSuspendedUnlink`): ещё на экране, но уже скрыто.

@@ -201,6 +201,8 @@ pub struct PlayerStart {
     pub wreck: Option<(f32, usize, usize)>,
     /// Гнёзда, чьих частей уже нет (`present="0"` сейва: слетели с остова).
     pub absent: Vec<String>,
+    /// Фары включены (`Headlights` в `Runtime` сейва).
+    pub headlights: bool,
     /// Колёса, которых уже нет (`<Wheels><WheelInfo Id present="0">` в `Runtime`).
     pub absent_wheels: Vec<usize>,
     /// Номер объекта из сейва (`ObjectId`): по нему, а не по имени, машина связывается с реестром —
@@ -247,6 +249,11 @@ pub fn scene_anims(obj: &xml::Element) -> Vec<(String, usize, i32)> {
             (action != 0 || ms > 0).then(|| (p.name.clone(), action.max(0) as usize, ms))
         })
         .collect()
+}
+
+/// Фары из сейва (`Vehicle::LoadRuntimeValues`: `Headlights` в `Runtime`).
+fn headlights_of(obj: &xml::Element) -> bool {
+    obj.child("Runtime").and_then(|r| r.attr("Headlights")).is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
 }
 
 /// Остов из сейва: `TimeAfterDeath` в `Runtime` (у живой машины его нет или он меньше нуля) или здоровье шасси 0.
@@ -597,6 +604,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         health: None,
         wreck: None,
         absent: Vec::new(),
+        headlights: headlights_of(car),
         absent_wheels: Vec::new(),
         anims: scene_anims(car),
         groups: scene_groups(car),
@@ -623,6 +631,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                 parts: scene_parts(obj).0,
                 health: scene_parts(obj).1,
                 wreck: wreck_of(obj),
+                headlights: headlights_of(obj),
                 absent_wheels: obj
                     .child("Runtime")
                     .and_then(|r| r.child("Wheels"))

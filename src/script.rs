@@ -149,6 +149,19 @@ pub struct Shared {
     pub ask: Option<Ask>,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
     pub passage: Option<Passage>,
+    /// Справка (`HelpManager`): автосправка и показанные экраны профиля, просьбы скриптов показать справку.
+    pub help: HelpState,
+}
+
+/// Справка профиля (`PP_AUTOHELP_ENABLED`, `PP_HELP_ID_*`) и просьбы `HelpManager:ShowHelp` (строка справки, можно ли
+/// отключить автосправку). `inited` — уже взято из настроек профиля, `dirty` — изменилось, профиль надо записать.
+#[derive(Clone, Debug, Default)]
+pub struct HelpState {
+    pub autohelp: bool,
+    pub shown: std::collections::BTreeSet<String>,
+    pub requests: Vec<(String, bool)>,
+    pub inited: bool,
+    pub dirty: bool,
 }
 
 /// Просьба окна сообщения: текст строки, кнопки (`numButtons`), ставить ли игру на паузу.
@@ -1302,6 +1315,28 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             w.weapon_groups.restore(&catalog, &guns);
             Ok(())
         }),
+        // Справка (`HelpManager::ShowHelp`, `EnableAutoHelp`, `IsAutoHelpEnabled`, `ResetAutoHelp`): окно покажет интерфейс.
+        (Handle::Global(g), "ShowHelp") if g == "HelpManager" => f!(move |lua, (_, id, allow): (Value, mlua::String, Value)| {
+            let allow = !matches!(allow, Value::Nil | Value::Boolean(false)) && !matches!(allow, Value::Integer(0));
+            shared(lua).borrow_mut().help.requests.push((text(&id.as_bytes()), allow));
+            Ok(())
+        }),
+        (Handle::Global(g), "EnableAutoHelp") if g == "HelpManager" => f!(move |lua, (_, on): (Value, Value)| {
+            let on = !matches!(on, Value::Nil | Value::Boolean(false)) && !matches!(on, Value::Integer(0));
+            let sh = shared(lua);
+            let h = &mut sh.borrow_mut().help;
+            h.dirty |= h.autohelp != on;
+            h.autohelp = on;
+            Ok(())
+        }),
+        (Handle::Global(g), "IsAutoHelpEnabled") if g == "HelpManager" => f!(move |lua, _: Value| Ok(flag(shared(lua).borrow().help.autohelp))),
+        (Handle::Global(g), "ResetAutoHelp") if g == "HelpManager" => f!(move |lua, _: Value| {
+            let sh = shared(lua);
+            let h = &mut sh.borrow_mut().help;
+            h.dirty |= !h.shown.is_empty();
+            h.shown.clear();
+            Ok(())
+        }),
         (Handle::Global(g), "ShowMsgBox") if g == "MsgManager" => {
             lua.load("return function(self, id, pause) local co = coroutine.running() local r = __AskMsgBox(id, pause, co ~= nil) if r then return r end return coroutine.yield('msgbox') end")
                 .set_name("ShowMsgBox")
@@ -1890,6 +1925,7 @@ impl Script {
             effects: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
+            help: HelpState::default(),
             save_allowed: true,
             messages: Vec::new(),
             talk: Talk::default(),
