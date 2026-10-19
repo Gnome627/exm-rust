@@ -155,6 +155,8 @@ pub struct GarageView {
     skins_open: bool,
     /// Скины, которые окна поставили машинам (`Vehicle::SetSkin(CheckSkin(…))`): ставит в реестр окно снаряжения.
     pub skin_changes: Vec<(i32, i32)>,
+    /// Открылось или закрылось окно машин: панель снаряжения переставляет окна по местам.
+    pub layout_changed: bool,
 }
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
@@ -274,36 +276,14 @@ impl GarageView {
             SkinsList { wnd: w, prev, next, buy, price, vehicle: -1, cur: -1, saved: -1 }
         });
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new() })
+        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
     /// характеристики слева — под рамками панели.
-    pub fn show(&mut self, ui: &mut Ui, panel: usize, on: bool) {
-        let room = self.showroom.as_ref().map(|s| s.wnd);
-        let right = if self.showroom_open { room } else { Some(self.wnd) };
-        // Окно справа сменяет другое на его месте в детях панели — выше площади города.
-        let slot = [Some(self.wnd), room].into_iter().flatten().filter(|&w| Some(w) != right).find_map(|w| ui.wnds[panel].children.iter().position(|&c| c == w));
-        for w in [Some(self.wnd), room, self.left].into_iter().flatten() {
-            let want = on && (w == self.left.unwrap_or(usize::MAX) || Some(w) == right);
-            let here = ui.wnds[w].parent == Some(panel);
-            if !want && here {
-                ui.detach(w);
-            }
-        }
-        for w in [right, self.left].into_iter().flatten().filter(|_| on) {
-            if ui.wnds[w].parent != Some(panel) {
-                ui.wnds[w].parent = Some(panel);
-                let c = &mut ui.wnds[panel].children;
-                match slot.filter(|&i| Some(w) == right && i <= c.len()) {
-                    Some(i) => c.insert(i, w),
-                    None => c.push(w),
-                }
-            }
-        }
-        if !on || self.showroom_open {
-            self.close_list(ui);
-        }
+    /// Окно машин прилавка (`IW_WND_BUY_VEHICLE`).
+    pub fn showroom_wnd(&self) -> Option<usize> {
+        self.showroom.as_ref().map(|s| s.wnd)
     }
 
     pub fn shown(&self, ui: &Ui) -> bool {
@@ -313,14 +293,13 @@ impl GarageView {
     /// Открыть или закрыть окно машин (`OnBuyVehicle` и `UM_HIDE_WINDOW` 67 → `OnWorkshop`) на месте
     /// `GarageWnd`.
     fn set_showroom(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, on: bool) {
-        let panel = ui.wnds[self.wnd].parent.or_else(|| self.showroom.as_ref().and_then(|s| ui.wnds[s.wnd].parent));
         self.showroom_open = on && self.showroom.is_some();
         if self.showroom_open {
             self.refresh_showroom(world, building);
+            self.close_list(ui);
         }
-        if let Some(p) = panel {
-            self.show(ui, p, true);
-        }
+        // Окна по местам ставит панель (`OnBuyVehicle`, `OnWorkshop`).
+        self.layout_changed = true;
         self.update_showroom(ui, game, world, building);
     }
 
@@ -387,17 +366,6 @@ impl GarageView {
     }
 
     /// Окно сделки на экране (поверх кузовов).
-    pub fn show_trade(&mut self, ui: &mut Ui, panel: usize, on: bool) {
-        let Some(t) = self.trade.as_ref().map(|t| t.wnd) else { return };
-        let here = ui.wnds[t].parent == Some(panel);
-        if on && !here {
-            ui.wnds[t].parent = Some(panel);
-            ui.wnds[panel].children.insert(0, t);
-        } else if !on && here {
-            ui.detach(t);
-        }
-    }
-
     pub fn trade_shown(&self, ui: &Ui) -> bool {
         self.trade.as_ref().is_some_and(|t| ui.wnds[t.wnd].parent.is_some())
     }

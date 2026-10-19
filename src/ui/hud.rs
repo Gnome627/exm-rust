@@ -1280,14 +1280,13 @@ impl Hud {
     }
 
     /// Показать или спрятать ребёнка главного окна (`CheckAndShow…`): вставить последним
-    /// (`AddChild`) или вынуть (`RemoveChild`).
+    /// (`AddChild`) или вынуть (`RemoveChild`) — со своими анимациями показа и скрытия (таймер охоты).
     fn show_in_main(&mut self, w: usize, show: bool) {
-        let attached = self.ui.wnds[w].parent.is_some();
+        let attached = self.ui.wnds[w].parent.is_some() && !self.ui.is_hiding(w);
         if show && !attached {
-            self.ui.wnds[w].parent = Some(self.main);
-            self.ui.wnds[self.main].children.push(w);
+            self.ui.show_animated(self.main, w, false);
         } else if !show && attached {
-            self.ui.detach(w);
+            self.ui.hide_animated(w);
         }
     }
 
@@ -1514,10 +1513,9 @@ impl Hud {
 
     /// Ход анимаций окон интерфейса на `dt` секунд (`Wnd::ProcessAnimation` по таймеру без замедления).
     pub fn animate(&mut self, dt: f32) {
-        if self.ui.animate(dt * 1000.0) {
-            if let Some(inv) = self.inventory.as_ref() {
-                inv.adjust_order(&mut self.ui);
-            }
+        let removed = self.ui.animate(dt * 1000.0);
+        if let Some(inv) = self.inventory.as_mut() {
+            inv.on_removed(&mut self.ui, &removed);
         }
     }
 

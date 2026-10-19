@@ -421,9 +421,11 @@ pub struct Ui {
     /// Идущие анимации окон и их места без анимации (`m_baseOrigin`).
     running: HashMap<usize, Running>,
     base: HashMap<usize, (f32, f32)>,
-    /// Окна, ждущие показа, пока со своего места уезжает другое (`CanChildPanelBeLaunchedNow`): родитель, окно,
-    /// вперёд ли в детях.
-    pending: Vec<(usize, usize, bool)>,
+    /// Окна, уезжающие анимацией скрытия и ждущие отцепления (`m_bSuspendedUnlink`).
+    suspended: std::collections::HashSet<usize>,
+    /// Анимации показа и скрытия «сразу» (`SetOnShowAnimationImmediate`, `SetOnHideAnimationImmediate`).
+    immediate_show: std::collections::HashSet<usize>,
+    immediate_hide: std::collections::HashSet<usize>,
     /// Просьбы к звуку с прошлого раза и следующий свой номер канала.
     pub sounds: Vec<UiSound>,
     next_sound: u64,
@@ -465,7 +467,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), pending: Vec::new(), sounds: Vec::new(), next_sound: 1 };
+        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -598,11 +600,19 @@ impl Ui {
 
     /// Убрать окно из детей родителя (`RemoveChild`); само окно остаётся в списке, но не рисуется.
     pub fn detach(&mut self, id: usize) {
-        // Отцепленное сразу — без анимации, на своём месте.
-        self.stop_anim(id);
-        self.pending.retain(|&(_, w, _)| w != id);
+        // Отцепленное сразу (`RemoveChildForce`) — без анимации, на своём месте; уезжавшие внутри него встают на место.
+        self.stop_tree(id);
         if let Some(p) = self.wnds[id].parent.take() {
             self.wnds[p].children.retain(|&c| c != id);
+        }
+    }
+
+    /// Анимации окна и всех потомков кончаются на месте, ожидание отцепления снимается.
+    fn stop_tree(&mut self, id: usize) {
+        self.stop_anim(id);
+        self.suspended.remove(&id);
+        for c in self.wnds[id].children.clone() {
+            self.stop_tree(c);
         }
     }
 
@@ -635,14 +645,15 @@ impl Ui {
         }
     }
 
+    /// Анимация окна кончается: оно встаёт на своё место (и после уже доехавшего скрытия).
     fn stop_anim(&mut self, id: usize) {
         if let Some(r) = self.running.remove(&id) {
             if let Some(k) = r.move_sound {
                 self.stop_sound(k);
             }
-            if let Some(&(x, y)) = self.base.get(&id) {
-                (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = (x, y);
-            }
+        }
+        if let Some(&(x, y)) = self.base.get(&id) {
+            (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = (x, y);
         }
     }
 
@@ -684,93 +695,134 @@ impl Ui {
 
     /// Окно уезжает (`m_bSuspendedUnlink`): ещё на экране, но уже скрыто.
     pub fn is_hiding(&self, id: usize) -> bool {
-        self.running.get(&id).is_some_and(|r| r.hide)
+        self.suspended.contains(&id)
     }
 
-    /// Показать окно (`AddChild` → `OnAfterAddToWndStation` → `StartAnimation(m_onShowAnimation)`): уезжающее — едет
-    /// обратно с того места, где оно сейчас; новое ждёт, пока с его места уезжает другое окно того же родителя
-    /// (`CanChildPanelBeLaunchedNow`). `front` — первым в детях (поверх), иначе последним.
+    /// Окно сейчас едет (`IsAnimatingNow`).
+    pub fn is_animating(&self, id: usize) -> bool {
+        self.running.contains_key(&id) && self.in_station(id)
+    }
+
+    /// Предок окна ждёт отцепления (`m_bSuspendedParentUnlink`).
+    fn parent_suspended(&self, id: usize) -> bool {
+        std::iter::successors(self.wnds[id].parent, |&p| self.wnds[p].parent).any(|p| self.suspended.contains(&p))
+    }
+
+    /// Показ или скрытие окна «сразу» (`SetOnShowAnimationImmediate`, `SetOnHideAnimationImmediate`): окно встаёт в
+    /// конец анимации без хода.
+    pub fn set_immediate(&mut self, id: usize, show: bool, on: bool) {
+        let set = if show { &mut self.immediate_show } else { &mut self.immediate_hide };
+        if on {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    }
+
+    /// Показать окно (`Wnd::AddChild`). Уезжающее окно того же родителя остаётся и едет обратно с того места, где оно
+    /// сейчас (с ним — уезжавшие потомки); новое встаёт в детях (`front` — первым, поверх) и, если родитель на экране,
+    /// начинает анимации показа (`OnAfterAddToWndStation`: потомки раньше родителя).
     pub fn show_animated(&mut self, parent: usize, id: usize, front: bool) {
-        if self.is_hiding(id) && self.wnds[id].parent == Some(parent) {
-            self.start_anim(id, false, true);
-            return;
-        }
-        if self.wnds[id].parent == Some(parent) || self.pending.iter().any(|&(_, w, _)| w == id) {
-            return;
-        }
-        let r = self.base_rect(id);
-        let blocked = self.running.iter().any(|(&w, run)| run.hide && self.wnds[w].parent == Some(parent) && overlaps(&self.base_rect(w), &r));
-        if blocked {
-            self.pending.push((parent, id, front));
-            return;
-        }
-        self.attach_now(parent, id, front);
-        if self.in_station(id) {
-            self.start_tree(id);
-        }
-    }
-
-    /// `OnAfterAddToWndStation`: окно и все его потомки начинают свои анимации показа (дети — раньше родителя).
-    fn start_tree(&mut self, id: usize) {
-        for c in self.wnds[id].children.clone() {
-            self.start_tree(c);
-        }
-        let can = self.wnds[id].show_anim.as_ref().is_some_and(|a| a.can_animate());
-        if can && !self.running.get(&id).is_some_and(|r| !r.hide) {
-            self.start_anim(id, false, false);
-        }
-    }
-
-    /// Показать без анимации (`SetOnShowAnimationImmediate`).
-    pub fn attach_now(&mut self, parent: usize, id: usize, front: bool) {
-        self.base.entry(id).or_insert((self.wnds[id].bounds.x, self.wnds[id].bounds.y));
         if self.wnds[id].parent == Some(parent) {
+            if self.suspended.remove(&id) {
+                self.unhide_tree(id);
+            }
+            if front {
+                self.move_first(parent, id);
+            }
             return;
         }
         if self.wnds[id].parent.is_some() {
             self.detach(id);
         }
+        self.base.entry(id).or_insert((self.wnds[id].bounds.x, self.wnds[id].bounds.y));
         self.wnds[id].parent = Some(parent);
         if front {
             self.wnds[parent].children.insert(0, id);
         } else {
             self.wnds[parent].children.push(id);
         }
+        if self.in_station(id) {
+            self.start_tree(id);
+        }
     }
 
-    /// Скрыть окно (`RemoveChild`): с анимацией скрытия оно уезжает и отцепляется по её концу, без неё — сразу.
-    pub fn hide_animated(&mut self, id: usize) {
-        self.pending.retain(|&(_, w, _)| w != id);
-        if self.wnds[id].parent.is_none() || self.is_hiding(id) {
-            return;
+    /// Уезжавшее окно возвращается: анимация показа от того места, где оно сейчас, — у него и у уезжавших потомков.
+    fn unhide_tree(&mut self, id: usize) {
+        for c in self.wnds[id].children.clone() {
+            if self.running.get(&c).is_some_and(|r| r.hide) {
+                self.unhide_tree(c);
+            }
         }
-        let can = self.wnds[id].hide_anim.as_ref().is_some_and(|a| a.can_animate());
-        if !can || !self.in_station(id) {
+        let can = self.wnds[id].show_anim.as_ref().is_some_and(|a| a.can_animate());
+        if can {
+            self.start_anim(id, false, true);
+        } else {
+            self.stop_anim(id);
+        }
+    }
+
+    /// `OnAfterAddToWndStation`: окно и все его потомки начинают свои анимации показа (дети — раньше родителя); уже
+    /// едущее показом не начинает заново, едущее скрытием поворачивает с того места, где оно сейчас.
+    fn start_tree(&mut self, id: usize) {
+        for c in self.wnds[id].children.clone() {
+            self.start_tree(c);
+        }
+        let can = self.wnds[id].show_anim.as_ref().is_some_and(|a| a.can_animate());
+        let showing = self.running.get(&id).is_some_and(|r| !r.hide);
+        if can && !showing {
+            let animating = self.running.contains_key(&id);
+            self.start_anim(id, false, animating);
+        }
+    }
+
+    /// Скрыть окно (`Wnd::RemoveChild`): окно, у которого кто-то уезжает (`OnBeforeRemoveFromWndStation`), остаётся
+    /// на экране и отцепляется, когда все доедут (`WndStation::OnEndAnimation`); иначе — сразу. Ответ — отцеплено ли
+    /// окно сразу.
+    pub fn hide_animated(&mut self, id: usize) -> bool {
+        if self.wnds[id].parent.is_none() {
+            return true;
+        }
+        if !self.in_station(id) || self.before_remove(id) {
             self.detach(id);
-            return;
+            return true;
+        }
+        self.suspended.insert(id);
+        false
+    }
+
+    /// `OnBeforeRemoveFromWndStation`: потомки начинают свои анимации скрытия; окно со своей анимацией уезжает, если
+    /// никто из потомков не уезжает (иначе ждёт их), без неё — ждёт уезжающих потомков. Ответ — можно ли отцепить
+    /// сразу.
+    fn before_remove(&mut self, id: usize) -> bool {
+        let mut res = true;
+        for c in self.wnds[id].children.clone() {
+            res &= self.before_remove(c);
         }
         let animating = self.running.contains_key(&id);
-        self.start_anim(id, true, animating);
-    }
-
-    /// Место окна без анимации.
-    fn base_rect(&self, id: usize) -> Rect {
-        let b = self.wnds[id].bounds;
-        let (x, y) = self.base.get(&id).copied().unwrap_or((b.x, b.y));
-        Rect::new(x, y, b.w, b.h)
+        if self.suspended.contains(&id) {
+            return res && !animating;
+        }
+        if self.running.get(&id).is_some_and(|r| r.hide) {
+            return false;
+        }
+        let can = self.wnds[id].hide_anim.as_ref().is_some_and(|a| a.can_animate());
+        if self.parent_suspended(id) || !can {
+            return res;
+        }
+        if !res {
+            return false;
+        }
+        !self.start_anim(id, true, animating)
     }
 
     /// `Wnd::StartAnimation`: `TO_x` — въезд из-за края родителя на своё место, `TO_BEYOND_x` — выезд со своего
-    /// места за край; `interpolate` — от того места, где окно сейчас.
-    fn start_anim(&mut self, id: usize, hide: bool, interpolate: bool) {
+    /// места за край; `interpolate` — от того места, где окно сейчас. «Сразу» — окно встаёт в конец (у скрытия —
+    /// анимация без хода, окно отцепится на следующем ходе). Ответ — началась ли анимация.
+    fn start_anim(&mut self, id: usize, hide: bool, interpolate: bool) -> bool {
         let anim = if hide { self.wnds[id].hide_anim.clone() } else { self.wnds[id].show_anim.clone() };
-        let Some(a) = anim.filter(|a| a.can_animate()) else {
-            if hide {
-                self.detach(id);
-            }
-            return;
-        };
-        let Some(parent) = self.wnds[id].parent else { return };
+        let Some(a) = anim.filter(|a| a.can_animate()) else { return false };
+        let Some(parent) = self.wnds[id].parent.filter(|_| self.in_station(id)) else { return false };
         let base = *self.base.entry(id).or_insert((self.wnds[id].bounds.x, self.wnds[id].bounds.y));
         let (pw, ph) = (self.wnds[parent].bounds.w, self.wnds[parent].bounds.h);
         let b = self.wnds[id].bounds;
@@ -798,21 +850,33 @@ impl Ui {
             15 => into((bl, bt)),
             _ => out((br, bb)),
         };
-        (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = start;
-        // `StopAnimationMoveSound` и звук движения новой анимации.
+        // `StopAnimationMoveSound`.
         if let Some(k) = self.running.get(&id).and_then(|r| r.move_sound) {
             self.stop_sound(k);
         }
+        let immediate = if hide { self.immediate_hide.contains(&id) } else { self.immediate_show.contains(&id) };
+        if immediate {
+            // `m_bImmediate`: сразу в конец; скрытие ещё держит окно до следующего хода (`OnEndAnimation` очередью).
+            (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = end;
+            if hide {
+                self.running.insert(id, Running { start: end, end, speed: 0.0, accel: 0.0, delay: 0.0, elapsed: 0.0, hide, move_sound: None, stop_sound: a.sound_stop.clone() });
+            } else {
+                self.running.remove(&id);
+            }
+            return true;
+        }
+        (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = start;
         let move_sound = a.sound_move.as_deref().map(|n| self.play_control(n, None));
         self.running.insert(id, Running { start, end, speed: a.speed, accel: a.accel, delay: a.delay, elapsed: 0.0, hide, move_sound, stop_sound: a.sound_stop.clone() });
+        true
     }
 
-    /// Ход анимаций окон на `dt` мс (`Wnd::ProcessAnimation`): после задержки окно едет к концу с растущей
-    /// (убывающей) скоростью и встаёт в конец, когда проскочило его или почти доехало; уехавшее — отцепляется,
-    /// ждавшие места окна — показываются.
-    /// Ответ — показано ли ждавшее окно (порядок детей родителя надо навести заново).
-    pub fn animate(&mut self, dt: f32) -> bool {
-        let ids: Vec<usize> = self.running.keys().copied().collect();
+    /// Ход анимаций окон на `dt` мс (`Wnd::ProcessAnimation` окон на экране): после задержки окно едет к концу с
+    /// растущей (убывающей) скоростью и встаёт в конец, когда проскочило его или почти доехало. Доехавшее
+    /// (`OnEndAnimation`) отпускает уезжающих предков, у которых больше никто не едет (`WndStation::OnEndAnimation`):
+    /// они отцепляются. Ответ — отцепленные так окна (их ждут те, кто держит панели).
+    pub fn animate(&mut self, dt: f32) -> Vec<usize> {
+        let ids: Vec<usize> = self.running.keys().copied().filter(|&id| self.in_station(id)).collect();
         let mut ended = Vec::new();
         for id in ids {
             let Some(r) = self.running.get_mut(&id) else { continue };
@@ -843,6 +907,7 @@ impl Ui {
             }
             (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = cur;
         }
+        let mut removed = Vec::new();
         for id in ended {
             if let Some(r) = self.running.remove(&id) {
                 // `OnEndAnimation`: звук движения стихает, звучит остановка (без петли).
@@ -852,25 +917,28 @@ impl Ui {
                 if let Some(n) = r.stop_sound.as_deref() {
                     self.play_control(n, Some(false));
                 }
-                if r.hide {
-                    // Уехавшее отцепляется и встаёт на своё место.
-                    if let Some(&(x, y)) = self.base.get(&id) {
-                        (self.wnds[id].bounds.x, self.wnds[id].bounds.y) = (x, y);
+            }
+            // `WndStation::OnEndAnimation`: вверх по родителям — уезжающее окно, у которого больше никто не едет,
+            // отцепляется; окно, у которого кто-то ещё едет, держит и всех выше.
+            let mut cur = Some(id);
+            while let Some(c) = cur {
+                let parent = self.wnds[c].parent;
+                if self.suspended.contains(&c) {
+                    if self.descendant_animating(c) {
+                        break;
                     }
-                    if let Some(p) = self.wnds[id].parent.take() {
-                        self.wnds[p].children.retain(|&c| c != id);
-                    }
+                    self.detach(c);
+                    removed.push(c);
                 }
+                cur = parent;
             }
         }
-        // `MotherPanel::OnEndWndAnimation`: отложенные показы.
-        let waiting = std::mem::take(&mut self.pending);
-        let mut shown = false;
-        for &(parent, id, front) in &waiting {
-            self.show_animated(parent, id, front);
-            shown |= self.wnds[id].parent == Some(parent);
-        }
-        shown
+        removed
+    }
+
+    /// Кто-то из потомков окна едет.
+    fn descendant_animating(&self, id: usize) -> bool {
+        self.wnds[id].children.iter().any(|&c| self.running.contains_key(&c) || self.descendant_animating(c))
     }
 
     /// Перенести окно под `new_parent` в конец детей; место — от левого верха `new_parent`, как
@@ -1488,9 +1556,4 @@ fn impulse_keys(game: &Game) -> HashMap<String, Vec<Vec<String>>> {
         out.entry(x.impulse.clone()).or_default().push(x.keys.clone());
     }
     out
-}
-
-/// Места окон пересекаются.
-fn overlaps(a: &Rect, b: &Rect) -> bool {
-    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }

@@ -272,9 +272,32 @@ struct Held {
     press: (f32, f32),
 }
 
+/// Окно из `ws` (или его потомок) — верхнее под мышью (`GetWndForMousePoint`): нажатие получает только оно.
+fn on_top(ui: &Ui, x: f32, y: f32, ws: &[Option<usize>]) -> bool {
+    ui.window_under(x, y).is_some_and(|t| ws.iter().flatten().any(|&w| ui.is_under(t, w)))
+}
+
+/// Места панелей `MotherPanel` (`ChildPanelId`), по порядку оригинала.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Slot {
+    Left,
+    Right,
+    Video,
+    TradeRight,
+    TradeLeft,
+    TradeCommon,
+    Town,
+    Palm,
+    Conversation,
+}
+
 pub struct Inventory {
     pub open: bool,
     panel: usize,
+    /// Панели на местах (`m_panels`): и уезжающие, пока не отцепились; отложенный показ (`m_suspendedShow`): что
+    /// показать и какие прежние панели оставить.
+    panels: std::collections::BTreeMap<Slot, usize>,
+    suspended_show: Option<(Vec<(Slot, usize)>, Vec<Slot>)>,
     basket: Option<Grid>,
     ground: Option<Grid>,
     pick_all: Option<usize>,
@@ -504,7 +527,12 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        Some(Inventory { open: false, panel, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true })
+        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true };
+        // Панели встают по местам только через `ShowPanels`: из заготовки все уходят.
+        for w in inv.panel_windows() {
+            ui.detach(w);
+        }
+        Some(inv)
     }
 
     /// Открыть (`OnInventory`): «земля» собирается из ящиков в шаре подбора.
@@ -540,7 +568,9 @@ impl Inventory {
                 script.shared.borrow_mut().world.close_ground(v);
             }
         }
-        ui.hide_animated(self.panel);
+        if ui.hide_animated(self.panel) {
+            self.clear_panels(ui);
+        }
         self.open = false;
         self.last_tab = self.cur_tab;
         self.stop_ambient();
@@ -560,47 +590,26 @@ impl Inventory {
         ui.show_animated(root, self.panel, true);
     }
 
-    /// Показать вкладку (`ShowPanels`): снаряжение — кузов и «землю», `None` — площадь города.
+    /// Показать вкладку — набор панелей по местам, как экраны `MotherPanel` (`OnInventory`, `OnShop`, `OnWorkshop`,
+    /// `OnCharacteristics`, `OnQuestLog`, `OnMap`, `OnJournal`, `OnBar`, `OnAdditionalBuilding`, `OnBuyVehicle`,
+    /// `OnStartTrade`, `OnTalkWithNpc`, `OnTown`); `None` — площадь города.
     fn set_view(&mut self, ui: &mut Ui, tab: Option<&'static str>) {
-        // Панели появляются и уходят своими анимациями (`AnimationOnShow`, `AnimationOnHide`); «ладонь», сменяющая
-        // «ладонь» (журналы, карты), — без анимации (`AdjustAnimationOnShowPanels`).
-        let palms = [self.questlog.as_ref().map(|q| q.wnd), self.journal.as_ref().map(|j| j.wnd), self.local_map.as_ref().map(|m| m.wnd), self.global_map.as_ref().map(|m| m.wnd)];
-        let palm_tab = |t: Option<&str>| matches!(t, Some("Questlog" | "Journal" | "Map"));
-        let palm_swap = palm_tab(self.cur_tab) && palm_tab(tab);
-        let attach = |ui: &mut Ui, w: Option<usize>, on: bool, panel: usize| {
-            let Some(w) = w else { return };
-            let here = ui.wnds[w].parent == Some(panel);
-            let immediate = palm_swap && palms.contains(&Some(w));
-            if on && (!here || ui.is_hiding(w)) {
-                // Вкладки — под рамками и кнопками панели: в конец списка детей.
-                if immediate {
-                    ui.detach(w);
-                    ui.attach_now(panel, w, false);
-                } else {
-                    ui.show_animated(panel, w, false);
-                }
-            } else if !on && here {
-                if immediate {
-                    ui.detach(w);
-                } else {
-                    ui.hide_animated(w);
-                }
-            }
-        };
-        // В пути «Инвентарь» — кузов и «земля»; в городе — кузов и магазин поверх площади города
-        // (`OnShop`: площадь остаётся панелью `PANEL_TOWN`).
-        let field = tab == Some("Inventory") && self.town.is_none();
-        let shop = tab == Some("Inventory") && self.town.is_some() && self.shop_building.is_some();
+        let in_town = self.town.is_some();
+        // В пути «Инвентарь» — кузов и «земля»; в городе — магазин (площадь остаётся панелью `PANEL_TOWN`).
+        let field = tab == Some("Inventory") && !in_town;
+        let shop = tab == Some("Inventory") && in_town && self.shop_building.is_some();
         // Мастерская (`OnWorkshop`); сделка — машины игрока и мастерской и окно сделки (`OnStartTrade`).
-        let workshop = tab == Some("Characteristic") && self.town.is_some() && self.workshop_building.is_some();
+        let workshop = tab == Some("Characteristic") && in_town && self.workshop_building.is_some();
         let trade = workshop && self.trade.is_some();
-        // Характеристики (`OnCharacteristics`): вкладка без мастерской или «Инвентарь» в городе без магазина —
-        // кузов слева, окно машины игрока справа (площадь города остаётся).
-        let chars = (tab == Some("Characteristic") && !workshop) || (tab == Some("Inventory") && self.town.is_some() && self.shop_building.is_none());
-        attach(ui, self.inv_wnd, field || shop || trade || chars, self.panel);
-        attach(ui, self.ws_inv, trade, self.panel);
-        attach(ui, self.chars.as_ref().map(|c| c.wnd), chars, self.panel);
+        // Характеристики (`OnCharacteristics`): вкладка без мастерской или «Инвентарь» в городе без магазина.
+        let chars = (tab == Some("Characteristic") && !workshop) || (tab == Some("Inventory") && in_town && self.shop_building.is_none());
+        let bar = in_town && match tab {
+            Some("Bar") => self.bar_building.is_some(),
+            Some("AdditionalBuilding") => self.other_bar.is_some(),
+            _ => false,
+        };
         self.bags_shown = field || shop || trade || chars;
+        let showroom = workshop && !trade && self.garage.as_ref().is_some_and(|g| g.showroom_open);
         if let Some(g) = self.garage.as_mut() {
             // Мастерская снова открывается с `GarageWnd` (`OnWorkshop`), а не с окна машин.
             if !workshop {
@@ -608,54 +617,89 @@ impl Inventory {
                 // Окно скинов уходит с мастерской (`SkinsWnd::OnAfterRemoveFromWndStation`): некупленный скин — прежний.
                 g.close_skins(ui);
             }
-            g.show(ui, self.panel, workshop && !trade);
-            g.show_trade(ui, self.panel, trade);
+            if !workshop || showroom {
+                g.close_list(ui);
+            }
         }
-        attach(ui, self.ground_wnd, field, self.panel);
-        // `OnInventory`, `OnShop`: панель модели предмета (`PANEL_VIDEO`); сделка в мастерской её убирает.
-        attach(ui, self.video.as_ref().map(|v| v.0), field || shop, self.panel);
-        // Экран под модель нарисован в окне «земли» и магазина — панель модели лежит поверх них.
-        if let Some(v) = self.video.as_ref().map(|v| v.0).filter(|&v| ui.wnds[v].parent == Some(self.panel)) {
-            ui.move_first(self.panel, v);
-        }
-        attach(ui, self.shop.as_ref().map(|s| s.wnd), shop, self.panel);
-        // Журнал заданий и журнал (`OnQuestLog`, `OnJournal`: панель `PANEL_PALM`).
-        attach(ui, self.questlog.as_ref().map(|q| q.wnd), tab == Some("Questlog"), self.panel);
-        attach(ui, self.journal.as_ref().map(|j| j.wnd), tab == Some("Journal"), self.panel);
-        // Карта (`OnMap`: `PANEL_PALM` — локальная или глобальная).
-        attach(ui, self.local_map.as_ref().map(|m| m.wnd), tab == Some("Map") && self.map_local, self.panel);
-        attach(ui, self.global_map.as_ref().map(|m| m.wnd), tab == Some("Map") && !self.map_local, self.panel);
-        // Бар и второе здание (`OnBar`, `OnAdditionalBuilding`): один и тот же `BarDlg` справа; пока
-        // идёт разговор, его нет (`ShowPanels` разговора оставляет только площадь).
-        let bar = self.town.is_some() && !self.talking && match tab {
-            Some("Bar") => self.bar_building.is_some(),
-            Some("AdditionalBuilding") => self.other_bar.is_some(),
-            _ => false,
+        let (me, town_dlg) = (self.panel, self.town_dlg);
+        let present = move |ui: &Ui, w: Option<usize>| w.is_some_and(|w| ui.wnds[w].parent == Some(me));
+        // Площадь — в каждом наборе города, если её ещё нет (`!IsPanelPresent(IW_DLG_TOWN)`).
+        let mut panels: Vec<(Slot, usize)> = Vec::new();
+        let town_first = move |panels: &mut Vec<(Slot, usize)>, ui: &Ui| {
+            if let Some(t) = town_dlg.filter(|_| in_town && !present(ui, town_dlg)) {
+                panels.push((Slot::Town, t));
+            }
         };
-        attach(ui, self.bar.as_ref().map(|b| b.wnd), bar, self.panel);
-        // `AdjustDecor`: полоса — над баром, под кнопками вкладок (`AdjustChildOrder`).
-        if let Some(d) = self.decor_bar {
-            let here = ui.wnds[d].parent == Some(self.panel);
-            if bar && !here {
-                let tabs = ui.wnds[self.panel].children.iter().take_while(|&&c| ui.wnds[c].name.starts_with("tabBtn_")).count();
-                ui.wnds[d].parent = Some(self.panel);
-                ui.wnds[self.panel].children.insert(tabs, d);
-            } else if !bar && here {
-                ui.detach(d);
+        let mut remain = vec![Slot::Town];
+        let talk = self.talk.as_ref().map(|t| t.dlg);
+        if self.talking {
+            // `OnTalkWithNpc`: разговор — один, поверх площади.
+            town_first(&mut panels, ui);
+            panels.extend(talk.map(|t| (Slot::Conversation, t)));
+        } else if trade {
+            panels.extend(self.ws_inv.map(|w| (Slot::TradeRight, w)));
+            panels.extend(self.inv_wnd.map(|w| (Slot::TradeLeft, w)));
+            panels.extend(self.garage.as_ref().and_then(|g| g.trade.as_ref()).map(|t| (Slot::TradeCommon, t.wnd)));
+            remain = vec![Slot::Town, Slot::Left, Slot::Right, Slot::Video];
+        } else if showroom {
+            // `OnBuyVehicle`: окно машин справа, характеристики слева остаются.
+            self.remove_panel_by_slot(ui, Slot::Right);
+            let (room, left) = self.garage.as_ref().map_or((None, None), |g| (g.showroom_wnd(), g.left));
+            panels.extend(room.map(|w| (Slot::Right, w)));
+            if !present(ui, left) {
+                panels.extend(left.map(|w| (Slot::Left, w)));
+            }
+            remain.push(Slot::Left);
+        } else if workshop {
+            // `OnWorkshop`: `GarageWnd` справа; окно машин уходит; характеристики слева — на месте, если стоят.
+            town_first(&mut panels, ui);
+            let (wnd, left, room) = self.garage.as_ref().map_or((None, None, None), |g| (Some(g.wnd), g.left, g.showroom_wnd()));
+            panels.extend(wnd.map(|w| (Slot::Right, w)));
+            if present(ui, room) {
+                self.remove_panel_by_slot(ui, Slot::Right);
+            }
+            if let Some(l) = left {
+                if !present(ui, left) || ui.is_animating(l) {
+                    panels.push((Slot::Left, l));
+                } else {
+                    remain.push(Slot::Left);
+                }
+            }
+        } else if bar {
+            // `OnBar`, `OnAdditionalBuilding`: окно бара справа.
+            self.remove_panel_by_slot(ui, Slot::Right);
+            town_first(&mut panels, ui);
+            panels.extend(self.bar.as_ref().map(|b| (Slot::Right, b.wnd)));
+        } else {
+            if tab.is_some() {
+                town_first(&mut panels, ui);
+            }
+            let palm = match tab {
+                Some("Questlog") => self.questlog.as_ref().map(|q| q.wnd),
+                Some("Journal") => self.journal.as_ref().map(|j| j.wnd),
+                Some("Map") if self.map_local => self.local_map.as_ref().map(|m| m.wnd),
+                Some("Map") => self.global_map.as_ref().map(|m| m.wnd),
+                _ => None,
+            };
+            if let Some(w) = palm {
+                panels.push((Slot::Palm, w));
+            } else if field {
+                panels.extend(self.ground_wnd.map(|w| (Slot::Right, w)));
+                panels.extend(self.inv_wnd.map(|w| (Slot::Left, w)));
+                panels.extend(self.video.as_ref().map(|v| (Slot::Video, v.0)));
+            } else if shop {
+                panels.extend(self.shop.as_ref().map(|s| (Slot::Right, s.wnd)));
+                panels.extend(self.inv_wnd.map(|w| (Slot::Left, w)));
+                panels.extend(self.video.as_ref().map(|v| (Slot::Video, v.0)));
+            } else if chars {
+                panels.extend(self.inv_wnd.map(|w| (Slot::Left, w)));
+                panels.extend(self.chars.as_ref().map(|c| (Slot::Right, c.wnd)));
+            } else if tab.is_none() && in_town {
+                // `OnTown`: только площадь.
+                panels.extend(self.town_dlg.map(|t| (Slot::Town, t)));
             }
         }
-        // Разговор — поверх всего (`AdjustChildOrder`).
-        if let Some(t) = self.talk.as_ref().map(|t| t.dlg) {
-            let here = ui.wnds[t].parent == Some(self.panel);
-            if self.talking && !here {
-                ui.wnds[t].parent = Some(self.panel);
-                ui.wnds[self.panel].children.insert(0, t);
-            } else if !self.talking && here {
-                ui.detach(t);
-            }
-        }
-        attach(ui, self.town_dlg, self.town.is_some(), self.panel);
-        self.adjust_order(ui);
+        self.show_panels(ui, panels, &remain);
         self.cur_tab = tab;
         // `OnShop`, `OnWorkshop` — шум здания; другая вкладка (`SetCurTab`) и закрытая панель (`OnHidePanel`) — тишина.
         let ambient = if shop && self.open { Some(false) } else if workshop && self.open { Some(true) } else { None };
@@ -665,20 +709,170 @@ impl Inventory {
         }
     }
 
-    /// `AdjustChildOrder` (и после отложенного показа окна — `OnEndWndAnimation`): панель модели предмета — поверх
-    /// окон, площадь города — под окнами зданий, последней в детях. Окно, показанное позже (ждавшее, пока уедет
-    /// прежнее), встаёт в конец детей — без этого оно оказывалось под площадью и не было видно.
+    /// Все окна, которые бывают панелями (`ChildPanel`).
+    fn panel_windows(&self) -> Vec<usize> {
+        let g = self.garage.as_ref();
+        [
+            self.town_dlg,
+            self.ground_wnd,
+            self.inv_wnd,
+            self.video.as_ref().map(|v| v.0),
+            self.shop.as_ref().map(|s| s.wnd),
+            g.map(|g| g.wnd),
+            g.and_then(|g| g.left),
+            g.and_then(|g| g.showroom_wnd()),
+            g.and_then(|g| g.trade.as_ref()).map(|t| t.wnd),
+            self.ws_inv,
+            self.chars.as_ref().map(|c| c.wnd),
+            self.questlog.as_ref().map(|q| q.wnd),
+            self.journal.as_ref().map(|j| j.wnd),
+            self.local_map.as_ref().map(|m| m.wnd),
+            self.global_map.as_ref().map(|m| m.wnd),
+            self.bar.as_ref().map(|b| b.wnd),
+            self.talk.as_ref().map(|t| t.dlg),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// `MotherPanel::ShowPanels`: «ладонь», сменяющая «ладонь», — обе без анимации (`AdjustAnimationOnShowPanels`);
+    /// прежние панели, кроме оставленных, уходят (`ClearPanels`); если хоть одной новой ещё нельзя встать (место занято
+    /// уезжающей или мешающей панелью, `CanChildPanelBeLaunchedNow`), весь набор ждёт (`m_suspendedShow`) и
+    /// показывается, когда уезжающие отцепятся (`OnEndWndAnimation`).
+    fn show_panels(&mut self, ui: &mut Ui, panels: Vec<(Slot, usize)>, remain: &[Slot]) {
+        if std::env::var_os("EXM_DEBUG_PANELS").is_some() {
+            let name = |w: usize| ui.wnds[w].name.clone();
+            println!("панели: показать {:?}, оставить {remain:?}; на местах {:?}", panels.iter().map(|&(s, w)| (s, name(w))).collect::<Vec<_>>(), self.panels.iter().map(|(s, &w)| (*s, name(w))).collect::<Vec<_>>());
+        }
+        if let Some(&(_, new)) = panels.iter().find(|(s, _)| *s == Slot::Palm) {
+            if let Some(&old) = self.panels.get(&Slot::Palm) {
+                ui.set_immediate(new, true, true);
+                ui.set_immediate(old, false, true);
+            }
+        }
+        for (slot, w) in self.panels.clone() {
+            if !remain.contains(&slot) {
+                self.remove_panel(ui, w);
+            }
+        }
+        if panels.iter().any(|&(s, _)| !self.can_launch(s)) {
+            self.suspended_show = Some((panels, remain.to_vec()));
+            return;
+        }
+        self.suspended_show = None;
+        for (slot, w) in panels {
+            self.add_panel(ui, slot, w);
+        }
+        self.adjust_decor(ui);
+        self.adjust_order(ui);
+    }
+
+    /// `CanChildPanelBeLaunchedNow`: место свободно; боковые и панели сделки — пока нет «ладони» и разговора;
+    /// «ладонь» и разговор — пока нет боковых и панелей сделки.
+    fn can_launch(&self, slot: Slot) -> bool {
+        let shown = |s: Slot| self.panels.contains_key(&s);
+        if shown(slot) {
+            return false;
+        }
+        match slot {
+            Slot::Left | Slot::Right | Slot::Video | Slot::TradeRight | Slot::TradeLeft | Slot::TradeCommon => !shown(Slot::Palm) && !shown(Slot::Conversation),
+            Slot::Palm | Slot::Conversation => ![Slot::Left, Slot::Right, Slot::Video, Slot::TradeRight, Slot::TradeLeft, Slot::TradeCommon].into_iter().any(shown),
+            Slot::Town => true,
+        }
+    }
+
+    /// `AddChildPanel`: панель уже на этом месте — остаётся; иначе прежняя с места уходит, новая встаёт поверх
+    /// остальных (`MoveChildToFirstPosition`) и въезжает.
+    fn add_panel(&mut self, ui: &mut Ui, slot: Slot, w: usize) {
+        if self.panels.get(&slot) == Some(&w) {
+            return;
+        }
+        self.remove_panel_by_slot(ui, slot);
+        self.panels.insert(slot, w);
+        ui.show_animated(self.panel, w, true);
+    }
+
+    /// `MotherPanel::RemoveChild`: панель уезжает; отцепившаяся сразу уходит с места (у уезжающей — когда доедет).
+    fn remove_panel(&mut self, ui: &mut Ui, w: usize) {
+        if ui.hide_animated(w) {
+            self.panel_removed(ui, w);
+        }
+    }
+
+    fn remove_panel_by_slot(&mut self, ui: &mut Ui, slot: Slot) {
+        if let Some(&w) = self.panels.get(&slot) {
+            self.remove_panel(ui, w);
+        }
+    }
+
+    /// Панель отцепилась: место свободно, «сразу» снято (`AdjustAnimationOnHidePanel`), полоса бара — по месту.
+    fn panel_removed(&mut self, ui: &mut Ui, w: usize) {
+        self.panels.retain(|_, &mut x| x != w);
+        ui.set_immediate(w, true, false);
+        ui.set_immediate(w, false, false);
+        self.adjust_decor(ui);
+    }
+
+    /// Ход анимаций отцепил окна: панели уходят с мест (`RemoveChildForce`), снятая целиком панель снаряжения уходит со
+    /// всеми панелями (`OnAfterRemoveFromWndStation` → `ClearPanels`), отложенный показ — снова (`OnEndWndAnimation`).
+    pub fn on_removed(&mut self, ui: &mut Ui, removed: &[usize]) {
+        for &w in removed {
+            if w == self.panel {
+                self.clear_panels(ui);
+            } else if self.panels.values().any(|&x| x == w) {
+                self.panel_removed(ui, w);
+            }
+        }
+        if !removed.is_empty() && self.open {
+            if let Some((panels, remain)) = self.suspended_show.take() {
+                self.show_panels(ui, panels, &remain);
+            }
+        }
+    }
+
+    /// Панель снаряжения снята: все панели отцепляются сразу, отложенного показа нет.
+    fn clear_panels(&mut self, ui: &mut Ui) {
+        for (_, w) in std::mem::take(&mut self.panels) {
+            ui.detach(w);
+            ui.set_immediate(w, true, false);
+            ui.set_immediate(w, false, false);
+        }
+        self.suspended_show = None;
+        self.adjust_decor(ui);
+    }
+
+    /// `AdjustDecor`: полоса над баром — пока бар на месте.
+    fn adjust_decor(&self, ui: &mut Ui) {
+        let Some(d) = self.decor_bar else { return };
+        let bar = self.bar.as_ref().is_some_and(|b| ui.wnds[b.wnd].parent == Some(self.panel));
+        let here = ui.wnds[d].parent == Some(self.panel);
+        if bar && !here {
+            ui.wnds[d].parent = Some(self.panel);
+            ui.wnds[self.panel].children.insert(0, d);
+        } else if !bar && here {
+            ui.detach(d);
+        }
+    }
+
+    /// `AdjustChildOrder`: поверх панелей — рамка (верхняя полоса, деньги, крестик, украшения), выше — кнопки вкладок,
+    /// выше всех — разговор.
     pub fn adjust_order(&self, ui: &mut Ui) {
-        if let Some(v) = self.video.as_ref().map(|v| v.0).filter(|&v| ui.wnds[v].parent == Some(self.panel)) {
-            ui.move_first(self.panel, v);
+        let panel = self.panel;
+        let money = self.money.and_then(|m| std::iter::successors(Some(m), |&w| ui.wnds[w].parent).find(|&w| ui.wnds[w].parent == Some(panel)));
+        let frame = [ui.find(panel, "wndTopPanel"), money, self.exit, ui.find(panel, "wndDecor"), self.decor_bar];
+        for w in frame.into_iter().flatten() {
+            if ui.wnds[w].parent == Some(panel) {
+                ui.move_first(panel, w);
+            }
         }
-        if let Some(t) = self.talk.as_ref().map(|t| t.dlg).filter(|&t| ui.wnds[t].parent == Some(self.panel)) {
-            ui.move_first(self.panel, t);
+        for t in &self.tabs {
+            if ui.wnds[t.wnd].parent == Some(panel) {
+                ui.move_first(panel, t.wnd);
+            }
         }
-        if let Some(t) = self.town_dlg.filter(|&t| ui.wnds[t].parent == Some(self.panel)) {
-            let c = &mut ui.wnds[self.panel].children;
-            c.retain(|&x| x != t);
-            c.push(t);
+        if let Some(t) = self.talk.as_ref().map(|t| t.dlg).filter(|&t| ui.wnds[t].parent == Some(panel)) {
+            ui.move_first(panel, t);
         }
     }
 
@@ -1003,7 +1197,9 @@ impl Inventory {
 
     /// Выезд из города (`LeaveTown` → `Hide`): панель закрывается, вкладки — снова для пути.
     fn leave(&mut self, ui: &mut Ui) {
-        ui.hide_animated(self.panel);
+        if ui.hide_animated(self.panel) {
+            self.clear_panels(ui);
+        }
         self.open = false;
         self.last_tab = self.cur_tab;
         self.stop_ambient();
@@ -1665,10 +1861,14 @@ impl Inventory {
                     return false;
                 }
             }
-            if self.held.is_none() && self.garage.as_mut().is_some_and(|g| g.press(ui, x, y)) {
+            // Мастерская и характеристики под панелями сделки нажатий не получают: мышь — верхнему окну
+            // (`GetWndForMousePoint`).
+            let garage_top = self.garage.as_ref().is_some_and(|g| on_top(ui, x, y, &[Some(g.wnd), g.left, g.showroom_wnd(), g.trade.as_ref().map(|t| t.wnd)]));
+            if self.held.is_none() && garage_top && self.garage.as_mut().is_some_and(|g| g.press(ui, x, y)) {
                 return false;
             }
-            if self.held.is_none() && self.chars.as_mut().is_some_and(|c| c.shown(ui) && c.press(ui, x, y)) {
+            let chars_top = self.chars.as_ref().is_some_and(|c| on_top(ui, x, y, &[Some(c.wnd)]));
+            if self.held.is_none() && chars_top && self.chars.as_mut().is_some_and(|c| c.shown(ui) && c.press(ui, x, y)) {
                 return false;
             }
             self.pressed = self.button_at(ui, x, y);
@@ -1754,6 +1954,10 @@ impl Inventory {
                 (Some(g), Some(script), Some(b), Some(v)) => g.release(ui, game, &script.shared.borrow().world, b, v, x, y),
                 _ => None,
             };
+            // Окно машин открылось или закрылось (`OnBuyVehicle`, `OnWorkshop`): окна — по местам.
+            if self.garage.as_mut().is_some_and(|g| std::mem::take(&mut g.layout_changed)) {
+                self.set_view(ui, Some("Characteristic"));
+            }
             if let Some(a) = action {
                 self.garage_action(ui, drive, game, a);
                 return false;
@@ -2179,6 +2383,9 @@ impl Inventory {
             b.paint(ui, id, original, clipped, self.mouse, out);
         }
         if let Some((owner, g)) = self.all_grids().find(|(_, g)| g.wnd == id) {
+            if std::env::var_os("EXM_DEBUG_PANELS").is_some() {
+                eprintln!("сетка {} владельца {owner}: окно {} под {:?}", g.wnd, ui.wnds[id].name, ui.wnds[id].parent.map(|p| ui.wnds[p].name.clone()));
+            }
             self.paint_grid(ui, owner, g, original, clipped, out);
         }
         if let Some(q) = self.questlog.as_ref() {
