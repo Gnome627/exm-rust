@@ -3625,7 +3625,8 @@ impl Drive {
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
                 // Машины сцены (`ComplexPhysicObjPrototypeInfo::CreateObject` → `SetRandomSkin`, потом свойства
-                // узла — `Skin`, если он есть); посещённый мир не создаётся заново.
+                // узла — `Skin`, если он есть, и `SkinNumber` сейва, `PhysicObj::LoadRuntimeValues`); посещённый мир
+                // не создаётся заново.
                 if !again {
                     let sh = &mut *sh;
                     // Баррикады новой карты (`Barricade::LoadFromXML` в `SAVE_LEVEL`; из сейва — `SAVE_FULL`, без
@@ -3643,7 +3644,7 @@ impl Drive {
                         let had = sh.world.get(id).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))).map(|e| e.skin);
                         let Some(had) = had else { continue };
                         random_skin(game, &mut sh.world, &mut sh.rand, id, &[]);
-                        if sh.world.src.get(&id).is_some_and(|n| n.attr("Skin").is_some()) {
+                        if sh.world.src.get(&id).is_some_and(|n| n.attr("Skin").is_some() || n.attr("SkinNumber").is_some()) {
                             if let Some(e) = sh.world.get_mut(id) {
                                 e.skin = had;
                             }

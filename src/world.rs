@@ -476,7 +476,8 @@ impl World {
                 moving: false,
                 holder: None,
                 slot: None,
-                skin: obj.attr("Skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+                // Свойство `Skin` узла, поверх — `SkinNumber` сейва (`PhysicObj::LoadRuntimeValues`).
+                skin: obj.attr("SkinNumber").or_else(|| obj.attr("Skin")).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             });
             if let Some(exit) = obj.attr("ExitLocation").map(str::trim).filter(|x| !x.is_empty()) {
                 self.exit_locations.insert(id, exit.to_string());
