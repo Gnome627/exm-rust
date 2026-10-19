@@ -1541,6 +1541,9 @@ impl Renderer {
             }
         }
         // `PROP_SRV_NODE_ACTION` (8708): эффекты точек действия, потом анимация (8709).
+        if let Some(e) = self.dynamic_effects.get_mut(handle) {
+            e.actions = vec![action];
+        }
         let new = self.effects_lib.action_effects(&model, action);
         self.adjust_effects(game, handle, new);
         let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
@@ -1552,6 +1555,9 @@ impl Renderer {
     /// (`STAND1`, `MOVE1`, `MOVE2`: выхлоп) вместе с фарами (`RESERVED1` — выключены, `RESERVED2` — включены).
     pub fn set_dynamic_effect_actions(&mut self, game: &Game, handle: usize, actions: &[usize]) {
         let model = self.dynamic_keys.get(handle).map(|k| k.0 .0.clone()).unwrap_or_default();
+        if let Some(e) = self.dynamic_effects.get_mut(handle) {
+            e.actions = actions.to_vec();
+        }
         let mut new: Vec<crate::effects::LpEffect> = actions.iter().flat_map(|&a| self.effects_lib.action_effects(&model, a)).collect();
         new.sort_by(|a, b| (&a.lp, &a.effect).cmp(&(&b.lp, &b.effect)));
         self.adjust_effects(game, handle, new);
@@ -1573,8 +1579,12 @@ impl Renderer {
     }
 
     /// `ModelEffectList::adjustModelEffects` подвижной: эффекты рождаются на точках модели (`GetBoneMatrix(lp)`).
-    fn adjust_effects(&mut self, game: &Game, handle: usize, new: Vec<crate::effects::LpEffect>) {
+    fn adjust_effects(&mut self, game: &Game, handle: usize, mut new: Vec<crate::effects::LpEffect>) {
         let Some(effects) = self.dynamic_effects.get_mut(handle) else { return };
+        // Эффекты подавленных точек не рождаются (`adjustModelEffects` с `suppressedLPs`).
+        if let Some(s) = effects.suppressed.as_ref() {
+            new.retain(|e| !s.contains(&e.lp.to_ascii_uppercase()));
+        }
         if new.is_empty() && effects.current.is_empty() {
             return;
         }
@@ -1735,6 +1745,10 @@ impl Renderer {
             a.upload(&self.queue, &d.meshes);
         }
         self.dynamic_keys[handle].0 = new;
+        // `DefineSuppressedLPs` после смены конфигурации части.
+        if self.dynamic_effects.get(handle).is_some_and(|e| e.suppressed.is_some()) {
+            self.define_suppressed_lps(game, handle);
+        }
     }
 
     /// Скин подвижной сейчас.
@@ -1775,6 +1789,10 @@ impl Renderer {
         // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
         // не уходит (её не отпускают).
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
+        // Списки подвижных идут вровень по номеру: без этих записей номера всех следующих подвижных в матрицах и
+        // эффектах съезжали на единицу, а освобождение последней выходило за край.
+        self.dynamic_world.push(Mat4::IDENTITY);
+        self.dynamic_effects.push(Default::default());
         let handle = self.dynamic.len() - 1;
         self.placement_dynamic.insert(placement, handle);
         self.set_dynamic_action(game, handle, action, true);
@@ -1832,6 +1850,40 @@ impl Renderer {
     }
 
     /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
+    /// `VehiclePart::DefineSuppressedLPs`: точка `LP_…` части подавлена, если хоть один меш на кости-родителе точки не
+    /// входит в текущую конфигурацию (точки скрытых вариантов групп — у разбитых и у целых); прожектор (`LP_PROJECTOR`) —
+    /// когда не осталось ни одной фары (`LP_LIGHT…`). Эффекты пересобираются по тем же действиям (8715).
+    pub fn define_suppressed_lps(&mut self, game: &Game, handle: usize) {
+        let Some((key, _)) = self.dynamic_keys.get(handle).cloned() else { return };
+        let Some(gam) = self.dynamic_cache.get(&key).map(|c| c.3.clone()) else { return };
+        let visible = gam.visible_cfg(key.2);
+        let mut suppressed = std::collections::HashSet::new();
+        for b in &gam.bones {
+            let name = b.name.to_ascii_uppercase();
+            if !name.starts_with("LP_") {
+                continue;
+            }
+            let hidden = gam.meshes.iter().enumerate().any(|(j, m)| m.node == b.parent && !visible.get(j).copied().unwrap_or(false));
+            if hidden {
+                suppressed.insert(name);
+            }
+        }
+        let light_left = gam.bones.iter().any(|b| {
+            let n = b.name.to_ascii_uppercase();
+            n.contains("LP_LIGHT") && !suppressed.contains(&n)
+        });
+        if !light_left {
+            suppressed.insert("LP_PROJECTOR".to_string());
+        }
+        let Some(e) = self.dynamic_effects.get_mut(handle) else { return };
+        e.suppressed = Some(suppressed);
+        let actions = e.actions.clone();
+        let model = key.0.clone();
+        let mut new: Vec<crate::effects::LpEffect> = actions.iter().flat_map(|&a| self.effects_lib.action_effects(&model, a)).collect();
+        new.sort_by(|a, b| (&a.lp, &a.effect).cmp(&(&b.lp, &b.effect)));
+        self.adjust_effects(game, handle, new);
+    }
+
     pub fn release_dynamic(&mut self, handle: usize) {
         let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
         for (_, k) in &self.dynamic_effects[handle].current {

@@ -170,6 +170,11 @@ fn collect_sounds(n: &xml::Element, out: &mut Vec<SoundNode>) {
 #[derive(Clone, Debug, Default)]
 pub struct ModelEffects {
     pub current: Vec<(LpEffect, u64)>,
+    /// Подавленные точки части (`VehiclePart::DefineSuppressedLPs`, свойство 8714): эффекты на них не рождаются;
+    /// `None` — не часть машины, подавления нет.
+    pub suppressed: Option<std::collections::HashSet<String>>,
+    /// Действия эффектов, по которым собраны эффекты (для пересборки — 8715).
+    pub actions: Vec<usize>,
 }
 
 impl ModelEffects {
@@ -203,6 +208,8 @@ impl ModelEffects {
         for (_, key) in self.current.drain(..) {
             events.push(Event::Stop { key, immediate: true });
         }
+        self.suppressed = None;
+        self.actions.clear();
     }
 }
 

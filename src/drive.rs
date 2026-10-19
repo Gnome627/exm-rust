@@ -590,7 +590,12 @@ impl Unit {
             p.effects = Some(vec![crate::anim::STAND1, crate::anim::RESERVED1]);
             p.anim = Some(crate::anim::STAND1);
         }
-        let wheels = spec.wheels.iter().map(|w| piece(&w.model, renderer.add_dynamic(game, &w.model), w.mount, Vec3::new(w.radius * 0.4, w.radius, w.radius))).collect();
+        let wheels: Vec<Piece> = spec.wheels.iter().map(|w| piece(&w.model, renderer.add_dynamic(game, &w.model), w.mount, Vec3::new(w.radius * 0.4, w.radius, w.radius))).collect();
+        // Части машины (`VehiclePart::DefineSuppressedLPs` при создании узла): точки скрытых вариантов групп мешей эффектов
+        // не дают; при смене конфигурации рендер пересчитывает их сам.
+        for h in parts.iter().chain(&wheels).filter_map(|p| p.handle) {
+            renderer.define_suppressed_lps(game, h);
+        }
         Unit {
             effect_actions: [crate::anim::STAND1, crate::anim::RESERVED1],
             car,
