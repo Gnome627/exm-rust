@@ -212,12 +212,24 @@ pub struct Car {
     pub pilot: Option<Input>,
     /// Крейсерская скорость ИИ, м/с: выше неё мотор не тянет (`m_cruisingSpeed`).
     pub cruise: f32,
+    /// Момент, навязанный скриптом (`Vehicle::SetForcedMaxTorque`), — вместо момента кабины.
+    pub forced_torque: Option<f32>,
 }
 
 impl Car {
     /// Полный бак (`MaxFuel` кабины).
     pub fn max_fuel(&self) -> f32 {
         self.engine.max_fuel
+    }
+
+    /// Предел скорости по колёсам, м/с (`Vehicle::GetMaxSpeed` машины игрока).
+    pub fn set_top_speed(&mut self, speed: f32) {
+        self.top_speed = speed.max(0.0);
+    }
+
+    /// Момент кабины (`Cabin::SetMaxTorque`).
+    pub fn set_max_torque(&mut self, torque: f32) {
+        self.engine.max_torque = torque;
     }
 
     /// Наибольший бак (`maxfuel` модификатором): бак не больше него.
@@ -644,6 +656,14 @@ impl Physics {
         }
     }
 
+    /// Вернуть спрятанную машину в мир (`PhysicObj::SetVisible` → `EnablePhysics`).
+    pub fn enable_car(&mut self, car: &Car) {
+        if let Some(b) = self.bodies.get_mut(car.body) {
+            b.set_enabled(true);
+            b.wake_up(true);
+        }
+    }
+
     /// Убрать машину из мира насовсем: тело с коллайдерами корпуса (машину пересобирают).
     pub fn remove_car(&mut self, car: &Car) {
         self.remove_body(car.body);
@@ -831,6 +851,7 @@ impl Physics {
             towed_by: None,
             pilot: None,
             cruise: spec.max_speed / 3.6,
+            forced_torque: None,
         }
     }
 
@@ -1042,7 +1063,7 @@ impl Physics {
         let real_throttle = throttle - rough_sign(car.rpm) * brake * 10.0;
 
         // `_KeepGearBox`: момент по педали, отсечка на предельной скорости, автомат по оборотам.
-        let mut torque = e.max_torque * real_throttle.abs();
+        let mut torque = car.forced_torque.unwrap_or(e.max_torque) * real_throttle.abs();
         let top = if piloted {
             car.cruise
         } else if player && car.fuel <= 0.0 && e.max_fuel > 0.0 {

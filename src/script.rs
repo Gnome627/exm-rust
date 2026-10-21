@@ -127,6 +127,10 @@ pub struct Shared {
     pub music: Vec<Option<String>>,
     /// `PauseRadio` / `ResumeRadio`: радио молчит.
     pub radio_paused: bool,
+    /// `ShowDeathMenu`: меню гибели (`UM_SHOWGAMEMENU` с `DEATH_LEVEL_NAME`), окна сообщений — закрыть отменой.
+    pub death_menu: bool,
+    /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
+    pub time_scale: f32,
     /// `PlayVideo(файл)`: ролик окну.
     pub video: Option<String>,
     /// Эффекты от скриптов (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): заготовка, место, время жизни, с.
@@ -1362,6 +1366,42 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
                     })
                 }
+                // Скорость и момент (`Vehicle::SetCruisingSpeed` — не больше `GetMaxSpeed`, `LimitMaxSpeed`, `SetMaxSpeed`
+                // и `SetMaxTorque` — кабине, `SetForcedMaxTorque`) и их `Get…`: числа — в `World::speeds`, их накладывает бой.
+                "SetCruisingSpeed" | "LimitMaxSpeed" | "SetMaxSpeed" | "SetMaxTorque" | "SetForcedMaxTorque" if class == "Vehicle" => {
+                    let key = key.to_string();
+                    f!(move |lua, (_, v): (Value, f32)| {
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let max = sh.world.speed_now.get(&id).map_or(f32::MAX, |n| n.0);
+                        let sp = sh.world.speeds.entry(id).or_default();
+                        match key.as_str() {
+                            "SetCruisingSpeed" => sp.cruising = Some(v.max(0.0).min(max)),
+                            "LimitMaxSpeed" => sp.limit = Some(v),
+                            "SetMaxSpeed" => sp.cabin_speed = Some(v),
+                            "SetMaxTorque" => sp.cabin_torque = Some(v),
+                            _ => sp.forced_torque = Some(v),
+                        }
+                        Ok(())
+                    })
+                }
+                "UnlimitMaxSpeed" | "ResetForcedMaxTorque" if class == "Vehicle" => {
+                    let limit = key == "UnlimitMaxSpeed";
+                    f!(move |lua, _: Value| {
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let sp = sh.world.speeds.entry(id).or_default();
+                        if limit { sp.limit = None } else { sp.forced_torque = None }
+                        Ok(())
+                    })
+                }
+                "GetMaxSpeed" | "GetCruisingSpeed" | "GetMaxTorque" if class == "Vehicle" => {
+                    let k = match key { "GetMaxSpeed" => 0, "GetCruisingSpeed" => 1, _ => 2 };
+                    f!(move |lua, _: Value| {
+                        let n = shared(lua).borrow().world.speed_now.get(&id).copied().unwrap_or_default();
+                        Ok([n.0, n.1, n.2][k])
+                    })
+                }
                 // Прицеп (`Vehicle::AttachTrailer`): объект `<имя>_Trailer` по прототипу, ребёнок машины; встаёт в мир
                 // боем и цепляется в точке сцепки. Второй прицеп не цепляется.
                 "AttachTrailer" if class == "Vehicle" => f!(move |lua, (_, proto): (Value, mlua::String)| {
@@ -2122,6 +2162,8 @@ impl Script {
             weather: Vec::new(),
             music: Vec::new(),
             radio_paused: false,
+            death_menu: false,
+            time_scale: 1.0,
             video: None,
             effects: Vec::new(),
             radar: RadarSettings::default(),
@@ -2658,6 +2700,56 @@ impl Script {
             shared(lua).borrow_mut().music.push(None);
             Ok(())
         })?)?;
+        g.set("ShowDeathMenu", lua.create_function(|lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().death_menu = true;
+            Ok(())
+        })?)?;
+        // `ShowHostileVehicles(показать)`: банды зон и команды машин, враждебных игроку, замирают и прячутся
+        // (`Team::SetTeamFrozen` → `Vehicle::ShowVehicle`) или возвращаются.
+        g.set("ShowHostileVehicles", lua.create_function(|lua, show: Value| {
+            if !matches!(show, Value::Boolean(_) | Value::Integer(_) | Value::Number(_)) {
+                return Ok(());
+            }
+            let frozen = !truthy(&show);
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let w = &mut sh.world;
+            let player = w.player.and_then(|p| w.get(p)).map_or(-1, |p| p.belong);
+            let mut teams = Vec::new();
+            for e in w.entities.iter().filter(|e| e.alive) {
+                if e.class == "InfectionTeam" {
+                    teams.push(e.id);
+                } else if matches!(e.kind, Kind::Vehicle(_)) && w.relations.borrow().tolerance(e.belong, player) <= crate::game::ENEMY {
+                    if let Some(t) = e.parent.filter(|&p| w.get(p).is_some_and(|t| is_team(&t.class))) {
+                        teams.push(t);
+                    }
+                }
+            }
+            for t in teams {
+                if frozen { w.frozen_teams.insert(t) } else { w.frozen_teams.remove(&t) };
+            }
+            Ok(())
+        })?)?;
+        g.set("SetGameSpeed", lua.create_function(|lua, speed: f32| {
+            shared(lua).borrow_mut().time_scale = speed;
+            Ok(())
+        })?)?;
+        // `SetCameraPos(место, рыск, тангаж, крен)`: оригинал только проверяет аргументы.
+        g.set("SetCameraPos", lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
+        // `Assert(выражение)`: ложь или число не больше 0.0001 — `SYS_ERROR("exprValue")`.
+        g.set("Assert", lua.create_function(|lua, v: Value| {
+            let failed = match &v {
+                Value::Nil => true,
+                Value::Boolean(b) => !b,
+                Value::Integer(i) => (*i as f64) <= 0.000_1,
+                Value::Number(n) => *n <= 0.000_1,
+                _ => false,
+            };
+            if failed {
+                shared(lua).borrow_mut().report.error("Assert", &mlua::Error::runtime("exprValue"));
+            }
+            Ok(())
+        })?)?;
         Ok(())
     }
 
@@ -3038,7 +3130,7 @@ impl Script {
             // Строй идёт по пути каждый шаг (`Formation::Update`).
             let teams: Vec<i32> = sh.teams.keys().copied().collect();
             for id in teams {
-                let vehicles: Vec<(Vec3, f32)> = sh.team_vehicles(id).iter().filter_map(|&v| sh.world.get(v)).map(|e| (e.pos, TEAM_SPEED)).collect();
+                let vehicles: Vec<(Vec3, f32)> = sh.team_vehicles(id).iter().filter_map(|&v| sh.world.get(v)).map(|e| (e.pos, sh.world.speed_now.get(&e.id).map_or(TEAM_SPEED, |s| s.1))).collect();
                 if let Some(team) = sh.teams.get_mut(&id) {
                     team.formation.update(dt, &vehicles);
                 }

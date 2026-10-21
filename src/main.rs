@@ -626,6 +626,13 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         let root = game.root.clone();
                         slot_save(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, Some(&name));
                     }
+                    // Меню гибели по просьбе скрипта (`ShowDeathMenu`): окна сообщений закрываются отменой.
+                    if drive.take_death_menu() {
+                        hud.cancel_modal();
+                        if !menu.open() {
+                            menu.open_game_menu(game, "DeathMenu");
+                        }
+                    }
                     // Гибель игрока — меню гибели (`ShowDeathMenu`), когда катсцена кончилась.
                     if drive.game_over && !death_shown && !drive.cinematic_mode() && !menu.open() {
                         menu.open_game_menu(game, "DeathMenu");
@@ -1116,6 +1123,17 @@ impl App {
             }
         }
         let Some(menu) = self.menu.as_mut() else { return };
+        // Меню гибели по просьбе скрипта (`ShowDeathMenu`): окна сообщений закрываются отменой.
+        if let Some(st) = self.state.as_mut() {
+            if st.drive.as_ref().is_some_and(|d| d.take_death_menu()) {
+                if let Some(h) = st.hud.as_mut() {
+                    h.cancel_modal();
+                }
+                if menu.in_game && !menu.open() {
+                    menu.open_game_menu(&self.game, "DeathMenu");
+                }
+            }
+        }
         // Гибель игрока — меню гибели, когда катсцена кончилась (`OnGameModeChanged`).
         let dead = self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.game_over && !d.cinematic_mode());
         if dead && !self.death_shown && menu.in_game && !menu.open() {
@@ -1430,7 +1448,9 @@ impl App {
             // Не больше `MAX_STEPS_PER_FRAME` шагов за кадр: отставшее время отбрасывается, иначе
             // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
             // сам становится долгим, и игра застревает на низкой частоте кадров.
-            state.pending = (state.pending + dt).min(physics::STEP * MAX_STEPS_PER_FRAME);
+            // Время игры идёт в масштабе `SetGameSpeed` (`Timer::SetTimeScale`).
+            let scaled = dt * drive.time_scale();
+            state.pending = (state.pending + scaled).min(physics::STEP * MAX_STEPS_PER_FRAME);
             // Огонь — любой импульс огня по раскладке, клавишами или кнопками мыши (`KEY_LBUTTON` у
             // `IM_CAR_FIRE_0`); группа стреляет своим импульсом или `IM_CAR_FIRE_ALL` (`WeaponGroup::CanFire`).
             let all = self.imp.state("IM_CAR_FIRE_ALL");

@@ -395,6 +395,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         let guards = t.guards.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ");
         n.child_or_add("Runtime").set("GuardTeamId", t.guard_team.unwrap_or(-1)).set("GuardVehicles", guards).set("CurAttackerId", t.attacker.unwrap_or(-1));
     }
+    // Замершая команда (`Team::SaveRuntimeValues`: `Frozen`).
+    if w.frozen_teams.contains(&id) {
+        n.child_or_add("Runtime").set("Frozen", 1);
+    }
     // Команда: путь (`Team::SaveRuntimeValues` — `Path`) и строй (`Formation`).
     if let Some(t) = s.teams.get(&id) {
         n.children.retain(|c| c.name != "Path" && c.name != "Formation");
@@ -494,6 +498,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             for (slot, proto) in &u.parts {
                 let pn = ps.add(Element::new(slot));
                 pn.set("present", 1).set("Belong", e.belong).set("Prototype", proto);
+                if slot.eq_ignore_ascii_case("CABIN") {
+                    cabin_speeds(w, id, pn);
+                }
                 let rt = pn.add(Element::new("Runtime"));
                 if slot.eq_ignore_ascii_case("CHASSIS") {
                     rt.set("Health", format!("{health:.3}"));
@@ -506,6 +513,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             let mut pn = object_node(w, p, s);
             pn.name = part.slot.clone().unwrap_or_default();
             pn.attrs.insert(0, ("present".into(), "1".into()));
+            if pn.name.eq_ignore_ascii_case("CABIN") {
+                cabin_speeds(w, id, &mut pn);
+            }
             // Ход части: здоровье и бак шасси, патроны орудия, анимация.
             let rt = pn.child_or_add("Runtime");
             write_anim(s, id, part.slot.as_deref().unwrap_or(""), rt);
@@ -527,8 +537,24 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         let items = repo_items(w, r, s);
         n.add(Element::new("Repository")).children = items;
     }
+    // Крейсерская скорость (`Vehicle::SaveRuntimeValues`: `CruisingSpeed`).
+    if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_))) {
+        n.child_or_add("Runtime").set("CruisingSpeed", format!("{cruising:.3}"));
+    }
     n.child_or_add("Runtime");
     n
+}
+
+/// Скорость и момент, заданные кабине скриптом (свойства `MaxSpeed`, `MaxTorque` кабины).
+fn cabin_speeds(w: &World, vehicle: i32, node: &mut Element) {
+    if let Some(sp) = w.speeds.get(&vehicle) {
+        if let Some(v) = sp.cabin_speed {
+            node.set("MaxSpeed", format!("{v:.3}"));
+        }
+        if let Some(v) = sp.cabin_torque {
+            node.set("MaxTorque", format!("{v:.3}"));
+        }
+    }
 }
 
 /// Предметы склада (`GeomRepository::SaveToXML`): `Item` с клеткой (`PosX`, `PosY`) и узлом объекта.

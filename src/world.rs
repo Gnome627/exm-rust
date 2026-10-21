@@ -117,6 +117,21 @@ pub enum Command {
     Modify(i32, String, Modifier),
 }
 
+/// Скорость и момент машины, заданные скриптом (`Vehicle`, `Cabin`): `None` — как у кабины и по умолчанию.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Speeds {
+    /// `Cabin::SetMaxSpeed`, м/с.
+    pub cabin_speed: Option<f32>,
+    /// `Cabin::SetMaxTorque`.
+    pub cabin_torque: Option<f32>,
+    /// `LimitMaxSpeed` (`m_maxSpeedLimit`): предел не выше скорости кабины.
+    pub limit: Option<f32>,
+    /// `SetCruisingSpeed`; без неё — предел скорости, а у машины команды — не больше 50 км/ч (`Team::AddChild`).
+    pub cruising: Option<f32>,
+    /// `SetForcedMaxTorque`.
+    pub forced_torque: Option<f32>,
+}
+
 /// Модификатор оригинала (`ai::Modifier`): действие и число.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modifier {
@@ -284,6 +299,14 @@ pub struct World {
     /// Прицепы (`Vehicle::m_trailerObjId`): тягач → прицеп, ребёнок тягача (`LinkToParent`), и прицепы, только что
     /// заведённые скриптом (`AttachTrailer`: встают в точку сцепки), а не прочитанные из сцены (стоят, где стояли).
     pub trailers: HashMap<i32, i32>,
+    /// Замершие команды (`Team::SetTeamFrozen`): не живут, их машины спрятаны (`ShowHostileVehicles`).
+    pub frozen_teams: std::collections::HashSet<i32>,
+    /// Скорость и момент машин по просьбам скриптов (`SetMaxSpeed`, `LimitMaxSpeed`, `SetCruisingSpeed`, `SetMaxTorque`,
+    /// `SetForcedMaxTorque`); бой накладывает их на машину каждый шаг.
+    pub speeds: HashMap<i32, Speeds>,
+    /// Что из этого вышло у машины боя (для `Get…`): предел скорости (`GetMaxSpeed`), крейсерская, момент
+    /// (`GetMaxTorque`), м/с и Н·м.
+    pub speed_now: HashMap<i32, (f32, f32, f32)>,
     pub new_trailers: std::collections::HashSet<i32>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
@@ -594,12 +617,28 @@ impl World {
             if self.entities[id as usize].class == "NPCMotionController" {
                 self.controllers.insert(id, crate::companions::Controller::from_runtime(obj.child("Runtime")));
             }
+            // Скорость кабины (свойства `MaxSpeed`, `MaxTorque` части `CABIN`) и крейсерская (`CruisingSpeed` хода).
+            if matches!(self.entities[id as usize].kind, Kind::Vehicle(_)) {
+                let cabin = obj.child("Parts").and_then(|p| p.child("CABIN"));
+                let sp = Speeds {
+                    cabin_speed: cabin.and_then(|c| c.attr_f32("MaxSpeed")),
+                    cabin_torque: cabin.and_then(|c| c.attr_f32("MaxTorque")),
+                    cruising: obj.child("Runtime").and_then(|r| r.attr_f32("CruisingSpeed")),
+                    ..Default::default()
+                };
+                if sp.cabin_speed.is_some() || sp.cabin_torque.is_some() || sp.cruising.is_some() {
+                    self.speeds.insert(id, sp);
+                }
+            }
             if obj.child("Runtime").and_then(|r| r.attr("ImmortalMode")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
                 self.immortal.insert(id);
             }
             self.src.insert(id, crate::save::strip(obj));
             if let Some(ai) = obj.child("AI") {
                 self.saved_ais.insert(id, ai.clone());
+            }
+            if crate::script::is_team(&self.entities[id as usize].class) && obj.child("Runtime").and_then(|r| r.attr("Frozen")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
+                self.frozen_teams.insert(id);
             }
             if crate::script::is_team(&self.entities[id as usize].class) && (obj.child("Runtime").is_some() || obj.child("Path").is_some()) {
                 let mut t = obj.clone();

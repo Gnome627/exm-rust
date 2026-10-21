@@ -433,6 +433,12 @@ pub struct Unit {
     pub car: physics::Car,
     /// Точки сцепки `LP_TRAIL01` (`_AttachExistingTrailer`): на кузове (тягач) и на шасси (прицеп).
     pub hitch: (Option<Vec3>, Option<Vec3>),
+    /// Спрятана (`Vehicle::ShowVehicle(false)`: команда замерла) — не рисуется, тело выключено, в бою её нет.
+    pub hidden: bool,
+    /// Скорость и момент кабины, с которыми машина собрана (м/с, Н·м), и крейсерская скорость (`m_cruisingSpeed`).
+    base_speed: f32,
+    base_torque: f32,
+    pub cruising: f32,
     parts: Vec<Piece>,
     wheels: Vec<Piece>,
     /// Удары, ждущие разбора по мешам в `sync` (`BreakModel`): часть, точка, направление, нормаль, износ прочности.
@@ -603,6 +609,10 @@ impl Unit {
             effect_actions: [crate::anim::STAND1, crate::anim::RESERVED1],
             car,
             hitch: (spec.hitch_basket, spec.hitch_chassis),
+            hidden: false,
+            base_speed: spec.max_speed / 3.6,
+            base_torque: spec.engine.max_torque,
+            cruising: spec.max_speed / 3.6,
             real_parts: parts.iter().filter(|p| p.role != Role::Detail).count().max(1),
             parts,
             wheels,
@@ -1103,6 +1113,7 @@ impl Unit {
         for i in 0..self.parts.len() {
             let Some(handle) = self.parts[i].handle else { continue };
             let at = match self.parts[i].fate {
+                _ if self.hidden => hidden,
                 Fate::Attached => self.part_matrix(i, chassis),
                 Fate::Flying(body, offset, _) => physics.body_transform(body) * offset,
                 Fate::Gone => hidden,
@@ -1163,6 +1174,7 @@ impl Unit {
         for (wheel, place) in self.wheels.iter().zip(places) {
             let Some(handle) = wheel.handle else { continue };
             let at = match wheel.fate {
+                _ if self.hidden => hidden,
                 Fate::Attached => place,
                 Fate::Flying(body, offset, _) => physics.body_transform(body) * offset,
                 Fate::Gone => hidden,
@@ -1196,7 +1208,7 @@ impl SceneView<'_> {
 
 impl combat::View for SceneView<'_> {
     fn alive(&self, id: i32) -> bool {
-        self.world.get(id).is_some_and(|e| e.alive) && self.unit(id).is_none_or(|(_, u)| !u.dead)
+        self.world.get(id).is_some_and(|e| e.alive) && self.unit(id).is_none_or(|(_, u)| !u.dead && !u.hidden)
     }
 
     fn enemies(&self, a: i32, b: i32) -> bool {
@@ -1968,7 +1980,53 @@ impl Drive {
     fn alive(&self, who: Who) -> bool {
         match who {
             Who::Turret(t) => self.target_health[t] > 0.0,
-            _ => self.unit(who).is_some_and(|u| !u.dead),
+            _ => self.unit(who).is_some_and(|u| !u.dead && !u.hidden),
+        }
+    }
+
+    /// Скорость и момент машин по просьбам скриптов (`World::speeds`): предел (`Vehicle::GetMaxSpeed` — кабина под
+    /// `LimitMaxSpeed`), момент (`GetMaxTorque` — навязанный или кабины), крейсерская (`m_cruisingSpeed`: заданная, иначе
+    /// предел, у машины команды — не больше 50 км/ч). Действующие числа уходят скриптам (`World::speed_now`).
+    fn apply_speeds(&mut self) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let mut sh = shared.borrow_mut();
+        let mut now = HashMap::new();
+        for n in 0..self.entities.len() {
+            let Some(id) = self.entities[n] else { continue };
+            let sp = sh.world.speeds.get(&id).copied().unwrap_or_default();
+            let team = sh.team_of(id).is_some();
+            let u = if n == 0 { &mut self.player } else if let Some(u) = self.others.get_mut(n - 1) { u } else { continue };
+            let cabin = sp.cabin_speed.unwrap_or(u.base_speed);
+            let max = sp.limit.map_or(cabin, |l| l.min(cabin));
+            let torque = sp.cabin_torque.unwrap_or(u.base_torque);
+            u.max_speed = max;
+            u.car.set_top_speed(max);
+            u.car.set_max_torque(torque);
+            u.car.forced_torque = sp.forced_torque;
+            u.cruising = sp.cruising.unwrap_or(if team { max.min(13.888_889) } else { max });
+            // Машина игрока без топлива ползёт (`m_maxSpeedWithNoFuel`) — если предел не снят ограничением.
+            let shown = if n == 0 && sp.limit.is_none() && u.car.fuel <= 0.0 && u.car.max_fuel() > 0.0 { max.min(physics::NO_FUEL_SPEED) } else { max };
+            now.insert(id, (shown, u.cruising, sp.forced_torque.unwrap_or(torque)));
+        }
+        sh.world.speed_now = now;
+    }
+
+    /// Машины замерших команд прячутся, оттаявших — возвращаются (`Team::SetTeamFrozen` → `ShowVehicle`).
+    fn sync_frozen(&mut self) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let sh = shared.borrow();
+        for i in 0..self.others.len() {
+            let frozen = self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
+            let u = &mut self.others[i];
+            if u.hidden == frozen || u.dead {
+                continue;
+            }
+            u.hidden = frozen;
+            if frozen {
+                self.physics.disable_car(&u.car);
+            } else {
+                self.physics.enable_car(&u.car);
+            }
         }
     }
 
@@ -4165,7 +4223,7 @@ impl Drive {
                     );
                 }
                 // В бою машина ИИ гонит до своего предела, иначе — не быстрее команды (`_KeepGearBox`).
-                unit.car.cruise = if sh.fighters.get(&id).is_some_and(|f| f.attacking) { unit.max_speed } else { unit.max_speed.min(13.888_889) };
+                unit.car.cruise = if sh.fighters.get(&id).is_some_and(|f| f.attacking) { unit.max_speed } else { unit.cruising };
             }
         }
         // Машины на внешних путях (`MOVE_MOVING_ALONG_PATH`) и на своём управлении с газом скрипта.
@@ -4181,9 +4239,10 @@ impl Drive {
             } else {
                 continue;
             };
+            // Скорость — крейсерская (`Vehicle::Update`: предел — только у игрока и в атаке).
             if let Some(u) = self.unit_mut(who) {
                 u.car.pilot = input;
-                u.car.cruise = u.max_speed;
+                u.car.cruise = u.cruising;
             }
         }
         let Some(script) = self.script.as_mut() else { return };
@@ -4995,6 +5054,8 @@ impl Drive {
     }
 
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
+        self.sync_frozen();
+        self.apply_speeds();
         for s in &mut self.splinters {
             s.2 -= physics::STEP;
         }
@@ -5514,6 +5575,16 @@ impl Drive {
     /// (снаряды, осколки, масло и дым — они не в реестре), без банд зон заражения (`InfectionTeam`) и без
     /// предметов, которых не было на прилавках при загрузке карты (`Workshop::OnSaveVisitedMap`).
     /// Дальше — новая карта с этим `Carry`.
+    /// Скрипт просил меню гибели (`ShowDeathMenu`).
+    pub fn take_death_menu(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| std::mem::take(&mut s.shared.borrow_mut().death_menu))
+    }
+
+    /// Масштаб времени игры (`SetGameSpeed`).
+    pub fn time_scale(&self) -> f32 {
+        self.script.as_ref().map_or(1.0, |s| s.shared.borrow().time_scale.max(0.0))
+    }
+
     pub fn take_carry(&mut self, game: &Game, renderer: &Renderer) -> Option<Carry> {
         let passage = self.script.as_ref()?.shared.borrow_mut().passage.take()?;
         let mut script = self.script.take()?;

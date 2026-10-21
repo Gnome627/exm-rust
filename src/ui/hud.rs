@@ -1629,6 +1629,13 @@ impl Hud {
         }
     }
 
+    /// Закрыть окна сообщений с ответом «Отмена» (`CloseAllModalWithCancelRet`).
+    pub fn cancel_modal(&mut self) {
+        if self.msgbox.take().is_some() {
+            self.msgbox_closed(3);
+        }
+    }
+
     /// Открыто ли окно сообщения.
     pub fn msgbox_open(&self) -> bool {
         self.msgbox.is_some()
