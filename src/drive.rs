@@ -1687,7 +1687,12 @@ pub struct Carry {
     pub script: Script,
     pub passed: Option<world::Passed>,
     pub passage: crate::script::Passage,
+    /// Карта, на которой игрок уже был: её сцена — записанная при отъезде (`LoadVisitedMap`, `SAVE_LEVEL`).
+    pub revisit: bool,
 }
+
+/// Что `SaveVisitedMap` выбрасывает из покидаемой карты. В реестре движка из них живут только банды зон.
+const TRANSIENT_CLASSES: &[&str] = &["ParticleSplinter", "VehicleSplinter", "CompositeObj", "JointedObj", "Shell", "Thunderbolt", "EngineOilLocation", "SmokeScreenLocation", "InfectionTeam"];
 
 impl Drive {
     pub fn new(game: &Game, level: &Level, renderer: &mut Renderer, place: Option<[f32; 3]>, outfit: &Outfit) -> Option<Self> {
@@ -3608,27 +3613,25 @@ impl Drive {
     }
 
     /// Скрипты и реестр карты. `carry` — переезд с другой карты (`LoadLevel` с `bContinuousMap`):
-    /// Lua, квесты и журнал те же, реестр — посещённый мир этой карты (`LoadVisitedMap`) или новый с
-    /// номерами после выданных, в него встают переехавшие объекты игрока (`PutPassedObjectsToObjContainer`),
-    /// а машина игрока — в локацию прибытия (`SetPositionToPlayerVehicle`).
+    /// Lua, квесты и журнал те же, реестр — из сцены карты (у посещённой — из записанной при отъезде,
+    /// `LoadVisitedMap`) с номерами после выданных, в него встают переехавшие объекты игрока
+    /// (`PutPassedObjectsToObjContainer`), а машина игрока — в локацию прибытия (`SetPositionToPlayerVehicle`).
     pub fn start_scripts_with(&mut self, game: &Game, level: &Level, carry: Option<Carry>) {
         let map_dir = game.root.join("data/maps").join(&level.name);
-        let (mut carry, mut visited) = (carry, None);
+        let mut carry = carry;
+        let again = carry.as_ref().is_some_and(|c| c.revisit);
         let mut w = match carry.as_mut() {
             None => world::World::load(game, &map_dir, &level.name, level.terrain.world_size()),
-            Some(c) => {
-                let first = c.script.next_id();
-                match c.script.take_visited(&level.name) {
-                    Some(mut v) => {
-                        let mut w = std::mem::take(&mut v.world);
-                        w.pad_ids(first);
-                        visited = Some(v);
-                        w
-                    }
-                    None => world::World::load_after(game, &map_dir, &level.name, level.terrain.world_size(), first),
-                }
-            }
+            Some(c) => world::World::load_after(game, &map_dir, &level.name, level.terrain.world_size(), c.script.next_id()),
         };
+        // Исходные предметы прилавков (`Workshop::LoadFromXML` в `SAVE_LEVEL`): у сейва — его список.
+        if !w.from_save || again {
+            w.record_original_stock();
+        }
+        // Пустышки сцены со своей моделью (`ModelName`: дома и люди, которых ставили скрипты) встают в мир так же,
+        // как поставленные скриптом, — их двигают, убирают и анимируют те же команды.
+        let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "DummyObject" && e.model.is_some()).map(|e| e.id).collect();
+        w.created.extend(dummies);
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         w.skins_to_load = level.skins_to_load.clone();
         match carry.as_mut().and_then(|c| c.passed.take()) {
@@ -3639,22 +3642,7 @@ impl Drive {
             }
             None => w.relations = self.relations.clone(),
         }
-        let again = visited.is_some();
-        // Посещённая карта (`LoadVisitedMap`): баррикады убираются и читаются из сцены карты заново — каждая снова
-        // проходит `Probability` (`Barricade::LoadFromXML` в `SAVE_LEVEL`) и встаёт целой.
         let mut gone_barricades: Vec<String> = Vec::new();
-        if again {
-            if let Some(c) = carry.as_ref() {
-                let mut sh = c.script.shared.borrow_mut();
-                for id in barricades(game, &w) {
-                    revive(&mut w, id);
-                    if !roll_barricade(game, &w, id, &mut sh.rand) {
-                        gone_barricades.push(w.entities[id as usize].name.clone());
-                        w.remove(id);
-                    }
-                }
-            }
-        }
         self.zones = zones::load(game, &map_dir);
         // Банда зоны из сейва — её ребёнок-команда (`InfectionZone::AddChild`); номер для имени следующей — дальше.
         for z in &mut self.zones {
@@ -3729,7 +3717,7 @@ impl Drive {
                 if let Some(e) = w.get_mut(id) {
                     (e.pos, e.rot, e.radius, e.belong) = (t.pos, t.rot, t.intersection, t.belong);
                     // На посещённой карте и из сейва турель такая, какой её оставили.
-                    if !(again || from_save) || e.health.is_none() {
+                    if !from_save || e.health.is_none() {
                         e.health = Some((t.max_health, t.max_health));
                     }
                 }
@@ -3785,22 +3773,13 @@ impl Drive {
         for (id, proto, pos) in scene_chests {
             self.add_chest(game, level, id, &proto, pos);
         }
-        if again {
-            for (t, id) in self.turret_ids.iter().enumerate() {
-                if let Some(e) = id.and_then(|id| w.get(id)) {
-                    self.target_health[t] = if e.alive { e.health.map_or(self.target_health[t], |h| h.0) } else { 0.0 };
-                }
-            }
-        }
         let started = std::time::Instant::now();
         let passage = carry.as_ref().map(|c| c.passage.clone());
         let made = match carry {
             Some(c) => {
                 let mut script = c.script;
-                let placed = visited.as_ref().map(|v| v.placed.clone()).unwrap_or_default();
-                script.enter_map(w, visited, &map_dir);
-                script.shared.borrow_mut().world.created.extend(placed);
-                // Посещённая карта из сейва: ход и переменные её триггеров.
+                script.enter_map(w, again, &map_dir);
+                // Посещённая карта: ход и переменные её триггеров.
                 script.apply_saved_triggers();
                 Ok(script)
             }
@@ -3827,13 +3806,13 @@ impl Drive {
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
                 // Машины сцены (`ComplexPhysicObjPrototypeInfo::CreateObject` → `SetRandomSkin`, потом свойства
-                // узла — `Skin`, если он есть, и `SkinNumber` сейва, `PhysicObj::LoadRuntimeValues`); посещённый мир
-                // не создаётся заново.
-                if !again {
+                // узла — `Skin`, если он есть, и `SkinNumber` сейва, `PhysicObj::LoadRuntimeValues`).
+                {
                     let sh = &mut *sh;
-                    // Баррикады новой карты (`Barricade::LoadFromXML` в `SAVE_LEVEL`; из сейва — `SAVE_FULL`, без
-                    // броска) — в том же порядке объектов сцены, что и случайные скины машин.
-                    let from_save = crate::level::scene_is_saved(&map_dir);
+                    // Баррикады новой карты и посещённой (`Barricade::LoadFromXML` в `SAVE_LEVEL`: посещённая
+                    // получает их из сцены карты заново) — в том же порядке объектов сцены, что и случайные скины
+                    // машин; из сейва (`SAVE_FULL`) — без броска.
+                    let from_save = crate::level::scene_is_saved(&map_dir) && !again;
                     let bars: HashSet<i32> = if from_save { HashSet::new() } else { barricades(game, &sh.world).into_iter().collect() };
                     for id in 0..sh.world.entities.len() as i32 {
                         if bars.contains(&id) {
@@ -3859,11 +3838,7 @@ impl Drive {
                 self.towns = {
                     let mut sh = script.shared.borrow_mut();
                     let sh = &mut *sh;
-                    if again {
-                        crate::towns::load_saved(game, &map_dir, &sh.world)
-                    } else {
-                        crate::towns::load(game, &map_dir, &mut sh.world, &mut sh.rand)
-                    }
+                    crate::towns::load(game, &map_dir, &mut sh.world, &mut sh.rand)
                 };
                 if !self.towns.is_empty() {
                     let gates: Vec<String> = self.towns.iter().filter_map(|t| t.gate.as_ref().map(|g| format!("{} ({}, {:.1}/{:.1} с)", t.name, g.model, g.opening, g.closing))).collect();
@@ -3882,9 +3857,6 @@ impl Drive {
                 self.script = Some(script);
                 if let Some(s) = self.script.as_ref() {
                     s.enc_start();
-                }
-                if again {
-                    self.restore_scene_vehicles();
                 }
                 match passage {
                     Some(p) => self.arrive(game, level, &map_dir, &p),
@@ -3915,14 +3887,22 @@ impl Drive {
         let script = self.script.as_ref().ok_or_else(|| anyhow::anyhow!("скрипты не загружены"))?;
         let triggers = script.trigger_states();
         let sh = script.shared.borrow();
+        let snapshot = self.snapshot(game, script, &sh, triggers, camera, anims, false);
+        crate::save::write(&snapshot, dir, name, screenshot)
+    }
+
+    /// Что пишется о текущей карте (`ObjContainer::SaveToXML`): реестр и скрипты, а из боя — части и остовы
+    /// машин, ломаемые объекты, следы, странники, зоны, погода. `level` — сцена покидаемой карты (`SAVE_LEVEL`).
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot<'a>(&'a self, game: &'a Game, script: &'a Script, sh: &'a crate::script::Shared, triggers: HashMap<i32, crate::save::TriggerState>, camera: (Vec3, f32, f32), anims: &'a HashMap<i32, Vec<(String, usize, i32)>>, level: bool) -> crate::save::Snapshot<'a> {
         let q = &script.quests;
         let quests = q.quests.list.iter().enumerate().map(|(i, x)| (x.name.clone(), q.state(i as i32).unwrap_or_default())).collect();
         let r = &sh.radar;
-        let snapshot = crate::save::Snapshot {
+        crate::save::Snapshot {
             game,
             map: &sh.world.level_name,
             world: &sh.world,
-            visited: script.visited_worlds(),
+            visited: if level { Vec::new() } else { script.visited_scenes() },
             triggers,
             quests,
             journal: &sh.journal,
@@ -3974,8 +3954,7 @@ impl Drive {
             wander_teams: &self.wander_teams,
             teams: &sh.teams,
             weather: self.weather.as_ref().map(|w| (w.kind().name.clone(), w.day_time)),
-        };
-        crate::save::write(&snapshot, dir, name, screenshot)
+        }
     }
 
     /// Выполнить строки Lua в скриптах карты (ключ `--lua`, для проверок).
@@ -5449,33 +5428,37 @@ impl Drive {
         }
     }
 
-    /// Уехать с карты (`_PassToMapAfterFading`): неуязвимость снята, машины, которые скрипты и
-    /// поручения поставили в мир, остаются на дороге (в сохранённую карту не идут), постройки скриптов
-    /// запомнены, скрипты уводят игрока из мира. Дальше — новая карта с этим `Carry`.
-    pub fn take_carry(&mut self, level: &Level) -> Option<Carry> {
+    /// Уехать с карты (`_PassToMapAfterFading`): неуязвимость снята, скрипты уводят игрока из мира, а
+    /// карта, какой её оставили, пишется сценой (`CServer::SaveVisitedMap`): без того, что живёт мгновение
+    /// (снаряды, осколки, масло и дым — они не в реестре), без банд зон заражения (`InfectionTeam`) и без
+    /// предметов, которых не было на прилавках при загрузке карты (`Workshop::OnSaveVisitedMap`).
+    /// Дальше — новая карта с этим `Carry`.
+    pub fn take_carry(&mut self, game: &Game, renderer: &Renderer) -> Option<Carry> {
         let passage = self.script.as_ref()?.shared.borrow_mut().passage.take()?;
         let mut script = self.script.take()?;
         self.god = false;
+        let passed = script.leave_map(&passage.map);
         {
             let mut sh = script.shared.borrow_mut();
-            let scene = 1 + level.vehicles.len();
-            // Машины спутников и их команды уезжают с игроком (`NPCMotionController::SetPassedToAnotherMapStatus`).
-            let passing: Vec<i32> = sh.world.controllers.values().map(|c| c.vehicle).collect();
-            let passing_teams: Vec<i32> = passing.iter().filter_map(|&v| sh.team_of(v)).collect();
-            for &id in self.entities.iter().skip(scene).flatten() {
-                if passing.contains(&id) || sh.team_of(id).is_some_and(|t| passing_teams.contains(&t)) {
-                    continue;
+            let gangs: Vec<i32> = sh.world.entities.iter().filter(|e| e.alive && TRANSIENT_CLASSES.contains(&e.class.as_str())).map(|e| e.id).collect();
+            for t in gangs {
+                let vehicles: Vec<i32> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))).map(|e| e.id).filter(|&v| sh.team_of(v) == Some(t)).collect();
+                for v in vehicles {
+                    sh.world.remove(v);
                 }
-                if let Some(t) = sh.team_of(id) {
-                    sh.world.remove(t);
-                }
-                sh.world.remove(id);
+                sh.world.remove(t);
             }
+            sh.world.clear_non_original_stock();
         }
-        let mut placed: Vec<i32> = self.placed_models.keys().copied().collect();
-        placed.sort_unstable();
-        let passed = script.leave_map(&passage.map, placed);
-        Some(Carry { script, passed, passage })
+        let anims = self.part_anims(renderer);
+        let scene = {
+            let triggers = script.trigger_states();
+            let sh = script.shared.borrow();
+            let snapshot = self.snapshot(game, &script, &sh, triggers, (Vec3::ZERO, 0.0, 0.0), &anims, true);
+            crate::save::visited_scene(&snapshot, script.next_id())
+        };
+        script.store_visited(scene);
+        Some(Carry { script, passed, passage, revisit: false })
     }
 
     /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на
@@ -5552,28 +5535,6 @@ impl Drive {
             self.spawn.push(v);
         }
         println!("спутники переехали: {}", vehicles.iter().filter_map(|&v| sh.world.get(v).map(|e| e.name.clone())).collect::<Vec<_>>().join(", "));
-    }
-
-    /// Машины сцены посещённой карты — какими их оставили: погибшие и убранные исчезают, живые встают
-    /// туда, где были, со своим здоровьем.
-    fn restore_scene_vehicles(&mut self) {
-        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
-        for n in 1..self.entities.len() {
-            let Some(id) = self.entities[n] else { continue };
-            let Some((alive, pos, rot, health)) = shared.borrow().world.get(id).map(|e| (e.alive, e.pos, e.rot, e.health)) else { continue };
-            if !alive {
-                self.vanish(n - 1);
-                continue;
-            }
-            let Some(u) = self.others.get_mut(n - 1) else { continue };
-            if let Some((h, max)) = health {
-                (u.health, u.max_health) = (h, max.max(1.0));
-            }
-            if pos != Vec3::ZERO {
-                let body = u.car.body();
-                self.physics.place_car(body, pos, Some(rot));
-            }
-        }
     }
 
     fn register_player_parts(&mut self) {
@@ -6567,19 +6528,6 @@ fn roll_barricade(game: &Game, world: &world::World, id: i32, rand: &mut combat:
     let e = &world.entities[id as usize];
     let p = world.src.get(&id).and_then(|n| n.attr_f32("Probability")).or_else(|| game.prototype_f32(&e.prototype, "Probability")).unwrap_or(1.0);
     rand.next() as f32 * 0.000_030_518_509 <= p
-}
-
-/// Объект и его дети снова живы и целы (баррикада, прочитанная из сцены заново).
-fn revive(world: &mut world::World, id: i32) {
-    let Some(e) = world.get_mut(id) else { return };
-    e.alive = true;
-    if let Some((_, max)) = e.health {
-        e.health = Some((max, max));
-    }
-    let children = e.children.clone();
-    for c in children {
-        revive(world, c);
-    }
 }
 
 /// `Vehicle::SetRandomSkin` машине реестра: части — из реестра, а у машин без частей в реестре — прототипа с

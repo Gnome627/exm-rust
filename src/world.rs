@@ -226,6 +226,9 @@ pub struct World {
     /// чей склад лежит в `repos`. Множители цены города по типам ресурсов (`m_resourceIdToCoeff`)
     /// — у каждого его здания.
     pub counters: HashMap<(i32, Counter), i32>,
+    /// Предметы прилавков, с которыми здание загрузилось со сцены карты (`m_originalObjectsInRepository`):
+    /// остальное при отъезде с карты выбрасывается (`ClearRepositoriesFromNonOriginalObjects`).
+    pub original_stock: HashMap<i32, Vec<i32>>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
     pub affixes: Rc<crate::affix::Affixes>,
@@ -409,12 +412,14 @@ impl World {
                 let own = e.attr("ObjectId").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
                 e.children.iter().map(max_id).fold(own, i64::max)
             }
+            // `LastId` бывает и в сцене самой карты (r1m1) — сейв узнаётся по номерам объектов.
             let last = doc.attr("LastId").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
-            let top = max_id(doc).max(last);
+            let own = max_id(doc);
+            let top = own.max(last);
             if top >= 0 {
                 w.pad_ids(first_id.max(top as usize + 1));
-                w.from_save = true;
             }
+            w.from_save = own >= 0;
         }
         if let Some(doc) = scene.as_ref() {
             w.collect(game, doc, None);
@@ -472,6 +477,8 @@ impl World {
             let pos = obj.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
             let rot = obj.attr_floats("Rot").filter(|v| v.len() >= 4).map_or(Quat::IDENTITY, |v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
             let kind = kind_of_class(&class);
+            // Модель пустышки (`DummyObject::_GetPropertyInternal`, свойство 44 `ModelName`).
+            let model = obj.attr("ModelName").filter(|m| !m.is_empty() && class == "DummyObject").map(str::to_ascii_lowercase);
             self.own_id(obj);
             let dq = class.starts_with("DynamicQuest");
             let id = self.add(Entity {
@@ -490,7 +497,7 @@ impl World {
                 health: None,
                 money: obj.attr("Money").and_then(|m| m.trim().parse().ok()).unwrap_or(0),
                 size: Vec3::splat(2.0),
-                model: None,
+                model,
                 scale: 1.0,
                 destination: None,
                 moving: false,
@@ -744,12 +751,43 @@ impl World {
                 self.repos.get_mut(&id).unwrap().set_sorted(true);
             }
         }
+        // Сейв (`Workshop::LoadRuntimeValues`): исходные предметы — списком номеров.
+        if let Some(list) = node.child("Runtime").and_then(|r| r.attr("OriginalObjectsInRepository")) {
+            self.original_stock.insert(building, list.split_whitespace().filter_map(|v| v.parse().ok()).collect());
+        }
         let proto = &self.entities[building as usize].prototype;
         let shop = node.attr("BuildingType").or_else(|| game.prototype_attr(proto, "BuildingType")).is_some_and(|t| t.trim().eq_ignore_ascii_case("shop"));
         if shop && !self.counters.contains_key(&(building, Counter::GunsAndGadgets)) {
             let id = self.new_counter(building, Counter::GunsAndGadgets);
             self.repos.get_mut(&id).unwrap().set_sorted(true);
         }
+    }
+
+    /// Запомнить нынешние предметы прилавков как исходные (`Workshop::LoadFromXML` в `SAVE_LEVEL`): карта
+    /// загружена из своей сцены или посещённой, до того как города разложат по прилавкам товар.
+    pub fn record_original_stock(&mut self) {
+        self.original_stock.clear();
+        for (&(building, _), cid) in &self.counters {
+            let items = self.repos.get(cid).map(|r| r.items.iter().map(|it| it.obj)).into_iter().flatten();
+            self.original_stock.entry(building).or_default().extend(items);
+        }
+        for list in self.original_stock.values_mut() {
+            list.sort_unstable();
+        }
+    }
+
+    /// Выбросить с прилавков всё, чего на них не было при загрузке карты (`Workshop::OnSaveVisitedMap`).
+    pub fn clear_non_original_stock(&mut self) {
+        let mut gone = Vec::new();
+        for (&(building, _), cid) in &self.counters {
+            let original = self.original_stock.get(&building);
+            let items = self.repos.get(cid).map(|r| r.items.iter().map(|it| it.obj)).into_iter().flatten();
+            gone.extend(items.filter(|o| original.is_none_or(|l| l.binary_search(o).is_err())));
+        }
+        for o in gone {
+            self.remove(o);
+        }
+        self.original_stock.clear();
     }
 
     /// Новый прилавок: объект-склад размером с «землю» (`m_groundRepositorySize`).

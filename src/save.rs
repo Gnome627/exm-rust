@@ -186,8 +186,8 @@ pub struct Snapshot<'a> {
     pub game: &'a crate::game::Game,
     pub map: &'a str,
     pub world: &'a World,
-    /// Посещённые карты: имя и мир.
-    pub visited: Vec<(&'a str, &'a World)>,
+    /// Посещённые карты: имя и сцена, записанная при отъезде (`SaveVisitedMap`).
+    pub visited: Vec<(&'a str, &'a Element)>,
     /// Триггеры по номеру объекта (всех карт).
     pub triggers: HashMap<i32, TriggerState>,
     /// Состояния квестов по порядку `quests.xml`: имя и состояние.
@@ -296,6 +296,12 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if !e.prototype.is_empty() {
         n.set("Prototype", &e.prototype);
     }
+    // Модель пустышки, отличная от прототипа (`DummyObject`, свойство `ModelName`): дома, что ставят скрипты.
+    if let Some(m) = e.model.as_ref().filter(|_| e.class == "DummyObject") {
+        if s.game.prototype_model(&e.prototype).is_none_or(|pm| !pm.eq_ignore_ascii_case(m)) {
+            n.set("ModelName", m);
+        }
+    }
     let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.model.is_some();
     if had(&n, "Pos") || (physical && e.pos != Vec3::ZERO) || (!w.src.contains_key(&id) && e.pos != Vec3::ZERO) {
         n.set("Pos", fmt_vec(e.pos));
@@ -365,11 +371,13 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         n.add(node);
     }
     // Товары здания (`Workshop::SaveRuntimeValues`) и торговля города (`Town::SaveRuntimeValues`).
-    if let Some(shop) = w.shops.get(&id) {
+    let shop = w.shops.get(&id);
+    if shop.is_some() || e.class == "Workshop" {
         n.children.retain(|ch| !ch.name.eq_ignore_ascii_case("Article"));
         let rt = n.child_or_add("Runtime");
-        rt.set("OriginalObjectsInRepository", "");
-        rt.children.extend(shop.articles.values().map(|a| a.save_xml(s.game)));
+        let original = w.original_stock.get(&id).map(|l| l.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        rt.set("OriginalObjectsInRepository", original);
+        rt.children.extend(shop.into_iter().flat_map(|sh| sh.articles.values()).map(|a| a.save_xml(s.game)));
     }
     // ИИ объекта (`Obj::SaveToXML` → `SaveAIToXML`) — после `Runtime`, как у оригинала.
     if let Some(ai) = s.ais.get(&id) {
@@ -573,6 +581,33 @@ fn write_props(w: &World, id: i32, n: &mut Element) {
 }
 
 /// Сцена мира (`DynamicScene::SaveSceneToXml`): отношения, корневые объекты, `LastId`.
+/// Сцена покидаемой карты (`CServer::SaveVisitedMap`, `SAVE_LEVEL`); `last_id` — сколько номеров выдано на всех
+/// картах. Ход объектов (`Runtime`) оригинал пишет только в полный сейв (`Obj::SaveToXML`), поэтому вернувшийся
+/// игрок застаёт машины и турели целыми и с полным баком, сорванные ломаемые объекты — неподвижными там, где
+/// они лежали, города — заново разложившими товар и поручения, зоны и странников — с начала хода. Что пишется
+/// вне `Runtime`, остаётся: места, части (слетевшие так и нет), свойства, триггеры, ИИ и путь команд, склады.
+/// Остов остаётся остовом (признак гибели — во `Flags`), его часы идут с нуля.
+pub fn visited_scene(s: &Snapshot, last_id: usize) -> Element {
+    fn strip(e: &mut Element) {
+        let dead = e.name == "Object" && e.child("Runtime").is_some_and(|r| r.attr("TimeAfterDeath").is_some());
+        e.children.retain(|c| c.name != "Runtime");
+        if dead {
+            e.add(Element::new("Runtime")).set("TimeAfterDeath", "0.000").set("DeathDamage", 0).set("NumBlownParts", 0);
+        }
+        for c in &mut e.children {
+            strip(c);
+        }
+    }
+    let mut d = scene_node(s.world, s, last_id);
+    strip(&mut d);
+    d
+}
+
+/// Сколько номеров объектов выдано к записи сцены (`LastId`).
+pub fn last_id_of(scene: &Element) -> usize {
+    scene.attr("LastId").and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
 fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
     let mut d = Element::new("DynamicScene");
     d.set("PhysicTimeAccumulator", "0.000");
@@ -715,7 +750,7 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
             let _ = std::fs::remove_file(p);
         }
     }
-    let last_id = s.visited.iter().map(|(_, w)| w.entities.len()).chain([s.world.entities.len()]).max().unwrap_or(0);
+    let last_id = s.visited.iter().map(|(_, v)| last_id_of(v)).chain([s.world.entities.len()]).max().unwrap_or(0);
     let mut info = Element::new("SaveInfo");
     info.set("Name", name).set("LevelName", s.map);
     info.children.push(time_node("GameTime", s.world.time.ms, s.world.time.ms0));
@@ -756,8 +791,8 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
     s.world.stats.save_xml(g.add(Element::new("Statistics")));
     xml::save(&g, &maps.join("currentmap.xml"))?;
 
-    for (map, w) in &s.visited {
-        let mut v = scene_node(w, s, last_id);
+    for (map, v) in &s.visited {
+        let mut v = (*v).clone();
         v.set("MapName", map);
         xml::save(&v, &maps.join(format!("{map}.xml")))?;
     }

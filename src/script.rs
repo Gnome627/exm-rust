@@ -1937,26 +1937,13 @@ pub struct Script {
     pub quests: Rc<crate::quests::QuestStates>,
     /// Триггер, который ждёт ответа окна сообщения (сопрограмма), и триггеры этого шага после него.
     waiting: Option<(mlua::Thread, usize, String, Vec<(usize, String, i32)>)>,
-    /// Покинутые карты этой игры (`SaveVisitedMap` во временную папку): мир и триггеры без игрока,
-    /// по имени карты. На такую карту игрок возвращается в то, что на ней оставил.
-    visited: HashMap<String, Visited>,
-    /// Посещённые карты загруженного сейва (`<карта>.xml`), на которые игрок ещё не вернулся.
+    /// Покинутые карты этой игры (`SaveVisitedMap` во временную папку, `<карта>.xml` сейва): сцена карты без
+    /// игрока, записанная при отъезде, по имени карты. Вернувшись, игрок застаёт её такой (`LoadVisitedMap`).
     saved_maps: HashMap<String, crate::formats::xml::Element>,
     /// Команды спутников, уехавшие с игроком: их ход и ИИ (у оригинала команда переезжает объектом целиком).
     passing_teams: Vec<(i32, Option<TeamState>, Option<Ai>)>,
 }
 
-/// Покинутая карта: реестр (без переехавших объектов), триггеры, ИИ команд и бой.
-pub struct Visited {
-    pub world: World,
-    triggers: Vec<Trigger>,
-    ais: HashMap<i32, Ai>,
-    teams: HashMap<i32, TeamState>,
-    roles: HashMap<i32, combat::Role>,
-    fighters: HashMap<i32, combat::Fighter>,
-    /// Что бой ставил в мир по просьбам скриптов (постройки, машины): поставит снова.
-    pub placed: Vec<i32>,
-}
 
 /// Квестам — Lua для обработчиков и игровое время.
 struct LuaEnv<'a>(&'a Lua);
@@ -2085,7 +2072,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, visited: HashMap::new(), saved_maps: HashMap::new(), passing_teams: Vec::new() };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new() };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -2102,20 +2089,16 @@ impl Script {
             let taken = (0..n).filter(|&i| q.state(i).is_some_and(|s| s.taken)).count();
             println!("квесты: {n}, дают {given}, взято {taken}");
         }
-        script.load_map_scripts(map_dir, false);
+        script.load_map_scripts(map_dir);
         Ok(script)
     }
 
     /// Скрипты карты (`Server::Load`, после сцены): триггеры карты и катсцен (`LoadTriggersFromXML`
     /// дважды), игрок для скриптов (`InitPlayer` из `server.lua` заводит `g_Player`), ИИ команд.
-    /// У посещённой карты триггеры уже есть (сохранены с ней) — заново только их функции.
-    fn load_map_scripts(&mut self, map_dir: &Path, visited: bool) {
+    /// Ход триггеров посещённой карты и сейва ложится потом (`apply_saved_triggers`).
+    fn load_map_scripts(&mut self, map_dir: &Path) {
         for f in ["triggers.xml", "cinematriggers.xml"] {
-            if visited {
-                self.define_trigger_functions(&map_dir.join(f));
-            } else {
-                self.load_triggers(&map_dir.join(f));
-            }
+            self.load_triggers(&map_dir.join(f));
         }
         if let Ok(init) = self.lua.globals().get::<mlua::Function>("InitPlayer") {
             if let Err(e) = init.call::<()>(()) {
@@ -2137,7 +2120,7 @@ impl Script {
     /// идущие поручения забыты (`DynamicQuest::PassToAnotherMap`), квесты не с картой назначения
     /// проваливаются (`QuestStateManager::OnPlayerPassToMap`), игрок с машиной и грузом выходит из
     /// мира, а мир карты остаётся среди посещённых. `placed` — что бой ставил в мир по просьбам скриптов.
-    pub fn leave_map(&mut self, target: &str, placed: Vec<i32>) -> Option<crate::world::Passed> {
+    pub fn leave_map(&mut self, target: &str) -> Option<crate::world::Passed> {
         crate::dynquests::pass_to_another_map(&mut self.shared.borrow_mut());
         self.quests.on_pass_to_map(&LuaEnv(&self.lua), target);
         self.pump_journal();
@@ -2148,27 +2131,23 @@ impl Script {
         self.passing_teams = teams.into_iter().map(|t| (t, sh.teams.remove(&t), sh.ais.remove(&t))).collect();
         let name = sh.world.level_name.clone();
         sh.levels.on_leave_level(&name);
-        let visited = Visited {
-            world: std::mem::take(&mut sh.world),
-            triggers: std::mem::take(&mut sh.triggers),
-            ais: std::mem::take(&mut sh.ais),
-            teams: std::mem::take(&mut sh.teams),
-            roles: std::mem::take(&mut sh.roles),
-            fighters: std::mem::take(&mut sh.fighters),
-            placed,
-        };
-        self.visited.insert(name, visited);
         passed
     }
 
-    /// Ход и переменные всех триггеров (текущей и посещённых карт) по номеру объекта — для сейва
-    /// (`Trigger::SaveToXML`): переменные лежат в Lua (`__TriggerVars`).
+    /// Сцена покинутой карты (`SaveVisitedMap`): её ждёт возвращение игрока (`take_saved_map`) и сейв.
+    pub fn store_visited(&mut self, scene: crate::formats::xml::Element) {
+        let name = self.shared.borrow().world.level_name.clone();
+        self.saved_maps.insert(name, scene);
+    }
+
+    /// Ход и переменные триггеров текущей карты по номеру объекта — для сейва и сцены покидаемой карты
+    /// (`Trigger::SaveToXML`): переменные лежат в Lua (`__TriggerVars`). У посещённых карт они уже в их сценах.
     pub fn trigger_states(&self) -> HashMap<i32, crate::save::TriggerState> {
         use crate::save::{TriggerState, Var};
         let sh = self.shared.borrow();
         let vars: Option<Table> = self.lua.globals().get("__TriggerVars").ok();
         let mut out = HashMap::new();
-        for t in sh.triggers.iter().chain(self.visited.values().flat_map(|v| v.triggers.iter())) {
+        for t in sh.triggers.iter() {
             let state = match t.state {
                 State::Off => "TS_OFF",
                 State::Wait => "TS_EVENTWAIT",
@@ -2320,35 +2299,29 @@ impl Script {
         self.pump_journal();
     }
 
-    /// Сцена посещённой карты из сейва, если она есть (её `LoadVisitedMap` читает вместо сцены карты).
+    /// Сцена посещённой карты, если игрок на ней был (её `LoadVisitedMap` читает вместо сцены карты).
     pub fn take_saved_map(&mut self, map: &str) -> Option<crate::formats::xml::Element> {
         self.saved_maps.remove(map)
     }
 
-    /// Миры посещённых карт (для сейва).
-    pub fn visited_worlds(&self) -> Vec<(&str, &World)> {
-        let mut v: Vec<(&str, &World)> = self.visited.iter().map(|(k, v)| (k.as_str(), &v.world)).collect();
+    /// Сцены посещённых карт (для сейва) по имени карты.
+    pub fn visited_scenes(&self) -> Vec<(&str, &crate::formats::xml::Element)> {
+        let mut v: Vec<(&str, &crate::formats::xml::Element)> = self.saved_maps.iter().map(|(k, v)| (k.as_str(), v)).collect();
         v.sort_by(|a, b| a.0.cmp(b.0));
         v
-    }
-
-    /// Покинутая раньше карта (`LoadVisitedMap`), если игрок на ней был.
-    pub fn take_visited(&mut self, map: &str) -> Option<Visited> {
-        self.visited.remove(map)
     }
 
     /// Сколько номеров объектов уже выдано (`m_lastId`): мир новой карты начнёт свои с него.
     pub fn next_id(&self) -> usize {
         let sh = self.shared.borrow();
-        self.visited.values().map(|v| v.world.entities.len()).chain([sh.world.entities.len()]).max().unwrap_or(0)
+        self.saved_maps.values().map(crate::save::last_id_of).chain([sh.world.entities.len()]).max().unwrap_or(0)
     }
 
     /// Новая карта в том же запуске (`LoadMap` с `isContinuousMap`): реестр и всё, что живёт с картой
     /// (триггеры, катсцена, ИИ, бой, карта проходимости), — новые, а Lua, состояния квестов (их
-    /// `LoadFromXmlFile` грузит один раз), журнал, отношения и случайности остаются. `visited` —
-    /// карта, на которой игрок уже был: её мир и триггеры, какими он их оставил.
-    pub fn enter_map(&mut self, world: World, visited: Option<Visited>, map_dir: &Path) {
-        let again = visited.is_some();
+    /// `LoadFromXmlFile` грузит один раз), журнал, отношения и случайности остаются. Посещённая карта
+    /// приходит реестром из своей сцены (`again`), ход её триггеров — из неё же (`apply_saved_triggers`).
+    pub fn enter_map(&mut self, world: World, again: bool, map_dir: &Path) {
         {
             let mut sh = self.shared.borrow_mut();
             let sh = &mut *sh;
@@ -2356,15 +2329,11 @@ impl Script {
             sh.world = world;
             sh.world.stats = stats;
             sh.save_allowed = true;
-            if let Some(v) = visited {
-                (sh.triggers, sh.ais, sh.teams, sh.roles, sh.fighters) = (v.triggers, v.ais, v.teams, v.roles, v.fighters);
-            } else {
-                sh.triggers.clear();
-                sh.ais.clear();
-                sh.teams.clear();
-                sh.roles.clear();
-                sh.fighters.clear();
-            }
+            sh.triggers.clear();
+            sh.ais.clear();
+            sh.teams.clear();
+            sh.roles.clear();
+            sh.fighters.clear();
             for (t, state, ai) in std::mem::take(&mut self.passing_teams) {
                 if let Some(s) = state {
                     sh.teams.insert(t, s);
@@ -2391,23 +2360,9 @@ impl Script {
             sh.passmap = crate::squad::PassMap::load(&map_dir.join("passmap.raw"), size, cell);
         }
         self.waiting = None;
-        self.load_map_scripts(map_dir, again);
+        self.load_map_scripts(map_dir);
         let sh = self.shared.borrow();
         println!("карта {}: триггеров {}, объектов {}{}", sh.world.level_name, sh.triggers.len(), sh.world.entities.iter().filter(|e| e.alive).count(), if again { " (посещённая)" } else { "" });
-    }
-
-    /// Функции триггеров из файла, без самих триггеров (у посещённой карты они сохранены).
-    fn define_trigger_functions(&mut self, file: &Path) {
-        let Ok(doc) = xml::load(file) else { return };
-        for t in doc.children_named("trigger") {
-            let (Some(name), Some(body)) = (t.attr("Name"), t.child("script")) else { continue };
-            let mut code = format!("function trigger{name}( trigger )\n").into_bytes();
-            code.extend_from_slice(&encoding_rs::WINDOWS_1251.encode(&body.text).0);
-            code.extend_from_slice(b"\nend");
-            if let Err(e) = self.lua.load(&compat50(&code)[..]).set_name(format!("trigger {name}")).exec() {
-                self.shared.borrow_mut().report.error(&format!("триггер {name}"), &e);
-            }
-        }
     }
 
     /// Функции движка, которыми пользуются скрипты.
@@ -3123,6 +3078,42 @@ mod tests {
         (game, script)
     }
 
+    /// Записать покидаемую карту сценой (`SaveVisitedMap`), как это делает бой: здесь — без физики.
+    fn store_scene(game: &Game, script: &mut Script) {
+        let triggers = script.trigger_states();
+        let scene = {
+            let sh = script.shared.borrow();
+            let (anims, wander_teams) = (HashMap::new(), HashMap::new());
+            let snapshot = crate::save::Snapshot {
+                game,
+                map: &sh.world.level_name,
+                world: &sh.world,
+                visited: Vec::new(),
+                triggers,
+                quests: Vec::new(),
+                journal: &sh.journal,
+                levels: &sh.levels,
+                radar: (500.0, [false; 4]),
+                camera: (glam::Vec3::ZERO, 0.0, 0.0),
+                breakables: HashMap::new(),
+                recollections: Vec::new(),
+                time_diff: 0.0,
+                ais: &sh.ais,
+                unit_parts: HashMap::new(),
+                headlights: std::collections::HashSet::new(),
+                part_anims: &anims,
+                part_groups: HashMap::new(),
+                wanderers: &[],
+                wander_teams: &wander_teams,
+                teams: &sh.teams,
+                zones: Vec::new(),
+                weather: None,
+            };
+            crate::save::visited_scene(&snapshot, script.next_id())
+        };
+        script.store_visited(scene);
+    }
+
     fn quest(script: &Script, name: &str) -> crate::quests::State {
         let id = script.quests.quests.list.iter().position(|q| q.name == name).expect(name);
         script.quests.state(id as i32).unwrap_or_default()
@@ -3171,8 +3162,15 @@ mod tests {
         let n1 = script.shared.borrow().world.entities.len();
         script.exec("TakeQuest(\"BuyKollizey_Quest\")");
         assert!(quest(&script, "BuyKollizey_Quest").taken);
+        let marked = {
+            let mut sh = script.shared.borrow_mut();
+            let t = &mut sh.triggers[0];
+            t.count = 5;
+            t.name.clone()
+        };
 
-        let passed = script.leave_map("r1m2", Vec::new()).expect("игрок уезжает");
+        let passed = script.leave_map("r1m2").expect("игрок уезжает");
+        store_scene(&game, &mut script);
         assert!(passed.entities.iter().any(|e| e.id == item), "груз едет с машиной");
         assert_eq!(quest(&script, "BuyKollizey_Quest").status, crate::quests::Status::NotComplete);
         let dir2 = game.root.join("data/maps/r1m2");
@@ -3188,23 +3186,27 @@ mod tests {
         assert_eq!(w2.find("Player1"), Some(player));
         assert!(w2.repos[&car].items.iter().any(|it| it.obj == item));
         assert_eq!(w2.quest_items, ["quest_potato"]);
-        script.enter_map(w2, None, &dir2);
+        script.enter_map(w2, false, &dir2);
         assert!(script.shared.borrow().world.started == false && !script.shared.borrow().triggers.is_empty());
 
-        let passed = script.leave_map("r1m1", Vec::new()).expect("обратно");
+        let passed = script.leave_map("r1m1").expect("обратно");
+        store_scene(&game, &mut script);
         assert_eq!(quest(&script, "BuyKollizey_Quest").status, crate::quests::Status::Failed);
-        let mut v = script.take_visited("r1m1").expect("r1m1 посещена");
-        assert!(v.world.dynamic.get(dynamic).is_none(), "поручение забыто");
-        assert!(v.world.player.is_none() && !v.world.get(car).unwrap().alive, "в сохранённой карте игрока нет");
-        let mut w1 = std::mem::take(&mut v.world);
-        w1.pad_ids(script.next_id());
+        let scene = script.take_saved_map("r1m1").expect("r1m1 посещена");
+        let dir1 = game.root.join("data/maps/r1m1");
+        crate::level::set_scene(&dir1, Some(crate::level::visited_scene(&game, &dir1, scene)));
+        let mut w1 = World::load_after(&game, &dir1, "r1m1", 4096.0, script.next_id());
+        assert!(w1.dynamic.get(dynamic).is_none(), "поручение забыто");
+        assert!(w1.player.is_none() && w1.get(car).is_none_or(|e| !e.alive), "в сохранённой карте игрока нет");
         w1.put_passed(passed);
         assert_eq!(w1.player_vehicle(), Some(car));
         assert!(w1.find("TheTown").is_some());
-        let dir1 = game.root.join("data/maps/r1m1");
-        script.enter_map(w1, Some(v), &dir1);
+        script.enter_map(w1, true, &dir1);
+        script.apply_saved_triggers();
+        crate::level::set_scene(&dir1, None);
         let sh = script.shared.borrow();
-        assert_eq!(sh.triggers.len(), 131, "триггеры r1m1 — сохранённые");
-        assert!(script.visited.contains_key("r1m2"));
+        assert_eq!(sh.triggers.len(), 131, "триггеры r1m1");
+        assert_eq!(sh.triggers.iter().find(|t| t.name == marked).map(|t| t.count), Some(5), "ход триггера сохранён");
+        assert!(script.visited_scenes().iter().any(|(m, _)| *m == "r1m2"));
     }
 }

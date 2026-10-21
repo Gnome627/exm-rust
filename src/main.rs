@@ -678,7 +678,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     // Затемнение идёт по настоящему времени и под окном сообщения, а переезд — когда оно закрыто.
                     if drive.passage_frame(physics::STEP) && !drive.modal() {
                         print_player_state(&drive, &level, "до переезда");
-                        if let Some(carry) = drive.take_carry(&level) {
+                        if let Some(carry) = drive.take_carry(game, &renderer) {
                             let (l, d) = next_map(game, &mut renderer, carry, args.fog)?;
                             (level, drive) = (l, d);
                             hud = ui::hud::Hud::new(game, &level.name);
@@ -1465,7 +1465,7 @@ impl App {
             state.renderer.animate(whole as u32);
             // Экран темнеет перед другой картой (по настоящему времени); стемнел — переезд следующим кадром.
             if drive.passage_frame(dt) && !drive.modal() {
-                state.loading = drive.take_carry(&self.level);
+                state.loading = drive.take_carry(&self.game, &state.renderer);
             }
             // Въехал в город — панель города; панель велела выехать — выезд.
             if let Some(hud) = state.hud.as_mut() {
@@ -2244,13 +2244,14 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if let Some(s) = ui::splash::image(game, &name) {
         println!("заставка: {s}");
     }
-    // Карта, посещённая в загруженном сейве: её сцена — из сейва (`LoadVisitedMap`).
+    // Посещённая карта (в этой игре или в загруженном сейве): её сцена — записанная при отъезде (`LoadVisitedMap`).
     let map_dir = game.root.join("data/maps").join(&name);
     let mut carry = carry;
     let saved_scene = carry.script.take_saved_map(&name);
     let revisit = saved_scene.is_some();
+    carry.revisit = revisit;
     if let Some(scene) = saved_scene {
-        level::set_scene(&map_dir, Some(scene));
+        level::set_scene(&map_dir, Some(level::visited_scene(game, &map_dir, scene)));
     }
     let loaded = Level::load(game, &name).with_context(|| format!("карта {name}"));
     if revisit && loaded.is_err() {

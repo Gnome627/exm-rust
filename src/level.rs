@@ -316,6 +316,17 @@ pub fn set_scene(map_dir: &std::path::Path, scene: Option<xml::Element>) {
     });
 }
 
+/// Сцена посещённой карты к загрузке (`CServer::LoadVisitedMap`): баррикады записанной при отъезде сцены
+/// убираются, а из сцены самой карты читаются заново — так каждая снова бросает `Probability` и встаёт целой.
+pub fn visited_scene(game: &crate::game::Game, map_dir: &std::path::Path, mut saved: xml::Element) -> xml::Element {
+    let barricade = |o: &xml::Element| o.name == "Object" && o.attr("Prototype").and_then(|p| game.prototype_attr(p, "Class")) == Some("Barricade");
+    saved.children.retain(|o| !barricade(o));
+    if let Ok(own) = xml::load(&map_dir.join("dynamicscene.xml")) {
+        saved.children.extend(own.children.into_iter().filter(|o| barricade(o)));
+    }
+    saved
+}
+
 /// Сцена карты подменена сейвом (загрузка `SAVE_FULL`), а не своя (`SAVE_LEVEL`).
 pub fn scene_is_saved(map_dir: &std::path::Path) -> bool {
     SCENES.with(|s| s.borrow().contains_key(&scene_key(map_dir)))
