@@ -676,6 +676,12 @@ impl Cinematic {
         true
     }
 
+    /// Копия пути по имени (`GetPathByName` после `Load("camera_paths.xml")`).
+    pub fn path_copy(&mut self, name: &str, root: &Path) -> Option<CameraPath> {
+        self.load("camera_paths.xml", root);
+        self.paths.get(name).cloned()
+    }
+
     /// `SetPath`: путь текущего ролика; ролик выключается. Нет пути — путь пуст.
     pub fn set_path(&mut self, name: &str) -> bool {
         self.cam.zoom = 1.0;

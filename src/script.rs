@@ -131,6 +131,8 @@ pub struct Shared {
     pub radio_paused: bool,
     /// `ShowDeathMenu`: меню гибели (`UM_SHOWGAMEMENU` с `DEATH_LEVEL_NAME`), окна сообщений — закрыть отменой.
     pub death_menu: bool,
+    /// Объекты на пути камеры (`CinematicMover`): движок по номеру — что ведёт, путь, сколько прошло.
+    pub movers: HashMap<i32, (i32, crate::cinematic::CameraPath, f32)>,
     /// Рельеф карты (`ObjContainer::GetHeight`).
     pub terrain: Option<Rc<crate::level::Terrain>>,
     /// Города с условным выездом (`TownDlg::SetConditionalClosingForTown`): имя города и карта, нижним регистром.
@@ -1392,6 +1394,22 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
                     })
                 }
+                // `CinematicMover::SetObjAndPath(объект, путь, время)`: объект летит по пути `camera_paths.xml` из того
+                // места, где стоит, за `время` секунд; потом движок убирается.
+                "SetObjAndPath" if class == "CinematicMover" => f!(move |lua, (_, obj, path, time): (Value, i32, mlua::String, f32)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let sh = &mut *sh;
+                    sh.movers.remove(&id);
+                    let Some((pos, rot)) = sh.world.get(obj).filter(|e| e.alive).map(|e| (e.pos, e.rot)) else { return Ok(()) };
+                    let root = sh.cine_root.clone();
+                    let Some(mut p) = sh.cine.path_copy(&text(&path.as_bytes()), &root) else { return Ok(()) };
+                    p.states.insert(0, crate::cinematic::PathState { point: pos, rot, zoom: 1.0, speed: 1.0, fly_time: 0.0 });
+                    p.full_time = time;
+                    p.calc_fly_times(1);
+                    sh.movers.insert(id, (obj, p, 0.0));
+                    Ok(())
+                }),
                 // Орудия под рукой скрипта (`Vehicle::SetCustomControlWeapons`, `…TargetObj`, `…Target`) и огонь
                 // (`FireFromWeaponCustom2`).
                 "SetCustomControlWeapons" if class == "Vehicle" => f!(move |lua, (_, mode): (Value, i32)| {
@@ -2301,6 +2319,7 @@ impl Script {
             music: Vec::new(),
             radio_paused: false,
             death_menu: false,
+            movers: HashMap::new(),
             terrain: None,
             conditional_closing: Default::default(),
             post_effect: None,
@@ -3055,6 +3074,34 @@ impl Script {
         }
         // Сроки взятых квестов (`QuestStateManager::Update` из `ObjContainer::Update`).
         self.quests.update(&LuaEnv(&self.lua));
+        // Движки по путям камеры (`CinematicMover::Update`): место и поворот объекта на этот миг, путь кончился —
+        // движок убирается.
+        {
+            let mut sh = self.shared.borrow_mut();
+            let sh = &mut *sh;
+            let mut done = Vec::new();
+            for (&mover, (obj, path, time)) in sh.movers.iter_mut() {
+                if !sh.world.get(*obj).is_some_and(|e| e.alive) || !sh.world.get(mover).is_some_and(|e| e.alive) {
+                    done.push(mover);
+                    continue;
+                }
+                if let Some((pos, rot, _)) = path.camera_for_time(*time, 1.0) {
+                    sh.world.commands.push(Command::SetPosition(*obj, pos));
+                    sh.world.commands.push(Command::SetRotation(*obj, rot));
+                    if let Some(e) = sh.world.get_mut(*obj) {
+                        (e.pos, e.rot) = (pos, rot);
+                    }
+                }
+                *time += dt;
+                if *time >= path.full_time {
+                    done.push(mover);
+                }
+            }
+            for m in done {
+                sh.movers.remove(&m);
+                sh.world.remove(m);
+            }
+        }
         let mut due = Vec::new();
         {
             let mut sh = self.shared.borrow_mut();
