@@ -51,6 +51,7 @@ mod effects;
 mod particles;
 mod radio;
 mod video;
+mod walkers;
 mod breakage;
 mod gadgets;
 mod weapongroups;

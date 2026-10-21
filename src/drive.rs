@@ -3172,6 +3172,16 @@ impl Drive {
     fn blast(&mut self, game: &Game, level: &Level, wave: Wave) {
         self.wave_count += 1;
         let Wave { at, blast, attacker, gun } = wave;
+        // Пешеходы в шаре волны гибнут (`CollidePhysicUnitAndBlastWave`: `AT_DEATH1`, `SetState(DEAD)`); засчитан —
+        // хозяин орудия.
+        let near: Vec<i32> = self.script.as_ref().map_or(Vec::new(), |s| {
+            let sh = s.shared.borrow();
+            sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, _)| sh.world.get(id).filter(|e| e.alive && e.pos.distance(at) < blast.radius).map(|_| id)).collect()
+        });
+        let by = attacker.filter(|_| gun.is_some()).and_then(|w| self.entity_of(w));
+        for id in near {
+            self.kill_walker(id, by, crate::anim::DEATH1);
+        }
         // `BlastWave::Update`: эффект волны (`Effect`) на первом шаге.
         if let Some(effect) = blast.proto.and_then(|p| game.prototype_order().get(p)).and_then(|p| game.prototype_attr(p, "Effect")).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
             self.effect(&effect, at);
@@ -4151,6 +4161,8 @@ impl Drive {
             }
         }
         self.deaths.clear();
+        self.run_over_walkers();
+        let Some(script) = self.script.as_mut() else { return };
         deaths.append(&mut self.dead_names);
         script.update(dt, &deaths, &mut self.inside);
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
@@ -5055,7 +5067,10 @@ impl Drive {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.placed_models.insert(id, handle);
                 }
-                self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
+                // Пешеход (`PhysicUnit`) без тела (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет.
+                if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
+                    self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
+                }
                 self.placed += 1;
                 continue;
             }
@@ -5633,6 +5648,64 @@ impl Drive {
     /// (снаряды, осколки, масло и дым — они не в реестре), без банд зон заражения (`InfectionTeam`) и без
     /// предметов, которых не было на прилавках при загрузке карты (`Workshop::OnSaveVisitedMap`).
     /// Дальше — новая карта с этим `Carry`.
+    /// Машины и пешеходы (`CollidePhysicUnitAndVehicle`): задевший пешехода на ходу (быстрее 0,1 м/с) — давит его
+    /// (`AT_DEATH2`, `SetState(DEAD)`), стоящая машина его останавливает (`OnCollideWithStandingVehicle`).
+    fn run_over_walkers(&mut self) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let mut killed = Vec::new();
+        {
+            let mut sh = shared.borrow_mut();
+            let sh = &mut *sh;
+            let walkers: Vec<(i32, Vec3)> = sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, _)| sh.world.get(id).filter(|e| e.alive).map(|e| (id, e.pos))).collect();
+            for (id, pos) in walkers {
+                for n in 0..self.entities.len() {
+                    let Some(unit) = (if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
+                    if unit.dead || unit.gone || unit.hidden {
+                        continue;
+                    }
+                    let place = self.physics.car_transform(&unit.car);
+                    let local = place.inverse().transform_point3(pos + Vec3::Y * 0.9);
+                    let half = unit.size * 0.5 + Vec3::new(0.3, 0.0, 0.3);
+                    if local.x.abs() > half.x || local.z.abs() > half.z || local.y.abs() > half.y + 1.0 {
+                        continue;
+                    }
+                    if self.physics.car_speed(&unit.car).abs() >= 0.1 {
+                        killed.push((id, self.entities[n], crate::anim::DEATH2));
+                    } else {
+                        let rand = &mut sh.rand;
+                        if let Some(a) = sh.world.walkers.get_mut(&id).and_then(|w| w.bump(&mut || rand.unit())) {
+                            sh.world.commands.push(crate::world::Command::NodeAction(id, a, true));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        for (id, by, action) in killed {
+            self.kill_walker(id, by, action);
+        }
+    }
+
+    /// Гибель пешехода (`PhysicUnit::SetState(DEAD)`): анимация гибели, событие смерти, у убитого игроком —
+    /// статистика `PeoplesKilled`; тело лежит минуту.
+    fn kill_walker(&mut self, id: i32, by: Option<i32>, action: usize) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let sh = &mut *sh;
+        let Some(w) = sh.world.walkers.get_mut(&id).filter(|w| w.dead.is_none()) else { return };
+        w.dead = Some(60.0);
+        sh.world.commands.push(crate::world::Command::NodeAction(id, action, true));
+        let name = sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default();
+        if let Some(e) = sh.world.get_mut(id) {
+            e.alive = false;
+        }
+        if by.is_some() && by == sh.world.player_vehicle() {
+            let level = sh.world.level_name.clone();
+            sh.world.stats.add_int(crate::stats::PEOPLES_KILLED, &level, 1);
+        }
+        self.dead_names.push(name);
+    }
+
     /// Снять орудия машины (`Vehicle::TakeOffAllGuns`): у машины боя — части орудий слетают с глаз и
     /// орудий больше нет, у машины из реестра (игрок) — части орудий уходят из гнёзд.
     fn take_off_guns(&mut self, id: i32) {

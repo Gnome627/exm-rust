@@ -1394,6 +1394,25 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
                     })
                 }
+                // Пути пешехода (`PhysicUnit::AddWalkPathByName`, `SetWalkPathByName`) — пути карты.
+                "AddWalkPathByName" | "SetWalkPathByName" if class == "PhysicUnit" => {
+                    let set = key == "SetWalkPathByName";
+                    f!(move |lua, (_, name): (Value, mlua::String)| {
+                        let name = text(&name.as_bytes());
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let w = &mut sh.world;
+                        let path = w.external_paths.get(&name).cloned().unwrap_or_default();
+                        let proto = w.get(id).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
+                        let props = w.walker_props.get(&proto).copied().unwrap_or_default();
+                        let walker = w.walkers.entry(id).or_insert_with(|| crate::walkers::Walker::new(props));
+                        let ok = if set { walker.set_path(&name, &path) } else { walker.add_path(&name, &path) };
+                        if !ok {
+                            println!("Error: path '{name}' не {} пешеходу {id}", if set { "задан" } else { "добавлен" });
+                        }
+                        Ok(ok)
+                    })
+                }
                 // `CinematicMover::SetObjAndPath(объект, путь, время)`: объект летит по пути `camera_paths.xml` из того
                 // места, где стоит, за `время` секунд; потом движок убирается.
                 "SetObjAndPath" if class == "CinematicMover" => f!(move |lua, (_, obj, path, time): (Value, i32, mlua::String, f32)| {
@@ -3074,6 +3093,50 @@ impl Script {
         }
         // Сроки взятых квестов (`QuestStateManager::Update` из `ObjContainer::Update`).
         self.quests.update(&LuaEnv(&self.lua));
+        // Пешеходы (`PhysicUnit::Update`): ход по путям, место на земле, анимации, конец пути; погибший лежит
+        // минуту (`RagDoll::SetDeadTimer`) и пропадает.
+        {
+            let mut sh = self.shared.borrow_mut();
+            let sh = &mut *sh;
+            let player = sh.world.player_vehicle().and_then(|v| sh.world.get(v)).filter(|e| e.alive).map(|e| e.pos);
+            let dist = sh.combat.walk_dist;
+            let ids: Vec<i32> = sh.world.walkers.keys().copied().collect();
+            for id in ids {
+                let Some((pos, rot)) = sh.world.get(id).map(|e| (e.pos, e.rot)) else { continue };
+                let rand = &mut sh.rand;
+                let mut rand01 = || rand.unit();
+                let Some(w) = sh.world.walkers.get_mut(&id) else { continue };
+                if let Some(t) = w.dead.as_mut() {
+                    *t -= dt;
+                    if *t <= 0.0 {
+                        sh.world.walkers.remove(&id);
+                        sh.world.commands.push(Command::Kill(id));
+                    }
+                    continue;
+                }
+                let step = w.update(dt, pos, rot * Vec3::Z, player, dist, &mut rand01);
+                if let Some(mut p) = step.pos {
+                    p.y = sh.terrain.as_ref().map_or(p.y, |t| t.height(p.x, p.z));
+                    sh.world.commands.push(Command::SetPosition(id, p));
+                    if let Some(e) = sh.world.get_mut(id) {
+                        e.pos = p;
+                    }
+                }
+                if let Some(d) = step.dir {
+                    let r = Quat::from_rotation_y(d.x.atan2(d.z));
+                    sh.world.commands.push(Command::SetRotation(id, r));
+                    if let Some(e) = sh.world.get_mut(id) {
+                        e.rot = r;
+                    }
+                }
+                if let Some(a) = step.action {
+                    sh.world.commands.push(Command::NodeAction(id, a, true));
+                }
+                if step.reached {
+                    sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                }
+            }
+        }
         // Движки по путям камеры (`CinematicMover::Update`): место и поворот объекта на этот миг, путь кончился —
         // движок убирается.
         {

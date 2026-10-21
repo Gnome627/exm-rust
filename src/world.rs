@@ -325,6 +325,9 @@ pub struct World {
     pub custom_weapons: HashMap<i32, (i32, Vec3, i32)>,
     /// Огонь орудий по команде скрипта (`FireFromWeaponCustom2(вкл, цель)` → `Gun::Fire`): держится, пока не выключат.
     pub custom_fire: HashMap<i32, (bool, i32)>,
+    /// Пешеходы (`PhysicUnit`) по номеру и числа их прототипов (нижним регистром).
+    pub walkers: std::collections::BTreeMap<i32, crate::walkers::Walker>,
+    pub walker_props: HashMap<String, crate::walkers::Props>,
     pub new_trailers: std::collections::HashSet<i32>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
@@ -498,6 +501,16 @@ impl World {
             })
             .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
+        // Пешеходы (`PhysicUnitPrototypeInfo::LoadFromXML`): `TurnSpeed` — в градусах.
+        let d = crate::walkers::Props::default();
+        w.walker_props = game
+            .prototype_names()
+            .filter(|n| game.prototype_attr(n, "Class") == Some("PhysicUnit"))
+            .map(|n| {
+                let f = |k: &str, v: f32| game.prototype_f32(n, k).unwrap_or(v);
+                (n.to_ascii_lowercase(), crate::walkers::Props { walk_speed: f("WalkSpeed", d.walk_speed), turn_speed: f("TurnSpeed", 1.0).to_radians(), max_stand: f("MaxStandTime", d.max_stand) })
+            })
+            .collect();
         let scene = crate::level::read_scene(&map_dir.join("dynamicscene.xml")).ok();
         w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
         w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
@@ -1120,6 +1133,11 @@ impl World {
         }
         if let Some(p) = e.parent {
             self.entities[p as usize].children.push(id);
+        }
+        // Пешеход (`PhysicUnit`): ходит, если дадут путь, и гибнет под колёсами в любом случае.
+        if e.class == "PhysicUnit" {
+            let props = self.walker_props.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or_default();
+            self.walkers.entry(id).or_insert_with(|| crate::walkers::Walker::new(props));
         }
         if own.is_some() {
             self.entities[id as usize] = e;

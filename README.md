@@ -93,11 +93,15 @@ Shift — быстрее, колесо — скорость. Esc в езде о�
 - Ломаемые объекты упрощены: сорванный объект падает свободным телом, а в оригинале деревья остаются на
   шарнире и отгибаются, бочки сменяются битой моделью с эффектом (`DestroyedModel` сделан только у дотов);
   масса сорванного занижена.
-- Кусты и вода не тормозят машину; провода не рвутся.
+- Кусты и вода не тормозят машину; провода не рвутся. Кукла (`RagDoll`, `JointedObj`: тела по геометрии костей
+  модели и шарниры) — на ней держатся и провода, и гибель пешехода: сейчас погибший пешеход стоит минуту и пропадает.
 - Тяжёлая машина, наехав на низкую чужую, может на ней повиснуть: колёса опираются только на неподвижное.
 - Масса груза в массе машины (`RefreshMass`), масло и дымовая завеса; турбо — проверить, работает ли как гаджет.
 
 **ИИ и скрипты**
+- Боссы: `Boss03` (дирижабль Оракула, `r1m3`), `BossMetalArm` (кран, `r1m4`), `Boss02` с грузами `BossMetalArmLoad`
+  и `Boss04` со станцией и дронами (`r2m1`) — классов нет вовсе; их методы (`NextState`, `NoticePlayer`,
+  `SetJustMovedContainerToBlock`) и окно босса (`MainGameInterface:SetupForBoss`) молчат.
 - Высота для снайпера — рельеф без построек (`GetHeightWithCollisions`).
 - Машина ИИ на внешнем пути (скрипта) не объезжает препятствия.
 - Генератор не кладёт товары в кузов банд и не выдаёт аффиксы их орудиям (в магазине аффиксы есть).
@@ -1396,6 +1400,52 @@ engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --drive 8 --t
 боевая проверка `--part CABIN_SMALL_GUN hurricane01` на старте `r1m1` даёт 0 выстрелов (на старте
 другая машина, проверку обновить); сверить с оригиналом свои числа `HULL_FLOOR`, `RAY_HEADROOM`,
 `SUSPENSION_REST`.
+
+## Проход по API скриптов (21.10.2026)
+
+Все вызовы `объект:Метод(` и глобальных функций из Lua игры (`data/scripts`, триггеры, катсцены и реплики карт) сверены
+с движком, а на сюжетных картах тела всех триггеров вызваны принудительно (`pcall` по `trigger*`) — так ловится и то,
+до чего обычный прогон не доходит. Незнакомый метод движок глушит заглушкой («скриптам не хватило»), а незнакомая
+глобальная функция обрывает весь триггер — с них и начато. Сделано по оригиналу:
+- глобальные: `ShowDeathMenu` (меню гибели; окна сообщений закрываются отменой — `CloseAllModalWithCancelRet`),
+  `ShowHostileVehicles` (банды зон и команды врагов игрока замирают и прячутся — `Team::SetTeamFrozen` →
+  `ShowVehicle`, `Frozen` в сейве), `SetGameSpeed` (масштаб времени), `SetCameraPos` (оригинал только читает аргументы),
+  `Assert`. Без `SetGameSpeed` обрывался `GameCamera` из `server.lua` в конце каждой катсцены; теперь он, как в
+  оригинале, доходит до `RemoveAPlayer` (в CR нет ни этой функции, ни `Destroy_Actors` — ошибка самой игры);
+- скорость и момент машины: `SetCruisingSpeed`, `LimitMaxSpeed`/`UnlimitMaxSpeed`, `SetMaxSpeed`, `SetMaxTorque`,
+  `SetForcedMaxTorque`/`ResetForcedMaxTorque` и их `Get…` (`World::speeds`, бой накладывает каждый шаг). Крейсерская
+  скорость — по оригиналу: у машины команды не больше 50 км/ч (`Team::AddChild`), на внешнем пути и под управлением
+  скрипта машина едет крейсерской, предел — только у игрока и в атаке; `CruisingSpeed` и `MaxSpeed`/`MaxTorque`
+  кабины — в сейве;
+- `Obj:AddModifier`, прицеп из скриптов, `Trigger:AddEvent` (раздел ниже); список объектов триггера
+  (`AddTriggeredObjectID`, `GetTriggeredObjectAmount`/`ID`, `ObjectIDs` в сейве); `SetNameFromScript`;
+  `SetCanBeDistractedFromMoving` (на внешнем пути машина стреляет); `HoldFire` (у машины и команды);
+  `TakeOffAllGuns`; `GetFuel`/`GetMaxFuel` (машина и игрок); `BreakableObject:SetEnabled`/`SetDestroyed`;
+  `InfectionZone:IsPlayerInside`/`ResetTimeOut`; `g_ObjContainer:GetHeight`; консоль `executeCommand`
+  (`cinematic_spring_coeff` — пружина камеры катсцены, `g_postEffect` — запоминается до постэффектов);
+- условный выезд из города (`TownDlg:SetConditionalClosingForTown`, `IsTownWithConditionalClosing`): выезд кнопкой
+  или `Esc` не закрывает панель, город получает `GE_TOWN_CONDITIONAL_CLOSING` (`MotherPanel::Hide` без `bForce`), а
+  `LeaveTown` скриптов выезжает с силой. Пешт (`r1m3`) спрашивает про мост и берёт 250;
+- орудия под рукой скрипта (`SetCustomControlWeapons`, `…TargetObj`, `…Target`, `FireFromWeaponCustom2`): у машины на
+  своём управлении орудия смотрят на точку или объект, огонь держится до выключения (`Gun::Fire`), стреляет орудие,
+  которое достаёт цель (`isLookAtPoint`);
+- `CinematicMover:SetObjAndPath` — объект летит по пути `camera_paths.xml` из своего места (первая точка — объект,
+  `CalcFlyTimes`), по концу движок убирается; подлодка `r1m4`, дирижабль `r1m3`, дроны `r2m1`;
+- пешеходы (`PhysicUnit`, `src/walkers.rs`): `AddWalkPathByName`, `SetWalkPathByName` — пути карты; стоят случайное
+  время до `MaxStandTime`, поворачиваются (`TurnSpeed`), идут (`WalkSpeed`), в конце пути — `GE_TARGET_REACHED` и
+  другой путь, дальше `DistToTurnOffPhysics` от машины игрока замирают; под колёсами (быстрее 0,1 м/с) и от взрыва
+  гибнут (`SetState(DEAD)`, `PeoplesKilled` у убитых игроком), стоящая машина их останавливает. Без этого
+  `CreateHuman` из `server.lua` возвращал `nil`, и катсцены `r3m1`, `r3m2`, `r4m1` теряли людей.
+Попутно: под панелью (снаряжение, город) скрипты идут с нулевым временем — пауза оригинала (`CMiracle3d::Pause`) это
+масштаб времени 0, сервер обновляется, и события доходят до триггеров; события, поднятые объектами (`CauseEvent`),
+доходят до триггеров с любым именем события, а не только с тремя.
+Проверка: обход триггеров (`--lua-at 1 'for k,v in pairs(_G) do … pcall(v, GetEntityByName(…)) … end'`) на всех
+сюжетных картах — осталось только «ShowMsgBox вне триггера» (окна при принудительном вызове) и боссы; Пешт —
+`r1m3 --skip-intro --throttle 0 --lua 'SetConditionalClosingForTown("Pesht","r1m3",true)' --lua-at 0.5
+'GetPlayerVehicle():SetPosition(CVector(4066.173,178,3719.060))' --press 1.5 IM_CAR_HORN --press 6 KEY_ESCAPE
+--press 9 KEY_ENTER --drive 14` — окна 8805 и 6006; пешеход — `r1m1 --car 2938 2352 0 --throttle 1 --lua-at 0.2
+'CreateHuman("Human",1100,CVector(2938,0,2374),"Walker1","fun1road")' --drive 5` (с путём ходит, под машиной гибнет).
+Тесты `walkers::tests::walks_path`.
 
 ## Прицеп из скриптов и модификаторы (21.10.2026)
 
