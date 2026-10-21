@@ -1521,6 +1521,8 @@ pub struct Drive {
     /// модели снимет `sync`.
     placed_models: HashMap<i32, usize>,
     unplaced: Vec<usize>,
+    /// Анимации пустышек от скриптов, ждущие рендера (`Command::NodeAction`, `NextForAnimation`).
+    dummy_anims: Vec<Command>,
     pub camera_up: Vec3,
     pub camera_zoom: f32,
     pub town_entered: bool,
@@ -1873,6 +1875,7 @@ impl Drive {
             cine_owned: false,
             skip_intro: None,
             placed_models: HashMap::new(),
+            dummy_anims: Vec::new(),
             unplaced: Vec::new(),
             camera_up: Vec3::Y,
             camera_zoom: 1.0,
@@ -4230,6 +4233,27 @@ impl Drive {
                         self.custom.remove(&id);
                     }
                 }
+                // Анимация пустышки — рендеру в `sync` (люди катсцен: `CreateNewDummyObject` и сразу `SetNodeAction`).
+                Command::NodeAction(..) | Command::NextForAnimation(..) => self.dummy_anims.push(command),
+                _ => {}
+            }
+        }
+    }
+
+    /// Анимации пустышек скриптов (`SetNodeAction`, `SetNextForAnimation`) — их моделям в рендере.
+    fn sync_dummy_anims(&mut self, game: &Game, renderer: &mut Renderer) {
+        for command in std::mem::take(&mut self.dummy_anims) {
+            match command {
+                Command::NodeAction(id, action, restart) => {
+                    if let Some(&h) = self.placed_models.get(&id) {
+                        renderer.set_dynamic_action(game, h, action, restart);
+                    }
+                }
+                Command::NextForAnimation(id, action, next) => {
+                    if let Some(&h) = self.placed_models.get(&id) {
+                        renderer.set_dynamic_next(h, action, next);
+                    }
+                }
                 _ => {}
             }
         }
@@ -4788,13 +4812,15 @@ impl Drive {
             // Пустышка или узел с моделью (`DummyObject`, `SgNodeObject`) и ломаемый объект из
             // скрипта: модель встаёт в мир неподвижной и твёрдой.
             if kind != Kind::Vehicle(None) {
-                let (model, scale) = {
+                let (model, scale, skin) = {
                     let sh = shared.borrow();
                     let e = sh.world.get(id);
-                    (e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase)), e.map_or(1.0, |e| e.scale))
+                    let model = e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase));
+                    (model, e.map_or(1.0, |e| e.scale), e.map_or(0, |e| e.skin.max(0) as usize))
                 };
                 let Some(model) = model.filter(|m| game.model_file(m).is_some()) else { continue };
-                if let Some(handle) = renderer.add_dynamic(game, &model) {
+                // Скин пустышки — `SetSkin` скрипта (`CreateNewDummyObject(…, skin)`: Феликс 1, отец 2).
+                if let Some(handle) = renderer.add_dynamic_look(game, &model, skin, 0) {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.placed_models.insert(id, handle);
                 }
@@ -5127,6 +5153,7 @@ impl Drive {
         }
         self.rebuild_player(game, renderer);
         self.spawn_scripted(game, level, renderer);
+        self.sync_dummy_anims(game, renderer);
         for h in self.unplaced.drain(..) {
             renderer.set_dynamic(h, Mat4::from_scale(Vec3::ZERO));
             renderer.release_dynamic(h);

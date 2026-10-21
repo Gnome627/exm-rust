@@ -344,6 +344,8 @@ pub struct Renderer {
     dynamic: Vec<ModelGpu>,
     /// Модель и скин каждой подвижной и её радиус.
     dynamic_keys: Vec<(ModelKey, f32)>,
+    /// Правки `SetNextForAnimation` по моделям (действие, следующее) — для подвижных, заведённых после правки.
+    anim_next: HashMap<String, Vec<(usize, Option<usize>)>>,
     /// Матрица каждой подвижной в мире и эффекты на её точках (`ModelEffectList`); события эффектов — звуку.
     dynamic_world: Vec<Mat4>,
     dynamic_effects: Vec<crate::effects::ModelEffects>,
@@ -1183,6 +1185,7 @@ impl Renderer {
             static_keys,
             dynamic: Vec::new(),
             dynamic_keys: Vec::new(),
+            anim_next: HashMap::new(),
             dynamic_world: Vec::new(),
             dynamic_effects: Vec::new(),
             effects_lib: std::sync::Arc::new(crate::effects::Library::load(game)),
@@ -1323,8 +1326,12 @@ impl Renderer {
         }
         self.cached(game, &key)?;
         let (mut meshes, materials, radius, model) = self.dynamic_cache[&key].clone();
-        // Анимированной модели — свои буферы вершин двигающихся мешей.
-        let anim = Animated::new(model.clone(), &meshes).map(|a| {
+        // Анимированной модели — свои буферы вершин двигающихся мешей и правки `SetNextForAnimation` модели.
+        let edits = self.anim_next.get(&key.0).cloned().unwrap_or_default();
+        let anim = Animated::new(model.clone(), &meshes).map(|mut a| {
+            for (action, next) in edits {
+                a.clips.set_next(action, next);
+            }
             for &i in &a.meshes {
                 if let Some(m) = model.meshes.get(meshes[i].source) {
                     meshes[i].vertices = vertex_buffer(&self.device, &m.vertices);
@@ -1565,6 +1572,23 @@ impl Renderer {
             let (skin, _) = game.action_look(&model, a);
             if skin >= 0 {
                 self.set_dynamic_skin(game, handle, skin as usize);
+            }
+        }
+    }
+
+    /// `SetNextForAnimation` подвижной (`PhysicBody::SetNextForAnimation`). Оригинал меняет `m_nextAnimation`
+    /// самой модели в сервере моделей (`m_srvId` узла общий у всех узлов модели), поэтому правка ложится на все
+    /// подвижные этой модели — и на те, что заведут потом.
+    pub fn set_dynamic_next(&mut self, handle: usize, action: usize, next: Option<usize>) {
+        let Some(model) = self.dynamic_keys.get(handle).map(|k| k.0 .0.clone()) else { return };
+        let edits = self.anim_next.entry(model.clone()).or_default();
+        edits.retain(|e| e.0 != action);
+        edits.push((action, next));
+        for (gpu, (key, _)) in self.dynamic.iter_mut().zip(&self.dynamic_keys) {
+            if key.0 == model {
+                if let Some(a) = gpu.anim.as_mut() {
+                    a.clips.set_next(action, next);
+                }
             }
         }
     }

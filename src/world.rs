@@ -107,6 +107,11 @@ pub enum Command {
     Throttle(i32, f32),
     LinearVelocity(i32, f32),
     CustomControl(i32, bool),
+    /// `SimplePhysicObj::SetNodeAction(действие, restart)`: анимация действия модели объекта.
+    NodeAction(i32, usize, bool),
+    /// `SimplePhysicObj::SetNextForAnimation(действие, следующее)`: что играть после анимации действия
+    /// (`None` — встать на последнем кадре). Меняет модель, а не узел: действует на все её экземпляры.
+    NextForAnimation(i32, usize, Option<usize>),
 }
 
 impl Command {
@@ -115,6 +120,7 @@ impl Command {
         match *self {
             Command::SetPosition(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
+            Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) => id,
         }
     }
 }

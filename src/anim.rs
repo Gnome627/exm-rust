@@ -57,6 +57,16 @@ impl Clips {
     pub fn has(&self, action: usize) -> bool {
         self.remap.get(action).is_some_and(|&r| r >= 0)
     }
+
+    /// `AnimatedModel::SetNextForAnimation`: после анимации действия `action` — анимация действия `next`
+    /// (`None` или действие без анимации — встать на последнем кадре).
+    pub fn set_next(&mut self, action: usize, next: Option<usize>) {
+        let Some(&idx) = self.remap.get(action) else { return };
+        let to = next.and_then(|n| self.remap.get(n).copied()).unwrap_or(-1);
+        if let Some(slot) = usize::try_from(idx).ok().and_then(|i| self.next.get_mut(i)) {
+            *slot = to;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

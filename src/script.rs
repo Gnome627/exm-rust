@@ -1202,9 +1202,24 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     shared(lua).borrow_mut().world.commands.push(Command::CustomControl(id, truthy(&v)));
                     Ok(())
                 }),
-                // Анимация моделей (`AnimatedModel::SetNodeAction`, `SetNextForAnimation`) — этап 6:
-                // модели пока стоят без анимации.
-                "SetNodeAction" | "SetNextForAnimation" => f!(move |_, _: Variadic<Value>| Ok(())),
+                // Анимация модели объекта (`SimplePhysicObj::SetNodeAction`, `SetNextForAnimation` → `PhysicBody`):
+                // `restart` скрипты не передают — `asBool` от nil, ложь. Действий у модели 32 (вне 0…31 анимации
+                // нет); следующее вне -1…31 `PhysicBody::SetNextForAnimation` пропускает.
+                "SetNodeAction" => f!(move |lua, (_, action, restart): (Value, Value, Value)| {
+                    let action = num(&action) as i32;
+                    if (0..32).contains(&action) {
+                        shared(lua).borrow_mut().world.commands.push(Command::NodeAction(id, action as usize, truthy(&restart)));
+                    }
+                    Ok(())
+                }),
+                "SetNextForAnimation" => f!(move |lua, (_, action, next): (Value, Value, Value)| {
+                    let (action, next) = (num(&action) as i32, num(&next) as i32);
+                    if (0..32).contains(&action) && (-1..32).contains(&next) {
+                        let next = usize::try_from(next).ok();
+                        shared(lua).borrow_mut().world.commands.push(Command::NextForAnimation(id, action as usize, next));
+                    }
+                    Ok(())
+                }),
                 "GetReward" if class.starts_with("DynamicQuest") => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.dynamic.get(id).map_or(0, |q| q.reward))),
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }

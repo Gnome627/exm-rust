@@ -317,11 +317,8 @@ impl ModelWnd {
 
     /// `AnimatedModel::SetNextForAnimation`: после анимации действия `action` — анимация действия `next`.
     pub fn set_next(&mut self, action: usize, next: Option<usize>) {
-        let Some(a) = self.anim.as_mut() else { return };
-        let Some(&idx) = a.clips.remap.get(action) else { return };
-        let to = next.and_then(|n| a.clips.remap.get(n).copied()).unwrap_or(-1);
-        if let Some(slot) = usize::try_from(idx).ok().and_then(|i| a.clips.next.get_mut(i)) {
-            *slot = to;
+        if let Some(a) = self.anim.as_mut() {
+            a.clips.set_next(action, next);
         }
     }
 
