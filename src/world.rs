@@ -120,6 +120,8 @@ pub enum Command {
     Break(i32, bool),
     /// `InfectionZone::ResetTimeOut`: волна — сразу.
     ResetZone(i32),
+    /// Приказ боссу из скрипта (`Boss03::NoticePlayer`, `StartPlacingDrone`, `StartMoving`).
+    Boss(i32, BossOrder),
     /// Модификатор свойства (`Obj::AddModifier` → `ApplyModifier` в `Update`): машине — `hp`, `maxhp`, `fuel`,
     /// `maxfuel`.
     Modify(i32, String, Modifier),
@@ -196,7 +198,7 @@ impl Command {
             Command::SetPosition(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
-            Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) => id,
+            Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
         }
     }
 }
@@ -325,6 +327,8 @@ pub struct World {
     pub custom_weapons: HashMap<i32, (i32, Vec3, i32)>,
     /// Огонь орудий по команде скрипта (`FireFromWeaponCustom2(вкл, цель)` → `Gun::Fire`): держится, пока не выключат.
     pub custom_fire: HashMap<i32, (bool, i32)>,
+    /// Сколько дронов держит босс (`Boss03PrototypeInfo::m_maxDrones`) — для `StartPlacingDrone`.
+    pub boss_max_drones: HashMap<i32, usize>,
     /// Пешеходы (`PhysicUnit`) по номеру и числа их прототипов (нижним регистром).
     pub walkers: std::collections::BTreeMap<i32, crate::walkers::Walker>,
     pub walker_props: HashMap<String, crate::walkers::Props>,
@@ -384,6 +388,8 @@ pub struct World {
     pub saved_ais: HashMap<i32, xml::Element>,
     /// Узлы команд из сейва (без детей-объектов): путь, строй, ход каравана.
     pub saved_teams: HashMap<i32, xml::Element>,
+    /// Узлы боссов из сейва: ход (`Runtime`) и части (`Parts`) — их ставит бой (`Drive::spawn_boss03`).
+    pub saved_bosses: HashMap<i32, xml::Element>,
     /// Мир собран из сцены сейва (у объектов есть `ObjectId`): их ход — из сейва, а не по прототипу.
     pub from_save: bool,
     /// Статистика игрока (`StatisticManager`): общая на всю игру — при переезде переходит в новый мир.
@@ -678,6 +684,11 @@ impl World {
                 let mut t = obj.clone();
                 t.children.retain(|c| c.name != "Object");
                 self.saved_teams.insert(id, t);
+            }
+            if crate::script::is_boss(&self.entities[id as usize].class) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
+                let mut b = obj.clone();
+                b.children.retain(|c| c.name == "Runtime" || c.name == "Parts");
+                self.saved_bosses.insert(id, b);
             }
             self.load_saved(game, obj, id);
             if obj.attr("OpenGateToPlayer").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")) {
@@ -1722,6 +1733,14 @@ pub const GROUND: i32 = -100;
 
 /// Ящик, который ставится на землю для того, что не влезло в машину.
 pub const GROUND_CHEST: &str = "someChest";
+
+/// Приказ боссу из скрипта.
+#[derive(Clone, Debug)]
+pub enum BossOrder {
+    NoticePlayer,
+    StartPlacingDrone,
+    StartMoving(Vec3, Vec3),
+}
 
 /// Что класс объекта значит для движка.
 pub fn kind_of_class(class: &str) -> Kind {

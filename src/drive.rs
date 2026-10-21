@@ -414,6 +414,8 @@ struct Piece {
     /// эффектов (`SetNodeAnimAction`).
     effects: Option<Vec<usize>>,
     anim: Option<usize>,
+    /// `SetAnimationStopped`, ждущий рендера.
+    stop: Option<bool>,
     /// Здоровье групп мешей и их варианты (`m_modelParts`; `None` — ещё не заведены или групп нет).
     groups: Option<crate::breakage::Groups>,
     /// Узлы рендера дыма разрушенных групп (`jadedEffect`): группа и номер узла.
@@ -495,6 +497,11 @@ pub struct Unit {
     max_speed: f32,
     recollection: combat::Recollection,
     gunner: Gunner,
+    /// Логика босса (`Boss03`): тело — кинематическое, место ставит она; действие, которое играет отсек выпуска
+    /// (`GetNodeRealAnimAction`, с рендера), и велела ли она на этом шаге стрелять по игроку.
+    boss: Option<Box<crate::bosses::Boss03>>,
+    boss_anim: Option<usize>,
+    boss_aim: bool,
 }
 
 /// Машина игрока для интерфейса: здоровье, топливо, скорость, прочность кабины и кузова.
@@ -510,6 +517,13 @@ pub struct PlayerStatus {
     pub cabin: Option<(f32, f32)>,
     pub basket: Option<(f32, f32)>,
     pub position: Vec3,
+}
+
+/// Босс в окне здоровья (`BossIndicatorWnd`): прототип, имя объекта, здоровье — сейчас и наибольшее (`GetBossHealth`).
+pub struct BossStatus {
+    pub prototype: String,
+    pub name: String,
+    pub health: (f32, f32),
 }
 
 /// Сведения о цели (`TargetInfoWnd`): имя объекта сцены и прототип, группировка и отношение
@@ -553,6 +567,7 @@ struct Gunner {
 impl Unit {
     fn new(game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, spec: &vehicle::VehicleSpec, pos: Vec3, rot: Quat, belong: i32) -> Self {
         let car = physics.add_car(spec, pos, rot);
+        physics.set_belong(&car, belong);
         let half_of = |i: usize| spec.hull.iter().find(|h| h.0 == i).map_or(Vec3::splat(0.3), |h| h.2);
         let piece = |model: &str, handle, local, half| Piece {
             model: model.to_string(),
@@ -574,6 +589,7 @@ impl Unit {
             anim: None,
             groups: None,
             jaded_keys: Vec::new(),
+            stop: None,
         };
         let parts: Vec<Piece> = spec
             .parts
@@ -659,6 +675,9 @@ impl Unit {
             max_speed: spec.max_speed / 3.6,
             recollection: combat::Recollection::default(),
             gunner: Gunner::default(),
+            boss: None,
+            boss_anim: None,
+            boss_aim: false,
         }
     }
 
@@ -1108,6 +1127,13 @@ impl Unit {
             if let Some(a) = piece.anim.take() {
                 renderer.set_dynamic_anim_action(h, a, true);
             }
+            if let Some(stop) = piece.stop.take() {
+                renderer.set_dynamic_manual(h, stop);
+            }
+        }
+        if self.boss.is_some() {
+            let spawner = self.parts.iter().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER));
+            self.boss_anim = spawner.and_then(|p| p.handle).and_then(|h| renderer.dynamic_real_action(h));
         }
         let chassis = physics.car_transform(&self.car);
         for i in 0..self.parts.len() {
@@ -1588,6 +1614,8 @@ pub struct Drive {
     inside: HashSet<(i32, i32)>,
     /// Машины и постройки, созданные скриптами: появятся в мире при ближайшей синхронизации.
     spawn: Vec<i32>,
+    /// Скорость, с которой машина встаёт в мир (дрон из отсека босса: `SetLinearVelocity(0, -2, 0)`).
+    drop_velocity: HashMap<i32, Vec3>,
     /// Сколько построек и машин скрипты поставили в мир.
     pub placed: u32,
     pub spawned_cars: u32,
@@ -1933,6 +1961,7 @@ impl Drive {
             deaths: Vec::new(),
             inside: HashSet::new(),
             spawn: Vec::new(),
+            drop_velocity: HashMap::new(),
             placed: 0,
             spawned_cars: 0,
             camera_height: spec.camera_height,
@@ -2088,6 +2117,9 @@ impl Drive {
         };
         if god {
             return 0.0;
+        }
+        if let Some(i) = Some(victim).and_then(|v| if let Who::Other(i) = v { Some(i) } else { None }).filter(|&i| self.others[i].boss.is_some()) {
+            return self.hurt_boss(i, part, raw);
         }
         let coeff = match (victim, agent) {
             (Who::Player, Agent::Shell | Agent::Wave) => game.difficulty.coeffs().enemy_weapon_coeff,
@@ -3643,7 +3675,9 @@ impl Drive {
 
     /// Сведения о цели для интерфейса (`TargetInfoWnd`): только о живой машине или турели.
     pub fn info_status(&self, level: &Level) -> Option<InfoStatus> {
-        let who = self.info.filter(|&w| self.alive(w))?;
+        // Окно сведений — только у машин и турелей (`TargetInfoWnd::IsObjClassValidForInfo`): босс целью сведений
+        // бывает (`InfoCone`), а окна над ним нет.
+        let who = self.info.filter(|&w| self.alive(w) && self.unit(w).is_none_or(|u| u.boss.is_none()))?;
         let script = self.script.as_ref()?;
         let sh = script.shared.borrow();
         let entity = self.entity_of(who).and_then(|id| sh.world.get(id));
@@ -3707,6 +3741,9 @@ impl Drive {
         // Прицепы сцены (узел `Trailer` машины) встают в мир после своих тягачей и цепляются к ним.
         let trailers: Vec<i32> = w.trailers.values().copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)).collect();
         w.created.extend(trailers);
+        // Боссы сцены — составные объекты со своей логикой (`bosses.rs`).
+        let bosses: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "Boss03").map(|e| e.id).collect();
+        w.created.extend(bosses);
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         w.skins_to_load = level.skins_to_load.clone();
         match carry.as_mut().and_then(|c| c.passed.take()) {
@@ -3987,7 +4024,17 @@ impl Drive {
             camera,
             zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
             // Машины ИИ: части в реестре не живут — берутся из боя.
+            bosses: (0..self.others.len())
+                .filter_map(|i| {
+                    let id = self.entity_of(Who::Other(i))?;
+                    let u = &self.others[i];
+                    let boss = u.boss.as_ref().filter(|_| !u.gone)?;
+                    let parts = u.parts.iter().filter(|p| !p.slot.is_empty() && p.role != Role::Detail).map(|p| (p.slot.clone(), p.prototype.clone(), p.attached(), p.durability)).collect();
+                    Some((id, crate::save::BossSave { boss: (**boss).clone(), parts }))
+                })
+                .collect(),
             unit_parts: (0..self.others.len())
+                .filter(|&i| self.others[i].boss.is_none())
                 .filter_map(|i| {
                     let id = self.entity_of(Who::Other(i))?;
                     let u = &self.others[i];
@@ -4336,6 +4383,7 @@ impl Drive {
                         }
                     }
                 }
+                Command::Boss(id, order) => self.boss_order(id, order),
                 Command::ResetZone(id) => {
                     let name = self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()));
                     if let Some(z) = name.and_then(|n| self.zones.iter_mut().find(|z| z.name.eq_ignore_ascii_case(&n))) {
@@ -4613,6 +4661,16 @@ impl Drive {
             }
             let chassis = self.physics.car_transform(&self.others[i].car);
             let id = self.entity_of(Who::Other(i));
+            // Босс (`WeaponFirer::AimAndFireFromWeapons` с машиной игрока): точка — по игроку, дальше дальности орудий —
+            // не наводится и не стреляет; огонь — по готовности орудия.
+            if self.others[i].boss.is_some() {
+                let target = (self.others[i].boss_aim && !self.player.dead).then_some(Who::Player);
+                let player_id = self.entity_of(Who::Player).unwrap_or(-1);
+                let point = target.map(|w| self.smooth_target(game, level, i, w, player_id, &mut sh.rand, sh.combat.reaim));
+                let point = point.filter(|p| self.others[i].max_range() > p.distance(chassis.w_axis.truncate()));
+                shots.push((i, chassis, point, point.is_some(), point.map(|p| (p, target))));
+                continue;
+            }
             // Орудия под рукой скрипта (`m_bCustomControl && m_customControlWeapons` → `WeaponLookAtPoint`) и огонь
             // по его команде (`FireFromWeaponCustom2`): цель — точка или середина объекта.
             let custom = id.and_then(|id| sh.world.custom_weapons.get(&id).copied().filter(|_| self.custom.contains(&id)));
@@ -5052,6 +5110,10 @@ impl Drive {
                 self.add_chest(game, level, id, &proto, pos);
                 continue;
             }
+            if game.prototype_attr(&proto, "Class") == Some("Boss03") {
+                self.spawn_boss03(game, level, renderer, id, &proto, pos, rot, belong);
+                continue;
+            }
             // Пустышка или узел с моделью (`DummyObject`, `SgNodeObject`) и ломаемый объект из
             // скрипта: модель встаёт в мир неподвижной и твёрдой.
             if kind != Kind::Vehicle(None) {
@@ -5098,6 +5160,9 @@ impl Drive {
                 Ok(spec) => {
                     let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
                     let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    if let Some(v) = self.drop_velocity.remove(&id) {
+                        self.physics.set_body_velocity(unit.car.body(), v);
+                    }
                     // Машина спутника, переехавшая с игроком, — со своим здоровьем (объект тот же, его не создают заново).
                     let sh = shared.borrow();
                     if let Some((h, _)) = sh.world.get(id).filter(|_| sh.world.passed.contains(&id)).and_then(|e| e.health) {
@@ -5129,6 +5194,7 @@ impl Drive {
     pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
         self.sync_frozen();
         self.apply_speeds();
+        self.step_bosses(level);
         for s in &mut self.splinters {
             s.2 -= physics::STEP;
         }
@@ -5391,7 +5457,8 @@ impl Drive {
     /// воду целиком топит — пятая часть здоровья шасси в секунду.
     fn water(&mut self, game: &Game, level: &Level) {
         for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
-            let Some(unit) = self.unit(who).filter(|u| !u.dead) else { continue };
+            // Вода топит машины (`Vehicle`), босс — не машина.
+            let Some(unit) = self.unit(who).filter(|u| !u.dead && u.boss.is_none()) else { continue };
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
             let surface = level.water.level_at(at.x, at.z);
             if surface <= at.y {
@@ -5543,7 +5610,7 @@ impl Drive {
             .enumerate()
             // Остов на радаре не виден: гибель (`Obj::_SetDeadStatus`) шлёт интерфейсу «объект
             // уничтожен» (66542), и он вычёркивает машину из набора, по которому рисует радар.
-            .filter(|(_, u)| !u.gone && !u.dead)
+            .filter(|(_, u)| !u.gone && !u.dead && u.boss.is_none())
             .map(|(i, u)| RadarObject { pos: self.physics.car_transform(&u.car).w_axis.truncate(), tolerance: self.tolerance(u.belong, self.player.belong), turret: false, targeted: aimed(Who::Other(i)) })
             .collect();
         out.extend(self.turrets.iter().filter(|t| self.target_health.get(t.target).is_some_and(|h| *h > 0.0)).map(|t| RadarObject {
@@ -5704,6 +5771,360 @@ impl Drive {
             sh.world.stats.add_int(crate::stats::PEOPLES_KILLED, &level, 1);
         }
         self.dead_names.push(name);
+    }
+
+    /// Босс сцены или скрипта (`Boss03`): части по прототипу (`MainPartDescription`), тело без физики, логика с
+    /// точками выпуска и стрельбы из сцены (`DronePlaces`, `ShootPlaces` — над землёй), анимации корпуса и отсека
+    /// (`Boss03PrototypeInfo::RefreshFromXml`, `_InternalCreateVisualPart`), команда дронов (`CreateChildren`).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_boss03(&mut self, game: &Game, level: &Level, renderer: &mut Renderer, id: i32, proto: &str, pos: Vec3, rot: Quat, belong: i32) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let spec = match vehicle::static_parts(game, proto) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("босс {proto}: {e:#}");
+                return;
+            }
+        };
+        let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, belong);
+        let models: Vec<(usize, crate::formats::gam::Model, Mat4)> = spec
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !matches!(p.role, Role::Gun | Role::Detail) || p.parent.is_none())
+            .filter_map(|(i, p)| Some((i, crate::formats::gam::Model::load(&game.model_file(&p.model)?).ok()?, p.local)))
+            .collect();
+        let refs: Vec<(usize, &crate::formats::gam::Model, Mat4)> = models.iter().map(|(i, m, l)| (*i, m, *l)).collect();
+        let shaped = self.physics.make_flyer(&mut unit.car, &refs);
+        if std::env::var_os("EXM_DEBUG_BOSS").is_some() {
+            println!("босс {proto}: частей с геометрией столкновений {shaped} из {}", refs.len());
+        }
+        let num = |k: &str, v: f32| game.prototype_f32(proto, k).unwrap_or(v);
+        let d = crate::bosses::Props::default();
+        let mut props = crate::bosses::Props {
+            drones: game.prototype_attr(proto, "DronePrototypes").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|t| !t.is_empty()).map(str::to_string).collect(),
+            max_drones: num("MaxDrones", d.max_drones as f32).max(0.0) as usize,
+            max_health: num("MaxHealth", d.max_health),
+            max_horiz_ang_vel: num("MaxHorizAngularVelocity", d.max_horiz_ang_vel),
+            horiz_ang_acc: num("HorizAngularAcceleration", d.horiz_ang_acc),
+            max_vert_ang_vel: num("MaxVertAngularVelocity", d.max_vert_ang_vel),
+            vert_ang_acc: num("VertAngularAcceleration", d.vert_ang_acc),
+            max_lin_vel: num("MaxLinearVelocity", d.max_lin_vel),
+            lin_acc: num("LinearAcceleration", d.lin_acc),
+            tilt: num("PathTrackTiltAngle", 0.0) * 0.017_453_292,
+            max_shooting_time: num("MaxShootingTime", d.max_shooting_time),
+            default_hover: num("DefaultHover", d.default_hover),
+            hover_for_drones: num("HoverForPlacingDrones", d.hover_for_drones),
+            ..d
+        };
+        // Точка выпуска на модели отсека (`GetBoneMatrixByName(LP_LOAD01)`).
+        if let Some(model) = spec.parts.iter().find(|p| p.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER)).and_then(|p| game.model_file(&p.model)).and_then(|f| crate::formats::gam::Model::load(&f).ok()) {
+            match model.load_point(crate::bosses::DRONE_LP) {
+                Some(m) => {
+                    let (_, r, t) = m.to_scale_rotation_translation();
+                    (props.drone_pos, props.drone_rot) = (t, r);
+                }
+                None => println!("Error: LoadPoint not found! lp = {}", crate::bosses::DRONE_LP),
+            }
+        }
+        let key_max = spec.parts.iter().filter(|p| crate::bosses::KEY_PARTS.iter().any(|k| p.slot.eq_ignore_ascii_case(k))).map(|p| p.durability).sum();
+        let (path_name, drone_points, shoot_points) = {
+            let sh = shared.borrow();
+            let src = sh.world.src.get(&id);
+            let points = |node: &str, hover: f32| -> Vec<Vec3> {
+                src.and_then(|s| s.child(node))
+                    .map(|n| {
+                        n.children_named("Point")
+                            .map(|p| {
+                                let v = p.attr_floats("Pos").filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+                                Vec3::new(v.x, level.terrain.height(v.x, v.z) + hover, v.z)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            (src.and_then(|s| s.attr("PathNameForFlyingWithWings")).unwrap_or("").to_string(), points("DronePlaces", props.hover_for_drones), points("ShootPlaces", props.default_hover))
+        };
+        let mut boss = crate::bosses::Boss03::new(props, pos, rot, path_name, drone_points, shoot_points, key_max);
+        // Из сейва (`Boss03::LoadRuntimeValues`, `Boss03Part::LoadRuntimeValues`): ход, путь облёта, части — слетевшие
+        // убираются, у уцелевших прочность и «бьётся ли». Наибольшая прочность ключевых частей — из сейва только у
+        // полного (`_InternalPostLoad`: иначе — по прототипу).
+        if let Some(node) = shared.borrow_mut().world.saved_bosses.remove(&id) {
+            if let Some(rt) = node.child("Runtime") {
+                let f = |k: &str, v: f32| rt.attr_f32(k).unwrap_or(v);
+                let v = |k: &str, d: Vec3| rt.attr_floats(k).filter(|x| x.len() >= 3).map_or(d, |x| Vec3::new(x[0], x[1], x[2]));
+                let i = |k: &str, d: i32| rt.attr(k).and_then(|x| x.trim().parse().ok()).unwrap_or(d);
+                boss.health = f("Health", boss.health);
+                boss.lin_vel = v("CurLinearVelocity", boss.lin_vel);
+                boss.rel_ang_vel = v("CurRelAngularVelocity", boss.rel_ang_vel);
+                boss.live = crate::bosses::Live::from_i32(i("LiveStatus", boss.live as i32));
+                boss.drone = crate::bosses::Drone::from_i32(i("DroneSpawningStatus", boss.drone as i32));
+                boss.drone_timeout = f("DronePlacingTimeout", boss.drone_timeout);
+                boss.shooting_timeout = f("ShootingTimeout", boss.shooting_timeout);
+                boss.path = crate::bosses::Path::from_i32(i("PathTrackingStatus", boss.path as i32));
+                boss.destination = v("DesiredDestination", boss.destination);
+                boss.direction = v("DesiredDirection", boss.direction);
+                boss.fly_time = f("CurrentFlyTime", boss.fly_time);
+                boss.key_max = f("KeyPartsMaxDurability", boss.key_max);
+                boss.fly_path = rt.child("CurrentFlyPath").map(crate::cinematic::CameraPath::read);
+            }
+            let chassis = self.physics.car_transform(&unit.car);
+            let mut seed = self.seed;
+            for pn in node.child("Parts").map(|p| &p.children[..]).unwrap_or(&[]) {
+                let Some(n) = unit.parts.iter().position(|p| p.attached() && p.slot.eq_ignore_ascii_case(&pn.name)) else { continue };
+                if pn.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false")) {
+                    unit.shed(&mut self.physics, n, None, chassis, &mut seed);
+                    continue;
+                }
+                if let Some(d) = pn.attr_f32("Durability") {
+                    unit.parts[n].durability = d;
+                }
+                if pn.child("Runtime").and_then(|r| r.attr("IsDamageable")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
+                    boss.damageable.push(pn.name.clone());
+                }
+            }
+            self.seed = seed;
+        }
+        unit.boss = Some(Box::new(boss));
+        // Корпус крутит винты (`ATTACK1`) по кругу, отсек открывается и закрывается один раз.
+        for piece in &mut unit.parts {
+            let Some(h) = piece.handle else { continue };
+            if piece.slot.eq_ignore_ascii_case(crate::bosses::MAIN) {
+                renderer.set_dynamic_next(h, crate::anim::STAND2, Some(crate::anim::STAND2));
+                renderer.set_dynamic_next(h, crate::anim::ATTACK1, Some(crate::anim::ATTACK1));
+                piece.action = Some(crate::anim::ATTACK1);
+            } else if piece.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER) {
+                renderer.set_dynamic_next(h, crate::anim::MOVE1, None);
+                renderer.set_dynamic_next(h, crate::anim::MOVE2, None);
+            }
+        }
+        // Команда дронов — ребёнок босса (`AddChild` команды); нет её — заводится (`CreateChildren`).
+        {
+            let mut sh = shared.borrow_mut();
+            sh.world.boss_max_drones.insert(id, unit.boss.as_ref().map_or(0, |b| b.props.max_drones));
+            let has_team = sh.world.entities[id as usize].children.iter().any(|&c| sh.world.get(c).is_some_and(|e| e.alive && crate::script::is_team(&e.class)));
+            if !has_team {
+                let (class, kind) = sh.world.class_of("settlementTeam");
+                let team = world::Entity::new(String::new(), "settlementTeam".into(), class, kind, -1, Some(id));
+                sh.world.add(team);
+            }
+        }
+        self.others.push(unit);
+        self.entities.push(Some(id));
+        let mut sh = shared.borrow_mut();
+        if let Some(e) = sh.world.get_mut(id) {
+            e.kind = Kind::Vehicle(Some(self.others.len()));
+        }
+    }
+
+    /// Команда дронов босса и сколько в ней живых машин (`m_droneTeam->GetNumVehicles`).
+    fn boss_team(&self, i: usize) -> (Option<i32>, usize) {
+        let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) else { return (None, 0) };
+        let sh = script.shared.borrow();
+        let Some(team) = sh.world.get(id).and_then(|e| e.children.iter().copied().find(|&c| sh.world.get(c).is_some_and(|t| t.alive && crate::script::is_team(&t.class)))) else { return (None, 0) };
+        let n = sh.world.entities[team as usize].children.iter().filter(|&&c| sh.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).count();
+        (Some(team), n)
+    }
+
+    /// Шаг боссов (`Boss03::Update`): место и поворот — с тела и обратно, велят частям, выпускают дронов, гибнут.
+    fn step_bosses(&mut self, level: &Level) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        // `MainGameInterfaceWnd::UpdateBossMode`: босса больше нет — окно снимается.
+        {
+            let mut sh = shared.borrow_mut();
+            let boss = sh.boss_indicator;
+            if boss != -1 && !sh.world.get(boss).is_some_and(|e| e.alive && crate::script::is_boss(&e.class)) {
+                sh.boss_indicator = -1;
+            }
+        }
+        let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        for i in 0..self.others.len() {
+            if self.others[i].dead || self.others[i].hidden {
+                continue;
+            }
+            let Some(mut boss) = self.others[i].boss.take() else { continue };
+            let (team, drones) = self.boss_team(i);
+            let unit = &self.others[i];
+            let place = self.physics.car_transform(&unit.car);
+            let (_, rot, pos) = place.to_scale_rotation_translation();
+            (boss.pos, boss.rot) = (pos, rot);
+            // Отсек, которому только что велено действие, его и играет: рендер возьмёт его в `sync`.
+            let spawner = unit.parts.iter().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER));
+            let spawner_action = spawner.and_then(|p| p.action).or(unit.boss_anim);
+            let has_part = |slot: &str| unit.parts.iter().any(|p| p.attached() && p.slot.eq_ignore_ascii_case(slot));
+            let out = {
+                let mut sh = shared.borrow_mut();
+                let sh = &mut *sh;
+                let root = sh.cine_root.clone();
+                let cine = &mut sh.cine;
+                let mut fly_path = |name: &str| cine.path_copy(name, &root);
+                let mut ctx = crate::bosses::Ctx { player, has_part: &has_part, drones, spawner_action, rand: &mut sh.rand, fly_path: &mut fly_path };
+                boss.update(physics::STEP, &mut ctx)
+            };
+            if std::env::var_os("EXM_DEBUG_BOSS").is_some() && (self.clock * 60.0) as u64 % 60 == 0 {
+                let parts: Vec<String> = self.others[i].parts.iter().filter(|p| p.attached() && p.role != Role::Detail).map(|p| format!("{} {:.0}", p.slot, p.durability)).collect();
+                println!("босс {i}: {:?} {:?} {:?} место {:.1?} рыск {:.0} дронов {drones} отсек {spawner_action:?} стреляет {} части [{}]", boss.live, boss.drone, boss.path, boss.pos, (boss.rot * Vec3::Z).x.atan2((boss.rot * Vec3::Z).z).to_degrees(), out.aim, parts.join(", "));
+            }
+            let (pos, rot, belong) = (boss.pos, boss.rot, self.others[i].belong);
+            let drone_place = (boss.props.drone_pos, boss.props.drone_rot);
+            self.others[i].boss = Some(boss);
+            self.physics.place_car(self.others[i].car.body(), pos, Some(rot));
+            self.apply_boss_out(i, &out);
+            if let (Some(proto), Some(team)) = (out.drone.as_ref(), team) {
+                self.spawn_boss_drone(level, i, proto, team, belong, drone_place);
+            }
+            if out.dead {
+                self.boss_die(i);
+            }
+        }
+    }
+
+    /// Веления логики босса частям: действия анимации и их остановка.
+    fn apply_boss_out(&mut self, i: usize, out: &crate::bosses::Out) {
+        let unit = &mut self.others[i];
+        unit.boss_aim = out.aim;
+        for &(slot, action) in &out.actions {
+            if let Some(p) = unit.parts.iter_mut().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(slot)) {
+                p.action = Some(action);
+            }
+        }
+        for &(slot, stop) in &out.stopped {
+            if let Some(p) = unit.parts.iter_mut().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(slot)) {
+                p.stop = Some(stop);
+            }
+        }
+    }
+
+    /// Дрон из отсека (`_SpawnDroneNow`): в точке выпуска отсека, ровно по горизонту, падает вниз со скоростью 2 м/с,
+    /// входит в команду дронов.
+    fn spawn_boss_drone(&mut self, level: &Level, i: usize, proto: &str, team: i32, belong: i32, (rel_pos, rel_rot): (Vec3, Quat)) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let unit = &self.others[i];
+        let chassis = self.physics.car_transform(&unit.car);
+        let Some(n) = unit.parts.iter().position(|p| p.attached() && p.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER)) else { return };
+        let (_, spawner_rot, spawner_pos) = unit.part_matrix(n, chassis).to_scale_rotation_translation();
+        let pos = spawner_pos + spawner_rot * rel_pos;
+        let dir = (spawner_rot * rel_rot) * Vec3::Z;
+        let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or(Vec3::Z);
+        let rot = Quat::from_rotation_y(flat.x.atan2(flat.z));
+        let mut sh = shared.borrow_mut();
+        let (class, kind) = sh.world.class_of(proto);
+        let mut e = world::Entity::new(String::new(), proto.to_string(), class, kind, belong, Some(team));
+        (e.pos, e.rot) = (pos, rot);
+        let id = sh.world.add(e);
+        sh.world.created.push(id);
+        let _ = level;
+        self.drop_velocity.insert(id, Vec3::new(0.0, -2.0, 0.0));
+    }
+
+    /// Гибель босса (`_SetLiveStatus(LIVE_DEAD)`): орудия молчат, остов, все части разлетаются (`Flow` на 15 м/с),
+    /// объект убирается (`Remove` → `GE_OBJECT_DIE`).
+    fn boss_die(&mut self, i: usize) {
+        let mut seed = self.seed;
+        let unit = &mut self.others[i];
+        unit.skin_pending = Some(crate::skins::WRECK);
+        let chassis = self.physics.car_transform(&unit.car);
+        for p in 0..unit.parts.len() {
+            if unit.parts[p].role != Role::Detail && unit.parts[p].attached() {
+                unit.shed(&mut self.physics, p, Some(15.0), chassis, &mut seed);
+            }
+        }
+        self.seed = seed;
+        (unit.dead, unit.gone, unit.boss_aim) = (true, true, false);
+        self.physics.disable_car(&unit.car);
+        self.deaths.push(Who::Other(i));
+        if let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) {
+            if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                e.alive = false;
+            }
+        }
+    }
+
+    /// Урон боссу (`Boss03::InflictDamage`): прочность задетой части — на весь урон; часть босса бьётся, только
+    /// когда стадия это разрешила (`Boss03Part::m_bIsDamageable`), и на нуле отлетает со всем, что на ней стоит
+    /// (`Flow` и `FlowUnattachableParts` на 10 м/с). Здоровье самого босса бьётся только у малого вертолёта.
+    fn hurt_boss(&mut self, i: usize, part: usize, raw: f32) -> f32 {
+        let mut seed = self.seed;
+        let unit = &mut self.others[i];
+        if unit.dead || raw <= 0.0 {
+            return 0.0;
+        }
+        // Проверка боя целиком за разумное время прогона: урон по боссу × `EXM_DEBUG_BOSS_DAMAGE`.
+        let raw = raw * std::env::var("EXM_DEBUG_BOSS_DAMAGE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
+        let mut part = part.min(unit.parts.len() - 1);
+        while unit.parts[part].role == Role::Detail && part != 0 {
+            part = unit.parts[part].parent.unwrap_or(0);
+        }
+        let Some(boss) = unit.boss.as_mut() else { return 0.0 };
+        let piece = &unit.parts[part];
+        if !piece.attached() || (piece.role != Role::Gun && !boss.is_damageable(&piece.slot)) {
+            return 0.0;
+        }
+        if boss.live == crate::bosses::Live::SmallHelicopter {
+            boss.health = (boss.health - raw).max(0.0);
+        }
+        let piece = &mut unit.parts[part];
+        let before = piece.durability;
+        piece.durability = (piece.durability - raw).max(0.0);
+        if piece.role != Role::Gun && piece.durability <= 0.0 && before > 0.0 {
+            let chassis = self.physics.car_transform(&unit.car);
+            unit.shed(&mut self.physics, part, Some(10.0), chassis, &mut seed);
+            unit.shed_orphans(&mut self.physics, 10.0, chassis, &mut seed);
+        }
+        self.seed = seed;
+        before - unit.parts[part].durability
+    }
+
+    /// Приказ боссу из скрипта.
+    fn boss_order(&mut self, id: i32, order: world::BossOrder) {
+        let Some(Who::Other(i)) = self.who_of(id) else { return };
+        let (_, drones) = self.boss_team(i);
+        let Some(boss) = self.others[i].boss.as_mut() else { return };
+        let mut out = crate::bosses::Out::default();
+        match order {
+            world::BossOrder::NoticePlayer => boss.notice_player(),
+            world::BossOrder::StartPlacingDrone => {
+                boss.start_placing_drone(drones, &mut out);
+            }
+            world::BossOrder::StartMoving(to, dir) => boss.start_moving(to, dir),
+        }
+        let aim = self.others[i].boss_aim;
+        self.apply_boss_out(i, &out);
+        self.others[i].boss_aim = aim;
+    }
+
+    /// Середина объекта по имени (`--aim-at` прогона): машина или босс боя — середина её тела, прочее — место в реестре.
+    pub fn entity_center(&self, name: &str) -> Option<Vec3> {
+        let sh = self.script.as_ref()?.shared.borrow();
+        let id = sh.world.find(name)?;
+        let pos = sh.world.get(id).filter(|e| e.alive)?.pos;
+        drop(sh);
+        match self.who_of(id).and_then(|w| self.unit(w)) {
+            Some(u) => Some(self.physics.car_transform(&u.car).w_axis.truncate()),
+            None => Some(pos),
+        }
+    }
+
+    /// Окно босса (`BossIndicatorWnd`): босс, которого держит скрипт (`SetupForBoss`), пока он в мире (`GetBoss`: не
+    /// убран, не в складе): прототип (для значка), имя объекта и здоровье.
+    pub fn boss_status(&self) -> Option<BossStatus> {
+        let sh = self.script.as_ref()?.shared.borrow();
+        let id = sh.boss_indicator;
+        let e = sh.world.get(id).filter(|e| e.alive && crate::script::is_boss(&e.class))?;
+        let (prototype, name) = (e.prototype.clone(), e.name.clone());
+        drop(sh);
+        let (max, cur) = self.boss_health(id).unwrap_or((0.0, 0.0));
+        Some(BossStatus { prototype, name, health: (cur, max) })
+    }
+
+    /// Здоровье босса для окна (`BossIndicatorWnd::GetBossHealth`): наибольшее и сейчас; не босс или убран — `None`.
+    pub fn boss_health(&self, id: i32) -> Option<(f32, f32)> {
+        let Some(Who::Other(i)) = self.who_of(id) else { return None };
+        let u = &self.others[i];
+        let boss = u.boss.as_ref().filter(|_| !u.gone)?;
+        let durability = |slot: &str| u.parts.iter().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(slot)).map(|p| p.durability);
+        let (cur, max) = boss.health_of(&durability);
+        Some((max, cur))
     }
 
     /// Снять орудия машины (`Vehicle::TakeOffAllGuns`): у машины боя — части орудий слетают с глаз и

@@ -52,6 +52,7 @@ mod particles;
 mod radio;
 mod video;
 mod walkers;
+mod bosses;
 mod breakage;
 mod gadgets;
 mod weapongroups;
@@ -141,6 +142,8 @@ struct Args {
     /// С какой секунды держать гашетку и когда перевести взгляд: секунда, рыск, тангаж.
     fire_from: f32,
     turn: Option<(f32, f32, f32)>,
+    /// С такой секунды прицел ведёт объект сцены по имени (`--aim-at сек имя`): взгляд камеры — на его середину.
+    aim_at: Option<(f32, String)>,
     /// Нажать импульс на такой секунде прогона (`--press сек импульс`).
     press: Vec<(f32, String)>,
     /// Мышь в окне интерфейса на такой секунде (`--mouse сек x y действие`; координаты 1920×1080).
@@ -160,7 +163,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -213,6 +216,10 @@ fn parse_args() -> Result<Args> {
                     *c = value("--turn")?.parse().context("--turn ждёт секунду, рыск и тангаж")?;
                 }
                 args.turn = Some((v[0], v[1], v[2]));
+            }
+            "--aim-at" => {
+                let at = value("--aim-at")?.parse().context("--aim-at ждёт секунду и имя объекта")?;
+                args.aim_at = Some((at, value("--aim-at")?));
             }
             "--vehicle" => args.outfit.vehicle = Some(value("--vehicle")?),
             "--trailer" => args.outfit.trailer = Some(value("--trailer")?),
@@ -408,6 +415,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 // Импульсы раскладки (`GameImpulse`): `--press` нажимает их так же, как клавиши в окне.
                 let mut imp = input::Impulses::new(&input::Bindings::load(game));
                 let steps = (seconds / physics::STEP) as usize;
+                // Где камера погони была на прошлом шаге: от неё `--aim-at` наводит взгляд.
+                let mut chase_cam = camera.pos;
                 let (mut step_time, mut sync_time) = (0.0f64, 0.0f64);
                 // Время шага за последний промежуток лога: видно, тяжелеет ли игра со временем.
                 let (mut lap_time, mut lap_steps) = (0.0f64, 0usize);
@@ -463,7 +472,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         drive.orbit_yaw = yaw;
                         drive.orbit_pitch = pitch;
                     }
+                    if let Some((_, name)) = args.aim_at.as_ref().filter(|(at, _)| now >= *at) {
+                        if let Some(target) = drive.entity_center(name) {
+                            let d = target - chase_cam;
+                            drive.orbit_yaw = d.x.atan2(d.z).to_degrees();
+                            drive.orbit_pitch = d.y.atan2((d.x * d.x + d.z * d.z).sqrt()).to_degrees();
+                        }
+                    }
                     let (cp, ct) = drive.chase(physics::STEP, &level);
+                    chase_cam = cp;
                     // Камера снимков сейва — за машиной.
                     if args.cam.is_none() {
                         camera.pos = cp;

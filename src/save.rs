@@ -184,6 +184,12 @@ pub struct UnitState {
     pub gone: bool,
 }
 
+/// Босс в бою (`Boss03::SaveRuntimeValues`): его логика и части — гнездо, прототип, на месте ли, прочность.
+pub struct BossSave {
+    pub boss: crate::bosses::Boss03,
+    pub parts: Vec<(String, String, bool, f32)>,
+}
+
 /// Что нужно записать: мир текущей карты, посещённые карты, скрипты и интерфейс.
 pub struct Snapshot<'a> {
     pub game: &'a crate::game::Game,
@@ -211,6 +217,8 @@ pub struct Snapshot<'a> {
     pub ais: &'a HashMap<i32, crate::ai::Ai>,
     /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
     pub unit_parts: HashMap<i32, UnitState>,
+    /// Боссы боя по номеру объекта.
+    pub bosses: HashMap<i32, BossSave>,
     /// Машины с включёнными фарами (`Headlights` в `Runtime`).
     pub headlights: std::collections::HashSet<i32>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
@@ -472,7 +480,28 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if let Some(c) = w.controllers.get(&id) {
         c.save(n.child_or_add("Runtime"));
     }
-    if matches!(e.kind, Kind::Vehicle(_)) {
+    // Босс (`Boss03::SaveRuntimeValues`): здоровье, скорости, стадии, таймеры, куда летит, путь облёта.
+    if let Some(b) = s.bosses.get(&id) {
+        let x = &b.boss;
+        let rt = n.child_or_add("Runtime");
+        rt.set("Health", format!("{:.3}", x.health))
+            .set("CurLinearVelocity", fmt_vec(x.lin_vel))
+            .set("CurRelAngularVelocity", fmt_vec(x.rel_ang_vel))
+            .set("LiveStatus", x.live as i32)
+            .set("DroneSpawningStatus", x.drone as i32)
+            .set("DronePlacingTimeout", format!("{:.3}", x.drone_timeout))
+            .set("ShootingTimeout", format!("{:.3}", x.shooting_timeout))
+            .set("PathTrackingStatus", x.path as i32)
+            .set("DesiredDestination", fmt_vec(x.destination))
+            .set("DesiredDirection", fmt_vec(x.direction))
+            .set("CurrentFlyTime", format!("{:.3}", x.fly_time))
+            .set("KeyPartsMaxDurability", format!("{:.3}", x.key_max));
+        rt.children.retain(|c| c.name != "CurrentFlyPath");
+        if let Some(p) = &x.fly_path {
+            p.save_xml(rt.add(Element::new("CurrentFlyPath")));
+        }
+    }
+    if matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id) {
         let rt = n.child_or_add("Runtime");
         if let Some(c) = w.controller_of(id) {
             rt.set("NpcMotionControllerId", c);
@@ -493,7 +522,20 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             n.add(child);
         }
     }
-    if matches!(e.kind, Kind::Vehicle(_)) {
+    // Части босса (`ComplexPhysicObj::SaveToXML`, `Boss03Part::SaveRuntimeValues`): слетевшая — `present="0"`, у
+    // уцелевшей — прочность и бьётся ли она.
+    if let Some(b) = s.bosses.get(&id) {
+        n.children.retain(|c| c.name != "Parts");
+        let ps = n.add(Element::new("Parts"));
+        for (slot, proto, present, durability) in &b.parts {
+            let pn = ps.add(Element::new(slot));
+            pn.set("present", *present as i32);
+            if *present {
+                pn.set("Belong", e.belong).set("Prototype", proto).set("Durability", format!("{durability:.3}"));
+                pn.add(Element::new("Runtime")).set("IsDamageable", b.boss.is_damageable(slot) as i32);
+            }
+        }
+    } else if matches!(e.kind, Kind::Vehicle(_)) {
         let ps = n.add(Element::new("Parts"));
         // Машина ИИ: гнёзда частей из боя, здоровье — у шасси.
         if let (true, Some(u)) = (parts.is_empty(), s.unit_parts.get(&id)) {
@@ -547,7 +589,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         n.child_or_add("Runtime").set("CanBeDistractedFromMoving", 1);
     }
     // Крейсерская скорость (`Vehicle::SaveRuntimeValues`: `CruisingSpeed`).
-    if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_))) {
+    if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id)) {
         n.child_or_add("Runtime").set("CruisingSpeed", format!("{cruising:.3}"));
     }
     n.child_or_add("Runtime");

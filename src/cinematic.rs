@@ -47,8 +47,21 @@ impl Default for CameraPath {
 }
 
 impl CameraPath {
-    /// `LoadFromXmlRuntime`: точки `coord`, `rotation`, `zoom`, `speed`, `flyTime`.
-    fn read(el: &xml::Element) -> Self {
+    /// `SaveToXmlRuntime`: полное время и длина, точки без повторённых концов.
+    pub fn save_xml(&self, node: &mut xml::Element) {
+        node.set("FullTime", format!("{:.3}", self.full_time)).set("FullLength", format!("{:.3}", self.full_length));
+        for s in self.states.iter().skip(1).take(self.states.len().saturating_sub(2)) {
+            node.add(xml::Element::new("Point"))
+                .set("coord", format!("{:.3} {:.3} {:.3}", s.point.x, s.point.y, s.point.z))
+                .set("rotation", format!("{:.3} {:.3} {:.3} {:.3}", s.rot.x, s.rot.y, s.rot.z, s.rot.w))
+                .set("zoom", format!("{:.3}", s.zoom))
+                .set("speed", format!("{:.3}", s.speed))
+                .set("flyTime", format!("{:.3}", s.fly_time));
+        }
+    }
+
+    /// `LoadFromXmlRuntime`: точки `coord`, `rotation`, `zoom`, `speed`, `flyTime` (полное время не читается).
+    pub fn read(el: &xml::Element) -> Self {
         let mut p = CameraPath::default();
         for pt in el.children_named("Point") {
             let mut s = PathState::default();
@@ -94,8 +107,22 @@ impl CameraPath {
         }
     }
 
+    /// `insert`: точка на место `at` среди своих (повторённые концы снимаются и ставятся заново, `_DeFix`/`_Fix`).
+    pub fn insert(&mut self, at: usize, state: PathState) {
+        if !self.states.is_empty() {
+            self.states.remove(0);
+        }
+        self.states.pop();
+        if at <= self.states.len() {
+            self.states.insert(at, state);
+        } else {
+            println!("Error: invalid point number");
+        }
+        self.fix();
+    }
+
     /// `CalcFullLength`: длина сплайна от точки `point_num`.
-    fn calc_full_length(&mut self, point_num: usize) {
+    pub fn calc_full_length(&mut self, point_num: usize) {
         self.full_length = (point_num.max(1)..self.states.len()).map(|i| self.segment_length(i - 1, i)).sum();
     }
 

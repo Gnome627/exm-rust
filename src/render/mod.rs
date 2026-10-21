@@ -1835,6 +1835,14 @@ impl Renderer {
         }
     }
 
+    /// Действие, анимация которого сейчас играет у подвижной (`PhysicBody::GetNodeRealAnimAction`): встала на
+    /// последнем кадре или анимации нет — `None`.
+    pub fn dynamic_real_action(&self, handle: usize) -> Option<usize> {
+        let a = self.dynamic.get(handle)?.anim.as_ref()?;
+        let cur = a.info.current().filter(|_| !a.info.stuck())?;
+        a.clips.remap.iter().position(|&r| r == cur as i32)
+    }
+
     /// Кадр текущей анимации подвижной долей её длины (`AnimInfo::SetCurFrame`).
     pub fn set_dynamic_progress(&mut self, handle: usize, progress: f32) {
         if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {

@@ -1180,6 +1180,8 @@ pub struct Hud {
     asking: bool,
     /// Таймер охоты (`CounterWnd`): окно и табло минут и секунд.
     counter: Option<(usize, Digital)>,
+    /// Окно босса (`BossIndicatorWnd`): окно, значок, имя, полоса здоровья.
+    boss: Option<(usize, usize, usize, usize)>,
     /// Окна катсцены: панель с полосами и сообщениями, затемнение.
     cinema: Option<super::cinema::Cinema>,
     /// Справка (`HelpManager`) и экран, для которого автосправка уже спрашивалась.
@@ -1241,7 +1243,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
+        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, boss: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1259,6 +1261,11 @@ impl Hud {
         hud.counter = hud.windows.get("IW_WND_COUNTER").and_then(|&w| {
             let pattern = hud.ui.wnds[w].children.iter().copied().find(|&c| hud.ui.wnds[c].name == "wndCounter")?;
             Some((w, Digital::from_pattern(&mut hud.ui, pattern, false)))
+        });
+        // `BossIndicatorWnd::GameDataSetup`: значок, имя и полоса здоровья.
+        hud.boss = hud.windows.get("IW_WND_BOSS_INDICATOR").and_then(|&w| {
+            let f = |n: &str| hud.ui.find(w, n);
+            Some((w, f("wndBossImage")?, f("wndBossName")?, f("pbBossHealth").filter(|&b| hud.ui.wnds[b].progress.is_some())?))
         });
         hud.cursor = hud.windows.get("IW_WND_CURSOR_MAIN").map(|&wnd| Cursor { wnd, texture: hud.ui.icon("CursorCapture"), sectors: Vec::new() });
         hud
@@ -1359,6 +1366,21 @@ impl Hud {
                 None => digits.clear(&mut self.ui),
             }
             self.counter = Some((w, digits));
+        }
+        // Окно босса (`CheckAndShowBossIndicator`, `BossIndicatorWnd::FullUpdate`): видно, пока скрипт держит босса;
+        // значок — прототипа (`GetIcoByName(прототип, 0)`), имя — полное имя объекта, полоса — здоровье.
+        if let Some((w, image, name, bar)) = self.boss {
+            let boss = drive.boss_status();
+            self.show_in_main(w, boss.is_some());
+            if let Some(b) = boss {
+                self.ui.wnds[image].image = self.ui.icon(&b.prototype);
+                let full = self.ui.object_names.get(&b.name.to_ascii_lowercase()).or_else(|| self.ui.model_names.get(&b.prototype.to_ascii_lowercase())).cloned().unwrap_or_default();
+                self.ui.wnds[name].caption = full;
+                if let Some(p) = self.ui.wnds[bar].progress.as_mut() {
+                    p.set_max(b.health.1);
+                    p.set_cur(b.health.0);
+                }
+            }
         }
         // Значок «рядом город» (`CheckAndShowNearbyTownIco`).
         if let Some(w) = self.nearby_town {

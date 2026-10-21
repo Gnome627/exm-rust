@@ -173,6 +173,32 @@ pub struct Physics {
     splash_names: Vec<String>,
     soil_side: usize,
     soil_cell: f32,
+    /// Группировка тела каждой машины и тела боссов: части босса своих не задевают (`CollideBoss03PartAndVehiclePart`).
+    belongs: HashMap<RigidBodyHandle, i32>,
+    flyers: HashSet<RigidBodyHandle>,
+}
+
+/// Фильтр пар столкновений для боссов: тело босса и машина его группировки друг друга не задевают; прочее — как
+/// у rapier без фильтра (два неподвижных или кинематических тела не сталкиваются).
+struct FlyerFilter<'a> {
+    belongs: &'a HashMap<RigidBodyHandle, i32>,
+    flyers: &'a HashSet<RigidBodyHandle>,
+}
+
+impl PhysicsHooks for FlyerFilter<'_> {
+    fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
+        let dynamic = |b: Option<RigidBodyHandle>| b.is_some_and(|b| c.bodies[b].is_dynamic());
+        if !dynamic(c.rigid_body1) && !dynamic(c.rigid_body2) {
+            return None;
+        }
+        if let (Some(a), Some(b)) = (c.rigid_body1, c.rigid_body2) {
+            let flyer = self.flyers.contains(&a) || self.flyers.contains(&b);
+            if flyer && self.belongs.get(&a).is_some_and(|x| self.belongs.get(&b) == Some(x)) {
+                return None;
+            }
+        }
+        Some(SolverFlags::COMPUTE_IMPULSES)
+    }
 }
 
 pub struct Car {
@@ -310,6 +336,8 @@ impl Physics {
             splash_names: Vec::new(),
             soil_side: 0,
             soil_cell: 1.0,
+            belongs: HashMap::new(),
+            flyers: HashSet::new(),
         }
     }
 
@@ -499,7 +527,7 @@ impl Physics {
     /// обломки, сорванные объекты — луч не замечает (`InfoCone::TraceTo`).
     pub fn static_ray(&self, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
         let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
-        let fixed = |_: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| self.bodies[b].is_dynamic());
+        let fixed = |_: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
         let filter = QueryFilter::default().groups(InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2))).predicate(&fixed);
         self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter).map(|(_, toi)| toi)
     }
@@ -542,7 +570,7 @@ impl Physics {
             Hit::Breakable(self.breakables[index].placement)
         } else if let Some(&placement) = self.solid_colliders.get(&collider) {
             Hit::Placement(placement)
-        } else if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) {
+        } else if self.colliders[collider].parent().is_some_and(|b| !self.bodies[b].is_fixed()) {
             Hit::Car(collider)
         } else {
             Hit::World(self.surface(collider))
@@ -556,7 +584,7 @@ impl Physics {
         let pass = |handle: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| except.contains(&b)) && !self.solid_colliders.get(&handle).is_some_and(|p| own.contains(p));
         let filter = QueryFilter::default().predicate(&pass);
         let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter)?;
-        let hit = if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) { Hit::Car(collider) } else { Hit::World(self.surface(collider)) };
+        let hit = if self.colliders[collider].parent().is_some_and(|b| !self.bodies[b].is_fixed()) { Hit::Car(collider) } else { Hit::World(self.surface(collider)) };
         Some((distance, hit))
     }
 
@@ -691,7 +719,7 @@ impl Physics {
                 }
             } else if let Some(&placement) = self.solid_colliders.get(&collider) {
                 hits.push(Hit::Placement(placement));
-            } else if self.colliders[collider].parent().is_some_and(|b| self.bodies[b].is_dynamic()) {
+            } else if self.colliders[collider].parent().is_some_and(|b| !self.bodies[b].is_fixed()) {
                 hits.push(Hit::Car(collider));
             }
             true
@@ -741,6 +769,66 @@ impl Physics {
     pub fn car_velocity(&self, car: &Car) -> Vec3 {
         let v = self.bodies[car.body].linvel();
         Vec3::new(v.x, v.y, v.z)
+    }
+
+    /// Составной объект без физики (`ComplexPhysicObj::DisablePhysics`: босс) — тело, которое ставит на место его
+    /// логика; пули, взрывы и машины его задевают, а сам он не падает и ни во что не упирается.
+    ///
+    /// Части с геометрией столкновений модели (сетка или коробки и шары — `m_collisionInfos` частей) встают телу ею, а не
+    /// габаритной коробкой: у составного объекта мелкие части висят внутри коробки крупной, и пуля иначе их не нашла бы.
+    pub fn make_flyer(&mut self, car: &mut Car, parts: &[(usize, &gam::Model, Mat4)]) -> usize {
+        self.bodies[car.body].set_body_type(RigidBodyType::KinematicPositionBased, true);
+        let mut shaped = 0;
+        for &(part, model, local) in parts {
+            let (_, r, t) = local.to_scale_rotation_translation();
+            let place = iso(t, r);
+            let mut shapes = Vec::new();
+            if let Some(mesh) = &model.collision {
+                let points = mesh.points.iter().map(|v| Point3::new(v[0], v[1], v[2])).collect();
+                let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+                shapes.push(ColliderBuilder::trimesh(points, triangles).position(place));
+            } else {
+                for geom in &model.geoms {
+                    let [x, y, z, w] = geom.rotation;
+                    let gr = Quat::from_xyzw(x, y, z, w);
+                    let gr = if gr.length_squared() > 1e-6 { gr.normalize() } else { Quat::IDENTITY };
+                    let s = Vec3::from(geom.sizes);
+                    let shape = match geom.kind {
+                        gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
+                        gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
+                        _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
+                    };
+                    shapes.push(shape.position(place * iso(Vec3::from(geom.translation), gr)));
+                }
+            }
+            if shapes.is_empty() {
+                continue;
+            }
+            shaped += 1;
+            for (c, _) in car.colliders.iter().filter(|c| c.1 == part) {
+                self.colliders.remove(*c, &mut self.islands, &mut self.bodies, false);
+            }
+            car.colliders.retain(|c| c.1 != part);
+            for shape in shapes {
+                let handle = self.colliders.insert_with_parent(shape.density(0.0).friction(0.3), car.body, &mut self.bodies);
+                car.colliders.push((handle, part));
+            }
+        }
+        for &(c, _) in &car.colliders {
+            self.colliders[c].set_active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS);
+        }
+        self.flyers.insert(car.body);
+        shaped
+    }
+
+    /// Группировка машины — для фильтра столкновений с боссами.
+    pub fn set_belong(&mut self, car: &Car, belong: i32) {
+        self.belongs.insert(car.body, belong);
+    }
+
+    /// Скорость тела (`SetLinearVelocity`).
+    pub fn set_body_velocity(&mut self, body: RigidBodyHandle, velocity: Vec3) {
+        self.bodies[body].set_linvel(Vector3::new(velocity.x, velocity.y, velocity.z), true);
     }
 
     pub fn add_car(&mut self, spec: &VehicleSpec, pos: Vec3, rot: Quat) -> Car {
@@ -867,12 +955,9 @@ impl Physics {
         let t0 = std::time::Instant::now();
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
-        self.control(car, input, true);
-        for other in parked.iter_mut() {
-            self.control(other, Input::default(), false);
-        }
-        let t1 = std::time::Instant::now();
-        // Скорости тел до шага: по ним считается сила удара.
+        // Скорости тел до шага и до сил колёс: по ним считается сила удара. У оригинала удар разбирает обработчик
+        // столкновений ODE (`CalcDamageToVehicles` → `dBodyGetPointVel`) до `dWorldStep`, на скоростях конца прошлого
+        // шага; толчок подвески, который ещё погасит касание, в удар не входит.
         let before: HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)> = std::iter::once(&*car)
             .chain(parked.iter().map(|c| &**c))
             .map(|c| {
@@ -880,6 +965,11 @@ impl Physics {
                 (c.body, (*b.linvel(), *b.angvel(), *b.center_of_mass()))
             })
             .collect();
+        self.control(car, input, true);
+        for other in parked.iter_mut() {
+            self.control(other, Input::default(), false);
+        }
+        let t1 = std::time::Instant::now();
         let t2 = std::time::Instant::now();
         self.advance(car, velocity, spin);
         let t3 = std::time::Instant::now();
@@ -1137,8 +1227,8 @@ impl Physics {
             &mut self.bodies,
             &self.colliders,
             &self.query,
-            // Колёса опираются только на неподвижное; на чужую машину они бы въезжали, как на трамплин.
-            QueryFilter::exclude_dynamic().exclude_rigid_body(car.body),
+            // Колёса опираются только на неподвижное; на чужую машину (и на тело босса) они бы въезжали, как на трамплин.
+            QueryFilter::only_fixed().exclude_rigid_body(car.body),
         );
 
         // Сцепление и сопротивление качению — по тому, на чём стоит колесо.
@@ -1191,7 +1281,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &(),
+            &FlyerFilter { belongs: &self.belongs, flyers: &self.flyers },
             &(),
         );
         // Дерево запросов (лучи, поиск земли колёсами) rapier обновляет по шагам частично, и от

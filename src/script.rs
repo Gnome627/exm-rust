@@ -131,6 +131,8 @@ pub struct Shared {
     pub radio_paused: bool,
     /// `ShowDeathMenu`: меню гибели (`UM_SHOWGAMEMENU` с `DEATH_LEVEL_NAME`), окна сообщений — закрыть отменой.
     pub death_menu: bool,
+    /// Босс в окне здоровья (`MainGameInterface:SetupForBoss`, `m_bossId`); -1 — окна нет.
+    pub boss_indicator: i32,
     /// Объекты на пути камеры (`CinematicMover`): движок по номеру — что ведёт, путь, сколько прошло.
     pub movers: HashMap<i32, (i32, crate::cinematic::CameraPath, f32)>,
     /// Рельеф карты (`ObjContainer::GetHeight`).
@@ -481,6 +483,11 @@ fn load_matrix(lua: &Lua, file: &str) -> Option<usize> {
 /// Класс команды: `Team` и его наследники (`CaravanTeam`, `VagabondTeam`, `InfectionTeam`).
 pub fn is_team(class: &str) -> bool {
     class.ends_with("Team")
+}
+
+/// Босс (`help::IsBoss`: ресурс прототипа — из `BOSS`, `BOSS01`…`BOSS04`): у игры так описаны ровно эти классы.
+pub fn is_boss(class: &str) -> bool {
+    matches!(class, "Boss02" | "Boss03" | "Boss04" | "BossMetalArm")
 }
 
 fn attach_ai(lua: &Lua, id: i32) {
@@ -1395,6 +1402,30 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     })
                 }
                 // Пути пешехода (`PhysicUnit::AddWalkPathByName`, `SetWalkPathByName`) — пути карты.
+                // Босс-дирижабль (`Boss03`): заметить игрока (бой начинается), открыть отсек выпуска дронов, лететь
+                // в точку. `StartPlacingDrone` — `false`, когда команда дронов полна.
+                "NoticePlayer" if class == "Boss03" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::NoticePlayer));
+                    Ok(())
+                }),
+                "StartPlacingDrone" if class == "Boss03" => f!(move |lua, _: Value| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let w = &sh.world;
+                    let team = w.get(id).and_then(|e| e.children.iter().copied().find(|&c| w.get(c).is_some_and(|t| t.alive && is_team(&t.class))));
+                    let drones = team.map_or(0, |t| w.entities[t as usize].children.iter().filter(|&&c| w.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).count());
+                    let free = drones < w.boss_max_drones.get(&id).copied().unwrap_or(1);
+                    if free {
+                        sh.world.commands.push(Command::Boss(id, crate::world::BossOrder::StartPlacingDrone));
+                    }
+                    Ok(free)
+                }),
+                "StartMoving" if class == "Boss03" => f!(move |lua, (_, to, dir): (Value, Value, Value)| {
+                    if let (Some(to), Some(dir)) = (read_vector(&to), read_vector(&dir)) {
+                        shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::StartMoving(to, dir)));
+                    }
+                    Ok(())
+                }),
                 "AddWalkPathByName" | "SetWalkPathByName" if class == "PhysicUnit" => {
                     let set = key == "SetWalkPathByName";
                     f!(move |lua, (_, name): (Value, mlua::String)| {
@@ -1423,7 +1454,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     let Some((pos, rot)) = sh.world.get(obj).filter(|e| e.alive).map(|e| (e.pos, e.rot)) else { return Ok(()) };
                     let root = sh.cine_root.clone();
                     let Some(mut p) = sh.cine.path_copy(&text(&path.as_bytes()), &root) else { return Ok(()) };
-                    p.states.insert(0, crate::cinematic::PathState { point: pos, rot, zoom: 1.0, speed: 1.0, fly_time: 0.0 });
+                    p.insert(0, crate::cinematic::PathState { point: pos, rot, zoom: 1.0, speed: 1.0, fly_time: 0.0 });
                     p.full_time = time;
                     p.calc_fly_times(1);
                     sh.movers.insert(id, (obj, p, 0.0));
@@ -1694,6 +1725,14 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 _ => *sh.report.missing_methods.entry(format!("console:{name}")).or_default() += 1,
             }
             Ok(())
+        }),
+        // Окно здоровья босса (`MainGameInterfaceWnd::SetupForBoss`): -1 — убрать; ответ — 1, если окно снято или босс
+        // есть в мире (`BossIndicatorWnd::GetBoss`).
+        (Handle::Global(g), "SetupForBoss") if g == "MainGameInterface" => f!(move |lua, (_, boss): (Value, i32)| {
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            sh.boss_indicator = boss;
+            Ok(i32::from(boss == -1 || sh.world.get(boss).is_some_and(|e| e.alive && is_boss(&e.class))))
         }),
         (Handle::Global(g), "GetHeight") if g == "g_ObjContainer" => f!(move |lua, (_, x, z): (Value, f32, f32)| {
             Ok(shared(lua).borrow().terrain.as_ref().map_or(0.0, |t| t.height(x, z)))
@@ -2338,6 +2377,7 @@ impl Script {
             music: Vec::new(),
             radio_paused: false,
             death_menu: false,
+            boss_indicator: -1,
             movers: HashMap::new(),
             terrain: None,
             conditional_closing: Default::default(),
@@ -3524,6 +3564,7 @@ mod tests {
                 time_diff: 0.0,
                 ais: &sh.ais,
                 unit_parts: HashMap::new(),
+                bosses: HashMap::new(),
                 headlights: std::collections::HashSet::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),

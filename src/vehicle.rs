@@ -27,6 +27,8 @@ pub enum Role {
     Gun,
     /// Ствол орудия, подвеска — своей прочности нет, живут вместе с хозяином.
     Detail,
+    /// Часть босса (`Boss03Part`, `Boss04Part`, `Boss04StationPart`): своя прочность, на нуле отлетает.
+    Part,
 }
 
 /// Неподвижная относительно корпуса часть.
@@ -315,12 +317,15 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
     let (mut spec, chassis) = assemble(game, prototype, refit)?;
     let chain = game.prototype_chain(prototype);
 
-    // Колёса перечислены по осям, слева направо: 0 и 1 — первая ось, 2 и 3 — вторая.
+    // Колёса перечислены по осям, слева направо: 0 и 1 — первая ось, 2 и 3 — вторая. Точка крепления опущена на
+    // `AdditionalWheelsHover` прототипа (`initPos.y -= m_additionalWheelsHover`).
     let wheels = chain.iter().find_map(|p| p.child("Wheels"));
+    let hover = chain.iter().find_map(|p| p.attr("AdditionalWheelsHover")).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
     for (i, wheel) in wheels.into_iter().flat_map(|w| w.children_named("Wheel")).enumerate() {
         let Some(proto) = wheel.attr("Prototype") else { continue };
         let (axle, side) = (i / 2 + 1, if i % 2 == 0 { 'L' } else { 'R' });
-        let Some(mount) = chassis.load_point(&format!("LP_WHL{axle:02}{side}")) else { continue };
+        let Some(mut mount) = chassis.load_point(&format!("LP_WHL{axle:02}{side}")) else { continue };
+        mount.w_axis.y -= hover;
         let Some(model_id) = game.prototype_model(proto) else { continue };
         let Some(model) = game.model_file(model_id).and_then(|f| gam::Model::load(&f).ok()) else { continue };
         spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
@@ -434,6 +439,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         (_, true) => Role::Gun,
         _ if slot.eq_ignore_ascii_case("CABIN") => Role::Cabin,
         _ if slot.eq_ignore_ascii_case("BASKET") => Role::Basket,
+        _ if matches!(class, "Boss03Part" | "Boss04Part" | "Boss04StationPart") => Role::Part,
         _ => Role::Detail,
     };
     let mut coeffs = [0.0; 4];
