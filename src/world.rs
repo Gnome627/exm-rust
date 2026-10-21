@@ -1539,7 +1539,7 @@ pub const GROUND: i32 = -100;
 pub const GROUND_CHEST: &str = "someChest";
 
 /// Что класс объекта значит для движка.
-fn kind_of_class(class: &str) -> Kind {
+pub fn kind_of_class(class: &str) -> Kind {
     match class {
         "Player" => Kind::Player,
         "Vehicle" => Kind::Vehicle(None),

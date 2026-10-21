@@ -2298,6 +2298,9 @@ impl Drive {
             let sh = script.shared.borrow();
             for t in &mut self.towns {
                 t.open_gate = !sh.world.closed_gates.contains(&t.entity);
+                // `Town::SetRuined` скрипта: разрушенный город не пускает и пропадает из значка «рядом город»
+                // (`MainGameInterfaceWnd::OnTownRuined`).
+                t.ruined = sh.world.ruined.contains(&t.entity);
             }
         }
         let at = self.physics.car_transform(&self.player.car).w_axis.truncate();

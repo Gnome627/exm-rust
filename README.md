@@ -102,8 +102,6 @@ Shift — быстрее, колесо — скорость. Esc в езде о�
 - Машина ИИ на внешнем пути (скрипта) не объезжает препятствия.
 - Генератор не кладёт товары в кузов банд и не выдаёт аффиксы их орудиям (в магазине аффиксы есть).
 - Отдельная команда охраны каравана в бою (охрана возвращается в караван).
-- `Town`/`Location` не меняют разрушенность и выезды на лету (`OnTownRuined`, `OnLocationStateChanged`);
-  защитники города на врага в локации обороны.
 - На крутых склонах боковые машины строя едут с креном 30–40° и иногда опрокидываются.
 
 **Интерфейс**
@@ -1402,6 +1400,36 @@ engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --drive 8 --t
 боевая проверка `--part CABIN_SMALL_GUN hurricane01` на старте `r1m1` даёт 0 выстрелов (на старте
 другая машина, проверку обновить); сверить с оригиналом свои числа `HULL_FLOOR`, `RAY_HEADROOM`,
 `SUSPENSION_REST`.
+
+## Разрушение городов, выезды и свойства объектов (21.10.2026)
+
+`Town:SetRuined(bool)`/`IsRuined` — разрушенность в реестре (`world.ruined`, в сейве `IsRuined`); сведения карты
+помечают город и забывают его цены (`LevelInfoManager::OnTownRuined` по сообщению 66565), бой в тот же шаг не пускает
+в него и убирает значок «рядом город» (`MainGameInterfaceWnd::OnTownRuined`). На этом стоит `RETURN_TO_FATHER` `r1m1`
+(Глухое после письма отца).
+
+`Obj:GetProperty(имя)` → `AIParam` (`.AsString`, `.AsInt`, `.AsFloat`): `Prototype`, `Name`, `Belong` у всех,
+у локаций ещё `Active`, `PassageActive`, `Radius`, `PassageAddress`, `ExitLocation` (`r3m2` спрашивает
+`GetPlayerVehicle():GetProperty("Prototype").AsString`). `Location:SetProperty` (`Location::SetPropertyById`):
+`Active` (53) — неактивная локация никого не проверяет (`Location::Update`): нет событий въезда и выезда, нет
+переезда, разговора в поле; у выезда смена — `OnLocationStateChanged` (сообщение 66556 → 71): сведения карты, ставший
+активным выезд открывает карту, куда ведёт. Вошедший в неактивную не запоминается, поэтому включённый выезд под
+стоящим игроком сразу везёт его дальше, как у оригинала. `PassageActive` (56), `Radius` (49), `PassageAddress` (54:
+не два слова — локация больше не выезд), `ExitLocation` (55); прочие имена — в «не хватило».
+
+Не делается, как и в данных CR не работает: защитники городов (`Town::OnObjectEntersChildLocation`, `_defend` →
+`Settlement::_SpawnVehicle` в команду `<город>_DefendTeam`). У всех городов `MaxDefenders="0"`, кроме
+`OracleDefendersVil` (`r3m2`, 3), а её `_defend` в сцене нет — заведённую `CreateChildLocation` оригинал выключает
+(`SetPropertyById(53, LOCATION_GENERIC)`), и скрипты её не включают. Недостающие дочерние локации (`_enter`, `_deploy`,
+`_caravan`) оригинал заводит только объектам, созданным на ходу (`CreateNewObjectWithSuspendedPostLoad` →
+`CreateChildren`), а не объектам сцены: заправки и города без своего `_enter` (`TheFist`, `TheSet`, `TheUluk`,
+`OracleDefendersVil`, `CrazyBase`…) и у оригинала без въезда — цели поручений и метки на карте.
+
+Проверка: `exm r1m1 --skip-intro --throttle 0 --lua 'TakeQuest("d_FindBenInSouth_Quest") CompleteQuest("d_FindBenInSouth_Quest")'
+--lua-at 1.3 'GetEntityByName("TheGloohoe"):SetRuined(true) GetEntityByName("ToR1M2"):SetProperty("Active",0)'
+--lua-at 1.5 'GetPlayerVehicle():SetPosition(CVector(505,295,257))' --shot к.png --drive 5` — в итоге `TheGloohoe … (разрушен)`,
+`ToR1M2 … (неактивен)`, переезда нет; с `--lua-at 3 'GetEntityByName("ToR1M2"):SetProperty("Active",1)' --press 4 KEY_ENTER`
+— окно 8801 и переезд на `r1m2`.
 
 ## Спутники, неуязвимость и бессмертие (21.10.2026)
 

@@ -1222,6 +1222,88 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
+                // `Obj::GetProperty(имя)` → `AIParam` (`AsString`, `AsInt`…): свойства `Obj` (`Prototype`, `Name`, `Belong`) и
+                // локации (`Active`, `PassageActive`, `Radius`, `PassageAddress`, `ExitLocation`); прочее — пустое.
+                "GetProperty" => f!(move |lua, (_, name): (Value, mlua::String)| {
+                    let name = text(&name.as_bytes());
+                    let value = {
+                        let s = shared(lua);
+                        let w = &s.borrow().world;
+                        let location = w.get(id).is_some_and(|e| e.kind == Kind::Location);
+                        match (name.as_str(), w.get(id)) {
+                            ("Prototype", Some(e)) => Value::String(lua.create_string(&e.prototype)?),
+                            ("Name", Some(e)) => Value::String(lua.create_string(&e.name)?),
+                            ("Belong", Some(e)) => Value::Integer(e.belong as i64),
+                            ("Radius", Some(e)) if location => Value::Number(e.radius as f64),
+                            ("Active", Some(_)) if location => Value::Integer(!w.inactive.contains(&id) as i64),
+                            ("PassageActive", Some(_)) if location => Value::Integer(!w.passage_off.contains(&id) as i64),
+                            ("PassageAddress", Some(_)) if location => Value::String(lua.create_string(w.passages.get(&id).map_or("", |s| s.as_str()))?),
+                            ("ExitLocation", Some(_)) if location => Value::String(lua.create_string(w.exit_locations.get(&id).map_or("", |s| s.as_str()))?),
+                            _ => Value::Nil,
+                        }
+                    };
+                    let make: Function = lua.globals().get("__AIParam")?;
+                    make.call::<Value>(value)
+                }),
+                // `Location::SetPropertyById`: `Active` (53; у выезда смена — сообщение интерфейсу 66556), `Radius` (49),
+                // `PassageAddress` (54: пустой — локация больше не выезд), `ExitLocation` (55), `PassageActive` (56).
+                "SetProperty" if crate::world::kind_of_class(&class) == Kind::Location => f!(move |lua, (_, name, value): (Value, mlua::String, Value)| {
+                    let name = text(&name.as_bytes());
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let sh = &mut *sh;
+                    let w = &mut sh.world;
+                    let str_of = |v: &Value| match v {
+                        Value::String(s) => text(&s.as_bytes()),
+                        Value::Integer(i) => i.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    match name.as_str() {
+                        "Active" => {
+                            let was = !w.inactive.contains(&id);
+                            let now = truthy(&value);
+                            if now { w.inactive.remove(&id) } else { w.inactive.insert(id) };
+                            if was != now && w.passages.contains_key(&id) {
+                                let (level, loc) = (w.level_name.clone(), w.get(id).map(|e| e.name.clone()).unwrap_or_default());
+                                sh.levels.on_location_state_changed(&level, &loc, now);
+                            }
+                        }
+                        "PassageActive" => {
+                            if truthy(&value) { w.passage_off.remove(&id) } else { w.passage_off.insert(id) };
+                        }
+                        "Radius" => {
+                            if let Some(e) = w.get_mut(id) {
+                                e.radius = num(&value);
+                            }
+                        }
+                        "PassageAddress" => {
+                            let a = str_of(&value);
+                            if a.split(|c: char| "(), ;	".contains(c)).filter(|t| !t.is_empty()).count() == 2 {
+                                w.passages.insert(id, a);
+                            } else {
+                                w.passages.remove(&id);
+                            }
+                        }
+                        "ExitLocation" => {
+                            w.exit_locations.insert(id, str_of(&value));
+                        }
+                        _ => *sh.report.missing_methods.entry(format!("Location:SetProperty({name})")).or_default() += 1,
+                    }
+                    Ok(())
+                }),
+                // `Town::SetRuined` (сообщение 66565 → 78: интерфейс помечает город, забывает его цены) и `IsRuined`.
+                "SetRuined" if class == "Town" => f!(move |lua, (_, on): (Value, Value)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let sh = &mut *sh;
+                    let ruined = truthy(&on);
+                    if ruined { sh.world.ruined.insert(id) } else { sh.world.ruined.remove(&id) };
+                    let (level, name) = (sh.world.level_name.clone(), sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default());
+                    sh.levels.on_town_ruined(&level, &name, ruined);
+                    Ok(())
+                }),
+                "IsRuined" if class == "Town" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.ruined.contains(&id))),
                 // `Vehicle::setGodMode`, `setImmortalMode` и их `get…` (`asBool`: 0 — ложь).
                 "setGodMode" | "setImmortalMode" if class == "Vehicle" => {
                     let god = key == "setGodMode";
@@ -2746,7 +2828,8 @@ impl Script {
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos, e.belong)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
-            let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).collect();
+            // Неактивная локация (`Active`, свойство 53) никого не проверяет (`Location::Update`): ни событий, ни переезда.
+            let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).filter(|l| !sh.world.inactive.contains(l)).collect();
             // Локации перехода с включённым проездом (`LOCATION_PASSAGE`, `m_bPassageActive`) переносят игрока сами.
             let passages: Vec<i32> = sh.world.passages.keys().copied().filter(|id| !sh.world.inactive.contains(id) && !sh.world.passage_off.contains(id) && sh.world.get(*id).is_some_and(|e| e.alive)).collect();
             locations.extend(passages.iter().copied());

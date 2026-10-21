@@ -505,6 +505,28 @@ impl LevelInfos {
         self.version += 1;
     }
 
+    /// `OnLocationStateChanged` (сообщение 66556 → 71, когда скрипт сменил `Active` выезда): локация на карте
+    /// активна или нет; ставшая активной открывает карту, куда ведёт (`AddKnownLevel`).
+    pub fn on_location_state_changed(&mut self, level: &str, name: &str, active: bool) {
+        let Some(o) = self.object_mut(level, name) else { return };
+        o.active = active;
+        let target = o.passage_address().map(level_from_passage);
+        if let Some(l) = target {
+            self.add_known(&l);
+        }
+    }
+
+    /// `OnTownRuined` (сообщение 66565 → 78, `Town::SetRuined`): город на карте разрушен или нет; у
+    /// разрушенного забываются запомненные цены (`DeleteSavedPrices`).
+    pub fn on_town_ruined(&mut self, level: &str, name: &str, ruined: bool) {
+        if let Some(o) = self.object_mut(level, name) {
+            o.ruined = ruined;
+            if ruined {
+                o.prices.clear();
+            }
+        }
+    }
+
     pub fn object(&self, level: &str, name: &str) -> Option<&ObjectInfo> {
         self.objects.get(level)?.get(name)
     }
@@ -531,7 +553,8 @@ impl LevelInfos {
             for o in objects.values() {
                 let extra = if o.is_location() { format!(" выезд «{}»{}", o.passage, if o.active { "" } else { " (неактивен)" }) } else { String::new() };
                 let prices = if o.prices.is_empty() { String::new() } else { format!(", цены: {}{}", o.prices.len(), if o.prices_persistent { " (запомнены)" } else { "" }) };
-                s += &format!("  {} «{}» {} ({:.0} {:.0}){extra}{prices}\n", o.name, o.full_name, o.prototype, o.pos.x, o.pos.z);
+                let ruined = if o.ruined { " (разрушен)" } else { "" };
+                s += &format!("  {} «{}» {} ({:.0} {:.0}){ruined}{extra}{prices}\n", o.name, o.full_name, o.prototype, o.pos.x, o.pos.z);
             }
         }
         s
