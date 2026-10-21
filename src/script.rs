@@ -1392,6 +1392,35 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
                     })
                 }
+                // Орудия под рукой скрипта (`Vehicle::SetCustomControlWeapons`, `…TargetObj`, `…Target`) и огонь
+                // (`FireFromWeaponCustom2`).
+                "SetCustomControlWeapons" if class == "Vehicle" => f!(move |lua, (_, mode): (Value, i32)| {
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    w.custom_weapons.entry(id).or_insert((0, Vec3::ZERO, -1)).0 = mode;
+                    Ok(())
+                }),
+                "SetCustomControlWeaponsTargetObj" if class == "Vehicle" => f!(move |lua, (_, target): (Value, i32)| {
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    w.custom_weapons.entry(id).or_insert((0, Vec3::ZERO, -1)).2 = target;
+                    Ok(())
+                }),
+                "SetCustomControlWeaponsTarget" if class == "Vehicle" => f!(move |lua, (_, at): (Value, Value)| {
+                    let at = read_vector(&at).unwrap_or(Vec3::ZERO);
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    w.custom_weapons.entry(id).or_insert((0, Vec3::ZERO, -1)).1 = at;
+                    Ok(())
+                }),
+                "FireFromWeaponCustom2" if class == "Vehicle" => f!(move |lua, (_, on, target): (Value, Value, i32)| {
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    if w.get(target).is_some() {
+                        w.custom_fire.insert(id, (truthy(&on), target));
+                    }
+                    Ok(())
+                }),
                 // `Obj::SetNameFromScript`.
                 "SetNameFromScript" => f!(move |lua, (_, name): (Value, mlua::String)| {
                     shared(lua).borrow_mut().world.rename(id, &text(&name.as_bytes()));

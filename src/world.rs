@@ -320,6 +320,11 @@ pub struct World {
     pub distractable: std::collections::HashSet<i32>,
     /// Зоны заражения, где сейчас игрок (`InfectionZone::IsPlayerInside`): ведёт бой.
     pub zones_inside: std::collections::HashSet<i32>,
+    /// Орудия под рукой скрипта (`SetCustomControlWeapons`: 1 — на точку, 2 — на объект; `SetCustomControlWeaponsTarget…`):
+    /// вид, точка, объект.
+    pub custom_weapons: HashMap<i32, (i32, Vec3, i32)>,
+    /// Огонь орудий по команде скрипта (`FireFromWeaponCustom2(вкл, цель)` → `Gun::Fire`): держится, пока не выключат.
+    pub custom_fire: HashMap<i32, (bool, i32)>,
     pub new_trailers: std::collections::HashSet<i32>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).

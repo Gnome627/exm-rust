@@ -3278,6 +3278,7 @@ impl Drive {
             }
             let gun = self.gun_mut(who, index);
             gun.is_firing = trigger;
+            let gun = self.gun_mut(who, index);
             if !(trigger && gun.can_fire(durable)) {
                 continue;
             }
@@ -4600,6 +4601,21 @@ impl Drive {
             }
             let chassis = self.physics.car_transform(&self.others[i].car);
             let id = self.entity_of(Who::Other(i));
+            // Орудия под рукой скрипта (`m_bCustomControl && m_customControlWeapons` → `WeaponLookAtPoint`) и огонь
+            // по его команде (`FireFromWeaponCustom2`): цель — точка или середина объекта.
+            let custom = id.and_then(|id| sh.world.custom_weapons.get(&id).copied().filter(|_| self.custom.contains(&id)));
+            let fire = id.and_then(|id| sh.world.custom_fire.get(&id).copied());
+            if custom.is_some_and(|c| c.0 != 0) || fire.is_some_and(|f| f.0) {
+                let target_point = |t: i32| self.who_of(t).map(|w| self.center(w, level)).or_else(|| sh.world.get(t).map(|e| e.pos));
+                let aim = match custom {
+                    Some((1, p, _)) => Some(p),
+                    Some((2, _, t)) => target_point(t),
+                    _ => fire.and_then(|f| target_point(f.1)),
+                };
+                let on = fire.is_some_and(|f| f.0) && aim.is_some();
+                shots.push((i, chassis, aim, on, None));
+                continue;
+            }
             // Караван стреляет по обидчику без ролей (`CaravanTeam::_TeamUpdate`).
             let forced = id.and_then(|id| sh.forced_fire.get(&id).copied());
             let attacking = forced.is_some() || id.and_then(|id| sh.fighters.get(&id)).is_some_and(|f| f.attacking);
