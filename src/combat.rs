@@ -730,7 +730,12 @@ pub fn attack_order(sh: &mut Shared, team: i32) -> Param {
         let positions: Vec<Vec3> = vehicles.iter().filter_map(|v| sh.world.get(*v)).map(|e| e.pos).collect();
         let center = positions.iter().sum::<Vec3>() / positions.len().max(1) as f32;
         if (center - targets_center(sh, team)).length() > 250.0 {
-            sh.team_state(team).must_move = true;
+            // Догонять — дело команды, только если её машин не ведёт ничто другое: спутник
+            // (`GetNpcMotionControllerId`) или внешний путь (`bIsMovingAlongExternalPath`).
+            let driven = vehicles.iter().any(|&v| sh.world.controller_of(v).is_some() || sh.on_paths.contains(&v));
+            if !driven {
+                sh.team_state(team).must_move = true;
+            }
             return Param::Id(0);
         }
     }

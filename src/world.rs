@@ -287,6 +287,14 @@ pub struct World {
     pub stats: crate::stats::Statistics,
     /// Следы машин из сейва (`someRecollection`): номер машины и записи (время `GetGameTimeDiff`, где).
     pub saved_recollections: Vec<(i32, Vec<(f64, Vec3)>)>,
+    /// Спутники игрока (`NPCMotionController`) по номеру объекта контроллера — по порядку номеров, как
+    /// оригинал обходит контейнер объектов.
+    pub controllers: std::collections::BTreeMap<i32, crate::companions::Controller>,
+    /// Машины скриптов без урона (`Vehicle::setGodMode`: `InflictDamage` ничего не делает; в сейв не идёт) и
+    /// бессмертные (`setImmortalMode`: здоровье доходит до нуля, а машина не гибнет и каждый шаг шлёт
+    /// `GE_VEHICLE_WITHOUT_HEALTH`; в сейве — `ImmortalMode`).
+    pub god: std::collections::HashSet<i32>,
+    pub immortal: std::collections::HashSet<i32>,
     /// Что игрок встретил за шаг — энциклопедии (`SM_PROTOTYPE_MET`, `SM_OBJ_MET`, `UM_BELONG_MET`): прототипы
     /// и группировки; журнал разбирает очередь в шаге скриптов.
     pub met_protos: Vec<String>,
@@ -318,6 +326,9 @@ pub struct Passed {
     pub props: Vec<(i32, crate::affix::Props)>,
     pub fuel: Vec<(i32, (f32, f32))>,
     pub schwarz: Vec<(i32, u32)>,
+    pub controllers: Vec<(i32, crate::companions::Controller)>,
+    pub god: Vec<i32>,
+    pub immortal: Vec<i32>,
     pub quest_items: Vec<String>,
     pub time: GameTime,
     pub relations: crate::game::SharedRelations,
@@ -516,6 +527,12 @@ impl World {
             }
             if self.entities[id as usize].class == "Workshop" {
                 self.load_counters(game, obj, id);
+            }
+            if self.entities[id as usize].class == "NPCMotionController" {
+                self.controllers.insert(id, crate::companions::Controller::from_runtime(obj.child("Runtime")));
+            }
+            if obj.child("Runtime").and_then(|r| r.attr("ImmortalMode")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
+                self.immortal.insert(id);
             }
             self.src.insert(id, crate::save::strip(obj));
             if let Some(ai) = obj.child("AI") {
@@ -800,6 +817,17 @@ impl World {
         let player = self.player.take()?;
         let mut ids = Vec::new();
         let mut stack = vec![player];
+        // Спутники (`NPCMotionController::SetPassedToAnotherMapStatus`): контроллер с машиной, а машина в
+        // команде — вся команда. Контроллер без машины остаётся.
+        for (&c, ctrl) in &self.controllers {
+            let Some(v) = self.get(ctrl.vehicle).filter(|e| e.alive) else { continue };
+            if self.get(c).is_none_or(|e| !e.alive) {
+                continue;
+            }
+            let team = v.parent.filter(|&p| self.get(p).is_some_and(|e| crate::script::is_team(&e.class)));
+            stack.push(c);
+            stack.push(team.unwrap_or(ctrl.vehicle));
+        }
         while let Some(id) = stack.pop() {
             if ids.contains(&id) || self.get(id).is_none_or(|e| !e.alive) {
                 continue;
@@ -830,6 +858,15 @@ impl World {
             }
             if let Some(v) = self.schwarz.remove(&id) {
                 p.schwarz.push((id, v));
+            }
+            if let Some(c) = self.controllers.remove(&id) {
+                p.controllers.push((id, c));
+            }
+            if self.god.remove(&id) {
+                p.god.push(id);
+            }
+            if self.immortal.remove(&id) {
+                p.immortal.push(id);
             }
             p.entities.push(e);
         }
@@ -862,12 +899,29 @@ impl World {
         self.props.extend(p.props);
         self.fuel.extend(p.fuel);
         self.schwarz.extend(p.schwarz);
+        self.controllers.extend(p.controllers);
+        self.god.extend(p.god);
+        self.immortal.extend(p.immortal);
         self.quest_items = p.quest_items;
         self.time = p.time;
         self.relations = p.relations;
         self.player = Some(p.player);
         if let Some(v) = self.player_vehicle() {
             self.parts_changed.insert(v);
+        }
+    }
+
+    /// Контроллер спутника, который ведёт машину (`Vehicle::GetNpcMotionControllerId`).
+    pub fn controller_of(&self, vehicle: i32) -> Option<i32> {
+        self.controllers.iter().find(|(&c, ctrl)| ctrl.vehicle == vehicle && self.get(c).is_some_and(|e| e.alive)).map(|(&c, _)| c)
+    }
+
+    /// Погибшие машины (`GE_OBJECT_DIE`): их контроллеры убираются (`NPCMotionController::OnEvent` → `Remove`).
+    pub fn on_vehicles_died(&mut self, dead: &[i32]) {
+        let gone: Vec<i32> = self.controllers.iter().filter(|(_, c)| dead.contains(&c.vehicle)).map(|(&id, _)| id).collect();
+        for id in gone {
+            self.controllers.remove(&id);
+            self.remove(id);
         }
     }
 

@@ -109,6 +109,8 @@ pub struct Shared {
     pub combat: combat::Props,
     pub roles: HashMap<i32, combat::Role>,
     pub fighters: HashMap<i32, combat::Fighter>,
+    /// Машины на внешнем пути (`bIsMovingAlongExternalPath`) — бой отражает их сюда каждый шаг.
+    pub on_paths: std::collections::HashSet<i32>,
     pub notices: Vec<Notice>,
     pub rand: combat::Rand,
     /// Для караванов и бродяг (`wanderers.rs`): команды, дошедшие до цели (`GE_TARGET_REACHED`), и
@@ -1220,6 +1222,40 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
+                // `Vehicle::setGodMode`, `setImmortalMode` и их `get…` (`asBool`: 0 — ложь).
+                "setGodMode" | "setImmortalMode" if class == "Vehicle" => {
+                    let god = key == "setGodMode";
+                    f!(move |lua, (_, on): (Value, Value)| {
+                        let s = shared(lua);
+                        let w = &mut s.borrow_mut().world;
+                        let set = if god { &mut w.god } else { &mut w.immortal };
+                        if truthy(&on) {
+                            set.insert(id);
+                        } else {
+                            set.remove(&id);
+                        }
+                        Ok(())
+                    })
+                }
+                "getGodMode" | "getImmortalMode" if class == "Vehicle" => {
+                    let god = key == "getGodMode";
+                    f!(move |lua, _: Value| {
+                        let s = shared(lua);
+                        let w = &s.borrow().world;
+                        Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
+                    })
+                }
+                // Спутник (`NPCMotionController::setVehicleUnderControl`, `getVehicleUnderControl`): машина без проверки типа.
+                "setVehicleUnderControl" if class == "NPCMotionController" => f!(move |lua, (_, v): (Value, AnyUserData)| {
+                    if let Handle::Entity(v) = *v.borrow::<Handle>()? {
+                        shared(lua).borrow_mut().world.controllers.entry(id).or_default().vehicle = v;
+                    }
+                    Ok(())
+                }),
+                "getVehicleUnderControl" if class == "NPCMotionController" => f!(move |lua, _: Value| {
+                    let v = shared(lua).borrow().world.controllers.get(&id).map(|c| c.vehicle).filter(|&v| v >= 0);
+                    object(lua, v)
+                }),
                 "GetReward" if class.starts_with("DynamicQuest") => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.dynamic.get(id).map_or(0, |q| q.reward))),
                 _ => missing(lua, &if class.is_empty() { "Obj".to_string() } else { class }, key),
             }
@@ -1824,6 +1860,8 @@ pub struct Script {
     visited: HashMap<String, Visited>,
     /// Посещённые карты загруженного сейва (`<карта>.xml`), на которые игрок ещё не вернулся.
     saved_maps: HashMap<String, crate::formats::xml::Element>,
+    /// Команды спутников, уехавшие с игроком: их ход и ИИ (у оригинала команда переезжает объектом целиком).
+    passing_teams: Vec<(i32, Option<TeamState>, Option<Ai>)>,
 }
 
 /// Покинутая карта: реестр (без переехавших объектов), триггеры, ИИ команд и бой.
@@ -1926,6 +1964,7 @@ impl Script {
             tactics: combat::Tactics::load(root),
             combat: combat::Props::load(&root.join("data/gamedata/globalproperties.xml")),
             roles: HashMap::new(),
+            on_paths: Default::default(),
             fighters: HashMap::new(),
             notices: Vec::new(),
             rand: combat::Rand::new(1),
@@ -1964,7 +2003,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, visited: HashMap::new(), saved_maps: HashMap::new() };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, visited: HashMap::new(), saved_maps: HashMap::new(), passing_teams: Vec::new() };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -2022,6 +2061,9 @@ impl Script {
         self.pump_journal();
         let mut sh = self.shared.borrow_mut();
         let passed = sh.world.take_passed();
+        // Команды спутников едут со своим ходом и ИИ; роли боя с карты не переезжают.
+        let teams: Vec<i32> = passed.iter().flat_map(|p| &p.entities).filter(|e| is_team(&e.class)).map(|e| e.id).collect();
+        self.passing_teams = teams.into_iter().map(|t| (t, sh.teams.remove(&t), sh.ais.remove(&t))).collect();
         let name = sh.world.level_name.clone();
         sh.levels.on_leave_level(&name);
         let visited = Visited {
@@ -2240,6 +2282,14 @@ impl Script {
                 sh.teams.clear();
                 sh.roles.clear();
                 sh.fighters.clear();
+            }
+            for (t, state, ai) in std::mem::take(&mut self.passing_teams) {
+                if let Some(s) = state {
+                    sh.teams.insert(t, s);
+                }
+                if let Some(a) = ai {
+                    sh.ais.insert(t, a);
+                }
             }
             // `GE_GAME_START` получает каждая загрузка карты.
             sh.world.started = false;
@@ -2770,8 +2820,9 @@ impl Script {
                         "GE_START_CINEMATIC_FLY" => cine.iter().any(|c| matches!(c, crate::cinematic::Event::StartFly(p) if *p == t.fly_path)),
                         "GE_START_CINEMATIC_MSG" => cine.iter().any(|c| matches!(c, crate::cinematic::Event::StartMsg(m) if *m == t.msg_id)),
                         e if e.contains("CINEMATIC") => cine.iter().any(|c| c.name() == e),
-                        "GE_OBJECT_DIE" | "GE_VEHICLE_WITHOUT_HEALTH" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
-                        "GE_TARGET_REACHED" | "GE_TARGET_UNREACHED" => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
+                        "GE_OBJECT_DIE" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
+                        // Бессмертная машина без здоровья — каждый шаг (бой); смертная его не шлёт, она гибнет.
+                        "GE_TARGET_REACHED" | "GE_TARGET_UNREACHED" | "GE_VEHICLE_WITHOUT_HEALTH" => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
                         e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),
                         _ => false,
                     };

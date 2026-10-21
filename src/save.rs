@@ -450,6 +450,17 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             rt.add(Element::new("ResourceCoeff")).set("Resource", res).set("Coeff", format!("{k:.3}"));
         }
     }
+    // Спутник (`NPCMotionController::SaveRuntimeValues`) и машина под ним (`Vehicle`: `NpcMotionControllerId`, если есть).
+    if let Some(c) = w.controllers.get(&id) {
+        c.save(n.child_or_add("Runtime"));
+    }
+    if matches!(e.kind, Kind::Vehicle(_)) {
+        let rt = n.child_or_add("Runtime");
+        if let Some(c) = w.controller_of(id) {
+            rt.set("NpcMotionControllerId", c);
+        }
+        rt.set("ImmortalMode", w.immortal.contains(&id) as i32);
+    }
     // Дети: части машины — в `Parts`, остальное — объектами.
     let parts: Vec<i32> = e.children.iter().copied().filter(|&c| w.get(c).is_some_and(|x| x.alive && x.slot.is_some())).collect();
     for &c in e.children.iter().filter(|c| !parts.contains(c)) {

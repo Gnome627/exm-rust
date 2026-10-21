@@ -13,6 +13,7 @@ use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATE
 use crate::physics;
 use crate::pilot::{self, force_to_point, passed_point, Pilot};
 use crate::combat::{self, Order};
+use crate::companions;
 use crate::generator;
 use crate::wanderers;
 use crate::weather;
@@ -2010,6 +2011,18 @@ impl Drive {
                 return 0.0;
             }
         }
+        // Машина скриптов без урона (`Vehicle::InflictDamage`: при `m_bGodMode` — сразу выход) и бессмертная
+        // (здоровье до нуля, но не гибнет — `_EvaluateToDead` не зовётся).
+        let (god, immortal) = match (self.entity_of(victim), self.script.as_ref()) {
+            (Some(id), Some(s)) => {
+                let w = &s.shared.borrow().world;
+                (w.god.contains(&id), w.immortal.contains(&id))
+            }
+            _ => (false, false),
+        };
+        if god {
+            return 0.0;
+        }
         let coeff = match (victim, agent) {
             (Who::Player, Agent::Shell | Agent::Wave) => game.difficulty.coeffs().enemy_weapon_coeff,
             (Who::Other(_), Agent::Ram) if attacker == Some(Who::Player) => game.config_f32("ai_enemies_ramming_damage_coeff", 1.0),
@@ -2021,7 +2034,11 @@ impl Drive {
         }
         let Some(unit) = self.unit_mut(victim) else { return 0.0 };
         let before = unit.health;
-        let died = unit.inflict(part, raw, kind, coeff, hit);
+        let mut died = unit.inflict(part, raw, kind, coeff, hit);
+        if immortal && died {
+            unit.health = 0.0;
+            died = false;
+        }
         let lost = before - unit.health;
         let share = lost / unit.max_health.max(1.0);
         let victim_belong = unit.belong;
@@ -3867,7 +3884,7 @@ impl Drive {
                     self.restore_scene_vehicles();
                 }
                 match passage {
-                    Some(p) => self.arrive(level, &map_dir, &p),
+                    Some(p) => self.arrive(game, level, &map_dir, &p),
                     None => self.register_player_parts(),
                 }
             }
@@ -4028,6 +4045,7 @@ impl Drive {
         self.sync_skins(game);
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
+        let mut dead_vehicles = Vec::new();
         {
             let mut sh = script.shared.borrow_mut();
             // Силы машин (`GetSchwarz`) для наград поручений: игрока — каждый шаг, прочих — раз в
@@ -4052,10 +4070,16 @@ impl Drive {
                 if !pending {
                     e.health = Some((unit.health.max(0.0), unit.max_health));
                 }
+                // Бессмертная без здоровья (`Vehicle::Update`): не гибнет, а каждый шаг шлёт `GE_VEHICLE_WITHOUT_HEALTH`.
+                if !unit.dead && unit.health <= 0.0 && sh.world.immortal.contains(&id) {
+                    sh.world.events.push(("GE_VEHICLE_WITHOUT_HEALTH".to_string(), id));
+                }
+                let Some(e) = sh.world.get_mut(id) else { continue };
                 e.size = unit.size;
                 let who = if n == 0 { Who::Player } else { Who::Other(n - 1) };
                 if self.deaths.contains(&who) {
                     deaths.push(e.name.clone());
+                    dead_vehicles.push(id);
                 }
                 if n == 0 && !pending {
                     store_parts(unit, &mut sh.world, id);
@@ -4075,6 +4099,41 @@ impl Drive {
         self.deaths.clear();
         deaths.append(&mut self.dead_names);
         script.update(physics::STEP, &deaths, &mut self.inside);
+        // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
+        {
+            let mut sh = script.shared.borrow_mut();
+            let sh = &mut *sh;
+            sh.world.on_vehicles_died(&dead_vehicles);
+            sh.on_paths = self.ext_paths.keys().copied().collect();
+            if !sh.world.controllers.is_empty() {
+                let player = sh.world.player_vehicle().filter(|_| !self.player.dead).map(|_| {
+                    let place = self.physics.car_transform(&self.player.car);
+                    companions::PlayerFrame {
+                        pos: place.w_axis.truncate(),
+                        center: place.transform_point3(Vec3::Y * self.player.size.y * 0.5),
+                        velocity: self.physics.car_velocity(&self.player.car),
+                        direction: place.z_axis.truncate(),
+                    }
+                });
+                let mut controllers = std::mem::take(&mut sh.world.controllers);
+                for (&c, ctrl) in controllers.iter_mut() {
+                    if sh.world.get(c).is_none_or(|e| !e.alive) {
+                        continue;
+                    }
+                    let Some(pos) = sh.world.get(ctrl.vehicle).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| e.pos) else { continue };
+                    let has_role = sh.roles.contains_key(&ctrl.vehicle);
+                    if let Some(to) = companions::step(ctrl, physics::STEP, has_role, pos, player.as_ref(), &mut sh.rand) {
+                        if debug_ai() && (self.clock * 2.0).fract() < physics::STEP as f64 * 2.0 {
+                            println!("  спутник {c}: стиль {} ({:.0} с из {:.0}), дистанция {:.0} м, к {:.0} {:.0}, сам у {:.0} {:.0} — {:.0} м до точки", ctrl.style, ctrl.elapsed, ctrl.time_for_state, ctrl.dist, to.x, to.z, pos.x, pos.z, (to - pos).with_y(0.0).length());
+                        }
+                        if let Some(e) = sh.world.get_mut(ctrl.vehicle) {
+                            (e.destination, e.moving) = (Some((to, Vec3::ZERO, false)), true);
+                        }
+                    }
+                }
+                sh.world.controllers = controllers;
+            }
+        }
         // Машины ИИ едут к своему месту назначения (`MOVE_MOVING_BY_STEERING_FORCE`), объезжая
         // препятствия.
         {
@@ -4180,8 +4239,9 @@ impl Drive {
                         u.health = h.clamp(0.0, u.max_health);
                         killed = u.health <= 0.0;
                     }
-                    // Здоровье на нуле — машина гибнет (`IsHealthZero` → `_EvaluateToDead`).
-                    if let (true, Some(who)) = (killed, self.who_of(id)) {
+                    // Здоровье на нуле — машина гибнет (`IsHealthZero` → `_EvaluateToDead`), кроме бессмертной.
+                    let immortal = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.immortal.contains(&id));
+                    if let (true, false, Some(who)) = (killed, immortal, self.who_of(id)) {
                         self.kill_unit(game, who, None);
                     }
                 }
@@ -4851,7 +4911,13 @@ impl Drive {
             match vehicle::build_with(game, &proto, &refit) {
                 Ok(spec) => {
                     let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
-                    let unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    // Машина спутника, переехавшая с игроком, — со своим здоровьем (объект тот же, его не создают заново).
+                    let sh = shared.borrow();
+                    if let Some((h, _)) = sh.world.get(id).filter(|_| sh.world.passed.contains(&id)).and_then(|e| e.health) {
+                        unit.health = h.min(unit.max_health);
+                    }
+                    drop(sh);
                     self.others.push(unit);
                     self.entities.push(Some(id));
                     self.spawned_cars += 1;
@@ -5390,7 +5456,13 @@ impl Drive {
         {
             let mut sh = script.shared.borrow_mut();
             let scene = 1 + level.vehicles.len();
+            // Машины спутников и их команды уезжают с игроком (`NPCMotionController::SetPassedToAnotherMapStatus`).
+            let passing: Vec<i32> = sh.world.controllers.values().map(|c| c.vehicle).collect();
+            let passing_teams: Vec<i32> = passing.iter().filter_map(|&v| sh.team_of(v)).collect();
             for &id in self.entities.iter().skip(scene).flatten() {
+                if passing.contains(&id) || sh.team_of(id).is_some_and(|t| passing_teams.contains(&t)) {
+                    continue;
+                }
                 if let Some(t) = sh.team_of(id) {
                     sh.world.remove(t);
                 }
@@ -5406,7 +5478,7 @@ impl Drive {
     /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на
     /// земле, без скорости; курс -1 — прочь от парной локации выезда, иначе — ось X, повёрнутая на
     /// угол вокруг вертикали (`FromAxisAngle`): (cos a, 0, −sin a).
-    fn arrive(&mut self, level: &Level, map_dir: &std::path::Path, p: &crate::script::Passage) {
+    fn arrive(&mut self, game: &Game, level: &Level, map_dir: &std::path::Path, p: &crate::script::Passage) {
         let Some(script) = self.script.as_ref() else { return };
         let found = {
             let sh = script.shared.borrow();
@@ -5437,6 +5509,46 @@ impl Drive {
         self.look_from = pos;
         self.aim = pos + dir * 300.0;
         println!("New position is set to passed vehicle: ({:.1}, {:.1}, {:.1}), курс {:.0}", pos.x, pos.y, pos.z, yaw.to_degrees().rem_euclid(360.0));
+        self.arrive_companions(game, level, pos, dir);
+    }
+
+    /// Машины спутников, переехавшие с игроком, встают в бой (как машины скриптов). Первая машина
+    /// контроллера — рядом с игроком (`GetValidPosition` по её `IntersectionRadius`, иначе в 10 м позади);
+    /// остальные машины её команды стоят там, где были (у оригинала так же).
+    fn arrive_companions(&mut self, game: &Game, level: &Level, at: Vec3, dir: Vec3) {
+        let Some(script) = self.script.as_ref() else { return };
+        let shared = script.shared.clone();
+        let (vehicles, first) = {
+            let sh = shared.borrow();
+            let w = &sh.world;
+            let mine = w.player_vehicle();
+            let mut vehicles: Vec<i32> = w.passed.iter().copied().filter(|&id| Some(id) != mine && w.get(id).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect();
+            vehicles.sort_unstable();
+            let first = w.controllers.values().map(|c| c.vehicle).find(|v| vehicles.contains(v));
+            (vehicles, first)
+        };
+        if vehicles.is_empty() {
+            return;
+        }
+        let place = first.map(|v| {
+            let proto = shared.borrow().world.get(v).map(|e| e.prototype.clone()).unwrap_or_default();
+            let radius = game.prototype_f32(&proto, "IntersectionRadius").unwrap_or(0.0);
+            let taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
+            let mut p = self.valid_position(at, radius, &taken).unwrap_or(at - dir * 10.0);
+            p.y = level.terrain.height(p.x, p.z);
+            (v, p)
+        });
+        let mut sh = shared.borrow_mut();
+        for &v in &vehicles {
+            if let Some(e) = sh.world.get_mut(v) {
+                e.kind = Kind::Vehicle(None);
+                if let Some((_, p)) = place.filter(|&(f, _)| f == v) {
+                    e.pos = p;
+                }
+            }
+            self.spawn.push(v);
+        }
+        println!("спутники переехали: {}", vehicles.iter().filter_map(|&v| sh.world.get(v).map(|e| e.name.clone())).collect::<Vec<_>>().join(", "));
     }
 
     /// Машины сцены посещённой карты — какими их оставили: погибшие и убранные исчезают, живые встают

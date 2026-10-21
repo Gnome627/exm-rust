@@ -24,6 +24,7 @@ mod affix;
 mod anim;
 mod ai;
 mod combat;
+mod companions;
 mod dialogs;
 mod dynquests;
 mod quests;
