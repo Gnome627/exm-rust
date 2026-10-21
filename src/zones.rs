@@ -173,6 +173,11 @@ impl Zone {
         (self.timeout, self.time, self.inside)
     }
 
+    /// `InfectionZone::ResetTimeOut`: отсчёт до волны закончен (`m_timeForRespawn = m_timeoutForRespawn`).
+    pub fn reset_timeout(&mut self) {
+        self.time = self.timeout;
+    }
+
     pub fn contains(&self, p: Vec3) -> bool {
         inside(&self.polygon, Vec2::new(p.x, p.z))
     }

@@ -78,6 +78,8 @@ pub struct Trigger {
     /// Чем вызван (`GetCallObjName`) и счётчик (`IncCount`).
     pub call_obj: String,
     pub count: i32,
+    /// Номера объектов, которые скрипт отметил (`AddTriggeredObjectID`, `ObjectIDs` в сейве).
+    pub obj_ids: Vec<i32>,
 }
 
 /// Общие данные скриптов и движка: реестр объектов, триггеры, сводка.
@@ -129,6 +131,12 @@ pub struct Shared {
     pub radio_paused: bool,
     /// `ShowDeathMenu`: меню гибели (`UM_SHOWGAMEMENU` с `DEATH_LEVEL_NAME`), окна сообщений — закрыть отменой.
     pub death_menu: bool,
+    /// Рельеф карты (`ObjContainer::GetHeight`).
+    pub terrain: Option<Rc<crate::level::Terrain>>,
+    /// Города с условным выездом (`TownDlg::SetConditionalClosingForTown`): имя города и карта, нижним регистром.
+    pub conditional_closing: std::collections::HashSet<(String, String)>,
+    /// Постэффект, заданный консолью (`g_postEffect`).
+    pub post_effect: Option<String>,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
     /// `PlayVideo(файл)`: ролик окну.
@@ -1039,6 +1047,24 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
                 "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = v end").set_name("SetVar").eval(),
                 "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return __AIParam(t and t[k]) end").set_name("Var").eval(),
+                // Список объектов триггера (`AddTriggeredObjectID`; номера без проверки, повтор не отсекается).
+                "AddTriggeredObjectID" | "GetTriggeredObjectAmount" | "GetTriggeredObjectID" if matches!(s.borrow().world.get(id).map(|e| e.kind), Some(Kind::Trigger(_))) => {
+                    let Some(Kind::Trigger(i)) = s.borrow().world.get(id).map(|e| e.kind) else { unreachable!() };
+                    let key = key.to_string();
+                    f!(move |lua, (_, n): (Value, Option<i32>)| {
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let t = &mut sh.triggers[i];
+                        Ok(match key.as_str() {
+                            "AddTriggeredObjectID" => {
+                                t.obj_ids.push(n.unwrap_or(-1));
+                                0
+                            }
+                            "GetTriggeredObjectAmount" => t.obj_ids.len() as i32,
+                            _ => n.and_then(|n| usize::try_from(n).ok()).and_then(|n| t.obj_ids.get(n).copied()).unwrap_or(-1),
+                        })
+                    })
+                }
                 // `Trigger::AddEvent(событие, имя)`: ещё одно событие триггера; у `GE_TIME_PERIOD` имя — период в
                 // секундах, неизвестное событие не добавляется.
                 "AddEvent" if matches!(s.borrow().world.get(id).map(|e| e.kind), Some(Kind::Trigger(_))) => {
@@ -1366,6 +1392,54 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
                     })
                 }
+                // `Obj::SetNameFromScript`.
+                "SetNameFromScript" => f!(move |lua, (_, name): (Value, mlua::String)| {
+                    shared(lua).borrow_mut().world.rename(id, &text(&name.as_bytes()));
+                    Ok(())
+                }),
+                "SetCanBeDistractedFromMoving" if class == "Vehicle" => f!(move |lua, (_, on): (Value, Value)| {
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    if truthy(&on) { w.distractable.insert(id) } else { w.distractable.remove(&id) };
+                    Ok(())
+                }),
+                // `Vehicle::HoldFire(мс)`, у команды — каждой её машине (`Team::HoldFire`).
+                "HoldFire" if class == "Vehicle" || is_team(&class) => f!(move |lua, (_, ms): (Value, i32)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let vehicles = if sh.world.get(id).is_some_and(|e| is_team(&e.class)) { sh.team_vehicles(id) } else { vec![id] };
+                    for v in vehicles {
+                        sh.world.commands.push(Command::HoldFire(v, ms.max(0) as u32));
+                    }
+                    Ok(())
+                }),
+                "TakeOffAllGuns" if class == "Vehicle" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::TakeOffGuns(id));
+                    Ok(())
+                }),
+                // Топливо (`Vehicle::GetFuel`, `GetMaxFuel`; у игрока — его машины).
+                "GetFuel" | "GetMaxFuel" if class == "Vehicle" || class == "Player" => {
+                    let max = key == "GetMaxFuel";
+                    f!(move |lua, _: Value| {
+                        let s = shared(lua);
+                        let w = &s.borrow().world;
+                        let v = if w.get(id).is_some_and(|e| e.kind == Kind::Player) { w.player_vehicle() } else { Some(id) };
+                        let f = v.and_then(|v| w.fuel.get(&v)).copied().unwrap_or_default();
+                        Ok(if max { f.1 } else { f.0 })
+                    })
+                }
+                "SetEnabled" | "SetDestroyed" if class == "BreakableObject" => {
+                    let destroyed = key == "SetDestroyed";
+                    f!(move |lua, _: Value| {
+                        shared(lua).borrow_mut().world.commands.push(Command::Break(id, destroyed));
+                        Ok(())
+                    })
+                }
+                "IsPlayerInside" if class == "InfectionZone" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.zones_inside.contains(&id))),
+                "ResetTimeOut" if class == "InfectionZone" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::ResetZone(id));
+                    Ok(())
+                }),
                 // Скорость и момент (`Vehicle::SetCruisingSpeed` — не больше `GetMaxSpeed`, `LimitMaxSpeed`, `SetMaxSpeed`
                 // и `SetMaxTorque` — кабине, `SetForcedMaxTorque`) и их `Get…`: числа — в `World::speeds`, их накладывает бой.
                 "SetCruisingSpeed" | "LimitMaxSpeed" | "SetMaxSpeed" | "SetMaxTorque" | "SetForcedMaxTorque" if class == "Vehicle" => {
@@ -1536,6 +1610,41 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             shared(lua).borrow_mut().talk.leave_town = Some(truthy(&quick));
             Ok(())
         }),
+        // `g_Console:executeCommand("\\имя значение")`: переменные консоли, которые трогают скрипты, — пружина
+        // камеры катсцены (`cinematic_spring_coeff`) и постэффект (`g_postEffect`).
+        (Handle::Global(g), "executeCommand") if g == "console" => f!(move |lua, (_, cmd): (Value, mlua::String)| {
+            let cmd = text(&cmd.as_bytes());
+            let line = cmd.trim_start_matches(['\\', '/']);
+            let (name, value) = line.split_once(' ').map_or((line, ""), |(n, v)| (n, v.trim()));
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            match name.to_ascii_lowercase().as_str() {
+                "cinematic_spring_coeff" => {
+                    if let Ok(v) = value.parse() {
+                        sh.cine.spring = v;
+                    }
+                }
+                "g_posteffect" => sh.post_effect = Some(value.to_string()),
+                _ => *sh.report.missing_methods.entry(format!("console:{name}")).or_default() += 1,
+            }
+            Ok(())
+        }),
+        (Handle::Global(g), "GetHeight") if g == "g_ObjContainer" => f!(move |lua, (_, x, z): (Value, f32, f32)| {
+            Ok(shared(lua).borrow().terrain.as_ref().map_or(0.0, |t| t.height(x, z)))
+        }),
+        (Handle::Global(g), "SetConditionalClosingForTown" | "IsTownWithConditionalClosing") if g == "TownDlg" => {
+            let set = key == "SetConditionalClosingForTown";
+            f!(move |lua, (_, town, level, on): (Value, mlua::String, mlua::String, Option<Value>)| {
+                let k = (text(&town.as_bytes()).to_ascii_lowercase(), text(&level.as_bytes()).to_ascii_lowercase());
+                let s = shared(lua);
+                let mut sh = s.borrow_mut();
+                if !set {
+                    return Ok(sh.conditional_closing.contains(&k));
+                }
+                if on.as_ref().is_some_and(truthy) { sh.conditional_closing.insert(k) } else { sh.conditional_closing.remove(&k) };
+                Ok(false)
+            })
+        }
         (Handle::Global(g), "PrintF" | "Print") if g == "console" => f!(move |_, (_, args): (Value, Variadic<Value>)| {
             let parts: Vec<String> = args
                 .iter()
@@ -2163,6 +2272,9 @@ impl Script {
             music: Vec::new(),
             radio_paused: false,
             death_menu: false,
+            terrain: None,
+            conditional_closing: Default::default(),
+            post_effect: None,
             time_scale: 1.0,
             video: None,
             effects: Vec::new(),
@@ -2288,7 +2400,7 @@ impl Script {
                 }
                 list.sort_by(|a, b| a.0.cmp(&b.0));
             }
-            out.insert(t.entity, TriggerState { id: Some(t.entity), state: state.into(), count: t.count, vars: list });
+            out.insert(t.entity, TriggerState { id: Some(t.entity), state: state.into(), count: t.count, vars: list, obj_ids: t.obj_ids.clone() });
         }
         out
     }
@@ -2310,6 +2422,7 @@ impl Script {
                 _ => State::Wait,
             };
             t.count = st.count;
+            t.obj_ids = st.obj_ids.clone();
             if let (Some(vars), false) = (vars.as_ref(), st.vars.is_empty()) {
                 let Ok(table) = self.lua.create_table() else { continue };
                 for (k, v) in &st.vars {
@@ -2840,6 +2953,7 @@ impl Script {
                 msg_id: -1,
                 call_obj: String::new(),
                 count: 0,
+                obj_ids: Vec::new(),
             };
             for e in t.children_named("event") {
                 let id = e.attr("eventid").unwrap_or("").trim().to_string();
@@ -3030,9 +3144,10 @@ impl Script {
                         e if e.contains("CINEMATIC") => cine.iter().any(|c| c.name() == e),
                         "GE_OBJECT_DIE" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
                         // Бессмертная машина без здоровья — каждый шаг (бой); смертная его не шлёт, она гибнет.
-                        "GE_TARGET_REACHED" | "GE_TARGET_UNREACHED" | "GE_VEHICLE_WITHOUT_HEALTH" => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
                         e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),
-                        _ => false,
+                        // Прочее — события, поднятые объектами (`CauseEvent`): цель достигнута, без здоровья,
+                        // выезд из города по условию.
+                        _ => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
                     };
                     if hit && fire.is_none() {
                         fire = Some(obj.clone());

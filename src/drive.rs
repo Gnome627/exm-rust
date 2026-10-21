@@ -3918,6 +3918,7 @@ impl Drive {
                     self.physics.set_solid_enabled(&colliders, g.solid());
                     self.gate_colliders.insert(i, colliders);
                 }
+                script.shared.borrow_mut().terrain = Some(std::rc::Rc::new(level.terrain.clone()));
                 self.script = Some(script);
                 if let Some(s) = self.script.as_ref() {
                     s.enc_start();
@@ -4087,7 +4088,13 @@ impl Drive {
         }
     }
 
-    fn run_scripts(&mut self, game: &Game, level: &Level) {
+    /// Мир на паузе под панелью (снаряжение, город: `CMiracle3d::Pause` — масштаб времени 0): сервер всё равно
+    /// обновляется с нулевым временем, и события доходят до триггеров (`GE_TOWN_CONDITIONAL_CLOSING` у Пешта).
+    pub fn paused_tick(&mut self, game: &Game, level: &Level) {
+        self.run_scripts(game, level, 0.0);
+    }
+
+    fn run_scripts(&mut self, game: &Game, level: &Level, dt: f32) {
         self.sync_skins(game);
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
@@ -4144,7 +4151,7 @@ impl Drive {
         }
         self.deaths.clear();
         deaths.append(&mut self.dead_names);
-        script.update(physics::STEP, &deaths, &mut self.inside);
+        script.update(dt, &deaths, &mut self.inside);
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
         {
             let mut sh = script.shared.borrow_mut();
@@ -4168,7 +4175,7 @@ impl Drive {
                     }
                     let Some(pos) = sh.world.get(ctrl.vehicle).filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| e.pos) else { continue };
                     let has_role = sh.roles.contains_key(&ctrl.vehicle);
-                    if let Some(to) = companions::step(ctrl, physics::STEP, has_role, pos, player.as_ref(), &mut sh.rand) {
+                    if let Some(to) = companions::step(ctrl, dt, has_role, pos, player.as_ref(), &mut sh.rand) {
                         if debug_ai() && (self.clock * 2.0).fract() < physics::STEP as f64 * 2.0 {
                             println!("  спутник {c}: стиль {} ({:.0} с из {:.0}), дистанция {:.0} м, к {:.0} {:.0}, сам у {:.0} {:.0} — {:.0} м до точки", ctrl.style, ctrl.elapsed, ctrl.time_for_state, ctrl.dist, to.x, to.z, pos.x, pos.z, (to - pos).with_y(0.0).length());
                         }
@@ -4294,6 +4301,34 @@ impl Drive {
                 }
                 // Модификатор машины (`Vehicle::ApplyModifier`): здоровье и бак — в пределах 0…наибольшего, основа
                 // действий `*`, `/`, `^` — наибольшее; бессмертие (`getGodMode`) здоровье не трогает.
+                // `Vehicle::HoldFire`: очередь прервана, ждать `ms` (`m_shootTimeToWait`).
+                Command::HoldFire(id, ms) => {
+                    let now = self.clock * 1000.0;
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) {
+                        (u.gunner.shooting, u.gunner.change_ms, u.gunner.wait_ms) = (false, now, ms as f64);
+                    }
+                }
+                // `Vehicle::TakeOffAllGuns` (`SetPartByName(гнездо, nullptr)` у каждого орудия).
+                Command::TakeOffGuns(id) => self.take_off_guns(id),
+                // `BreakableObject::SetEnabled` / `SetDestroyed` (`SetState(ENABLED / REMOVED)`).
+                Command::Break(id, destroyed) => {
+                    let name = self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.to_ascii_lowercase()));
+                    let placement = name.and_then(|n| self.breakable_objects.iter().find(|(_, o)| o.to_ascii_lowercase() == n).map(|(&p, _)| p));
+                    if let Some(p) = placement {
+                        if destroyed {
+                            self.physics.remove_breakable(p);
+                            self.hidden_placements.push(p);
+                        } else {
+                            self.physics.break_placement(p);
+                        }
+                    }
+                }
+                Command::ResetZone(id) => {
+                    let name = self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()));
+                    if let Some(z) = name.and_then(|n| self.zones.iter_mut().find(|z| z.name.eq_ignore_ascii_case(&n))) {
+                        z.reset_timeout();
+                    }
+                }
                 Command::Modify(id, prop, m) => {
                     let n = self.entities.iter().position(|e| *e == Some(id));
                     let god = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.god.contains(&id)) || (n == Some(0) && self.god);
@@ -4611,7 +4646,8 @@ impl Drive {
             }
             // На внешнем пути роль машины не ведёт (`!m_bIsMovingAlongExternalPath || m_bCanBeDistractedFromMoving`):
             // орудия не наводятся и не стреляют.
-            if self.entity_of(Who::Other(i)).is_some_and(|id| self.ext_paths.contains_key(&id)) {
+            let distracted = |id: i32| self.script.as_ref().is_some_and(|s| s.shared.borrow().world.distractable.contains(&id));
+            if self.entity_of(Who::Other(i)).is_some_and(|id| self.ext_paths.contains_key(&id) && !distracted(id)) {
                 (aim, enable) = (None, false);
             }
             self.work_guns(game, level, Who::Other(i), chassis, aim, enable, gate);
@@ -4807,6 +4843,12 @@ impl Drive {
             }
         }
         self.zones = zones;
+        // Где игрок (`InfectionZone::IsPlayerInside`): по многоугольнику зоны, у машины игрока.
+        if let Some(script) = self.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            let inside: std::collections::HashSet<i32> = self.zones.iter().filter(|z| !self.player.dead && z.contains(player_pos)).filter_map(|z| sh.world.find(&z.name)).collect();
+            sh.world.zones_inside = inside;
+        }
     }
 
     /// Выпустить банду зоны (`InfectionZone::_TryDropOut`, `InfectionTeam::Generate`): банда
@@ -5187,7 +5229,7 @@ impl Drive {
                 u.recollection.record(clock, center);
             }
         }
-        self.run_scripts(game, level);
+        self.run_scripts(game, level, physics::STEP);
         self.met_targets();
         self.town_cinematic_events(level);
         self.cinematic_guns();
@@ -5575,6 +5617,46 @@ impl Drive {
     /// (снаряды, осколки, масло и дым — они не в реестре), без банд зон заражения (`InfectionTeam`) и без
     /// предметов, которых не было на прилавках при загрузке карты (`Workshop::OnSaveVisitedMap`).
     /// Дальше — новая карта с этим `Carry`.
+    /// Снять орудия машины (`Vehicle::TakeOffAllGuns`): у машины боя — части орудий слетают с глаз и
+    /// орудий больше нет, у машины из реестра (игрок) — части орудий уходят из гнёзд.
+    fn take_off_guns(&mut self, id: i32) {
+        let Some(who) = self.who_of(id) else { return };
+        if let Some(script) = self.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            let guns: Vec<i32> = sh.world.parts_of(id).values().copied().filter(|&p| sh.world.get(p).is_some_and(|e| e.class.ends_with("Launcher") || e.class == "CompoundGun")).collect();
+            if !guns.is_empty() {
+                for g in guns {
+                    sh.world.remove(g);
+                }
+                sh.world.parts_changed.insert(id);
+                return;
+            }
+        }
+        let Some(u) = self.unit_mut(who) else { return };
+        let pieces: Vec<usize> = u.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
+        for p in pieces {
+            if let Some(piece) = u.parts.get_mut(p) {
+                piece.fate = Fate::Gone;
+            }
+        }
+        u.guns.clear();
+    }
+
+    /// Город с условным выездом (`MotherPanel::Hide` без `bForce`): игрок не уезжает, город получает
+    /// `GE_TOWN_CONDITIONAL_CLOSING` и решает сам. `true` — выезд задержан.
+    pub fn town_closing_held(&self) -> bool {
+        let (Some(t), Some(script)) = (self.in_town, self.script.as_ref()) else { return false };
+        let town = &self.towns[t];
+        let mut sh = script.shared.borrow_mut();
+        let key = (town.name.to_ascii_lowercase(), sh.world.level_name.to_ascii_lowercase());
+        if !sh.conditional_closing.contains(&key) {
+            return false;
+        }
+        sh.world.events.push(("GE_TOWN_CONDITIONAL_CLOSING".into(), town.entity));
+        println!("город {}: выезд по условию (GE_TOWN_CONDITIONAL_CLOSING)", town.name);
+        true
+    }
+
     /// Скрипт просил меню гибели (`ShowDeathMenu`).
     pub fn take_death_menu(&self) -> bool {
         self.script.as_ref().is_some_and(|s| std::mem::take(&mut s.shared.borrow_mut().death_menu))

@@ -136,6 +136,8 @@ pub struct TriggerState {
     pub state: String,
     pub count: i32,
     pub vars: Vec<(String, Var)>,
+    /// `ObjectIDs`.
+    pub obj_ids: Vec<i32>,
 }
 
 /// Узел объекта без детей-объектов и хода — то, что движок хранит у объекта (`World::src`).
@@ -165,7 +167,8 @@ pub fn trigger_state(obj: &Element) -> TriggerState {
             Some((name, var))
         })
         .collect();
-    TriggerState { id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()), state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars }
+    let obj_ids = obj.attr("ObjectIDs").unwrap_or("").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    TriggerState { id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()), state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars, obj_ids }
 }
 
 /// Машина ИИ в бою: её части (гнездо, прототип), здоровье, остов (с гибели прошло, вид урона, слетело
@@ -341,6 +344,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         Kind::Trigger(_) => {
             if let Some(t) = s.triggers.get(&id) {
                 n.set("State", &t.state).set("Count", t.count);
+                if !t.obj_ids.is_empty() {
+                    n.set("ObjectIDs", t.obj_ids.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" "));
+                }
                 for (name, v) in &t.vars {
                     let var = n.add(Element::new("Variable"));
                     var.set("name", name);
@@ -536,6 +542,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if let Some(r) = w.repos.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_))) {
         let items = repo_items(w, r, s);
         n.add(Element::new("Repository")).children = items;
+    }
+    if w.distractable.contains(&id) {
+        n.child_or_add("Runtime").set("CanBeDistractedFromMoving", 1);
     }
     // Крейсерская скорость (`Vehicle::SaveRuntimeValues`: `CruisingSpeed`).
     if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_))) {

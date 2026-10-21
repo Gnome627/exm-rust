@@ -655,6 +655,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if !hud.inventory_open() && !modal {
                         drive.step(if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
+                    } else if hud.inventory_open() && !modal {
+                        drive.paused_tick(game, &level);
                     }
                     drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
                     // `EXM_DEBUG_RADIO=1`: сообщения радио (группировка, вид, реплика) — в лог.
@@ -1475,6 +1477,10 @@ impl App {
             while state.pending >= physics::STEP {
                 drive.step(input, &self.game, &self.level);
                 state.pending -= physics::STEP;
+            }
+            // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
+            if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused {
+                drive.paused_tick(&self.game, &self.level);
             }
             drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
             drive.sync(&self.game, &self.level, &mut state.renderer);

@@ -572,6 +572,13 @@ impl Physics {
         self.remove_breakable(placement);
     }
 
+    /// Сорвать ломаемый объект расстановки (`BreakableObject::SetEnabled`): с места, без толчка.
+    pub fn break_placement(&mut self, placement: usize) {
+        if let Some(index) = self.breakables.iter().position(|b| b.placement == placement) {
+            self.break_loose(index, Vector3::zeros());
+        }
+    }
+
     pub fn remove_breakable(&mut self, placement: usize) {
         let Some(b) = self.breakables.iter_mut().find(|b| b.placement == placement && !b.removed) else { return };
         b.removed = true;

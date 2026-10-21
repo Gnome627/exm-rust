@@ -112,6 +112,14 @@ pub enum Command {
     /// `SimplePhysicObj::SetNextForAnimation(действие, следующее)`: что играть после анимации действия
     /// (`None` — встать на последнем кадре). Меняет модель, а не узел: действует на все её экземпляры.
     NextForAnimation(i32, usize, Option<usize>),
+    /// `Vehicle::HoldFire(мс)`: очередь прервана, следующая — не раньше чем через столько.
+    HoldFire(i32, u32),
+    /// `Vehicle::TakeOffAllGuns`: орудия сняты.
+    TakeOffGuns(i32),
+    /// `BreakableObject::SetEnabled` (`false`) и `SetDestroyed` (`true`).
+    Break(i32, bool),
+    /// `InfectionZone::ResetTimeOut`: волна — сразу.
+    ResetZone(i32),
     /// Модификатор свойства (`Obj::AddModifier` → `ApplyModifier` в `Update`): машине — `hp`, `maxhp`, `fuel`,
     /// `maxfuel`.
     Modify(i32, String, Modifier),
@@ -188,6 +196,7 @@ impl Command {
             Command::SetPosition(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
+            Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) => id,
         }
     }
 }
@@ -307,6 +316,10 @@ pub struct World {
     /// Что из этого вышло у машины боя (для `Get…`): предел скорости (`GetMaxSpeed`), крейсерская, момент
     /// (`GetMaxTorque`), м/с и Н·м.
     pub speed_now: HashMap<i32, (f32, f32, f32)>,
+    /// Машины, которых роль отвлекает и на внешнем пути (`SetCanBeDistractedFromMoving`): там они и стреляют.
+    pub distractable: std::collections::HashSet<i32>,
+    /// Зоны заражения, где сейчас игрок (`InfectionZone::IsPlayerInside`): ведёт бой.
+    pub zones_inside: std::collections::HashSet<i32>,
     pub new_trailers: std::collections::HashSet<i32>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
@@ -629,6 +642,9 @@ impl World {
                 if sp.cabin_speed.is_some() || sp.cabin_torque.is_some() || sp.cruising.is_some() {
                     self.speeds.insert(id, sp);
                 }
+            }
+            if obj.child("Runtime").and_then(|r| r.attr("CanBeDistractedFromMoving")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
+                self.distractable.insert(id);
             }
             if obj.child("Runtime").and_then(|r| r.attr("ImmortalMode")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
                 self.immortal.insert(id);

@@ -1188,15 +1188,21 @@ impl Inventory {
                 self.set_view(ui, None);
                 return false;
             }
-            self.leave(ui);
-            return true;
+            self.leave(ui, drive, false);
+            return self.town.is_none();
         }
         self.hide(ui, drive);
         true
     }
 
-    /// Выезд из города (`LeaveTown` → `Hide`): панель закрывается, вкладки — снова для пути.
-    fn leave(&mut self, ui: &mut Ui) {
+    /// Выезд из города (`LeaveTown` → `Hide`): панель закрывается, вкладки — снова для пути. У города с условным
+    /// выездом (`SetConditionalClosingForTown`) панель остаётся, решает город — кроме выезда с силой (`force`:
+    /// `MotherPanel:LeaveTown` скриптов — `Hide(true)`).
+    fn leave(&mut self, ui: &mut Ui, drive: &Drive, force: bool) {
+        if !force && drive.town_closing_held() {
+            self.leave_town = None;
+            return;
+        }
         if ui.hide_animated(self.panel) {
             self.clear_panels(ui);
         }
@@ -1550,7 +1556,7 @@ impl Inventory {
         if let Some(quick) = leave {
             // `MotherPanel:LeaveTown(быстро)`.
             self.leave_town = Some(quick);
-            self.leave(ui);
+            self.leave(ui, drive, true);
         }
     }
 
@@ -1573,7 +1579,7 @@ impl Inventory {
         }
         if leave_town {
             self.leave_town = Some(false);
-            self.leave(ui);
+            self.leave(ui, drive, true);
             return;
         }
         match self.cur_tab {
