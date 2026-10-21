@@ -111,8 +111,6 @@ Shift — быстрее, колесо — скорость. Esc в езде о�
   при запуске отцепляется), мигание новых предметов, подсказки кнопок, анимации табло журнала.
 
 **Переезд и сохранение**
-- Прицеп из скриптов (`AttachTrailer`, `GetTrailer`, `DetachTrailer`, `TrailerExists`): им пользуется сюжет `r1m4`
-  (машина лидера экстремистов, `trFreeExtremistLeader_Take`). У машины игрока прицепа в данных CR не бывает.
 - Поток случайных чисел в сейв не пишется (не пишет и оригинал). Загрузку сейва движка самой игрой не проверяли.
 
 Сделано, хотя раньше стояло здесь или в «Не сделано» разделов: анимация и скиннинг моделей, частицы, `Skin` из
@@ -1398,6 +1396,30 @@ engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --drive 8 --t
 боевая проверка `--part CABIN_SMALL_GUN hurricane01` на старте `r1m1` даёт 0 выстрелов (на старте
 другая машина, проверку обновить); сверить с оригиналом свои числа `HULL_FLOOR`, `RAY_HEADROOM`,
 `SUSPENSION_REST`.
+
+## Прицеп из скриптов и модификаторы (21.10.2026)
+
+Сюжет `r1m4` (освобождение лидера экстремистов, `trFreeExtremistLeader_Take` → `trLeaderCarDie`) стоял на трёх методах,
+которых не было:
+- `Vehicle:AttachTrailer(прототип)` (`Vehicle::AttachTrailer`, `_AttachExistingTrailer`): объект `<машина>_Trailer` —
+  ребёнок машины (`World::trailers`), встаёт в мир боем (`world.created`) и цепляется шарниром между `LP_TRAIL01`
+  кузова тягача и шасси прицепа: ±45° по курсу и тангажу, крена нет (`dJointCreateUniversal`; `Physics::attach_trailer`,
+  `Drive::hitch_trailer`). Второй прицеп не цепляется. `GetTrailer`, `TrailerExists`, `DetachTrailer` (шарнир снят,
+  прицеп убран). В сейве прицеп — объект в узле `Trailer` машины, как у `Vehicle::SaveToXML`; после загрузки
+  цепляется там, где стоял. Прицеп машины игрока (`--trailer`) — та же сцепка;
+- `Trigger:AddEvent(событие, имя)` (`Trigger::AddEvent`): ещё одно событие триггера, у `GE_TIME_PERIOD` имя — период;
+  так `trLeaderCarDie` ждёт гибели прицепа (`r4m1`, `r4m2` пользуются тем же);
+- `Obj:AddModifier(свойство, "действие число")` (`Obj::AddModifier` → `ApplyModifier` в `Update`; `Modifier::ReadFromStr`,
+  `Apply`): `belong` у любого объекта, у машины `hp`, `maxhp`, `fuel`, `maxfuel` (`Vehicle::ApplyModifier`) в
+  пределах 0…наибольшего; `*` и `/` прибавляют и отнимают число, умноженное на основу (наибольшее), `^` — основа;
+  без пробела после знака строка — число (`"-10"` прибавляет −10). Неуязвимость (`getGodMode`) глушит `hp`
+  (`Chassis::_OnHealthValueBeforeApplyModifier`), здоровье на нуле — гибель, кроме бессмертной. Команде модификаторы,
+  кроме `belong`, ничего не делают — как в оригинале (`team:AddModifier("hp", …)` в `r4m1`). Этим же пользуются боссы
+  `r3m1`, `r3m2` (`maxhp`/`hp = 2500`), бак игрока в `r3m2` и читы `cheats.lua`.
+Проверка: `r1m4 --skip-intro --throttle 0 --lua 'GetPlayerVehicle():setGodMode(1)' --lua-at 0.5
+'TActivate("trFreeExtremistLeader_Take")' --lua-at 6 'getObj("LeaderCar_vehicle_0"):GetTrailer():SetHealth(0)'
+--save-to 4 <папка> --shot к.png --drive 8` — «прицеп MolokovozTrailer к Molokovoz01», сработал `trLeaderCarDie`, машина
+лидера погибла; `--load <папка>` — прицеп снова сцеплен. Тест `world::tests::modifier_strings`.
 
 ## Посещённые карты по `SaveVisitedMap` (21.10.2026)
 

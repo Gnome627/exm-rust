@@ -112,6 +112,58 @@ pub enum Command {
     /// `SimplePhysicObj::SetNextForAnimation(действие, следующее)`: что играть после анимации действия
     /// (`None` — встать на последнем кадре). Меняет модель, а не узел: действует на все её экземпляры.
     NextForAnimation(i32, usize, Option<usize>),
+    /// Модификатор свойства (`Obj::AddModifier` → `ApplyModifier` в `Update`): машине — `hp`, `maxhp`, `fuel`,
+    /// `maxfuel`.
+    Modify(i32, String, Modifier),
+}
+
+/// Модификатор оригинала (`ai::Modifier`): действие и число.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Modifier {
+    Set(f32),
+    Add(f32),
+    Sub(f32),
+    /// `*` и `/` не умножают и не делят (`Modifier::Apply`): прибавляют и отнимают число, умноженное на основу.
+    Mult(f32),
+    Div(f32),
+    /// `^` — вернуть основу.
+    Back,
+}
+
+impl Modifier {
+    /// `Modifier::ReadFromStr`: знак действия и пробел перед числом; без них вся строка — число, действие —
+    /// прибавить (`"-10"` — это прибавить −10).
+    pub fn parse(text: &str) -> Modifier {
+        let p = text.trim_start_matches(' ');
+        let b = p.as_bytes();
+        let num = |s: &str| s.trim().parse::<f32>().unwrap_or(0.0);
+        let separated = b.len() < 2 || b[1] == b' ';
+        if !separated || b.is_empty() {
+            return Modifier::Add(num(p));
+        }
+        let rest = if b.len() > 1 { &p[2..] } else { "" };
+        match b[0] {
+            b'*' => Modifier::Mult(num(rest)),
+            b'+' => Modifier::Add(num(rest)),
+            b'-' => Modifier::Sub(num(rest)),
+            b'/' => Modifier::Div(num(rest)),
+            b'=' => Modifier::Set(num(rest)),
+            b'^' => Modifier::Back,
+            _ => Modifier::Add(num(p)),
+        }
+    }
+
+    /// `Modifier::Apply(float*, base)`.
+    pub fn apply(self, value: f32, base: f32) -> f32 {
+        match self {
+            Modifier::Set(v) => v,
+            Modifier::Back => base,
+            Modifier::Add(v) => value + v,
+            Modifier::Sub(v) => value - v,
+            Modifier::Mult(v) => v * base + value,
+            Modifier::Div(v) => value - v * base,
+        }
+    }
 }
 
 impl Command {
@@ -120,7 +172,7 @@ impl Command {
         match *self {
             Command::SetPosition(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
-            Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) => id,
+            Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
         }
     }
 }
@@ -229,6 +281,10 @@ pub struct World {
     /// Предметы прилавков, с которыми здание загрузилось со сцены карты (`m_originalObjectsInRepository`):
     /// остальное при отъезде с карты выбрасывается (`ClearRepositoriesFromNonOriginalObjects`).
     pub original_stock: HashMap<i32, Vec<i32>>,
+    /// Прицепы (`Vehicle::m_trailerObjId`): тягач → прицеп, ребёнок тягача (`LinkToParent`), и прицепы, только что
+    /// заведённые скриптом (`AttachTrailer`: встают в точку сцепки), а не прочитанные из сцены (стоят, где стояли).
+    pub trailers: HashMap<i32, i32>,
+    pub new_trailers: std::collections::HashSet<i32>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
     pub affixes: Rc<crate::affix::Affixes>,
@@ -579,6 +635,19 @@ impl World {
                 self.npcs.insert(id, npc);
             }
             self.collect(game, obj, Some(id));
+            // Прицеп машины (`Vehicle::LoadFromXML`: узел `Trailer` — объект целиком).
+            if let Some(t) = obj.child("Trailer") {
+                let mut wrap = xml::Element::new("Trailer");
+                let mut o = t.clone();
+                o.name = "Object".into();
+                wrap.children.push(o);
+                let before = self.entities.len();
+                self.collect(game, &wrap, Some(id));
+                let trailer = t.attr("Name").and_then(|n| self.find(n)).or_else(|| (before < self.entities.len()).then_some(before as i32));
+                if let Some(trailer) = trailer.filter(|&t| matches!(self.entities[t as usize].kind, Kind::Vehicle(_))) {
+                    self.trailers.insert(id, trailer);
+                }
+            }
         }
     }
 
@@ -1584,5 +1653,23 @@ pub fn kind_of_class(class: &str) -> Kind {
         "Chest" => Kind::Chest,
         c if c.contains("Location") => Kind::Location,
         _ => Kind::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Modifier;
+
+    /// Строки модификаторов из скриптов игры (`Modifier::ReadFromStr`, `Apply`).
+    #[test]
+    fn modifier_strings() {
+        assert_eq!(Modifier::parse("= 0"), Modifier::Set(0.0));
+        assert_eq!(Modifier::parse("= -1000"), Modifier::Set(-1000.0));
+        assert_eq!(Modifier::parse("+ 300"), Modifier::Add(300.0));
+        assert_eq!(Modifier::parse("- 1000"), Modifier::Sub(1000.0));
+        assert_eq!(Modifier::parse("-10"), Modifier::Add(-10.0));
+        assert_eq!(Modifier::parse("^"), Modifier::Back);
+        assert_eq!(Modifier::parse("* 0.1").apply(50.0, 200.0), 70.0);
+        assert_eq!(Modifier::parse("/ 0.1").apply(50.0, 200.0), 30.0);
     }
 }

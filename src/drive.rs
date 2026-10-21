@@ -431,6 +431,8 @@ pub struct Unit {
     /// Прототип машины.
     pub prototype: String,
     pub car: physics::Car,
+    /// Точки сцепки `LP_TRAIL01` (`_AttachExistingTrailer`): на кузове (тягач) и на шасси (прицеп).
+    pub hitch: (Option<Vec3>, Option<Vec3>),
     parts: Vec<Piece>,
     wheels: Vec<Piece>,
     /// Удары, ждущие разбора по мешам в `sync` (`BreakModel`): часть, точка, направление, нормаль, износ прочности.
@@ -600,6 +602,7 @@ impl Unit {
         Unit {
             effect_actions: [crate::anim::STAND1, crate::anim::RESERVED1],
             car,
+            hitch: (spec.hitch_basket, spec.hitch_chassis),
             real_parts: parts.iter().filter(|p| p.role != Role::Detail).count().max(1),
             parts,
             wheels,
@@ -1743,7 +1746,7 @@ impl Drive {
                     let mut unit = Unit::new(game, renderer, &mut physics, &trailer, grounded(start_pos) - start_rot * Vec3::Z * 10.0, start_rot, start.belong);
                     let on_tractor = spec.hitch_basket.or(spec.hitch_chassis).unwrap_or(Vec3::new(0.0, 1.0, -spec.size().z * 0.5));
                     let on_trailer = trailer.hitch_chassis.unwrap_or(Vec3::new(0.0, 1.0, trailer.size().z * 0.5));
-                    physics.attach_trailer(&player.car, &mut unit.car, on_tractor, on_trailer);
+                    physics.attach_trailer(&player.car, &mut unit.car, on_tractor, on_trailer, true);
                     println!("прицеп {name}: сцепка на тягаче {on_tractor:.2}, на прицепе {on_trailer:.2}");
                     others.push(unit);
                 }
@@ -3632,6 +3635,9 @@ impl Drive {
         // как поставленные скриптом, — их двигают, убирают и анимируют те же команды.
         let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "DummyObject" && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
+        // Прицепы сцены (узел `Trailer` машины) встают в мир после своих тягачей и цепляются к ним.
+        let trailers: Vec<i32> = w.trailers.values().copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)).collect();
+        w.created.extend(trailers);
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         w.skins_to_load = level.skins_to_load.clone();
         match carry.as_mut().and_then(|c| c.passed.take()) {
@@ -4227,6 +4233,44 @@ impl Drive {
                         self.kill_unit(game, who, None);
                     }
                 }
+                // Модификатор машины (`Vehicle::ApplyModifier`): здоровье и бак — в пределах 0…наибольшего, основа
+                // действий `*`, `/`, `^` — наибольшее; бессмертие (`getGodMode`) здоровье не трогает.
+                Command::Modify(id, prop, m) => {
+                    let n = self.entities.iter().position(|e| *e == Some(id));
+                    let god = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.god.contains(&id)) || (n == Some(0) && self.god);
+                    let unit = match n {
+                        Some(0) => Some(&mut self.player),
+                        Some(n) => self.others.get_mut(n - 1),
+                        None => None,
+                    };
+                    let mut killed = false;
+                    if let Some(u) = unit.filter(|u| !u.dead) {
+                        match prop.as_str() {
+                            "hp" if !god => {
+                                u.health = m.apply(u.health, u.max_health).clamp(0.0, u.max_health);
+                                killed = u.health <= 0.0;
+                            }
+                            "maxhp" => {
+                                u.max_health = m.apply(u.max_health, u.max_health).max(0.0);
+                                u.health = u.health.min(u.max_health);
+                                killed = u.health <= 0.0;
+                            }
+                            "fuel" => {
+                                let max = u.car.max_fuel();
+                                u.car.fuel = m.apply(u.car.fuel, max).clamp(0.0, max);
+                            }
+                            "maxfuel" => {
+                                let max = u.car.max_fuel();
+                                u.car.set_max_fuel(m.apply(max, max));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let immortal = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.immortal.contains(&id));
+                    if let (true, false, Some(who)) = (killed, immortal, self.who_of(id)) {
+                        self.kill_unit(game, who, None);
+                    }
+                }
                 // `Obj::Remove` машины: исчезает без остова.
                 Command::Kill(id) => {
                     if let Some(Who::Other(i)) = self.who_of(id) {
@@ -4553,12 +4597,40 @@ impl Drive {
             }
         }
         (unit.dead, unit.gone) = (true, true);
+        self.physics.detach_trailer(&mut unit.car);
         self.physics.disable_car(&unit.car);
         if let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) {
             if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
                 e.alive = false;
             }
         }
+    }
+
+    /// Сцепить машину боя `trailer` с тягачом `tractor` (`Vehicle::_AttachExistingTrailer`): шарнир между точками
+    /// `LP_TRAIL01` кузова тягача и шасси прицепа, ±45° по курсу и тангажу, крена нет.
+    fn hitch_trailer(&mut self, tractor: i32, trailer: usize, put: bool) {
+        let Some(who) = self.who_of(tractor) else {
+            eprintln!("прицеп: тягача {tractor} нет в бою");
+            return;
+        };
+        let (tractor_unit, trailer_unit) = match who {
+            Who::Player => (&self.player, &mut self.others[trailer]),
+            Who::Other(j) if j != trailer => {
+                let (a, b) = if j < trailer {
+                    let (lo, hi) = self.others.split_at_mut(trailer);
+                    (&lo[j], &mut hi[0])
+                } else {
+                    let (lo, hi) = self.others.split_at_mut(j);
+                    (&hi[0], &mut lo[trailer])
+                };
+                (a, b)
+            }
+            _ => return,
+        };
+        let on_tractor = tractor_unit.hitch.0.or(tractor_unit.hitch.1).unwrap_or(Vec3::new(0.0, 1.0, -3.0));
+        let on_trailer = trailer_unit.hitch.1.unwrap_or(Vec3::new(0.0, 1.0, 3.0));
+        self.physics.attach_trailer(&tractor_unit.car, &mut trailer_unit.car, on_tractor, on_trailer, put);
+        println!("прицеп {} к {}: сцепка на тягаче {on_tractor:.2}, на прицепе {on_trailer:.2}", trailer_unit.prototype, tractor_unit.prototype);
     }
 
     /// Видна ли игроку клетка 128 м (`SceneGraph::IsCellVisible`): шар клетки в пирамиде камеры
@@ -4905,6 +4977,15 @@ impl Drive {
                     self.spawned_cars += 1;
                     if let Some(e) = shared.borrow_mut().world.get_mut(id) {
                         e.kind = Kind::Vehicle(Some(self.others.len()));
+                    }
+                    // Прицеп скрипта или сцены — к своему тягачу (`_AttachExistingTrailer`).
+                    let tractor = {
+                        let mut sh = shared.borrow_mut();
+                        let put = sh.world.new_trailers.remove(&id);
+                        sh.world.trailers.iter().find(|(_, &t)| t == id).map(|(&v, _)| (v, put))
+                    };
+                    if let Some((tractor, put)) = tractor {
+                        self.hitch_trailer(tractor, self.others.len() - 1, put);
                     }
                 }
                 Err(e) => eprintln!("машина скрипта {proto}: {e:#}"),

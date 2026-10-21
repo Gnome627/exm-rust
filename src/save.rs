@@ -475,7 +475,11 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         // Содержимое ящика — его дети-объекты (`Chest::AddChild` при загрузке кладёт их на склад).
         let chest_item = e.kind == Kind::Chest;
         if w.get(c).is_some_and(|x| x.alive && (x.holder.is_none() || (chest_item && x.holder == Some(id)))) && !removed(w, c, s) {
-            let child = object_node(w, c, s);
+            let mut child = object_node(w, c, s);
+            // Прицеп (`Vehicle::SaveToXML`): объект в узле `Trailer`.
+            if w.trailers.get(&id) == Some(&c) {
+                child.name = "Trailer".into();
+            }
             n.add(child);
         }
     }

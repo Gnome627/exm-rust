@@ -810,6 +810,21 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 "GetPrototypeName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.prototype.clone()))),
                 "GetClassName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.class.clone()))),
                 "GetBelong" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.belong))),
+                // `Obj::AddModifier(свойство, "действие число")`: `belong` знает любой объект (`Obj::ApplyModifier`),
+                // прочее разбирает бой (у машины — `hp`, `maxhp`, `fuel`, `maxfuel`); остальное не меняется ничем.
+                "AddModifier" => f!(move |lua, (_, prop, text): (Value, mlua::String, mlua::String)| {
+                    let (prop, m) = (self::text(&prop.as_bytes()).to_ascii_lowercase(), crate::world::Modifier::parse(&self::text(&text.as_bytes())));
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    if prop == "belong" {
+                        if let Some(e) = sh.world.get_mut(id) {
+                            e.belong = m.apply(e.belong as f32, e.belong as f32) as i32;
+                        }
+                    } else {
+                        sh.world.commands.push(Command::Modify(id, prop, m));
+                    }
+                    Ok(())
+                }),
                 "SetBelong" => f!(move |lua, (_, b): (Value, i32)| {
                     if let Some(e) = shared(lua).borrow_mut().world.get_mut(id) {
                         e.belong = b;
@@ -1020,6 +1035,26 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
                 "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = v end").set_name("SetVar").eval(),
                 "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return __AIParam(t and t[k]) end").set_name("Var").eval(),
+                // `Trigger::AddEvent(событие, имя)`: ещё одно событие триггера; у `GE_TIME_PERIOD` имя — период в
+                // секундах, неизвестное событие не добавляется.
+                "AddEvent" if matches!(s.borrow().world.get(id).map(|e| e.kind), Some(Kind::Trigger(_))) => {
+                    let Some(Kind::Trigger(i)) = s.borrow().world.get(id).map(|e| e.kind) else { unreachable!() };
+                    f!(move |lua, (_, event, param): (Value, mlua::String, Option<mlua::String>)| {
+                        let (event, param) = (text(&event.as_bytes()).trim().to_string(), param.map(|p| text(&p.as_bytes())).unwrap_or_default());
+                        if !event.starts_with("GE_") {
+                            return Ok(());
+                        }
+                        let s = shared(lua);
+                        let mut sh = s.borrow_mut();
+                        let t = &mut sh.triggers[i];
+                        if event == "GE_TIME_PERIOD" {
+                            t.period = Some(param.trim().parse().unwrap_or(0.0));
+                        } else {
+                            t.events.push((event, param));
+                        }
+                        Ok(())
+                    })
+                }
                 // Триггер (`Trigger::Activate`, `Deactivate`).
                 "Activate" | "Deactivate" | "IsActivated" | "GetCallObjName" | "IncCount" | "GetCount" => {
                     let index = match s.borrow().world.get(id).map(|e| e.kind) {
@@ -1327,6 +1362,49 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(if god { w.god.contains(&id) } else { w.immortal.contains(&id) })
                     })
                 }
+                // Прицеп (`Vehicle::AttachTrailer`): объект `<имя>_Trailer` по прототипу, ребёнок машины; встаёт в мир
+                // боем и цепляется в точке сцепки. Второй прицеп не цепляется.
+                "AttachTrailer" if class == "Vehicle" => f!(move |lua, (_, proto): (Value, mlua::String)| {
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let w = &mut sh.world;
+                    if w.trailers.get(&id).is_some_and(|&t| w.get(t).is_some_and(|e| e.alive)) {
+                        println!("Warning: attaching trailer twice to {id}");
+                        return Ok(());
+                    }
+                    let proto = text(&proto.as_bytes());
+                    let (class, kind) = w.class_of(&proto);
+                    let Some((name, pos, rot)) = w.get(id).map(|e| (format!("{}_Trailer", e.name), e.pos, e.rot)).filter(|_| matches!(kind, Kind::Vehicle(_))) else {
+                        eprintln!("Error: attaching invalid trailer {proto} to {id}");
+                        return Ok(());
+                    };
+                    let mut e = Entity::new(name, proto, class, kind, -1, Some(id));
+                    (e.pos, e.rot) = (pos, rot);
+                    let t = w.add(e);
+                    w.created.push(t);
+                    w.random_skins.push(t);
+                    w.trailers.insert(id, t);
+                    w.new_trailers.insert(t);
+                    Ok(())
+                }),
+                "GetTrailer" if class == "Vehicle" => f!(move |lua, _: Value| {
+                    let t = { let s = shared(lua); let w = &s.borrow().world; w.trailers.get(&id).copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)) };
+                    object(lua, t)
+                }),
+                "TrailerExists" if class == "Vehicle" => f!(move |lua, _: Value| {
+                    let s = shared(lua);
+                    let w = &s.borrow().world;
+                    Ok(w.trailers.get(&id).is_some_and(|&t| w.get(t).is_some_and(|e| e.alive)))
+                }),
+                // `Vehicle::DetachTrailer`: шарнир снят, прицеп убран (`Remove`).
+                "DetachTrailer" if class == "Vehicle" => f!(move |lua, _: Value| {
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    if let Some(t) = w.trailers.remove(&id) {
+                        w.remove(t);
+                    }
+                    Ok(())
+                }),
                 // Спутник (`NPCMotionController::setVehicleUnderControl`, `getVehicleUnderControl`): машина без проверки типа.
                 "setVehicleUnderControl" if class == "NPCMotionController" => f!(move |lua, (_, v): (Value, AnyUserData)| {
                     if let Handle::Entity(v) = *v.borrow::<Handle>()? {

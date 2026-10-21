@@ -220,6 +220,12 @@ impl Car {
         self.engine.max_fuel
     }
 
+    /// Наибольший бак (`maxfuel` модификатором): бак не больше него.
+    pub fn set_max_fuel(&mut self, max: f32) {
+        self.engine.max_fuel = max.max(0.0);
+        self.fuel = self.fuel.min(self.engine.max_fuel);
+    }
+
     /// Самоторможение двигателя (`SelfBrakingCoeff`).
     pub fn self_braking(&self) -> f32 {
         self.engine.self_braking
@@ -911,13 +917,16 @@ impl Physics {
     /// Прицепить `trailer` к `tractor` (`Vehicle::_AttachExistingTrailer`): прицеп ставится так,
     /// чтобы его сцепка совпала со сцепкой тягача, и связывается с ним кардаными шарниром — поворот
     /// и наклон до 45°, без крена.
-    pub fn attach_trailer(&mut self, tractor: &Car, trailer: &mut Car, on_tractor: Vec3, on_trailer: Vec3) {
-        let place = *self.bodies[tractor.body].position();
-        let at = place * Point3::new(on_tractor.x, on_tractor.y, on_tractor.z);
-        let offset = place.rotation * Vector3::new(on_trailer.x, on_trailer.y, on_trailer.z);
-        let body = &mut self.bodies[trailer.body];
-        body.set_position(Isometry3::from_parts(Translation3::from(at.coords - offset), place.rotation), true);
-        body.set_linvel(Vector3::zeros(), true);
+    /// `put` — поставить прицеп в точку сцепки курсом тягача (новый прицеп), иначе он остаётся, где стоит (из сейва).
+    pub fn attach_trailer(&mut self, tractor: &Car, trailer: &mut Car, on_tractor: Vec3, on_trailer: Vec3, put: bool) {
+        if put {
+            let place = *self.bodies[tractor.body].position();
+            let at = place * Point3::new(on_tractor.x, on_tractor.y, on_tractor.z);
+            let offset = place.rotation * Vector3::new(on_trailer.x, on_trailer.y, on_trailer.z);
+            let body = &mut self.bodies[trailer.body];
+            body.set_position(Isometry3::from_parts(Translation3::from(at.coords - offset), place.rotation), true);
+            body.set_linvel(Vector3::zeros(), true);
+        }
         let joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_Z)
             .local_anchor1(Point3::new(on_tractor.x, on_tractor.y, on_tractor.z))
             .local_anchor2(Point3::new(on_trailer.x, on_trailer.y, on_trailer.z))
@@ -927,6 +936,13 @@ impl Physics {
             .contacts_enabled(false);
         self.impulse_joints.insert(tractor.body, trailer.body, joint, true);
         trailer.towed_by = Some(tractor.body);
+    }
+
+    /// Отцепить прицеп (`Vehicle::DetachTrailer` → `dJointDestroy`).
+    pub fn detach_trailer(&mut self, trailer: &mut Car) {
+        if trailer.towed_by.take().is_some() {
+            self.impulse_joints.remove_joints_attached_to_rigid_body(trailer.body);
+        }
     }
 
     /// Переставить машину (`SetPosition` из скриптов): место, поворот, скорость — ноль.
