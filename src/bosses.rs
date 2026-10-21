@@ -2,8 +2,10 @@
 //! его ведёт по воздуху своя логика (`Boss03::Update`), части — `Boss03Part` (бьются, только когда стадия
 //! разрешила, и на нуле прочности отлетают). Стадии: сначала выпускает дронов, пока цел отсек выпуска `CAB04`,
 //! потом облетает свой путь, пока цело хоть одно крыло, потом гибнет — части разлетаются, объект убирается.
+//! Кран (`BossMetalArm`, r1m4) — одна анимированная модель: подхватывает груз (`BossMetalArmLoad`) и бросает его в
+//! игрока; убить его можно, только взорвав груз у него в руке.
 //! Здесь — только логика: где босс, куда повёрнут, что велит частям и бою; тело, части и орудия — у
-//! `drive::Unit` босса.
+//! `drive::Unit` босса, кран и грузы — `drive::Arm`, `drive::ArmLoad`.
 
 use crate::cinematic::{CameraPath, PathState};
 use crate::combat::Rand;
@@ -554,6 +556,179 @@ impl Boss03 {
     }
 }
 
+/// Стадия крана (`BossMetalArm::AttackState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attack {
+    Idle = 0,
+    NoticedPlayer = 1,
+    Charging = 2,
+    Attacking = 3,
+}
+
+impl Attack {
+    pub fn from_i32(v: i32) -> Self {
+        [Attack::Idle, Attack::NoticedPlayer, Attack::Charging, Attack::Attacking].get(v as usize).copied().unwrap_or(Attack::Idle)
+    }
+}
+
+/// Числа прототипа крана (`BossMetalArmPrototypeInfo`): поворот, рад/с; кадр подхвата груза; броски — действие и
+/// кадр, на котором груз уходит из руки; прототипы грузов; сколько взорванных в руке грузов его убивают.
+#[derive(Clone, Debug)]
+pub struct ArmProps {
+    pub turning_speed: f32,
+    pub frame_to_pick_up: usize,
+    pub load_point: String,
+    pub attacks: Vec<(usize, usize)>,
+    pub loads: Vec<String>,
+    pub loads_to_die: u32,
+    pub explosion_effect: String,
+}
+
+/// Кран (`ai::BossMetalArm`, `r1m4`): стоит, пока враждебная машина игрока не подъедет ближе 100 м; замахивается,
+/// потом по кругу — к своему направлению покоя, подхват груза на кадре `FrameToPickUpLoad`, поворот к игроку и бросок
+/// на кадре `FrameToReleaseLoad` случайного броска. Груз, взорванный у него в руке, — урон; `NumExplodedLoadsToDie`
+/// таких — гибель.
+#[derive(Clone, Debug)]
+pub struct MetalArm {
+    pub props: ArmProps,
+    /// Куда смотрит (по горизонту) и куда смотрит в покое (`m_dirForCharging`).
+    pub dir: Vec3,
+    pub rest_dir: Vec3,
+    pub state: Attack,
+    pub cur_attack: Option<usize>,
+    /// Груз в руке (номер объекта), сколько грузов взорвалось в руке, взорвался ли нынешний.
+    pub load: Option<i32>,
+    pub exploded: u32,
+    pub cur_exploded: bool,
+}
+
+/// Что кран видит на этом шаге: игрока (только враждебного), ход своей анимации.
+pub struct ArmCtx<'a> {
+    pub player: Option<Vec3>,
+    pub pos: Vec3,
+    /// Действие, которое сейчас играет (встала — `None`), кадр текущей анимации, кадров в ней; есть ли анимация вовсе.
+    pub real_action: Option<usize>,
+    pub frame: usize,
+    pub frames: usize,
+    pub animated: bool,
+    pub rand: &'a mut Rand,
+}
+
+/// Что кран велит: действие анимации (`SetNodeAction(…, false)`), завести груз (прототип), бросить его в игрока,
+/// держать груз на точке руки.
+#[derive(Default, Debug)]
+pub struct ArmOut {
+    pub action: Option<usize>,
+    pub pick_up: Option<String>,
+    pub throw_at: Option<Vec3>,
+    pub hold: bool,
+}
+
+impl MetalArm {
+    /// `BossMetalArm::LoadFromXML`: направление покоя — поставленное, по горизонту.
+    pub fn new(props: ArmProps, dir: Vec3) -> Self {
+        let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or(Vec3::Z);
+        MetalArm { props, dir: flat, rest_dir: flat, state: Attack::Idle, cur_attack: None, load: None, exploded: 0, cur_exploded: false }
+    }
+
+    /// Здоровье для окна босса (`GetHealth`, `GetMaxHealth`): сколько грузов ещё надо взорвать, из скольких.
+    pub fn health(&self) -> (f32, f32) {
+        let max = self.props.loads_to_die as f32;
+        (max - self.exploded as f32, max)
+    }
+
+    /// `BossMetalArm::Update`; `None` у игрока — его нет или он не враг: кран стоит.
+    pub fn update(&mut self, dt: f32, ctx: &mut ArmCtx) -> ArmOut {
+        let mut out = ArmOut::default();
+        let Some(player) = ctx.player else { return out };
+        let to_player = player - ctx.pos;
+        match self.state {
+            Attack::Idle => {
+                if to_player.length() < 100.0 {
+                    self.set_state(Attack::NoticedPlayer, ctx, &mut out);
+                }
+            }
+            Attack::NoticedPlayer => {
+                self.turn_to(self.rest_dir, dt);
+                if ctx.frame as i64 > ctx.frames as i64 - 10 {
+                    self.set_state(Attack::Charging, ctx, &mut out);
+                }
+            }
+            Attack::Charging => {
+                self.turn_to(self.rest_dir, dt);
+                if self.load.is_none() && !self.cur_exploded && ctx.frame > self.props.frame_to_pick_up && !self.props.loads.is_empty() {
+                    let idx = (self.props.loads.len() as u64 * ctx.rand.next() as u64 / 0x8000) as usize;
+                    out.pick_up = self.props.loads.get(idx).cloned();
+                }
+                out.hold = self.load.is_some() || out.pick_up.is_some();
+                if ctx.real_action != Some(crate::anim::STAND2) {
+                    self.set_state(Attack::Attacking, ctx, &mut out);
+                }
+            }
+            Attack::Attacking => {
+                self.turn_to(to_player, dt);
+                out.hold = self.load.is_some();
+                let release = self.cur_attack.and_then(|a| self.props.attacks.get(a)).map_or(usize::MAX, |a| a.1);
+                if self.load.is_some() && ctx.frame > release {
+                    out.throw_at = Some(player);
+                    self.load = None;
+                }
+                if ctx.real_action == Some(crate::anim::STAND2) {
+                    self.set_state(Attack::Charging, ctx, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// `_SetAttackState`.
+    fn set_state(&mut self, state: Attack, ctx: &mut ArmCtx, out: &mut ArmOut) {
+        self.state = state;
+        self.cur_attack = None;
+        match state {
+            Attack::NoticedPlayer => {
+                println!("Boss noticed player");
+                if !ctx.animated {
+                    println!("Error: BossMetalArm has no animation");
+                    self.set_state(Attack::Charging, ctx, out);
+                }
+            }
+            Attack::Charging => {
+                println!("Boss is charging");
+                out.action = Some(crate::anim::STAND2);
+                self.cur_exploded = false;
+            }
+            Attack::Attacking => {
+                println!("Boss is attacking");
+                let n = ((self.props.attacks.len() as u64 * ctx.rand.next() as u64) >> 15) as usize;
+                self.cur_attack = Some(n);
+                out.action = self.props.attacks.get(n).map(|a| a.0);
+            }
+            Attack::Idle => {}
+        }
+    }
+
+    /// Груз в руке взорвался (`_OnObjectDie`): ещё один; хватит — гибель (`true`).
+    pub fn load_exploded(&mut self) -> bool {
+        self.exploded += 1;
+        self.load = None;
+        self.cur_exploded = true;
+        self.exploded >= self.props.loads_to_die
+    }
+
+    /// `_TurnToDir`: по горизонту к `desired`, не быстрее `TurningSpeed`.
+    fn turn_to(&mut self, desired: Vec3, dt: f32) {
+        let want = Vec3::new(desired.x, 0.0, desired.z).normalize_or_zero();
+        let dir = Vec3::new(self.dir.x, 0.0, self.dir.z).normalize_or_zero();
+        let turn = dir.cross(want);
+        if turn.length_squared() < 0.001 {
+            return;
+        }
+        let angle = dir.dot(want).clamp(-1.0, 1.0).acos().min(self.props.turning_speed * dt);
+        self.dir = Quat::from_axis_angle(turn.normalize(), angle) * dir;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,6 +747,35 @@ mod tests {
             }
         }
         assert!(arrived && (pos - 100.0).abs() < 1e-3 && vel == 0.0, "{pos} {vel}");
+    }
+
+    /// Кран: замечает игрока ближе 100 м, на конце анимации замахивается, подхватывает груз после кадра подхвата,
+    /// на конце замаха бросает его в игрока на кадре броска и снова замахивается.
+    #[test]
+    fn arm_cycle() {
+        let props = ArmProps { turning_speed: 0.5, frame_to_pick_up: 27, load_point: "LP_LOAD01".into(), attacks: vec![(crate::anim::ATTACK1, 91)], loads: vec!["load".into()], loads_to_die: 4, explosion_effect: String::new() };
+        let mut arm = MetalArm::new(props, Vec3::Z);
+        let mut rand = Rand::new(1);
+        let mut step = |arm: &mut MetalArm, player: Vec3, real: Option<usize>, frame: usize, frames: usize| {
+            let mut ctx = ArmCtx { player: Some(player), pos: Vec3::ZERO, real_action: real, frame, frames, animated: true, rand: &mut rand };
+            arm.update(1.0 / 60.0, &mut ctx)
+        };
+        step(&mut arm, Vec3::new(0.0, 0.0, 150.0), Some(crate::anim::STAND1), 0, 1001);
+        assert_eq!(arm.state, Attack::Idle, "дальше 100 м — стоит");
+        step(&mut arm, Vec3::new(0.0, 0.0, -60.0), Some(crate::anim::STAND1), 500, 1001);
+        assert_eq!(arm.state, Attack::NoticedPlayer);
+        let out = step(&mut arm, Vec3::new(0.0, 0.0, -60.0), Some(crate::anim::STAND1), 995, 1001);
+        assert_eq!((arm.state, out.action), (Attack::Charging, Some(crate::anim::STAND2)));
+        let out = step(&mut arm, Vec3::new(0.0, 0.0, -60.0), Some(crate::anim::STAND2), 30, 173);
+        assert_eq!(out.pick_up.as_deref(), Some("load"));
+        arm.load = Some(7);
+        let out = step(&mut arm, Vec3::new(0.0, 0.0, -60.0), None, 172, 173);
+        assert_eq!((arm.state, out.action), (Attack::Attacking, Some(crate::anim::ATTACK1)));
+        let out = step(&mut arm, Vec3::new(0.0, 0.0, -60.0), Some(crate::anim::ATTACK1), 95, 221);
+        assert!(out.throw_at.is_some() && arm.load.is_none(), "бросок на кадре броска");
+        step(&mut arm, Vec3::new(0.0, 0.0, -60.0), Some(crate::anim::STAND2), 0, 173);
+        assert_eq!(arm.state, Attack::Charging);
+        assert!(!arm.load_exploded() && !arm.load_exploded() && !arm.load_exploded() && arm.load_exploded(), "четвёртый взрыв в руке — гибель");
     }
 
     /// Перелёт: выровняться, повернуться к цели, долететь, повернуться как велено.

@@ -165,6 +165,9 @@ pub struct Model {
     pub groups: Vec<MeshGroup>,
     pub collision: Option<CollisionMesh>,
     pub geoms: Vec<Geom>,
+    /// Геометрии костей (чанк 64, `DRAFT_HierGeom`): коробка и кость-хозяин. По ним модель разбирается на обломки
+    /// (`CompositeObj::Init`).
+    pub hier_geoms: Vec<(Geom, i32)>,
     /// Пределы поворота костей (чанк 128): номер кости, наименьшие и наибольшие углы по осям,
     /// радианы. По ним оригинал ограничивает наведение орудий.
     pub limits: Vec<(u32, [f32; 3], [f32; 3])>,
@@ -303,6 +306,14 @@ impl Model {
             }
         }
 
+        let mut hier_geoms = Vec::new();
+        if let Some(mut r) = file.chunk(64) {
+            for _ in 0..r.u32()? {
+                let g = Geom { kind: r.i32()?, translation: r.vec3()?, rotation: [r.f32()?, r.f32()?, r.f32()?, r.f32()?], sizes: r.vec3()? };
+                hier_geoms.push((g, r.i32()?));
+            }
+        }
+
         let mut limits = Vec::new();
         if let Some(mut r) = file.chunk(128) {
             for _ in 0..r.u32()? {
@@ -310,7 +321,7 @@ impl Model {
             }
         }
 
-        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, limits, bbox_min, bbox_max, animations })
+        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, hier_geoms, limits, bbox_min, bbox_max, animations })
     }
 
     /// Положение кости в осях модели: своя трансформация поверх цепочки родителей.

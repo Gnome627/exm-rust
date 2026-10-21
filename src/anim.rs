@@ -93,6 +93,8 @@ pub struct AnimInfo {
     blend_frames: i32,
     /// Матрицы костей в осях модели в текущей позе.
     matrices: Vec<Mat4>,
+    /// Поза, которую ставит хозяин (`SetBoneCurMatrix` обломков `CompositeObj`): анимация её не трогает.
+    fixed: bool,
 }
 
 impl AnimInfo {
@@ -106,7 +108,7 @@ impl AnimInfo {
             .iter()
             .map(|b| BoneAnim { rotation: Quat::from_array(b.rotation), translation: Vec3::from(b.translation), parent: b.parent })
             .collect();
-        let mut a = AnimInfo { cur: None, frame: 0, timeout: 0, stick: false, dirty: true, prev: bones.clone(), bones, blending: false, blend_frames: 0, matrices: Vec::new() };
+        let mut a = AnimInfo { cur: None, frame: 0, timeout: 0, stick: false, dirty: true, prev: bones.clone(), bones, blending: false, blend_frames: 0, matrices: Vec::new(), fixed: false };
         a.matrices = vec![Mat4::IDENTITY; a.bones.len()];
         Some(a)
     }
@@ -118,6 +120,14 @@ impl AnimInfo {
     /// Текущий кадр (`CurAnimFrame`).
     pub fn frame(&self) -> usize {
         self.frame
+    }
+
+    /// Поставить позу костей самому (матрицы в осях модели); дальше анимация её не трогает.
+    pub fn set_pose(&mut self, matrices: Vec<Mat4>) {
+        if matrices.len() == self.matrices.len() {
+            self.matrices = matrices;
+            self.fixed = true;
+        }
     }
 
     /// Встала ли анимация на последнем кадре (`GetStickToLastFrame`).
@@ -251,6 +261,9 @@ impl AnimInfo {
     /// Поза на этот кадр (`AnimatedModel::Update` без вершин): матрицы костей в осях модели
     /// (`MatrixForBone`: своя поверх родителя).
     pub fn pose(&mut self, model: &Model) -> &[Mat4] {
+        if self.fixed {
+            return &self.matrices;
+        }
         self.interpolate(model);
         let n = self.bones.len();
         let mut done = vec![false; n];

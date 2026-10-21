@@ -1361,6 +1361,54 @@ pub const PROF_PARTS: usize = 9;
 pub const PROF_NAMES: [&str; PROF_PARTS] = ["волны", "физика", "удары", "вода, захват, орудия игрока", "турели", "снаряды", "остовы", "скрипты и ИИ", "остальное"];
 
 /// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
+/// Кран-босс в бою (`BossMetalArm`): модель, тело из её геометрии, логика; с рендера — ход анимации и матрица
+/// точки груза; действие, ждущее рендера; гибель, ждущая разбора модели на обломки (`CreateBrokenObj` в `sync`).
+struct Arm {
+    id: i32,
+    model: String,
+    handle: Option<usize>,
+    body: physics::RigidBodyHandle,
+    pos: Vec3,
+    belong: i32,
+    mass: f32,
+    logic: crate::bosses::MetalArm,
+    anim: Option<(Option<usize>, usize, usize)>,
+    lp: Option<Mat4>,
+    pending: Option<usize>,
+    /// Действие узла (`AnimAction`) и сколько его сыграно, мс (`CurAnimTime`) — для сейва.
+    action: usize,
+    elapsed: i32,
+    dying: bool,
+    dead: bool,
+}
+
+/// Груз крана (`BossMetalArmLoad`): в руке — коробка без столкновений на точке руки, брошенный — свободное тело,
+/// взрывается при первом касании; здоровье — от пуль и волн, на нуле — взрыв (волна `BlastWavePrototype`).
+struct ArmLoad {
+    id: i32,
+    handle: Option<usize>,
+    body: physics::RigidBodyHandle,
+    collider: physics::ColliderHandle,
+    health: f32,
+    mass: f32,
+    blast: Option<Blast>,
+    effect: String,
+    /// Кран, у которого груз в руке (подписан на его гибель — `GE_SUBSCRIBE`).
+    arm: Option<usize>,
+    thrown: bool,
+    gone: bool,
+}
+
+/// Модель, разобранная на обломки (`CompositeObj`): коробки по геометриям костей; кости ведут обломки, кости без
+/// геометрии — их поза покоя под родителем. Лежит минуту (`SetDeadTimer(60000)`).
+struct Composite {
+    handle: usize,
+    model: std::sync::Arc<crate::formats::gam::Model>,
+    members: Vec<(physics::RigidBodyHandle, usize, Mat4)>,
+    origin: Mat4,
+    ttl: f32,
+}
+
 struct Turret {
     target: usize,
     gun: Gun,
@@ -1522,6 +1570,9 @@ pub struct Drive {
     /// Чужие машины из сцены: стоят на тормозе, их можно толкать и расстрелять.
     pub others: Vec<Unit>,
     turrets: Vec<Turret>,
+    arms: Vec<Arm>,
+    arm_loads: Vec<ArmLoad>,
+    composites: Vec<Composite>,
     /// Здоровье турелей (по `Level::targets`).
     target_health: Vec<f32>,
     kills: Vec<Kill>,
@@ -1616,6 +1667,8 @@ pub struct Drive {
     spawn: Vec<i32>,
     /// Скорость, с которой машина встаёт в мир (дрон из отсека босса: `SetLinearVelocity(0, -2, 0)`).
     drop_velocity: HashMap<i32, Vec3>,
+    /// Грузы, которые краны подхватили на этом шаге: модель им заводит `sync` (кран, номер объекта, прототип).
+    pick_ups: Vec<(usize, i32, String)>,
     /// Сколько построек и машин скрипты поставили в мир.
     pub placed: u32,
     pub spawned_cars: u32,
@@ -1844,6 +1897,9 @@ impl Drive {
             player,
             others,
             turrets,
+            arms: Vec::new(),
+            arm_loads: Vec::new(),
+            composites: Vec::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
             kills: Vec::new(),
             projectiles: Vec::new(),
@@ -1962,6 +2018,7 @@ impl Drive {
             inside: HashSet::new(),
             spawn: Vec::new(),
             drop_velocity: HashMap::new(),
+            pick_ups: Vec::new(),
             placed: 0,
             spawned_cars: 0,
             camera_height: spec.camera_height,
@@ -3158,6 +3215,11 @@ impl Drive {
                 }
             }
             physics::Hit::Car(collider) => {
+                // Груз крана (`Obj::InflictDamage`: здоровье — на весь урон).
+                if let Some(l) = self.arm_loads.iter().position(|l| !l.gone && l.collider == collider) {
+                    self.hurt_arm_load(game, l, shot.damage);
+                    return;
+                }
                 let Some((victim, part)) = self.owner_of(collider) else { return };
                 if victim == shot.who || self.belong(victim, level) == shot.belong {
                     return;
@@ -3221,6 +3283,11 @@ impl Drive {
         for hit in self.physics.sphere_hits(at, blast.radius) {
             match hit {
                 physics::Hit::Car(collider) => {
+                    if let Some(l) = self.arm_loads.iter().position(|l| !l.gone && l.collider == collider) {
+                        let dist = self.physics.body_transform(self.arm_loads[l].body).w_axis.truncate().distance(at);
+                        self.hurt_arm_load(game, l, blast.damage_at(dist));
+                        continue;
+                    }
                     let Some((victim, part)) = self.owner_of(collider) else { continue };
                     let Some(unit) = self.unit(victim) else { continue };
                     let center = unit.part_matrix(part, self.physics.car_transform(&unit.car)).w_axis.truncate();
@@ -3742,8 +3809,11 @@ impl Drive {
         let trailers: Vec<i32> = w.trailers.values().copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)).collect();
         w.created.extend(trailers);
         // Боссы сцены — составные объекты со своей логикой (`bosses.rs`).
-        let bosses: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "Boss03").map(|e| e.id).collect();
+        let bosses: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "Boss03" | "BossMetalArm")).map(|e| e.id).collect();
         w.created.extend(bosses);
+        // Грузы кранов из сейва — после кранов: груз в руке встаёт на руку.
+        let loads: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "BossMetalArmLoad").map(|e| e.id).collect();
+        w.created.extend(loads);
         w.pass_cell = level.keys.get("PASSMAPCELLSIZE").and_then(|v| v.trim().parse().ok()).unwrap_or(16.0);
         w.skins_to_load = level.skins_to_load.clone();
         match carry.as_mut().and_then(|c| c.passed.take()) {
@@ -4024,6 +4094,8 @@ impl Drive {
             camera,
             zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
             // Машины ИИ: части в реестре не живут — берутся из боя.
+            arms: self.arms.iter().filter(|a| !a.dead && !a.dying).map(|a| (a.id, (a.logic.load.unwrap_or(-1), a.logic.state as i32, a.logic.cur_attack.map_or(-1, |c| c as i32), a.logic.exploded, a.logic.cur_exploded, a.action, a.elapsed))).collect(),
+            arm_loads: self.arm_loads.iter().filter(|l| !l.gone).map(|l| (l.id, (if l.thrown { 2 } else { 0 }, l.health))).collect(),
             bosses: (0..self.others.len())
                 .filter_map(|i| {
                     let id = self.entity_of(Who::Other(i))?;
@@ -5110,6 +5182,14 @@ impl Drive {
                 self.add_chest(game, level, id, &proto, pos);
                 continue;
             }
+            if game.prototype_attr(&proto, "Class") == Some("BossMetalArm") {
+                self.spawn_arm(game, renderer, id, &proto, pos, rot, belong);
+                continue;
+            }
+            if game.prototype_attr(&proto, "Class") == Some("BossMetalArmLoad") {
+                self.restore_arm_load(game, renderer, id, &proto, pos, rot);
+                continue;
+            }
             if game.prototype_attr(&proto, "Class") == Some("Boss03") {
                 self.spawn_boss03(game, level, renderer, id, &proto, pos, rot, belong);
                 continue;
@@ -5195,6 +5275,7 @@ impl Drive {
         self.sync_frozen();
         self.apply_speeds();
         self.step_bosses(level);
+        self.step_arms(game);
         for s in &mut self.splinters {
             s.2 -= physics::STEP;
         }
@@ -5482,6 +5563,7 @@ impl Drive {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
         self.rebuild_player(game, renderer);
+        self.sync_arms(game, renderer);
         self.spawn_scripted(game, level, renderer);
         self.sync_dummy_anims(game, renderer);
         for h in self.unplaced.drain(..) {
@@ -5917,6 +5999,343 @@ impl Drive {
         }
     }
 
+    /// Кран-босс сцены (`BossMetalArm`): модель с анимациями, атаки переходят в `STAND2`, а она встаёт на последнем
+    /// кадре (`RefreshFromXml`); тело — геометрия модели; направление покоя — поставленное.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_arm(&mut self, game: &Game, renderer: &mut Renderer, id: i32, proto: &str, pos: Vec3, rot: Quat, belong: i32) {
+        let Some(model) = game.prototype_model(proto).map(str::to_ascii_lowercase) else { return };
+        let Some(gam) = game.model_file(&model).and_then(|f| crate::formats::gam::Model::load(&f).ok()) else { return };
+        let action = |name: &str| crate::anim::ACTIONS.iter().position(|a| a.eq_ignore_ascii_case(name.trim()));
+        let attacks: Vec<(usize, usize)> = game
+            .prototype_chain(proto)
+            .iter()
+            .find_map(|p| p.child("AttackActions"))
+            .map(|n| n.children_named("Attack").map(|a| (a.attr("Action").and_then(action).unwrap_or(0), a.attr("FrameToReleaseLoad").and_then(|v| v.trim().parse().ok()).unwrap_or(0))).collect())
+            .unwrap_or_default();
+        let props = crate::bosses::ArmProps {
+            turning_speed: game.prototype_f32(proto, "TurningSpeed").unwrap_or(0.5),
+            frame_to_pick_up: game.prototype_f32(proto, "FrameToPickUpLoad").unwrap_or(0.0).max(0.0) as usize,
+            load_point: game.prototype_attr(proto, "LoadPointForLoad").unwrap_or("").trim().to_string(),
+            attacks,
+            loads: game.prototype_attr(proto, "LoadPrototypes").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|t| !t.is_empty()).map(str::to_string).collect(),
+            loads_to_die: game.prototype_f32(proto, "NumExplodedLoadsToDie").unwrap_or(1.0).max(1.0) as u32,
+            explosion_effect: game.prototype_attr(proto, "ExplosionEffect").unwrap_or("").trim().to_string(),
+        };
+        let handle = renderer.add_dynamic(game, &model);
+        if let Some(h) = handle {
+            for &(a, _) in &props.attacks {
+                renderer.set_dynamic_next(h, a, Some(crate::anim::STAND2));
+            }
+            renderer.set_dynamic_next(h, crate::anim::STAND2, None);
+            renderer.set_dynamic(h, Mat4::from_rotation_translation(rot, pos));
+        }
+        let mut logic = crate::bosses::MetalArm::new(props, rot * Vec3::Z);
+        let (mut action, mut elapsed) = (crate::anim::STAND1, 0);
+        // Из сейва (`LoadRuntimeValues`): груз в руке, стадия, бросок, сколько взорвано.
+        if let Some(node) = self.script.as_ref().and_then(|s| s.shared.borrow_mut().world.saved_bosses.remove(&id)) {
+            if let Some(rt) = node.child("Runtime") {
+                let i = |k: &str, d: i32| rt.attr(k).and_then(|x| x.trim().parse().ok()).unwrap_or(d);
+                logic.load = Some(i("LoadId", -1)).filter(|&l| l >= 0);
+                logic.state = crate::bosses::Attack::from_i32(i("AttackState", 0));
+                logic.cur_attack = usize::try_from(i("CurAttackAction", -1)).ok();
+                logic.exploded = i("NumExplodedLoads", 0).max(0) as u32;
+                logic.cur_exploded = i("CurLoadExploded", 0) != 0;
+                // Анимация узла (`PhysicBody::LoadRuntimeValues`: `AnimAction`, потом `CurAnimTime`).
+                action = usize::try_from(i("AnimAction", 0)).unwrap_or(0);
+                elapsed = i("CurAnimTime", 0);
+                if let Some(h) = handle {
+                    renderer.set_dynamic_action(game, h, action, true);
+                    renderer.set_dynamic_elapsed(h, elapsed);
+                }
+            }
+        }
+        let body = self.physics.add_kinematic_model(&gam, pos, rot);
+        let mass = game.prototype_f32(proto, "Mass").unwrap_or(1.0);
+        self.arms.push(Arm { id, model, handle, body, pos, belong, mass, logic, anim: None, lp: None, pending: None, action, elapsed, dying: false, dead: false });
+    }
+
+    /// Груз крана (`CreateNewObject` прототипа груза): объект реестра, модель, коробка по её габаритам.
+    fn add_arm_load(&mut self, game: &Game, renderer: &mut Renderer, id: i32, proto: &str, pos: Vec3, rot: Quat) -> usize {
+        let model = game.prototype_model(proto).map(str::to_ascii_lowercase).unwrap_or_default();
+        let half = game.model_file(&model).and_then(|f| crate::formats::gam::Model::load(&f).ok()).map_or(Vec3::splat(0.5), |m| (Vec3::from(m.bbox_max) - Vec3::from(m.bbox_min)) * 0.5);
+        let handle = renderer.add_dynamic(game, &model);
+        let (body, collider) = self.physics.add_load(half, pos, rot);
+        let health = game.prototype_f32(proto, "MaxHealth").unwrap_or(1.0);
+        let blast = game.prototype_attr(proto, "BlastWavePrototype").and_then(|b| game.blast(b.trim()));
+        let effect = game.prototype_attr(proto, "ExplosionEffect").unwrap_or("").trim().to_string();
+        let mass = game.prototype_f32(proto, "Mass").unwrap_or(1.0);
+        self.arm_loads.push(ArmLoad { id, handle, body, collider, health, mass, blast, effect, arm: None, thrown: false, gone: false });
+        self.arm_loads.len() - 1
+    }
+
+    /// Груз из сейва: в руке своего крана (`LoadId`) или брошенный (`CollisionMode` 2) — свободным телом.
+    fn restore_arm_load(&mut self, game: &Game, renderer: &mut Renderer, id: i32, proto: &str, pos: Vec3, rot: Quat) {
+        let l = self.add_arm_load(game, renderer, id, proto, pos, rot);
+        let saved = self.script.as_ref().and_then(|s| s.shared.borrow_mut().world.saved_bosses.remove(&id));
+        let rt = saved.as_ref().and_then(|n| n.child("Runtime"));
+        if let Some(h) = rt.and_then(|r| r.attr_f32("Health")) {
+            self.arm_loads[l].health = h;
+        }
+        if let Some(a) = self.arms.iter().position(|a| a.logic.load == Some(id)) {
+            self.arm_loads[l].arm = Some(a);
+        } else if rt.and_then(|r| r.attr("CollisionMode")).is_some_and(|m| m.trim() == "2") {
+            let (body, collider, mass) = (self.arm_loads[l].body, self.arm_loads[l].collider, self.arm_loads[l].mass);
+            self.physics.throw_load(body, collider, Vec3::ZERO, mass);
+            self.arm_loads[l].thrown = true;
+        }
+    }
+
+    /// Шаг кранов (`BossMetalArm::Update`) и их грузов: поворот, действия, подхват, груз на руке, бросок; брошенный
+    /// груз взрывается при первом касании (`CollideBossMetalArmLoadWithObject`, `COLLIDE_EXPLODE`).
+    fn step_arms(&mut self, game: &Game) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        for a in 0..self.arms.len() {
+            if self.arms[a].dead || self.arms[a].dying {
+                continue;
+            }
+            // Игрок — только враждебный (`CheckTolerance(…) >= RS_NEUTRAL` — кран стоит).
+            let enemy = player.filter(|_| self.tolerance(self.arms[a].belong, self.player.belong) <= game::ENEMY);
+            let arm = &mut self.arms[a];
+            // Действие, которое только что велено, и играет (с первого кадра): рендер возьмёт его в `sync`.
+            let (real_action, frame, frames) = match (arm.pending, arm.anim) {
+                (Some(p), _) => (Some(p), 0, usize::MAX),
+                (None, Some(x)) => x,
+                (None, None) => (None, 0, 0),
+            };
+            let out = {
+                let mut sh = shared.borrow_mut();
+                let mut ctx = crate::bosses::ArmCtx { player: enemy, pos: arm.pos, real_action, frame, frames, animated: arm.anim.is_some() || arm.pending.is_some(), rand: &mut sh.rand };
+                arm.logic.update(physics::STEP, &mut ctx)
+            };
+            if let Some(act) = out.action {
+                arm.pending = Some(act);
+            }
+            if std::env::var_os("EXM_DEBUG_BOSS").is_some() && (self.clock * 60.0) as u64 % 60 == 0 {
+                println!("кран {a}: {:?} бросок {:?} груз {:?} взорвано {} анимация {:?} рыск {:.0} точка руки {:.1?}", arm.logic.state, arm.logic.cur_attack, arm.logic.load, arm.logic.exploded, arm.anim, arm.logic.dir.x.atan2(arm.logic.dir.z).to_degrees(), arm.lp.map(|m| m.w_axis.truncate()));
+            }
+            let rot = Quat::from_rotation_y(arm.logic.dir.x.atan2(arm.logic.dir.z));
+            let (pos, body, belong, lp) = (arm.pos, arm.body, arm.belong, arm.lp);
+            self.physics.place_car(body, pos, Some(rot));
+            if let Some(e) = shared.borrow_mut().world.get_mut(self.arms[a].id) {
+                e.rot = rot;
+            }
+            // Подхват (`CreateNewObject` + подписка на гибель груза, `DisablePhysics`).
+            if let Some(proto) = out.pick_up {
+                let at = lp.map_or(pos, |m| m.w_axis.truncate());
+                let id = {
+                    let mut sh = shared.borrow_mut();
+                    let (class, kind) = sh.world.class_of(&proto);
+                    let mut e = world::Entity::new(String::new(), proto.clone(), class, kind, belong, None);
+                    e.pos = at;
+                    sh.world.add(e)
+                };
+                self.pick_ups.push((a, id, proto));
+                self.arms[a].logic.load = Some(id);
+            }
+            // Груз на точке руки (`_PlaceLoadOnLoadpoint`); груза больше нет — забыт.
+            if out.hold || out.throw_at.is_some() {
+                let load = self.arms[a].logic.load.or(self.arm_loads.iter().find(|l| l.arm == Some(a) && !l.gone).map(|l| l.id));
+                if let (Some(l), Some(m)) = (load.and_then(|id| self.arm_loads.iter().position(|l| l.id == id && !l.gone)), lp) {
+                    let (_, r, t) = m.to_scale_rotation_translation();
+                    self.physics.place_car(self.arm_loads[l].body, t, Some(r));
+                }
+            }
+            // Бросок: 50 м/с прямо в игрока, взрыв при касании; подписка на гибель снята.
+            if let Some(target) = out.throw_at {
+                if let Some(l) = self.arm_loads.iter().position(|l| l.arm == Some(a) && !l.gone) {
+                    let at = self.physics.body_transform(self.arm_loads[l].body).w_axis.truncate();
+                    let v = (target - at).normalize_or_zero() * 50.0;
+                    let (body, collider, mass) = (self.arm_loads[l].body, self.arm_loads[l].collider, self.arm_loads[l].mass);
+                    self.physics.throw_load(body, collider, v, mass);
+                    (self.arm_loads[l].arm, self.arm_loads[l].thrown) = (None, true);
+                }
+            }
+        }
+        for l in 0..self.arm_loads.len() {
+            if self.arm_loads[l].thrown && !self.arm_loads[l].gone && self.physics.touching(self.arm_loads[l].collider) {
+                self.explode_arm_load(game, l);
+            }
+        }
+        // Места грузов — в реестр (сейв).
+        let mut sh = shared.borrow_mut();
+        for l in self.arm_loads.iter().filter(|l| !l.gone) {
+            let (_, r, t) = self.physics.body_transform(l.body).to_scale_rotation_translation();
+            if let Some(e) = sh.world.get_mut(l.id) {
+                (e.pos, e.rot) = (t, r);
+            }
+        }
+    }
+
+    /// Урон грузу (`hp`): на нуле — взрыв.
+    fn hurt_arm_load(&mut self, game: &Game, l: usize, damage: f32) {
+        let load = &mut self.arm_loads[l];
+        if load.gone || damage <= 0.0 {
+            return;
+        }
+        load.health = (load.health - damage).max(0.0);
+        if load.health <= 0.0 {
+            self.explode_arm_load(game, l);
+        }
+    }
+
+    /// Взрыв груза (`BossMetalArmLoad::Explode`): эффект, волна, объект убирается. В руке крана — кран засчитывает его
+    /// (`_OnObjectDie`), хватит — гибнет.
+    fn explode_arm_load(&mut self, _game: &Game, l: usize) {
+        let load = &mut self.arm_loads[l];
+        if load.gone {
+            return;
+        }
+        load.gone = true;
+        let at = self.physics.body_transform(load.body).w_axis.truncate();
+        let (effect, blast, arm, id, body) = (load.effect.clone(), load.blast, load.arm, load.id, load.body);
+        self.effect(&effect, at);
+        if let Some(blast) = blast {
+            self.waves.push(Wave { at, blast, attacker: None, gun: None });
+        }
+        self.physics.remove_body(body);
+        if let Some(script) = self.script.as_ref() {
+            if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                e.alive = false;
+            }
+        }
+        if let Some(a) = arm {
+            if self.arms[a].logic.load_exploded() {
+                self.arm_die(a);
+            }
+        }
+    }
+
+    /// Гибель крана (`BossMetalArm::Die`): эффект взрыва, объект убирается (`GE_OBJECT_DIE`), модель — эффекты гибели
+    /// (`SetNodeEffectAction(DEATH1)`) и обломки (`CreateBrokenObj` своей же модели) — в `sync`.
+    fn arm_die(&mut self, a: usize) {
+        let arm = &mut self.arms[a];
+        if arm.dead || arm.dying {
+            return;
+        }
+        arm.dying = true;
+        let (pos, effect, id, body) = (arm.pos, arm.logic.props.explosion_effect.clone(), arm.id, arm.body);
+        self.effect(&effect, pos);
+        self.physics.remove_body(body);
+        if let Some(script) = self.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            if let Some(e) = sh.world.get_mut(id) {
+                e.alive = false;
+                if !e.name.is_empty() {
+                    self.dead_names.push(e.name.clone());
+                }
+            }
+        }
+    }
+
+    /// Краны, грузы и обломки — рендеру: место, действия, ход анимации и точка руки — обратно в бой.
+    fn sync_arms(&mut self, game: &Game, renderer: &mut Renderer) {
+        for (a, proto) in std::mem::take(&mut self.pick_ups).into_iter().map(|(a, id, p)| ((a, id), p)) {
+            let (a, id) = a;
+            let at = self.arms[a].lp.unwrap_or(Mat4::from_translation(self.arms[a].pos));
+            let (_, r, t) = at.to_scale_rotation_translation();
+            let l = self.add_arm_load(game, renderer, id, &proto, t, r);
+            self.arm_loads[l].arm = Some(a);
+        }
+        for a in 0..self.arms.len() {
+            let arm = &mut self.arms[a];
+            let Some(h) = arm.handle else { continue };
+            if arm.dead {
+                continue;
+            }
+            let rot = Quat::from_rotation_y(arm.logic.dir.x.atan2(arm.logic.dir.z));
+            let world = Mat4::from_rotation_translation(rot, arm.pos);
+            renderer.set_dynamic(h, world);
+            if let Some(act) = arm.pending.take() {
+                renderer.set_dynamic_action(game, h, act, false);
+                arm.action = act;
+            }
+            arm.anim = renderer.dynamic_anim(h);
+            arm.elapsed = renderer.dynamic_elapsed(h);
+            arm.lp = renderer.dynamic_lp_pose(h, &arm.logic.props.load_point);
+            if arm.dying {
+                arm.dead = true;
+                renderer.set_dynamic_effect_actions(game, h, &[crate::anim::DEATH1]);
+                let (model, mass) = (arm.model.clone(), arm.mass);
+                self.break_model(game, renderer, h, &model, world, mass);
+            }
+        }
+        for load in self.arm_loads.iter_mut() {
+            let Some(h) = load.handle else { continue };
+            if load.gone {
+                renderer.release_dynamic(h);
+                load.handle = None;
+                continue;
+            }
+            renderer.set_dynamic(h, self.physics.body_transform(load.body));
+        }
+        self.arm_loads.retain(|l| !l.gone || l.handle.is_some());
+        // Обломки: кости с геометрией — за своими коробками, прочие — в позе покоя под родителем; через минуту —
+        // убираются.
+        for c in self.composites.iter_mut() {
+            c.ttl -= physics::STEP;
+            let mut world = vec![None; c.model.bones.len()];
+            for &(body, bone, geom) in &c.members {
+                if let Some(w) = world.get_mut(bone) {
+                    *w = Some(self.physics.body_transform(body) * geom.inverse());
+                }
+            }
+            fn resolve(i: usize, model: &crate::formats::gam::Model, origin: Mat4, world: &mut [Option<Mat4>], depth: usize) -> Mat4 {
+                if let Some(m) = world[i] {
+                    return m;
+                }
+                let b = &model.bones[i];
+                let local = Mat4::from_rotation_translation(Quat::from_array(b.rotation), Vec3::from(b.translation));
+                let parent = usize::try_from(b.parent).ok().filter(|&p| p < world.len() && p != i && depth < 64);
+                let m = match parent {
+                    Some(p) => resolve(p, model, origin, world, depth + 1) * local,
+                    None => origin * local,
+                };
+                world[i] = Some(m);
+                m
+            }
+            let base = Mat4::from_translation(c.origin.w_axis.truncate());
+            let inv = base.inverse();
+            let pose: Vec<Mat4> = (0..c.model.bones.len()).map(|i| inv * resolve(i, &c.model, c.origin, &mut world, 0)).collect();
+            renderer.set_dynamic(c.handle, base);
+            renderer.set_dynamic_pose(c.handle, pose);
+        }
+        for c in self.composites.iter().filter(|c| c.ttl <= 0.0) {
+            for &(body, _, _) in &c.members {
+                self.physics.remove_body(body);
+            }
+            renderer.release_dynamic(c.handle);
+        }
+        self.composites.retain(|c| c.ttl > 0.0);
+    }
+
+    /// Разобрать модель на обломки (`CreateBrokenObj` → `CompositeObj::Init`): каждая геометрия кости — коробка своей
+    /// доли массы (по объёму) на месте кости в нынешней позе; модель дальше рисуется по ним.
+    fn break_model(&mut self, game: &Game, renderer: &mut Renderer, handle: usize, model: &str, world: Mat4, mass: f32) {
+        let Some(gam) = game.model_file(model).and_then(|f| crate::formats::gam::Model::load(&f).ok()) else { return };
+        let Some(pose) = renderer.dynamic_pose(handle) else { return };
+        if gam.hier_geoms.is_empty() {
+            renderer.release_dynamic(handle);
+            return;
+        }
+        let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
+        let mut members = Vec::new();
+        for (g, bone) in &gam.hier_geoms {
+            let Some(&bone_pose) = usize::try_from(*bone).ok().and_then(|b| pose.get(b)) else { continue };
+            let [x, y, z, w] = g.rotation;
+            let r = Quat::from_xyzw(x, y, z, w);
+            let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
+            let geom = Mat4::from_rotation_translation(r, Vec3::from(g.translation));
+            let size = Vec3::from(g.sizes);
+            let body = self.physics.spawn_member(world * bone_pose * geom, size * 0.5, size.x * size.y * size.z / total * mass);
+            members.push((body, *bone as usize, geom));
+        }
+        if std::env::var_os("EXM_DEBUG_BOSS").is_some() {
+            println!("обломки {model}: геометрий костей {}, костей {}, поза {}", gam.hier_geoms.len(), gam.bones.len(), pose.len());
+        }
+        self.composites.push(Composite { handle, model: std::sync::Arc::new(gam), members, origin: world, ttl: 60.0 });
+    }
+
     /// Команда дронов босса и сколько в ней живых машин (`m_droneTeam->GetNumVehicles`).
     fn boss_team(&self, i: usize) -> (Option<i32>, usize) {
         let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) else { return (None, 0) };
@@ -6077,6 +6496,10 @@ impl Drive {
 
     /// Приказ боссу из скрипта.
     fn boss_order(&mut self, id: i32, order: world::BossOrder) {
+        if let (Some(a), world::BossOrder::Die) = (self.arms.iter().position(|a| a.id == id), &order) {
+            self.arm_die(a);
+            return;
+        }
         let Some(Who::Other(i)) = self.who_of(id) else { return };
         let (_, drones) = self.boss_team(i);
         let Some(boss) = self.others[i].boss.as_mut() else { return };
@@ -6087,18 +6510,24 @@ impl Drive {
                 boss.start_placing_drone(drones, &mut out);
             }
             world::BossOrder::StartMoving(to, dir) => boss.start_moving(to, dir),
+            world::BossOrder::Die => {}
         }
         let aim = self.others[i].boss_aim;
         self.apply_boss_out(i, &out);
         self.others[i].boss_aim = aim;
     }
 
-    /// Середина объекта по имени (`--aim-at` прогона): машина или босс боя — середина её тела, прочее — место в реестре.
+    /// Середина объекта по имени (`--aim-at` прогона): машина или босс боя — середина её тела, кран — груз в руке (по
+    /// нему его и бьют), прочее — место в реестре.
     pub fn entity_center(&self, name: &str) -> Option<Vec3> {
         let sh = self.script.as_ref()?.shared.borrow();
         let id = sh.world.find(name)?;
         let pos = sh.world.get(id).filter(|e| e.alive)?.pos;
         drop(sh);
+        if let Some(a) = self.arms.iter().position(|a| a.id == id) {
+            let held = self.arm_loads.iter().find(|l| l.arm == Some(a) && !l.gone);
+            return Some(held.map_or(pos, |l| self.physics.body_transform(l.body).w_axis.truncate()));
+        }
         match self.who_of(id).and_then(|w| self.unit(w)) {
             Some(u) => Some(self.physics.car_transform(&u.car).w_axis.truncate()),
             None => Some(pos),
@@ -6119,6 +6548,10 @@ impl Drive {
 
     /// Здоровье босса для окна (`BossIndicatorWnd::GetBossHealth`): наибольшее и сейчас; не босс или убран — `None`.
     pub fn boss_health(&self, id: i32) -> Option<(f32, f32)> {
+        if let Some(a) = self.arms.iter().find(|a| a.id == id && !a.dead) {
+            let (cur, max) = a.logic.health();
+            return Some((max, cur));
+        }
         let Some(Who::Other(i)) = self.who_of(id) else { return None };
         let u = &self.others[i];
         let boss = u.boss.as_ref().filter(|_| !u.gone)?;

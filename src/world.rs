@@ -685,7 +685,8 @@ impl World {
                 t.children.retain(|c| c.name != "Object");
                 self.saved_teams.insert(id, t);
             }
-            if crate::script::is_boss(&self.entities[id as usize].class) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
+            let class = self.entities[id as usize].class.as_str();
+            if (crate::script::is_boss(class) || class == "BossMetalArmLoad") && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
                 let mut b = obj.clone();
                 b.children.retain(|c| c.name == "Runtime" || c.name == "Parts");
                 self.saved_bosses.insert(id, b);
@@ -1740,6 +1741,8 @@ pub enum BossOrder {
     NoticePlayer,
     StartPlacingDrone,
     StartMoving(Vec3, Vec3),
+    /// `BossMetalArm::Die`.
+    Die,
 }
 
 /// Что класс объекта значит для движка.

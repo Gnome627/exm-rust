@@ -1404,6 +1404,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 // Пути пешехода (`PhysicUnit::AddWalkPathByName`, `SetWalkPathByName`) — пути карты.
                 // Босс-дирижабль (`Boss03`): заметить игрока (бой начинается), открыть отсек выпуска дронов, лететь
                 // в точку. `StartPlacingDrone` — `false`, когда команда дронов полна.
+                // Кран-босс (`BossMetalArm::Die`): взрыв, обломки, объект убирается.
+                "Die" if class == "BossMetalArm" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::Die));
+                    Ok(())
+                }),
                 "NoticePlayer" if class == "Boss03" => f!(move |lua, _: Value| {
                     shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::NoticePlayer));
                     Ok(())
@@ -3565,6 +3570,8 @@ mod tests {
                 ais: &sh.ais,
                 unit_parts: HashMap::new(),
                 bosses: HashMap::new(),
+                arms: HashMap::new(),
+                arm_loads: HashMap::new(),
                 headlights: std::collections::HashSet::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),

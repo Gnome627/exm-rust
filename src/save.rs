@@ -219,6 +219,10 @@ pub struct Snapshot<'a> {
     pub unit_parts: HashMap<i32, UnitState>,
     /// Боссы боя по номеру объекта.
     pub bosses: HashMap<i32, BossSave>,
+    /// Краны (`BossMetalArm::SaveRuntimeValues`): груз в руке, стадия, бросок, сколько взорвано, взорван ли нынешний.
+    pub arms: HashMap<i32, (i32, i32, i32, u32, bool, usize, i32)>,
+    /// Грузы кранов (`BossMetalArmLoad::SaveRuntimeValues`): `CollisionMode` и здоровье.
+    pub arm_loads: HashMap<i32, (i32, f32)>,
     /// Машины с включёнными фарами (`Headlights` в `Runtime`).
     pub headlights: std::collections::HashSet<i32>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
@@ -479,6 +483,18 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     // Спутник (`NPCMotionController::SaveRuntimeValues`) и машина под ним (`Vehicle`: `NpcMotionControllerId`, если есть).
     if let Some(c) = w.controllers.get(&id) {
         c.save(n.child_or_add("Runtime"));
+    }
+    if let Some(&(load, state, attack, exploded, cur, action, ms)) = s.arms.get(&id) {
+        let rt = n.child_or_add("Runtime");
+        if action != 0 {
+            rt.set("AnimAction", action);
+        }
+        rt.set("CurAnimTime", ms);
+        rt.set("LoadId", load).set("AttackState", state).set("CurAttackAction", attack).set("NumExplodedLoads", exploded).set("CurLoadExploded", cur as i32);
+    }
+    if let Some(&(mode, health)) = s.arm_loads.get(&id) {
+        n.set("Rot", fmt_quat(e.rot));
+        n.child_or_add("Runtime").set("CollisionMode", mode).set("Health", format!("{health:.3}"));
     }
     // Босс (`Boss03::SaveRuntimeValues`): здоровье, скорости, стадии, таймеры, куда летит, путь облёта.
     if let Some(b) = s.bosses.get(&id) {

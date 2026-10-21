@@ -760,6 +760,74 @@ impl Physics {
         body
     }
 
+    /// Объект без физики с геометрией модели (`DisablePhysics` при `GEOM_TYPE_FROM_MODEL`: геометрия остаётся в
+    /// мире на месте объекта — кран-босс): кинематическое тело; двигает его хозяин (`place_car`).
+    pub fn add_kinematic_model(&mut self, model: &gam::Model, pos: Vec3, rot: Quat) -> RigidBodyHandle {
+        let body = self.bodies.insert(RigidBodyBuilder::kinematic_position_based().position(iso(pos, rot)));
+        let mut shapes = Vec::new();
+        if let Some(mesh) = &model.collision {
+            let points = mesh.points.iter().map(|v| Point3::new(v[0], v[1], v[2])).collect();
+            let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+            shapes.push(ColliderBuilder::trimesh(points, triangles));
+        }
+        let geoms = if shapes.is_empty() { &model.geoms[..] } else { &[] };
+        for geom in geoms {
+            let [x, y, z, w] = geom.rotation;
+            let r = Quat::from_xyzw(x, y, z, w);
+            let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
+            let sz = Vec3::from(geom.sizes);
+            let shape = match geom.kind {
+                gam::GEOM_SPHERE => ColliderBuilder::ball(sz.x),
+                gam::GEOM_CYLINDER => ColliderBuilder::cylinder(sz.y * 0.5, sz.x),
+                _ => ColliderBuilder::cuboid(sz.x * 0.5, sz.y * 0.5, sz.z * 0.5),
+            };
+            shapes.push(shape.position(iso(Vec3::from(geom.translation), r)));
+        }
+        for shape in shapes {
+            self.colliders.insert_with_parent(shape.friction(0.8), body, &mut self.bodies);
+        }
+        body
+    }
+
+    /// Груз крана в руке (`BossMetalArmLoad`, `COLLIDE_NONE`): коробка, которую ставит хозяин; ни с чем не сталкивается,
+    /// а пули и волны её находят.
+    pub fn add_load(&mut self, half: Vec3, pos: Vec3, rot: Quat) -> (RigidBodyHandle, ColliderHandle) {
+        let body = self.bodies.insert(RigidBodyBuilder::kinematic_position_based().position(iso(pos, rot)));
+        let collider = ColliderBuilder::cuboid(half.x.max(0.1), half.y.max(0.1), half.z.max(0.1)).collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_4, Group::NONE));
+        let collider = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        (body, collider)
+    }
+
+    /// Бросок груза (`EnablePhysics`, `SetLinearVelocity`, `COLLIDE_EXPLODE`): свободное тело с массой прототипа, со
+    /// скоростью броска; сталкивается со всем.
+    pub fn throw_load(&mut self, body: RigidBodyHandle, collider: ColliderHandle, velocity: Vec3, mass: f32) {
+        if let Some(c) = self.colliders.get_mut(collider) {
+            c.set_collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_4, Group::ALL));
+            c.set_mass(mass.max(0.1) * MASS_SCALE);
+        }
+        let b = &mut self.bodies[body];
+        b.set_body_type(RigidBodyType::Dynamic, true);
+        b.set_linvel(Vector3::new(velocity.x, velocity.y, velocity.z), true);
+    }
+
+    /// Касается ли коллайдер чего-нибудь сейчас (первое касание брошенного груза — взрыв).
+    pub fn touching(&self, collider: ColliderHandle) -> bool {
+        self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact)
+    }
+
+    /// Обломок модели (`CompositeObj::Init`, член `Member`): коробка своей доли массы; обломки одной модели друг друга
+    /// не задевают (категория 3, маска `0xFFFC`).
+    pub fn spawn_member(&mut self, at: Mat4, half: Vec3, mass: f32) -> RigidBodyHandle {
+        let (_, rot, pos) = at.to_scale_rotation_translation();
+        let body = self.bodies.insert(RigidBodyBuilder::dynamic().position(iso(pos, rot)).linear_damping(LINEAR_DAMPING).angular_damping(ANGULAR_DAMPING));
+        let collider = ColliderBuilder::cuboid(half.x.max(0.05), half.y.max(0.05), half.z.max(0.05))
+            .mass(mass.max(0.1) * MASS_SCALE)
+            .friction(0.7)
+            .collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_5, Group::ALL.difference(Group::GROUP_5)));
+        self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        body
+    }
+
     pub fn body_transform(&self, body: RigidBodyHandle) -> Mat4 {
         let iso = self.bodies[body].position();
         let (t, q) = (iso.translation.vector, iso.rotation.coords);

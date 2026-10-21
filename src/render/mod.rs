@@ -1843,6 +1843,41 @@ impl Renderer {
         a.clips.remap.iter().position(|&r| r == cur as i32)
     }
 
+    /// Ход анимации подвижной: действие, которое играет (встала на последнем кадре — `None`), кадр текущей анимации
+    /// (`CurAnimFrame`) и число её кадров (`m_numFrames`).
+    pub fn dynamic_anim(&self, handle: usize) -> Option<(Option<usize>, usize, usize)> {
+        let a = self.dynamic.get(handle)?.anim.as_ref()?;
+        let cur = a.info.current()?;
+        let frames = a.model.animations.get(cur).map_or(0, |c| c.frames);
+        Some((self.dynamic_real_action(handle), a.info.frame(), frames))
+    }
+
+    /// Матрица точки `lp` подвижной в мире по нынешней позе (`GetCurrentLoadpointMatrix` × матрица узла); нет
+    /// анимации — по позе покоя.
+    pub fn dynamic_lp_pose(&mut self, handle: usize, lp: &str) -> Option<Mat4> {
+        let world = *self.dynamic_world.get(handle)?;
+        if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
+            let bone = a.model.bones.iter().position(|b| b.name.eq_ignore_ascii_case(lp))?;
+            let pose = a.info.pose(&a.model);
+            return Some(world * pose[bone]);
+        }
+        Some(self.lp_matrix(handle, lp))
+    }
+
+    /// Поза костей подвижной от хозяина (`SetBoneCurMatrix`): матрицы в осях модели.
+    pub fn set_dynamic_pose(&mut self, handle: usize, matrices: Vec<Mat4>) {
+        if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
+            a.info.set_pose(matrices);
+            a.manual = true;
+        }
+    }
+
+    /// Поза костей подвижной сейчас (в осях модели).
+    pub fn dynamic_pose(&mut self, handle: usize) -> Option<Vec<Mat4>> {
+        let a = self.dynamic.get_mut(handle)?.anim.as_mut()?;
+        Some(a.info.pose(&a.model).to_vec())
+    }
+
     /// Кадр текущей анимации подвижной долей её длины (`AnimInfo::SetCurFrame`).
     pub fn set_dynamic_progress(&mut self, handle: usize, progress: f32) {
         if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
