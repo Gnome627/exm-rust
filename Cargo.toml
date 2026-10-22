@@ -34,3 +34,8 @@ opt-level = 3
 
 [profile.release]
 debug = 1
+
+# rapier со своей правкой решателя: трение контакта «коробкой» с разными коэффициентами по двум направлениям
+# (`mu`/`mu2` и `fdir1` ODE, `dContactApprox1`) — колесо держит вдоль хода и поперёк по-разному, как у оригинала.
+[patch.crates-io]
+rapier3d = { path = "vendor/rapier3d" }

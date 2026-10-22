@@ -23,7 +23,6 @@ const ANGULAR_DAMPING: f32 = 0.3;
 /// Без топлива машина игрока едет не быстрее этого, м/с (`MaxSpeedWithNoFuel`).
 pub const NO_FUEL_SPEED: f32 = 10.0 / 3.6;
 use glam::{Mat4, Quat, Vec3};
-use crate::wheels::{DynamicRayCastVehicleController, WheelTuning};
 use rapier3d::na::{DMatrix, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::prelude::*;
 
@@ -32,14 +31,6 @@ pub use rapier3d::prelude::{ColliderHandle, ImpulseJointHandle, RigidBodyHandle}
 pub const STEP: f32 = 1.0 / 60.0;
 /// Массы в прототипах заданы в условных единицах оригинала; во столько раз они легче килограммов.
 const MASS_SCALE: f32 = 10.0;
-/// Разгон на полном газу с места, м/с².
-/// Замедление тормозами и накатом (без газа), м/с².
-/// Тормоз стоящей чужой машины: держит её на склоне, но от удара она откатывается.
-/// Длина пружины в покое и её ход на единицу `SuspensionRange`.
-const SUSPENSION_REST: f32 = 0.35;
-/// На столько выше точки крепления начинается луч колеса. Луч, начатый под поверхностью,
-/// её не находит, и колесо проваливается; запас спасает на ударах, ямах и крутых склонах.
-const RAY_HEADROOM: f32 = 0.9;
 /// Днище корпуса для столкновений — на столько радиусов колеса выше оси. Ниже работают только
 /// колёса: с низким днищем машина садится носом и хвостом на любой бугор и вывешивает колёса.
 const HULL_FLOOR: f32 = 0.25;
@@ -141,6 +132,14 @@ pub struct Physics {
     /// камера шли рывками — одни кадры получали шаг, другие нет.
     prev_poses: HashMap<RigidBodyHandle, Isometry3<f32>>,
     pub render_alpha: Option<f32>,
+    /// Колёса машин по телу корпуса (`Vehicle::m_wheels`); снятое колесо — `None`.
+    car_wheels: HashMap<RigidBodyHandle, Vec<Option<WheelBody>>>,
+    /// Оси колёс в мире на этом шаге — обработчику контакта колеса.
+    wheel_axles: HashMap<ColliderHandle, Vector3<f32>>,
+    /// Пространство машины по телу (корпус, колёса, прицеп): внутри него столкновений нет.
+    spaces: HashMap<RigidBodyHandle, RigidBodyHandle>,
+    /// Прицеп по телу тягача (`m_trailerObjId`): прицеп — ребёнок тягача и переезжает вместе с ним.
+    tows: HashMap<RigidBodyHandle, RigidBodyHandle>,
     /// Замер шага (`EXM_PROFILE`): колёса и управление, шаг мира rapier, разбор ударов, секунды.
     pub prof: [f64; 3],
     gravity: Vector<Real>,
@@ -185,18 +184,30 @@ pub struct Physics {
 
 /// Фильтр пар столкновений для боссов: тело босса и машина его группировки друг друга не задевают; прочее — как
 /// у rapier без фильтра (два неподвижных или кинематических тела не сталкиваются).
-struct FlyerFilter<'a> {
+struct Hooks<'a> {
     belongs: &'a HashMap<RigidBodyHandle, i32>,
+    /// Пространство машины (`ComplexPhysicObj::m_spaceId`) по телу: корпус, колёса, прицеп с его колёсами — в одном, и
+    /// друг с другом их геометрии не сталкиваются.
+    spaces: &'a HashMap<RigidBodyHandle, RigidBodyHandle>,
     flyers: &'a HashSet<RigidBodyHandle>,
+    /// Оси колёс в мире на этом шаге (`Wheel::GetDirection`) по коллайдеру колеса.
+    wheel_axles: &'a HashMap<ColliderHandle, Vector3<f32>>,
+    terrain: Option<ColliderHandle>,
+    soil: &'a [(f32, f32)],
+    soil_side: usize,
+    soil_cell: f32,
 }
 
-impl PhysicsHooks for FlyerFilter<'_> {
+impl PhysicsHooks for Hooks<'_> {
     fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
         let dynamic = |b: Option<RigidBodyHandle>| b.is_some_and(|b| c.bodies[b].is_dynamic());
         if !dynamic(c.rigid_body1) && !dynamic(c.rigid_body2) {
             return None;
         }
         if let (Some(a), Some(b)) = (c.rigid_body1, c.rigid_body2) {
+            if self.spaces.get(&a).is_some_and(|x| self.spaces.get(&b) == Some(x)) {
+                return None;
+            }
             let flyer = self.flyers.contains(&a) || self.flyers.contains(&b);
             if flyer && self.belongs.get(&a).is_some_and(|x| self.belongs.get(&b) == Some(x)) {
                 return None;
@@ -204,6 +215,47 @@ impl PhysicsHooks for FlyerFilter<'_> {
         }
         Some(SolverFlags::COMPUTE_IMPULSES)
     }
+
+    /// `CollideWheelDefault`, `CollideWheelAndLandscape`: трение шины — коробкой ODE (`dContactApprox1 | dContactMu2 |
+    /// dContactFDir1`): вдоль хода (`fdir1` — поперёк оси колеса в плоскости касания) коэффициент грунта (`mu`), вдоль
+    /// оси — в полтора раза больше (`mu2`). Грунт — тайл рельефа под точкой касания (`SoilProps::m_friction`); дорога и
+    /// постройки — 1.
+    fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        let (axle, other) = match (self.wheel_axles.get(&c.collider1), self.wheel_axles.get(&c.collider2)) {
+            (Some(a), _) => (*a, c.collider2),
+            (_, Some(a)) => (*a, c.collider1),
+            _ => return,
+        };
+        let dir = c.normal.cross(&axle);
+        if dir.norm_squared() < 1e-12 {
+            return;
+        }
+        let dir = dir.normalize();
+        let on_land = Some(other) == self.terrain && self.soil_side > 0;
+        for sc in c.solver_contacts.iter_mut() {
+            let mu = if on_land {
+                let (col, row) = ((sc.point.x / self.soil_cell + 0.5) as usize, (sc.point.z / self.soil_cell + 0.5) as usize);
+                self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).map_or(1.0, |s| s.0)
+            } else {
+                1.0
+            };
+            sc.friction = mu;
+            sc.friction2 = mu * 1.5;
+            sc.friction_dir = dir;
+        }
+    }
+}
+
+/// Колесо — шар на шарнире (`Wheel`, `Wheel::AttachToPhysicObj`: `Hinge2`): по осям корпуса X и Z оно стоит на месте
+/// крепления (`Vehicle::_AdjustWheel` каждый шаг), вдоль «вверх» корпуса ходит на пружине подвески (`SuspensionCFM`,
+/// `SuspensionERP`), руль поворачивает его вокруг «вверх» (`_TurnWheelByAngle`), вокруг своей оси оно крутится
+/// свободно, а мотор (`dParamVel2`, `dParamFMax2`) гонит его к оборотам двигателя.
+struct WheelBody {
+    body: RigidBodyHandle,
+    collider: ColliderHandle,
+    joint: ImpulseJointHandle,
+    /// Точка крепления и поворот модели колеса в осях машины (`m_initialPos`, `m_initialRot`).
+    mount: Mat4,
 }
 
 pub struct Car {
@@ -212,7 +264,6 @@ pub struct Car {
     colliders: Vec<(ColliderHandle, usize)>,
     /// Масса в единицах оригинала — в них же заданы пороги ломаемых объектов.
     game_mass: f32,
-    controller: DynamicRayCastVehicleController,
     /// Точки крепления колёс и их рулевой множитель.
     wheels: Vec<(Mat4, f32)>,
     mass: f32,
@@ -239,6 +290,9 @@ pub struct Car {
     pub fuel: f32,
     /// Прицеп: тело тягача. Прицеп катится сам, а передние колёса смотрят на тягач.
     towed_by: Option<RigidBodyHandle>,
+    /// Точка сцепки на прицепе (`LP_TRAIL` шасси) — перецепить к пересобранному тягачу.
+    hitch: Option<Vec3>,
+    tow_joint: Option<ImpulseJointHandle>,
     /// Машиной правит ИИ: газ (`SetThrottle(x, true)`) и руль; без него чужая машина стоит.
     pub pilot: Option<Input>,
     /// Крейсерская скорость ИИ, м/с: выше неё мотор не тянет (`m_cruisingSpeed`).
@@ -324,6 +378,10 @@ impl Physics {
             world_body,
             prev_poses: HashMap::new(),
             render_alpha: None,
+            car_wheels: HashMap::new(),
+            wheel_axles: HashMap::new(),
+            spaces: HashMap::new(),
+            tows: HashMap::new(),
             colliders,
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
@@ -643,15 +701,31 @@ impl Physics {
         self.bodies[car.body].apply_impulse(Vector3::new(0.0, impulse, 0.0), true);
     }
 
-    /// Колесо отлетело: эта опора машину больше не держит и не тормозит.
+    /// Колесо отлетело (`Wheel::DetachFromPhysicObj`): его тела и шарнира больше нет.
     pub fn drop_wheel(&mut self, car: &mut Car, wheel: usize) {
-        if let Some(w) = car.controller.wheels_mut().get_mut(wheel) {
-            w.max_suspension_force = 0.0;
-            w.friction_slip = 0.0;
+        let gone = self.car_wheels.get_mut(&car.body).and_then(|ws| ws.get_mut(wheel)).and_then(Option::take);
+        if let Some(w) = gone {
+            self.wheel_axles.remove(&w.collider);
+            self.remove_body(w.body);
         }
         if let Some(p) = car.wheel_props.get_mut(wheel) {
             p.2 = false;
         }
+    }
+
+    /// Тела колёс машины (на месте).
+    fn wheel_bodies(&self, chassis: RigidBodyHandle) -> Vec<RigidBodyHandle> {
+        self.car_wheels.get(&chassis).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| w.body).collect())
+    }
+
+    /// Убрать колёса машины из мира совсем (тела с шарнирами).
+    fn remove_wheels(&mut self, chassis: RigidBodyHandle) {
+        for w in self.car_wheels.remove(&chassis).unwrap_or_default().into_iter().flatten() {
+            self.wheel_axles.remove(&w.collider);
+            self.spaces.remove(&w.body);
+            self.remove_body(w.body);
+        }
+        self.spaces.remove(&chassis);
     }
 
     /// Корпус разнесло взрывом: остова нет, тело остаётся на месте пустым и неподвижным.
@@ -660,10 +734,7 @@ impl Physics {
         for (handle, _) in car.colliders.drain(..) {
             self.colliders.remove(handle, &mut self.islands, &mut self.bodies, true);
         }
-        for w in car.controller.wheels_mut() {
-            w.max_suspension_force = 0.0;
-            w.friction_slip = 0.0;
-        }
+        self.remove_wheels(car.body);
         self.bodies[car.body].set_body_type(RigidBodyType::Fixed, true);
     }
 
@@ -698,21 +769,28 @@ impl Physics {
     /// Убрать машину из мира (`Obj::Remove`): тело и его коллайдеры выключаются — ни шага, ни
     /// столкновений, ни лучей.
     pub fn disable_car(&mut self, car: &Car) {
-        if let Some(b) = self.bodies.get_mut(car.body) {
-            b.set_enabled(false);
+        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+            if let Some(b) = self.bodies.get_mut(b) {
+                b.set_enabled(false);
+            }
         }
     }
 
     /// Вернуть спрятанную машину в мир (`PhysicObj::SetVisible` → `EnablePhysics`).
     pub fn enable_car(&mut self, car: &Car) {
-        if let Some(b) = self.bodies.get_mut(car.body) {
-            b.set_enabled(true);
-            b.wake_up(true);
+        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+            if let Some(b) = self.bodies.get_mut(b) {
+                b.set_enabled(true);
+                b.wake_up(true);
+            }
         }
     }
 
     /// Убрать машину из мира насовсем: тело с коллайдерами корпуса (машину пересобирают).
     pub fn remove_car(&mut self, car: &Car) {
+        // Прицеп этой машины остаётся в мире — его перецепят (`retow`); сама она больше ничей не прицеп.
+        self.tows.retain(|_, t| *t != car.body);
+        self.remove_wheels(car.body);
         self.remove_body(car.body);
     }
 
@@ -836,7 +914,8 @@ impl Physics {
     }
 
     pub fn ghost_car(&mut self, car: &Car) {
-        for &(c, _) in &car.colliders {
+        let wheels: Vec<ColliderHandle> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| w.collider).collect());
+        for c in car.colliders.iter().map(|c| c.0).chain(wheels) {
             if let Some(c) = self.colliders.get_mut(c) {
                 let g = c.collision_groups();
                 c.set_collision_groups(InteractionGroups::new(g.memberships, Group::NONE));
@@ -1137,10 +1216,12 @@ impl Physics {
     }
 
     pub fn add_car(&mut self, spec: &VehicleSpec, pos: Vec3, rot: Quat) -> Car {
+        // Масса машины (`Vehicle::GetMass`) — корпус и колёса; тело корпуса — без колёс, у них свои тела.
         let mass = spec.mass.max(10.0) * MASS_SCALE;
+        let chassis_mass = (spec.mass - spec.wheels.iter().map(|w| w.mass).sum::<f32>()).max(10.0) * MASS_SCALE;
         // Распределение массы — ящик MassSize, сдвинутый на MassTranslation (обычно вниз).
         let s = spec.mass_size;
-        let inertia = Vector3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (mass / 12.0);
+        let inertia = Vector3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (chassis_mass / 12.0);
         let o = spec.mass_offset;
         if std::env::var_os("EXM_DEBUG_CAR").is_some() {
             eprintln!("{}: масса {} центр масс {:?} ящик {:?}", spec.prototype, spec.mass, o, s);
@@ -1156,7 +1237,7 @@ impl Physics {
         let body = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .position(position)
-                .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y, o.z), mass, inertia))
+                .additional_mass_properties(MassProperties::new(Point3::new(o.x, o.y, o.z), chassis_mass, inertia))
                 .linear_damping(LINEAR_DAMPING)
                 .angular_damping(ANGULAR_DAMPING)
                 // Без CCD, как в ODE оригинала: он съедал больше половины шага мира.
@@ -1179,7 +1260,7 @@ impl Physics {
         }
         let mut colliders = Vec::new();
         for (part, c, half) in boxes {
-            let collider = ColliderBuilder::cuboid(half.x, half.y, half.z).translation(Vector3::new(c.x, c.y, c.z)).density(0.0).friction(0.3);
+            let collider = ColliderBuilder::cuboid(half.x, half.y, half.z).translation(Vector3::new(c.x, c.y, c.z)).density(0.0).friction(0.3).active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS);
             colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
         }
 
@@ -1196,42 +1277,47 @@ impl Physics {
         // Масса тела считается лениво, на шаге мира; машине, поставленной между шагами (из скрипта),
         // колёса иначе посчитают силы с нулевой массой и получат NaN.
         self.bodies[body].recompute_mass_properties_from_colliders(&self.colliders);
-        let mut controller = DynamicRayCastVehicleController::new(body);
-        controller.index_up_axis = 1;
-        controller.index_forward_axis = 2;
         let mut wheels = Vec::new();
+        let mut bodies = Vec::new();
         for wheel in &spec.wheels {
-            let mount = wheel.mount.w_axis.truncate();
-            // Пружина шарнира ODE: жёсткость ERP / (CFM · шаг), вязкость (1 − ERP) / CFM — на массу
-            // машины в единицах оригинала (rapier сам умножит силу на массу корпуса).
-            let per_mass = 1.0 / spec.mass.max(10.0);
-            let stiffness = wheel.erp / (wheel.cfm * ODE_STEP) * per_mass;
-            let damping = (1.0 - wheel.erp) / wheel.cfm * per_mass;
-            let tuning = WheelTuning {
-                suspension_stiffness: stiffness,
-                suspension_compression: damping,
-                suspension_damping: damping,
-                // Поперёк протектора шина держит в полтора раза сильнее (`mu2 = 1.5`).
-                friction_slip: 1.5,
-                // Пружина шарнира ODE без потолка силы и без упоров хода (`wheel.cpp`).
-                max_suspension_force: f32::MAX,
-                ..Default::default()
-            };
-            controller.add_wheel(
-                Point3::new(mount.x, mount.y + SUSPENSION_REST + RAY_HEADROOM, mount.z),
-                Vector3::new(0.0, -1.0, 0.0),
-                Vector3::new(-1.0, 0.0, 0.0),
-                SUSPENSION_REST + RAY_HEADROOM,
-                wheel.radius,
-                &tuning,
+            let (_, mount_rot, mount_pos) = wheel.mount.to_scale_rotation_translation();
+            let place = position * iso(mount_pos, mount_rot);
+            let wb = self.bodies.insert(
+                RigidBodyBuilder::dynamic().position(place).linear_damping(LINEAR_DAMPING).angular_damping(ANGULAR_DAMPING).can_sleep(false),
             );
+            // `SphericBody`: шар радиуса колеса, масса распределена шаром (`dMassSetSphereTotal`). Камера колёса не
+            // замечает, как и обломки (`GROUP_2`); `GROUP_6` — колёса.
+            let collider = ColliderBuilder::ball(wheel.radius)
+                .mass(wheel.mass * MASS_SCALE)
+                .friction(1.0)
+                .collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_6, Group::ALL))
+                .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS | ActiveHooks::FILTER_CONTACT_PAIRS);
+            let collider = self.colliders.insert_with_parent(collider, wb, &mut self.bodies);
+            self.bodies[wb].recompute_mass_properties_from_colliders(&self.colliders);
+            // Пружина шарнира ODE: жёсткость ERP / (CFM · шаг), вязкость (1 − ERP) / CFM; масса в физике × 10 — и они.
+            let stiffness = wheel.erp / (wheel.cfm * ODE_STEP) * MASS_SCALE;
+            let damping = (1.0 - wheel.erp) / wheel.cfm * MASS_SCALE;
+            let joint = GenericJointBuilder::new(JointAxesMask::LIN_X | JointAxesMask::LIN_Z | JointAxesMask::ANG_Y | JointAxesMask::ANG_Z)
+                .local_frame1(iso(mount_pos, Quat::IDENTITY))
+                .local_frame2(iso(Vec3::ZERO, mount_rot.inverse()))
+                .contacts_enabled(false)
+                .motor_model(JointAxis::LinY, MotorModel::ForceBased)
+                .motor_position(JointAxis::LinY, 0.0, stiffness, damping)
+                .motor_model(JointAxis::AngX, MotorModel::ForceBased)
+                .motor_velocity(JointAxis::AngX, 0.0, f32::INFINITY)
+                .motor_max_force(JointAxis::AngX, 0.0)
+                .build();
+            let joint = self.impulse_joints.insert(body, wb, joint, true);
+            self.spaces.insert(wb, body);
+            bodies.push(Some(WheelBody { body: wb, collider, joint, mount: wheel.mount }));
             wheels.push((wheel.mount, wheel.steering));
         }
+        self.car_wheels.insert(body, bodies);
+        self.spaces.insert(body, body);
         Car {
             body,
             colliders,
             game_mass: spec.mass,
-            controller,
             wheels,
             mass,
             steering_speed: spec.steering_speed,
@@ -1249,6 +1335,8 @@ impl Physics {
             on_ground: 0,
             fuel: spec.engine.max_fuel,
             towed_by: None,
+            hitch: None,
+            tow_joint: None,
             pilot: None,
             cruise: spec.max_speed / 3.6,
             forced_torque: None,
@@ -1350,6 +1438,8 @@ impl Physics {
             let body = &mut self.bodies[trailer.body];
             body.set_position(Isometry3::from_parts(Translation3::from(at.coords - offset), place.rotation), true);
             body.set_linvel(Vector3::zeros(), true);
+            self.forget_pose(trailer.body);
+            self.put_wheels(trailer.body);
         }
         let joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_Z)
             .local_anchor1(Point3::new(on_tractor.x, on_tractor.y, on_tractor.z))
@@ -1358,19 +1448,49 @@ impl Physics {
             .limits(JointAxis::AngY, [-FULL_STEER, FULL_STEER])
             // Тягач и прицеп друг о друга не бьются: их держит шарнир.
             .contacts_enabled(false);
-        self.impulse_joints.insert(tractor.body, trailer.body, joint, true);
+        trailer.tow_joint = Some(self.impulse_joints.insert(tractor.body, trailer.body, joint, true));
         trailer.towed_by = Some(tractor.body);
+        trailer.hitch = Some(on_trailer);
+        self.tows.insert(tractor.body, trailer.body);
+        self.set_space(trailer.body, self.spaces.get(&tractor.body).copied().unwrap_or(tractor.body));
+    }
+
+    /// Корпус и колёса машины — в пространство `space`.
+    fn set_space(&mut self, chassis: RigidBodyHandle, space: RigidBodyHandle) {
+        for b in std::iter::once(chassis).chain(self.wheel_bodies(chassis)) {
+            self.spaces.insert(b, space);
+        }
+    }
+
+    /// Тягач пересобран (новое тело): прицеп, которого вёл прежний `old`, цепляется к нему там, где стоит.
+    pub fn retow(&mut self, old: RigidBodyHandle, tractor: &Car, trailer: &mut Car, on_tractor: Vec3) {
+        if trailer.towed_by != Some(old) {
+            return;
+        }
+        if let Some(j) = trailer.tow_joint.take() {
+            self.impulse_joints.remove(j, true);
+        }
+        self.tows.remove(&old);
+        let on_trailer = trailer.hitch.unwrap_or(Vec3::ZERO);
+        self.attach_trailer(tractor, trailer, on_tractor, on_trailer, true);
     }
 
     /// Отцепить прицеп (`Vehicle::DetachTrailer` → `dJointDestroy`).
     pub fn detach_trailer(&mut self, trailer: &mut Car) {
         if trailer.towed_by.take().is_some() {
-            self.impulse_joints.remove_joints_attached_to_rigid_body(trailer.body);
+            self.tows.retain(|_, t| *t != trailer.body);
+            // Только шарнир сцепки: на прицепе висят и шарниры его колёс.
+            if let Some(j) = trailer.tow_joint.take() {
+                self.impulse_joints.remove(j, true);
+            }
+            self.set_space(trailer.body, trailer.body);
         }
     }
 
     /// Переставить машину (`SetPosition` из скриптов): место, поворот, скорость — ноль.
     pub fn place_car(&mut self, handle: RigidBodyHandle, pos: Vec3, rot: Option<Quat>) {
+        // Прицеп переезжает с тягачом, как стоял за ним.
+        let towed = self.tows.get(&handle).copied().filter(|t| self.bodies.contains(*t)).map(|t| (t, self.bodies[handle].position().inverse() * self.bodies[t].position()));
         let body = &mut self.bodies[handle];
         let rot = rot.unwrap_or_else(|| {
             let q = body.rotation();
@@ -1380,14 +1500,36 @@ impl Physics {
         body.set_linvel(Vector3::zeros(), true);
         body.set_angvel(Vector3::zeros(), true);
         self.forget_pose(handle);
+        self.put_wheels(handle);
+        if let Some((trailer, rel)) = towed {
+            let at = *self.bodies[handle].position() * rel;
+            let (t, q) = (at.translation.vector, at.rotation.coords);
+            self.place_car(trailer, Vec3::new(t.x, t.y, t.z), Some(Quat::from_xyzw(q.x, q.y, q.z, q.w)));
+        }
+    }
+
+    /// Колёса машины — на свои места крепления у корпуса, без скорости (корпус переставлен).
+    fn put_wheels(&mut self, handle: RigidBodyHandle) {
+        let place = *self.bodies[handle].position();
+        let wheels: Vec<(RigidBodyHandle, Mat4)> = self.car_wheels.get(&handle).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| (w.body, w.mount)).collect());
+        for (wb, mount) in wheels {
+            let (_, r, t) = mount.to_scale_rotation_translation();
+            let b = &mut self.bodies[wb];
+            b.set_position(place * iso(t, r), true);
+            b.set_linvel(Vector3::zeros(), true);
+            b.set_angvel(Vector3::zeros(), true);
+            self.forget_pose(wb);
+        }
     }
 
     /// Скорость машины по её курсу (`Vehicle::SetCustomLinearVelocity`): вращение — ноль.
     pub fn set_car_velocity(&mut self, body: RigidBodyHandle, speed: f32) {
-        let body = &mut self.bodies[body];
-        let forward = body.rotation() * Vector3::z();
-        body.set_linvel(forward * speed, true);
-        body.set_angvel(Vector3::zeros(), true);
+        let forward = self.bodies[body].rotation() * Vector3::z();
+        for b in std::iter::once(body).chain(self.wheel_bodies(body)) {
+            let b = &mut self.bodies[b];
+            b.set_linvel(forward * speed, true);
+            b.set_angvel(Vector3::zeros(), true);
+        }
     }
 
     /// Масса машины в единицах оригинала.
@@ -1413,8 +1555,21 @@ impl Physics {
         let along = forward.dot(&velocity);
         let present: Vec<usize> = (0..car.wheel_props.len()).filter(|&i| car.wheel_props[i].2).collect();
         let etalon = present.first().map_or(0.5, |&i| car.wheel_props[i].0);
-        // Средние обороты колёс и двигателя (`_CalcRpms`): колесо катится без проскальзывания.
-        let wheel_spin = along / etalon;
+        // Средние обороты колёс и двигателя (`_CalcRpms`): вращение каждого колеса в осях машины — длина его части в
+        // плоскости XZ со знаком X (оси колеса), среднее по колёсам.
+        let wheel_spin = {
+            let inv = rotation.inverse();
+            let spins: Vec<f32> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| {
+                ws.iter()
+                    .flatten()
+                    .map(|w| {
+                        let a = inv * self.bodies[w.body].angvel();
+                        a.x.hypot(a.z) * if a.x < 0.0 { -1.0 } else { 1.0 }
+                    })
+                    .collect()
+            });
+            if spins.is_empty() { 0.0 } else { spins.iter().sum::<f32>() / spins.len() as f32 }
+        };
         car.rpm = GEAR_RATIOS[car.gear] * e.diff_ratio * 108.0 * wheel_spin / std::f32::consts::TAU;
         if car.recent_rpm.len() >= 10 {
             car.recent_rpm.pop_front();
@@ -1492,7 +1647,6 @@ impl Physics {
             0.0
         };
         let driven = present.len().max(1) as f32;
-        let share = mass / driven;
 
         // `_KeepSteer`: колёса доворачиваются со скоростью руля, к середине — быстрее.
         let target = match car.towed_by.filter(|_| towed) {
@@ -1511,51 +1665,51 @@ impl Physics {
         let step = (target - car.steer).signum() * speed * STEP;
         car.steer = if (car.steer + step - target).signum() != (car.steer - target).signum() { target } else { car.steer + step };
 
-        for (i, (wheel, (_, steering))) in car.controller.wheels_mut().iter_mut().zip(&car.wheels).enumerate() {
-            let (radius, _, attached) = car.wheel_props[i];
-            wheel.steering = car.steer * steering;
-            wheel.brake = 0.0;
-            if !attached {
-                wheel.engine_force = 0.0;
-                continue;
-            }
-            // Мотор колеса: сила на ободе, не больше момента передачи, к целевой скорости обода.
-            let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
-            let max_force = gear_ratio * torque * 1.8 / (driven * etalon) / radius * MASS_SCALE;
-            let target_speed = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0) * radius;
-            // Вдоль протектора шина держит с коэффициентом грунта (`mu`), поперёк — в полтора раза
-            // сильнее: продольную силу ограничиваем сами, а поперечную — rapier.
-            let grip = wheel.wheel_suspension_force * wheel.friction_slip / 1.5;
-            let limit = if wheel.raycast_info().is_in_contact { max_force.min(grip) } else { max_force };
-            wheel.engine_force = (share * (target_speed - along) / STEP).clamp(-limit, limit);
-        }
-        car.controller.update_vehicle(
-            STEP,
-            &mut self.bodies,
-            &self.colliders,
-            &self.query,
-            // Колёса опираются только на неподвижное; на чужую машину (и на тело босса) они бы въезжали, как на трамплин.
-            QueryFilter::only_fixed().exclude_rigid_body(car.body),
-        );
-
-        // Сцепление и сопротивление качению — по тому, на чём стоит колесо.
-        let mut drag = 0.0;
+        // Колёса: руль поворачивает рамку шарнира вокруг «вверх» корпуса; мотор (`_KeepGearBox`: у оригинала все колёса
+        // ведущие) гонит колесо к оборотам двигателя с моментом передачи; тормоз — тот же мотор к нулю. Сопротивление
+        // качению по грунту (`CollideWheelAndLandscape`) — против хода колеса, по массе колеса на радиус; касания
+        // колёс — для прижима и доворота (`m_numWheelsTouchingGround`).
         car.on_ground = 0;
-        for (i, wheel) in car.controller.wheels_mut().iter_mut().enumerate() {
-            let (radius, wheel_mass, attached) = car.wheel_props[i];
-            let info = wheel.raycast_info();
-            if !attached || !info.is_in_contact {
-                continue;
+        let mut drags = Vec::new();
+        let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, ImpulseJointHandle, Mat4)> = self
+            .car_wheels
+            .get(&car.body)
+            .map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.body, w.collider, w.joint, w.mount))).collect());
+        for (i, wb, collider, joint, mount) in wheel_list {
+            let (radius, wheel_mass, _) = car.wheel_props[i];
+            let steering = car.wheels[i].1;
+            let mount_pos = mount.w_axis.truncate();
+            let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
+            let max_torque = gear_ratio * torque * 1.8 / (driven * etalon) * MASS_SCALE;
+            let spin = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
+            if let Some(j) = self.impulse_joints.get_mut(joint) {
+                j.data.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
+                j.data.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
+                j.data.set_motor_max_force(JointAxis::AngX, max_torque);
             }
-            car.on_ground += 1;
-            let (friction, resistance) = self.ground(info.ground_object, info.contact_point_ws);
-            wheel.friction_slip = friction * 1.5;
-            drag += resistance * wheel_mass / radius;
+            // Ось колеса в мире (`Wheel::GetDirection`): ось X корпуса, повёрнутая рулём.
+            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), car.steer * steering) * Vector3::x()));
+            let mut touching = false;
+            for pair in self.narrow.contact_pairs_with(collider).filter(|p| p.has_any_active_contact) {
+                touching = true;
+                let other = if pair.collider1 == collider { pair.collider2 } else { pair.collider1 };
+                if Some(other) == self.terrain {
+                    if let Some(m) = pair.manifolds.iter().find(|m| !m.data.solver_contacts.is_empty()) {
+                        let (_, resistance) = self.ground(Some(other), m.data.solver_contacts[0].point);
+                        drags.push((wb, resistance * wheel_mass / radius));
+                    }
+                }
+            }
+            if touching {
+                car.on_ground += 1;
+            }
+        }
+        for (wb, k) in drags {
+            let b = &mut self.bodies[wb];
+            let v = *b.linvel();
+            b.apply_impulse(-v * (k * STEP * MASS_SCALE), true);
         }
         let body = &mut self.bodies[car.body];
-        if drag > 0.0 {
-            body.apply_impulse(-velocity * (drag * STEP * MASS_SCALE), true);
-        }
         // `_ApplyStabilizingForces`: на скорости машину прижимает к земле, а руль доворачивает
         // корпус (назад — в другую сторону), тем сильнее, чем быстрее машина и чем сильнее газ.
         if car.on_ground > 0 && !car.dead {
@@ -1588,7 +1742,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &FlyerFilter { belongs: &self.belongs, flyers: &self.flyers },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell },
             &(),
         );
         // Дерево запросов (лучи, поиск земли колёсами) rapier обновляет по шагам частично, и от
@@ -1608,7 +1762,10 @@ impl Physics {
         // объект встретит её подвижным телом на следующем шаге, а сквозь уничтожимый она проезжает (касания нет).
         let com = *self.bodies[car.body].center_of_mass();
         let mut hit = Vec::new();
-        for (pair, own) in car.colliders.iter().flat_map(|c| self.narrow.contact_pairs_with(c.0).map(move |p| (p, c.0))) {
+        // Корпус и колёса (`obj1` — часть машины или колесо).
+        let wheels: Vec<ColliderHandle> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| w.collider).collect());
+        let own_colliders: Vec<ColliderHandle> = car.colliders.iter().map(|c| c.0).chain(wheels).collect();
+        for (pair, own) in own_colliders.iter().flat_map(|&c| self.narrow.contact_pairs_with(c).map(move |p| (p, c))) {
             if !pair.has_any_active_contact {
                 continue;
             }
@@ -1796,41 +1953,40 @@ impl Physics {
         (body.rotation() * Vector3::z()).dot(body.linvel())
     }
 
-    /// Положения колёс в мире: ход подвески, поворот руля и вращение поверх точки крепления.
+    /// Положения колёс в мире — тел колёс (снятое — на точке крепления).
     pub fn wheel_transforms(&self, car: &Car) -> Vec<Mat4> {
         let chassis = self.car_transform(car);
-        car.controller
-            .wheels()
+        let ws = self.car_wheels.get(&car.body);
+        car.wheels
             .iter()
-            .zip(&car.wheels)
-            .map(|(wheel, (mount, _))| {
-                let at = mount.w_axis.truncate();
-                let drop = wheel.raycast_info().suspension_length - SUSPENSION_REST - RAY_HEADROOM;
-                let mount_rot = Mat4::from_quat(Quat::from_mat4(mount));
-                chassis
-                    * Mat4::from_translation(Vec3::new(at.x, at.y - drop, at.z))
-                    * Mat4::from_rotation_y(wheel.steering)
-                    * Mat4::from_rotation_x(wheel.rotation)
-                    * mount_rot
+            .enumerate()
+            .map(|(i, (mount, _))| match ws.and_then(|ws| ws.get(i)).and_then(Option::as_ref) {
+                Some(w) => self.body_transform(w.body),
+                None => chassis * *mount,
             })
             .collect()
     }
 
-    /// Ход колёс вверх от точки крепления в осях машины (как `wheel_transforms`: опускание со знаком минус).
+    /// Ход колёс вверх от точки крепления в осях машины.
     pub fn wheel_rise(&self, car: &Car) -> Vec<f32> {
-        car.controller.wheels().iter().map(|w| -(w.raycast_info().suspension_length - SUSPENSION_REST - RAY_HEADROOM)).collect()
+        let inv = self.car_transform(car).inverse();
+        self.wheel_transforms(car).iter().zip(&car.wheels).map(|(w, (mount, _))| inv.transform_point3(w.w_axis.truncate()).y - mount.w_axis.y).collect()
     }
 
     pub fn wheels_on_ground(&self, car: &Car) -> usize {
-        car.controller.wheels().iter().filter(|w| w.raycast_info().is_in_contact).count()
+        car.on_ground
     }
 
-    /// Для отладки: касание, длина подвески и сила пружины каждого колеса.
+    /// Для отладки: касание и ход каждого колеса.
     pub fn wheel_debug(&self, car: &Car) -> String {
-        car.controller
-            .wheels()
+        let ws = self.car_wheels.get(&car.body);
+        self.wheel_rise(car)
             .iter()
-            .map(|w| format!("{}{:.2}/{:.0}", if w.raycast_info().is_in_contact { "+" } else { "-" }, w.raycast_info().suspension_length, w.wheel_suspension_force))
+            .enumerate()
+            .map(|(i, rise)| {
+                let touch = ws.and_then(|ws| ws.get(i)).and_then(Option::as_ref).is_some_and(|w| self.narrow.contact_pairs_with(w.collider).any(|p| p.has_any_active_contact));
+                format!("{}{rise:.2}", if touch { "+" } else { "-" })
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }

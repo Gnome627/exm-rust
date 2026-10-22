@@ -8569,6 +8569,12 @@ impl Drive {
         for (k, _) in carried.into_values().flatten() {
             renderer.detach_effect(usize::MAX, k);
         }
+        // Прицеп прежней машины цепляется к новой (`LP_TRAIL01` кузова, иначе шасси).
+        let old_body = self.player.car.body();
+        let on_tractor = spec.hitch_basket.or(spec.hitch_chassis).unwrap_or(Vec3::new(0.0, 1.0, -spec.size().z * 0.5));
+        for other in self.others.iter_mut() {
+            self.physics.retow(old_body, &unit.car, &mut other.car, on_tractor);
+        }
         self.player = unit;
         if v != old {
             // Новая машина игрока — первая в бою; прежняя стоит на прилавке мастерской.

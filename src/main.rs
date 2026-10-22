@@ -15,7 +15,6 @@ mod levelinfo;
 mod level;
 mod broad;
 mod physics;
-mod wheels;
 mod pilot;
 mod render;
 mod repository;

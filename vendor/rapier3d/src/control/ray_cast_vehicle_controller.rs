@@ -1,24 +1,10 @@
-//! Колёса машины: контроллер `DynamicRayCastVehicleController` из rapier 0.22 (порт
-//! `btRaycastVehicle` из Bullet; Apache-2.0, © Dimforge), переделанный под колесо оригинала.
-//!
-//! В оригинале колесо — шар ODE на шарнире `Hinge2` с пружиной `SuspensionCFM/ERP` без упоров
-//! хода (`wheel.cpp`). Поэтому здесь землю ищет не луч из центра колеса, а шар его радиуса —
-//! колесо не въезжает в кочку перед собой, — и ход подвески не ограничен: сжатие останавливает
-//! только упор корпуса в землю. Сила пружины тоже без потолка. Остальное (боковое сцепление,
-//! точки приложения сил) — как в rapier.
+//! A vehicle controller based on ray-casting, ported and modified from Bullet’s `btRaycastVehicle`.
 
-use rapier3d::math::{Isometry, Point, Real, Rotation, Vector};
-use rapier3d::parry::query::ShapeCastOptions;
-use rapier3d::parry::shape::Ball;
-use rapier3d::prelude::{ColliderHandle, ColliderSet, QueryFilter, QueryPipeline, Ray, RigidBody, RigidBodyHandle, RigidBodySet};
-
-fn inv(x: Real) -> Real {
-    if x != 0.0 { 1.0 / x } else { 0.0 }
-}
-
-/// Шар колеса, задевший землю круче этого (косинус угла нормали с осью подвески), — это стена
-/// или бок камня: землю под колесом тогда ищет луч, иначе пружина толкала бы машину вбок.
-const STEEP_CONTACT: Real = 0.5;
+use crate::dynamics::{RigidBody, RigidBodyHandle, RigidBodySet};
+use crate::geometry::{ColliderHandle, ColliderSet, Ray};
+use crate::math::{Point, Real, Rotation, Vector};
+use crate::pipeline::{QueryFilter, QueryPipeline};
+use crate::utils::{SimdCross, SimdDot};
 
 /// A character controller to simulate vehicles using ray-casting for the wheels.
 pub struct DynamicRayCastVehicleController {
@@ -304,6 +290,16 @@ impl DynamicRayCastVehicleController {
         &mut self.wheels[wheel_id]
     }
 
+    #[cfg(feature = "dim2")]
+    fn update_wheel_transform(&mut self, chassis: &RigidBody, wheel_index: usize) {
+        self.update_wheel_transforms_ws(chassis, wheel_index);
+        let wheel = &mut self.wheels[wheel_index];
+        wheel.center = (wheel.raycast_info.hard_point_ws
+            + wheel.wheel_direction_ws * wheel.raycast_info.suspension_length)
+            .coords;
+    }
+
+    #[cfg(feature = "dim3")]
     fn update_wheel_transform(&mut self, chassis: &RigidBody, wheel_index: usize) {
         self.update_wheel_transforms_ws(chassis, wheel_index);
         let wheel = &mut self.wheels[wheel_index];
@@ -335,38 +331,48 @@ impl DynamicRayCastVehicleController {
         wheel_id: usize,
     ) {
         let wheel = &mut self.wheels[wheel_id];
-        let travel = wheel.suspension_rest_length;
+        let raylen = wheel.suspension_rest_length + wheel.radius;
+        let rayvector = wheel.wheel_direction_ws * raylen;
         let source = wheel.raycast_info.hard_point_ws;
-        let down = wheel.wheel_direction_ws;
-        wheel.raycast_info.contact_point_ws = source + down * (travel + wheel.radius);
+        wheel.raycast_info.contact_point_ws = source + rayvector;
+        let ray = Ray::new(source, rayvector);
+        let hit = queries.cast_ray_and_get_normal(bodies, colliders, &ray, 1.0, true, filter);
+
         wheel.raycast_info.ground_object = None;
 
-        // Шар колеса от точки крепления вдоль подвески.
-        let ball = Ball::new(wheel.radius);
-        let at = Isometry::translation(source.x, source.y, source.z);
-        let options = ShapeCastOptions { max_time_of_impact: 1.0, target_distance: 0.0, stop_at_penetration: true, compute_impact_geometry_on_penetration: false };
-        // Точка и нормаль касания — у задетого тела, в координатах мира (`normal1`, `witness1`);
-        // шар, начавший внутри, просто сжат до упора.
-        let mut found = queries.cast_shape(bodies, colliders, &at, &(down * travel), &ball, options, filter).and_then(|(collider_hit, hit)| {
-            let center = source + down * (travel * hit.time_of_impact);
-            let (normal, contact) = if hit.time_of_impact <= 0.0 { (-down, center + down * wheel.radius) } else { (*hit.normal1, hit.witness1) };
-            (normal.dot(&-down) >= STEEP_CONTACT).then_some((collider_hit, travel * hit.time_of_impact, normal, contact))
-        });
-        // Шар упёрся в стену: землю под колесом ищет луч из центра.
-        if found.is_none() {
-            let ray = Ray::new(source, down * (travel + wheel.radius));
-            found = queries.cast_ray_and_get_normal(bodies, colliders, &ray, 1.0, true, filter).map(|(collider_hit, hit)| {
-                let normal = if hit.time_of_impact == 0.0 || hit.normal == Vector::zeros() { -down } else { hit.normal };
-                (collider_hit, (hit.time_of_impact * (travel + wheel.radius) - wheel.radius).max(0.0), normal, ray.point_at(hit.time_of_impact))
-            });
-        }
+        if let Some((collider_hit, mut hit)) = hit {
+            if hit.time_of_impact == 0.0 {
+                let collider = &colliders[collider_hit];
+                let up_ray = Ray::new(source + rayvector, -rayvector);
+                if let Some(hit2) =
+                    collider
+                        .shape
+                        .cast_ray_and_get_normal(collider.position(), &up_ray, 1.0, false)
+                {
+                    hit.normal = -hit2.normal;
+                }
 
-        if let Some((collider_hit, length, normal, contact)) = found {
-            wheel.raycast_info.contact_normal_ws = normal;
+                if hit.normal == Vector::zeros() {
+                    // If the hit is still not defined, set the normal.
+                    hit.normal = -wheel.wheel_direction_ws;
+                }
+            }
+
+            wheel.raycast_info.contact_normal_ws = hit.normal;
             wheel.raycast_info.is_in_contact = true;
             wheel.raycast_info.ground_object = Some(collider_hit);
-            wheel.raycast_info.suspension_length = length;
-            wheel.raycast_info.contact_point_ws = contact;
+
+            let hit_distance = hit.time_of_impact * raylen;
+            wheel.raycast_info.suspension_length = hit_distance - wheel.radius;
+
+            // clamp on max suspension travel
+            let min_suspension_length = wheel.suspension_rest_length - wheel.max_suspension_travel;
+            let max_suspension_length = wheel.suspension_rest_length + wheel.max_suspension_travel;
+            wheel.raycast_info.suspension_length = wheel
+                .raycast_info
+                .suspension_length
+                .clamp(min_suspension_length, max_suspension_length);
+            wheel.raycast_info.contact_point_ws = ray.point_at(hit.time_of_impact);
 
             let denominator = wheel
                 .raycast_info
@@ -432,7 +438,7 @@ impl DynamicRayCastVehicleController {
         self.update_suspension(chassis_mass);
 
         let chassis = bodies
-            .get_mut(self.chassis)
+            .get_mut_internal_with_modification_tracking(self.chassis)
             .unwrap();
 
         for wheel in &mut self.wheels {
@@ -454,7 +460,7 @@ impl DynamicRayCastVehicleController {
         self.update_friction(bodies, colliders, dt);
 
         let chassis = bodies
-            .get_mut(self.chassis)
+            .get_mut_internal_with_modification_tracking(self.chassis)
             .unwrap();
 
         for wheel in &mut self.wheels {
@@ -649,7 +655,7 @@ impl DynamicRayCastVehicleController {
                     if impulse_squared > max_imp_squared {
                         sliding = true;
 
-                        let factor = max_imp * inv(impulse_squared.sqrt());
+                        let factor = max_imp * crate::utils::inv(impulse_squared.sqrt());
                         wheel.skid_info *= factor;
                     }
                 }
@@ -668,7 +674,7 @@ impl DynamicRayCastVehicleController {
         // apply the impulses
         {
             let chassis = bodies
-                .get_mut(self.chassis)
+                .get_mut_internal_with_modification_tracking(self.chassis)
                 .unwrap();
 
             for wheel_id in 0..num_wheels {
@@ -725,12 +731,12 @@ impl<'a> WheelContactPoint<'a> {
     ) -> Self {
         fn impulse_denominator(body: &RigidBody, pos: &Point<Real>, n: &Vector<Real>) -> Real {
             let dpt = pos - body.center_of_mass();
-            let gcross = dpt.cross(n);
-            let v = (body.mass_properties().effective_world_inv_inertia_sqrt
-                * (body.mass_properties().effective_world_inv_inertia_sqrt * gcross))
-                .cross(&dpt);
+            let gcross = dpt.gcross(*n);
+            let v = (body.mprops.effective_world_inv_inertia_sqrt
+                * (body.mprops.effective_world_inv_inertia_sqrt * gcross))
+                .gcross(dpt);
             // TODO: take the effective inv mass into account instead of the inv_mass?
-            body.mass_properties().local_mprops.inv_mass + n.dot(&v)
+            body.mprops.local_mprops.inv_mass + n.dot(&v)
         }
         let denom0 =
             impulse_denominator(body0, &friction_position_world, &friction_direction_world);
@@ -783,17 +789,17 @@ fn resolve_single_bilateral(
 
     let dpt1 = pt1 - body1.center_of_mass();
     let dpt2 = pt2 - body2.center_of_mass();
-    let aj = dpt1.cross(normal);
-    let bj = dpt2.cross(&-*normal);
-    let iaj = body1.mass_properties().effective_world_inv_inertia_sqrt * aj;
-    let ibj = body2.mass_properties().effective_world_inv_inertia_sqrt * bj;
+    let aj = dpt1.gcross(*normal);
+    let bj = dpt2.gcross(-*normal);
+    let iaj = body1.mprops.effective_world_inv_inertia_sqrt * aj;
+    let ibj = body2.mprops.effective_world_inv_inertia_sqrt * bj;
 
     // TODO: take the effective_inv_mass into account?
-    let im1 = body1.mass_properties().local_mprops.inv_mass;
-    let im2 = body2.mass_properties().local_mprops.inv_mass;
+    let im1 = body1.mprops.local_mprops.inv_mass;
+    let im2 = body2.mprops.local_mprops.inv_mass;
 
-    let jac_diag_ab = im1 + im2 + iaj.dot(&iaj) + ibj.dot(&ibj);
-    let jac_diag_ab_inv = inv(jac_diag_ab);
+    let jac_diag_ab = im1 + im2 + iaj.gdot(iaj) + ibj.gdot(ibj);
+    let jac_diag_ab_inv = crate::utils::inv(jac_diag_ab);
     let rel_vel = normal.dot(&dvel);
 
     //todo: move this into proper structure
@@ -805,13 +811,13 @@ fn resolve_single_unilateral(body1: &RigidBody, pt1: &Point<Real>, normal: &Vect
     let vel1 = body1.velocity_at_point(pt1);
     let dvel = vel1;
     let dpt1 = pt1 - body1.center_of_mass();
-    let aj = dpt1.cross(normal);
-    let iaj = body1.mass_properties().effective_world_inv_inertia_sqrt * aj;
+    let aj = dpt1.gcross(*normal);
+    let iaj = body1.mprops.effective_world_inv_inertia_sqrt * aj;
 
     // TODO: take the effective_inv_mass into account?
-    let im1 = body1.mass_properties().local_mprops.inv_mass;
-    let jac_diag_ab = im1 + iaj.dot(&iaj);
-    let jac_diag_ab_inv = inv(jac_diag_ab);
+    let im1 = body1.mprops.local_mprops.inv_mass;
+    let jac_diag_ab = im1 + iaj.gdot(iaj);
+    let jac_diag_ab_inv = crate::utils::inv(jac_diag_ab);
     let rel_vel = normal.dot(&dvel);
 
     //todo: move this into proper structure
