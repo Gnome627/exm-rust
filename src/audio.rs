@@ -410,6 +410,17 @@ impl Audio {
                 self.nodes.insert(key, FxNode { effect: id.clone(), srcs: vec![src], at: *at, freq: 1.0, freeing: !looped, ttl: None });
             } else if !near && playing && *looped {
                 self.stop_node(key, true);
+            } else if near && *looped {
+                // `Sound3DServer::RenderItem`: петля, чей канал умолк (отнят, оборван), играет заново — иначе ветер
+                // пропадал до загрузки сейва.
+                if let Some(n) = self.nodes.get_mut(&key) {
+                    let at = n.at;
+                    for src in &mut n.srcs {
+                        if !src.ch.is_some_and(|c| self.sound.is_playing(c)) {
+                            Self::play_src(&mut self.sound, src, at, 1.0);
+                        }
+                    }
+                }
             }
         }
     }
