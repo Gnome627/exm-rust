@@ -7833,8 +7833,11 @@ impl Drive {
     #[allow(clippy::too_many_arguments)]
     fn spawn_composite(&mut self, game: &Game, renderer: &mut Renderer, model: &str, handle: Option<usize>, world: Mat4, mass: f32, id: Option<i32>) -> Option<usize> {
         let gam = game.model_file(model).and_then(|f| crate::formats::gam::Model::load(&f).ok());
+        // Узел хозяина — с его позой костей; новый узел (`CreateEffectNode`) до первого хода стоит в позе покоя модели
+        // (`m_curMatrix` костей): ключи анимации обломков (у забора — все кости в начале модели) ещё не приложены.
+        let fresh = handle.is_none();
         let handle = handle.or_else(|| renderer.add_dynamic(game, model));
-        let pose = handle.and_then(|h| renderer.dynamic_pose(h));
+        let pose = handle.and_then(|h| renderer.dynamic_pose(h)).map(|p| if fresh { gam.as_ref().map_or(p.clone(), |g| (0..p.len()).map(|i| g.bone_matrix(i)).collect()) } else { p });
         let (Some(gam), Some(handle), Some(pose)) = (gam.filter(|g| !g.hier_geoms.is_empty()), handle, pose) else {
             if let Some(h) = handle {
                 renderer.release_dynamic(h);
