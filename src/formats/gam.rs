@@ -104,16 +104,14 @@ pub struct Material {
 }
 
 impl Material {
+    /// Текстура вида `kind`. Видов в материале может быть по нескольку (у `agro_tech3` — две диффузные): оригинал
+    /// (`AnimatedModel::ApplyMaterial`) ставит их в слот по порядку, и в слоте остаётся последняя.
     pub fn texture(&self, kind: u32) -> Option<&str> {
-        self.textures.iter().find(|t| t.kind == kind).map(|t| t.file.as_str())
+        self.textures.iter().rev().find(|t| t.kind == kind).map(|t| t.file.as_str())
     }
 
     pub fn diffuse_texture(&self) -> Option<&str> {
-        self.textures
-            .iter()
-            .find(|t| t.kind == TEX_DIFFUSE)
-            .or(self.textures.first())
-            .map(|t| t.file.as_str())
+        self.texture(TEX_DIFFUSE).or(self.textures.first().map(|t| t.file.as_str()))
     }
 }
 
@@ -483,3 +481,4 @@ fn read_material(r: &mut Reader) -> Result<Material> {
     }
     Ok(Material { diffuse, ambient, specular, emissive, specular_power, shader, textures })
 }
+
