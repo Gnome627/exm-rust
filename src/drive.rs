@@ -1778,7 +1778,10 @@ pub struct Drive {
     /// Нажаты ли импульсы групп оружия (`IM_CAR_FIRE_0`…`4` или `IM_CAR_FIRE_ALL`).
     pub fire_groups: [bool; crate::weapongroups::GROUPS],
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
-    tracers: Vec<(Vec3, Vec3, f32)>,
+    /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
+    /// (`BulletLauncher`: `barrelNode->AddChild(tracerNode)`) и едет с машиной; у машины концы — в осях её корпуса,
+    /// у турели — в мире.
+    tracers: Vec<(Vec3, Vec3, f32, Option<physics::RigidBodyHandle>)>,
     seed: u32,
     pub shots: u32,
     pub hits: u32,
@@ -3503,6 +3506,17 @@ impl Drive {
     /// орудие стреляет, только если точка в его дальности, линию огня ничто не закрывает (кроме
     /// самой цели) и ствол смотрит на неё (`WeaponFirer::FireFromWeaponsIfPossible`).
     #[allow(clippy::too_many_arguments)]
+    /// Трассер от `from` до `to` (мир): у машины — в осях её корпуса `owner`, чтобы ехал с ней.
+    fn push_tracer(&mut self, who: Who, owner: Mat4, from: Vec3, to: Vec3, life: f32) {
+        match self.unit(who).map(|u| u.car.body()) {
+            Some(body) => {
+                let inverse = owner.inverse();
+                self.tracers.push((inverse.transform_point3(from), inverse.transform_point3(to), life, Some(body)));
+            }
+            None => self.tracers.push((from, to, life, None)),
+        }
+    }
+
     fn work_guns(&mut self, game: &Game, level: &Level, who: Who, owner: Mat4, aim: Option<Vec3>, firing: bool, gate: Option<(Vec3, Option<Who>)>) {
         let count = match who {
             Who::Turret(_) => 1,
@@ -3630,7 +3644,7 @@ impl Drive {
                         let way = deviate(dir, spec.grouping_angle, &mut self.seed);
                         let hit = self.ray(who, from, way, spec.firing_range);
                         if traced {
-                            self.tracers.push((from, from + way * hit.map_or(spec.firing_range, |h| h.0), TRACER_LIFE));
+                            self.push_tracer(who, owner, from, from + way * hit.map_or(spec.firing_range, |h| h.0), TRACER_LIFE);
                         }
                         if let Some((distance, what)) = hit {
                             self.shell_hit(game, level, shot, from + way * distance, way, what);
@@ -3654,7 +3668,7 @@ impl Drive {
                         if (at - owner.w_axis.truncate()).dot(side) * muzzle_side <= 0.0 {
                             continue;
                         }
-                        self.tracers.push((from, at, TRACER_LIFE * 4.0));
+                        self.push_tracer(who, owner, from, at, TRACER_LIFE * 4.0);
                         match enemy {
                             Who::Turret(t) => self.hurt_turret(level, t, spec.shell.damage, Some(who), false),
                             _ => {
@@ -5868,7 +5882,14 @@ impl Drive {
             }
         }
         self.chests.retain(|c| !c.gone);
-        renderer.set_tracers(self.tracers.iter().map(|t| (t.0, t.1)));
+        let physics = &self.physics;
+        renderer.set_tracers(self.tracers.iter().map(|&(a, b, _, body)| match body.filter(|&b| physics.has_body(b)) {
+            Some(body) => {
+                let m = physics.body_transform(body);
+                (m.transform_point3(a), m.transform_point3(b))
+            }
+            None => (a, b),
+        }));
         // Ворота городов: модель на месте, анимация — по состоянию, когда оно сменилось (`_SynchronizeGatesState`).
         for t in 0..self.towns.len() {
             let town_at = Mat4::from_rotation_translation(self.towns[t].rot, self.towns[t].pos);

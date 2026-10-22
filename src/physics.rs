@@ -1290,6 +1290,11 @@ impl Physics {
         }
     }
 
+    /// Тело ещё в мире (машину могли пересобрать или убрать).
+    pub fn has_body(&self, body: RigidBodyHandle) -> bool {
+        self.bodies.contains(body)
+    }
+
     pub fn body_transform(&self, body: RigidBodyHandle) -> Mat4 {
         let iso = self.pose(body);
         let (t, q) = (iso.translation.vector, iso.rotation.coords);
