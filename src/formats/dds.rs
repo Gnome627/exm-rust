@@ -18,7 +18,9 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub format: Format,
-    /// Уровни от крупного к мелкому.
+    /// Граней: 1, у кубической карты (`DDSCAPS2_CUBEMAP`) — 6.
+    pub faces: u32,
+    /// Уровни от крупного к мелкому; у кубической карты — грань за гранью (+X, −X, +Y, −Y, +Z, −Z), в каждой все уровни.
     pub mips: Vec<Vec<u8>>,
 }
 
@@ -47,6 +49,7 @@ pub fn parse_dds(b: &[u8]) -> Result<Texture> {
     let mip_count = u32_at(b, 28).max(1);
     let pf_flags = u32_at(b, 80);
     let fourcc = &b[84..88];
+    let faces = if u32_at(b, 112) & 0x200 != 0 { 6 } else { 1 };
     ensure!(width > 0 && height > 0 && width <= 8192 && height <= 8192, "размер {width}x{height}");
     let body = &b[128..];
 
@@ -58,22 +61,31 @@ pub fn parse_dds(b: &[u8]) -> Result<Texture> {
             _ => bail!("неизвестный fourCC {:?}", String::from_utf8_lossy(fourcc)),
         };
         let mut mips = Vec::new();
-        let (mut w, mut h, mut pos) = (width, height, 0usize);
-        for _ in 0..mip_count {
-            let size = (w.div_ceil(4) * h.div_ceil(4)) as usize * block;
-            if pos + size > body.len() {
-                break;
+        let mut pos = 0usize;
+        let mut levels = 0;
+        for face in 0..faces {
+            let (mut w, mut h) = (width, height);
+            let mut n = 0;
+            for _ in 0..mip_count {
+                let size = (w.div_ceil(4) * h.div_ceil(4)) as usize * block;
+                if pos + size > body.len() {
+                    break;
+                }
+                mips.push(body[pos..pos + size].to_vec());
+                pos += size;
+                n += 1;
+                if w == 1 && h == 1 {
+                    break;
+                }
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
             }
-            mips.push(body[pos..pos + size].to_vec());
-            pos += size;
-            if w == 1 && h == 1 {
-                break;
-            }
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
+            ensure!(face == 0 || n == levels, "грань {face} обрезана");
+            levels = n;
         }
         ensure!(!mips.is_empty(), "файл обрезан");
-        let tex = Texture { width, height, format, mips };
+        let tex = Texture { width, height, format, faces, mips };
+        ensure!(faces == 1 || (width % 4 == 0 && height % 4 == 0), "кубическая карта {width}x{height}");
         // Видеокарта принимает сжатую текстуру только с размерами, кратными четырём.
         if width % 4 != 0 || height % 4 != 0 {
             return Ok(Texture::from_rgba(width, height, tex.decode_rgba()));
@@ -117,7 +129,7 @@ fn channel(v: u32, mask: u32) -> u8 {
 impl Texture {
     /// Несжатая текстура с полной цепочкой мипов.
     pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
-        Self { width, height, format: Format::Rgba8, mips: build_mips(width, height, rgba) }
+        Self { width, height, format: Format::Rgba8, faces: 1, mips: build_mips(width, height, rgba) }
     }
 
     /// Верхний уровень в RGBA8.

@@ -75,8 +75,12 @@ struct MaterialUniform {
     diffuse: [f32; 4],
     /// x — альфа-тест, y — без освещения, z — цвет вершины, w — цвет от земли.
     flags: [f32; 4],
-    /// x — дальность прорисовки, 0 — без ограничения; y — краска с деталями (машины).
+    /// x — дальность прорисовки, 0 — без ограничения; y — краска с деталями (машины); z — лайтмап по второму UV.
     extra: [f32; 4],
+    /// Свет шейдеров CR (`template.fx`, `diffuse()`): x — откуда блик (0 нет, 1 альфа диффуза, 2 альфа карты нормалей,
+    /// 3 R² карты параметров), y — откуда отражение (0 нет, 1 альфа карты нормалей, 2 G² карты параметров), z — откуда
+    /// затенение `Ambient` (0 нет, 1 R цвета вершины^1,25, 2 R лайтмапа^1,25, 3 B карты параметров), w — нормаль из карты.
+    shade: [f32; 4],
 }
 
 #[repr(C)]
@@ -442,22 +446,25 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &dds::Texture
         dds::Format::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
     };
     let data: Vec<u8> = tex.mips.concat();
+    let faces = tex.faces.max(1);
     let texture = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
-            mip_level_count: tex.mips.len() as u32,
+            size: wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: faces },
+            mip_level_count: tex.mips.len() as u32 / faces,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         },
-        wgpu::util::TextureDataOrder::MipMajor,
+        // Кубическая карта лежит грань за гранью (в каждой все уровни) — `LayerMajor`.
+        if faces == 6 { wgpu::util::TextureDataOrder::LayerMajor } else { wgpu::util::TextureDataOrder::MipMajor },
         &data,
     );
-    texture.create_view(&Default::default())
+    let dimension = (faces == 6).then_some(wgpu::TextureViewDimension::Cube);
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension, ..Default::default() })
 }
 
 fn attachment(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::TextureView {
@@ -617,11 +624,12 @@ struct MaterialFactory<'a> {
 
 impl MaterialFactory<'_> {
     fn bind(&self, view: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> wgpu::BindGroup {
-        self.bind_layers(view, &self.textures.white, &self.textures.white, clamp, uniform)
+        self.bind_layers(view, &self.textures.white, &self.textures.white, &self.textures.flat, &self.textures.cube, clamp, uniform)
     }
 
     /// Привязка с картой деталей и картой параметров поверхности.
-    fn bind_layers(&self, view: &wgpu::TextureView, detail: &wgpu::TextureView, surface: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> wgpu::BindGroup {
+    #[allow(clippy::too_many_arguments)]
+    fn bind_layers(&self, view: &wgpu::TextureView, detail: &wgpu::TextureView, surface: &wgpu::TextureView, normal: &wgpu::TextureView, cube: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> wgpu::BindGroup {
         let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&uniform),
@@ -636,6 +644,8 @@ impl MaterialFactory<'_> {
                 wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(detail) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(surface) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(normal) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(cube) },
             ],
         })
     }
@@ -699,10 +709,39 @@ impl MaterialFactory<'_> {
                 let path = mat.texture(kind).map(|f| factory.game.texture_path(&model.dir, f));
                 factory.texture(path.as_deref(), stats).0
             };
-            let (detail, surface) = if skinned {
-                (layer(self, gam::TEX_DETAIL, stats), layer(self, gam::TEX_PARAMS, stats))
-            } else {
-                (self.textures.white.clone(), self.textures.white.clone())
+            // Свет шейдеров CR (`data/shaders/*.fx` → `template.fx`: `diffuse(…, Specular, Ambient, Reflection)`): откуда
+            // блик, отражение и затенение, есть ли карта нормалей.
+            let lit = matches!(shading, Shading::Lit);
+            let shade: [f32; 4] = match shader.as_str() {
+                _ if !lit => [0.0; 4],
+                "skinned" => [3.0, 2.0, 3.0, 1.0],
+                "bumpdiffuse_envalphagloss_spec" => [1.0, 1.0, 0.0, 1.0],
+                "bumpdiffuse_envalphagloss_nospec" => [0.0, 1.0, 0.0, 1.0],
+                "bump" | "bump_vc" => [2.0, 0.0, 0.0, 1.0],
+                "specular" => [1.0, 0.0, 0.0, 0.0],
+                "specular_vc" => [1.0, 0.0, 1.0, 0.0],
+                "specularao" => [1.0, 0.0, 2.0, 0.0],
+                "diffuse_vc" | "diffuse_detail_vc" => [0.0, 0.0, 1.0, 0.0],
+                "diffuseao" => [0.0, 0.0, 2.0, 0.0],
+                _ => [0.0; 4],
+            };
+            let detail = if skinned { layer(self, gam::TEX_DETAIL, stats) } else { self.textures.white.clone() };
+            // Карта параметров (Skinned) и лайтмап (`DiffuseAO`, `SpecularAO`) — вид 2; у лайтмапа свой набор UV.
+            let surface = if skinned || shade[2] == 2.0 { layer(self, gam::TEX_PARAMS, stats) } else { self.textures.white.clone() };
+            let lightmap_uv1 = shade[2] == 2.0 && mat.texture_uv(gam::TEX_PARAMS).is_some_and(|t| t.1 == 1);
+            let normal = match (shade[3] > 0.5, mat.texture(gam::TEX_BUMP)) {
+                (true, Some(f)) => {
+                    let p = self.game.texture_path(&model.dir, f);
+                    self.texture(Some(&p), stats).0
+                }
+                _ => self.textures.flat.clone(),
+            };
+            let cube = match (shade[1] > 0.0, mat.texture(gam::TEX_CUBE)) {
+                (true, Some(f)) => {
+                    let p = self.game.texture_path(&model.dir, f);
+                    self.textures.get_cube(self.device, self.queue, &p, stats)
+                }
+                _ => self.textures.cube.clone(),
             };
             let (cutout, flags, extra) = match shading {
                 Shading::Lit if skinned => (false, [0.0; 4], [0.0, 1.0, 0.0, 0.0]),
@@ -711,13 +750,12 @@ impl MaterialFactory<'_> {
                     // её под блеск (семейства bump/specular кладут туда gloss).
                     let cutout = has_alpha && !shader.contains("bump") && !shader.contains("spec");
                     let unlit = shader.contains("nolights");
-                    let vertex_color = shader.ends_with("_vc") || shader.contains("_vc_");
-                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, vertex_color as u8 as f32, 0.0], [0.0; 4])
+                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, 0.0, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
                 }
                 Shading::Ground { distance } => (true, [1.0, 0.0, 0.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
             MaterialGpu {
-                bind_group: self.bind_layers(&view, &detail, &surface, false, MaterialUniform { diffuse: mat.diffuse, flags, extra }),
+                bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade }),
                 two_sided: cutout,
             }
         }
@@ -947,13 +985,15 @@ impl Renderer {
                 uniform_entry(2),
                 texture_entry(3, wgpu::TextureViewDimension::D2, float),
                 texture_entry(4, wgpu::TextureViewDimension::D2, float),
+                texture_entry(5, wgpu::TextureViewDimension::D2, float),
+                texture_entry(6, wgpu::TextureViewDimension::Cube, float),
             ],
         });
         let model_buffers = [
             wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<gam::Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 8 => Float32x2],
             },
             wgpu::VertexBufferLayout {
                 array_stride: 64,
@@ -1018,7 +1058,10 @@ impl Renderer {
 
         let repeat_sampler = sampler(&device, wgpu::AddressMode::Repeat, 8);
         let clamp_sampler = sampler(&device, wgpu::AddressMode::ClampToEdge, 8);
-        let mut textures = TextureCache { map: HashMap::new(), white };
+        let flat = upload_texture(&device, &queue, &dds::Texture::from_rgba(1, 1, vec![128, 128, 255, 255]));
+        let black = dds::Texture { width: 1, height: 1, format: dds::Format::Rgba8, faces: 6, mips: vec![vec![0, 0, 0, 255]; 6] };
+        let cube = upload_texture(&device, &queue, &black);
+        let mut textures = TextureCache { map: HashMap::new(), white, flat, cube, cubes: HashMap::new() };
         // Логотипы группировок (`MeshMaterialManager::Init`): модель скинов-логотипов и группировка → логотип.
         let logos = gam::Model::load(&game.root.join("data/models/Logos/Logos.gam")).ok().map(std::sync::Arc::new);
         let belong_path = game.config_str("pathToBelongsToLogos").unwrap_or("data\\models\\BelongsToLogos.xml").replace('\\', "/");
@@ -1127,9 +1170,9 @@ impl Renderer {
         for batch in &level.roads {
             let (view, has_alpha) = factory.texture(batch.texture.as_deref(), &mut stats);
             let uniform = if batch.ground {
-                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0; 4] }
+                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0; 4], shade: [0.0; 4] }
             } else {
-                MaterialUniform { diffuse: [1.0; 4], flags: [has_alpha as u8 as f32, 0.0, 0.0, 0.0], extra: [0.0; 4] }
+                MaterialUniform { diffuse: [1.0; 4], flags: [has_alpha as u8 as f32, 0.0, 0.0, 0.0], extra: [0.0; 4], shade: [0.0; 4] }
             };
             stats.road_triangles += batch.indices.len() / 3;
             let gpu = BatchGpu {
@@ -2485,10 +2528,32 @@ impl Renderer {
 struct TextureCache {
     map: HashMap<PathBuf, (wgpu::TextureView, bool)>,
     white: wgpu::TextureView,
+    /// Ровная карта нормалей (0,5; 0,5; 1) и чёрная кубическая карта — материалам без своих.
+    flat: wgpu::TextureView,
+    cube: wgpu::TextureView,
+    cubes: HashMap<PathBuf, wgpu::TextureView>,
 }
 
 impl TextureCache {
     /// Текстура и признак «в ней есть осмысленная альфа».
+    /// Кубическая карта (`texCUBE`); файл не кубический или не читается — чёрная.
+    fn get_cube(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, stats: &mut Stats) -> wgpu::TextureView {
+        let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+        if let Some(found) = self.cubes.get(&key) {
+            return found.clone();
+        }
+        let view = match dds::load(path) {
+            Ok(tex) if tex.faces == 6 => upload_texture(device, queue, &tex),
+            Ok(_) => self.cube.clone(),
+            Err(_) => {
+                stats.missing_textures.push(path.display().to_string());
+                self.cube.clone()
+            }
+        };
+        self.cubes.insert(key, view.clone());
+        view
+    }
+
     fn get(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, stats: &mut Stats) -> (wgpu::TextureView, bool) {
         let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
         if let Some(found) = self.map.get(&key) {

@@ -19,6 +19,10 @@ pub const MESH_STATIC: i32 = 4;
 
 /// Тип текстуры в материале.
 pub const TEX_DIFFUSE: u32 = 0;
+/// Карта нормалей (`BUMP_MAP_0`): RGB — нормаль в осях касательных, A — блик или отражение (по шейдеру).
+pub const TEX_BUMP: u32 = 1;
+/// Кубическая карта отражений (`CUBE_MAP_0`, `lobbycube.dds`).
+pub const TEX_CUBE: u32 = 3;
 /// Параметры поверхности: R — блик, G — отражение, B — затенение, A — прозрачность.
 pub const TEX_PARAMS: u32 = 2;
 /// Детали поверх краски: RGB — рисунок, A — где краска видна.
@@ -31,6 +35,8 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub color: [u8; 4],
+    /// Второй набор UV (лайтмапы `DiffuseAO`, `SpecularAO`); у вершины без него — первый.
+    pub uv1: [f32; 2],
 }
 
 pub struct Mesh {
@@ -110,6 +116,11 @@ impl Material {
     /// (`AnimatedModel::ApplyMaterial`) ставит их в слот по порядку, и в слоте остаётся последняя.
     pub fn texture(&self, kind: u32) -> Option<&str> {
         self.textures.iter().rev().find(|t| t.kind == kind).map(|t| t.file.as_str())
+    }
+
+    /// Текстура вида `kind` и её набор UV.
+    pub fn texture_uv(&self, kind: u32) -> Option<(&str, u32)> {
+        self.textures.iter().rev().find(|t| t.kind == kind).map(|t| (t.file.as_str(), t.uv_set))
     }
 
     pub fn diffuse_texture(&self) -> Option<&str> {
@@ -427,6 +438,7 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
             pos: [f(v, 0), f(v, 4), f(v, 8)],
             normal: [f(v, 12), f(v, 16), f(v, 20)],
             uv: [f(v, uv_offset), f(v, uv_offset + 4)],
+            uv1: if vertex_size >= uv_offset + 16 { [f(v, uv_offset + 8), f(v, uv_offset + 12)] } else { [f(v, uv_offset), f(v, uv_offset + 4)] },
             // D3DCOLOR лежит как BGRA.
             color: if has_color { [v[26], v[25], v[24], v[27]] } else { [255; 4] },
         })
@@ -484,5 +496,6 @@ fn read_material(r: &mut Reader) -> Result<Material> {
     }
     Ok(Material { diffuse, ambient, specular, emissive, specular_power, shader, textures })
 }
+
 
 

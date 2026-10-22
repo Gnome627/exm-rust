@@ -6,20 +6,28 @@ struct Material {
     // w — цвет от земли (дороги, трава)
     flags: vec4<f32>,
     // x — дальность прорисовки (0 — без ограничения),
-    // y — краска с деталями (машины): цвет = детали поверх краски, свет * затенение
+    // y — краска с деталями (машины): цвет = детали поверх краски, свет * затенение,
+    // z — лайтмап по второму набору UV
     extra: vec4<f32>,
+    // Свет шейдеров CR (`template.fx`, `diffuse()`): x — откуда блик (1 альфа диффуза, 2 альфа карты нормалей,
+    // 3 R² карты параметров), y — откуда отражение (1 альфа карты нормалей, 2 G² карты параметров), z — откуда
+    // затенение (1 R цвета вершины^1,25, 2 R лайтмапа^1,25, 3 B карты параметров), w — нормаль из карты нормалей.
+    shade: vec4<f32>,
 };
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var albedo_sampler: sampler;
 @group(1) @binding(2) var<uniform> material: Material;
 @group(1) @binding(3) var detail: texture_2d<f32>;
 @group(1) @binding(4) var surface: texture_2d<f32>;
+@group(1) @binding(5) var normal_map: texture_2d<f32>;
+@group(1) @binding(6) var cube_map: texture_cube<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+    @location(8) uv1: vec2<f32>,
     @location(4) m0: vec4<f32>,
     @location(5) m1: vec4<f32>,
     @location(6) m2: vec4<f32>,
@@ -32,7 +40,28 @@ struct VsOut {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+    @location(4) uv1: vec2<f32>,
 };
+
+// Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
+// по производным места и UV на экране: у вершин модели их нет.
+fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let m = max(dot(t, t), dot(b, b));
+    if (m < 1e-20) {
+        return n;
+    }
+    let inv = inverseSqrt(m);
+    let v = c * 2.0 - vec3<f32>(1.0);
+    return normalize(t * inv * v.x + b * inv * v.y + n * v.z);
+}
 
 @vertex
 fn vs(in: VsIn) -> VsOut {
@@ -47,6 +76,7 @@ fn vs(in: VsIn) -> VsOut {
     out.world = world.xyz;
     out.normal = (m * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
+    out.uv1 = in.uv1;
     out.color = in.color;
     return out;
 }
@@ -55,13 +85,29 @@ fn vs(in: VsIn) -> VsOut {
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var tex = textureSample(albedo, albedo_sampler, in.uv);
     let mask = textureSample(detail, albedo_sampler, in.uv);
-    let params = textureSample(surface, albedo_sampler, in.uv);
+    var lm_uv = in.uv;
+    if (material.extra.z > 0.5) {
+        lm_uv = in.uv1;
+    }
+    let params = textureSample(surface, albedo_sampler, lm_uv);
+    let bump = textureSample(normal_map, albedo_sampler, in.uv);
     let ground = ground_light(in.world);
-    var occlusion = 1.0;
+    // Нормаль, отражение и выборка кубической карты — до отбрасывания пикселя: производные и выборки текстур идут в
+    // общем для всех пикселей порядке.
+    var vn = normalize(in.normal);
+    if (!front) {
+        vn = -vn;
+    }
+    let bumped = perturb(vn, in.world, in.uv, bump.rgb);
+    var n = vn;
+    if (material.shade.w > 0.5) {
+        n = bumped;
+    }
+    let to_view = normalize(g.camera.xyz - in.world);
+    let cube = textureSample(cube_map, albedo_sampler, reflect(-to_view, n));
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
         tex = vec4<f32>(mix(mask.rgb, tex.rgb, mask.a), 1.0);
-        occlusion = params.b;
     }
     // Порог альфа-теста оригинала: AlphaRef = 100 из 255.
     var threshold = 0.39;
@@ -73,24 +119,47 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.flags.x > 0.5 && tex.a < threshold) {
         discard;
     }
-    var n = normalize(in.normal);
-    if (!front) {
-        n = -n;
-    }
     // Точка выборки тени отодвинута по нормали, чтобы поверхность не затеняла саму себя.
-    let visibility = sun_visibility(in.world + n * 0.12);
+    let visibility = sun_visibility(in.world + vn * 0.12);
     var light = shade(visibility);
+    var lum = 0.0;
     if (material.flags.w > 0.5) {
         // Тень лежит на самом полотне. Земля под ним перед этим перерисована подложкой
         // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
         light = ground * shade(sun_visibility(in.world));
     } else if (material.flags.y < 0.5) {
-        light = clamp(g.ambient.rgb + g.diffuse.rgb * max(dot(n, g.sun.xyz), 0.0) * visibility, vec3<f32>(0.0), vec3<f32>(1.0));
+        lum = max(dot(n, g.sun.xyz), 0.0) * visibility;
+        light = clamp(g.ambient.rgb + g.diffuse.rgb * lum, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    var color = tex.rgb * light * occlusion;
-    if (material.flags.z > 0.5) {
-        color = color * in.color.rgb;
+    // `diffuse()` шаблона CR: цвет к отражению кубической карты, на свет, плюс блик, на затенение.
+    var reflection = 0.0;
+    if (material.shade.y > 1.5) {
+        reflection = params.g * params.g;
+    } else if (material.shade.y > 0.5) {
+        reflection = bump.a;
     }
+    var specular = 0.0;
+    if (material.shade.x > 2.5) {
+        specular = params.r * params.r;
+    } else if (material.shade.x > 1.5) {
+        specular = bump.a;
+    } else if (material.shade.x > 0.5) {
+        specular = tex.a;
+    }
+    var ambient = 1.0;
+    if (material.shade.z > 2.5) {
+        ambient = params.b;
+    } else if (material.shade.z > 1.5) {
+        ambient = pow(params.r, 1.25);
+    } else if (material.shade.z > 0.5) {
+        ambient = pow(in.color.r, 1.25);
+    }
+    var color = mix(tex.rgb, cube.rgb, reflection) * light;
+    if (material.shade.x > 0.5) {
+        let r_dot_v = max(dot(reflect(-g.sun.xyz, n), to_view), 0.0);
+        color = color + vec3<f32>(pow(r_dot_v * lum * specular, 4.0) * 4.0);
+    }
+    color = color * ambient;
     // Окно с моделью интерфейса: непрозрачная поверх прозрачного фона текстуры.
     if (g.weather.w > 0.5) {
         return vec4<f32>(color, 1.0);
