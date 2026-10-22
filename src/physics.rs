@@ -36,13 +36,16 @@ const MASS_SCALE: f32 = 10.0;
 const HULL_FLOOR: f32 = 0.25;
 
 /// Ломаемый объект: стоит неподвижно, пока в него не въедут достаточно сильно. Целый — это
-/// коллайдер на теле «мир»; сорванный получает своё подвижное тело.
+/// коллайдеры на теле «мир»; сорванный получает своё подвижное тело, и они переходят на него.
 struct BreakableBody {
     body: Option<RigidBodyHandle>,
-    collider: ColliderHandle,
-    /// Место расстановки (начало модели — на земле) и половины коробки.
+    /// Формы столкновений: геомы модели, а без них — коробка `Size` прототипа.
+    colliders: Vec<ColliderHandle>,
+    /// Место расстановки (начало модели — на земле) и половины коробки `Size` (по ней масса и инерция).
     place: Isometry3<f32>,
     half: Vector3<f32>,
+    /// Высота шарнира сорванного над землёй — половина толщины первой формы (`GetBounds`).
+    hinge: f32,
     /// Номер расстановки в уровне — по нему рендер двигает модель.
     placement: usize,
     critical_energy: f32,
@@ -180,6 +183,28 @@ pub struct Physics {
     /// Группировка тела каждой машины и тела боссов: части босса своих не задевают (`CollideBoss03PartAndVehiclePart`).
     belongs: HashMap<RigidBodyHandle, i32>,
     flyers: HashSet<RigidBodyHandle>,
+}
+
+/// Геомы модели (`GetCollisionInfoByServerHandle`) формами rapier в осях модели, с масштабом экземпляра.
+fn geom_shapes(model: &gam::Model, scale: Vec3) -> Vec<(SharedShape, Isometry3<f32>)> {
+    model
+        .geoms
+        .iter()
+        .map(|geom| {
+            let [x, y, z, w] = geom.rotation;
+            let r = Quat::from_xyzw(x, y, z, w);
+            let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
+            let local = iso(Vec3::from(geom.translation) * scale, r);
+            let s = Vec3::from(geom.sizes) * scale;
+            let shape = match geom.kind {
+                gam::GEOM_SPHERE => SharedShape::ball(s.x),
+                // `dCreateCCylinder` — капсула: радиус и длина без полусфер, ось повёрнута с Z на «вверх» модели.
+                gam::GEOM_CYLINDER => SharedShape::capsule_y(s.y * 0.5, s.x),
+                _ => SharedShape::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
+            };
+            (shape, local)
+        })
+        .collect()
 }
 
 /// Фильтр пар столкновений для боссов: тело босса и машина его группировки друг друга не задевают; прочее — как
@@ -487,19 +512,8 @@ impl Physics {
             insert(self, ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
             return 1;
         }
-        for geom in &model.geoms {
-            let [x, y, z, w] = geom.rotation;
-            let r = Quat::from_xyzw(x, y, z, w);
-            let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
-            let local = iso(Vec3::from(geom.translation) * scale, r);
-            let s = Vec3::from(geom.sizes) * scale;
-            let shape = match geom.kind {
-                gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
-                // Ось цилиндра в данных не подписана; берётся вертикальная — так стоят столбы.
-                gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
-                _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
-            };
-            insert(self, shape.position(place * local).friction(0.8));
+        for (shape, local) in geom_shapes(model, scale) {
+            insert(self, ColliderBuilder::new(shape).position(place * local).friction(0.8));
             count += 1;
         }
         count
@@ -541,19 +555,31 @@ impl Physics {
             let Some(model) = model else { continue };
             count += self.add_model_solid(model, p.pos, p.rot, p.scale, Some(index));
         }
-        // Ломаемые объекты: коробка из прототипа, стоящая на земле. Отдельная группа столкновений —
-        // чтобы камера не дёргалась от каждого дерева между ней и машиной.
+        // Ломаемые объекты: геомы модели (правка CR «Treecollisionfix», `BreakableObjectPrototypeInfo::RefreshFromXml`:
+        // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
+        // Сетку столкновений ломаемым не дают: `CollisionTrimeshAllowed` ни у одного прототипа нет. Отдельная группа
+        // столкновений — чтобы камера не дёргалась от каждого дерева между ней и машиной.
         for (index, p) in level.placements.iter().enumerate() {
             let Some(b) = p.breakable else { continue };
             let place = iso(p.pos, p.rot);
             let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
-            let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
-                .position(place * Translation3::new(0.0, half.y, 0.0))
-                .friction(0.7)
-                .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
-            let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
-            self.breakable_colliders.insert(handle, self.breakables.len());
-            self.breakables.push(BreakableBody { body: None, collider: handle, place, half, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
+            let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
+            let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
+            if shapes.is_empty() {
+                shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
+            }
+            // `GetBounds` — полные размеры первой формы (коробки); половина большей из X и Z — высота шарнира.
+            let hinge = shapes[0].0.as_cuboid().map_or(half.x.max(half.z), |c| c.half_extents.x.max(c.half_extents.z));
+            let colliders: Vec<ColliderHandle> = shapes
+                .into_iter()
+                .map(|(shape, local)| {
+                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).density(0.0).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+                    let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
+                    self.breakable_colliders.insert(handle, self.breakables.len());
+                    handle
+                })
+                .collect();
+            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
             // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
             if p.loose {
                 self.break_loose(self.breakables.len() - 1, false);
@@ -685,7 +711,9 @@ impl Physics {
                 self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
             }
             None => {
-                self.colliders.remove(b.collider, &mut self.islands, &mut self.bodies, true);
+                for &c in &b.colliders {
+                    self.colliders.remove(c, &mut self.islands, &mut self.bodies, true);
+                }
             }
         }
     }
@@ -1032,7 +1060,9 @@ impl Physics {
         let f = to_iso(frame);
         let local1 = self.bodies[parent].position().inverse() * f;
         let local2 = to_iso(child_place).inverse() * f;
-        let mut joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_X).local_frame1(local1).local_frame2(local2).contacts_enabled(false);
+        // Кости куклы друг друга не задевают; шарнир к миру касаний не гасит, как в ODE: на теле «мир» висят рельеф и
+        // обстановка, и без них сорванный столб проворачивался сквозь землю.
+        let mut joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_X).local_frame1(local1).local_frame2(local2).contacts_enabled(parent == self.world_body);
         if let Some((a, b)) = limits {
             joint = joint.limits(JointAxis::AngY, a).limits(JointAxis::AngZ, b);
         }
@@ -1047,7 +1077,7 @@ impl Physics {
         let joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES)
             .local_anchor1(self.bodies[parent].position().inverse_transform_point(&p))
             .local_anchor2(self.bodies[child].position().inverse_transform_point(&p))
-            .contacts_enabled(false);
+            .contacts_enabled(parent == self.world_body);
         self.impulse_joints.insert(parent, child, joint, true)
     }
 
@@ -1387,12 +1417,16 @@ impl Physics {
                         continue;
                     }
                     let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
+                    // Удар, сорвавший объект на этом шаге, уже разобран в `advance`; подвижным телом объект встретит
+                    // машину новым касанием на следующем шаге — поэтому и в `touching` его не записать.
+                    if self.breakable_colliders.get(&other).is_some_and(|&i| self.broken_now.iter().any(|&(p, _)| p == self.breakables[i].placement)) {
+                        continue;
+                    }
                     let key = if own.into_raw_parts() < other.into_raw_parts() { (own, other) } else { (other, own) };
                     if !touching.insert(key) || self.touching.contains(&key) {
                         continue;
                     }
                     let Some(manifold) = pair.manifolds.iter().find(|m| !m.points.is_empty()) else { continue };
-                    // Коллайдер сорванного на этом шаге объекта уже снят с мира.
                     let Some(first) = self.colliders.get(pair.collider1) else { continue };
                     if self.colliders.get(other).is_none() {
                         continue;
@@ -1800,7 +1834,7 @@ impl Physics {
     /// клонится по X и Z мира, не вертится (`SetJointAnchor`). `fresh` — сорван сейчас, а не встал сорванным из сейва
     /// (у того шарнира уже нет: `DoTouch`).
     fn break_loose(&mut self, index: usize, fresh: bool) {
-        let (place, half, mass, old) = {
+        let (place, half, mass, hinge) = {
             let b = &self.breakables[index];
             if b.broken || b.removed {
                 return;
@@ -1810,30 +1844,32 @@ impl Physics {
                 self.remove_breakable(placement);
                 return;
             }
-            (b.place, b.half, b.mass, b.collider)
+            (b.place, b.half, b.mass, b.hinge)
         };
-        let group = self.colliders.get(old).map_or(InteractionGroups::new(Group::GROUP_2, Group::ALL), |c| c.collision_groups());
-        self.colliders.remove(old, &mut self.islands, &mut self.bodies, false);
-        self.breakable_colliders.remove(&old);
+        // Масса и инерция — коробки `Size` прототипа, стоящей на земле (как прежде); формы — без своей массы.
+        let m = mass.max(1e-3) * MASS_SCALE;
+        let volume = 8.0 * half.x * half.y * half.z;
+        let props = MassProperties::from_cuboid(m / volume.max(1e-6), half).transform_by(&Isometry3::translation(0.0, half.y, 0.0));
         let body = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .position(place)
                 .linear_damping(LINEAR_DAMPING)
-                .angular_damping(ANGULAR_DAMPING),
+                .angular_damping(ANGULAR_DAMPING)
+                .additional_mass_properties(props),
         );
-        let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
-            .translation(Vector3::new(0.0, half.y, 0.0))
-            .mass(mass.max(1e-3) * MASS_SCALE)
-            .friction(0.7)
-            .collision_groups(group);
-        let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
-        self.breakable_colliders.insert(handle, index);
+        let inverse = place.inverse();
+        for &c in &self.breakables[index].colliders.clone() {
+            let world = *self.colliders[c].position();
+            self.colliders.set_parent(c, Some(body), &mut self.bodies);
+            if let Some(co) = self.colliders.get_mut(c) {
+                co.set_position_wrt_parent(inverse * world);
+            }
+        }
         let b = &mut self.breakables[index];
         b.broken = true;
         b.body = Some(body);
-        b.collider = handle;
         if fresh {
-            let base = place.translation.vector + Vector3::new(0.0, half.x.max(half.z), 0.0);
+            let base = place.translation.vector + Vector3::new(0.0, hinge, 0.0);
             let frame = Mat4::from_cols(glam::Vec4::Y, glam::Vec4::Z, glam::Vec4::X, glam::Vec4::new(base.x, base.y, base.z, 1.0));
             let now = self.body_transform(body);
             let joint = self.universal_joint(self.world_body, body, frame, now, None);
