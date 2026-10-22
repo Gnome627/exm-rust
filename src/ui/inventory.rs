@@ -1334,7 +1334,7 @@ impl Inventory {
         let protos = |obj: i32| sh.world.get(obj).map_or(String::new(), |e| e.prototype.clone());
         if let Some(g) = self.basket.as_mut() {
             let b = g.set(ui, self.vehicle.and_then(|v| sh.world.repos.get(&v)), &protos);
-            ui.wnds[g.wnd].bounds = b;
+            ui.place(g.wnd, b);
         }
         // Гнёзда частей на кабине и кузове (`CBWnd::FullUpdate`).
         let basket = self.basket.as_ref().filter(|g| g.size.0 > 0).zip(self.basket_wnd).map(|(g, wnd)| super::slots::BasketGeom { wnd, grid: ui.wnds[g.wnd].bounds, max: g.max_grid, size: g.size, cell: g.cell });
@@ -1343,7 +1343,7 @@ impl Inventory {
         if let Some(t) = self.trade.as_ref() {
             if let Some(g) = self.ws_basket.as_mut() {
                 let b = g.set(ui, sh.world.repos.get(&t.hacked), &protos);
-                ui.wnds[g.wnd].bounds = b;
+                ui.place(g.wnd, b);
             }
             let ws = self.ws_basket.as_ref().filter(|g| g.size.0 > 0).zip(self.ws_basket_wnd).map(|(g, wnd)| super::slots::BasketGeom { wnd, grid: ui.wnds[g.wnd].bounds, max: g.max_grid, size: g.size, cell: g.cell });
             vehicles.push((Some(t.hacked), self.ws_cabin, ws));
@@ -1354,12 +1354,12 @@ impl Inventory {
         self.slots.layout(ui, game, &sh.world, &vehicles);
         if let Some(g) = self.ground.as_mut().filter(|_| self.town.is_none()) {
             let b = g.set(ui, sh.world.repos.get(&GROUND), &protos);
-            ui.wnds[g.wnd].bounds = b;
+            ui.place(g.wnd, b);
         }
         let shown = self.counter_shown();
         if let (Some(g), Some(c), true) = (self.counter.as_mut(), self.counter_owner, shown) {
             let b = g.set(ui, sh.world.repos.get(&c), &protos);
-            ui.wnds[g.wnd].bounds = b;
+            ui.place(g.wnd, b);
             // `UpdateSlotsStylesCompatibleWithVehicle` и `UpdateSlotsStylesTooRich`: части машины
             // и гаджеты, которые машине не встанут; всё, что дороже денег игрока.
             let (vehicle, parts) = drive.player_parts();

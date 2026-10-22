@@ -968,6 +968,22 @@ impl Ui {
         removed
     }
 
+    /// Поставить окно по раскладке (`AdjustWndToCells` сетки груза и т. п.): размер — сразу, место — тоже, а у окна,
+    /// которое едет в анимации, место становится её концом (и базой), а не нынешним положением: раскладка каждый кадр
+    /// иначе возвращала бы окно в конечную точку, и оно появлялось там раньше, чем приедет.
+    pub fn place(&mut self, id: usize, rect: Rect) {
+        let w = &mut self.wnds[id];
+        (w.bounds.w, w.bounds.h) = (rect.w, rect.h);
+        match self.running.get_mut(&id) {
+            Some(r) if !r.hide => {
+                r.end = (rect.x, rect.y);
+                self.base.insert(id, (rect.x, rect.y));
+            }
+            Some(_) => {}
+            None => (w.bounds.x, w.bounds.y) = (rect.x, rect.y),
+        }
+    }
+
     /// Кто-то из потомков окна едет.
     fn descendant_animating(&self, id: usize) -> bool {
         self.wnds[id].children.iter().any(|&c| self.running.contains_key(&c) || self.descendant_animating(c))
