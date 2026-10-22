@@ -809,7 +809,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 ui.overlay(mouse, args.size.0 as f32, &mut renderer.ui.sprites);
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
-                renderer.film_on = menu.film();
+                renderer.film_on = menu.film() || drive.in_town.is_some();
             }
             None => {
                 println!("на карте нет машины игрока");
@@ -1940,7 +1940,9 @@ impl App {
                             let views = ui.model_views(&state.renderer.ui.sprites);
                             state.renderer.set_model_views(&self.game, views);
                         }
-                        state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film());
+                        // Плёнка: под меню игры и в городе (`OnEnterTown`: `BWFadeIn` + `Shift`, `OnLeaveTown` — гаснет).
+                        let in_town = state.drive.as_ref().is_some_and(|d| d.in_town.is_some());
+                        state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film()) || in_town;
                         state.renderer.render(&view, &state.camera);
                         self.meter.2 += drawing.elapsed().as_secs_f64();
                         frame.present();
