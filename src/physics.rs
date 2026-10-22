@@ -62,6 +62,17 @@ struct BreakableBody {
     loose_steps: u32,
 }
 
+/// Ход машины для пересборки (`Physics::motion`).
+pub struct Motion {
+    lin: Vector3<f32>,
+    ang: Vector3<f32>,
+    wheels: Vec<Option<(Isometry3<f32>, Vector3<f32>, Vector3<f32>)>>,
+    gear: usize,
+    rpm: f32,
+    avg_rpm: f32,
+    recent_rpm: std::collections::VecDeque<f32>,
+}
+
 /// Обо что ударился корпус машины.
 #[derive(Clone, Copy)]
 pub enum Obstacle {
@@ -826,6 +837,52 @@ impl Physics {
     }
 
     /// Убрать машину из мира насовсем: тело с коллайдерами корпуса (машину пересобирают).
+    /// Ход машины: скорости корпуса, колёса (поза относительно корпуса — сжатие подвески — и скорости), коробка
+    /// передач. Пересборка (`rebuild_player`) переносит его на новое тело: у оригинала смена части (`SetPartByName`)
+    /// тела не пересоздаёт, и машина едет дальше, как ехала.
+    pub fn motion(&self, car: &Car) -> Motion {
+        let chassis = &self.bodies[car.body];
+        let inverse = chassis.position().inverse();
+        let wheels = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| {
+            ws.iter()
+                .map(|w| {
+                    w.as_ref().map(|w| {
+                        let b = &self.bodies[w.body];
+                        (inverse * b.position(), *b.linvel(), *b.angvel())
+                    })
+                })
+                .collect()
+        });
+        Motion { lin: *chassis.linvel(), ang: *chassis.angvel(), wheels, gear: car.gear, rpm: car.rpm, avg_rpm: car.avg_rpm, recent_rpm: car.recent_rpm.clone() }
+    }
+
+    /// Перенести ход на машину. Колёса — только если их столько же и стоят они так же (та же машина).
+    pub fn set_motion(&mut self, car: &mut Car, m: &Motion, same_wheels: bool) {
+        let place = *self.bodies[car.body].position();
+        let chassis = &mut self.bodies[car.body];
+        chassis.set_linvel(m.lin, true);
+        chassis.set_angvel(m.ang, true);
+        let wheels: Vec<Option<RigidBodyHandle>> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().map(|w| w.as_ref().map(|w| w.body)).collect());
+        let same = same_wheels && wheels.len() == m.wheels.len();
+        for (i, wb) in wheels.into_iter().enumerate() {
+            let Some(wb) = wb else { continue };
+            let b = &mut self.bodies[wb];
+            match m.wheels.get(i).copied().flatten().filter(|_| same) {
+                Some((rel, lin, ang)) => {
+                    b.set_position(place * rel, true);
+                    b.set_linvel(lin, true);
+                    b.set_angvel(ang, true);
+                }
+                None => b.set_linvel(m.lin, true),
+            }
+            self.forget_pose(wb);
+        }
+        car.gear = m.gear;
+        car.rpm = m.rpm;
+        car.avg_rpm = m.avg_rpm;
+        car.recent_rpm = m.recent_rpm.clone();
+    }
+
     pub fn remove_car(&mut self, car: &Car) {
         // Прицеп этой машины остаётся в мире — его перецепят (`retow`); сама она больше ничей не прицеп.
         self.tows.retain(|_, t| *t != car.body);

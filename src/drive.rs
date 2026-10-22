@@ -8516,6 +8516,7 @@ impl Drive {
         let (_, rot, pos) = place.to_scale_rotation_translation();
         let fuel = w.fuel.get(&v).map_or(self.player.car.fuel, |f| f.0);
         let health = w.get(v).and_then(|e| e.health);
+        let motion = self.physics.motion(&self.player.car);
         self.physics.remove_car(&self.player.car);
         // Дым разрушенных групп — узлы сцены части: переезжают на пересобранную часть, а не рождаются заново.
         let mut carried: HashMap<usize, Vec<(u64, Mat4)>> = HashMap::new();
@@ -8530,6 +8531,7 @@ impl Drive {
             }
         }
         let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, self.player.belong);
+        self.physics.set_motion(&mut unit.car, &motion, v == old);
         unit.set_headlights(self.player.headlights());
         unit.car.fuel = if spec.engine.max_fuel > 0.0 { fuel.min(spec.engine.max_fuel) } else { fuel };
         if let Some((now, max)) = health {
