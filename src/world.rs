@@ -374,6 +374,9 @@ pub struct World {
     pub inactive: std::collections::HashSet<i32>,
     /// Разрушенные города (`IsRuined`).
     pub ruined: std::collections::HashSet<i32>,
+    /// Оборванные провода, висящие на ломаемом объекте как на мире (`BreakableObject::m_connectedRopes` сейва): имя
+    /// объекта нижним регистром -> номера кукол. Бой забирает при загрузке.
+    pub rope_links: HashMap<String, Vec<i32>>,
     /// Города, закрывшие ворота игроку (`m_bOpenGateToPlayer` = 0, свойство `OpenGateToPlayer`).
     pub closed_gates: std::collections::HashSet<i32>,
     /// Исходный узел объекта в сцене карты или сейва — без детей-объектов и хода (`Runtime`, `Parts`,
@@ -641,6 +644,14 @@ impl World {
             if flag("IsRuined") == Some(true) {
                 self.ruined.insert(id);
             }
+            if let Some(rt) = obj.child("Runtime").filter(|_| !self.entities[id as usize].name.is_empty()) {
+                let n = rt.attr("ConnectedRopesNum").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                let ropes: Vec<i32> = (0..n).filter_map(|i| rt.attr(&format!("ConnectedRope_{i}")).and_then(|v| v.trim().parse().ok())).collect();
+                if !ropes.is_empty() {
+                    let name = self.entities[id as usize].name.to_ascii_lowercase();
+                    self.rope_links.insert(name, ropes);
+                }
+            }
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
             }
@@ -686,8 +697,8 @@ impl World {
                 self.saved_teams.insert(id, t);
             }
             let class = self.entities[id as usize].class.as_str();
-            // Ход боссов и их подчинённых: груз крана, станции и дроны тарелки.
-            if (crate::script::is_boss(class) || matches!(class, "BossMetalArmLoad" | "Boss04Station" | "Boss04Drone")) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
+            // Ход боссов и их подчинённых (груз крана, станции и дроны тарелки) и кукол.
+            if (crate::script::is_boss(class) || matches!(class, "BossMetalArmLoad" | "Boss04Station" | "Boss04Drone" | "JointedObj")) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
                 let mut b = obj.clone();
                 b.children.retain(|c| c.name == "Runtime" || c.name == "Parts");
                 self.saved_bosses.insert(id, b);

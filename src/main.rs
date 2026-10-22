@@ -51,6 +51,7 @@ mod effects;
 mod particles;
 mod radio;
 mod video;
+mod ragdoll;
 mod walkers;
 mod bosses;
 mod breakage;

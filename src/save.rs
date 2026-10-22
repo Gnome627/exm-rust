@@ -209,6 +209,8 @@ pub struct Snapshot<'a> {
     pub camera: (Vec3, f32, f32),
     /// Ломаемые объекты по имени (нижним регистром): состояние (0 стоит, 1 сорван, 2 убран) и поза сорванного.
     pub breakables: HashMap<String, (u8, Option<(Vec3, glam::Quat)>)>,
+    /// Оборванные провода на ломаемом объекте (`m_connectedRopes`): имя нижним регистром -> номера кукол.
+    pub rope_links: HashMap<String, Vec<i32>>,
     /// Следы машин (`VehicleRecollection`): номер машины, группировка, записи (сколько секунд назад, где).
     pub recollections: Vec<(i32, i32, Vec<(f64, Vec3)>)>,
     /// Игровое время с последней установки часов, с (`GetGameTimeDiff`) — время записей следов.
@@ -461,6 +463,13 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             n.set("Pos", fmt_vec(pos)).set("Rot", format!("{:.3} {:.3} {:.3} {:.3}", rot.x, rot.y, rot.z, rot.w));
         }
         n.child_or_add("Runtime").set("State", state);
+    }
+    if let Some(ropes) = s.rope_links.get(&e.name.to_ascii_lowercase()).filter(|r| !r.is_empty() && !e.name.is_empty()) {
+        let rt = n.child_or_add("Runtime");
+        rt.set("ConnectedRopesNum", ropes.len());
+        for (i, r) in ropes.iter().enumerate() {
+            rt.set(&format!("ConnectedRope_{i}"), *r);
+        }
     }
     // Ход зоны заражения (`InfectionZone::SaveRuntimeValues`).
     if let Some((_, (timeout, time, inside))) = s.zones.iter().find(|(n, _)| !e.name.is_empty() && n.eq_ignore_ascii_case(&e.name)) {

@@ -391,6 +391,9 @@ pub struct Renderer {
     /// Плёнка под меню игры (`OldFilm`) и включена ли она.
     film: film::FilmPass,
     pub film_on: bool,
+    /// Что было видно в последнем кадре (`SgNode::m_frameVisible`): боковые грани пирамиды камеры, камера, взгляд и
+    /// глубина тумана. До первого кадра — ничего.
+    last_view: Option<([glam::Vec4; 4], Vec3, Vec3, f32)>,
     /// Лайтмап карты — привязки общих данных окон с моделями строятся с ним.
     lightmap_view: wgpu::TextureView,
     /// Окна с моделями на ближайший кадр (`ModelWnd::OnPaint`).
@@ -1226,6 +1229,7 @@ impl Renderer {
             attached: HashMap::new(),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             film_on: false,
+            last_view: None,
             lightmap_view: lightmap,
             previews: HashMap::new(),
             placement_dynamic: HashMap::new(),
@@ -1865,6 +1869,13 @@ impl Renderer {
     }
 
     /// Поза костей подвижной от хозяина (`SetBoneCurMatrix`): матрицы в осях модели.
+    /// Был ли шар виден в последнем кадре (в пирамиде камеры и ближе тумана); кадров не было — не был.
+    pub fn sphere_visible(&self, center: Vec3, radius: f32) -> bool {
+        self.last_view.is_some_and(|(planes, at, forward, far)| {
+            planes.iter().all(|p| p.truncate().dot(center) + p.w >= -radius) && (center - at).dot(forward) - radius <= far
+        })
+    }
+
     pub fn set_dynamic_pose(&mut self, handle: usize, matrices: Vec<Mat4>) {
         if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
             a.info.set_pose(matrices);
@@ -2288,6 +2299,7 @@ impl Renderer {
 
             let planes = side_planes(camera.view_proj(aspect));
             let far = self.globals.params[3];
+            self.last_view = Some((planes, camera.pos, camera.forward(), far));
             let visible: Vec<Vec<std::ops::Range<u32>>> = self
                 .models
                 .iter()

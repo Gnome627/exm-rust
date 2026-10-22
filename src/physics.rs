@@ -27,7 +27,7 @@ use crate::wheels::{DynamicRayCastVehicleController, WheelTuning};
 use rapier3d::na::{DMatrix, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::prelude::*;
 
-pub use rapier3d::prelude::{ColliderHandle, RigidBodyHandle};
+pub use rapier3d::prelude::{ColliderHandle, ImpulseJointHandle, RigidBodyHandle};
 
 pub const STEP: f32 = 1.0 / 60.0;
 /// Массы в прототипах заданы в условных единицах оригинала; во столько раз они легче килограммов.
@@ -68,6 +68,9 @@ struct BreakableBody {
     destroyable: bool,
     /// Радиус препятствия для ИИ.
     radius: f32,
+    /// Шарнир сорванного неуничтожимого объекта у основания (`SetJointAnchor`) и шаги с срыва.
+    joint: Option<ImpulseJointHandle>,
+    loose_steps: u32,
 }
 
 /// Обо что ударился корпус машины.
@@ -155,6 +158,8 @@ pub struct Physics {
     /// Шагов мира с начала — для перестройки дерева запросов.
     advances: u64,
     breakables: Vec<BreakableBody>,
+    /// Сорванные на последних шагах (номера расстановок), пока бой их не забрал.
+    broken_now: Vec<usize>,
     breakable_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
     solid_colliders: HashMap<ColliderHandle, usize>,
@@ -324,6 +329,7 @@ impl Physics {
             query: QueryPipeline::new(),
             advances: 0,
             breakables: Vec::new(),
+            broken_now: Vec::new(),
             prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
             solid_colliders: HashMap::new(),
@@ -487,9 +493,10 @@ impl Physics {
                 .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
             let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
             self.breakable_colliders.insert(handle, self.breakables.len());
-            self.breakables.push(BreakableBody { body: None, collider: handle, place, half, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection });
+            self.breakables.push(BreakableBody { body: None, collider: handle, place, half, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
+            // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
             if p.loose {
-                self.break_loose(self.breakables.len() - 1, Vector3::zeros());
+                self.break_loose(self.breakables.len() - 1, Vector3::zeros(), false);
             }
         }
 
@@ -603,7 +610,7 @@ impl Physics {
     /// Сорвать ломаемый объект расстановки (`BreakableObject::SetEnabled`): с места, без толчка.
     pub fn break_placement(&mut self, placement: usize) {
         if let Some(index) = self.breakables.iter().position(|b| b.placement == placement) {
-            self.break_loose(index, Vector3::zeros());
+            self.break_loose(index, Vector3::zeros(), true);
         }
     }
 
@@ -876,6 +883,113 @@ impl Physics {
             .collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_5, Group::ALL.difference(Group::GROUP_5)));
         self.colliders.insert_with_parent(collider, body, &mut self.bodies);
         body
+    }
+
+    /// Тело куклы (`GeomObj::SetGeom`): коробка `size` (полные стороны) с массой `mass` в единицах оригинала,
+    /// распределённой шаром радиуса «наибольшая сторона × `mass_size`» (`sphere_mass`) или коробкой со сторонами ×
+    /// `mass_size` (якорь корня); `solid` ложно — без столкновений (`DisableGeometry`). Тела одной и разных кукол друг
+    /// друга не задевают.
+    pub fn spawn_ragdoll_member(&mut self, at: Mat4, size: Vec3, mass: f32, mass_size: f32, solid: bool, sphere_mass: bool) -> RigidBodyHandle {
+        let (_, rot, pos) = at.to_scale_rotation_translation();
+        let body = self.bodies.insert(RigidBodyBuilder::dynamic().position(iso(pos, rot)).linear_damping(LINEAR_DAMPING).angular_damping(ANGULAR_DAMPING));
+        let m = mass.max(1e-3) * MASS_SCALE;
+        let inertia = if sphere_mass {
+            let r = size.max_element() * mass_size;
+            Vector3::repeat(0.4 * m * r * r)
+        } else {
+            let s = size * mass_size;
+            Vector3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (m / 12.0)
+        };
+        let groups = if solid { InteractionGroups::new(Group::GROUP_2 | Group::GROUP_5, Group::ALL.difference(Group::GROUP_5)) } else { InteractionGroups::none() };
+        let half = size * 0.5;
+        let collider = ColliderBuilder::cuboid(half.x.max(0.02), half.y.max(0.02), half.z.max(0.02))
+            .density(0.0)
+            .friction(0.7)
+            .collision_groups(groups);
+        self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        // Масса — сразу, а не к следующему шагу: толчок (`InitImpulses`) приходит в тот же кадр.
+        let b = &mut self.bodies[body];
+        b.set_additional_mass_properties(MassProperties::new(Point3::origin(), m, inertia), true);
+        b.recompute_mass_properties_from_colliders(&self.colliders);
+        body
+    }
+
+    /// Шарнир куклы `Universal` (`dJointCreateUniversal` + `SetUniversalJointParams`): точки `frame` на обоих телах
+    /// совпадают, поворот вокруг оси X рамки запрещён, вокруг Y и Z — в упорах `limits` (без упоров — свободно).
+    /// `frame` — рамка в осях мира, когда `child` стоит в позе `child_place`, а `parent` — где стоит сейчас: так
+    /// оригинал ставит оси, на время поставив тело в позу покоя кости.
+    pub fn universal_joint(&mut self, parent: RigidBodyHandle, child: RigidBodyHandle, frame: Mat4, child_place: Mat4, limits: Option<([f32; 2], [f32; 2])>) -> ImpulseJointHandle {
+        let to_iso = |m: Mat4| {
+            let (_, r, t) = m.to_scale_rotation_translation();
+            iso(t, r)
+        };
+        let f = to_iso(frame);
+        let local1 = self.bodies[parent].position().inverse() * f;
+        let local2 = to_iso(child_place).inverse() * f;
+        let mut joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_X).local_frame1(local1).local_frame2(local2).contacts_enabled(false);
+        if let Some((a, b)) = limits {
+            joint = joint.limits(JointAxis::AngY, a).limits(JointAxis::AngZ, b);
+        }
+        self.impulse_joints.insert(parent, child, joint, true)
+    }
+
+    /// Шаровой шарнир (`dJointCreateBall`): тело `child` висит в точке мира `at` на теле `parent` или, без него, на
+    /// самом мире.
+    pub fn ball_joint(&mut self, parent: Option<RigidBodyHandle>, child: RigidBodyHandle, at: Vec3) -> ImpulseJointHandle {
+        let parent = parent.unwrap_or(self.world_body);
+        let p = Point3::new(at.x, at.y, at.z);
+        let joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES)
+            .local_anchor1(self.bodies[parent].position().inverse_transform_point(&p))
+            .local_anchor2(self.bodies[child].position().inverse_transform_point(&p))
+            .contacts_enabled(false);
+        self.impulse_joints.insert(parent, child, joint, true)
+    }
+
+    /// Тело пешехода (`PhysicUnit`: `SimplePhysicObj` без физики) — коробка габарита модели на кинематическом теле:
+    /// ни с чем не сталкивается (сквозь него проезжают, задевший его гибнет — это решает бой), а пули и волны его
+    /// находят (запросы групп не проверяют).
+    pub fn spawn_ghost(&mut self, at: Mat4, min: Vec3, max: Vec3) -> (RigidBodyHandle, ColliderHandle) {
+        let (_, rot, pos) = at.to_scale_rotation_translation();
+        let body = self.bodies.insert(RigidBodyBuilder::kinematic_position_based().position(iso(pos, rot)));
+        let half = ((max - min) * 0.5).max(Vec3::splat(0.05));
+        let c = (max + min) * 0.5;
+        let collider = ColliderBuilder::cuboid(half.x, half.y, half.z).translation(Vector3::new(c.x, c.y, c.z)).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::NONE));
+        let handle = self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        (body, handle)
+    }
+
+    pub fn remove_joint(&mut self, joint: ImpulseJointHandle) {
+        self.impulse_joints.remove(joint, true);
+    }
+
+    /// Толчок телу в единицах оригинала (`PhysicObj::AddImpulse`: сила за тик ИИ — импульс).
+    pub fn push_body(&mut self, body: RigidBodyHandle, impulse: Vec3) {
+        let i = impulse * MASS_SCALE;
+        if let Some(b) = self.bodies.get_mut(body) {
+            b.apply_impulse(Vector3::new(i.x, i.y, i.z), true);
+        }
+    }
+
+    /// Скорости тела: линейная и угловая.
+    pub fn body_velocities(&self, body: RigidBodyHandle) -> (Vec3, Vec3) {
+        let b = &self.bodies[body];
+        let (v, w) = (b.linvel(), b.angvel());
+        (Vec3::new(v.x, v.y, v.z), Vec3::new(w.x, w.y, w.z))
+    }
+
+    /// Поставить тело (сейв куклы): место, поворот и скорости.
+    pub fn set_body_state(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Quat, lin: Vec3, ang: Vec3) {
+        let b = &mut self.bodies[body];
+        b.set_position(iso(pos, rot), true);
+        b.set_linvel(Vector3::new(lin.x, lin.y, lin.z), true);
+        b.set_angvel(Vector3::new(ang.x, ang.y, ang.z), true);
+    }
+
+    /// Тело выключено из мира (`DisablePhysics` + `DisableGeometry`) или включено обратно.
+    pub fn set_body_enabled(&mut self, body: RigidBodyHandle, on: bool) {
+        if let Some(b) = self.bodies.get_mut(body) {
+            b.set_enabled(on);
+        }
     }
 
     pub fn body_transform(&self, body: RigidBodyHandle) -> Mat4 {
@@ -1407,6 +1521,7 @@ impl Physics {
         // боя шаг вырастал с 0,4 до 3,5 мс, в окне кадр — до десятков мс). Раз в секунду оно
         // строится заново — это 0,85 мс на `r1m1`.
         self.advances += 1;
+        self.settle_breakables();
         if self.advances % QUERY_REBUILD_STEPS == 0 {
             self.query.update(&self.colliders);
         }
@@ -1429,7 +1544,7 @@ impl Physics {
         }
         if !hit.is_empty() {
             for index in hit {
-                self.break_loose(index, velocity * 0.6);
+                self.break_loose(index, velocity * 0.6, true);
             }
             let body = &mut self.bodies[car.body];
             body.set_linvel(velocity * BREAK_SPEED_KEEP, true);
@@ -1437,9 +1552,11 @@ impl Physics {
         }
     }
 
-    /// Ломаемый объект сорван: его коллайдер уходит с тела «мир» на своё подвижное тело,
-    /// которое получает скорость `velocity`.
-    fn break_loose(&mut self, index: usize, velocity: Vector3<f32>) {
+    /// Ломаемый объект сорван (`BreakableObject::SetState(ENABLED)`): его коллайдер уходит с тела «мир» на своё
+    /// подвижное тело, которое получает скорость `velocity`. Неуничтожимый (столб, дерево) держится шарниром
+    /// `Universal` за мир у основания — на половину своей толщины над землёй: клонится по X и Z мира, не вертится
+    /// (`SetJointAnchor`). `fresh` — сорван сейчас (бою — оборвать провода), а не встал сорванным из сейва.
+    fn break_loose(&mut self, index: usize, velocity: Vector3<f32>, fresh: bool) {
         let (place, half, mass, old) = {
             let b = &self.breakables[index];
             if b.broken || b.removed {
@@ -1468,6 +1585,49 @@ impl Physics {
         b.broken = true;
         b.body = Some(body);
         b.collider = handle;
+        let (destroyable, placement) = (b.destroyable, b.placement);
+        if fresh {
+            self.broken_now.push(placement);
+            if !destroyable {
+                let base = place.translation.vector + Vector3::new(0.0, half.x.max(half.z), 0.0);
+                let frame = Mat4::from_cols(glam::Vec4::Y, glam::Vec4::Z, glam::Vec4::X, glam::Vec4::new(base.x, base.y, base.z, 1.0));
+                let now = self.body_transform(body);
+                let joint = self.universal_joint(self.world_body, body, frame, now, None);
+                self.breakables[index].joint = Some(joint);
+                // На шарнире весь удар уходит во вращение: верхушка бьёт в землю быстро и без этого прошивает рельеф.
+                self.bodies[body].enable_ccd(true);
+            }
+        }
+    }
+
+    /// Сорванные на этих шагах объекты (номера расстановок) — бою, оборвать их провода.
+    pub fn take_broken(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.broken_now)
+    }
+
+    /// Тело сорванного ломаемого объекта расстановки (к нему цепляется оборванный провод).
+    pub fn breakable_body(&self, placement: usize) -> Option<RigidBodyHandle> {
+        self.breakables.iter().find(|b| b.placement == placement && !b.removed).and_then(|b| b.body)
+    }
+
+    /// `BreakableObject::DoTouch`: сорванный объект на шарнире улёгся (почти не движется) — шарнир снимается, тело
+    /// засыпает.
+    fn settle_breakables(&mut self) {
+        for i in 0..self.breakables.len() {
+            let b = &mut self.breakables[i];
+            let (Some(joint), Some(body)) = (b.joint, b.body) else { continue };
+            b.loose_steps += 1;
+            if b.loose_steps < 30 {
+                continue;
+            }
+            let rb = &self.bodies[body];
+            if rb.linvel().norm_squared() >= 0.01 || rb.angvel().norm_squared() >= 0.2 {
+                continue;
+            }
+            self.breakables[i].joint = None;
+            self.impulse_joints.remove(joint, true);
+            self.bodies[body].sleep();
+        }
     }
 
     /// Состояния ломаемых объектов для сейва (`BreakableObject::m_state`): номер расстановки, 0 — стоит,

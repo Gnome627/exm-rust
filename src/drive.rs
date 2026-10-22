@@ -1479,6 +1479,29 @@ struct Composite {
     ttl: f32,
 }
 
+/// Кукла (`JointedObj`): тело погибшего пешехода (`RagDoll`) или оборванный провод (`brokenRope`) — объект реестра
+/// `id`, узел модели `handle`, тела по геометриям костей (`m_Members`; `false` — снесено за край карты и выключено),
+/// якоря корней (`m_ExtraMembers`), внешние шарниры (`m_externalJoints`: к столбу или к миру).
+struct Ragdoll {
+    id: i32,
+    handle: usize,
+    model: std::sync::Arc<crate::formats::gam::Model>,
+    model_name: String,
+    members: Vec<(physics::RigidBodyHandle, bool)>,
+    extras: Vec<(usize, physics::RigidBodyHandle)>,
+    externals: Vec<(physics::ImpulseJointHandle, Vec3, String, bool)>,
+    splines: Vec<crate::ragdoll::Spline>,
+    origin: Mat4,
+    mass: f32,
+    stretch: f32,
+    as_rope: bool,
+    /// Тела в мире (`m_enabled`): улеглась — выключены.
+    enabled: bool,
+    /// Когда убрать (`SetDeadTimer`), по часам боя; `test_visibility` — только пока её не видно.
+    dies_at: Option<f64>,
+    test_visibility: bool,
+}
+
 struct Turret {
     target: usize,
     gun: Gun,
@@ -1644,6 +1667,16 @@ pub struct Drive {
     platforms: Vec<Platform>,
     arm_loads: Vec<ArmLoad>,
     composites: Vec<Composite>,
+    ragdolls: Vec<Ragdoll>,
+    /// Погибшие пешеходы, что станут куклами в `sync` (там есть их узлы): номер и толчок (откуда, сила).
+    pending_ragdolls: Vec<(i32, Option<(Vec3, f32)>)>,
+    /// Ломаемые объекты (номера расстановок), с которых пора оборвать провода, и остаётся ли конец на объекте
+    /// (`_BreakOffConnectedRopes`: сорван — да, убран — нет).
+    rope_breaks: Vec<(usize, bool)>,
+    /// Оборванные провода (`Level::wires`) и оборванные провода на объекте-столбе (`m_connectedRopes`: имя столба ->
+    /// номера кукол), чьи вторые концы ещё висят на мире.
+    broken_wires: HashSet<usize>,
+    rope_links: HashMap<String, Vec<i32>>,
     /// Здоровье турелей (по `Level::targets`).
     target_health: Vec<f32>,
     kills: Vec<Kill>,
@@ -1684,6 +1717,11 @@ pub struct Drive {
     /// Модели пустышек скриптов (`DummyObject`) по номеру объекта и убранные (`Remove`) — их
     /// модели снимет `sync`.
     placed_models: HashMap<i32, usize>,
+    /// Пустышки, которые скрипт переставил (`SetPosition`, `SetRotation`): модель — на место объекта в `sync`.
+    placed_moves: HashSet<i32>,
+    /// Тела пешеходов для пуль: номер объекта -> тело, коллайдер -> номер объекта.
+    walker_bodies: HashMap<i32, physics::RigidBodyHandle>,
+    walker_colliders: HashMap<physics::ColliderHandle, i32>,
     unplaced: Vec<usize>,
     /// Анимации пустышек от скриптов, ждущие рендера (`Command::NodeAction`, `NextForAnimation`).
     dummy_anims: Vec<Command>,
@@ -1976,6 +2014,11 @@ impl Drive {
             platforms: Vec::new(),
             arm_loads: Vec::new(),
             composites: Vec::new(),
+            ragdolls: Vec::new(),
+            pending_ragdolls: Vec::new(),
+            rope_breaks: Vec::new(),
+            broken_wires: HashSet::new(),
+            rope_links: HashMap::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
             kills: Vec::new(),
             projectiles: Vec::new(),
@@ -2056,6 +2099,9 @@ impl Drive {
             cine_owned: false,
             skip_intro: None,
             placed_models: HashMap::new(),
+            placed_moves: HashSet::new(),
+            walker_bodies: HashMap::new(),
+            walker_colliders: HashMap::new(),
             dummy_anims: Vec::new(),
             unplaced: Vec::new(),
             camera_up: Vec3::Y,
@@ -3293,12 +3339,20 @@ impl Drive {
                 if level.placements[index].breakable.is_some_and(|b| b.destroyable) {
                     self.physics.remove_breakable(index);
                     self.kills.push(Kill::Breakable(index));
+                    self.rope_breaks.push((index, false));
                 }
             }
             physics::Hit::Car(collider) => {
                 // Груз крана (`Obj::InflictDamage`: здоровье — на весь урон).
                 if let Some(l) = self.arm_loads.iter().position(|l| !l.gone && l.collider == collider) {
                     self.hurt_arm_load(game, l, shot.damage);
+                    return;
+                }
+                // Пешеход (`CollidePhysicUnitAndShell`): гибнет, засчитан стрелку, кукла летит от пули с силой
+                // `ai_ragdoll_shell_coeff`.
+                if let Some(&walker) = self.walker_colliders.get(&collider) {
+                    let by = self.entity_of(shot.who);
+                    self.kill_walker(walker, by, Some((at, game.config_f32("ai_ragdoll_shell_coeff", 12.0))));
                     return;
                 }
                 let Some((victim, part)) = self.owner_of(collider) else { return };
@@ -3354,8 +3408,9 @@ impl Drive {
             sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, _)| sh.world.get(id).filter(|e| e.alive && e.pos.distance(at) < blast.radius).map(|_| id)).collect()
         });
         let by = attacker.filter(|_| gun.is_some()).and_then(|w| self.entity_of(w));
+        // Толчок кукле — от места волны с её силой, не больше 20.
         for id in near {
-            self.kill_walker(id, by, crate::anim::DEATH1);
+            self.kill_walker(id, by, Some((at, blast.force.min(20.0))));
         }
         // `BlastWave::Update`: эффект волны (`Effect`) на первом шаге.
         if let Some(effect) = blast.proto.and_then(|p| game.prototype_order().get(p)).and_then(|p| game.prototype_attr(p, "Effect")).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
@@ -3392,6 +3447,7 @@ impl Drive {
                     self.physics.remove_breakable(index);
                     let destroyable = level.placements[index].breakable.is_some_and(|b| b.destroyable);
                     self.kills.push(if destroyable { Kill::Breakable(index) } else { Kill::Vanish(index) });
+                    self.rope_breaks.push((index, false));
                 }
                 physics::Hit::Placement(index) => {
                     let Some(target) = level.placements[index].owner else { continue };
@@ -3886,6 +3942,10 @@ impl Drive {
         // как поставленные скриптом, — их двигают, убирают и анимируют те же команды.
         let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "DummyObject" && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
+        // Куклы сейва (`JointedObj`) собираются заново в бою; оборванные провода на столбах — бою.
+        let ragdolls: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "JointedObj").map(|e| e.id).collect();
+        w.created.extend(ragdolls);
+        self.rope_links = std::mem::take(&mut w.rope_links);
         // Прицепы сцены (узел `Trailer` машины) встают в мир после своих тягачей и цепляются к ним.
         let trailers: Vec<i32> = w.trailers.values().copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)).collect();
         w.created.extend(trailers);
@@ -4173,6 +4233,7 @@ impl Drive {
             levels: &sh.levels,
             radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
             camera,
+            rope_links: self.rope_links.clone(),
             zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
             // Машины ИИ: части в реестре не живут — берутся из боя.
             arms: self.arms.iter().filter(|a| !a.dead && !a.dying && a.platform.is_none()).map(|a| (a.id, (a.logic.load.unwrap_or(-1), a.logic.state as i32, a.logic.cur_attack.map_or(-1, |c| c as i32), a.logic.exploded, a.logic.cur_exploded, a.action, a.elapsed))).collect(),
@@ -4182,6 +4243,7 @@ impl Drive {
                 .iter()
                 .map(|p| (p.id, self.platform_nodes(p)))
                 .chain((0..self.others.len()).filter(|&i| self.others[i].ufo.is_some() && !self.others[i].gone).filter_map(|i| Some((self.entity_of(Who::Other(i))?, self.ufo_nodes(game, i)))))
+                .chain(self.ragdolls.iter().map(|r| (r.id, self.ragdoll_nodes(r))))
                 .collect(),
             bosses: (0..self.others.len())
                 .filter_map(|i| {
@@ -4537,6 +4599,7 @@ impl Drive {
                         if destroyed {
                             self.physics.remove_breakable(p);
                             self.hidden_placements.push(p);
+                            self.rope_breaks.push((p, false));
                         } else {
                             self.physics.break_placement(p);
                         }
@@ -4625,6 +4688,9 @@ impl Drive {
                     if let Some(body) = self.who_of(id).and_then(|w| self.unit(w)).map(|u| u.car.body()) {
                         self.physics.set_car_velocity(body, v);
                     }
+                }
+                Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.placed_models.contains_key(&id) => {
+                    self.placed_moves.insert(id);
                 }
                 Command::CustomControl(id, on) => {
                     if on {
@@ -5281,6 +5347,14 @@ impl Drive {
                 self.spawn_ufo(game, renderer, id, &proto, pos, rot, belong, class);
                 continue;
             }
+            if game.prototype_attr(&proto, "Class") == Some("JointedObj") {
+                let node = shared.borrow_mut().world.saved_bosses.remove(&id);
+                match node {
+                    Some(node) => self.load_ragdoll(game, renderer, id, &proto, &node),
+                    None => shared.borrow_mut().world.remove(id),
+                }
+                continue;
+            }
             if game.prototype_attr(&proto, "Class") == Some("Boss02") {
                 self.spawn_platform(game, level, renderer, id, &proto, pos, rot, belong);
                 continue;
@@ -5304,9 +5378,14 @@ impl Drive {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.placed_models.insert(id, handle);
                 }
-                // Пешеход (`PhysicUnit`) без тела (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет.
+                // Пешеход (`PhysicUnit`) без физики (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет; пули
+                // его находят.
                 if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
                     self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
+                } else if let Some((min, max)) = game.model_file(&model).and_then(|f| crate::formats::gam::Model::load(&f).ok()).and_then(|m| m.visible_bounds()) {
+                    let (body, collider) = self.physics.spawn_ghost(Mat4::from_rotation_translation(rot, pos), Vec3::from(min) * scale, Vec3::from(max) * scale);
+                    self.walker_bodies.insert(id, body);
+                    self.walker_colliders.insert(collider, id);
                 }
                 self.placed += 1;
                 continue;
@@ -5661,6 +5740,7 @@ impl Drive {
         }
         self.rebuild_player(game, renderer);
         self.sync_arms(game, renderer);
+        self.sync_ragdolls(game, level, renderer);
         self.spawn_scripted(game, level, renderer);
         self.sync_dummy_anims(game, renderer);
         for h in self.unplaced.drain(..) {
@@ -5916,7 +5996,7 @@ impl Drive {
                         continue;
                     }
                     if self.physics.car_speed(&unit.car).abs() >= 0.1 {
-                        killed.push((id, self.entities[n], crate::anim::DEATH2));
+                        killed.push((id, self.entities[n]));
                     } else {
                         let rand = &mut sh.rand;
                         if let Some(a) = sh.world.walkers.get_mut(&id).and_then(|w| w.bump(&mut || rand.unit())) {
@@ -5927,20 +6007,21 @@ impl Drive {
                 }
             }
         }
-        for (id, by, action) in killed {
-            self.kill_walker(id, by, action);
+        // Наехавшую машину кукла не толкает: её расталкивает сам корпус.
+        for (id, by) in killed {
+            self.kill_walker(id, by, None);
         }
     }
 
-    /// Гибель пешехода (`PhysicUnit::SetState(DEAD)`): анимация гибели, событие смерти, у убитого игроком —
-    /// статистика `PeoplesKilled`; тело лежит минуту.
-    fn kill_walker(&mut self, id: i32, by: Option<i32>, action: usize) {
+    /// Гибель пешехода (`PhysicUnit::SetState(DEAD)`): событие смерти, у убитого игроком — статистика `PeoplesKilled`;
+    /// тело становится куклой (`RagDoll`) с позой этого кадра и толчком `cause` (`m_initVelocities`), пешеход убирается.
+    fn kill_walker(&mut self, id: i32, by: Option<i32>, cause: Option<(Vec3, f32)>) {
         let Some(script) = self.script.as_ref() else { return };
         let mut sh = script.shared.borrow_mut();
         let sh = &mut *sh;
         let Some(w) = sh.world.walkers.get_mut(&id).filter(|w| w.dead.is_none()) else { return };
         w.dead = Some(60.0);
-        sh.world.commands.push(crate::world::Command::NodeAction(id, action, true));
+        self.pending_ragdolls.push((id, cause));
         let name = sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default();
         if let Some(e) = sh.world.get_mut(id) {
             e.alive = false;
@@ -7199,6 +7280,387 @@ impl Drive {
             renderer.release_dynamic(c.handle);
         }
         self.composites.retain(|c| c.ttl > 0.0);
+    }
+
+    /// Кукла (`JointedObj::Init`): объект реестра `proto`, узел `handle` (взят у погибшего — с его позой) или новый
+    /// узел модели. Тело на каждую геометрию кости — доля массы по объёму, на месте кости; якорь на каждый корень; шарнир
+    /// `Universal` к ближайшей вверх кости с геометрией (или к якорю корня) с упорами из пределов костей. Провод
+    /// (`as_rope`) вытянут по Z в `stretch` раз, его звено на корне ни с чем не сталкивается (держит провод), кости между
+    /// звеньями идут по сплайну. `None` — у модели нет геометрий костей.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_ragdoll(&mut self, game: &Game, renderer: &mut Renderer, proto: &str, model: &str, handle: Option<usize>, world: Mat4, mass: f32, stretch: f32, as_rope: bool, id: Option<i32>) -> Option<usize> {
+        use crate::ragdoll::{self, Link};
+        let gam = game.model_file(model).and_then(|f| crate::formats::gam::Model::load(&f).ok());
+        let handle = handle.or_else(|| renderer.add_dynamic_look(game, model, 0, 0));
+        let pose = handle.and_then(|h| renderer.dynamic_pose(h));
+        let (Some(gam), Some(handle), Some(mut pose)) = (gam.filter(|g| !g.hier_geoms.is_empty()), handle, pose) else {
+            if let Some(h) = handle {
+                renderer.release_dynamic(h);
+            }
+            return None;
+        };
+        if (stretch - 1.0).abs() > 1e-5 {
+            for m in &mut pose {
+                m.w_axis.z *= stretch;
+            }
+        }
+        let (_, rot, pos) = world.to_scale_rotation_translation();
+        let world = Mat4::from_rotation_translation(rot, pos);
+        let bone_at = |b: usize| pose.get(b).copied().unwrap_or(Mat4::IDENTITY);
+        let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
+        let coeff = if as_rope { ragdoll::ROPE_MASS_SIZE } else { ragdoll::BODY_MASS_SIZE };
+        let mut members = Vec::new();
+        for i in 0..gam.hier_geoms.len() {
+            let (bone, geom, size) = ragdoll::geom_offset(&gam, i);
+            let solid = !(as_rope && !ragdoll::has_parent(&gam, bone));
+            let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, coeff, solid, true);
+            members.push((body, true));
+        }
+        let extras: Vec<(usize, physics::RigidBodyHandle)> = ragdoll::roots(&gam)
+            .into_iter()
+            .map(|r| (r, self.physics.spawn_ragdoll_member(Mat4::from_translation((world * bone_at(r)).w_axis.truncate()), Vec3::splat(0.1), 1.0, 1.0, false, false)))
+            .collect();
+        for (i, &(member, _)) in members.iter().enumerate() {
+            let (bone, geom, _) = ragdoll::geom_offset(&gam, i);
+            let other = match ragdoll::link(&gam, i) {
+                Link::Geom(j) => Some(members[j].0),
+                Link::Root(r) => extras.iter().find(|e| e.0 == r).map(|e| e.1),
+            };
+            let Some(other) = other else { continue };
+            let anchor = (world * bone_at(bone)).w_axis.truncate();
+            match ragdoll::parent(&gam, bone) {
+                // Оси — Y и Z кости в позе покоя под нынешним родителем, тело на время установки — в этой позе.
+                Some(p) => {
+                    let b = &gam.bones[bone];
+                    let rest = world * bone_at(p) * Mat4::from_rotation_translation(Quat::from_array(b.rotation), Vec3::from(b.translation));
+                    let (_, r, _) = rest.to_scale_rotation_translation();
+                    self.physics.universal_joint(other, member, Mat4::from_rotation_translation(r, anchor), rest * geom, Some(ragdoll::limits(&gam, bone)));
+                }
+                // Кость-корень: оси ODE по умолчанию (X и Y мира), без упоров.
+                None => {
+                    let frame = Mat4::from_cols(Vec3::Z.extend(0.0), Vec3::X.extend(0.0), Vec3::Y.extend(0.0), anchor.extend(1.0));
+                    let now = self.physics.body_transform(member);
+                    self.physics.universal_joint(other, member, frame, now, None);
+                }
+            }
+        }
+        if std::env::var_os("EXM_DEBUG_RAGDOLL").is_some() {
+            for i in 0..gam.hier_geoms.len() {
+                let (bone, _, size) = ragdoll::geom_offset(&gam, i);
+                println!("  кукла {model}: геометрия {i} кость {} ({bone}) размер {size:.2?} к {:?} упоры {:.2?}", gam.bones[bone].name, ragdoll::link(&gam, i), ragdoll::limits(&gam, bone));
+            }
+        }
+        let splines = if as_rope {
+            let jointed: Vec<usize> = gam.hier_geoms.iter().map(|(_, b)| *b as usize).collect();
+            ragdoll::spline_neighbours(&gam, &jointed)
+        } else {
+            Vec::new()
+        };
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let script = self.script.as_ref()?;
+                let mut sh = script.shared.borrow_mut();
+                let (class, kind) = sh.world.class_of(proto);
+                let mut e = world::Entity::new(String::new(), proto.to_string(), class, kind, -1, None);
+                (e.pos, e.rot) = (pos, rot);
+                sh.world.add(e)
+            }
+        };
+        self.ragdolls.push(Ragdoll {
+            id,
+            handle,
+            model: std::sync::Arc::new(gam),
+            model_name: model.to_string(),
+            members,
+            extras,
+            externals: Vec::new(),
+            splines,
+            origin: world,
+            mass,
+            stretch,
+            as_rope,
+            enabled: true,
+            dies_at: None,
+            test_visibility: false,
+        });
+        Some(self.ragdolls.len() - 1)
+    }
+
+    /// `JointedObj::AddExternalJoint`: тело на кости-точке `lp` (первая её геометрия) висит в точке мира `at` на теле
+    /// `attach` или, без него, на мире.
+    fn add_external_joint(&mut self, r: usize, attach: Option<physics::RigidBodyHandle>, at: Vec3, lp: &str) {
+        let rg = &self.ragdolls[r];
+        let Some(bone) = rg.model.bones.iter().position(|b| b.name.eq_ignore_ascii_case(lp)) else { return };
+        let Some(i) = rg.model.hier_geoms.iter().position(|(_, b)| *b as usize == bone) else { return };
+        let member = rg.members[i].0;
+        let joint = self.physics.ball_joint(attach, member, at);
+        self.ragdolls[r].externals.push((joint, at, lp.to_string(), attach.is_none()));
+    }
+
+    /// Кукла из сейва (`JointedObj::_InternalPostLoad`): собрана заново из модели в начале координат, тела — на
+    /// записанные места со своими скоростями, внешние шарниры — к миру (как у оригинала), таймеры — оставшиеся.
+    fn load_ragdoll(&mut self, game: &Game, renderer: &mut Renderer, id: i32, proto: &str, node: &crate::formats::xml::Element) {
+        let Some(rt) = node.child("Runtime") else { return };
+        let f = |k: &str, d: f32| rt.attr_f32(k).unwrap_or(d);
+        let flag = |k: &str| rt.attr(k).is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        let vec = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
+        let quat = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 4).map(|v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
+        let Some(model) = rt.attr("ModelName").map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()) else { return };
+        let Some(r) = self.spawn_ragdoll(game, renderer, proto, &model, None, Mat4::IDENTITY, f("Mass", 10.0), f("Strech", 1.0), flag("AsRope"), Some(id)) else { return };
+        let state = |prefix: String| Some((vec(&format!("{prefix}_Pos"))?, quat(&format!("{prefix}_Rot"))?, vec(&format!("{prefix}_LinVel")).unwrap_or_default(), vec(&format!("{prefix}_Ang_vel")).unwrap_or_default()));
+        let members: Vec<physics::RigidBodyHandle> = self.ragdolls[r].members.iter().map(|m| m.0).collect();
+        for (i, body) in members.into_iter().enumerate() {
+            if let Some((p, q, v, w)) = state(format!("Member_{i}")) {
+                self.physics.set_body_state(body, p, q, v, w);
+            }
+        }
+        for n in 0..rt.attr("ESize").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) {
+            let bone = rt.attr(&format!("EMember_{n}_Idx")).and_then(|v| v.trim().parse::<usize>().ok());
+            let body = bone.and_then(|b| self.ragdolls[r].extras.iter().find(|e| e.0 == b)).map(|e| e.1);
+            if let (Some(body), Some((p, q, v, w))) = (body, state(format!("EMember_{n}"))) {
+                self.physics.set_body_state(body, p, q, v, w);
+            }
+        }
+        for i in 0..rt.attr("EJSize").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) {
+            let (Some(at), Some(lp)) = (vec(&format!("EJoint_{i}_Pos")), rt.attr(&format!("EJoint_{i}_LpName"))) else { continue };
+            self.add_external_joint(r, None, at, lp.trim());
+            if let Some(x) = self.ragdolls[r].externals.last_mut() {
+                x.3 = flag(&format!("EJoint_{i}_Static"));
+            }
+        }
+        if flag("DeadTimeActive") {
+            (self.ragdolls[r].dies_at, self.ragdolls[r].test_visibility) = (Some(self.clock + f("DeadTimer", 0.0) as f64), flag("TestVisibility"));
+        }
+        if rt.attr("Enabled").is_some_and(|v| matches!(v.trim(), "0" | "false")) {
+            let rg = &mut self.ragdolls[r];
+            rg.enabled = false;
+            let bodies: Vec<physics::RigidBodyHandle> = rg.members.iter().map(|m| m.0).chain(rg.extras.iter().map(|e| e.1)).collect();
+            for b in bodies {
+                self.physics.set_body_enabled(b, false);
+            }
+        }
+    }
+
+    /// Ход куклы для сейва (`JointedObj::SaveRuntimeValues`).
+    fn ragdoll_nodes(&self, rg: &Ragdoll) -> (bool, Vec<crate::formats::xml::Element>) {
+        let v = |v: Vec3| format!("{:.3} {:.3} {:.3}", v.x, v.y, v.z);
+        let mut rt = crate::formats::xml::Element::new("Runtime");
+        let left = rg.dies_at.map(|t| (t - self.clock).max(0.0));
+        rt.set("DeadTimeActive", left.is_some() as i32);
+        if let Some(t) = left {
+            rt.set("DeadTimer", format!("{t:.3}")).set("TestVisibility", rg.test_visibility as i32);
+        }
+        rt.set("DisableTimeActive", 0)
+            .set("AsRope", rg.as_rope as i32)
+            .set("Enabled", rg.enabled as i32)
+            .set("ModelName", &rg.model_name)
+            .set("Mass", format!("{:.3}", rg.mass))
+            .set("Size", rg.members.len())
+            .set("ESize", rg.extras.len());
+        let mut put = |rt: &mut crate::formats::xml::Element, prefix: String, body: physics::RigidBodyHandle| {
+            let (_, q, p) = self.physics.body_transform(body).to_scale_rotation_translation();
+            let (lin, ang) = self.physics.body_velocities(body);
+            rt.set(&format!("{prefix}_Pos"), v(p))
+                .set(&format!("{prefix}_Rot"), format!("{:.3} {:.3} {:.3} {:.3}", q.x, q.y, q.z, q.w))
+                .set(&format!("{prefix}_LinVel"), v(lin))
+                .set(&format!("{prefix}_Ang_vel"), v(ang));
+        };
+        for (i, m) in rg.members.iter().enumerate() {
+            put(&mut rt, format!("Member_{i}"), m.0);
+        }
+        for (n, (bone, body)) in rg.extras.iter().enumerate() {
+            put(&mut rt, format!("EMember_{n}"), *body);
+            rt.set(&format!("EMember_{n}_Idx"), *bone);
+        }
+        rt.set("Strech", format!("{:.3}", rg.stretch));
+        if !rg.externals.is_empty() {
+            rt.set("EJSize", rg.externals.len());
+            for (i, (_, at, lp, statics)) in rg.externals.iter().enumerate() {
+                rt.set(&format!("EJoint_{i}_Pos"), v(*at)).set(&format!("EJoint_{i}_LpName"), lp).set(&format!("EJoint_{i}_Static"), *statics as i32);
+            }
+        }
+        (false, vec![rt])
+    }
+
+    /// Ломаемый объект расстановки `placement` сорван (`keep_end`) или убран: провода на нём рвутся (`RopeObj::BreakOff`)
+    /// — модель провода прячется, вместо неё — кукла-верёвка `brokenRope` из модели обрыва, вытянутая так же, концы
+    /// (`LP_PART01`, `LP_PART02`) — на точках привязки: на этом объекте, если он сорван, на мире — у другого столба
+    /// (и у опор статики); на убранном объекте конец свободен. Уже оборванные провода, висевшие на этом объекте как на
+    /// мире, переходят на его тело (`ReattachExternalJoint`).
+    fn break_ropes(&mut self, game: &Game, level: &Level, renderer: &mut Renderer, placement: usize, keep_end: bool) {
+        let name = level.placements[placement].object.clone();
+        if name.is_empty() {
+            return;
+        }
+        let body = if keep_end { self.physics.breakable_body(placement) } else { None };
+        for rope in self.rope_links.remove(&name.to_ascii_lowercase()).unwrap_or_default() {
+            let Some(r) = self.ragdolls.iter().position(|x| x.id == rope) else { continue };
+            // Шарнир на мире: последний такой после первого, иначе первый (у оригинала флаг первого не проверяется).
+            let rg = &self.ragdolls[r];
+            let Some(&(joint, at, _, _)) = rg.externals.iter().skip(1).rev().find(|e| e.3).or(rg.externals.first()) else { continue };
+            let k = rg.externals.iter().position(|e| e.0 == joint).unwrap_or(0);
+            let lp = rg.externals[k].2.clone();
+            let Some(member) = rg.model.bones.iter().position(|b| b.name.eq_ignore_ascii_case(&lp)).and_then(|b| rg.model.hier_geoms.iter().position(|(_, x)| *x as usize == b)).map(|i| rg.members[i].0) else { continue };
+            self.physics.remove_joint(joint);
+            let new = self.physics.ball_joint(body, member, at);
+            self.ragdolls[r].externals[k].0 = new;
+        }
+        let wires: Vec<usize> = (0..level.wires.len()).filter(|w| !self.broken_wires.contains(w) && level.wires[*w].posts.iter().any(|p| p.0.eq_ignore_ascii_case(&name))).collect();
+        for w in wires {
+            let wire = &level.wires[w];
+            let Some(model) = wire.broken_model.clone() else { continue };
+            self.broken_wires.insert(w);
+            let p = &level.placements[wire.placement];
+            renderer.set_placement(wire.placement, Mat4::from_scale(Vec3::ZERO));
+            self.remove_wire_object(wire);
+            let Some(r) = self.spawn_ragdoll(game, renderer, "brokenRope", &model, None, Mat4::from_rotation_translation(p.rot, p.pos), 1.0, p.scale.z, true, None) else { continue };
+            let id = self.ragdolls[r].id;
+            for (j, (post, at)) in wire.posts.iter().enumerate() {
+                let this = post.eq_ignore_ascii_case(&name);
+                if this && !keep_end {
+                    continue;
+                }
+                self.add_external_joint(r, if this { body } else { None }, *at, &format!("LP_PART0{}", j + 1));
+                if !this && !post.is_empty() {
+                    self.rope_links.entry(post.to_ascii_lowercase()).or_default().push(id);
+                }
+            }
+            (self.ragdolls[r].dies_at, self.ragdolls[r].test_visibility) = (Some(self.clock + 60.0), true);
+        }
+    }
+
+    /// Объект провода в реестре (`RopeObj::BreakOff` → `Remove`): узнаётся по точке привязки первого столба — в сейв он
+    /// больше не попадает.
+    fn remove_wire_object(&mut self, wire: &crate::level::Wire) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let tie = wire.posts[0].1;
+        let found = sh.world.entities.iter().find(|e| {
+            e.alive && e.class == "RopeObj" && sh.world.src.get(&e.id).and_then(|n| n.children_named("Post").next()).and_then(|p| p.attr_floats("PostTiePos")).is_some_and(|v| v.len() >= 3 && Vec3::new(v[0], v[1], v[2]).distance(tie) < 0.01)
+        });
+        if let Some(id) = found.map(|e| e.id) {
+            sh.world.remove(id);
+        }
+    }
+
+    /// `JointedObj::InitImpulses`: каждое тело — прочь от `from` по линии к середине куклы, вверх всегда (взрыв сверху
+    /// не вбивает тело в землю).
+    fn ragdoll_impulse(&mut self, r: usize, from: Vec3, force: f32) {
+        let rg = &self.ragdolls[r];
+        let mut dir = (rg.origin.w_axis.truncate() - from).normalize_or_zero();
+        dir.y = dir.y.abs();
+        if std::env::var_os("EXM_DEBUG_RAGDOLL").is_some() {
+            println!("кукла {r}: толчок {force:.1} по {dir:.2?}");
+        }
+        let bodies: Vec<physics::RigidBodyHandle> = rg.members.iter().map(|m| m.0).chain(rg.extras.iter().map(|e| e.1)).collect();
+        for b in bodies {
+            self.physics.push_body(b, dir * force);
+        }
+    }
+
+    /// Куклы (`JointedObj::Update`): погибшие пешеходы становятся куклами; кости — за телами; тело, снесённое за край
+    /// карты, выключается; улёгшаяся на землю кукла (кроме провода) выключается целиком (`CheckDisablePhysics`); по
+    /// таймеру — убирается, а с проверкой видимости — только когда её не видно.
+    fn sync_ragdolls(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        if let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) {
+            let sh = shared.borrow();
+            for id in std::mem::take(&mut self.placed_moves) {
+                let (Some(&h), Some(e)) = (self.placed_models.get(&id), sh.world.get(id)) else { continue };
+                renderer.set_dynamic(h, Mat4::from_scale_rotation_translation(Vec3::splat(e.scale), e.rot, e.pos));
+                if let Some(&body) = self.walker_bodies.get(&id) {
+                    self.physics.place_car(body, e.pos, Some(e.rot));
+                }
+            }
+            // Пешеход убран (конец ли пути, скрипт ли) — его тела больше нет.
+            let gone: Vec<i32> = self.walker_bodies.keys().copied().filter(|&id| !sh.world.get(id).is_some_and(|e| e.alive)).collect();
+            drop(sh);
+            for id in gone {
+                if let Some(body) = self.walker_bodies.remove(&id) {
+                    self.physics.remove_body(body);
+                }
+                self.walker_colliders.retain(|_, w| *w != id);
+            }
+        }
+        for (id, cause) in std::mem::take(&mut self.pending_ragdolls) {
+            let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { break };
+            let Some((pos, rot, proto, model)) = shared.borrow().world.get(id).map(|e| (e.pos, e.rot, e.prototype.clone(), e.model.clone())) else { continue };
+            let model = model.or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase));
+            // Узел пешехода переходит кукле (`m_physicBody->m_Node = nullptr`), пешеход убирается.
+            if let (Some(model), Some(handle)) = (model, self.placed_models.remove(&id)) {
+                let mass = game.prototype_f32(&proto, "Mass").unwrap_or(1.0);
+                if let Some(r) = self.spawn_ragdoll(game, renderer, "RagDoll", &model, Some(handle), Mat4::from_rotation_translation(rot, pos), mass, 1.0, false, None) {
+                    if let Some((at, force)) = cause {
+                        self.ragdoll_impulse(r, at, force);
+                    }
+                    (self.ragdolls[r].dies_at, self.ragdolls[r].test_visibility) = (Some(self.clock + 60.0), true);
+                }
+            }
+            let mut sh = shared.borrow_mut();
+            sh.world.walkers.remove(&id);
+            sh.world.commands.push(Command::Kill(id));
+        }
+        let broken: Vec<(usize, bool)> = self.physics.take_broken().into_iter().map(|p| (p, true)).chain(std::mem::take(&mut self.rope_breaks)).collect();
+        for (placement, keep_end) in broken {
+            self.break_ropes(game, level, renderer, placement, keep_end);
+        }
+        let size = level.terrain.world_size();
+        let mut gone = Vec::new();
+        for (r, rg) in self.ragdolls.iter_mut().enumerate() {
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            let mut bodies = Vec::with_capacity(rg.members.len());
+            for m in rg.members.iter_mut() {
+                let at = self.physics.body_transform(m.0);
+                let p = at.w_axis.truncate();
+                if m.1 && (p.x < 0.0 || p.z < 0.0 || p.x >= size || p.z >= size || p.y <= -1000.0 || p.y >= 10000.0) {
+                    m.1 = false;
+                    self.physics.set_body_enabled(m.0, false);
+                }
+                bodies.push(m.1.then_some(at));
+                if m.1 {
+                    (lo, hi) = (lo.min(p), hi.max(p));
+                }
+            }
+            let center = if lo.x <= hi.x { (lo + hi) * 0.5 } else { rg.origin.w_axis.truncate() };
+            if std::env::var_os("EXM_DEBUG_RAGDOLL").is_some() && (self.clock * 60.0).round() as u64 % 60 == 0 {
+                let ground = level.terrain.height(center.x, center.z);
+                println!("кукла {r} ({}): середина {center:.2?} над землёй {:.2} размах {:.2?} тел {} якорей {} включена {}", rg.model_name, center.y - ground, hi - lo, rg.members.len(), rg.extras.len(), rg.enabled);
+            }
+            if rg.enabled {
+                let pose = crate::ragdoll::pose(&rg.model, &bodies, rg.origin, &rg.splines);
+                let base = Mat4::from_translation(center);
+                let inv = base.inverse();
+                renderer.set_dynamic(rg.handle, base);
+                renderer.set_dynamic_pose(rg.handle, pose.into_iter().map(|m| inv * m).collect());
+                // Улеглась: каждое тело почти стоит и лежит у земли — физика выключается (провод держат шарниры).
+                if !rg.as_rope {
+                    let resting = rg.members.iter().filter(|m| m.1).all(|m| {
+                        let (v, w) = self.physics.body_velocities(m.0);
+                        let p = self.physics.body_transform(m.0).w_axis.truncate();
+                        v.length_squared() <= 0.01 && w.length_squared() <= 0.2 && (p.y - level.terrain.height(p.x, p.z)).abs() <= 0.2
+                    });
+                    if resting {
+                        rg.enabled = false;
+                        for b in rg.members.iter().map(|m| m.0).chain(rg.extras.iter().map(|e| e.1)) {
+                            self.physics.set_body_enabled(b, false);
+                        }
+                    }
+                }
+            }
+            if rg.dies_at.is_some_and(|t| self.clock >= t) && !(rg.test_visibility && renderer.sphere_visible(center, (hi - lo).length().max(1.0) * 0.5 + 1.0)) {
+                gone.push(r);
+            }
+        }
+        for r in gone.into_iter().rev() {
+            let rg = self.ragdolls.remove(r);
+            for b in rg.members.iter().map(|m| m.0).chain(rg.extras.iter().map(|e| e.1)) {
+                self.physics.remove_body(b);
+            }
+            renderer.release_dynamic(rg.handle);
+            if let Some(s) = self.script.as_ref() {
+                s.shared.borrow_mut().world.remove(rg.id);
+            }
+        }
     }
 
     /// Разобрать модель на обломки (`CreateBrokenObj` → `CompositeObj::Init`): каждая геометрия кости — коробка своей

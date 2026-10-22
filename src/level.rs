@@ -150,6 +150,14 @@ pub struct Light {
     pub sky_dome_factor: f32,
 }
 
+/// Провод (`RopeObj`): его расстановка (растянутая модель), столбы — имя ломаемого объекта (`ServerObjName`, у опор
+/// статики пусто) и точка привязки (`PostTiePos`), модель оборванного (`BrokenModel` прототипа).
+pub struct Wire {
+    pub placement: usize,
+    pub posts: [(String, Vec3); 2],
+    pub broken_model: Option<String>,
+}
+
 pub struct Level {
     pub name: String,
     pub dir: PathBuf,
@@ -170,6 +178,7 @@ pub struct Level {
     pub roads: Vec<crate::roads::RoadBatch>,
     pub grass: PathBuf,
     pub placements: Vec<Placement>,
+    pub wires: Vec<Wire>,
     /// Источники звука обстановки из `world.xml` (`SgSoundSourceNode`: ветер, вода): звук, место, петля.
     pub sounds: Vec<(String, Vec3, bool)>,
     /// Частицы обстановки из `world.xml` (`SgParticlesNode`: дым, огонь): система и матрица узла.
@@ -399,12 +408,13 @@ impl Level {
             Err(e) => eprintln!("world.xml: {e:#}"),
         }
         let mut player = None;
+        let mut wires = Vec::new();
         let mut vehicles = Vec::new();
         let mut targets = Vec::new();
         match read_scene(&file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
                 collect_scene(&scene, game, &terrain, &mut placements, &mut targets);
-                collect_wires(&scene, game, &mut placements);
+                collect_wires(&scene, game, &mut placements, &mut wires);
                 player = find_player(&scene);
                 collect_vehicles(&scene, game, &mut vehicles);
             }
@@ -435,6 +445,7 @@ impl Level {
             roads,
             grass,
             placements,
+            wires,
             sounds,
             particles,
             camera,
@@ -810,7 +821,7 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
 
 /// Провода (`Class="RopeObj"`): модель лежит вдоль своей оси Z и растягивается от одной точки
 /// привязки (`PostTiePos`) до другой, как в `ropeobj.cpp` оригинала. Провис — в самой модели.
-fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
+fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>, wires: &mut Vec<Wire>) {
     // Протяжённость модели по Z: (начало, длина).
     let mut spans: HashMap<String, Option<(f32, f32)>> = HashMap::new();
     for obj in scene.children_named("Object") {
@@ -818,10 +829,11 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
         if !game.prototype_attr(proto, "Class").is_some_and(|c| c == "RopeObj") {
             continue;
         }
-        let ties: Vec<Vec3> = obj
+        let posts: Vec<(String, Vec3)> = obj
             .children_named("Post")
-            .filter_map(|post| post.attr_floats("PostTiePos").filter(|p| p.len() >= 3).map(|p| Vec3::new(p[0], p[1], p[2])))
+            .filter_map(|post| post.attr_floats("PostTiePos").filter(|p| p.len() >= 3).map(|p| (post.attr("ServerObjName").unwrap_or("").trim().to_string(), Vec3::new(p[0], p[1], p[2]))))
             .collect();
+        let ties: Vec<Vec3> = posts.iter().map(|p| p.1).collect();
         let (Some(model), [from, to]) = (game.prototype_model(proto), ties.as_slice()) else { continue };
         let model = model.to_ascii_lowercase();
         let span = *spans.entry(model.clone()).or_insert_with(|| {
@@ -839,6 +851,8 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>) {
         let x = Vec3::Y.cross(z).try_normalize().unwrap_or(Vec3::X);
         let rot = Quat::from_mat3(&Mat3::from_cols(x, z.cross(x), z));
         let stretch = distance / length;
+        let broken_model = game.prototype_attr(proto, "BrokenModel").map(|m| m.trim().to_ascii_lowercase()).filter(|m| game.model_file(m).is_some());
+        wires.push(Wire { placement: out.len(), posts: [posts[0].clone(), posts[1].clone()], broken_model });
         out.push(Placement {
             model,
             pos: *from - z * (start * stretch),
