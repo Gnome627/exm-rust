@@ -672,7 +672,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит. Окно
                     // сообщения триггера держит всё (`DoModal` с паузой).
                     // Меню игры ставит на паузу всё (`SetGameMenuMode`, модальное окно).
-                    let modal = drive.modal() || menu.pauses() || drive.paused;
+                    // Справка — модальное окно, как окно сообщения.
+                    let modal = drive.modal() || menu.pauses() || drive.paused || hud.help_open();
                     let paused = (hud.inventory_open() && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if !hud.inventory_open() && !modal {
@@ -1058,7 +1059,7 @@ impl App {
             if state.free {
                 continue;
             }
-            let was_open = hud.inventory_open();
+            let was_open = hud.inventory_open() || hud.help_open();
             let ask = handle_impulse(ev, &mut self.imp, &self.game, &self.level, drive, hud, menu_open);
             let moved = ev.name() == "IM_GAME_MS_MOVE" && ev.state && (self.imp.peek("IM_GAME_DRAG_CAMERA") || !menu_open && !hud.inventory_open() && !drive.modal());
             // `OnGameMouse`: сдвиг мыши вращает камеру — по движению мыши, когда нет модального окна, или с зажатым
@@ -1067,8 +1068,9 @@ impl App {
                 let (dx, dy) = std::mem::take(&mut self.mouse_delta);
                 drive.turn_camera(dx, dy);
             }
-            // Открылась панель (модальное окно): нажатое сбрасывается, мышь — окну (`GUI_BeginModalDlg`).
-            let opened = !was_open && hud.inventory_open();
+            // Открылась панель или справка (модальное окно, `HelpManager::ShowHelp` → `ShowWindow(…, modal)`): нажатое
+            // сбрасывается, мышь — окну (`GUI_BeginModalDlg`).
+            let opened = !was_open && (hud.inventory_open() || hud.help_open());
             match ask {
                 ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
@@ -1277,7 +1279,7 @@ impl App {
             }
             audio.ui(&self.game, audio::FROM_HUD, std::mem::take(&mut hud.ui.sounds));
             audio.ambient(hud.take_ambient());
-            paused |= (hud.inventory_open() && drive.in_town.is_none()) || drive.modal();
+            paused |= (hud.inventory_open() && drive.in_town.is_none()) || hud.help_open() || drive.modal();
             audio.fight(std::mem::take(&mut drive.fight_events));
             let requests = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().music)).unwrap_or_default();
             audio.script_music(requests);
@@ -1493,7 +1495,8 @@ impl App {
             // Окно снаряжения ставит игру на паузу, окно сообщения триггера — тоже, и катсцену с ней.
             // Меню игры держит всё, как окно сообщения триггера (`SetGameMenuMode`, модальное окно).
             let waits = drive.modal() || self.menu.as_ref().is_some_and(|m| m.pauses());
-            let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open()) || waits;
+            // Справка — модальное окно: в одиночной игре мир стоит (в сетевой паузы не будет).
+            let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open()) || waits;
             // Пауза (`IM_PAUSE` → `CServer::SetPause`): мир не идёт, как под модальным окном.
             if modal || drive.paused {
                 state.pending = 0.0;
