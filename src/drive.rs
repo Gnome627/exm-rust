@@ -3200,28 +3200,29 @@ impl Drive {
         let overturned = place.y_axis.truncate().y < -0.2;
         let pos = found.unwrap_or(my);
         if (found.is_some() || overturned) && ((my.x - pos.x).hypot(my.z - pos.z) > 1.0 || overturned) {
-            self.set_player_on_ground(level, pos);
+            self.put_on_ground(level, 0, pos);
         }
     }
 
-    /// `Vehicle::SetGamePositionOnGround(pos, true, false)`: на землю под точкой (с постройками и дорогами), на высоту
-    /// колеса, курс — по склону рельефа.
-    fn set_player_on_ground(&mut self, level: &Level, pos: Vec3) {
+    /// `Vehicle::SetGamePositionOnGround(pos, true, false)` машине по номеру связи (0 — игрок): высота точки не важна —
+    /// земля под ней лучом сверху (`GetHeightWithCollisions`: с 3000 м, с постройками и дорогами), над ней — высота
+    /// колеса (`hover_height`, без колёс — половина высоты машины), курс прежний, наклон — по нормали рельефа (`getNormal`).
+    fn put_on_ground(&mut self, level: &Level, n: usize, pos: Vec3) {
+        let Some(unit) = self.unit_by_link(n) else { return };
+        const TOP: f32 = 3000.0;
         let terrain = level.terrain.height(pos.x, pos.z);
-        let top = pos.y.max(terrain) + 3.0;
-        let ground = self.physics.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top - terrain + 1.0).map_or(terrain, |d| top - d);
-        let hover = self.player.car.hover_height().unwrap_or(self.player.size.y * 0.5);
-        // Нормаль рельефа (`getNormal`).
+        let ground = self.physics.static_ray(Vec3::new(pos.x, TOP, pos.z), -Vec3::Y, TOP + 100.0).map_or(terrain, |d| TOP - d);
+        let hover = unit.car.hover_height().unwrap_or(unit.size.y * 0.5);
         let h = |x: f32, z: f32| level.terrain.height(x, z);
         let normal = Vec3::new(h(pos.x - 1.0, pos.z) - h(pos.x + 1.0, pos.z), 2.0, h(pos.x, pos.z - 1.0) - h(pos.x, pos.z + 1.0)).normalize();
-        let place = self.physics.car_transform(&self.player.car);
+        let place = self.physics.car_transform(&unit.car);
         let dir = place.z_axis.truncate();
         let projected = dir - normal * dir.dot(normal);
         let rot = (projected.length_squared() > 0.001).then(|| {
             let z = projected.normalize();
             Quat::from_mat3(&Mat3::from_cols(normal.cross(z), normal, z))
         });
-        let body = self.player.car.body();
+        let body = unit.car.body();
         self.physics.place_car(body, Vec3::new(pos.x, ground + hover, pos.z), rot);
     }
 
@@ -4580,6 +4581,10 @@ impl Drive {
         self.deferred = wait;
         for command in now {
             match command {
+                Command::SetPositionOnGround(id, p) if self.entities.iter().any(|e| *e == Some(id)) => {
+                    let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
+                    self.put_on_ground(level, n, p);
+                }
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.entities.iter().any(|e| *e == Some(id)) => {
                     let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
                     let rot = match command {

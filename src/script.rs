@@ -859,7 +859,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         None => Ok(Value::Nil),
                     }
                 }),
-                "SetPosition" | "SetGamePositionOnGround" => f!(move |lua, (_, v): (Value, Value)| {
+                "SetPosition" | "SetGamePositionOnGround" => {
+                    let ground_call = key == "SetGamePositionOnGround";
+                    f!(move |lua, (_, v): (Value, Value)| {
                     if let Some(p) = read_vector(&v) {
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
@@ -867,7 +869,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         if let Some(e) = sh.world.get_mut(id) {
                             e.pos = p;
                         }
-                        sh.world.commands.push(Command::SetPosition(id, p));
+                        // Высоту и наклон машины на земле ставит бой (рельеф, постройки, колёса).
+                        let on_ground = ground_call && sh.world.get(id).is_some_and(|e| matches!(e.kind, Kind::Vehicle(_)));
+                        sh.world.commands.push(if on_ground { Command::SetPositionOnGround(id, p) } else { Command::SetPosition(id, p) });
                         // Станции тарелки едут с ней (`Boss04::SetPosition`): со сдвигом корпуса.
                         for (c, sp, _) in boss04_stations(&sh.world, id) {
                             let to = p + (sp - old.unwrap_or(p));
@@ -876,7 +880,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         }
                     }
                     Ok(())
-                }),
+                    })
+                }
                 "GetSize" => f!(move |lua, _: Value| {
                     let size = shared(lua).borrow().world.get(id).map_or(Vec3::ONE, |e| e.size);
                     vector(lua, size)

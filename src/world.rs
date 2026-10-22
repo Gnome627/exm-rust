@@ -96,6 +96,8 @@ impl Entity {
 #[derive(Debug, Clone)]
 pub enum Command {
     SetPosition(i32, Vec3),
+    /// `Vehicle::SetGamePositionOnGround`: на землю под точкой, на высоту колеса, по склону.
+    SetPositionOnGround(i32, Vec3),
     SetRotation(i32, Quat),
     SetHealth(i32, f32),
     Kill(i32),
@@ -195,7 +197,7 @@ impl Command {
     /// Кому команда.
     pub fn target(&self) -> i32 {
         match *self {
-            Command::SetPosition(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
+            Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,

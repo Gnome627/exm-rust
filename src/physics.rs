@@ -172,6 +172,8 @@ pub struct Physics {
     /// Коллайдер рельефа и коллайдеры дорог: колесо на дороге держится как на асфальте.
     terrain: Option<ColliderHandle>,
     roads: HashSet<ColliderHandle>,
+    /// Высоты рельефа: тело машины, ушедшее серединой под поверхность, heightfield уже не видит (`unbury`).
+    ground: Terrain,
     /// Грунт под колесом: трение и сопротивление качению по ячейкам карты тайлов
     /// (`data/tiles/TilesProps.xml`).
     soil: Vec<(f32, f32)>,
@@ -246,6 +248,13 @@ impl PhysicsHooks for Hooks<'_> {
     /// оси — в полтора раза больше (`mu2`). Грунт — тайл рельефа под точкой касания (`SoilProps::m_friction`); дорога и
     /// постройки — 1.
     fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        // Рельеф выталкивает только вверх, как рельеф ODE оригинала (нормаль — нормаль поверхности, глубина — под
+        // высотой). Треугольники heightfield двусторонние: тело, чья середина ушла под поверхность, rapier толкал вниз,
+        // и машина, поставленная частично в землю, проваливалась. Нормаль касания смотрит от первого коллайдера ко второму.
+        let side = if Some(c.collider1) == self.terrain { 1.0 } else if Some(c.collider2) == self.terrain { -1.0 } else { 0.0 };
+        if c.normal.y * side < 0.0 {
+            *c.normal = -*c.normal;
+        }
         let (axle, other) = match (self.wheel_axles.get(&c.collider1), self.wheel_axles.get(&c.collider2)) {
             (Some(a), _) => (*a, c.collider2),
             (_, Some(a)) => (*a, c.collider1),
@@ -386,7 +395,8 @@ impl Physics {
         let terrain_collider = colliders.insert_with_parent(
             ColliderBuilder::heightfield(heights, Vector3::new(size, 1.0, size))
                 .translation(Vector3::new(size * 0.5, 0.0, size * 0.5))
-                .friction(1.0),
+                .friction(1.0)
+                .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS),
             world_body,
             &mut bodies,
         );
@@ -421,6 +431,7 @@ impl Physics {
             touching: HashSet::new(),
             impacts: Vec::new(),
             terrain: Some(terrain_collider),
+            ground: terrain.clone(),
             roads: HashSet::new(),
             soil: Vec::new(),
             soil_splash: Vec::new(),
@@ -1001,6 +1012,52 @@ impl Physics {
         body
     }
 
+    /// Рельеф ODE оригинала — объём: всё, что ниже высоты в точке, касается его на глубину `h − y` и выталкивается
+    /// вверх. Heightfield rapier — только поверхность: форма, целиком ушедшая под неё, его не касается, а ушедшая
+    /// серединой — толкается вниз. Если середина любой формы машины (корпус, колёса) ниже рельефа, машина целиком
+    /// поднимается на глубину самой низкой своей точки, движение вниз гасится.
+    fn unbury(&mut self, chassis: RigidBodyHandle) {
+        let bodies: Vec<RigidBodyHandle> = std::iter::once(chassis).chain(self.wheel_bodies(chassis)).collect();
+        let mut buried = false;
+        let mut depth = 0.0f32;
+        for &b in &bodies {
+            let Some(rb) = self.bodies.get(b) else { continue };
+            if !rb.is_dynamic() || !rb.is_enabled() {
+                return;
+            }
+            for &c in rb.colliders() {
+                let Some(co) = self.colliders.get(c) else { continue };
+                let pos = co.position();
+                let center = pos.translation.vector;
+                buried |= center.y < self.ground.height(center.x, center.z);
+                let points: Vec<Point3<f32>> = match co.shape().as_cuboid() {
+                    Some(cube) => {
+                        let h = cube.half_extents;
+                        (0..8).map(|i| pos * Point3::new(if i & 1 == 0 { -h.x } else { h.x }, if i & 2 == 0 { -h.y } else { h.y }, if i & 4 == 0 { -h.z } else { h.z })).collect()
+                    }
+                    None => {
+                        let aabb = co.compute_aabb();
+                        vec![Point3::new(center.x, aabb.mins.y, center.z)]
+                    }
+                };
+                for p in points {
+                    depth = depth.max(self.ground.height(p.x, p.z) - p.y);
+                }
+            }
+        }
+        if !buried || depth <= 0.0 {
+            return;
+        }
+        for b in bodies {
+            let rb = &mut self.bodies[b];
+            let mut iso = *rb.position();
+            iso.translation.vector.y += depth;
+            rb.set_position(iso, true);
+            let v = *rb.linvel();
+            rb.set_linvel(Vector3::new(v.x, v.y.max(0.0), v.z), true);
+        }
+    }
+
     /// Поднять тело на высоту `y` (середина ушла под рельеф): движение вниз гасится.
     pub fn lift_body(&mut self, body: RigidBodyHandle, y: f32) {
         if let Some(b) = self.bodies.get_mut(body) {
@@ -1376,6 +1433,9 @@ impl Physics {
     /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
     pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [&mut Car]) {
         self.remember_poses();
+        for body in std::iter::once(car.body).chain(parked.iter().map(|c| c.body)) {
+            self.unbury(body);
+        }
         let t0 = std::time::Instant::now();
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
