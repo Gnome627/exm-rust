@@ -170,7 +170,7 @@ const GAME_MENU_LOGO: Rect = Rect { x: 118.0, y: 8.0, w: 295.0, h: 72.0 };
 const GAME_MENU_ITEM_H: f32 = 42.0;
 /// Полоса прокрутки (`ScrollWnd` с панелью `scrollPaneName` из `Scrolls` в `frames.xml`): ширина
 /// полосы, размер бегунка и кнопок, картинка бегунка, панели полосы и кнопок.
-struct ScrollPane {
+pub(super) struct ScrollPane {
     bar_width: f32,
     thumb: (f32, f32),
     btn: (f32, f32),
@@ -181,7 +181,7 @@ struct ScrollPane {
 }
 
 impl ScrollPane {
-    fn load(game: &Game, name: &str) -> Option<ScrollPane> {
+    pub(super) fn load(game: &Game, name: &str) -> Option<ScrollPane> {
         let path = game.config_str("ui_pathToFrames").unwrap_or("data\\if\\frames\\frames.xml").to_string();
         let doc = super::game_path(game, &path).and_then(|p| crate::formats::xml::load(&p).ok())?;
         fn find<'a>(e: &'a crate::formats::xml::Element, name: &str) -> Option<&'a crate::formats::xml::Element> {
@@ -207,7 +207,7 @@ impl ScrollPane {
     }
 
     /// Ширина полосы с кнопками (`GetWidth`).
-    fn width(&self) -> f32 {
+    pub(super) fn width(&self) -> f32 {
         self.bar_width.max(self.btn.0).max(self.thumb.0)
     }
 }

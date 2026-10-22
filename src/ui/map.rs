@@ -212,6 +212,8 @@ pub struct LocalMapView {
     trade_ctrls: Vec<usize>,
     txt_diz: Option<TextBox>,
     sell_list: Option<usize>,
+    /// Ширина вертикальной полосы прокрутки списка цен (`ListBoxWnd` создаёт её всегда, `scrollPaneName`).
+    sell_scroll_w: f32,
     btn_trade: Option<usize>,
     btn_clans: Option<usize>,
     emboss_trade: Option<usize>,
@@ -347,6 +349,10 @@ impl LocalMapView {
             ui.wnds[b].style |= WS_NOFRAME;
             captions.insert(b, std::mem::take(&mut ui.wnds[b].caption));
         }
+        let sell_scroll_w = find(ui, "wndSellList")
+            .and_then(|p| ui.wnds[p].attrs.get("scrollPaneName").cloned())
+            .and_then(|n| super::menu::ScrollPane::load(game, n.trim()))
+            .map_or(0.0, |s| s.width());
         let sell_list = find(ui, "wndSellList").map(|p| {
             let l = ui.from_pattern(p, "MapSellList");
             ui.reparent(l, info);
@@ -390,6 +396,7 @@ impl LocalMapView {
             trade_ctrls,
             txt_diz,
             sell_list,
+            sell_scroll_w,
             btn_trade,
             btn_clans,
             emboss_trade,
@@ -1161,7 +1168,9 @@ impl LocalMapView {
     /// ширины), черта между строками.
     fn paint_sell(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         let w = &ui.wnds[id];
-        let c = w.client();
+        // `ListBoxWnd::GetClientBounds`: без вертикальной полосы прокрутки справа (и левый край ещё раз — так у оригинала).
+        let mut c = w.client();
+        c.w = (c.w - self.sell_scroll_w - w.client_edges[0]).max(0.0);
         let col = c.w * 0.333_333_34;
         let bar = ui.pane_bar_used(SELL_LINE_PANE, 0);
         let clip = clipped.intersect(&Rect::new(original.x + c.x, original.y + c.y, c.w, c.h));
