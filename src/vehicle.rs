@@ -154,6 +154,8 @@ pub struct WheelSpec {
     pub mass: f32,
     pub cfm: f32,
     pub erp: f32,
+    /// Тип колеса для брызг и дыма (`EffectType` прототипа колеса, без него — `BIG`): `ET_PS_<тип>…SPLASH`.
+    pub effect_type: String,
 }
 
 /// Двигатель и ходовая — числа прототипа машины, кабины и шасси (`Vehicle::_KeepGearBox`).
@@ -351,6 +353,7 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
             mass: game.prototype_f32(proto, "Mass").unwrap_or(10.0).max(0.1),
             cfm: game.prototype_f32(proto, "SuspensionCFM").unwrap_or(0.1).max(0.000_01),
             erp: game.prototype_f32(proto, "SuspensionERP").unwrap_or(0.8).clamp(0.01, 1.0),
+            effect_type: game.prototype_attr(proto, "EffectType").map(str::trim).filter(|t| !t.is_empty()).unwrap_or("BIG").to_string(),
         });
     }
     if spec.wheels.is_empty() {

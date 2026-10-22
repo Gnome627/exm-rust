@@ -62,6 +62,21 @@ struct BreakableBody {
     loose_steps: u32,
 }
 
+/// Касание колеса с рельефом или дорогой на этом шаге (`CollideWheelAndLandscape`, `CollideWheelAndAsphalt`).
+pub struct WheelTouch {
+    pub wheel: usize,
+    /// Тип колеса для брызг (`EffectType`).
+    pub effect_type: String,
+    pub point: Vec3,
+    /// Нормаль касания — вверх от земли.
+    pub normal: Vec3,
+    /// Дорога (у оригинала — брызги типа 1000), иначе рельеф.
+    pub road: bool,
+    /// Скорость колеса и разница скорости обода с ней (`GetRimSpeed` − `GetSpeed`): скольжение.
+    pub velocity: Vec3,
+    pub slip: f32,
+}
+
 /// Ход машины для пересборки (`Physics::motion`).
 pub struct Motion {
     lin: Vector3<f32>,
@@ -321,6 +336,8 @@ pub struct Car {
     top_speed: f32,
     /// Колёса: радиус, масса, осталось ли колесо на месте.
     wheel_props: Vec<(f32, f32, bool)>,
+    /// Тип колеса для брызг (`WheelSpec::effect_type`).
+    wheel_effects: Vec<String>,
     /// Передача, обороты, ручной тормоз, сколько колёс касается земли.
     pub gear: usize,
     pub rpm: f32,
@@ -837,6 +854,41 @@ impl Physics {
     }
 
     /// Убрать машину из мира насовсем: тело с коллайдерами корпуса (машину пересобирают).
+    /// Касания колёс машины с рельефом и дорогами (у прочего — построек, машин — брызг нет: `CollideWheelDefault`).
+    pub fn wheel_touches(&self, car: &Car) -> Vec<WheelTouch> {
+        let Some(ws) = self.car_wheels.get(&car.body) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (i, w) in ws.iter().enumerate() {
+            let Some(w) = w else { continue };
+            let found = self.narrow.contact_pairs_with(w.collider).filter(|p| p.has_any_active_contact).find_map(|p| {
+                let other = if p.collider1 == w.collider { p.collider2 } else { p.collider1 };
+                let road = self.roads.contains(&other);
+                if !road && Some(other) != self.terrain {
+                    return None;
+                }
+                let m = p.manifolds.iter().find(|m| !m.data.solver_contacts.is_empty())?;
+                let point = m.data.solver_contacts[0].point;
+                let n = m.data.normal;
+                let n = if n.y < 0.0 { -n } else { n };
+                Some((Vec3::new(point.x, point.y, point.z), Vec3::new(n.x, n.y, n.z), road))
+            });
+            let Some((point, normal, road)) = found else { continue };
+            let b = &self.bodies[w.body];
+            let (v, spin) = (*b.linvel(), *b.angvel());
+            let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
+            out.push(WheelTouch {
+                wheel: i,
+                effect_type: car.wheel_effects.get(i).cloned().unwrap_or_else(|| "BIG".into()),
+                point,
+                normal,
+                road,
+                velocity: Vec3::new(v.x, v.y, v.z),
+                slip: (spin.norm() * radius - v.norm()).abs(),
+            });
+        }
+        out
+    }
+
     /// Ход машины: скорости корпуса, колёса (поза относительно корпуса — сжатие подвески — и скорости), коробка
     /// передач. Пересборка (`rebuild_player`) переносит его на новое тело: у оригинала смена части (`SetPartByName`)
     /// тела не пересоздаёт, и машина едет дальше, как ехала.
@@ -1477,6 +1529,7 @@ impl Physics {
             engine: spec.engine,
             top_speed: spec.max_speed / 3.6,
             wheel_props: spec.wheels.iter().map(|w| (w.radius, w.mass, true)).collect(),
+            wheel_effects: spec.wheels.iter().map(|w| w.effect_type.clone()).collect(),
             gear: 0,
             rpm: 0.0,
             recent_rpm: std::collections::VecDeque::new(),

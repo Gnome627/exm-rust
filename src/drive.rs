@@ -1605,6 +1605,15 @@ struct Wave {
     gun: Option<usize>,
 }
 
+/// Брызги колеса: эффект, тип поверхности (у оригинала `m_SplashType`: дорога — 1000), место, узел рендера.
+struct Splash {
+    effect: String,
+    surface: Option<String>,
+    at: Vec3,
+    key: Option<u64>,
+    made: bool,
+}
+
 /// Ящик (`Chest`): объект реестра со складом (содержимое — в `World::repos`), тело и модель.
 /// Выпавший из машины (`vanishingChest`) живёт `LifeTime` секунд, ящики сцены — всегда.
 pub struct Chest {
@@ -1778,6 +1787,11 @@ pub struct Drive {
     /// Нажаты ли импульсы групп оружия (`IM_CAR_FIRE_0`…`4` или `IM_CAR_FIRE_ALL`).
     pub fire_groups: [bool; crate::weapongroups::GROUPS],
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
+    /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
+    /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
+    splashes: HashMap<(physics::RigidBodyHandle, usize), Splash>,
+    splash_free: Vec<u64>,
+    wheel_hit_timer: HashMap<(physics::RigidBodyHandle, usize), f32>,
     /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
     /// (`BulletLauncher`: `barrelNode->AddChild(tracerNode)`) и едет с машиной; у машины концы — в осях её корпуса,
     /// у турели — в мире.
@@ -2157,6 +2171,9 @@ impl Drive {
             firing: false,
             fire_groups: [false; crate::weapongroups::GROUPS],
             tracers: Vec::new(),
+            splashes: HashMap::new(),
+            splash_free: Vec::new(),
+            wheel_hit_timer: HashMap::new(),
             seed: 0x2545_f491,
             shots: 0,
             hits: 0,
@@ -2974,6 +2991,17 @@ impl Drive {
     /// Частицы разовых эффектов боя и скриптов, модели частиц, осколки `PhysicModel` (`particleSplinter`: модель с
     /// массой, своей физикой и таймером гибели).
     fn sync_effects(&mut self, game: &Game, renderer: &mut Renderer) {
+        // Брызги колёс: отпущенные доигрывают, новые рождаются, живые едут за точкой касания.
+        for key in std::mem::take(&mut self.splash_free) {
+            renderer.free_node(key);
+        }
+        for s in self.splashes.values_mut() {
+            let at = Mat4::from_translation(s.at);
+            match s.key {
+                Some(key) => renderer.move_node(key, at),
+                None => s.key = Some(renderer.start_node(game, &s.effect, at)),
+            }
+        }
         for (name, at) in &self.effects {
             renderer.spawn_effect(game, name, *at, None);
         }
@@ -3506,6 +3534,60 @@ impl Drive {
     /// орудие стреляет, только если точка в его дальности, линию огня ничто не закрывает (кроме
     /// самой цели) и ствол смотрит на неё (`WeaponFirer::FireFromWeaponsIfPossible`).
     #[allow(clippy::too_many_arguments)]
+    /// Брызги колёс за шаг (`MakeSplash` из `CollideWheelAndAsphalt`/`CollideWheelAndLandscape`, `Wheel::Update`): колесо,
+    /// чей обод крутится быстрее или медленнее хода больше `skidDeltaSpeed`, держит эффект поверхности под собой —
+    /// дорога `ET_PS_<тип колеса>ROADSMOKE`, грунт `ET_PS_<тип колеса><брызги тайла>SPLASH`, у тормозящей машины
+    /// (`bIsBraking`: тормоз сильнее самоторможения) — с `_BRAKE`: свист шин; сменилась поверхность — прежний эффект
+    /// отпускается. Колесо, ударившее землю быстрее 2 м/с, — `ET_PS_WHEEL_HIT` (не чаще раза в 0,1 с). Не скользит —
+    /// эффект отпускается доиграть.
+    fn wheel_splashes(&mut self, game: &Game) {
+        let skid = game.config_f32("skidDeltaSpeed", 5.0);
+        for t in self.wheel_hit_timer.values_mut() {
+            *t += physics::STEP;
+        }
+        for s in self.splashes.values_mut() {
+            s.made = false;
+        }
+        let cars: Vec<(physics::RigidBodyHandle, bool, Vec<physics::WheelTouch>)> = std::iter::once(&self.player)
+            .chain(self.others.iter())
+            .filter(|u| !u.dead && !u.hidden)
+            .map(|u| (u.car.body(), u.car.brake > u.car.self_braking() + 0.000_1, self.physics.wheel_touches(&u.car)))
+            .collect();
+        for (body, braking, touches) in cars {
+            for t in touches {
+                let id = (body, t.wheel);
+                if t.slip > skid {
+                    let brake = if braking { "_BRAKE" } else { "" };
+                    let (surface, effect) = if t.road {
+                        (None, format!("ET_PS_{}ROADSMOKE{brake}", t.effect_type))
+                    } else {
+                        let splash = self.physics.splash_at(t.point.x, t.point.z);
+                        (Some(splash.to_string()), format!("ET_PS_{}{splash}SPLASH{brake}", t.effect_type))
+                    };
+                    if self.splashes.get(&id).is_some_and(|s| s.surface != surface) {
+                        if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
+                            self.splash_free.push(key);
+                        }
+                    }
+                    let s = self.splashes.entry(id).or_insert(Splash { effect, surface, at: t.point, key: None, made: true });
+                    s.at = t.point;
+                    s.made = true;
+                    let timer = self.wheel_hit_timer.entry(id).or_insert(f32::MAX);
+                    if t.normal.dot(t.velocity).abs() > 2.0 && *timer > 0.1 {
+                        *timer = 0.0;
+                        self.effects.push(("ET_PS_WHEEL_HIT".to_string(), Mat4::from_translation(t.point)));
+                    }
+                }
+            }
+        }
+        let gone: Vec<_> = self.splashes.iter().filter(|(_, s)| !s.made).map(|(id, _)| *id).collect();
+        for id in gone {
+            if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
+                self.splash_free.push(key);
+            }
+        }
+    }
+
     /// Трассер от `from` до `to` (мир): у машины — в осях её корпуса `owner`, чтобы ехал с ней.
     fn push_tracer(&mut self, who: Who, owner: Mat4, from: Vec3, to: Vec3, life: f32) {
         match self.unit(who).map(|u| u.car.body()) {
@@ -5551,6 +5633,7 @@ impl Drive {
         let input = self.player_input(input);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut self.player.car, input, &mut parked);
+        self.wheel_splashes(game);
         lap(1, &mut self.prof);
         self.tracers.retain_mut(|t| {
             t.2 -= physics::STEP;

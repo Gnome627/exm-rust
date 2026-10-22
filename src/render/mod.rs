@@ -1681,6 +1681,35 @@ impl Renderer {
         Some(key)
     }
 
+    /// Узел эффекта в мире, которым ведает бой (`CreateEffectNode` без самоудаления: брызги колеса): номер — для
+    /// `move_node` и `free_node`.
+    pub fn start_node(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {
+        let key = self.next_effect;
+        self.next_effect += 1;
+        let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(key as u32).to_vec()).unwrap_or_default();
+        self.particles.spawn(game, Some(key), &ids, at, false);
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Start { key, effect: effect.to_string(), at: at.w_axis.truncate() });
+        }
+        key
+    }
+
+    /// Узел `start_node` переехал (`SetOriginAbs`).
+    pub fn move_node(&mut self, key: u64, at: Mat4) {
+        self.particles.move_to(key, at);
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Move { key, at: at.w_axis.truncate() });
+        }
+    }
+
+    /// Узел `start_node` отпущен доиграть (`CanBeFree` у потомков, `InsertInRemoveIfFree`).
+    pub fn free_node(&mut self, key: u64) {
+        self.particles.stop(key, false);
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Stop { key, immediate: false });
+        }
+    }
+
     /// `RemoveNode` прикреплённого эффекта: пропадает сразу.
     pub fn detach_effect(&mut self, handle: usize, key: u64) {
         if let Some(v) = self.attached.get_mut(&handle) {
