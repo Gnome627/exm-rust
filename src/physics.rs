@@ -871,7 +871,8 @@ impl Physics {
 
     /// Обломок — свободное тело-коробка, летящее с заданной скоростью. Камера и колёса его не
     /// замечают, как и ломаемые объекты.
-    pub fn spawn_debris(&mut self, at: Mat4, half: Vec3, velocity: Vec3, spin: Vec3, mass: f32) -> RigidBodyHandle {
+    /// Обломок: тело в позе `at` (начало модели), коробка `half` с серединой в `center` в его осях.
+    pub fn spawn_debris(&mut self, at: Mat4, center: Vec3, half: Vec3, velocity: Vec3, spin: Vec3, mass: f32) -> RigidBodyHandle {
         let (_, rot, pos) = at.to_scale_rotation_translation();
         let body = self.bodies.insert(
             RigidBodyBuilder::dynamic()
@@ -882,6 +883,7 @@ impl Physics {
                 .angular_damping(ANGULAR_DAMPING),
         );
         let collider = ColliderBuilder::cuboid(half.x.max(0.1), half.y.max(0.1), half.z.max(0.1))
+            .translation(Vector3::new(center.x, center.y, center.z))
             .mass(mass.max(1.0))
             .friction(0.7)
             .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));

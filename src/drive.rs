@@ -407,7 +407,8 @@ struct Piece {
     droppable: bool,
     /// Гнездо части (`m_vehicleParts`); у деталей и колёс — пусто.
     slot: String,
-    /// Полуразмеры коробки для обломка.
+    /// Середина (в осях части: у кабины начало модели — внизу, а не в середине) и полуразмеры коробки для обломка.
+    center: Vec3,
     half: Vec3,
     fate: Fate,
     /// Действие анимации, ждущее рендера (`SetNodeAction`).
@@ -585,6 +586,8 @@ impl Unit {
         let car = physics.add_car(spec, pos, rot);
         physics.set_belong(&car, belong);
         let half_of = |i: usize| spec.hull.iter().find(|h| h.0 == i).map_or(Vec3::splat(0.3), |h| h.2);
+        // Середина коробки корпуса (в осях машины) — в оси части.
+        let center_of = |i: usize, local: Mat4| spec.hull.iter().find(|h| h.0 == i).map_or(Vec3::ZERO, |h| local.inverse().transform_point3(h.1));
         let piece = |model: &str, handle, local, half| Piece {
             model: model.to_string(),
             prototype: String::new(),
@@ -598,6 +601,7 @@ impl Unit {
             mass: 10.0,
             droppable: false,
             slot: String::new(),
+            center: Vec3::ZERO,
             half,
             fate: Fate::Attached,
             action: None,
@@ -621,6 +625,7 @@ impl Unit {
                 mass: p.mass.max(1.0),
                 droppable: p.droppable,
                 slot: p.slot.clone(),
+                center: center_of(i, p.local),
                 ..piece(&p.model, renderer.add_dynamic(game, &p.model), p.local, half_of(i))
             })
             .collect();
@@ -1032,7 +1037,7 @@ impl Unit {
         let forward = chassis.transform_vector3(Vec3::Z);
         let heading = if forward.dot(fly) < 0.0 { -forward } else { forward };
         let spin = fly.cross(heading).normalize_or(Vec3::X) * (2.0 + uniform(seed) * 4.0);
-        let body = physics.spawn_debris(at, self.parts[root].half, velocity, spin, self.parts[root].mass);
+        let body = physics.spawn_debris(at, self.parts[root].center, self.parts[root].half, velocity, spin, self.parts[root].mass);
         for i in group {
             let offset = at.inverse() * self.part_matrix(i, chassis);
             self.parts[i].fate = Fate::Flying(body, offset, DEBRIS_LIFE);
@@ -1054,7 +1059,7 @@ impl Unit {
         };
         let away = place.w_axis.truncate() - chassis.w_axis.truncate() + Vec3::Y * self.size.y;
         let velocity = deviate(away.normalize_or(Vec3::Y), 1.0, seed) * speed * (0.5 + uniform(seed));
-        let body = physics.spawn_debris(place, self.wheels[index].half, velocity, Vec3::ZERO, 10.0);
+        let body = physics.spawn_debris(place, Vec3::ZERO, self.wheels[index].half, velocity, Vec3::ZERO, 10.0);
         self.wheels[index].fate = Fate::Flying(body, Mat4::IDENTITY, DEBRIS_LIFE);
         self.wheels[index].action = Some(crate::anim::DEATH1);
     }
@@ -2569,7 +2574,7 @@ impl Drive {
             e.pos = at;
         }
         let life = game.prototype_f32(CHEST_PROTOTYPE, "LifeTime").filter(|&l| l > 0.0);
-        let body = self.physics.spawn_debris(Mat4::from_translation(at), CHEST_HALF, dir * speed, Vec3::ZERO, 15.0);
+        let body = self.physics.spawn_debris(Mat4::from_translation(at), Vec3::ZERO, CHEST_HALF, dir * speed, Vec3::ZERO, 15.0);
         self.chests.push(Chest { entity: chest, body, handle: None, life, gone: false });
     }
 
@@ -2578,7 +2583,7 @@ impl Drive {
         let ground = level.terrain.height(pos.x, pos.z);
         let at = Vec3::new(pos.x, pos.y.max(ground) + CHEST_HALF.y, pos.z);
         let life = game.prototype_f32(prototype, "LifeTime").filter(|&l| l > 0.0);
-        let body = self.physics.spawn_debris(Mat4::from_translation(at), CHEST_HALF, Vec3::ZERO, Vec3::ZERO, 15.0);
+        let body = self.physics.spawn_debris(Mat4::from_translation(at), Vec3::ZERO, CHEST_HALF, Vec3::ZERO, Vec3::ZERO, 15.0);
         self.chests.push(Chest { entity, body, handle: None, life, gone: false });
     }
 
@@ -2981,11 +2986,10 @@ impl Drive {
         }
         for s in std::mem::take(&mut renderer.particles.splinters) {
             let Some(handle) = renderer.add_dynamic(game, &s.model.to_ascii_lowercase()) else { continue };
-            let half = crate::breakage::model(game, &s.model.to_ascii_lowercase())
-                .and_then(|m| m.visible_bounds().map(|(a, b)| (Vec3::from(b) - Vec3::from(a)) * 0.5))
-                .unwrap_or(Vec3::splat(0.3))
-                * s.scale;
-            let body = self.physics.spawn_debris(Mat4::from_rotation_translation(s.rot, s.at), half, s.vel, s.spin, s.mass);
+            let (center, half) = crate::breakage::model(game, &s.model.to_ascii_lowercase())
+                .and_then(|m| m.visible_bounds().map(|(a, b)| ((Vec3::from(a) + Vec3::from(b)) * 0.5, (Vec3::from(b) - Vec3::from(a)) * 0.5)))
+                .unwrap_or((Vec3::ZERO, Vec3::splat(0.3)));
+            let body = self.physics.spawn_debris(Mat4::from_rotation_translation(s.rot, s.at), center * s.scale, half * s.scale, s.vel, s.spin, s.mass);
             self.splinters.push((body, handle, s.life, s.scale));
         }
         // `SetDeadTimer`: отжившие осколки пропадают.
