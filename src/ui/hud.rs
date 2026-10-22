@@ -1762,9 +1762,7 @@ impl Hud {
     /// Мышь в окне снаряжения (координаты интерфейса 1920×1080): `move`, `down`, `up`, `right`,
     /// `wheel` (на `steps` щелчков).
     pub fn inventory_mouse(&mut self, drive: &Drive, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
-        if action == "down" {
-            self.ui.click_at(x, y);
-        }
+        self.ui.pointer(x, y, action);
         // Справка модальная и поверх всего: мышь — ей.
         if self.help.open() {
             if let Some(s) = drive.script.as_ref() {

@@ -1443,9 +1443,7 @@ impl Menu {
     /// Мышь (координаты интерфейса 1920×1080): `move`, `down`, `up`, `wheel`.
     pub fn mouse(&mut self, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
         self.mouse = (x, y);
-        if action == "down" {
-            self.ui.click_at(x, y);
-        }
+        self.ui.pointer(x, y, action);
         if let Some((m, _)) = self.msgbox.as_mut() {
             let down = match action {
                 "down" => Some(true),

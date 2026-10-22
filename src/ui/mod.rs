@@ -391,6 +391,9 @@ fn bounds(text: &str) -> Rect {
 /// Интерфейс: станция окон (`WndStation`) — корень на весь экран интерфейса.
 pub struct Ui {
     pub wnds: Vec<Wnd>,
+    /// Мышь над интерфейсом и кнопка, на которой она нажата (`ButtonWnd`: состояния «наведена», «нажата»).
+    pointer: Option<(f32, f32)>,
+    pressed_button: Option<usize>,
     /// Подсказка под курсором (`Wnd::OnTick`, `CreateTooltipWnd`).
     tooltip: Option<Tooltip>,
     /// Курсор интерфейса (`data\\cursors\\default.cursor`): картинка, размер, горячая точка, аппаратный ли.
@@ -469,7 +472,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
+        let mut ui = Ui { pointer: None, pressed_button: None, tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -636,6 +639,20 @@ impl Ui {
 
     pub fn stop_sound(&mut self, key: u64) {
         self.sounds.push(UiSound::Stop(key));
+    }
+
+    /// Мышь над интерфейсом (`move`, `down`, `up`…): где она и на какой кнопке нажата — для вида кнопки; при нажатии
+    /// кнопка щёлкает (`click_at`).
+    pub fn pointer(&mut self, x: f32, y: f32, action: &str) {
+        self.pointer = Some((x, y));
+        match action {
+            "down" => {
+                self.click_at(x, y);
+                self.pressed_button = self.window_under(x, y).filter(|&id| BUTTON_CLASSES.contains(&self.wnds[id].class.as_str()));
+            }
+            "up" => self.pressed_button = None,
+            _ => {}
+        }
     }
 
     /// `ButtonWnd::OnMouseButton0` при нажатии: кнопка под курсором щёлкает (`CONTROL_SOUND_BUTTON_CLICK_DEFAULT`).
@@ -1322,8 +1339,20 @@ impl Ui {
             let size = Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h);
             match &w.back {
                 Some(back) => self.imaged(original, clipped, &size, self.resolve(clr), Some(back.clone()), [0.0, 0.0, 1.0, 1.0], out),
-                // Окно без фона рисует рамку-панель (`AddFlatAxialPane0`).
-                None => self.paint_pane(&w.pane, w.pane_flags, &size, self.resolve(clr), original, clipped, out),
+                // Окно без фона рисует рамку-панель (`AddFlatAxialPane0`); кнопка — по состоянию (`ButtonWnd::OnNcPaint`:
+                // обычная, нажата под курсором, под курсором), как кнопки режима карты.
+                None => {
+                    let over = self.pointer.is_some_and(|(x, y)| x >= original.x && y >= original.y && x < original.x + original.w && y < original.y + original.h);
+                    let id = self.wnds.iter().position(|o| std::ptr::eq(o, w));
+                    let state = if w.class != "ButtonWnd" || w.style & WS_DISABLE != 0 || !over {
+                        0
+                    } else if id.is_some() && self.pressed_button == id {
+                        1
+                    } else {
+                        2
+                    };
+                    self.paint_pane_state(&w.pane, w.pane_flags, state, &size, self.resolve(clr), original, clipped, out)
+                }
             }
         }
     }
