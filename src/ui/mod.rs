@@ -39,6 +39,9 @@ pub const WS_NOFRAME: u32 = 64;
 pub const WS_IS_VISIBLE: u32 = 512;
 pub const WS_GRAYED: u32 = 0x80000;
 
+/// Ширина обычной рамки (`m_barUsedWidth`) по имени панели — из `frames.xml`, общая для всех интерфейсов.
+static PANE_BARS: std::sync::OnceLock<HashMap<String, f32>> = std::sync::OnceLock::new();
+
 /// Прямоугольник: левый верх и размер.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -348,10 +351,20 @@ impl Wnd {
         self.attrs.get(name).map(String::as_str)
     }
 
-    /// Клиентская часть (`GetClientBounds`): окно без краёв (рамок у окон игры нет).
+    /// Ширина рамки (`Wnd::GetFrameWidth`): `m_barUsedWidth` обычной рамки панели, если рамка рисуется — нет
+    /// `WS_NOFRAME`, во флагах панели есть полосы, нет картинки фона.
+    pub fn frame_width(&self) -> f32 {
+        if self.style & WS_NOFRAME != 0 || self.pane_flags & 2 == 0 || self.back.is_some() {
+            return 0.0;
+        }
+        PANE_BARS.get().and_then(|m| m.get(&self.pane)).copied().unwrap_or(0.0)
+    }
+
+    /// Клиентская часть (`GetClientBounds`): окно внутри рамки и без краёв.
     pub fn client(&self) -> Rect {
         let e = self.client_edges;
-        let (mut x, mut y, mut w, mut h) = (e[0], e[1], self.bounds.w - (e[0] + e[2]), self.bounds.h - (e[1] + e[3]));
+        let f = self.frame_width();
+        let (mut x, mut y, mut w, mut h) = (e[0] + f, e[1] + f, self.bounds.w - 2.0 * f - (e[0] + e[2]), self.bounds.h - 2.0 * f - (e[1] + e[3]));
         // Слишком маленькое для своих краёв окно сжимается в середину (в координатах родителя,
         // как в оригинале).
         if w < 0.0 {
@@ -1499,6 +1512,9 @@ impl Ui {
             let inner_bg = e.attr("innerBg").is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
             self.panes.insert(name.to_string(), Pane { bg, frame, inner_bg });
         }
+        // Ширины рамок панелей — данные игры, одни на все интерфейсы: их берёт `Wnd::client` (`GetFrameWidth`).
+        let bars: HashMap<String, f32> = self.panes.iter().map(|(n, p)| (n.clone(), p.frame[0].and_then(|f| self.frames.get(f)).map_or(0.0, |f| f.bar_used))).collect();
+        let _ = PANE_BARS.set(bars);
     }
 
     /// Прямоугольник `rect` окна (в его координатах) с текстурой, обрезанный по `clipped`

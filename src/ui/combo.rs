@@ -135,9 +135,11 @@ impl Combo {
         let font = w.font.max(0) as usize;
         let text_color = ui.resolve(w.text_color);
         if let (Some((_, _, caption)), Some(f)) = (self.selected(), ui.fonts.get(font)) {
-            let clip = clipped.intersect(&Rect::new(text_r.x + COMBO_SPACE, text_r.y, btn.x - text_r.x - COMBO_SPACE, text_r.h));
+            // Окно выбранного текста (`m_wndSelText`): клиент — внутри рамки панели (`GetClientBounds`) и ещё на `m_space`.
+            let left = ui.pane_bar_used(&w.pane, 0) + COMBO_SPACE;
+            let clip = clipped.intersect(&Rect::new(text_r.x + left, text_r.y, btn.x - text_r.x - left, text_r.h));
             let th = text::extent(f, caption).1;
-            let line = text::Line { x: text_r.x + COMBO_SPACE, y: text_r.y + (text_r.h - th) * 0.5, text: format!("@{text_color:08x}{caption}"), color: 0xFFFF_FFFF };
+            let line = text::Line { x: text_r.x + left, y: text_r.y + (text_r.h - th) * 0.5, text: format!("@{text_color:08x}{caption}"), color: 0xFFFF_FFFF };
             text::draw_line(f, &line, text::TF_LEFT, &clip, out);
         }
         if self.open {
