@@ -1681,6 +1681,11 @@ impl Renderer {
         Some(key)
     }
 
+    /// Есть ли эффект с таким именем (`effects.xml`): узел `SgNodeObject` бывает не моделью, а эффектом.
+    pub fn has_effect(&self, name: &str) -> bool {
+        self.effects_lib.prefab(name).is_some()
+    }
+
     /// Узел эффекта в мире, которым ведает бой (`CreateEffectNode` без самоудаления: брызги колеса): номер — для
     /// `move_node` и `free_node`.
     pub fn start_node(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {

@@ -1790,6 +1790,10 @@ pub struct Drive {
     /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
     /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
     splashes: HashMap<(physics::RigidBodyHandle, usize), Splash>,
+    /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
+    /// их переезды до кадра.
+    placed_nodes: HashMap<i32, u64>,
+    node_moves: Vec<(u64, Mat4)>,
     splash_free: Vec<u64>,
     wheel_hit_timer: HashMap<(physics::RigidBodyHandle, usize), f32>,
     /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
@@ -2172,6 +2176,8 @@ impl Drive {
             fire_groups: [false; crate::weapongroups::GROUPS],
             tracers: Vec::new(),
             splashes: HashMap::new(),
+            placed_nodes: HashMap::new(),
+            node_moves: Vec::new(),
             splash_free: Vec::new(),
             wheel_hit_timer: HashMap::new(),
             seed: 0x2545_f491,
@@ -2994,6 +3000,9 @@ impl Drive {
         // Брызги колёс: отпущенные доигрывают, новые рождаются, живые едут за точкой касания.
         for key in std::mem::take(&mut self.splash_free) {
             renderer.free_node(key);
+        }
+        for (key, m) in std::mem::take(&mut self.node_moves) {
+            renderer.move_node(key, m);
         }
         for s in self.splashes.values_mut() {
             let at = Mat4::from_translation(s.at);
@@ -4793,9 +4802,12 @@ impl Drive {
                     if let Some(Who::Other(i)) = self.who_of(id) {
                         self.vanish(i);
                     }
-                    // Убранная пустышка пропадает с глаз.
+                    // Убранная пустышка пропадает с глаз, узел-эффект доигрывает.
                     if let Some(h) = self.placed_models.remove(&id) {
                         self.unplaced.push(h);
+                    }
+                    if let Some(key) = self.placed_nodes.remove(&id) {
+                        self.splash_free.push(key);
                     }
                 }
                 Command::ExternalPath(id, path) => {
@@ -4831,6 +4843,12 @@ impl Drive {
                 }
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.placed_models.contains_key(&id) => {
                     self.placed_moves.insert(id);
+                }
+                Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.placed_nodes.contains_key(&id) => {
+                    let place = self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| Mat4::from_scale_rotation_translation(Vec3::splat(e.scale), e.rot, e.pos)));
+                    if let (Some(&key), Some(m)) = (self.placed_nodes.get(&id), place) {
+                        self.node_moves.push((key, m));
+                    }
                 }
                 Command::CustomControl(id, on) => {
                     if on {
@@ -5519,6 +5537,13 @@ impl Drive {
                     let model = e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase));
                     (model, e.map_or(1.0, |e| e.scale), e.map_or(0, |e| e.skin.max(0) as usize))
                 };
+                // Узел — эффект (`SgNodeObject::SetSgNode` с именем из `effects.xml`): постоянный узел частиц и звука на месте.
+                if let Some(effect) = model.as_ref().filter(|m| game.model_file(m).is_none()).map(|m| m.to_ascii_uppercase()).filter(|m| renderer.has_effect(m)) {
+                    let key = renderer.start_node(game, &effect, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    self.placed_nodes.insert(id, key);
+                    self.placed += 1;
+                    continue;
+                }
                 let Some(model) = model.filter(|m| game.model_file(m).is_some()) else { continue };
                 // Скин пустышки — `SetSkin` скрипта (`CreateNewDummyObject(…, skin)`: Феликс 1, отец 2).
                 if let Some(handle) = renderer.add_dynamic_look(game, &model, skin, 0) {
