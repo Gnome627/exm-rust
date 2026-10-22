@@ -3,6 +3,7 @@
 
 use crate::formats::tagged::Tagged;
 use crate::game::Game;
+use crate::level::Terrain;
 use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,9 @@ pub struct GrassKind {
     pub instances: Vec<[f32; 16]>,
 }
 
-pub fn load(game: &Game, path: &Path) -> Result<Vec<GrassKind>> {
+/// Высота кустика в файле местами не та (ошибка карт оригинала: на r1m1 776 кустиков висят выше полуметра, до 4 м,
+/// тысячи утоплены) — низ ставится на нарисованную поверхность рельефа под ним.
+pub fn load(game: &Game, path: &Path, terrain: &Terrain) -> Result<Vec<GrassKind>> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
     let file = Tagged::parse(&bytes).with_context(|| format!("{}", path.display()))?;
     // В версии 1 (отладочные карты) у кустика нет размера.
@@ -50,7 +53,8 @@ pub fn load(game: &Game, path: &Path) -> Result<Vec<GrassKind>> {
             let kind = r.u32()? as usize;
             let count = r.u32()? as usize;
             for _ in 0..count {
-                let pos = Vec3::from(r.vec3()?);
+                let mut pos = Vec3::from(r.vec3()?);
+                pos.y = terrain.surface(pos.x, pos.z);
                 let size = if has_size { r.f32()? } else { 1.0 };
                 let (dx, dz) = (r.f32()?, r.f32()?);
                 if let Some(k) = kinds.get_mut(kind) {

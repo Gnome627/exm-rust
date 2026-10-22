@@ -42,6 +42,21 @@ impl Terrain {
         let bottom = self.at(c, r + 1) * (1.0 - tx) + self.at(c + 1, r + 1) * tx;
         top * (1.0 - tz) + bottom * tz
     }
+
+    /// Высота нарисованной поверхности: клетка — два треугольника с диагональью от (col+1, row) к (col, row+1), как в
+    /// сетке рендера (`terrain_mesh`). Отличается от билинейной на неровной клетке.
+    pub fn surface(&self, x: f32, z: f32) -> f32 {
+        let max = (self.n - 1) as f32;
+        let (fx, fz) = ((x / CELL).clamp(0.0, max), (z / CELL).clamp(0.0, max));
+        let (c, r) = ((fx.floor() as usize).min(self.n - 2), (fz.floor() as usize).min(self.n - 2));
+        let (tx, tz) = (fx - c as f32, fz - r as f32);
+        let (a, b, cc, d) = (self.at(c, r), self.at(c + 1, r), self.at(c, r + 1), self.at(c + 1, r + 1));
+        if tx + tz <= 1.0 {
+            a + (b - a) * tx + (cc - a) * tz
+        } else {
+            d + (cc - d) * (1.0 - tx) + (b - d) * (1.0 - tz)
+        }
+    }
 }
 
 #[derive(Clone)]
