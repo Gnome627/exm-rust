@@ -2412,7 +2412,7 @@ impl Script {
             on_paths: Default::default(),
             fighters: HashMap::new(),
             notices: Vec::new(),
-            rand: combat::Rand::new(1),
+            rand: combat::Rand::start(),
             reached: Vec::new(),
             enemy_destroyed: Vec::new(),
             caravan_hits: Vec::new(),

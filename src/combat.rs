@@ -23,9 +23,25 @@ use std::path::Path;
 #[derive(Clone)]
 pub struct Rand(u32);
 
+/// Затравка `rand()`, с которой начинается каждый мир. Окно засевает её временем (`std::srand(std::time(nullptr))` в
+/// `view32.cpp`: случайные скины машин, в том числе машины игрока, и всё прочее в каждой игре свои); прогоны без окна
+/// остаются на 1 — их результат повторяется.
+static SEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Засеять `rand()` временем, как окно оригинала при запуске.
+pub fn seed_with_time() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32);
+    SEED.store(now, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Rand {
     pub fn new(seed: u32) -> Self {
         Rand(seed)
+    }
+
+    /// Генератор нового мира — с затравкой запуска (`seed_with_time`).
+    pub fn start() -> Self {
+        Rand(SEED.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Целое от 0 до 32767.

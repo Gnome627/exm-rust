@@ -332,6 +332,10 @@ fn print_info(level: &Level, renderer: Option<&Renderer>) {
 
 fn main() -> Result<()> {
     let mut args = parse_args()?;
+    // Игра в окне: `rand()` засевается временем, как в оригинале; прогон без окна повторяется.
+    if args.shot.is_none() {
+        combat::seed_with_time();
+    }
     let started = Instant::now();
     let game = Game::open(Game::locate(args.game.as_deref())?)?;
     // Настройки игрока: сложность и прочее — сразу (`PP_DIFFICULTY_LEVEL` профиля).
@@ -803,7 +807,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 renderer.ui.sprites = if menu.open() || !menu.in_game { menu.sprites() } else { hud.sprites() };
                 let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };
                 let mouse = args.mouse.iter().last().map(|&(_, x, y, _)| (x, y));
-                ui.overlay(mouse, &mut renderer.ui.sprites);
+                ui.overlay(mouse, args.size.0 as f32, &mut renderer.ui.sprites);
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
                 renderer.film_on = menu.film();
@@ -1506,6 +1510,8 @@ impl App {
                 drive.paused_tick(&self.game, &self.level);
             }
             drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
+            // Кадр рисует тела между последними двумя шагами: на доле накопленного времени.
+            drive.physics.render_alpha = Some(state.pending / physics::STEP);
             drive.sync(&self.game, &self.level, &mut state.renderer);
             // Анимации моделей (`SgAnimatedModelNode::Think`): в паузе вне города стоят.
             state.anim_ms += if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt * 1000.0 };
@@ -1534,11 +1540,13 @@ impl App {
             }
             if !state.free {
                 let (pos, target) = drive.chase(dt, &self.level);
+                drive.physics.render_alpha = None;
                 state.camera.pos = pos;
                 state.camera.look_at(target);
                 (state.camera.up, state.camera.zoom) = (drive.camera_up, drive.camera_zoom);
                 return;
             }
+            drive.physics.render_alpha = None;
         }
         let cam = &mut state.camera;
         let (forward, right) = (cam.forward(), cam.right());
@@ -1929,7 +1937,7 @@ impl App {
                             if !self.captured {
                                 ui.tick_tooltip(mouse, dt_ms);
                             }
-                            ui.overlay((!self.captured && !hidden).then_some(mouse), &mut state.renderer.ui.sprites);
+                            ui.overlay((!self.captured && !hidden).then_some(mouse), w, &mut state.renderer.ui.sprites);
                             let views = ui.model_views(&state.renderer.ui.sprites);
                             state.renderer.set_model_views(&self.game, views);
                         }

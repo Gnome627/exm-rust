@@ -215,14 +215,16 @@ const TIP_EDGE: (f32, f32) = (12.0, 8.0);
 const TIP_WRAP: f32 = 300.0;
 const TIP_COLOR: u32 = 0xFF40_4040;
 
-/// `Cursor::Create(scriptName)`: ини-файл курсора (`FACE`, `SIZE_X/Y`, `SPOT_X/Y`).
-fn load_cursor(game: &Game) -> Option<(PathBuf, (f32, f32), (f32, f32))> {
+/// `Cursor::Create(scriptName)`: ини-файл курсора (`FACE`, `SIZE_X/Y`, `SPOT_X/Y`) и аппаратный ли курсор
+/// (`r_dxcursor`, у оригинала по умолчанию — да).
+fn load_cursor(game: &Game) -> Option<(PathBuf, (f32, f32), (f32, f32), bool)> {
     let doc = xml::load(&game.root.join("data/cursors/default.cursor")).ok()?;
     let sec = doc.children_named("Section").find(|s| s.attr("name") == Some("CURSOR"))?;
     let key = |k: &str| sec.children_named("Key").find(|e| e.attr("name") == Some(k)).map(|e| e.text.trim().to_string());
     let num = |k: &str| key(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
     let face = game_path(game, &key("FACE")?)?;
-    Some((face, (num("SIZE_X"), num("SIZE_Y")), (num("SPOT_X"), num("SPOT_Y"))))
+    let dx = game.config_str("r_dxcursor").map_or(true, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
+    Some((face, (num("SIZE_X"), num("SIZE_Y")), (num("SPOT_X"), num("SPOT_Y")), dx))
 }
 
 /// Фон панели (`BackGround`): текстура и повторяется ли она по ширине и высоте (иначе растянута).
@@ -391,8 +393,8 @@ pub struct Ui {
     pub wnds: Vec<Wnd>,
     /// Подсказка под курсором (`Wnd::OnTick`, `CreateTooltipWnd`).
     tooltip: Option<Tooltip>,
-    /// Курсор интерфейса (`data\\cursors\\default.cursor`): картинка, размер, горячая точка.
-    pub cursor: Option<(PathBuf, (f32, f32), (f32, f32))>,
+    /// Курсор интерфейса (`data\\cursors\\default.cursor`): картинка, размер, горячая точка, аппаратный ли.
+    pub cursor: Option<(PathBuf, (f32, f32), (f32, f32), bool)>,
     /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
     /// Рамки-панели окон (`ui_pathToFrames`): панели по имени, их фоны и рамки.
     pub panes: HashMap<String, Pane>,
@@ -451,7 +453,7 @@ impl Ui {
             caption: String::new(),
             tip: String::new(),
             font: 0,
-            format: 0,
+            format: text::TF_LEFT,
             pane: "defaultWnd".to_string(),
             pane_flags: 0,
             client_edges: [0.0; 4],
@@ -1011,7 +1013,8 @@ impl Ui {
             caption: a("caption").to_string(),
             tip: a("tip").to_string(),
             font: int("font").unwrap_or(0) as i32,
-            format: int("format").unwrap_or(0) as i32,
+            // Без `format` — по левому краю (`Wnd::m_textFormat = TF_LEFT`).
+            format: int("format").unwrap_or(text::TF_LEFT as i64) as i32,
             pane: "defaultWnd".to_string(),
             pane_flags: int("paneFlags").unwrap_or(0) as i32,
             client_edges: if edges.len() == 4 { [edges[0], edges[1], edges[2], edges[3]] } else { [0.0; 4] },
@@ -1157,7 +1160,8 @@ impl Ui {
     }
 
     /// Поверх всего: подсказка (рамка `PaneTooltip`, шрифт подсказок, по центру) и курсор интерфейса.
-    pub fn overlay(&self, mouse: Option<(f32, f32)>, out: &mut Vec<Sprite>) {
+    /// `screen_w` — ширина окна в точках экрана.
+    pub fn overlay(&self, mouse: Option<(f32, f32)>, screen_w: f32, out: &mut Vec<Sprite>) {
         let full = Rect::new(0.0, 0.0, self.width, self.height);
         if let Some((r, lines)) = self.tooltip.as_ref().and_then(|t| t.shown.as_ref()) {
             self.paint_pane("PaneTooltip", 7, &Rect::new(0.0, 0.0, r.w, r.h), self.resolve(0), r, &full.intersect(r), out);
@@ -1170,7 +1174,16 @@ impl Ui {
                 }
             }
         }
-        if let (Some(m), Some((tex, size, spot))) = (mouse, self.cursor.as_ref()) {
+        // `WndStation::Paint`: аппаратный курсор (`SetupDXCursor`) — текстура в своих точках экрана, горячая точка — тоже в
+        // точках; без него — спрайт `SIZE_X/Y` в координатах интерфейса.
+        if let (Some(m), Some((tex, size, spot, dx))) = (mouse, self.cursor.as_ref()) {
+            let px = self.width / screen_w.max(1.0);
+            let (size, spot) = if *dx {
+                let (tw, th) = self.texture_size(tex);
+                ((tw * px, th * px), (spot.0.round() * px, spot.1.round() * px))
+            } else {
+                (*size, *spot)
+            };
             out.push(Sprite { texture: Some(tex.clone()), rect: Rect::new(m.0 - spot.0, m.1 - spot.1, size.0, size.1), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFFFF_FFFF, quad: None });
         }
     }

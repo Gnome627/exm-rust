@@ -136,6 +136,11 @@ const QUERY_REBUILD_STEPS: u64 = 60;
 pub struct Physics {
     /// Неподвижное тело, на котором висит вся обстановка.
     world_body: RigidBodyHandle,
+    /// Положения подвижных тел до последнего шага и доля шага, на которую кадр отстаёт от физики (`Some` — пока кадр
+    /// рисуется): шаги фиксированные, а кадры приходят с частотой монитора, и без этого на мониторе не 60 Гц тела и
+    /// камера шли рывками — одни кадры получали шаг, другие нет.
+    prev_poses: HashMap<RigidBodyHandle, Isometry3<f32>>,
+    pub render_alpha: Option<f32>,
     /// Замер шага (`EXM_PROFILE`): колёса и управление, шаг мира rapier, разбор ударов, секунды.
     pub prof: [f64; 3],
     gravity: Vector<Real>,
@@ -317,6 +322,8 @@ impl Physics {
             narrow: NarrowPhase::new(),
             bodies,
             world_body,
+            prev_poses: HashMap::new(),
+            render_alpha: None,
             colliders,
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
@@ -1003,6 +1010,7 @@ impl Physics {
         b.set_position(iso(pos, rot), true);
         b.set_linvel(Vector3::new(lin.x, lin.y, lin.z), true);
         b.set_angvel(Vector3::new(ang.x, ang.y, ang.z), true);
+        self.forget_pose(body);
     }
 
     /// Тело засыпает до первого касания (`DisablePhysicsWithAutoEnable`).
@@ -1031,8 +1039,34 @@ impl Physics {
         }
     }
 
+    /// Положение тела: во время рисования кадра — между положением до последнего шага и после него.
+    fn pose(&self, body: RigidBodyHandle) -> Isometry3<f32> {
+        let now = *self.bodies[body].position();
+        match (self.render_alpha, self.prev_poses.get(&body)) {
+            (Some(a), Some(prev)) => prev.lerp_slerp(&now, a.clamp(0.0, 1.0)),
+            _ => now,
+        }
+    }
+
+    /// Запомнить положения подвижных тел перед шагом (для рисования между шагами).
+    fn remember_poses(&mut self) {
+        self.prev_poses.clear();
+        for (h, b) in self.bodies.iter() {
+            if !b.is_fixed() {
+                self.prev_poses.insert(h, *b.position());
+            }
+        }
+    }
+
+    /// Тело переставлено (телепорт): между шагами оно не должно проехать путь от старого места.
+    fn forget_pose(&mut self, body: RigidBodyHandle) {
+        if let Some(b) = self.bodies.get(body) {
+            self.prev_poses.insert(body, *b.position());
+        }
+    }
+
     pub fn body_transform(&self, body: RigidBodyHandle) -> Mat4 {
-        let iso = self.bodies[body].position();
+        let iso = self.pose(body);
         let (t, q) = (iso.translation.vector, iso.rotation.coords);
         Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x, t.y, t.z))
     }
@@ -1223,6 +1257,7 @@ impl Physics {
 
     /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
     pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [&mut Car]) {
+        self.remember_poses();
         let t0 = std::time::Instant::now();
         let velocity = *self.bodies[car.body].linvel();
         let spin = *self.bodies[car.body].angvel();
@@ -1335,8 +1370,8 @@ impl Physics {
     }
 
     /// Переставить машину (`SetPosition` из скриптов): место, поворот, скорость — ноль.
-    pub fn place_car(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Option<Quat>) {
-        let body = &mut self.bodies[body];
+    pub fn place_car(&mut self, handle: RigidBodyHandle, pos: Vec3, rot: Option<Quat>) {
+        let body = &mut self.bodies[handle];
         let rot = rot.unwrap_or_else(|| {
             let q = body.rotation();
             Quat::from_xyzw(q.i, q.j, q.k, q.w)
@@ -1344,6 +1379,7 @@ impl Physics {
         body.set_position(iso(pos, rot), true);
         body.set_linvel(Vector3::zeros(), true);
         body.set_angvel(Vector3::zeros(), true);
+        self.forget_pose(handle);
     }
 
     /// Скорость машины по её курсу (`Vehicle::SetCustomLinearVelocity`): вращение — ноль.
@@ -1749,7 +1785,7 @@ impl Physics {
 
     /// Положение корпуса в мире.
     pub fn car_transform(&self, car: &Car) -> Mat4 {
-        let iso = self.bodies[car.body].position();
+        let iso = self.pose(car.body);
         let (t, q) = (iso.translation.vector, iso.rotation.coords);
         Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x, t.y, t.z))
     }
