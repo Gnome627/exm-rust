@@ -104,9 +104,6 @@ Shift — быстрее, колесо — скорость. Esc в езде о�
 - Масса груза в массе машины (`RefreshMass`), масло и дымовая завеса; турбо — проверить, работает ли как гаджет.
 
 **ИИ и скрипты**
-- Боссы: `Boss02` с контейнерами и `Boss04` со станцией и дронами (`r2m1`) — классов нет; их методы
-  (`NextState`, `SetJustMovedContainerToBlock`) молчат. Дирижабль `Boss03` (`r1m3`), кран `BossMetalArm` (`r1m4`) и
-  окно босса сделаны — раздел «Боссы».
 - Высота для снайпера — рельеф без построек (`GetHeightWithCollisions`).
 - Машина ИИ на внешнем пути (скрипта) не объезжает препятствия.
 - Генератор не кладёт товары в кузов банд и не выдаёт аффиксы их орудиям (в магазине аффиксы есть).
@@ -1475,7 +1472,56 @@ engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --drive 8 --t
   --drive 110 --throttle 0 --lua-at 1 'GetPlayerVehicle():SetPosition(CVector(869, 271, 1257))' --fire --fire-from 2
   --aim-at 1 bigboss1`.
 
-Проверка: `EXM_DEBUG_BOSS=1` — раз в секунду стадии, место, рыск и прочность частей каждого босса;
+**Платформа с рукой** (`Boss02` и `Boss02Arm`, `boss02.cpp`, `r2m1`: `ParisBoss`, контейнер `boss02cont`). Логика —
+`bosses::Boss02` (рука — тот же `MetalArm`, что у крана, с `part`), в бою — `Drive::spawn_platform`, `step_platforms`,
+`apply_platform_out`.
+
+- Ждёт машину игрока ближе 100 м; ролик `OPARIS` (`NextState`) — рука ставит контейнер поперёк дороги (на кадре
+  `FrameToPickUpContainerForBlock` берёт, на `FrameToReleaseContainerForBlock` оставляет где есть), а
+  `SetJustMovedContainerToBlock` (конец или пропуск ролика) прыгает анимацией за 100 кадров до отпускания.
+- Стадии: едет к точке стадии со скоростью `Speed` (ближе ~0,3 м — стоит), бросает её грузы (режимы груза
+  `LOAD_NONE`/`NORMAL`/`EXPLODE`), пока у руки не взорвут `CriticalNumExplodedLoads` — следующая стадия
+  (`GE_BOSS_CRITICAL_LOADS_EXPLODED`). За последней (пустой) — гибель: рука швыряет контейнер с размаха и гасит
+  эффекты (`DEATH2`). Контейнер в руке твёрдый без физики (`COLLIDE_NORMAL` + `DisablePhysics`), брошенный — тело.
+- Окно босса: каждая стадия стоит `CriticalNumExplodedLoads` грузов. Локации видят платформу (`m_targetClasses`:
+  `Vehicle`, `Boss02`) — по ней срабатывает `Boss02Die_Loc`.
+- Сейв: стадия, движение, своё действие руки, контейнер, взорванные грузы; ролик и сейв посреди боя проверены.
+- Попутно: имя убранного объекта свободно для нового (`CamTochka` катсцен r2m1 заводится дважды — второй раз
+  `GetEntityByName` отдавал `nil`).
+
+**Тарелка пришельцев** (`Boss04`, `Boss04Station`, `Boss04Drone`, `boss04*.cpp`, `r2m1`: `AliensShip`). Логика —
+`bosses::Boss04`, `Boss04Drone`; в бою — `Drive::spawn_ufo`, `step_ufos`, `hurt_ufo`, `station_destroyed`, `ufo_die`.
+
+- Корпус — части `boss04part*` по сетке столкновений, ни с чем не сталкивается (пустые `CollideBoss04Part…`), но пули
+  его находят и не бьют (`m_bIsDamageable` никто не включает). Три станции (`_CreateStations`: в единице от центра,
+  через 120°, лицом наружу) — свои объекты-дети; станции — огромные куски кольца (габарит 463 м), бьются только
+  группами мешей (`BreakModel` на весь урон), здоровье — сумма `CriticalMeshGroups`. Разбиты все критические группы —
+  станция сломана, у корпуса отлетают её части (`StationToPartBindings`), сломаны все — гибель: станции отпущены,
+  дроны сбиты, `GE_OBJECT_DIE` (`TRIGGER_ALIENSDIE` → ролик `UFODIE`, корпус ведёт `cinematicMover`).
+- Станции едут с корпусом в самих `SetPosition`/`SetRotation` тарелки (`Boss04::SetPosition`), а не по сдвигу в
+  шаге: `trAliensShipAnderEarth` опускает тарелку под землю в тот же шаг, когда станции созданы, а `RolikEnd_UFO`
+  поднимает на 490 м — со сдвигом в шаге станции оставались на y≈974.
+- Бой (`NextState` после ролика): дрон по таймеру `TimeBetweenDrones`, пока их меньше `MaxDrones`, из случайной
+  точки `DroneSpawningLps` корпуса по случайному пути `PathNamesForDrones`; дрон облетает путь снова и снова лицом к
+  игроку и бьёт всем корпусом (`boss04droneGun` — сама главная часть, упоры 0). `SetCustomControl` скрипта — стоит и
+  молчит.
+- Попутно: `Gun::CanLookAtTarget` — орудие стреляет, когда цель по горизонтали в упорах с запасом 0,1 рад, тангаж
+  не проверяется (раньше — строго и с тангажом: дрон с нулевыми упорами не стрелял вовсе).
+- Сейв: `Boss04State`, у станций — `IsDestroyed` и группы мешей (`MpHealth<i>`, `Cfg`), у дронов — путь и время
+  полёта; слетевшие части корпуса — `present="0"`. Проверено: сейв посреди боя, загрузка, добивание, ролик гибели.
+- `--aim-at сек AliensShip` целит в ближайшую к игроку целую критическую группу (точка на сетке столкновений —
+  видимый меш выше неё). Бой целиком (квест боя выдаётся по `r1m3_DestroyRadiationSource`):
+
+```bash
+EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=3000 engine/target/release/exm.exe r2m1 --shot u.png --drive 120 --throttle 0 --lua-at 0.5 'GetPlayerVehicle():setGodMode(1) TakeQuest("r1m3_DestroyRadiationSource") CompleteQuest("r1m3_DestroyRadiationSource") TakeQuest("r2m1_DestroyAlienShip")' --lua-at 1 'TActivate("RolikBegin_UFO")' --press 2 IM_CINEMATIC_SKIP --press 4 IM_CINEMATIC_SKIP --press 6 IM_CINEMATIC_SKIP --press 8 IM_CINEMATIC_SKIP --press 10 IM_CINEMATIC_SKIP --fire --fire-from 12 --aim-at 12 AliensShip
+```
+
+Платформа: `EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=150 engine/target/release/exm.exe r2m1 --shot p.png --drive 120
+--throttle 0 --lua-at 0.5 'GetPlayerVehicle():setGodMode(1)' --lua-at 1 'TActivate("RolikBegin_OPARIS")' --press 3
+IM_CINEMATIC_SKIP --fire --fire-from 5 --aim-at 5 ParisBoss`.
+
+Проверка: `EXM_DEBUG_BOSS=1` — раз в секунду стадии, место, рыск и прочность частей каждого босса (у тарелки —
+здоровье станций и число дронов, у дронов — орудия, дальность, бьёт ли и до игрока);
 `EXM_DEBUG_BOSS_DAMAGE=150` — урон по боссу × 150, чтобы бой проходил за минуту прогона; `--aim-at сек имя` —
 прицел игрока ведёт объект сцены. Бой целиком:
 

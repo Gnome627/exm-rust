@@ -19,6 +19,7 @@ pub const STAND2: usize = 1;
 pub const MOVE1: usize = 2;
 pub const MOVE2: usize = 3;
 pub const ATTACK1: usize = 4;
+pub const ATTACK2: usize = 5;
 pub const DEATH1: usize = 8;
 pub const DEATH2: usize = 9;
 /// Фары машины (`LIGHT_ACTION`): выключены и включены.

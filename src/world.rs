@@ -686,7 +686,8 @@ impl World {
                 self.saved_teams.insert(id, t);
             }
             let class = self.entities[id as usize].class.as_str();
-            if (crate::script::is_boss(class) || class == "BossMetalArmLoad") && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
+            // Ход боссов и их подчинённых: груз крана, станции и дроны тарелки.
+            if (crate::script::is_boss(class) || matches!(class, "BossMetalArmLoad" | "Boss04Station" | "Boss04Drone")) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
                 let mut b = obj.clone();
                 b.children.retain(|c| c.name == "Runtime" || c.name == "Parts");
                 self.saved_bosses.insert(id, b);
@@ -778,6 +779,25 @@ impl World {
                 }
                 if let (Some(charge), Some(pool)) = (num("ShellsInCurrentCharge"), num("ShellsInPool")) {
                     self.props.entry(part).or_default().shells = Some((pool as u32, charge as u32));
+                }
+            }
+            // Гнездо, которого в `Parts` нет вовсе, — часть прототипа (`ComplexPhysicObj::LoadFromXML`); с
+            // `present="0"` — пусто. Полный сейв пишет все гнёзда, по нему недостающее не заводится.
+            if !self.from_save {
+                let proto = self.entities[id as usize].prototype.clone();
+                let mut defaults: Vec<(String, String)> = crate::generator::default_parts(game, &proto).into_iter().collect();
+                defaults.sort();
+                for (slot, part_proto) in defaults {
+                    if parts.children.iter().any(|c| c.name.eq_ignore_ascii_case(&slot)) || part_proto.is_empty() {
+                        continue;
+                    }
+                    let part = self.create(&part_proto);
+                    self.adopt(id, part);
+                    self.entities[part as usize].slot = Some(slot.clone());
+                    self.entities[part as usize].belong = self.entities[id as usize].belong;
+                    if slot.eq_ignore_ascii_case("BASKET") {
+                        basket = Some(part_proto.clone());
+                    }
                 }
             }
             if basket.is_some() {
@@ -1140,8 +1160,12 @@ impl World {
             }
             _ => {}
         }
+        // Имя убранного объекта свободно (`ObjContainer::RemoveObj`): `CamTochka` катсцен r2m1 заводится заново.
         if !e.name.is_empty() {
-            self.by_name.entry(e.name.to_ascii_lowercase()).or_insert(id);
+            let key = e.name.to_ascii_lowercase();
+            if self.by_name.get(&key).is_none_or(|&old| !self.entities.get(old as usize).is_some_and(|x| x.alive)) {
+                self.by_name.insert(key, id);
+            }
         }
         if let Some(p) = e.parent {
             self.entities[p as usize].children.push(id);
@@ -1743,6 +1767,11 @@ pub enum BossOrder {
     StartMoving(Vec3, Vec3),
     /// `BossMetalArm::Die`.
     Die,
+    /// `Boss02::NextState`, `SetJustMovedContainerToBlock`.
+    NextState,
+    JustMovedToBlock,
+    /// `Boss04Drone::SetCustomControl`.
+    CustomControl(bool),
 }
 
 /// Что класс объекта значит для движка.

@@ -810,6 +810,56 @@ impl Physics {
         b.set_linvel(Vector3::new(velocity.x, velocity.y, velocity.z), true);
     }
 
+    /// Тело ни с чем не сталкивается (части тарелки: `CollideBoss04Part…` — пустые обработчики), а лучи и шары его
+    /// находят (запросы групп не проверяют).
+    /// Ближайшая к `p` точка поверхности коллайдеров машины (прицел прогона: в неё пуля точно попадёт).
+    pub fn nearest_on_car(&self, car: &Car, p: glam::Vec3) -> Option<glam::Vec3> {
+        let q = Point3::new(p.x, p.y, p.z);
+        car.colliders
+            .iter()
+            .filter_map(|&(c, _)| self.colliders.get(c))
+            .map(|c| c.shape().project_point(c.position(), &q, false).point)
+            .map(|x| glam::Vec3::new(x.x, x.y, x.z))
+            .min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+    }
+
+    pub fn ghost_car(&mut self, car: &Car) {
+        for &(c, _) in &car.colliders {
+            if let Some(c) = self.colliders.get_mut(c) {
+                let g = c.collision_groups();
+                c.set_collision_groups(InteractionGroups::new(g.memberships, Group::NONE));
+            }
+        }
+    }
+
+    /// Груз твёрдый, но без физики (`COLLIDE_NORMAL` + `DisablePhysics`): тело ставит хозяин, машины о него бьются.
+    pub fn solid_load(&mut self, body: RigidBodyHandle, collider: ColliderHandle) {
+        if let Some(c) = self.colliders.get_mut(collider) {
+            c.set_collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_4, Group::ALL));
+        }
+        let b = &mut self.bodies[body];
+        b.set_body_type(RigidBodyType::KinematicPositionBased, true);
+        b.set_linvel(Vector3::zeros(), true);
+        b.set_angvel(Vector3::zeros(), true);
+    }
+
+    /// Касание груза (`CalcContactDeltaSpeed`): точка, нормаль и скорость того, чего он касается.
+    pub fn load_contact(&self, collider: ColliderHandle) -> Option<(glam::Vec3, glam::Vec3, glam::Vec3)> {
+        for pair in self.narrow.contact_pairs_with(collider) {
+            if !pair.has_any_active_contact {
+                continue;
+            }
+            let Some(manifold) = pair.manifolds.iter().find(|m| !m.points.is_empty()) else { continue };
+            let Some(first) = self.colliders.get(pair.collider1) else { continue };
+            let point = first.position() * manifold.points[0].local_p1;
+            let other = if pair.collider1 == collider { pair.collider2 } else { pair.collider1 };
+            let vel = self.colliders.get(other).and_then(|c| c.parent()).map_or(Vector3::zeros(), |b| *self.bodies[b].linvel());
+            let n = manifold.data.normal;
+            return Some((glam::Vec3::new(point.x, point.y, point.z), glam::Vec3::new(n.x, n.y, n.z), glam::Vec3::new(vel.x, vel.y, vel.z)));
+        }
+        None
+    }
+
     /// Касается ли коллайдер чего-нибудь сейчас (первое касание брошенного груза — взрыв).
     pub fn touching(&self, collider: ColliderHandle) -> bool {
         self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact)

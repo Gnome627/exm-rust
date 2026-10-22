@@ -473,7 +473,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         drive.orbit_pitch = pitch;
                     }
                     if let Some((_, name)) = args.aim_at.as_ref().filter(|(at, _)| now >= *at) {
-                        if let Some(target) = drive.entity_center(name) {
+                        if let Some(target) = drive.entity_center(&game, name) {
                             let d = target - chase_cam;
                             drive.orbit_yaw = d.x.atan2(d.z).to_degrees();
                             drive.orbit_pitch = d.y.atan2((d.x * d.x + d.z * d.z).sqrt()).to_degrees();
@@ -700,6 +700,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     drive.sync(game, &level, &mut renderer);
                     // Анимации моделей идут временем игры; в паузе стоят (в городе — идут, как катсцена).
                     renderer.animate(if paused { 0 } else { (physics::STEP * 1000.0).round() as u32 });
+                    // Кадров между снимками не рисуется, а записи в буферы (`write_buffer`) копятся в очереди до
+                    // отправки: пустая отправка с опросом их отпускает (в окне это делает каждый кадр).
+                    renderer.queue.submit([]);
+                    let _ = renderer.device.poll(wgpu::Maintain::Poll);
                     // Экран отемнел перед другой картой — переезд (`/nextmap`): новая карта, её рендер,
                     // бой и интерфейс, игрок со всем, что при нём.
                     // Затемнение идёт по настоящему времени и под окном сообщения, а переезд — когда оно закрыто.

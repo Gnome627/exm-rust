@@ -223,6 +223,9 @@ pub struct Snapshot<'a> {
     pub arms: HashMap<i32, (i32, i32, i32, u32, bool, usize, i32)>,
     /// Грузы кранов (`BossMetalArmLoad::SaveRuntimeValues`): `CollisionMode` и здоровье.
     pub arm_loads: HashMap<i32, (i32, f32)>,
+    /// Платформы-боссы (`Boss02`): погибла ли и узлы, которые у объекта пишет бой (`Runtime` — дописывается, прочие —
+    /// заменяют одноимённые).
+    pub boss_nodes: HashMap<i32, (bool, Vec<Element>)>,
     /// Машины с включёнными фарами (`Headlights` в `Runtime`).
     pub headlights: std::collections::HashSet<i32>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
@@ -517,7 +520,26 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             p.save_xml(rt.add(Element::new("CurrentFlyPath")));
         }
     }
-    if matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id) {
+    // Платформа-босс: ход и части; погибшая — с признаком гибели во `Flags` (`_SetDeadStatus`: бит 8), она остаётся в
+    // мире в позе гибели.
+    if let Some((dead, nodes)) = s.boss_nodes.get(&id) {
+        for c in nodes {
+            if c.name == "Runtime" {
+                let rt = n.child_or_add("Runtime");
+                for (k, v) in &c.attrs {
+                    rt.set(k, v);
+                }
+            } else {
+                n.children.retain(|x| x.name != c.name);
+                n.children.push(c.clone());
+            }
+        }
+        if *dead {
+            let f = n.attr("Flags").and_then(|f| f.trim().parse::<u32>().ok()).unwrap_or(0) | 8;
+            n.set("Flags", f);
+        }
+    }
+    if matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id) && !s.boss_nodes.contains_key(&id) {
         let rt = n.child_or_add("Runtime");
         if let Some(c) = w.controller_of(id) {
             rt.set("NpcMotionControllerId", c);
@@ -551,7 +573,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
                 pn.add(Element::new("Runtime")).set("IsDamageable", b.boss.is_damageable(slot) as i32);
             }
         }
-    } else if matches!(e.kind, Kind::Vehicle(_)) {
+    } else if matches!(e.kind, Kind::Vehicle(_)) && !s.boss_nodes.contains_key(&id) {
         let ps = n.add(Element::new("Parts"));
         // Машина ИИ: гнёзда частей из боя, здоровье — у шасси.
         if let (true, Some(u)) = (parts.is_empty(), s.unit_parts.get(&id)) {

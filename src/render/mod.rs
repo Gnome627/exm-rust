@@ -1885,6 +1885,15 @@ impl Renderer {
         }
     }
 
+    /// Кадр текущей анимации подвижной (`SetNodeCurAnimationFrame`: сыграно кадр × время кадра); дальше её конца — на
+    /// конец.
+    pub fn set_dynamic_frame(&mut self, handle: usize, frame: usize) {
+        let Some(a) = self.dynamic.get(handle).and_then(|m| m.anim.as_ref()) else { return };
+        let Some(clip) = a.info.current().and_then(|c| a.model.animations.get(c)) else { return };
+        let ms = frame.min(clip.frames) as i64 * clip.fps as i64;
+        self.set_dynamic_elapsed(handle, ms.min(i32::MAX as i64) as i32);
+    }
+
     /// Сколько уже сыграно (`SetNodeElapsedAnimationTimeInMs`): недостающее время — шагом анимации.
     pub fn set_dynamic_elapsed(&mut self, handle: usize, ms: i32) {
         let Some(m) = self.dynamic.get_mut(handle) else { return };

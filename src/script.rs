@@ -863,10 +863,17 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     if let Some(p) = read_vector(&v) {
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
+                        let old = sh.world.get(id).map(|e| e.pos);
                         if let Some(e) = sh.world.get_mut(id) {
                             e.pos = p;
                         }
                         sh.world.commands.push(Command::SetPosition(id, p));
+                        // Станции тарелки едут с ней (`Boss04::SetPosition`): со сдвигом корпуса.
+                        for (c, sp, _) in boss04_stations(&sh.world, id) {
+                            let to = p + (sp - old.unwrap_or(p));
+                            sh.world.entities[c as usize].pos = to;
+                            sh.world.commands.push(Command::SetPosition(c, to));
+                        }
                     }
                     Ok(())
                 }),
@@ -930,10 +937,22 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         let Some(r) = (r.length() > 0.001 && r.is_finite()).then(|| r.normalize()) else { return Ok(()) };
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
+                        let old = sh.world.get(id).map(|e| (e.pos, e.rot));
                         if let Some(e) = sh.world.get_mut(id) {
                             e.rot = r;
                         }
                         sh.world.commands.push(Command::SetRotation(id, r));
+                        // Станции тарелки поворачиваются вокруг неё (`Boss04::SetRotation`).
+                        if let Some((pos, old_rot)) = old {
+                            let turn = r * old_rot.inverse();
+                            for (c, sp, sr) in boss04_stations(&sh.world, id) {
+                                let (to, rot) = (pos + turn * (sp - pos), turn * sr);
+                                let e = &mut sh.world.entities[c as usize];
+                                (e.pos, e.rot) = (to, rot);
+                                sh.world.commands.push(Command::SetPosition(c, to));
+                                sh.world.commands.push(Command::SetRotation(c, rot));
+                            }
+                        }
                     }
                     Ok(())
                 }),
@@ -1424,6 +1443,26 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         sh.world.commands.push(Command::Boss(id, crate::world::BossOrder::StartPlacingDrone));
                     }
                     Ok(free)
+                }),
+                // Платформа-босс (`Boss02`): следующая стадия; конец ролика — рука сразу у отпускания контейнера.
+                "NextState" if class == "Boss02" || class == "Boss04" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::NextState));
+                    Ok(())
+                }),
+                // Дрон тарелки под рукой скрипта стоит и не стреляет.
+                "SetCustomControl" if class == "Boss04Drone" => f!(move |lua, (_, on): (Value, Value)| {
+                    let on = match on {
+                        Value::Boolean(b) => b,
+                        Value::Integer(i) => i != 0,
+                        Value::Number(n) => n != 0.0,
+                        _ => false,
+                    };
+                    shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::CustomControl(on)));
+                    Ok(())
+                }),
+                "SetJustMovedContainerToBlock" if class == "Boss02" => f!(move |lua, _: Value| {
+                    shared(lua).borrow_mut().world.commands.push(Command::Boss(id, crate::world::BossOrder::JustMovedToBlock));
+                    Ok(())
                 }),
                 "StartMoving" if class == "Boss03" => f!(move |lua, (_, to, dir): (Value, Value, Value)| {
                     if let (Some(to), Some(dir)) = (read_vector(&to), read_vector(&dir)) {
@@ -3249,7 +3288,8 @@ impl Script {
             crate::dynquests::update(&mut sh, dt, deaths, &events);
             let raised: Vec<(String, String)> = events.into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
-            let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_)))).map(|e| (e.id, e.pos, e.belong)).collect();
+            // Локации видят машины и платформу-босса (`m_targetClasses`: `Vehicle`, `Boss02`).
+            let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).map(|e| (e.id, e.pos, e.belong)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
             // Неактивная локация (`Active`, свойство 53) никого не проверяет (`Location::Update`): ни событий, ни переезда.
             let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).filter(|l| !sh.world.inactive.contains(l)).collect();
@@ -3529,6 +3569,13 @@ fn run_file(lua: &Lua, root: &Path, path: &str) {
     }
 }
 
+/// Станции тарелки (`Boss04::m_stations`: живые дети класса `Boss04Station`) с местом и поворотом; у других объектов
+/// и у погибшей тарелки (станции отпущены) — пусто.
+fn boss04_stations(w: &crate::world::World, ship: i32) -> Vec<(i32, Vec3, Quat)> {
+    let Some(e) = w.get(ship).filter(|e| e.class == "Boss04") else { return Vec::new() };
+    e.children.iter().filter_map(|&c| w.get(c).filter(|s| s.alive && s.class == "Boss04Station").map(|s| (c, s.pos, s.rot))).collect()
+}
+
 /// Первое значение атрибута `name` в дереве XML.
 fn find_attr(e: &xml::Element, name: &str) -> Option<String> {
     e.attr(name).map(str::to_string).or_else(|| e.children.iter().find_map(|c| find_attr(c, name)))
@@ -3572,6 +3619,7 @@ mod tests {
                 bosses: HashMap::new(),
                 arms: HashMap::new(),
                 arm_loads: HashMap::new(),
+                boss_nodes: HashMap::new(),
                 headlights: std::collections::HashSet::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),

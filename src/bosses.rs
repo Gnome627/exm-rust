@@ -4,8 +4,13 @@
 //! потом облетает свой путь, пока цело хоть одно крыло, потом гибнет — части разлетаются, объект убирается.
 //! Кран (`BossMetalArm`, r1m4) — одна анимированная модель: подхватывает груз (`BossMetalArmLoad`) и бросает его в
 //! игрока; убить его можно, только взорвав груз у него в руке.
+//! Платформа с рукой (`Boss02`, r2m1) — две модели: платформа ездит по стадиям, рука на ней (`Boss02Arm`, та же логика
+//! броска, что у крана) сперва перегораживает дорогу контейнером, потом бросает грузы стадии; взорвали у неё в руке
+//! нужное число — следующая стадия.
+//! Тарелка пришельцев (`Boss04`, r2m1) — корпус с частями без столкновений и три станции вокруг: бьются только станции
+//! (группы мешей); сломана станция — отлетают её части, все — гибель. В бою выпускает дронов (`Boss04Drone`).
 //! Здесь — только логика: где босс, куда повёрнут, что велит частям и бою; тело, части и орудия — у
-//! `drive::Unit` босса, кран и грузы — `drive::Arm`, `drive::ArmLoad`.
+//! `drive::Unit` босса, кран, рука платформы и грузы — `drive::Arm`, `drive::ArmLoad`, платформа — `drive::Platform`.
 
 use crate::cinematic::{CameraPath, PathState};
 use crate::combat::Rand;
@@ -556,7 +561,8 @@ impl Boss03 {
     }
 }
 
-/// Стадия крана (`BossMetalArm::AttackState`).
+/// Стадия крана (`BossMetalArm::AttackState`) и руки платформы (`BossArm::AttackState`: у неё 1 — занята своим
+/// действием, `ATTACK_CUSTOM`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attack {
     Idle = 0,
@@ -600,6 +606,9 @@ pub struct MetalArm {
     pub load: Option<i32>,
     pub exploded: u32,
     pub cur_exploded: bool,
+    /// Рука платформы (`BossArm`): сама игрока не замечает (её ведёт `Boss02`), направление покоя ставит хозяин,
+    /// `loads_to_die` — `CriticalNumExplodedLoads` (дошло — счёт с нуля, хозяину — следующая стадия).
+    pub part: bool,
 }
 
 /// Что кран видит на этом шаге: игрока (только враждебного), ход своей анимации.
@@ -615,20 +624,26 @@ pub struct ArmCtx<'a> {
 }
 
 /// Что кран велит: действие анимации (`SetNodeAction(…, false)`), завести груз (прототип), бросить его в игрока,
-/// держать груз на точке руки.
+/// держать груз на точке руки, уронить его (`ATTACK_IDLE`: физика, взрыв при касании).
 #[derive(Default, Debug)]
 pub struct ArmOut {
     pub action: Option<usize>,
     pub pick_up: Option<String>,
     pub throw_at: Option<Vec3>,
     pub hold: bool,
+    pub drop: bool,
 }
 
 impl MetalArm {
     /// `BossMetalArm::LoadFromXML`: направление покоя — поставленное, по горизонту.
     pub fn new(props: ArmProps, dir: Vec3) -> Self {
         let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or(Vec3::Z);
-        MetalArm { props, dir: flat, rest_dir: flat, state: Attack::Idle, cur_attack: None, load: None, exploded: 0, cur_exploded: false }
+        MetalArm { props, dir: flat, rest_dir: flat, state: Attack::Idle, cur_attack: None, load: None, exploded: 0, cur_exploded: false, part: false }
+    }
+
+    /// Рука платформы (`BossArm`): смотрит, куда смотрит платформа.
+    pub fn part(props: ArmProps, dir: Vec3) -> Self {
+        MetalArm { part: true, ..MetalArm::new(props, dir) }
     }
 
     /// Здоровье для окна босса (`GetHealth`, `GetMaxHealth`): сколько грузов ещё надо взорвать, из скольких.
@@ -644,14 +659,15 @@ impl MetalArm {
         let to_player = player - ctx.pos;
         match self.state {
             Attack::Idle => {
-                if to_player.length() < 100.0 {
-                    self.set_state(Attack::NoticedPlayer, ctx, &mut out);
+                if !self.part && to_player.length() < 100.0 {
+                    self.set_state(Attack::NoticedPlayer, ctx.animated, ctx.rand, &mut out);
                 }
             }
+            Attack::NoticedPlayer if self.part => {}
             Attack::NoticedPlayer => {
                 self.turn_to(self.rest_dir, dt);
                 if ctx.frame as i64 > ctx.frames as i64 - 10 {
-                    self.set_state(Attack::Charging, ctx, &mut out);
+                    self.set_state(Attack::Charging, ctx.animated, ctx.rand, &mut out);
                 }
             }
             Attack::Charging => {
@@ -662,7 +678,7 @@ impl MetalArm {
                 }
                 out.hold = self.load.is_some() || out.pick_up.is_some();
                 if ctx.real_action != Some(crate::anim::STAND2) {
-                    self.set_state(Attack::Attacking, ctx, &mut out);
+                    self.set_state(Attack::Attacking, ctx.animated, ctx.rand, &mut out);
                 }
             }
             Attack::Attacking => {
@@ -674,23 +690,24 @@ impl MetalArm {
                     self.load = None;
                 }
                 if ctx.real_action == Some(crate::anim::STAND2) {
-                    self.set_state(Attack::Charging, ctx, &mut out);
+                    self.set_state(Attack::Charging, ctx.animated, ctx.rand, &mut out);
                 }
             }
         }
         out
     }
 
-    /// `_SetAttackState`.
-    fn set_state(&mut self, state: Attack, ctx: &mut ArmCtx, out: &mut ArmOut) {
+    /// `_SetAttackState`; `animated` — есть ли у модели анимация.
+    pub fn set_state(&mut self, state: Attack, animated: bool, rand: &mut Rand, out: &mut ArmOut) {
         self.state = state;
         self.cur_attack = None;
         match state {
+            Attack::NoticedPlayer if self.part => {}
             Attack::NoticedPlayer => {
                 println!("Boss noticed player");
-                if !ctx.animated {
+                if !animated {
                     println!("Error: BossMetalArm has no animation");
-                    self.set_state(Attack::Charging, ctx, out);
+                    self.set_state(Attack::Charging, animated, rand, out);
                 }
             }
             Attack::Charging => {
@@ -700,24 +717,30 @@ impl MetalArm {
             }
             Attack::Attacking => {
                 println!("Boss is attacking");
-                let n = ((self.props.attacks.len() as u64 * ctx.rand.next() as u64) >> 15) as usize;
+                let n = ((self.props.attacks.len() as u64 * rand.next() as u64) >> 15) as usize;
                 self.cur_attack = Some(n);
                 out.action = self.props.attacks.get(n).map(|a| a.0);
             }
-            Attack::Idle => {}
+            // Груз из руки — падает и взрывается при касании.
+            Attack::Idle => out.drop |= self.load.take().is_some(),
         }
     }
 
-    /// Груз в руке взорвался (`_OnObjectDie`): ещё один; хватит — гибель (`true`).
+    /// Груз в руке взорвался (`_OnObjectDie`): ещё один; хватит — у крана гибель, у руки платформы — счёт с нуля и
+    /// следующая стадия хозяина (`GE_BOSS_CRITICAL_LOADS_EXPLODED`). `true` — хватило.
     pub fn load_exploded(&mut self) -> bool {
         self.exploded += 1;
         self.load = None;
         self.cur_exploded = true;
-        self.exploded >= self.props.loads_to_die
+        let enough = self.exploded >= self.props.loads_to_die;
+        if enough && self.part {
+            self.exploded = 0;
+        }
+        enough
     }
 
     /// `_TurnToDir`: по горизонту к `desired`, не быстрее `TurningSpeed`.
-    fn turn_to(&mut self, desired: Vec3, dt: f32) {
+    pub fn turn_to(&mut self, desired: Vec3, dt: f32) {
         let want = Vec3::new(desired.x, 0.0, desired.z).normalize_or_zero();
         let dir = Vec3::new(self.dir.x, 0.0, self.dir.z).normalize_or_zero();
         let turn = dir.cross(want);
@@ -729,9 +752,472 @@ impl MetalArm {
     }
 }
 
+/// Своё действие руки платформы (`Boss02Arm::CustomState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Custom {
+    None = 0,
+    Moving = 1,
+    Block = 2,
+    Dying = 3,
+}
+
+impl Custom {
+    pub fn from_i32(v: i32) -> Self {
+        [Custom::None, Custom::Moving, Custom::Block, Custom::Dying].get(v as usize).copied().unwrap_or(Custom::None)
+    }
+}
+
+/// Числа платформы и её руки (`Boss02PrototypeInfo`, `Boss02ArmPrototypeInfo`): скорость; стадии — прототипы грузов
+/// и куда ехать (в мире); сколько стадий у прототипа (с добавленной пустой — по ним наибольшее здоровье); кадры
+/// подхвата и отпускания контейнера — когда рука перегораживает им дорогу и когда гибнет; действия для этого.
+#[derive(Clone, Debug)]
+pub struct Boss02Props {
+    pub speed: f32,
+    pub states: Vec<(Vec<String>, Vec3)>,
+    pub prototype_states: usize,
+    pub pick_block: usize,
+    pub release_block: usize,
+    pub pick_die: usize,
+    pub release_die: usize,
+    pub action_block: usize,
+    pub action_die: usize,
+}
+
+/// Платформа с рукой (`ai::Boss02`, `r2m1`, Париж): ждёт игрока ближе 100 м, рука ставит контейнер поперёк дороги;
+/// дальше по стадиям — едет к точке стадии и бросает оттуда её грузы, пока у руки не взорвут
+/// `CriticalNumExplodedLoads` грузов; за последней стадией (пустой) — гибель: рука швыряет контейнер с размаха.
+/// Рука — `MetalArm` с `part` (`Boss02Arm` поверх `BossArm`), её ведёт эта логика.
+#[derive(Clone, Debug)]
+pub struct Boss02 {
+    pub props: Boss02Props,
+    /// −2 — ждёт игрока, −1 — перегораживает дорогу, дальше — номер стадии.
+    pub num_state: i32,
+    pub moving: bool,
+    pub velocity: Vec3,
+    pub custom: Custom,
+    /// Контейнер (номер объекта) и включены ли эффекты руки (`m_bEffectsEnabled`: после гибели — нет).
+    pub container: Option<i32>,
+    pub effects: bool,
+}
+
+/// Что видит платформа: машину игрока (любую — `GetVehicleControlledByPlayer`), своё место и поворот, кадр анимации
+/// руки.
+pub struct Boss02Ctx<'a> {
+    pub player: Option<Vec3>,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub frame: usize,
+    pub rand: &'a mut Rand,
+}
+
+/// Что платформа велит: руке (её `ArmOut`: действие, бросить груз), себе — действие (`SetNodeAction(…, true)`) и
+/// куда встать (по горизонту), контейнеру — в руку (твёрдым, `COLLIDE_NORMAL`, без физики), держать на точке руки,
+/// оставить где есть (перегородил), бросить с размаха (`EnablePhysics`); руке — эффекты выключить (`DEATH2`) и
+/// прыгнуть на кадр; гибель (`_SetDeadStatus`).
+#[derive(Default, Debug)]
+pub struct Boss02Out {
+    pub arm: ArmOut,
+    pub platform_action: Option<usize>,
+    pub step_to: Option<Vec3>,
+    pub pick_container: bool,
+    pub hold_container: bool,
+    pub leave_container: bool,
+    pub throw_container: bool,
+    pub effects_off: bool,
+    pub arm_frame: Option<usize>,
+    pub dead: bool,
+}
+
+impl Boss02 {
+    pub fn new(props: Boss02Props) -> Self {
+        Boss02 { props, num_state: -2, moving: false, velocity: Vec3::ZERO, custom: Custom::None, container: None, effects: true }
+    }
+
+    /// Здоровье для окна (`GetHealth`, `GetMaxHealth`): каждая стадия стоит `CriticalNumExplodedLoads` взорванных
+    /// грузов; наибольшее — по стадиям прототипа (с добавленной пустой).
+    pub fn health(&self, arm: &MetalArm) -> (f32, f32) {
+        let critical = arm.props.loads_to_die as i32;
+        let max = (self.props.prototype_states as i32 * critical) as f32;
+        (max - (arm.exploded as i32 + critical * self.num_state) as f32, max)
+    }
+
+    /// `Boss02::Update`: ждёт игрока ближе 100 м; едет к точке стадии, пока не проедет её.
+    pub fn update(&mut self, dt: f32, arm: &mut MetalArm, ctx: &mut Boss02Ctx) -> Boss02Out {
+        let mut out = Boss02Out::default();
+        let Some(player) = ctx.player else { return out };
+        if self.num_state == -2 && player.distance(ctx.pos) < 100.0 {
+            self.next_state(arm, ctx.pos, ctx.rand, &mut out);
+            return out;
+        }
+        if !self.moving {
+            return out;
+        }
+        let new = ctx.pos + self.velocity * dt;
+        out.step_to = Some(new);
+        // Проехал точку — она между старым и новым местом (по горизонту).
+        let target = self.props.states.get(self.num_state as usize).map_or(new, |s| s.1);
+        if (new.z - target.z) * (ctx.pos.z - target.z) + (new.x - target.x) * (ctx.pos.x - target.x) <= 0.0 {
+            self.arrive(arm, new, ctx.rand, &mut out);
+        }
+        out
+    }
+
+    /// `Boss02Arm::Update` поверх `BossArm::Update`, пока рука занята своим (`ATTACK_CUSTOM`): едет — смотрит вперёд;
+    /// перегораживает — на кадре `FrameToPickUpContainerForBlock` берёт контейнер, на `FrameToReleaseContainerForBlock`
+    /// оставляет его где есть; гибнет — так же, но бросает его с размаха и гасит эффекты. Конец действия — следующая
+    /// стадия (`GE_BOSS_ARM_ACTION_FINISHED`).
+    pub fn update_arm(&mut self, dt: f32, arm: &mut MetalArm, ctx: &mut Boss02Ctx, out: &mut Boss02Out) {
+        if arm.state != Attack::NoticedPlayer {
+            return;
+        }
+        let forward = ctx.rot * Vec3::Z;
+        let (pick, release) = match self.custom {
+            Custom::None => return,
+            Custom::Moving => {
+                arm.turn_to(forward, dt);
+                return;
+            }
+            Custom::Block => (self.props.pick_block, self.props.release_block),
+            Custom::Dying => (self.props.pick_die, self.props.release_die),
+        };
+        arm.turn_to(forward, dt);
+        if arm.load.is_none() && ctx.frame > pick {
+            arm.load = self.container;
+            out.pick_container = arm.load.is_some();
+        }
+        if arm.load.is_some() {
+            out.hold_container = true;
+            if ctx.frame > release {
+                arm.load = None;
+                let dying = self.custom == Custom::Dying;
+                if dying {
+                    out.throw_container = true;
+                } else {
+                    out.leave_container = true;
+                }
+                self.set_custom(Custom::None, arm, ctx.rand, out);
+                if dying {
+                    self.effects = false;
+                    out.effects_off = true;
+                }
+                self.next_state(arm, ctx.pos, ctx.rand, out);
+            }
+        }
+    }
+
+    /// `NextState`: −1 — перегородить дорогу, дальше — к точке стадии; за последней — гибель руки, ещё дальше —
+    /// гибель босса.
+    pub fn next_state(&mut self, arm: &mut MetalArm, pos: Vec3, rand: &mut Rand, out: &mut Boss02Out) {
+        self.num_state += 1;
+        let n = self.num_state;
+        if n == -1 {
+            self.set_custom(Custom::Block, arm, rand, out);
+            return;
+        }
+        let len = self.props.states.len() as i32;
+        if n == len {
+            self.set_custom(Custom::Dying, arm, rand, out);
+        } else if n < len {
+            if n >= 0 {
+                let target = self.props.states[n as usize].1;
+                self.set_move_position(target, pos, arm, rand, out);
+            }
+        } else {
+            out.dead = true;
+        }
+    }
+
+    /// `SetJustMovedContainerToBlock` (конец ролика): анимация перегораживания — за 100 кадров до отпускания
+    /// контейнера; не начатое — начать.
+    pub fn just_moved_to_block(&mut self, arm: &mut MetalArm, frame: usize, pos: Vec3, rand: &mut Rand, out: &mut Boss02Out) {
+        if self.num_state > -1 {
+            return;
+        }
+        let to = self.props.release_block.saturating_sub(100);
+        if self.num_state == -1 && frame >= to {
+            return;
+        }
+        if self.num_state < -1 {
+            self.next_state(arm, pos, rand, out);
+        }
+        out.arm_frame = Some(to);
+    }
+
+    /// `_SetMovePosition`: к точке со скоростью `Speed`; ближе ~0,3 м — не едет (и ничто его дальше не сдвинет).
+    fn set_move_position(&mut self, target: Vec3, pos: Vec3, arm: &mut MetalArm, rand: &mut Rand, out: &mut Boss02Out) {
+        let to = Vec3::new(target.x - pos.x, 0.0, target.z - pos.z);
+        if to.length_squared() <= 0.1 {
+            return;
+        }
+        self.velocity = to.normalize() * self.props.speed;
+        self.moving = true;
+        self.stop_attack(arm, rand, out);
+        self.set_custom(Custom::Moving, arm, rand, out);
+        out.platform_action = Some(crate::anim::MOVE1);
+    }
+
+    /// `_SetMoveState(MOVE_IDLE)`: встать; на стадии — бросать её грузы, на последней — дальше.
+    fn arrive(&mut self, arm: &mut MetalArm, pos: Vec3, rand: &mut Rand, out: &mut Boss02Out) {
+        self.moving = false;
+        self.velocity = Vec3::ZERO;
+        out.platform_action = Some(crate::anim::STAND1);
+        if self.num_state < 0 {
+            return;
+        }
+        if self.num_state >= self.props.states.len() as i32 - 1 {
+            self.next_state(arm, pos, rand, out);
+        } else {
+            // `BeginAttack`: грузы стадии, своё действие снято, бросок.
+            arm.props.loads = self.props.states[self.num_state as usize].0.clone();
+            self.set_custom(Custom::None, arm, rand, out);
+            arm.set_state(Attack::Attacking, true, rand, &mut out.arm);
+        }
+    }
+
+    /// `StopAttack`: грузов нет, своё действие снято, рука роняет груз (`ATTACK_IDLE`).
+    fn stop_attack(&mut self, arm: &mut MetalArm, rand: &mut Rand, out: &mut Boss02Out) {
+        arm.props.loads.clear();
+        self.set_custom(Custom::None, arm, rand, out);
+        arm.set_state(Attack::Idle, true, rand, &mut out.arm);
+    }
+
+    /// `_SetCustomState`: своё действие — рука занята им (`ATTACK_CUSTOM`) и играет его анимацию.
+    fn set_custom(&mut self, custom: Custom, arm: &mut MetalArm, rand: &mut Rand, out: &mut Boss02Out) {
+        self.custom = custom;
+        if custom != Custom::None {
+            arm.set_state(Attack::NoticedPlayer, true, rand, &mut out.arm);
+        }
+        out.arm.action = match custom {
+            Custom::None => return,
+            Custom::Moving => {
+                println!("Boss begins moving");
+                Some(crate::anim::ATTACK2)
+            }
+            Custom::Block => {
+                println!("Boss begins moving container for block");
+                Some(self.props.action_block)
+            }
+            Custom::Dying => {
+                println!("Boss begins dying");
+                Some(self.props.action_die)
+            }
+        };
+    }
+}
+
+/// Стадия тарелки (`Boss04::Boss04State`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ufo {
+    Waiting = 0,
+    Action = 1,
+    Dead = 2,
+}
+
+impl Ufo {
+    pub fn from_i32(v: i32) -> Self {
+        [Ufo::Waiting, Ufo::Action, Ufo::Dead].get(v as usize).copied().unwrap_or(Ufo::Waiting)
+    }
+}
+
+/// Числа тарелки (`Boss04PrototypeInfo`): прототип дрона, через сколько секунд следующий (от и до), сколько их
+/// наибольшее; точки выпуска на модели корпуса (`DroneSpawningLps`); части, что отлетают со сломанной станцией (по
+/// порядку станций); пути дронов объекта сцены (`PathNamesForDrones`).
+#[derive(Clone, Debug, Default)]
+pub struct Boss04Props {
+    pub drone: String,
+    pub time_between: (f32, f32),
+    pub max_drones: usize,
+    pub drone_points: Vec<(Vec3, Quat)>,
+    pub bindings: Vec<Vec<String>>,
+    pub paths: Vec<String>,
+}
+
+/// Тарелка пришельцев (`ai::Boss04`, `r2m1`): корпус с частями и три станции вокруг. Ждёт скрипта (`NextState`),
+/// потом выпускает дронов, пока их меньше `MaxDrones`; сломана станция — отлетают её части, сломаны все — гибель
+/// (станции отпущены, дроны сбиты). Станции и дроны — свои объекты (`Boss04Station`, `Boss04Drone`).
+#[derive(Clone, Debug)]
+pub struct Boss04 {
+    pub props: Boss04Props,
+    pub state: Ufo,
+    /// `SetTimeOut`: до следующего дрона.
+    pub timeout: f32,
+}
+
+/// Что велит тарелка: выпустить дрона (точка выпуска в осях корпуса и путь), гибель.
+#[derive(Default, Debug)]
+pub struct Boss04Out {
+    pub drone: Option<(Vec3, Quat, String)>,
+    pub dead: bool,
+}
+
+impl Boss04 {
+    pub fn new(props: Boss04Props) -> Self {
+        Boss04 { props, state: Ufo::Waiting, timeout: 0.0 }
+    }
+
+    /// `CVector2::randomValue` времени между дронами.
+    fn next_timeout(&self, rand: &mut Rand) -> f32 {
+        let (a, b) = self.props.time_between;
+        rand.next() as f32 * (a.max(b) - a.min(b)) * 0.000_030_518_509 + a.min(b)
+    }
+
+    /// `Boss04::Update`: в бою по таймеру — дрон, если их меньше наибольшего (`TimeOutFinished`: таймер тикает, пока
+    /// он больше нуля).
+    pub fn update(&mut self, dt: f32, drones: usize, rand: &mut Rand) -> Boss04Out {
+        let mut out = Boss04Out::default();
+        if self.state != Ufo::Action {
+            return out;
+        }
+        if self.timeout > 0.0 {
+            self.timeout -= dt;
+            return out;
+        }
+        if drones < self.props.max_drones {
+            out.drone = self.spawn(rand);
+        }
+        self.timeout = self.next_timeout(rand);
+        out
+    }
+
+    /// `_SpawnDrone`: случайная точка выпуска, случайный путь.
+    fn spawn(&self, rand: &mut Rand) -> Option<(Vec3, Quat, String)> {
+        if self.props.drone_points.is_empty() {
+            println!("Error: no drone spawning loadpoints for boss04");
+            return None;
+        }
+        let (pos, rot) = self.props.drone_points[((self.props.drone_points.len() as u64 * rand.next() as u64) >> 15) as usize];
+        let path = self.props.paths.get(((self.props.paths.len() as u64 * rand.next() as u64) >> 15) as usize).cloned().unwrap_or_default();
+        Some((pos, rot, path))
+    }
+
+    /// `NextState`: ждёт → бой → гибель.
+    pub fn next_state(&mut self, rand: &mut Rand) -> Boss04Out {
+        let mut out = Boss04Out::default();
+        match self.state {
+            Ufo::Waiting => {
+                self.state = Ufo::Action;
+                self.timeout = self.next_timeout(rand);
+            }
+            Ufo::Action => {
+                self.state = Ufo::Dead;
+                out.dead = true;
+            }
+            Ufo::Dead => println!("Warning: setting DEAD state for Boss04 twice"),
+        }
+        out
+    }
+
+    /// `_OnBoss04StationDestroyed`: станция `index` сломана — части её привязки отлетают; сломаны все — гибель.
+    pub fn station_destroyed(&mut self, index: usize, all: bool) -> (Vec<String>, bool) {
+        let parts = self.props.bindings.get(index).cloned().unwrap_or_default();
+        let dead = all && self.state != Ufo::Dead;
+        if dead {
+            self.state = Ufo::Dead;
+        }
+        (parts, dead)
+    }
+}
+
+/// Дрон тарелки (`ai::Boss04Drone`): снова и снова летит свой путь (`camera_paths.xml`, копия от нынешнего места,
+/// время — длина / `MaxLinearVelocity`), смотрит на игрока и стреляет в него; под рукой скрипта (`SetCustomControl`)
+/// — стоит.
+#[derive(Clone, Debug)]
+pub struct Boss04Drone {
+    pub path_name: String,
+    pub fly_path: Option<CameraPath>,
+    pub fly_time: f32,
+    pub custom: bool,
+    pub max_lin_vel: f32,
+}
+
+impl Boss04Drone {
+    pub fn new(path_name: String, max_lin_vel: f32) -> Self {
+        Boss04Drone { path_name, fly_path: None, fly_time: 0.0, custom: false, max_lin_vel }
+    }
+
+    /// `Boss04Drone::Update` (без гибели): место на пути, направление на игрока; `None` — под рукой скрипта.
+    pub fn update(&mut self, dt: f32, pos: Vec3, rot: Quat, player: Option<Vec3>, fly_path: &mut dyn FnMut(&str) -> Option<CameraPath>) -> Option<(Vec3, Option<Vec3>)> {
+        if self.custom {
+            return None;
+        }
+        if self.fly_path.is_none() {
+            self.recalc(pos, rot, fly_path);
+        }
+        let mut at = pos;
+        if let Some(p) = self.fly_path.as_ref() {
+            if let Some((p, _, _)) = p.camera_for_time(self.fly_time, 1.0) {
+                at = p;
+            }
+        }
+        self.fly_time += dt;
+        if self.fly_path.as_ref().is_some_and(|p| self.fly_time >= p.full_time) {
+            self.recalc(at, rot, fly_path);
+        }
+        Some((at, player.map(|p| (p - at).normalize_or_zero())))
+    }
+
+    /// `_RecalcFlyPath` (`SetFlyPathName` тоже): копия пути от нынешнего места.
+    pub fn recalc(&mut self, pos: Vec3, rot: Quat, fly_path: &mut dyn FnMut(&str) -> Option<CameraPath>) {
+        let v = self.max_lin_vel;
+        self.fly_path = fly_path(&self.path_name).map(|mut p| {
+            p.insert(0, PathState { point: pos, rot, zoom: 1.0, speed: 1.0, fly_time: 0.0 });
+            p.calc_full_length(1);
+            p.full_time = p.full_length / v;
+            p.calc_fly_times(1);
+            p
+        });
+        self.fly_time = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ufo(max_drones: usize) -> Boss04 {
+        Boss04::new(Boss04Props {
+            drone: "boss04drone".into(),
+            time_between: (2.0, 4.0),
+            max_drones,
+            drone_points: vec![(Vec3::X, Quat::IDENTITY), (Vec3::Z, Quat::IDENTITY)],
+            bindings: vec![vec!["PART01".into()], vec!["PART02".into()], vec!["PART03".into()]],
+            paths: vec!["DroneA".into(), "DroneB".into()],
+        })
+    }
+
+    /// Тарелка ждёт скрипта; в бою дрон выходит по таймеру 2–4 с и только пока их меньше `MaxDrones`.
+    #[test]
+    fn ufo_releases_drones_by_timer() {
+        let mut rand = Rand::new(7);
+        let mut b = ufo(2);
+        assert!(b.update(10.0, 0, &mut rand).drone.is_none());
+        b.next_state(&mut rand);
+        assert_eq!(b.state, Ufo::Action);
+        assert!((2.0..=4.0).contains(&b.timeout));
+        let (mut t, mut released) = (0.0, Vec::new());
+        while t < 20.0 {
+            if let Some(d) = b.update(0.1, released.len(), &mut rand).drone {
+                released.push((t, d));
+            }
+            t += 0.1;
+        }
+        assert_eq!(released.len(), 2);
+        assert!(released[0].0 >= 2.0 && released[1].0 - released[0].0 >= 2.0);
+        assert!(released.iter().all(|(_, (_, _, path))| path == "DroneA" || path == "DroneB"));
+    }
+
+    /// Сломана станция — отлетают её части; сломаны все — гибель один раз.
+    #[test]
+    fn ufo_dies_with_last_station() {
+        let mut rand = Rand::new(1);
+        let mut b = ufo(3);
+        b.next_state(&mut rand);
+        assert_eq!(b.station_destroyed(1, false), (vec!["PART02".to_string()], false));
+        assert_eq!(b.station_destroyed(0, true), (vec!["PART01".to_string()], true));
+        assert_eq!(b.state, Ufo::Dead);
+        assert!(!b.station_destroyed(2, true).1);
+        assert!(b.update(10.0, 0, &mut rand).drone.is_none());
+    }
 
     /// Разгон, полёт и торможение доводят ровно до цели и с нулевой скоростью.
     #[test]
@@ -776,6 +1262,103 @@ mod tests {
         step(&mut arm, Vec3::new(0.0, 0.0, -60.0), Some(crate::anim::STAND2), 0, 173);
         assert_eq!(arm.state, Attack::Charging);
         assert!(!arm.load_exploded() && !arm.load_exploded() && !arm.load_exploded() && arm.load_exploded(), "четвёртый взрыв в руке — гибель");
+    }
+
+    /// Тарелка: ждёт, потом дроны по таймеру до наибольшего; станции — части и гибель.
+    #[test]
+    fn ufo_cycle() {
+        let props = Boss04Props {
+            drone: "drone".into(),
+            time_between: (5.0, 10.0),
+            max_drones: 2,
+            drone_points: vec![(Vec3::Y, Quat::IDENTITY)],
+            bindings: vec![vec!["PART01".into()], vec!["PART07".into()], vec!["PART14".into()]],
+            paths: vec!["dron1".into()],
+        };
+        let mut b = Boss04::new(props);
+        let mut rand = Rand::new(1);
+        assert!(b.update(1.0, 0, &mut rand).drone.is_none(), "ждёт");
+        b.next_state(&mut rand);
+        assert!(b.state == Ufo::Action && (5.0..=10.0).contains(&b.timeout));
+        let mut spawned = 0;
+        for _ in 0..60 * 30 {
+            if b.update(1.0 / 60.0, spawned, &mut rand).drone.is_some() {
+                spawned += 1;
+            }
+        }
+        assert_eq!(spawned, 2, "не больше MaxDrones");
+        assert_eq!(b.station_destroyed(1, false), (vec!["PART07".to_string()], false));
+        assert_eq!(b.station_destroyed(0, true), (vec!["PART01".to_string()], true));
+        assert_eq!(b.state, Ufo::Dead);
+    }
+
+    /// Платформа: перегородить дорогу, стадии, гибель руки и босса.
+    #[test]
+    fn platform_cycle() {
+        let arm_props = ArmProps { turning_speed: 5.0, frame_to_pick_up: 70, load_point: "LP_LOAD01".into(), attacks: vec![(crate::anim::ATTACK1, 78)], loads: Vec::new(), loads_to_die: 2, explosion_effect: String::new() };
+        let mut arm = MetalArm::part(arm_props, Vec3::Z);
+        let a = Vec3::new(0.0, 0.0, 100.0);
+        let props = Boss02Props {
+            speed: 20.0,
+            states: vec![(vec!["l1".into()], a), (vec!["l2".into()], a), (Vec::new(), Vec3::ZERO)],
+            prototype_states: 3,
+            pick_block: 157,
+            release_block: 341,
+            pick_die: 27,
+            release_die: 441,
+            action_block: crate::anim::STAND1,
+            action_die: 10,
+        };
+        let mut b = Boss02::new(props);
+        b.container = Some(9);
+        let mut rand = Rand::new(1);
+        let mut pos = Vec3::ZERO;
+        let mut step = |b: &mut Boss02, arm: &mut MetalArm, pos: &mut Vec3, frame: usize| {
+            let mut ctx = Boss02Ctx { player: Some(Vec3::new(0.0, 0.0, 50.0)), pos: *pos, rot: Quat::IDENTITY, frame, rand: &mut rand };
+            let mut out = b.update(1.0 / 60.0, arm, &mut ctx);
+            b.update_arm(1.0 / 60.0, arm, &mut ctx, &mut out);
+            if let Some(p) = out.step_to {
+                *pos = p;
+            }
+            out
+        };
+        assert_eq!(b.health(&arm), (10.0, 6.0), "до боя — больше наибольшего, как у оригинала");
+        let out = step(&mut b, &mut arm, &mut pos, 0);
+        assert_eq!((b.num_state, b.custom, out.arm.action), (-1, Custom::Block, Some(crate::anim::STAND1)), "игрок ближе 100 м — перегородить");
+        let out = step(&mut b, &mut arm, &mut pos, 200);
+        assert!(out.pick_container && arm.load == Some(9));
+        let out = step(&mut b, &mut arm, &mut pos, 342);
+        assert!(out.leave_container && arm.load.is_none());
+        assert_eq!((b.num_state, b.custom, b.moving, out.platform_action), (0, Custom::Moving, true, Some(crate::anim::MOVE1)));
+        let mut arrived = None;
+        for _ in 0..60 * 10 {
+            let out = step(&mut b, &mut arm, &mut pos, 0);
+            if out.platform_action == Some(crate::anim::STAND1) {
+                arrived = Some(out);
+                break;
+            }
+        }
+        let out = arrived.expect("доехал");
+        assert!(pos.distance(a) < 0.5, "{pos:?}");
+        assert_eq!((arm.state, arm.props.loads.clone(), out.arm.action), (Attack::Attacking, vec!["l1".to_string()], Some(crate::anim::ATTACK1)));
+        assert!(!arm.load_exploded() && arm.load_exploded() && arm.exploded == 0, "второй взрыв — стадия, счёт с нуля");
+        let mut out = Boss02Out::default();
+        b.props.states[1].1 = pos;
+        b.next_state(&mut arm, pos, &mut Rand::new(2), &mut out);
+        assert_eq!((b.num_state, b.moving), (1, false), "та же точка — не едет");
+        assert_eq!(b.health(&arm), (4.0, 6.0));
+        b.next_state(&mut arm, pos, &mut Rand::new(2), &mut out);
+        assert!(b.moving && b.num_state == 2);
+        for _ in 0..60 * 10 {
+            step(&mut b, &mut arm, &mut pos, 0);
+            if b.custom == Custom::Dying {
+                break;
+            }
+        }
+        assert_eq!(b.num_state, 3, "последняя стадия — гибель руки");
+        step(&mut b, &mut arm, &mut pos, 30);
+        let out = step(&mut b, &mut arm, &mut pos, 442);
+        assert!(out.throw_container && out.effects_off && out.dead && !b.effects);
     }
 
     /// Перелёт: выровняться, повернуться к цели, долететь, повернуться как велено.
