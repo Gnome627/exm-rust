@@ -698,7 +698,7 @@ impl World {
             }
             let class = self.entities[id as usize].class.as_str();
             // Ход боссов и их подчинённых (груз крана, станции и дроны тарелки) и кукол.
-            if (crate::script::is_boss(class) || matches!(class, "BossMetalArmLoad" | "Boss04Station" | "Boss04Drone" | "JointedObj")) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
+            if (crate::script::is_boss(class) || matches!(class, "BossMetalArmLoad" | "Boss04Station" | "Boss04Drone" | "JointedObj" | "CompositeObj")) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
                 let mut b = obj.clone();
                 b.children.retain(|c| c.name == "Runtime" || c.name == "Parts");
                 self.saved_bosses.insert(id, b);

@@ -1469,14 +1469,41 @@ struct ArmLoad {
     gone: bool,
 }
 
-/// Модель, разобранная на обломки (`CompositeObj`): коробки по геометриям костей; кости ведут обломки, кости без
-/// геометрии — их поза покоя под родителем. Лежит минуту (`SetDeadTimer(60000)`).
+/// Модель, разобранная на обломки (`CompositeObj`, прототип `BrokenModel`): объект реестра `id`, узел модели
+/// `handle`, коробки по геометриям костей (`m_Members`); кости ведут обломки, кости без геометрии — их поза покоя под
+/// родителем, корни — где модель стояла (`m_initialNodeTransform`, `origin`). Убирается по таймеру (`SetDeadTimer`), с
+/// проверкой видимости — только когда её не видно.
 struct Composite {
+    id: i32,
     handle: usize,
     model: std::sync::Arc<crate::formats::gam::Model>,
-    members: Vec<(physics::RigidBodyHandle, usize, Mat4)>,
+    model_name: String,
+    members: Vec<CompositeMember>,
     origin: Mat4,
-    ttl: f32,
+    mass: f32,
+    dies_at: Option<f64>,
+    test_visibility: bool,
+}
+
+/// Обломок (`Member`): тело, кость, геометрия в кости, масса в единицах оригинала; выключен ли (улёгся на землю —
+/// `CheckDisablePhysics`, или ушёл за край карты — `RecalcBoundBox`: такой не входит в габарит).
+struct CompositeMember {
+    body: physics::RigidBodyHandle,
+    bone: usize,
+    geom: Mat4,
+    mass: f32,
+    off: bool,
+    lost: bool,
+}
+
+/// Смена состояния ломаемого объекта расстановки (`BreakableObject::SetState`): сорван (`ENABLED`) или убран
+/// (`REMOVED`); толчок обломкам (`m_initVelocities`: откуда и сила) и эффект убранного неуничтожимого
+/// (`m_removingEffectName`).
+struct BreakEvent {
+    placement: usize,
+    removed: bool,
+    cause: Option<(Vec3, f32)>,
+    removing: Option<String>,
 }
 
 /// Кукла (`JointedObj`): тело погибшего пешехода (`RagDoll`) или оборванный провод (`brokenRope`) — объект реестра
@@ -1520,10 +1547,6 @@ struct Turret {
 /// Что исчезло из мира с прошлой синхронизации — рендеру надо сменить модели.
 enum Kill {
     Turret(usize),
-    /// Разрушаемый объект: на его месте остаются обломки.
-    Breakable(usize),
-    /// Объект снесён взрывом без следа.
-    Vanish(usize),
 }
 
 /// Чей снаряд и что он несёт.
@@ -1670,9 +1693,12 @@ pub struct Drive {
     ragdolls: Vec<Ragdoll>,
     /// Погибшие пешеходы, что станут куклами в `sync` (там есть их узлы): номер и толчок (откуда, сила).
     pending_ragdolls: Vec<(i32, Option<(Vec3, f32)>)>,
-    /// Ломаемые объекты (номера расстановок), с которых пора оборвать провода, и остаётся ли конец на объекте
-    /// (`_BreakOffConnectedRopes`: сорван — да, убран — нет).
-    rope_breaks: Vec<(usize, bool)>,
+    /// Ломаемые объекты расстановки, сменившие состояние: обломки, эффекты, волна и провода — в `sync`.
+    breaks: Vec<BreakEvent>,
+    /// Ломаемые объекты из скрипта (`CreateNewObject`): номер -> модель и её коллайдеры; `SetEnabled`/`SetDestroyed`
+    /// им (номер, убран ли) — в `sync`.
+    scripted_breakables: HashMap<i32, (String, Vec<physics::ColliderHandle>)>,
+    scripted_breaks: Vec<(i32, bool)>,
     /// Оборванные провода (`Level::wires`) и оборванные провода на объекте-столбе (`m_connectedRopes`: имя столба ->
     /// номера кукол), чьи вторые концы ещё висят на мире.
     broken_wires: HashSet<usize>,
@@ -2016,7 +2042,9 @@ impl Drive {
             composites: Vec::new(),
             ragdolls: Vec::new(),
             pending_ragdolls: Vec::new(),
-            rope_breaks: Vec::new(),
+            breaks: Vec::new(),
+            scripted_breakables: HashMap::new(),
+            scripted_breaks: Vec::new(),
             broken_wires: HashSet::new(),
             rope_links: HashMap::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
@@ -3334,12 +3362,11 @@ impl Drive {
                     }
                 }
             }
-            // Разрушаемый объект снаряд уничтожает; остальным не вредит.
+            // Ломаемый объект снаряд не ломает (`CollideVehicleAndBreakableObject`): взрывоопасный выпускает свою волну, если
+            // стрелок — тело в мире (машина, не турель); ломают волны.
             physics::Hit::Breakable(index) => {
-                if level.placements[index].breakable.is_some_and(|b| b.destroyable) {
-                    self.physics.remove_breakable(index);
-                    self.kills.push(Kill::Breakable(index));
-                    self.rope_breaks.push((index, false));
+                if !matches!(shot.who, Who::Turret(_)) {
+                    self.breakable_wave(game, level, index);
                 }
             }
             physics::Hit::Car(collider) => {
@@ -3441,13 +3468,19 @@ impl Drive {
                 physics::Hit::Breakable(index) => {
                     let Some(threshold) = self.physics.breakable_threshold(index) else { continue };
                     let force = blast.force_at(level.placements[index].pos.distance(at));
-                    if threshold < 0.0 || force <= game.config_f32("ai_bo_activate_coeff", 0.01) * threshold {
+                    if force <= game.config_f32("ai_bo_activate_coeff", 0.01) * threshold {
                         continue;
                     }
+                    // Уничтожимый разлетается обломками от волны, неуничтожимый пропадает с эффектом попадания по нему
+                    // (`GetBoShellEffectName` от типа взрыва волны).
                     self.physics.remove_breakable(index);
-                    let destroyable = level.placements[index].breakable.is_some_and(|b| b.destroyable);
-                    self.kills.push(if destroyable { Kill::Breakable(index) } else { Kill::Vanish(index) });
-                    self.rope_breaks.push((index, false));
+                    let p = &level.placements[index];
+                    let destroyable = p.breakable.is_some_and(|b| b.destroyable);
+                    let removing = (!destroyable).then(|| {
+                        let e = gun.map_or_else(|| first_explosion_type(game), |g| self.explosion_type(game, g));
+                        format!("ET_PS_{e}{}HIT", game.prototype_attr(&p.prototype, "EffectType").unwrap_or("").trim())
+                    });
+                    self.breaks.push(BreakEvent { placement: index, removed: true, cause: destroyable.then_some((at, force)), removing });
                 }
                 physics::Hit::Placement(index) => {
                     let Some(target) = level.placements[index].owner else { continue };
@@ -3942,8 +3975,8 @@ impl Drive {
         // как поставленные скриптом, — их двигают, убирают и анимируют те же команды.
         let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "DummyObject" && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
-        // Куклы сейва (`JointedObj`) собираются заново в бою; оборванные провода на столбах — бою.
-        let ragdolls: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "JointedObj").map(|e| e.id).collect();
+        // Куклы и обломки сейва (`JointedObj`, `CompositeObj`) собираются заново в бою; оборванные провода на столбах — бою.
+        let ragdolls: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "JointedObj" | "CompositeObj")).map(|e| e.id).collect();
         w.created.extend(ragdolls);
         self.rope_links = std::mem::take(&mut w.rope_links);
         // Прицепы сцены (узел `Trailer` машины) встают в мир после своих тягачей и цепляются к ним.
@@ -4244,6 +4277,7 @@ impl Drive {
                 .map(|p| (p.id, self.platform_nodes(p)))
                 .chain((0..self.others.len()).filter(|&i| self.others[i].ufo.is_some() && !self.others[i].gone).filter_map(|i| Some((self.entity_of(Who::Other(i))?, self.ufo_nodes(game, i)))))
                 .chain(self.ragdolls.iter().map(|r| (r.id, self.ragdoll_nodes(r))))
+                .chain(self.composites.iter().map(|c| (c.id, self.composite_nodes(c))))
                 .collect(),
             bosses: (0..self.others.len())
                 .filter_map(|i| {
@@ -4595,14 +4629,15 @@ impl Drive {
                 Command::Break(id, destroyed) => {
                     let name = self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.to_ascii_lowercase()));
                     let placement = name.and_then(|n| self.breakable_objects.iter().find(|(_, o)| o.to_ascii_lowercase() == n).map(|(&p, _)| p));
-                    if let Some(p) = placement {
-                        if destroyed {
-                            self.physics.remove_breakable(p);
-                            self.hidden_placements.push(p);
-                            self.rope_breaks.push((p, false));
-                        } else {
-                            self.physics.break_placement(p);
+                    match placement {
+                        Some(p) if destroyed => {
+                            if self.physics.breakable_threshold(p).is_some() {
+                                self.physics.remove_breakable(p);
+                                self.breaks.push(BreakEvent { placement: p, removed: true, cause: None, removing: None });
+                            }
                         }
+                        Some(p) => self.physics.break_placement(p),
+                        None => self.scripted_breaks.push((id, destroyed)),
                     }
                 }
                 Command::Boss(id, order) => self.boss_order(id, order),
@@ -5347,6 +5382,13 @@ impl Drive {
                 self.spawn_ufo(game, renderer, id, &proto, pos, rot, belong, class);
                 continue;
             }
+            if game.prototype_attr(&proto, "Class") == Some("CompositeObj") {
+                let node = shared.borrow_mut().world.saved_bosses.remove(&id);
+                if !node.is_some_and(|node| self.load_composite(game, renderer, id, &node)) {
+                    shared.borrow_mut().world.remove(id);
+                }
+                continue;
+            }
             if game.prototype_attr(&proto, "Class") == Some("JointedObj") {
                 let node = shared.borrow_mut().world.saved_bosses.remove(&id);
                 match node {
@@ -5380,7 +5422,10 @@ impl Drive {
                 }
                 // Пешеход (`PhysicUnit`) без физики (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет; пули
                 // его находят.
-                if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
+                if game.prototype_attr(&proto, "Class") == Some("BreakableObject") {
+                    let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    self.scripted_breakables.insert(id, (model.clone(), colliders));
+                } else if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
                     self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
                 } else if let Some((min, max)) = game.model_file(&model).and_then(|f| crate::formats::gam::Model::load(&f).ok()).and_then(|m| m.visible_bounds()) {
                     let (body, collider) = self.physics.spawn_ghost(Mat4::from_rotation_translation(rot, pos), Vec3::from(min) * scale, Vec3::from(max) * scale);
@@ -5740,6 +5785,8 @@ impl Drive {
         }
         self.rebuild_player(game, renderer);
         self.sync_arms(game, renderer);
+        self.sync_breakables(game, level, renderer);
+        self.sync_composites(level, renderer);
         self.sync_ragdolls(game, level, renderer);
         self.spawn_scripted(game, level, renderer);
         self.sync_dummy_anims(game, renderer);
@@ -5748,8 +5795,7 @@ impl Drive {
             renderer.release_dynamic(h);
         }
         self.sync_weather(game, level, renderer);
-        // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`);
-        // разрушаемый объект — своими обломками.
+        // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`).
         let hidden = Mat4::from_scale(Vec3::ZERO);
         for kill in self.kills.drain(..) {
             let wreck = match kill {
@@ -5760,17 +5806,6 @@ impl Drive {
                     }
                     let t = &level.targets[target];
                     t.wreck.as_ref().map(|m| (m, Mat4::from_rotation_translation(t.rot, t.pos)))
-                }
-                Kill::Breakable(index) => {
-                    self.destroyed[2] += 1;
-                    renderer.set_placement(index, hidden);
-                    let p = &level.placements[index];
-                    p.wreck.as_ref().map(|m| (m, Mat4::from_rotation_translation(p.rot, p.pos)))
-                }
-                Kill::Vanish(index) => {
-                    self.destroyed[2] += 1;
-                    renderer.set_placement(index, hidden);
-                    None
                 }
             };
             if let Some((model, at)) = wreck {
@@ -7230,7 +7265,7 @@ impl Drive {
                 arm.dead = true;
                 renderer.set_dynamic_effect_actions(game, h, &[crate::anim::DEATH1]);
                 let (model, mass) = (arm.model.clone(), arm.mass);
-                self.break_model(game, renderer, h, &model, world, mass);
+                self.spawn_composite(game, renderer, &model, Some(h), world, mass, None);
             }
         }
         for load in self.arm_loads.iter_mut() {
@@ -7243,43 +7278,6 @@ impl Drive {
             renderer.set_dynamic(h, self.physics.body_transform(load.body));
         }
         self.arm_loads.retain(|l| !l.gone || l.handle.is_some());
-        // Обломки: кости с геометрией — за своими коробками, прочие — в позе покоя под родителем; через минуту —
-        // убираются.
-        for c in self.composites.iter_mut() {
-            c.ttl -= physics::STEP;
-            let mut world = vec![None; c.model.bones.len()];
-            for &(body, bone, geom) in &c.members {
-                if let Some(w) = world.get_mut(bone) {
-                    *w = Some(self.physics.body_transform(body) * geom.inverse());
-                }
-            }
-            fn resolve(i: usize, model: &crate::formats::gam::Model, origin: Mat4, world: &mut [Option<Mat4>], depth: usize) -> Mat4 {
-                if let Some(m) = world[i] {
-                    return m;
-                }
-                let b = &model.bones[i];
-                let local = Mat4::from_rotation_translation(Quat::from_array(b.rotation), Vec3::from(b.translation));
-                let parent = usize::try_from(b.parent).ok().filter(|&p| p < world.len() && p != i && depth < 64);
-                let m = match parent {
-                    Some(p) => resolve(p, model, origin, world, depth + 1) * local,
-                    None => origin * local,
-                };
-                world[i] = Some(m);
-                m
-            }
-            let base = Mat4::from_translation(c.origin.w_axis.truncate());
-            let inv = base.inverse();
-            let pose: Vec<Mat4> = (0..c.model.bones.len()).map(|i| inv * resolve(i, &c.model, c.origin, &mut world, 0)).collect();
-            renderer.set_dynamic(c.handle, base);
-            renderer.set_dynamic_pose(c.handle, pose);
-        }
-        for c in self.composites.iter().filter(|c| c.ttl <= 0.0) {
-            for &(body, _, _) in &c.members {
-                self.physics.remove_body(body);
-            }
-            renderer.release_dynamic(c.handle);
-        }
-        self.composites.retain(|c| c.ttl > 0.0);
     }
 
     /// Кукла (`JointedObj::Init`): объект реестра `proto`, узел `handle` (взят у погибшего — с его позой) или новый
@@ -7567,9 +7565,14 @@ impl Drive {
             let sh = shared.borrow();
             for id in std::mem::take(&mut self.placed_moves) {
                 let (Some(&h), Some(e)) = (self.placed_models.get(&id), sh.world.get(id)) else { continue };
-                renderer.set_dynamic(h, Mat4::from_scale_rotation_translation(Vec3::splat(e.scale), e.rot, e.pos));
+                let at = Mat4::from_scale_rotation_translation(Vec3::splat(e.scale), e.rot, e.pos);
+                renderer.set_dynamic(h, at);
                 if let Some(&body) = self.walker_bodies.get(&id) {
                     self.physics.place_car(body, e.pos, Some(e.rot));
+                }
+                if let Some((model, colliders)) = self.scripted_breakables.get_mut(&id) {
+                    self.physics.remove_colliders(colliders);
+                    *colliders = self.physics.add_switchable_solid(game, model, at);
                 }
             }
             // Пешеход убран (конец ли пути, скрипт ли) — его тела больше нет.
@@ -7599,10 +7602,6 @@ impl Drive {
             let mut sh = shared.borrow_mut();
             sh.world.walkers.remove(&id);
             sh.world.commands.push(Command::Kill(id));
-        }
-        let broken: Vec<(usize, bool)> = self.physics.take_broken().into_iter().map(|p| (p, true)).chain(std::mem::take(&mut self.rope_breaks)).collect();
-        for (placement, keep_end) in broken {
-            self.break_ropes(game, level, renderer, placement, keep_end);
         }
         let size = level.terrain.world_size();
         let mut gone = Vec::new();
@@ -7663,31 +7662,317 @@ impl Drive {
         }
     }
 
-    /// Разобрать модель на обломки (`CreateBrokenObj` → `CompositeObj::Init`): каждая геометрия кости — коробка своей
-    /// доли массы (по объёму) на месте кости в нынешней позе; модель дальше рисуется по ним.
-    fn break_model(&mut self, game: &Game, renderer: &mut Renderer, handle: usize, model: &str, world: Mat4, mass: f32) {
-        let Some(gam) = game.model_file(model).and_then(|f| crate::formats::gam::Model::load(&f).ok()) else { return };
-        let Some(pose) = renderer.dynamic_pose(handle) else { return };
-        if gam.hier_geoms.is_empty() {
-            renderer.release_dynamic(handle);
-            return;
-        }
+    /// Разобрать модель на обломки (`CreateBrokenObj` → `CompositeObj::Init`): объект `BrokenModel` реестра (`id` — из
+    /// сейва), узел `handle` (взят у хозяина — с его позой) или новый узел модели; каждая геометрия кости — коробка своей
+    /// доли массы (по объёму) на месте кости в нынешней позе, обломки друг друга не задевают; модель дальше рисуется по
+    /// ним. Лежит минуту и убирается, когда её не видно (`SetDeadTimer(60000, true)`). `None` — у модели нет геометрий
+    /// костей (`Remove`).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_composite(&mut self, game: &Game, renderer: &mut Renderer, model: &str, handle: Option<usize>, world: Mat4, mass: f32, id: Option<i32>) -> Option<usize> {
+        let gam = game.model_file(model).and_then(|f| crate::formats::gam::Model::load(&f).ok());
+        let handle = handle.or_else(|| renderer.add_dynamic(game, model));
+        let pose = handle.and_then(|h| renderer.dynamic_pose(h));
+        let (Some(gam), Some(handle), Some(pose)) = (gam.filter(|g| !g.hier_geoms.is_empty()), handle, pose) else {
+            if let Some(h) = handle {
+                renderer.release_dynamic(h);
+            }
+            return None;
+        };
+        let (_, rot, pos) = world.to_scale_rotation_translation();
+        let world = Mat4::from_rotation_translation(rot, pos);
         let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
         let mut members = Vec::new();
         for (g, bone) in &gam.hier_geoms {
-            let Some(&bone_pose) = usize::try_from(*bone).ok().and_then(|b| pose.get(b)) else { continue };
+            let bone = usize::try_from(*bone).unwrap_or(0);
+            let bone_pose = pose.get(bone).copied().unwrap_or(Mat4::IDENTITY);
             let [x, y, z, w] = g.rotation;
             let r = Quat::from_xyzw(x, y, z, w);
             let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
             let geom = Mat4::from_rotation_translation(r, Vec3::from(g.translation));
             let size = Vec3::from(g.sizes);
-            let body = self.physics.spawn_member(world * bone_pose * geom, size * 0.5, size.x * size.y * size.z / total * mass);
-            members.push((body, *bone as usize, geom));
+            let share = size.x * size.y * size.z / total * mass;
+            let body = self.physics.spawn_member(world * bone_pose * geom, size * 0.5, share);
+            members.push(CompositeMember { body, bone, geom, mass: share, off: false, lost: false });
         }
-        if std::env::var_os("EXM_DEBUG_BOSS").is_some() {
-            println!("обломки {model}: геометрий костей {}, костей {}, поза {}", gam.hier_geoms.len(), gam.bones.len(), pose.len());
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let script = self.script.as_ref()?;
+                let mut sh = script.shared.borrow_mut();
+                let (class, kind) = sh.world.class_of("BrokenModel");
+                let mut e = world::Entity::new(String::new(), "BrokenModel".to_string(), class, kind, -1, None);
+                (e.pos, e.rot) = (pos, rot);
+                sh.world.add(e)
+            }
+        };
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("обломки {model} ({id}): геометрий {}, костей {}, масса {mass:.1}, место {pos:.2?}", gam.hier_geoms.len(), gam.bones.len());
         }
-        self.composites.push(Composite { handle, model: std::sync::Arc::new(gam), members, origin: world, ttl: 60.0 });
+        renderer.set_dynamic(handle, world);
+        self.composites.push(Composite { id, handle, model: std::sync::Arc::new(gam), model_name: model.to_string(), members, origin: world, mass, dies_at: Some(self.clock + 60.0), test_visibility: true });
+        Some(self.composites.len() - 1)
+    }
+
+    /// `CompositeObj::InitImpulses`: каждый обломок — прочь от причины `from` силой `force` (вверх — всегда), и вращение
+    /// со скоростью «сила / масса обломка» вокруг случайной оси (`rand()` трижды — все её части положительны).
+    fn composite_impulse(&mut self, c: usize, from: Vec3, force: f32) {
+        let shared = self.script.as_ref().map(|s| s.shared.clone());
+        let rand = || shared.as_ref().map_or(0, |s| s.borrow_mut().rand.next()) as f32;
+        for m in &self.composites[c].members {
+            let p = self.physics.body_transform(m.body).w_axis.truncate();
+            let dir = (p - from).normalize_or_zero();
+            self.physics.push_body(m.body, Vec3::new(dir.x * force, dir.y.abs() * force, dir.z * force));
+            let axis = Vec3::new(rand(), rand(), rand()).normalize_or_zero();
+            self.physics.set_body_angvel(m.body, axis * (force / m.mass.max(1e-3)));
+        }
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("обломки {}: толчок {force:.1} от {from:.2?}", self.composites[c].model_name);
+        }
+    }
+
+    /// Обломки (`CompositeObj::Update`): кости с геометрией — за своими коробками, прочие — в позе покоя под родителем,
+    /// корни — где модель стояла. Обломок за краем карты выключается и не входит в габарит (`RecalcBoundBox`); улёгшийся
+    /// (почти стоит и не вертится) у земли выключается, над землёй — засыпает до касания (`CheckDisablePhysics`). По
+    /// таймеру — убираются, с проверкой видимости — только когда их не видно.
+    fn sync_composites(&mut self, level: &Level, renderer: &mut Renderer) {
+        let size = level.terrain.world_size();
+        let mut gone = Vec::new();
+        for (k, c) in self.composites.iter_mut().enumerate() {
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            let mut world = vec![None; c.model.bones.len()];
+            for m in c.members.iter_mut() {
+                // Рельеф оригинала выталкивает тело только вверх (глубина касания — по высоте над точкой), а рельеф
+                // rapier тело, чья середина ушла под поверхность, выталкивает вниз — сквозь землю. У вкопанной модели
+                // (бочка стоит в земле на треть метра) так проваливаются нижние обломки: они встают на поверхность.
+                if !m.off {
+                    let p = self.physics.body_transform(m.body).w_axis.truncate();
+                    let ground = level.terrain.height(p.x, p.z);
+                    if p.y < ground {
+                        self.physics.lift_body(m.body, ground);
+                    }
+                }
+                let at = self.physics.body_transform(m.body);
+                let p = at.w_axis.truncate();
+                if !m.lost && (p.x < 0.0 || p.z < 0.0 || p.x >= size || p.z >= size || p.y <= -1000.0 || p.y >= 10000.0) {
+                    (m.lost, m.off) = (true, true);
+                    self.physics.set_body_enabled(m.body, false);
+                }
+                if let Some(w) = world.get_mut(m.bone) {
+                    *w = Some(at * m.geom.inverse());
+                }
+
+                if !m.lost {
+                    (lo, hi) = (lo.min(p), hi.max(p));
+                }
+                if m.off || !self.physics.body_awake(m.body) {
+                    continue;
+                }
+                let (v, w) = self.physics.body_velocities(m.body);
+                if v.length_squared() >= 0.008 || w.length_squared() >= 0.2 {
+                    continue;
+                }
+                if (p.y - level.terrain.height(p.x, p.z)).abs() >= 0.2 {
+                    self.physics.sleep_body(m.body);
+                } else {
+                    m.off = true;
+                    self.physics.set_body_enabled(m.body, false);
+                }
+            }
+            fn resolve(i: usize, model: &crate::formats::gam::Model, origin: Mat4, world: &mut [Option<Mat4>], depth: usize) -> Mat4 {
+                if let Some(m) = world[i] {
+                    return m;
+                }
+                let b = &model.bones[i];
+                let local = Mat4::from_rotation_translation(Quat::from_array(b.rotation), Vec3::from(b.translation));
+                let parent = usize::try_from(b.parent).ok().filter(|&p| p < world.len() && p != i && depth < 64);
+                let m = match parent {
+                    Some(p) => resolve(p, model, origin, world, depth + 1) * local,
+                    None => origin * local,
+                };
+                world[i] = Some(m);
+                m
+            }
+            let center = if lo.x <= hi.x { (lo + hi) * 0.5 } else { c.origin.w_axis.truncate() };
+            let base = Mat4::from_translation(center);
+            let inv = base.inverse();
+            let pose: Vec<Mat4> = (0..c.model.bones.len()).map(|i| inv * resolve(i, &c.model, c.origin, &mut world, 0)).collect();
+            renderer.set_dynamic(c.handle, base);
+            renderer.set_dynamic_pose(c.handle, pose);
+            let radius = if lo.x <= hi.x { (hi - lo).length() * 0.5 } else { 0.0 } + 1.0;
+            if c.dies_at.is_some_and(|t| self.clock >= t) && !(c.test_visibility && renderer.sphere_visible(center, radius)) {
+                gone.push(k);
+            }
+        }
+        for k in gone.into_iter().rev() {
+            let c = self.composites.remove(k);
+            for m in &c.members {
+                self.physics.remove_body(m.body);
+            }
+            renderer.release_dynamic(c.handle);
+            if let Some(s) = self.script.as_ref() {
+                s.shared.borrow_mut().world.remove(c.id);
+            }
+        }
+    }
+
+    /// Ход обломков для сейва (`CompositeObj::SaveRuntimeValues`).
+    fn composite_nodes(&self, c: &Composite) -> (bool, Vec<crate::formats::xml::Element>) {
+        let v = |v: Vec3| format!("{:.3} {:.3} {:.3}", v.x, v.y, v.z);
+        let q = |q: Quat| format!("{:.3} {:.3} {:.3} {:.3}", q.x, q.y, q.z, q.w);
+        let mut rt = crate::formats::xml::Element::new("Runtime");
+        let left = c.dies_at.map(|t| (t - self.clock).max(0.0));
+        rt.set("DeadTimeActive", left.is_some() as i32);
+        if let Some(t) = left {
+            rt.set("DeadTimer", format!("{t:.3}")).set("TestVisibility", c.test_visibility as i32);
+        }
+        let (_, rot, pos) = c.origin.to_scale_rotation_translation();
+        rt.set("Enabled", 1)
+            .set("ModelName", &c.model_name)
+            .set("Mass", format!("{:.3}", c.mass))
+            .set("Size", c.members.len())
+            .set("InitialNodePos", v(pos))
+            .set("InitialNodeRot", q(rot));
+        for (i, m) in c.members.iter().enumerate() {
+            let (_, r, p) = self.physics.body_transform(m.body).to_scale_rotation_translation();
+            let (lin, ang) = self.physics.body_velocities(m.body);
+            rt.set(&format!("Member_{i}_Pos"), v(p)).set(&format!("Member_{i}_Rot"), q(r)).set(&format!("Member_{i}_LinVel"), v(lin)).set(&format!("Member_{i}_Ang_vel"), v(ang));
+        }
+        (false, vec![rt])
+    }
+
+    /// Обломки из сейва (`CompositeObj::_InternalPostLoad`): собраны заново из модели, где она стояла, обломки — на
+    /// записанные места со своими скоростями, таймер — оставшийся. `false` — собрать нечего.
+    fn load_composite(&mut self, game: &Game, renderer: &mut Renderer, id: i32, node: &crate::formats::xml::Element) -> bool {
+        let Some(rt) = node.child("Runtime") else { return false };
+        let flag = |k: &str| rt.attr(k).is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        let vec = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
+        let quat = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 4).map(|v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
+        let Some(model) = rt.attr("ModelName").map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()) else { return false };
+        let origin = Mat4::from_rotation_translation(quat("InitialNodeRot").unwrap_or(Quat::IDENTITY), vec("InitialNodePos").unwrap_or_default());
+        let Some(c) = self.spawn_composite(game, renderer, &model, None, origin, rt.attr_f32("Mass").unwrap_or(1.0), Some(id)) else { return false };
+        let bodies: Vec<physics::RigidBodyHandle> = self.composites[c].members.iter().map(|m| m.body).collect();
+        for (i, body) in bodies.into_iter().enumerate() {
+            let (Some(p), Some(r)) = (vec(&format!("Member_{i}_Pos")), quat(&format!("Member_{i}_Rot"))) else { continue };
+            self.physics.set_body_state(body, p, r, vec(&format!("Member_{i}_LinVel")).unwrap_or_default(), vec(&format!("Member_{i}_Ang_vel")).unwrap_or_default());
+        }
+        let c = &mut self.composites[c];
+        c.dies_at = flag("DeadTimeActive").then(|| self.clock + rt.attr_f32("DeadTimer").unwrap_or(0.0) as f64);
+        c.test_visibility = flag("TestVisibility");
+        true
+    }
+
+    /// Волна взрывоопасного ломаемого объекта расстановки (`BreakableObject::CreateBlastWave`: прототип `BlastWave`, в
+    /// месте объекта); засчитывается она никому.
+    fn breakable_wave(&mut self, game: &Game, level: &Level, placement: usize) -> Option<Blast> {
+        let blast = game.prototype_attr(&level.placements[placement].prototype, "BlastWave").and_then(|b| game.blast(b.trim()))?;
+        let at = self.physics.breakable_place(placement).map_or(level.placements[placement].pos, |m| m.w_axis.truncate());
+        self.waves.push(Wave { at, blast, attacker: None, gun: None });
+        Some(blast)
+    }
+
+    /// Сорванные машиной и `SetEnabled` (из физики) и снесённые объекты меняют состояние; ломаемые объекты из скрипта —
+    /// тоже. Сбитый машиной взрывоопасный уничтожимый объект взрывается (`CollideVehicleAndBreakableObject`): его волна —
+    /// сразу, он убран с толчком обломкам от неё.
+    fn sync_breakables(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        for (placement, by_car) in self.physics.take_broken() {
+            let destroyable = level.placements[placement].breakable.is_some_and(|b| b.destroyable);
+            if by_car && destroyable {
+                if let Some(blast) = self.breakable_wave(game, level, placement) {
+                    let at = self.waves.last().map_or(level.placements[placement].pos, |w| w.at);
+                    self.breaks.push(BreakEvent { placement, removed: true, cause: Some((at, blast.force_at(0.0))), removing: None });
+                    continue;
+                }
+            }
+            self.breaks.push(BreakEvent { placement, removed: false, cause: None, removing: None });
+        }
+        for ev in std::mem::take(&mut self.breaks) {
+            self.set_breakable_state(game, level, renderer, ev);
+        }
+        for (id, destroyed) in std::mem::take(&mut self.scripted_breaks) {
+            self.break_scripted(game, renderer, id, destroyed);
+        }
+    }
+
+    /// `BreakableObject::SetState` объекта расстановки (физика уже сменила его состояние). Сорван: уничтожимый сменяется
+    /// обломками `BrokenModel`, у любого — эффект `BreakEffect` в середине коробки, провода рвутся, концы остаются на
+    /// нём. Убран: уничтожимый — обломками `DestroyedModel` (с толчком, если был), `BreakEffect` и своей волной
+    /// (`CreateBlastWave`), неуничтожимый — эффектом убранного; провода рвутся, концы свободны.
+    fn set_breakable_state(&mut self, game: &Game, level: &Level, renderer: &mut Renderer, ev: BreakEvent) {
+        let p = &level.placements[ev.placement];
+        let Some(b) = p.breakable else { return };
+        let proto = p.prototype.clone();
+        let place = self.physics.breakable_place(ev.placement).unwrap_or_else(|| Mat4::from_rotation_translation(p.rot, p.pos));
+        let (_, rot, _) = place.to_scale_rotation_translation();
+        // `GetGeometricCenter`: середина коробки столкновений.
+        let center = Mat4::from_rotation_translation(rot, place.transform_point3(Vec3::new(0.0, b.size.y * 0.5, 0.0)));
+        let model = |attr: &str| game.prototype_attr(&proto, attr).map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
+        let effect = game.prototype_attr(&proto, "BreakEffect").map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
+        let hidden = Mat4::from_scale(Vec3::ZERO);
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("ломаемый {} ({proto}): {} уничтожимый {} толчок {:?}", p.object, if ev.removed { "убран" } else { "сорван" }, b.destroyable, ev.cause);
+        }
+        if ev.removed {
+            self.destroyed[2] += 1;
+            renderer.set_placement(ev.placement, hidden);
+        }
+        if b.destroyable {
+            renderer.set_placement(ev.placement, hidden);
+            let c = model(if ev.removed { "DestroyedModel" } else { "BrokenModel" }).and_then(|m| self.spawn_composite(game, renderer, &m, None, place, b.mass, None));
+            if let (Some(c), Some((at, force))) = (c, ev.cause) {
+                self.composite_impulse(c, at, force);
+            }
+        }
+        if !ev.removed || b.destroyable {
+            if let Some(e) = effect {
+                self.effects.push((e, center));
+            }
+        }
+        if ev.removed && b.destroyable {
+            self.breakable_wave(game, level, ev.placement);
+        }
+        if let Some(e) = ev.removing.filter(|_| ev.removed && !b.destroyable) {
+            self.effects.push((e, center));
+        }
+        self.break_ropes(game, level, renderer, ev.placement, !ev.removed);
+    }
+
+    /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта (`CreateNewObject`: его твёрдая модель — не ломаемое
+    /// тело). Уничтожимый уходит из мира (`Remove`) и сменяется обломками — `BrokenModel` или `DestroyedModel`, с
+    /// `BreakEffect`, убранный — и со своей волной; неуничтожимый убранный просто уходит. Сорвать неуничтожимый объект из
+    /// скрипта нельзя: таких в данных нет.
+    fn break_scripted(&mut self, game: &Game, renderer: &mut Renderer, id: i32, destroyed: bool) {
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
+        let Some((proto, pos, rot)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.pos, e.rot)) else { return };
+        let destroyable = game.prototype_f32(&proto, "Destroyable").unwrap_or(0.0) > 0.0;
+        if !destroyed && !destroyable {
+            return;
+        }
+        if let Some((_, colliders)) = self.scripted_breakables.remove(&id) {
+            self.physics.remove_colliders(&colliders);
+        }
+        if let Some(h) = self.placed_models.remove(&id) {
+            renderer.set_dynamic(h, Mat4::from_scale(Vec3::ZERO));
+            renderer.release_dynamic(h);
+        }
+        shared.borrow_mut().world.remove(id);
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("ломаемый из скрипта {id} ({proto}): {} уничтожимый {destroyable}", if destroyed { "убран" } else { "сорван" });
+        }
+        if !destroyable {
+            return;
+        }
+        let place = Mat4::from_rotation_translation(rot, pos);
+        let model = game.prototype_attr(&proto, if destroyed { "DestroyedModel" } else { "BrokenModel" }).map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
+        if let Some(m) = model {
+            self.spawn_composite(game, renderer, &m, None, place, game.prototype_f32(&proto, "Mass").unwrap_or(1.0), None);
+        }
+        let height = game.prototype_attr(&proto, "Size").and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<f32>().ok())).unwrap_or(0.0);
+        if let Some(e) = game.prototype_attr(&proto, "BreakEffect").map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
+            self.effects.push((e, Mat4::from_rotation_translation(rot, pos + rot * Vec3::new(0.0, height * 0.5, 0.0))));
+        }
+        if let Some(blast) = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())).filter(|_| destroyed) {
+            self.waves.push(Wave { at: pos, blast, attacker: None, gun: None });
+        }
     }
 
     /// Команда дронов босса и сколько в ней живых машин (`m_droneTeam->GetNumVehicles`).
@@ -9238,4 +9523,10 @@ fn apply_part_props(game: &Game, spec: &mut vehicle::VehicleSpec, w: &world::Wor
             spec.max_speed = v / 0.277_777_8;
         }
     }
+}
+
+/// Тип взрыва 0 (`m_rocketExplosionType` волны не от орудия): первый, что завёл `DynamicScene::GetExplosionType`, — у
+/// первого по порядку загрузки прототипа с `ExplosionType`.
+fn first_explosion_type(game: &Game) -> String {
+    game.prototype_order().iter().find_map(|p| game.prototype_attr(p, "ExplosionType")).unwrap_or("").trim().to_string()
 }
