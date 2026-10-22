@@ -641,6 +641,8 @@ impl Unit {
         // не дают; при смене конфигурации рендер пересчитывает их сам.
         for h in parts.iter().chain(&wheels).filter_map(|p| p.handle) {
             renderer.define_suppressed_lps(game, h);
+            // Логотип группировки на её мешах-логотипах (`Belong` узла машины).
+            renderer.set_dynamic_logo(game, h, belong);
         }
         Unit {
             effect_actions: [crate::anim::STAND1, crate::anim::RESERVED1],
@@ -5909,12 +5911,35 @@ impl Drive {
     }
 
     /// Передать рендеру всё, что сдвинулось или сменило вид.
+    /// Группировка машины сменилась (`Obj::SetBelong` скрипта): бой, физика и логотип на частях (`Belong` узла).
+    fn sync_belongs(&mut self, game: &Game, renderer: &mut Renderer) {
+        let Some(script) = self.script.as_ref() else { return };
+        let changes: Vec<(usize, i32)> = {
+            let sh = script.shared.borrow();
+            self.entities
+                .iter()
+                .enumerate()
+                .filter_map(|(n, e)| Some((n, sh.world.get((*e)?)?.belong)))
+                .filter(|&(n, b)| self.unit_by_link(n).is_some_and(|u| u.belong != b))
+                .collect()
+        };
+        for (n, belong) in changes {
+            let unit = if n == 0 { &mut self.player } else { &mut self.others[n - 1] };
+            unit.belong = belong;
+            self.physics.set_belong(&unit.car, belong);
+            for h in unit.parts.iter().chain(&unit.wheels).filter_map(|p| p.handle) {
+                renderer.set_dynamic_logo(game, h, belong);
+            }
+        }
+    }
+
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         self.sync_effects(game, renderer);
         for p in std::mem::take(&mut self.hidden_placements) {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
         self.rebuild_player(game, renderer);
+        self.sync_belongs(game, renderer);
         self.sync_arms(game, renderer);
         self.sync_breakables(game, level, renderer);
         self.sync_composites(level, renderer);

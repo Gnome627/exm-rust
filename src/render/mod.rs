@@ -356,6 +356,10 @@ pub struct Renderer {
     pub collect_effects: bool,
     /// Загруженные модели для подвижных: геометрия и материалы общие у всех экземпляров.
     dynamic_cache: HashMap<ModelKey, (Vec<MeshGpu>, Vec<MaterialGpu>, f32, std::sync::Arc<gam::Model>)>,
+    /// Логотипы: модель, группировка → номер логотипа, логотип подвижной по её номеру.
+    logos: Option<std::sync::Arc<gam::Model>>,
+    belong_logos: HashMap<i32, usize>,
+    dynamic_logo: HashMap<usize, usize>,
     /// Освобождённые подвижные по модели и скину — их отдают снова, а не заводят новые.
     dynamic_free: HashMap<ModelKey, Vec<usize>>,
     material_layout: wgpu::BindGroupLayout,
@@ -607,6 +611,8 @@ struct MaterialFactory<'a> {
     repeat: &'a wgpu::Sampler,
     clamp: &'a wgpu::Sampler,
     textures: &'a mut TextureCache,
+    /// Модель логотипов (`data/models/Logos/Logos.gam`): один скин, материал — логотип.
+    logos: Option<&'a gam::Model>,
 }
 
 impl MaterialFactory<'_> {
@@ -650,8 +656,40 @@ impl MaterialFactory<'_> {
     fn model_cfg(&mut self, model: &gam::Model, skin: usize, cfg: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
         // Скин больше последнего — последний (`SgAnimatedModelNode::SetProperty(PROP_DM_SKIN)`).
         let skin = model.skins.get(skin.min(model.skins.len().saturating_sub(1)))?;
-        let mut materials = Vec::with_capacity(skin.len());
+        let mut materials = Vec::with_capacity(skin.len() + 1);
         for mat in skin {
+            materials.push(self.material(model, mat, shading, stats));
+        }
+        // Меши логотипа — последним материалом: логотип 0 (группировка без записи в `BelongsToLogos.xml`); свой у машины
+        // ставит `Renderer::set_dynamic_logo`.
+        let logo = materials.len();
+        if let Some(logos) = self.logos.filter(|_| model.meshes.iter().any(|m| m.logo)) {
+            if let Some(mat) = logos.skins.first().and_then(|s| s.first()) {
+                materials.push(self.material(logos, mat, shading, stats));
+            }
+        }
+        let visible = model.visible_cfg(cfg);
+        let meshes = model
+            .meshes
+            .iter()
+            .zip(&visible)
+            .enumerate()
+            .map(|(source, (mesh, &v))| (source, mesh, v, if mesh.logo { logo } else { mesh.material }))
+            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials.len())
+            .map(|(source, mesh, _, material)| MeshGpu {
+                vertices: vertex_buffer(self.device, &mesh.vertices),
+                indices: index_buffer(self.device, &mesh.indices),
+                index_count: mesh.indices.len() as u32,
+                material,
+                source,
+            })
+            .collect();
+        Some((meshes, materials))
+    }
+
+    /// Материал модели в видеопамяти: диффуз, у `Skinned` — детали и карта параметров, флаги шейдера.
+    fn material(&mut self, model: &gam::Model, mat: &gam::Material, shading: Shading, stats: &mut Stats) -> MaterialGpu {
+        {
             let shader = mat.shader.to_ascii_lowercase();
             let path = mat.diffuse_texture().map(|f| self.game.texture_path(&model.dir, f));
             let (view, has_alpha) = self.texture(path.as_deref(), stats);
@@ -678,27 +716,11 @@ impl MaterialFactory<'_> {
                 }
                 Shading::Ground { distance } => (true, [1.0, 0.0, 0.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
-            materials.push(MaterialGpu {
+            MaterialGpu {
                 bind_group: self.bind_layers(&view, &detail, &surface, false, MaterialUniform { diffuse: mat.diffuse, flags, extra }),
                 two_sided: cutout,
-            });
+            }
         }
-        let visible = model.visible_cfg(cfg);
-        let meshes = model
-            .meshes
-            .iter()
-            .zip(&visible)
-            .enumerate()
-            .filter(|(_, (mesh, &v))| v && !mesh.indices.is_empty() && mesh.material < materials.len())
-            .map(|(source, (mesh, _))| MeshGpu {
-                vertices: vertex_buffer(self.device, &mesh.vertices),
-                indices: index_buffer(self.device, &mesh.indices),
-                index_count: mesh.indices.len() as u32,
-                material: mesh.material,
-                source,
-            })
-            .collect();
-        Some((meshes, materials))
     }
 }
 
@@ -997,6 +1019,12 @@ impl Renderer {
         let repeat_sampler = sampler(&device, wgpu::AddressMode::Repeat, 8);
         let clamp_sampler = sampler(&device, wgpu::AddressMode::ClampToEdge, 8);
         let mut textures = TextureCache { map: HashMap::new(), white };
+        // Логотипы группировок (`MeshMaterialManager::Init`): модель скинов-логотипов и группировка → логотип.
+        let logos = gam::Model::load(&game.root.join("data/models/Logos/Logos.gam")).ok().map(std::sync::Arc::new);
+        let belong_path = game.config_str("pathToBelongsToLogos").unwrap_or("data\\models\\BelongsToLogos.xml").replace('\\', "/");
+        let belong_logos: HashMap<i32, usize> = crate::formats::xml::load(&game.root.join(belong_path))
+            .map(|doc| doc.children_named("Belong").filter_map(|b| Some((b.attr("id")?.trim().parse().ok()?, b.attr("logo")?.trim().parse().ok()?))).collect())
+            .unwrap_or_default();
         let mut factory = MaterialFactory {
             device: &device,
             queue: &queue,
@@ -1005,6 +1033,7 @@ impl Renderer {
             repeat: &repeat_sampler,
             clamp: &clamp_sampler,
             textures: &mut textures,
+            logos: logos.as_deref(),
         };
 
         // Статика по модели, скину и конфигурации (`SgAnimatedModelNode::ReadFromXmlNode`: `skin`, `cfg`; узел
@@ -1196,6 +1225,9 @@ impl Renderer {
             effect_events: Vec::new(),
             collect_effects: false,
             dynamic_cache: HashMap::new(),
+            logos,
+            belong_logos,
+            dynamic_logo: HashMap::new(),
             dynamic_free: HashMap::new(),
             material_layout,
             repeat_sampler,
@@ -1321,6 +1353,10 @@ impl Renderer {
     pub fn add_dynamic_look(&mut self, game: &Game, model_id: &str, skin: usize, cfg: usize) -> Option<usize> {
         let key = (model_id.to_ascii_lowercase(), skin, cfg);
         if let Some(handle) = self.dynamic_free.get_mut(&key).and_then(Vec::pop) {
+            // Логотип прежнего хозяина — назад к логотипу по умолчанию.
+            if self.dynamic_logo.remove(&handle).is_some() {
+                self.dynamic[handle].materials = self.dynamic_cache[&key].1.clone();
+            }
             // Новый узел — заново с `STAND1` (`SetNodeAnimAction(0, true)`).
             if let Some(a) = self.dynamic[handle].anim.as_mut() {
                 a.info.set_action(&a.model, &a.clips, crate::anim::STAND1);
@@ -1527,6 +1563,7 @@ impl Renderer {
                 repeat: &self.repeat_sampler,
                 clamp: &self.clamp_sampler,
                 textures: &mut self.textures,
+                logos: self.logos.as_deref(),
             };
             let (meshes, materials) = factory.model_cfg(&model, skin, cfg, Shading::Lit, &mut self.stats)?;
             let radius = model_radius(&model);
@@ -1773,6 +1810,37 @@ impl Renderer {
         }
         self.dynamic[handle].materials = self.dynamic_cache[&new].1.clone();
         self.dynamic_keys[handle].0 = new;
+        self.apply_logo(game, handle);
+    }
+
+    /// Логотип группировки `belong` на подвижной (`MeshMaterialManager::GetMaterial`: меш с материалом < 0 берёт у модели
+    /// логотипов материал `BelongsToLogos.xml[belong]` её единственного скина; группировки нет в списке — логотип 0).
+    pub fn set_dynamic_logo(&mut self, game: &Game, handle: usize, belong: i32) {
+        let logo = self.belong_logos.get(&belong).copied().unwrap_or(0);
+        self.dynamic_logo.insert(handle, logo);
+        self.apply_logo(game, handle);
+    }
+
+    fn apply_logo(&mut self, game: &Game, handle: usize) {
+        let Some(&logo) = self.dynamic_logo.get(&handle) else { return };
+        let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
+        let Some(model) = self.dynamic_cache.get(key).map(|c| c.3.clone()) else { return };
+        let Some(logos) = self.logos.clone().filter(|_| model.meshes.iter().any(|m| m.logo)) else { return };
+        let Some(mat) = logos.skins.first().and_then(|s| s.get(logo).or(s.first())) else { return };
+        let mut factory = MaterialFactory {
+            device: &self.device,
+            queue: &self.queue,
+            game,
+            layout: &self.material_layout,
+            repeat: &self.repeat_sampler,
+            clamp: &self.clamp_sampler,
+            textures: &mut self.textures,
+            logos: None,
+        };
+        let material = factory.material(&logos, mat, Shading::Lit, &mut self.stats);
+        if let Some(last) = self.dynamic[handle].materials.last_mut() {
+            *last = material;
+        }
     }
 
     /// Конфигурация мешей подвижной (`PROP_DM_CFG`: разбитые варианты групп): меши и материалы той же модели и скина
@@ -1807,6 +1875,7 @@ impl Renderer {
             a.upload(&self.queue, &d.meshes);
         }
         self.dynamic_keys[handle].0 = new;
+        self.apply_logo(game, handle);
         // `DefineSuppressedLPs` после смены конфигурации части.
         if self.dynamic_effects.get(handle).is_some_and(|e| e.suppressed.is_some()) {
             self.define_suppressed_lps(game, handle);

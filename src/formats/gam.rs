@@ -39,6 +39,8 @@ pub struct Mesh {
     /// Кость, к которой меш привязан. В позе покоя вершины уже стоят в осях модели.
     pub node: i32,
     pub material: usize,
+    /// Меш логотипа (номер материала < 0): материал — из `Logos.gam` по группировке узла (`MeshMaterialManager`).
+    pub logo: bool,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u16>,
     /// Меш на кости (`MESH_TRI`): вторая копия вершин — в осях кости (позиция и нормаль); её оригинал и
@@ -400,7 +402,8 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
     let mesh_type = r.i32()?;
     let node = r.i32()?;
     let _group = r.u32()?;
-    let material = r.i32()?.max(0) as usize;
+    let material = r.i32()?;
+    let (logo, material) = (material < 0, material.max(0) as usize);
     let vertex_size = r.i32()?;
     let vertex_type = r.i32()?;
     let vertex_count = r.i32()?;
@@ -460,7 +463,7 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
 
-    Ok(Mesh { name, mesh_type, node, material, vertices, indices, local, influences })
+    Ok(Mesh { name, mesh_type, node, material, logo, vertices, indices, local, influences })
 }
 
 fn read_material(r: &mut Reader) -> Result<Material> {
@@ -481,4 +484,5 @@ fn read_material(r: &mut Reader) -> Result<Material> {
     }
     Ok(Material { diffuse, ambient, specular, emissive, specular_power, shader, textures })
 }
+
 
