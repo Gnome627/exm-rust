@@ -1551,8 +1551,8 @@ impl Hud {
     /// только если поднимать нечего; `IM_UI_PICKUP_ALL` — «Взять всё» в открытом окне.
     pub fn impulse(&mut self, name: &str, drive: &mut Drive, game: &Game) {
         let Some(inv) = self.inventory.as_mut() else {
-            if name == "IM_UI_INVENTORY" {
-                drive.pick_up(game);
+            if name == "IM_UI_INVENTORY" && drive.pick_up(game) {
+                self.ui.play_control("SOUND_PICKUP_ITEMS_FROM_GROUND", Some(false));
             }
             return;
         };
@@ -1584,7 +1584,10 @@ impl Hud {
                 inv.toggle_tab(&mut self.ui, drive, game, "Map");
             }
             "IM_UI_INVENTORY" => {
-                if !drive.pick_up(game) {
+                // Поднялось — звук подбора (`m_pickUpSoundName`), иначе клавиша открывает окно.
+                if drive.pick_up(game) {
+                    self.ui.play_control("SOUND_PICKUP_ITEMS_FROM_GROUND", Some(false));
+                } else {
                     inv.show(&mut self.ui, drive, game);
                     println!("окно снаряжения открыто");
                 }
