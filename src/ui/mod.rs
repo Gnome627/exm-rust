@@ -1132,10 +1132,19 @@ impl Ui {
         root.children.iter().find_map(|&c| walk(self, c, x, y))
     }
 
+    /// Окно на экране: видно оно и все его родители.
+    pub fn on_screen(&self, id: usize) -> bool {
+        std::iter::successors(Some(id), |&i| self.wnds.get(i).and_then(|w| w.parent)).all(|i| self.wnds.get(i).is_some_and(|w| w.visible()))
+    }
+
     /// Ход подсказки за кадр (`Wnd::OnMouseIn` → 500 мс, `OnTick`: показать на 3000 мс, потом убрать;
     /// уход курсора с окна убирает её — `WndStation::OnMouseMove`).
     pub fn tick_tooltip(&mut self, mouse: (f32, f32), dt_ms: f32) {
         let under = self.window_under(mouse.0, mouse.1);
+        // Окно с подсказкой спряталось (закрылась панель): подсказка уходит с ним.
+        if self.tooltip.as_ref().is_some_and(|t| !self.on_screen(t.wnd)) {
+            self.tooltip = None;
+        }
         if self.tooltip.as_ref().map(|t| t.wnd) != under {
             self.tooltip = under.filter(|&w| !self.wnds[w].tip.is_empty()).map(|wnd| Tooltip { wnd, timer: 500.0, shown: None });
         }
@@ -1180,7 +1189,10 @@ impl Ui {
     /// `screen_w` — ширина окна в точках экрана.
     pub fn overlay(&self, mouse: Option<(f32, f32)>, screen_w: f32, out: &mut Vec<Sprite>) {
         let full = Rect::new(0.0, 0.0, self.width, self.height);
-        if let Some((r, lines)) = self.tooltip.as_ref().and_then(|t| t.shown.as_ref()) {
+        // Подсказка — окна под курсором: без курсора (мышь у камеры) и у спрятанного окна её нет, даже если ход
+        // подсказок стоял (`tick_tooltip` идёт, только пока курсор у интерфейса).
+        let tip = self.tooltip.as_ref().filter(|t| mouse.is_some() && self.on_screen(t.wnd));
+        if let Some((r, lines)) = tip.and_then(|t| t.shown.as_ref()) {
             self.paint_pane("PaneTooltip", 7, &Rect::new(0.0, 0.0, r.w, r.h), self.resolve(0), r, &full.intersect(r), out);
             if let Some(f) = self.fonts.get(2).or(self.fonts.first()) {
                 let bar = self.panes.get("PaneTooltip").and_then(|p| p.frame[0]).and_then(|f| self.frames.get(f)).map_or(0.0, |f| f.bar_used);
