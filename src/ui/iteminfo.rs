@@ -252,7 +252,7 @@ fn gun_ammo(game: &Game, world: &World, obj: i32, proto: &str) -> GunAmmo {
 }
 
 /// Тип стрельбы орудия (`Str2FiringType` по `FiringType` прототипа; без него или неизвестный — нет).
-fn firing_type(game: &Game, proto: &str) -> Option<&'static str> {
+pub(crate) fn firing_type(game: &Game, proto: &str) -> Option<&'static str> {
     let name = game.prototype_attr(proto, "FiringType").unwrap_or("");
     FIRING_TYPES.iter().copied().find(|t| *t == name)
 }

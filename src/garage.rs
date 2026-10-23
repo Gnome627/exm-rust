@@ -500,6 +500,111 @@ pub fn max_recharge(game: &Game, world: &mut World, vehicle: i32) {
     }
 }
 
+/// Служба со списком (`AdvancedList`: `RefuelList`, `RepairList`, `RechargeList`) — строка на объект, купить
+/// сколько выбрано.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Refuel,
+    Repair,
+    Recharge,
+}
+
+/// Строки списка службы (`GetObjIds`): заправка — машина игрока; ремонт — машина (её здоровье — за шасси), кабина,
+/// кузов, потом прочие части по гнёздам; перезарядка — орудия, которые можно перезарядить (`CanGunBeReloaded`).
+pub fn service_objs(game: &Game, world: &World, vehicle: i32, s: Service) -> Vec<i32> {
+    if world.get(vehicle).is_none() {
+        return Vec::new();
+    }
+    match s {
+        Service::Refuel => vec![vehicle],
+        Service::Repair => {
+            let mut ids = vec![vehicle];
+            ids.extend(["CABIN", "BASKET"].iter().filter_map(|slot| world.part_in(vehicle, slot)));
+            for (slot, o) in world.parts_of(vehicle) {
+                if !["CHASSIS", "CABIN", "BASKET"].iter().any(|n| slot.eq_ignore_ascii_case(n)) {
+                    ids.push(o);
+                }
+            }
+            ids
+        }
+        Service::Recharge => world.parts_of(vehicle).into_values().filter(|&o| gun_ammo(game, world, o).is_some()).collect(),
+    }
+}
+
+/// Сколько единиц не хватает объекту строки (`GetMaxUnitsToBuy`): топлива, здоровья машины или прочности части,
+/// снарядов в обойме и запасе.
+pub fn service_max_units(game: &Game, world: &World, s: Service, obj: i32) -> i32 {
+    match s {
+        Service::Refuel => missing(world.fuel.get(&obj).copied()),
+        Service::Repair => missing(world.get(obj).and_then(|e| e.health)),
+        Service::Recharge => gun_ammo(game, world, obj).map_or(0, |(c, ic, p, ip)| c - ic + p - ip),
+    }
+}
+
+/// Цена единицы (`GetPriceForOneUnit`): топливо — 1 (`GetFuelPriceForOneUnit`); здоровье машины — по мастерской
+/// (`GetHealthPriceForOneUnit`), часть — цена её починки на недостачу; снаряд — цена его прототипа, без множителей.
+pub fn service_unit_price(game: &Game, world: &World, building: i32, vehicle: i32, s: Service, obj: i32) -> f32 {
+    match s {
+        Service::Refuel => 1.0,
+        Service::Repair if obj == vehicle => health_unit_price(game, world, building, vehicle).max(0.0),
+        Service::Repair => {
+            let units = service_max_units(game, world, s, obj);
+            if units == 0 {
+                return 0.0;
+            }
+            (part_repair_price(game, world, building, obj) as f64 / units as f64) as f32
+        }
+        Service::Recharge => shell_price(game, world, obj) as f32,
+    }
+}
+
+/// Цена `units` единиц (`AdvancedButton::GetUnitsPrice` → `GetIntRepairPrice`).
+pub fn service_price(unit_price: f32, units: i32) -> i32 {
+    int_repair_price(unit_price * units as f32)
+}
+
+/// Сколько единиц хватит денег купить (`GetMaxPossibleUnitsToBuy`): всё — если хватает или единица почти даром,
+/// иначе деньги на цену единицы.
+pub fn service_possible(max_units: i32, unit_price: f32, money: i32) -> i32 {
+    if service_price(unit_price, max_units) <= money || unit_price <= 0.001 {
+        return max_units;
+    }
+    (money as f32 / unit_price) as i32
+}
+
+/// Купить `units` единиц службы объекту строки (`RefuelList::BuyService`, `RepairList::BuyService`,
+/// `RechargeList::BuyService`): денег мало или нечего — ничего; снаряды — сначала в обойму, остаток — в запас.
+pub fn buy_service(game: &Game, world: &mut World, building: i32, vehicle: i32, s: Service, obj: i32, units: i32) {
+    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money);
+    let price = service_price(service_unit_price(game, world, building, vehicle, s, obj), units);
+    if price as i64 > money || units == 0 {
+        return;
+    }
+    match s {
+        Service::Refuel => {
+            let Some(f) = world.fuel.get_mut(&obj) else { return };
+            f.0 += units as f32;
+        }
+        // Значение не выходит за наибольшее (см. `repair`).
+        Service::Repair => {
+            let Some(e) = world.get_mut(obj) else { return };
+            let Some((cur, max)) = e.health else { return };
+            e.health = Some(((cur + units as f32).min(max), max));
+        }
+        Service::Recharge => {
+            let Some((c, ic, p, ip)) = gun_ammo(game, world, obj) else { return };
+            let into_charge = units.min(c - ic);
+            let into_pool = units - into_charge;
+            let (ip, ic) = (ip + into_pool, ic + into_charge);
+            world.props.entry(obj).or_default().shells = if ip == p && ic == c { None } else { Some((ip as u32, ic as u32)) };
+        }
+    }
+    world.parts_changed.insert(vehicle);
+    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
+        p.money -= price as i64;
+    }
+}
+
 /// Цвет цены службы (`GarageWnd::GetValueColor` → `EnumColor2Color`): нечего — обычный (0), можно
 /// меньше половины — красный, меньше всего — жёлтый, всё — зелёный.
 pub fn value_color(possible: i32, needed: i32) -> u32 {
@@ -1150,6 +1255,51 @@ mod tests {
         max_repair(&game, &mut world, ws, v);
         assert_eq!(units_to_repair(&world, v), 0);
         assert_eq!(world.get(player).unwrap().money, 100_000 - price as i64);
+    }
+
+    /// Списки служб мастерской Южного (`RefuelList`, `RepairList`, `RechargeList`): строки, недостача, цена единицы,
+    /// покупка выбранного; снаряды — сначала в обойму, остаток — в запас; дороже денег — ничего.
+    #[test]
+    fn service_lists_in_south_workshop() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).expect("мастерская Южного");
+        let player = world.player.unwrap();
+        world.get_mut(player).unwrap().money = 1000;
+        // Заправка: одна строка — машина, единица — 1.
+        assert_eq!(service_objs(&game, &world, v, Service::Refuel), vec![v]);
+        world.fuel.insert(v, (100.0, 220.0));
+        assert_eq!(service_max_units(&game, &world, Service::Refuel, v), 120);
+        assert_eq!(service_unit_price(&game, &world, ws, v, Service::Refuel, v), 1.0);
+        buy_service(&game, &mut world, ws, v, Service::Refuel, v, 50);
+        assert_eq!(service_max_units(&game, &world, Service::Refuel, v), 70);
+        assert_eq!(world.get(player).unwrap().money, 950);
+        // Ремонт: машина, кабина, кузов, потом прочее — без шасси.
+        let rows = service_objs(&game, &world, v, Service::Repair);
+        assert_eq!(rows[..3], [v, world.part_in(v, "CABIN").unwrap(), world.part_in(v, "BASKET").unwrap()]);
+        assert!(!rows.contains(&world.part_in(v, "CHASSIS").unwrap()));
+        // Перезарядка: орудия с ограниченным запасом — у пулемёта «Шершень» запас не ограничен, на его место — ракеты.
+        assert!(service_objs(&game, &world, v, Service::Recharge).is_empty());
+        let rockets = world.create("hurricane01");
+        world.set_part(v, "BIG_GUN_TEST", Some(rockets));
+        let guns = service_objs(&game, &world, v, Service::Recharge);
+        println!("ремонт {rows:?}, перезарядка {guns:?}");
+        let gun = *guns.first().expect("орудие, которое можно перезарядить");
+        let (c, _, p, _) = gun_ammo(&game, &world, gun).unwrap();
+        world.props.entry(gun).or_default().shells = Some(((p - 10) as u32, (c - 3).max(0) as u32));
+        let missing_charge = c.min(3);
+        assert_eq!(service_max_units(&game, &world, Service::Recharge, gun), 10 + missing_charge);
+        let each = service_unit_price(&game, &world, ws, v, Service::Recharge, gun);
+        world.get_mut(player).unwrap().money = 100_000;
+        buy_service(&game, &mut world, ws, v, Service::Recharge, gun, missing_charge + 2);
+        let (_, ic, _, ip) = gun_ammo(&game, &world, gun).unwrap();
+        assert_eq!((ic, ip), (c, p - 8));
+        assert_eq!(world.get(player).unwrap().money, 100_000 - service_price(each, missing_charge + 2) as i64);
+        // Дороже денег — ничего.
+        world.get_mut(player).unwrap().money = 0;
+        buy_service(&game, &mut world, ws, v, Service::Refuel, v, 10);
+        assert_eq!(service_max_units(&game, &world, Service::Refuel, v), 70);
+        assert_eq!(service_possible(70, 1.0, 0), 0);
     }
 
     /// Сделка за кабину в мастерской Южного: орудие игрока переезжает на новую кабину и не

@@ -18,7 +18,7 @@
 
 use super::{Rect, Sprite, Ui};
 use crate::game::Game;
-use crate::garage::TradeKind;
+use crate::garage::{Service, TradeKind};
 use crate::world::World;
 use std::path::PathBuf;
 
@@ -32,6 +32,8 @@ pub enum Action {
     RefuelAll,
     RepairAll,
     RechargeAll,
+    /// Строка списка службы: купить столько единиц объекту (`AdvancedList::BuyService`).
+    Service(Service, i32, i32),
     /// Купить деталь прилавка (`CBList::OnBuyCB`).
     Buy(i32),
     TradeBuy,
@@ -100,6 +102,66 @@ struct CbList {
     sel: Option<usize>,
 }
 
+/// Строка списка службы (`AdvancedButton`): окна, объект и ползунок (`BuyServiceSlider`: 0…`max`, не дальше
+/// `possible` — на что хватает денег). Подробная строка (`MODE_ADVANCED`) — с ползунком, в списке одна.
+struct ServiceRow {
+    wnd: usize,
+    obj: i32,
+    /// Окна строки по `SERVICE_PARTS`.
+    parts: [usize; 11],
+    advanced: bool,
+    notch: i32,
+    max: i32,
+    possible: i32,
+}
+
+impl ServiceRow {
+    fn part(&self, name: &str) -> usize {
+        self.parts[SERVICE_PARTS.iter().position(|(n, _)| *n == name).unwrap_or(0)]
+    }
+}
+
+/// Список службы (`AdvancedList`: `RefuelList`, `RepairList`, `RechargeList`) из `ServiceList.xml`: встаёт у своей
+/// кнопки (`m_switchB`) низом к её низу.
+struct ServiceList {
+    service: Service,
+    button: &'static str,
+    wnd: usize,
+    /// Заготовка строки (`AdvancedButton::m_pattern`: `wndPattern` и окна по `SERVICE_PARTS`, отцеплены, от угла
+    /// `wndPattern`).
+    pattern: usize,
+    pattern_parts: [usize; 11],
+    rows: Vec<ServiceRow>,
+}
+
+/// Окна строки службы (`AdvancedButton::AuxInfo`) и их классы — в порядке `CreateChildren` (каждое следующее
+/// встаёт первым ребёнком).
+const SERVICE_PARTS: [(&str, &str); 11] = [
+    ("wndFrame", "Wnd"),
+    ("btnActiveZone", "ButtonWnd"),
+    ("wndIco", "ImageWnd"),
+    ("wndName", "Wnd"),
+    ("wndPrice", "Wnd"),
+    ("emboss_btnAdvance", "Wnd"),
+    ("btnAdvance", "ButtonWnd"),
+    ("wndSlider", "BuyServiceSlider"),
+    ("btnLeft", "ButtonWnd"),
+    ("btnRight", "ButtonWnd"),
+    ("wndUnits", "Wnd"),
+];
+
+/// Окна подробной строки, которых у простой нет (`RecalcLayot`: высота простой — без них).
+const ADVANCED_PARTS: [&str; 5] = ["btnLeft", "btnRight", "wndSlider", "wndUnits", "wndFrame"];
+
+/// Промежуток между строками списка службы (`AdvancedList::AuxInfo::m_space`).
+const SERVICE_SPACE: f32 = 6.0;
+
+/// Цвета цены строки (`AdvancedButton::AuxInfo`): обычный, жёлтый, зелёный, красный.
+const SERVICE_NORMAL: u32 = 0xFF40_4040;
+const SERVICE_YELLOW: u32 = 0xFFFE_D11B;
+const SERVICE_GREEN: u32 = 0xFF23_961B;
+const SERVICE_RED: u32 = 0xFF90_4040;
+
 /// Окно машин мастерской (`WorkshopVehicleWnd`).
 struct Showroom {
     wnd: usize,
@@ -157,6 +219,14 @@ pub struct GarageView {
     pub skin_changes: Vec<(i32, i32)>,
     /// Открылось или закрылось окно машин: панель снаряжения переставляет окна по местам.
     pub layout_changed: bool,
+    /// Списки служб и открытый (номер в `services`).
+    services: Vec<ServiceList>,
+    svc: Option<usize>,
+    /// Картинки ползунка (`TEX_SLIDER_LEFT`, `…RIGHT`, `…BODY`, `…THUMB` схемы) и ширина бегунка к высоте.
+    slider_tex: [Option<PathBuf>; 4],
+    slider_ratio: f32,
+    /// Ползунок, который тянут мышью (`m_tracking`): строка открытого списка и место ползунка на экране.
+    dragging: Option<(usize, Rect)>,
 }
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
@@ -197,7 +267,7 @@ impl GarageView {
             return (!trade && self.showroom.as_ref().is_some_and(|s| ui.shown_still(s.wnd))).then_some("HELP_ID_WORKSHOP_VEHICLE");
         }
         match self.cur.map(|i| self.lists[i].kind) {
-            None => (ui.shown_still(self.wnd) && !trade).then_some("HELP_ID_WORKSHOP"),
+            None => (ui.shown_still(self.wnd) && !trade && self.svc.is_none()).then_some("HELP_ID_WORKSHOP"),
             Some(k) => {
                 let still = self.cur.is_some_and(|i| ui.shown_still(self.lists[i].wnd));
                 (still && !trade).then_some(match k {
@@ -287,8 +357,45 @@ impl GarageView {
             ui.detach(w);
             SkinsList { wnd: w, prev, next, buy, price, vehicle: -1, cur: -1, saved: -1 }
         });
+        // Списки служб (`GarageWnd::GameDataSetup`, `AdvancedList::GameDataSetup`): заготовка строки вынимается из
+        // окна, угол списка — в координаты `GarageWnd` (`ToWindow`), остальное ставит `RecalcLayot`.
+        let origin = (ui.wnds[wnd].bounds.x, ui.wnds[wnd].bounds.y);
+        let mut services = Vec::new();
+        for (service, button) in [(Service::Refuel, "btnRefuelList"), (Service::Repair, "btnRepairList"), (Service::Recharge, "btnRechargeList")] {
+            let Some(l) = ui.load(game, "data\\if\\dialogs_16_9\\servicelist.xml", wnd) else { continue };
+            let Some(pattern) = ui.find(l, "wndPattern") else { continue };
+            let base = ui.wnds[pattern].bounds;
+            let mut pattern_parts = [0; 11];
+            let mut ok = true;
+            for (k, (name, _)) in SERVICE_PARTS.iter().enumerate() {
+                match ui.find(l, name) {
+                    Some(c) => {
+                        ui.detach(c);
+                        ui.wnds[c].bounds.x -= base.x;
+                        ui.wnds[c].bounds.y -= base.y;
+                        pattern_parts[k] = c;
+                    }
+                    None => ok = false,
+                }
+            }
+            for c in ui.wnds[l].children.clone() {
+                ui.detach(c);
+            }
+            ui.detach(l);
+            if !ok {
+                println!("интерфейс: ServiceList.xml: нет окон заготовки строки");
+                continue;
+            }
+            ui.wnds[l].bounds.x -= origin.0;
+            ui.wnds[l].bounds.y -= origin.1;
+            services.push(ServiceList { service, button, wnd: l, pattern, pattern_parts, rows: Vec::new() });
+        }
+        let schema = crate::formats::xml::load(&game.root.join("data/if/frames/uiSchema2.xml")).ok().and_then(|r| r.child("schema").cloned());
+        let tex = |k: &str| schema.as_ref().and_then(|s| s.attr(k)).and_then(|p| super::game_path(game, p));
+        let slider_tex = [tex("sliderLeft"), tex("sliderRight"), tex("sliderBody"), tex("sliderThumb")];
+        let slider_ratio = schema.as_ref().and_then(|s| s.attr("sliderNotchWidthRatio")).and_then(|v| v.trim().parse().ok()).unwrap_or(1.0);
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false })
+        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false, services, svc: None, slider_tex, slider_ratio, dragging: None })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
@@ -389,6 +496,16 @@ impl GarageView {
             v.hack = None;
         }
         self.close_skins(ui);
+        self.dragging = None;
+        if let Some(i) = self.svc.take() {
+            let l = &self.services[i];
+            ui.detach(l.wnd);
+            for (name, b) in &mut self.buttons {
+                if *name == l.button {
+                    b.is_selected = false;
+                }
+            }
+        }
         if let Some(i) = self.cur.take() {
             ui.detach(self.lists[i].wnd);
             for (name, b) in &mut self.buttons {
@@ -470,6 +587,210 @@ impl GarageView {
             }
         }
         self.create_rows(ui, game, world, building, vehicle, i);
+    }
+
+    /// Открыть или закрыть список службы (`OnRefuelList`, `OnRepairList`, `OnRechargeList` → `OpenList`).
+    fn toggle_service(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, i: usize) {
+        if self.svc == Some(i) {
+            self.close_list(ui);
+            return;
+        }
+        self.close_list(ui);
+        let l = self.services[i].wnd;
+        ui.wnds[l].parent = Some(self.wnd);
+        ui.wnds[self.wnd].children.push(l);
+        self.svc = Some(i);
+        let name = self.services[i].button;
+        for (n, b) in &mut self.buttons {
+            if *n == name {
+                b.is_selected = true;
+            }
+        }
+        self.create_service_rows(ui, game, world, building, vehicle, i);
+    }
+
+    /// Строки списка службы (`AdvancedList::CreateItems`, `AdvancedButton::SetupForObj`): копии заготовки, имя и
+    /// значок службы, значения, простой режим.
+    fn create_service_rows(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, i: usize) {
+        self.dragging = None;
+        let service = self.services[i].service;
+        let objs = crate::garage::service_objs(game, world, vehicle, service);
+        let list = &mut self.services[i];
+        for r in list.rows.drain(..) {
+            ui.detach(r.wnd);
+        }
+        for obj in objs {
+            let wnd = ui.clone_under(list.pattern, "AdvancedButton", list.wnd);
+            // `AdvancedList::AddItem` → `AddChild`: строка — в конец.
+            ui.wnds[list.wnd].children.retain(|&c| c != wnd);
+            ui.wnds[list.wnd].children.push(wnd);
+            let mut parts = [0; 11];
+            for (k, (_, class)) in SERVICE_PARTS.iter().enumerate() {
+                parts[k] = ui.clone_under(list.pattern_parts[k], class, wnd);
+            }
+            let row = ServiceRow { wnd, obj, parts, advanced: false, notch: 0, max: 0, possible: 0 };
+            // `UpdateServiceName`, `UpdateServiceIco`.
+            let (name, ico) = service_label(ui, game, world, vehicle, service, obj);
+            ui.wnds[row.part("wndName")].caption = name;
+            ui.wnds[row.part("wndIco")].image = ico;
+            list.rows.push(row);
+        }
+        for k in 0..self.services[i].rows.len() {
+            self.service_row_update(ui, game, world, building, vehicle, i, k);
+            self.service_mode(ui, i, k);
+        }
+        self.service_layout(ui, i);
+    }
+
+    /// Значения строки за кадр (`AdvancedButton::FullUpdate`): сколько выбрано, сколько недостаёт, на сколько
+    /// хватит денег, цена; ползунок (`UpdateSlider`: у простой строки — на всё, что по карману), стрелки, число
+    /// «выбрано/недостаёт», цена цветом доли, подсказка.
+    #[allow(clippy::too_many_arguments)]
+    fn service_row_update(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, i: usize, k: usize) {
+        use crate::garage as g;
+        let service = self.services[i].service;
+        let row = &mut self.services[i].rows[k];
+        let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+        let units = row.notch;
+        let max = g::service_max_units(game, world, service, row.obj);
+        let unit_price = g::service_unit_price(game, world, building, vehicle, service, row.obj);
+        let possible = g::service_possible(max, unit_price, money);
+        let summary = g::service_price(unit_price, units);
+        // `SetMinMax(0, max)`, `SetMaxPossible`: выбранное не дальше наибольшего и того, что по карману.
+        row.max = max.max(0);
+        row.notch = row.notch.clamp(0, row.max);
+        row.possible = possible.clamp(0, row.max);
+        row.notch = row.notch.min(row.possible);
+        if !row.advanced {
+            row.notch = row.possible;
+        }
+        let (left, right) = (row.part("btnLeft"), row.part("btnRight"));
+        for (b, on) in [(left, row.notch > 0), (right, row.notch < row.possible)] {
+            if on {
+                ui.wnds[b].style &= !super::WS_DISABLE;
+            } else {
+                ui.wnds[b].style |= super::WS_DISABLE;
+            }
+        }
+        ui.wnds[row.part("wndUnits")].caption = format!("{units}/{max}");
+        let price = row.part("wndPrice");
+        ui.wnds[price].caption = summary.to_string();
+        ui.wnds[price].text_color = if max == 0 {
+            SERVICE_NORMAL
+        } else {
+            match (units as f32 / max as f32 * 100.0) as i32 {
+                p if p >= 100 => SERVICE_GREEN,
+                p if p >= 50 => SERVICE_YELLOW,
+                _ => SERVICE_RED,
+            }
+        };
+        // `UpdateTooltip`: служба, состояние покупки; у подробной — цена единицы, сколько и почём.
+        let ids = match service {
+            Service::Refuel => ["Refuel", "RefuelNotNeed", "RefuelUnavailable", "RefuelPartial", "RefuelFull"],
+            Service::Repair => ["Repair", "RepairNotNeed", "RepairUnavailable", "RepairPartial", "RepairFull"],
+            Service::Recharge => ["Recharge", "RechargeNotNeed", "RechargeUnavailable", "RechargePartial", "RechargeFull"],
+        };
+        let state = if max == 0 {
+            Some(ids[1])
+        } else if possible == 0 {
+            Some(ids[2])
+        } else if units != 0 && units < max {
+            Some(ids[3])
+        } else if units == max {
+            Some(ids[4])
+        } else {
+            None
+        };
+        let mut tip = ui.string(ids[0]);
+        if let Some(s) = state {
+            tip += &format!("|{}: {}", ui.string("State"), ui.string(s));
+        }
+        if row.advanced {
+            let precision = game.config_str("guiFloatPrecision").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(0, 10) as usize;
+            tip += &format!("||{}: {unit_price:.precision$}", ui.string("OneUnitPrice"));
+            tip += &format!("|{}: {units}", ui.string("NumUnitsToBuy"));
+            tip += &format!("|{}: {summary}", ui.string("SummaryPrice"));
+        }
+        ui.wnds[row.part("btnActiveZone")].tip = tip;
+    }
+
+    /// Режим строки сменился (`AdvancedButton::OnChangeMode`): ползунок — на всё, что по карману; рамка — у
+    /// подробной; высота (`RecalcLayot`: по нижнему краю окон, у простой — без окон ползунка, плюс край и рамка
+    /// панели); кнопка режима — плюс или минус и подсказка (`UpdateAdvanceButtonState`).
+    fn service_mode(&mut self, ui: &mut Ui, i: usize, k: usize) {
+        let row = &mut self.services[i].rows[k];
+        row.notch = row.possible;
+        let frame = row.part("wndFrame");
+        if row.advanced {
+            ui.wnds[frame].style |= super::WS_IS_VISIBLE;
+        } else {
+            ui.wnds[frame].style &= !super::WS_IS_VISIBLE;
+        }
+        let skip: Vec<usize> = if row.advanced { Vec::new() } else { ADVANCED_PARTS.iter().map(|n| row.part(n)).collect() };
+        let bottom = ui.wnds[row.wnd].children.iter().filter(|c| !skip.contains(c)).map(|&c| ui.wnds[c].bounds.y + ui.wnds[c].bounds.h).fold(0.0, f32::max);
+        let w = &ui.wnds[row.wnd];
+        let mut edge = w.client_edges[3];
+        if w.style & super::WS_NOFRAME == 0 && w.pane_flags & 2 != 0 {
+            edge += ui.pane_bar_used(&w.pane, 0);
+        }
+        ui.wnds[row.wnd].bounds.h = edge + bottom;
+        let advance = row.part("btnAdvance");
+        ui.wnds[advance].pane = if row.advanced { "PaneMinusArrow1" } else { "PanePlusArrow1" }.into();
+        ui.wnds[advance].tip = ui.string(if row.advanced { "ToSimpleMode" } else { "ToAdvancedMode" });
+    }
+
+    /// Кнопка режима строки (`OnBtnAdvanceClick` → `AdvancedList::OnAdvancedModeChanged`): простая становится
+    /// подробной, прочие — простыми; подробная — простой.
+    fn toggle_advanced(&mut self, ui: &mut Ui, i: usize, k: usize) {
+        let to = (!self.services[i].rows[k].advanced).then_some(k);
+        for n in 0..self.services[i].rows.len() {
+            let on = to == Some(n);
+            if self.services[i].rows[n].advanced != on {
+                self.services[i].rows[n].advanced = on;
+                self.service_mode(ui, i, n);
+            }
+        }
+        self.dragging = None;
+        self.service_layout(ui, i);
+    }
+
+    /// `AdvancedList::RecalcLayot`: строки сверху вниз через промежуток; список — по ним, низом к низу своей кнопки,
+    /// но не ниже края интерфейса.
+    fn service_layout(&mut self, ui: &mut Ui, i: usize) {
+        let l = &self.services[i];
+        let w = &ui.wnds[l.wnd];
+        let frame = if w.style & super::WS_NOFRAME == 0 && w.pane_flags & 2 != 0 { ui.pane_bar_used(&w.pane, 0) } else { 0.0 };
+        let (top_edge, bottom_edge) = (w.client_edges[1], w.client_edges[3]);
+        let mut y = top_edge + frame;
+        for (n, r) in l.rows.iter().enumerate() {
+            ui.wnds[r.wnd].bounds.y = y;
+            y += ui.wnds[r.wnd].bounds.h;
+            if n + 1 != l.rows.len() {
+                y += SERVICE_SPACE;
+            }
+        }
+        let total = l.rows.last().map_or(0.0, |r| {
+            let b = ui.wnds[r.wnd].bounds;
+            b.y + b.h + frame + bottom_edge
+        });
+        let switch = self.buttons.iter().find(|(n, _)| *n == l.button).map_or(Rect::default(), |(_, b)| ui.wnds[b.wnd].bounds);
+        let mut top = switch.y + switch.h - total;
+        if top + total > ui.height {
+            top = ui.height - total;
+        }
+        let w = &mut ui.wnds[l.wnd];
+        w.bounds.h = total;
+        w.bounds.y = top;
+    }
+
+    /// Ползунок строки — к точке мыши (`SliderWnd::OnMouseMove`: доля по ширине без бегунка; `BuyServiceSlider::SetNotch`:
+    /// не дальше того, что по карману).
+    fn drag_service(&mut self, x: f32) {
+        let (Some(i), Some((k, r))) = (self.svc, self.dragging) else { return };
+        let notch = self.slider_ratio * r.h;
+        let Some(row) = self.services[i].rows.get_mut(k) else { return };
+        let t = ((x - r.x - notch * 0.5) / (r.w - notch)).clamp(0.0, 1.0);
+        row.notch = ((row.max as f32 * t) as i32).clamp(0, row.possible);
     }
 
     /// Строки списка (`CBList::CreateItems`, `CBButton::SetupForCB`): копии заготовки со значениями
@@ -661,6 +982,18 @@ impl GarageView {
             self.close_list(ui);
         }
         self.update_rows(ui, game, world, building);
+        // Открытый список службы (`AdvancedList::GameDataUpdate`): сменились части машины — строки заново
+        // (`OnVehiclePartChanged`), иначе — значения строк (`OnNewFrame`).
+        if let Some(i) = self.svc {
+            let objs = g::service_objs(game, world, vehicle, self.services[i].service);
+            if objs != self.services[i].rows.iter().map(|r| r.obj).collect::<Vec<_>>() {
+                self.create_service_rows(ui, game, world, building, vehicle, i);
+            } else {
+                for k in 0..self.services[i].rows.len() {
+                    self.service_row_update(ui, game, world, building, vehicle, i, k);
+                }
+            }
+        }
         // Стрелки окна скинов (`SkinSwitcher::UpdateSkinButtonsStates`): есть куда листать.
         if let Some(s) = self.skins.as_ref().filter(|_| self.skins_open) {
             let parts = crate::skins::world_parts(game, world, s.vehicle);
@@ -717,12 +1050,27 @@ impl GarageView {
         if let Some(s) = self.skins.as_ref().filter(|_| self.skins_open) {
             cands.extend([s.prev, s.next, s.buy].into_iter().flatten());
         }
+        // Окна строки службы — в пределах строки: у простой ползунок и стрелки срезаны её высотой.
+        if let Some(i) = self.svc {
+            for r in &self.services[i].rows {
+                if inside(&ui.screen_rect(r.wnd), x, y) {
+                    cands.extend(["btnActiveZone", "btnAdvance", "btnLeft", "btnRight", "wndSlider"].map(|n| r.part(n)));
+                }
+            }
+        }
         cands.into_iter().find(|&w| on_screen(ui, w) && ui.wnds[w].style & super::WS_DISABLE == 0 && inside(&ui.screen_rect(w), x, y))
     }
 
     /// Нажатие левой кнопки над мастерской: `true` — нажатие её.
     pub fn press(&mut self, ui: &Ui, x: f32, y: f32) -> bool {
         self.pressed = self.hit(ui, x, y);
+        // Ползунок строки службы (`SliderWnd::OnMouseButton0`): тянется, пока кнопка зажата.
+        if let (Some(i), Some(w)) = (self.svc, self.pressed) {
+            if let Some(k) = self.services[i].rows.iter().position(|r| r.part("wndSlider") == w) {
+                self.dragging = Some((k, ui.screen_rect(w)));
+                self.drag_service(x);
+            }
+        }
         if self.pressed.is_none() {
             // Окна машин: вкладки, кнопки групп, вращение модели (`ComplexModelWnd::OnMouseButton0`).
             for v in [self.left_view.as_mut(), self.room_view.as_mut()].into_iter().flatten() {
@@ -736,6 +1084,7 @@ impl GarageView {
 
     /// `ComplexModelWnd::OnMouseMove` при вращении мышью.
     pub fn motion(&mut self, x: f32, y: f32) {
+        self.drag_service(x);
         for v in [self.left_view.as_mut(), self.room_view.as_mut()].into_iter().flatten() {
             v.motion(x, y);
         }
@@ -754,9 +1103,31 @@ impl GarageView {
             self.pressed = None;
             return group;
         }
+        if self.dragging.take().is_some() {
+            self.pressed = None;
+            return None;
+        }
         let hit = self.hit(ui, x, y).filter(|&w| self.pressed == Some(w));
         self.pressed = None;
         let w = hit?;
+        // Строка службы (`AdvancedButton::OnWndNotify`): купить выбранное, режим, меньше, больше.
+        if let Some(i) = self.svc {
+            if let Some(k) = self.services[i].rows.iter().position(|r| r.parts.contains(&w)) {
+                let service = self.services[i].service;
+                let r = &mut self.services[i].rows[k];
+                if w == r.part("btnActiveZone") {
+                    return (r.notch != 0).then_some(Action::Service(service, r.obj, r.notch));
+                }
+                if w == r.part("btnLeft") {
+                    r.notch = (r.notch - 1).clamp(0, r.possible);
+                } else if w == r.part("btnRight") {
+                    r.notch = (r.notch + 1).clamp(0, r.possible);
+                } else if w == r.part("btnAdvance") {
+                    self.toggle_advanced(ui, i, k);
+                }
+                return None;
+            }
+        }
         if let Some(t) = self.trade.as_ref() {
             if Some(w) == t.buy {
                 return Some(Action::TradeBuy);
@@ -852,6 +1223,11 @@ impl GarageView {
                 self.close_list(ui);
                 return Some(Action::RefuelAll);
             }
+            "btnRefuelList" | "btnRepairList" | "btnRechargeList" => {
+                if let Some(i) = self.services.iter().position(|l| l.button == name) {
+                    self.toggle_service(ui, game, world, building, vehicle, i);
+                }
+            }
             "btnRepairAll" => {
                 self.close_list(ui);
                 return Some(Action::RepairAll);
@@ -892,6 +1268,9 @@ impl GarageView {
         for v in [self.left_view.as_ref(), self.room_view.as_ref()].into_iter().flatten() {
             v.paint(ui, id, original, clipped, mouse, out);
         }
+        if let Some(r) = self.svc.and_then(|i| self.services[i].rows.iter().find(|r| r.part("wndSlider") == id)) {
+            self.paint_service_slider(ui, id, r, original, clipped, out);
+        }
         if let Some(i) = self.cur {
             if let Some(r) = self.lists[i].rows.iter().find(|r| r.picture == Some(id)) {
                 let b = local(id);
@@ -903,10 +1282,58 @@ impl GarageView {
         }
     }
 
+    /// `BuyServiceSlider::OnPaint`: края, полоса, бегунок; то, на что не хватает денег (от `possible` до конца), —
+    /// полоса красным, правый край притушен.
+    fn paint_service_slider(&self, ui: &Ui, id: usize, r: &ServiceRow, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+        let w = &ui.wnds[id];
+        let clr = if w.style & super::WS_DISABLE != 0 || w.style & super::WS_GRAYED != 0 { ui.resolve(3) } else { 0xFFFF_FFFF };
+        let side = self.slider_tex[0].as_ref().map_or(0.0, |t| ui.texture_size(t).0);
+        let (sw, h) = (w.bounds.w, w.bounds.h);
+        let notch = self.slider_ratio * h;
+        let capped = r.possible < r.max;
+        ui.imaged(original, clipped, &Rect::new(0.0, 0.0, side, h), clr, self.slider_tex[0].clone(), [0.0, 0.0, 1.0, 1.0], out);
+        ui.imaged(original, clipped, &Rect::new(sw - side, 0.0, side, h), if capped { 0x8100_0000 } else { clr }, self.slider_tex[1].clone(), [0.0, 0.0, 1.0, 1.0], out);
+        let mut body = Rect::new(side, 0.0, sw - side * 2.0, h);
+        if capped {
+            let frac = r.possible as f32 / r.max as f32;
+            let split = if frac == 0.0 { side } else { notch * 0.5 + (sw - notch) * frac };
+            let off = Rect::new(split, 0.0, sw - split - side, h);
+            ui.imaged(original, clipped, &off, 0x80FF_0000, self.slider_tex[2].clone(), [0.0, 0.0, off.w / h, 1.0], out);
+            body.w = split - body.x;
+        }
+        ui.imaged(original, clipped, &body, clr, self.slider_tex[2].clone(), [0.0, 0.0, body.w / h, 1.0], out);
+        // Без недостачи (0 из 0) доля бегунка у оригинала — 0/0: бегунок не виден.
+        if r.max > 0 {
+            let t = r.notch as f32 / r.max as f32;
+            ui.imaged(original, clipped, &Rect::new((sw - notch) * t, 0.0, notch, h), clr, self.slider_tex[3].clone(), [0.0, 0.0, 1.0, 1.0], out);
+        }
+    }
+
     /// Деталь строки под курсором (для окна сведений).
     pub fn row_obj_at(&self, ui: &Ui, x: f32, y: f32) -> Option<i32> {
         let i = self.cur?;
         self.lists[i].rows.iter().find(|r| r.picture.is_some_and(|p| on_screen(ui, p) && inside(&ui.screen_rect(p), x, y))).map(|r| r.obj)
+    }
+}
+
+/// Имя и значок строки службы (`GetServiceName`, `GetServiceIco`): заправка — «Заправка»; ремонт — машина
+/// («Конструкция»), кабина, кузов или орудие (полное имя прототипа, значок типа стрельбы); перезарядка — орудие.
+fn service_label(ui: &Ui, game: &Game, world: &World, vehicle: i32, s: Service, obj: i32) -> (String, Option<PathBuf>) {
+    let gun = |obj: i32| {
+        let Some(e) = world.get(obj).filter(|e| crate::affix::GUN_CLASSES.contains(&e.class.as_str())) else { return (String::new(), None) };
+        let name = ui.model_names.get(&e.prototype).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| e.prototype.clone());
+        (name, super::iteminfo::firing_type(game, &e.prototype).and_then(|t| ui.icon(t)))
+    };
+    let named = |id: &str| (ui.string(id), ui.icon(id));
+    match s {
+        Service::Refuel => named("Refuelling"),
+        Service::Recharge => gun(obj),
+        Service::Repair if obj == vehicle => named("Construction"),
+        Service::Repair => match world.get(obj).and_then(|e| e.slot.clone()) {
+            Some(slot) if slot.eq_ignore_ascii_case("CABIN") => named("Cabin"),
+            Some(slot) if slot.eq_ignore_ascii_case("BASKET") => named("Basket"),
+            _ => gun(obj),
+        },
     }
 }
 

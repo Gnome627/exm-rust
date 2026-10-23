@@ -2106,6 +2106,7 @@ impl Inventory {
             Action::RefuelAll => crate::garage::max_refuel(&mut script.shared.borrow_mut().world, v),
             Action::RepairAll => crate::garage::max_repair(game, &mut script.shared.borrow_mut().world, b, v),
             Action::RechargeAll => crate::garage::max_recharge(game, &mut script.shared.borrow_mut().world, v),
+            Action::Service(s, obj, units) => crate::garage::buy_service(game, &mut script.shared.borrow_mut().world, b, v, s, obj, units),
             Action::Buy(obj) => {
                 let t = crate::garage::start_trade(game, &mut script.shared.borrow_mut().world, b, obj, v);
                 if t.is_some() {
