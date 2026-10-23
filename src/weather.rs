@@ -422,9 +422,12 @@ impl Weather {
         self.sun.direction(self.day_time)
     }
 
+    /// Видны ли тени и их прозрачность. Ночью теней нет при любой погоде — явное правило движка (тени у нас свои):
+    /// у `r1m2_rain` в `weather.xml` ночью `ShadowVisibility="1"`, а ночное солнце лежит на горизонте, и тени
+    /// тянулись через весь кадр.
     pub fn shadow(&self) -> (bool, f32) {
         let k = self.kind();
-        (k.shadow_visible[self.day_time], k.shadow_transparency[self.day_time])
+        (k.shadow_visible[self.day_time] && self.day_time != NIGHT, k.shadow_transparency[self.day_time])
     }
 
     pub fn lightmap(&self, level_dir: &Path) -> Option<PathBuf> {
