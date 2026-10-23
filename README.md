@@ -1541,6 +1541,17 @@ MolokovozTrailer --steer 1 --throttle 0.7 --drive 14`.
 габарита модели без столкновений (машины сквозь него проезжают). Попутно: модель пешехода (и любой пустышки скрипта)
 теперь идёт за `SetPosition`/`SetRotation` — раньше она стояла, где появилась, а ходил только объект реестра.
 
+**Пешеходы сцены** (23.10.2026). Люди из `dynamicscene.xml` (`Human`, `Human2`, `Human3` у ворот городов на всех
+картах) раньше ставились расстановкой уровня — неподвижной моделью, как дерево: не ходили, пули и колёса их не
+находили, куклы не было. Теперь `level::place_prototype` их пропускает, а бой ставит тем же путём, что `CreateHuman`
+(`Drive` кладёт их в `created`): подвижная модель со скином, тело для пуль, гибель куклой. Пути — свойство
+`PathsNames` (`PhysicUnit::SetPropertyById(77)`: слова через `(), ;\t`), нынешний — случайный из них в первом шаге.
+Сейв пишет `PathsNames` и ход (`SaveRuntimeValues`: `State`, `CurWayPointNum`, `CurPathName`, `WalkState`, `StandTtl`,
+`WalkTtl`, `MustWalk`, `MustChangePath`, `PrevWayPoint`), загрузка продолжает путь с того же места.
+Проверка: `r1m1 --skip-intro --car 1862 1665 0 --throttle 1 --brake 4.2 --drive 6` с `EXM_DEBUG_RAGDOLL=1` — машина
+сбивает `cr_hamlet_dweller1`, лог печатает куклу; у Южного (`--car 1300 2940 0 --throttle 0`) `Human002` ходит по
+`h3_m1`.
+
 **Машина и земля.** `SetGamePositionOnGround` — своя команда (`Command::SetPositionOnGround`), а не `SetPosition`:
 `Drive::put_on_ground` ставит машину, как `Vehicle::SetGamePositionOnGround`, — земля лучом сверху (с 3000 м, с
 постройками и дорогами, `GetHeightWithCollisions`), над ней высота колеса (`hover_height`), курс прежний, наклон по

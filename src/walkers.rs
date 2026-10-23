@@ -3,6 +3,7 @@
 //! конце пути — `GE_TARGET_REACHED` и другой путь. Вдали от машины игрока замирают. Под колёсами, от снаряда и
 //! взрыва гибнут (`SetState(DEAD)`: тело становится куклой, пешеход убирается).
 
+use crate::formats::xml::Element;
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
@@ -143,8 +144,10 @@ impl Walker {
                 }
                 self.walk_t = 0.0;
                 self.prev = pos;
+                // Пути сцены (`PathsNames`) без нынешнего: случайный из них (`SetPropertyById(77)`).
                 if self.cur.is_none() {
-                    self.cur = self.paths.keys().next().cloned();
+                    let idx = ((self.paths.len() as u32 * (rand01() * 32767.0) as u32) >> 15) as usize;
+                    self.cur = self.paths.keys().nth(idx.min(self.paths.len() - 1)).cloned();
                 }
                 if self.waypoint == 0 {
                     let first = ground(self.path()[0]);
@@ -199,7 +202,8 @@ impl Walker {
                     out.reached = true;
                 }
                 self.walk_t = 0.0;
-                self.prev = out.pos.unwrap_or(pos);
+                // `GetPosition()` после `SetPosition` — уже на земле: высота — нынешняя.
+                self.prev = out.pos.map_or(pos, |p| Vec3::new(p.x, pos.y, p.z));
                 let following = ground(self.path()[self.waypoint]);
                 dist_to_next = Vec2::new(following.x - self.prev.x, following.z - self.prev.z).length();
             }
@@ -230,6 +234,60 @@ impl Walker {
 
     fn path(&self) -> &[Vec2] {
         self.cur.as_ref().and_then(|c| self.paths.get(c)).map_or(&[][..], |p| p.as_slice())
+    }
+
+    /// Свойство `PathsNames` (`_GetPropertyInternal(77)`): имена путей через пробел.
+    pub fn paths_names(&self) -> String {
+        self.paths.keys().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Ход в сейв (`PhysicUnit::SaveRuntimeValues`).
+    pub fn save_runtime(&self, rt: &mut Element) {
+        let walk = match self.state {
+            WalkState::Stand => 0,
+            WalkState::Turn => 1,
+            WalkState::Walk => 2,
+        };
+        rt.set("State", self.dead.is_some() as i32)
+            .set("CurWayPointNum", self.waypoint)
+            .set("CurPathName", self.cur.as_deref().unwrap_or(""))
+            .set("WalkState", walk)
+            .set("StandTtl", format!("{:.3}", self.stand_ttl))
+            .set("WalkTtl", format!("{:.3}", self.walk_t))
+            .set("MustWalk", self.must_walk as i32)
+            .set("MustChangePath", self.must_change as i32)
+            .set("PrevWayPoint", format!("{:.3} {:.3} {:.3}", self.prev.x, self.prev.y, self.prev.z));
+    }
+
+    /// Ход из сейва (`PhysicUnit::LoadRuntimeValues`): без известного нынешнего пути — ничего; скорость шага
+    /// пересчитывается по отрезку от прошлой точки до нынешней.
+    pub fn load_runtime(&mut self, rt: &Element) {
+        let name = rt.attr("CurPathName").unwrap_or("").trim().to_string();
+        if name.is_empty() || !self.paths.contains_key(&name) {
+            return;
+        }
+        self.cur = Some(name);
+        let flag = |k: &str| rt.attr(k).map(|v| matches!(v.trim(), "1" | "true"));
+        if let Some(n) = rt.attr("CurWayPointNum").and_then(|v| v.trim().parse::<i64>().ok()).filter(|&n| n >= 0) {
+            self.waypoint = (n as usize).min(self.path().len().saturating_sub(1));
+        }
+        if let Some(s) = rt.attr("WalkState").and_then(|v| v.trim().parse::<i32>().ok()) {
+            self.state = match s {
+                1 => WalkState::Turn,
+                2 => WalkState::Walk,
+                _ => WalkState::Stand,
+            };
+        }
+        if let Some(p) = rt.attr_floats("PrevWayPoint").filter(|p| p.len() >= 3) {
+            self.prev = Vec3::new(p[0], p[1], p[2]);
+        }
+        self.must_change = flag("MustChangePath").unwrap_or(self.must_change);
+        self.must_walk = flag("MustWalk").unwrap_or(self.must_walk);
+        self.stand_ttl = rt.attr_f32("StandTtl").unwrap_or(0.0);
+        let next = self.path()[self.waypoint];
+        let leg = Vec2::new(next.x - self.prev.x, next.y - self.prev.z).length();
+        self.walk_rate = if leg > 0.001 { self.props.walk_speed / leg } else { 1.0 };
+        self.walk_t = rt.attr_f32("WalkTtl").unwrap_or(0.0);
     }
 }
 

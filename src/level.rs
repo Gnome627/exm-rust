@@ -715,8 +715,9 @@ pub const BOSS_CLASSES: [&str; 7] = ["Boss02", "Boss03", "Boss04", "Boss04Statio
 fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     let wreck = |attr: &str| game.prototype_attr(proto, attr).filter(|m| game.model_file(m).is_some()).map(|m| m.to_ascii_lowercase());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
-    // Ящики — подвижные тела со складом, их ставит `Drive`; боссы, их части и грузы — тоже (`bosses.rs`).
-    if class == "Vehicle" || class == "RopeObj" || class == "Chest" || BOSS_CLASSES.contains(&class) {
+    // Ящики — подвижные тела со складом, их ставит `Drive`; боссы, их части и грузы — тоже (`bosses.rs`); пешеходы
+    // (`PhysicUnit`) ходят и гибнут куклой — их модель подвижная, как у поставленных скриптом.
+    if class == "Vehicle" || class == "RopeObj" || class == "Chest" || class == "PhysicUnit" || BOSS_CLASSES.contains(&class) {
         return;
     }
     if let Some(model) = game.prototype_model(proto) {

@@ -322,7 +322,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             n.set("ModelName", m);
         }
     }
-    let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.model.is_some();
+    let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.model.is_some() || w.walkers.contains_key(&id);
     if had(&n, "Pos") || (physical && e.pos != Vec3::ZERO) || (!w.src.contains_key(&id) && e.pos != Vec3::ZERO) {
         n.set("Pos", fmt_vec(e.pos));
     }
@@ -382,6 +382,14 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     if let Some(npc) = w.npcs.get(&id) {
         n.set("SpokenCount", npc.spoken);
+    }
+    // Пешеход: пути (свойство `PathsNames`) и ход (`PhysicUnit::SaveRuntimeValues`).
+    if let Some(wk) = w.walkers.get(&id) {
+        let names = wk.paths_names();
+        if !names.is_empty() || had(&n, "PathsNames") {
+            n.set("PathsNames", names);
+        }
+        wk.save_runtime(n.child_or_add("Runtime"));
     }
     // Прилавки здания — их нынешние предметы (`Workshop::SaveToXML`): узел на вид, предметы — как на складе.
     for c in crate::world::Counter::ALL {

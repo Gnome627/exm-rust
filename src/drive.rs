@@ -4129,6 +4129,10 @@ impl Drive {
         // как поставленные скриптом, — их двигают, убирают и анимируют те же команды.
         let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "DummyObject" && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
+        // Пешеходы сцены (`PhysicUnit` с путями `PathsNames`) — тем же путём, что у `CreateHuman`: модель ходит, пули их
+        // находят, гибель делает куклу.
+        let walkers: Vec<i32> = w.walkers.keys().copied().filter(|&id| w.get(id).is_some_and(|e| e.alive)).collect();
+        w.created.extend(walkers);
         // Куклы и обломки сейва (`JointedObj`, `CompositeObj`) собираются заново в бою; оборванные провода на столбах — бою.
         let ragdolls: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "JointedObj" | "CompositeObj")).map(|e| e.id).collect();
         w.created.extend(ragdolls);

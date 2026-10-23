@@ -395,6 +395,8 @@ pub struct World {
     pub saved_teams: HashMap<i32, xml::Element>,
     /// Узлы боссов из сейва: ход (`Runtime`) и части (`Parts`) — их ставит бой (`Drive::spawn_boss03`).
     pub saved_bosses: HashMap<i32, xml::Element>,
+    /// Ход пешеходов из сейва (`Runtime`): встаёт поверх путей `PathsNames`, когда загружены пути карты.
+    saved_walkers: HashMap<i32, xml::Element>,
     /// Мир собран из сцены сейва (у объектов есть `ObjectId`): их ход — из сейва, а не по прототипу.
     pub from_save: bool,
     /// Статистика игрока (`StatisticManager`): общая на всю игру — при переезде переходит в новый мир.
@@ -554,6 +556,22 @@ impl World {
                 w.external_paths.entry(name.to_string()).or_insert(points);
             }
         }
+        // Пути пешеходов сцены (`PhysicUnit::SetPropertyById(77)`, `PathsNames`): слова через `(), ;\t` — пути карты;
+        // нынешний из них выбирается в первом шаге (`Walker::update`), ход из сейва (`Runtime`) — поверх.
+        let walkers: Vec<i32> = w.walkers.keys().copied().collect();
+        for id in walkers {
+            let Some(names) = w.src.get(&id).and_then(|n| n.attr("PathsNames")).map(str::to_string) else { continue };
+            for name in names.split(|c: char| "(), ;\t".contains(c)).filter(|t| !t.is_empty()) {
+                let path = w.external_paths.get(name).cloned().unwrap_or_default();
+                let added = w.walkers.get_mut(&id).is_some_and(|wk| wk.add_path(name, &path));
+                if !added {
+                    println!("Error: path '{name}' не добавлен пешеходу {}", w.entities[id as usize].name);
+                }
+            }
+            if let (Some(rt), Some(wk)) = (w.saved_walkers.remove(&id), w.walkers.get_mut(&id)) {
+                wk.load_runtime(&rt);
+            }
+        }
         // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
         let chests: Vec<i32> = w.entities.iter().filter(|e| e.kind == Kind::Chest).map(|e| e.id).collect();
         for chest in chests {
@@ -687,6 +705,9 @@ impl World {
                 self.immortal.insert(id);
             }
             self.src.insert(id, crate::save::strip(obj));
+            if let Some(rt) = obj.child("Runtime").filter(|_| self.walkers.contains_key(&id)) {
+                self.saved_walkers.insert(id, rt.clone());
+            }
             if let Some(ai) = obj.child("AI") {
                 self.saved_ais.insert(id, ai.clone());
             }
