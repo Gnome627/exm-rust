@@ -3717,9 +3717,10 @@ impl Drive {
                 trigger = self.gun_sees(who, index, owner, point, target);
             }
             let gun = self.gun_mut(who, index);
-            gun.is_firing = trigger;
-            let gun = self.gun_mut(who, index);
-            if !(trigger && gun.can_fire(durable)) {
+            // `Gun::Fire`: спуск жмут, только если стрелять можно — в перезарядке узел уходит в покой (без пламени и
+            // звука выстрела).
+            gun.is_firing = trigger && gun.can_fire(durable);
+            if !gun.is_firing {
                 continue;
             }
             let recoil_axis = gun.recoil_axis(owner);
