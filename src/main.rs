@@ -366,7 +366,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, video: None, intro_num: 0 };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0 };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -948,6 +948,8 @@ struct App {
     audio: Option<audio::Audio>,
     /// Окно в фокусе (`PauseAllSounds`, когда нет).
     focused: bool,
+    /// Запуск — время в `exm_perf.log`.
+    started: Instant,
     /// Идущий ролик (`m_playingVideo`): проигрыватель, поток звука, что делать по концу.
     video: Option<Playing>,
     /// Ролики запуска (`video00…video03` при `autoPlayVideo`): следующий номер (`videoNum`).
@@ -1967,20 +1969,37 @@ impl App {
                 if since >= 1.0 {
                     let (frames, game, draw, _) = self.meter;
                     let n = frames.max(1) as f64;
-                    state.window.set_title(&format!(
+                    let line = format!(
                         "exm — {}: {:.0} к/с, кадр {:.1} мс (игра {:.1}, отрисовка {:.1} мс)",
                         self.level.name,
                         n / since,
                         since / n * 1000.0,
                         game / n * 1000.0,
                         draw / n * 1000.0
-                    ));
+                    );
+                    state.window.set_title(&line);
+                    // То же — в `exm_perf.log` в корне игры (в полноэкранном режиме заголовка не видно): время от запуска,
+                    // фокус окна.
+                    perf_log(&self.game.root, &format!("{:8.1} с {} {line}", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }));
                     self.meter = (0, 0.0, 0.0, Instant::now());
                 }
                 state.window.request_redraw();
             }
             _ => {}
         }
+    }
+}
+
+/// Строка в `exm_perf.log` в корне игры (файл начинается заново при каждом запуске).
+fn perf_log(root: &std::path::Path, line: &str) {
+    use std::io::Write;
+    static FRESH: std::sync::Once = std::sync::Once::new();
+    let path = root.join("exm_perf.log");
+    FRESH.call_once(|| {
+        let _ = std::fs::write(&path, "");
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
     }
 }
 
