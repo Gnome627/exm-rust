@@ -3,8 +3,11 @@
 @group(1) @binding(0) var tile_index: texture_2d<u32>;
 @group(1) @binding(1) var tiles: texture_2d_array<f32>;
 @group(1) @binding(2) var tile_sampler: sampler;
+@group(1) @binding(3) var heights: texture_2d<f32>;
 
 const TILE: f32 = 32.0;
+// Шаг сетки высот (`level::CELL`).
+const CELL: f32 = 8.0;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -44,10 +47,31 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(apply_fog(ground_color(in.world) * shade(sun_visibility(in.world)), in.world), 1.0);
 }
 
+// Высота нарисованного рельефа в точке — по тем же треугольникам, что и сетка ландшафта (`terrain_mesh`:
+// диагональ ячейки — из её восточного угла в северный).
+fn ground_height(xz: vec2<f32>) -> f32 {
+    let n = i32(textureDimensions(heights).x);
+    let p = clamp(xz / CELL, vec2<f32>(0.0), vec2<f32>(f32(n - 1)));
+    let c = min(vec2<i32>(floor(p)), vec2<i32>(n - 2));
+    let f = p - vec2<f32>(c);
+    let a = textureLoad(heights, c, 0).r;
+    let b = textureLoad(heights, c + vec2<i32>(1, 0), 0).r;
+    let d = textureLoad(heights, c + vec2<i32>(0, 1), 0).r;
+    let e = textureLoad(heights, c + vec2<i32>(1, 1), 0).r;
+    if (f.x + f.y <= 1.0) {
+        return a + (b - a) * f.x + (d - a) * f.y;
+    }
+    return e + (d - e) * (1.0 - f.x) + (b - e) * (1.0 - f.y);
+}
+
 // Подложка дороги. Полотно полупрозрачное и приподнято над рельефом, и тень, упавшая на землю
 // под ним, была бы видна сквозь него второй, сдвинутой. Поэтому перед полотном его же
-// геометрией рисуется земля заново: цвет — той точки земли, которую пиксель закрывает (по лучу
-// взгляда вниз на высоту подъёма из альфы цвета вершины), а тень — как на поверхности дороги.
+// геометрией рисуется земля заново: цвет — той точки земли, которую пиксель закрывает (где луч
+// взгляда за полотном входит в рельеф), а тень — как на поверхности дороги.
+//
+// Точку ищет шаг вдоль луча и уточнение половинным делением. Раньше земля считалась плоской на
+// глубине подъёма вершины: у склона луч входит в землю много ближе, и сквозь полупрозрачный край
+// полотна была видна земля в метрах дальше — «преломление» с зубцами по треугольникам рельефа.
 struct RoadIn {
     @location(0) pos: vec3<f32>,
     @location(3) color: vec4<f32>,
@@ -68,9 +92,47 @@ fn vs_road(in: RoadIn) -> RoadOut {
     return out;
 }
 
+// Дальше этого луч за полотном не ищет землю (м): подъём полотна — до 2 м, а земля за ним видна
+// только у края, где полотно почти прозрачно.
+const ROAD_SEEK: f32 = 48.0;
+const ROAD_STEPS: i32 = 24;
+const ROAD_REFINE: i32 = 6;
+
 @fragment
 fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     let ray = normalize(in.world - g.camera.xyz);
-    let under = in.world + ray * min(in.lift / max(-ray.y, 0.02), 12.0);
+    var under = in.world;
+    // Полотно не над землёй (край ушёл в склон) — земля здесь же.
+    if (in.world.y > ground_height(in.world.xz)) {
+        var near = 0.0;
+        var far = ROAD_SEEK;
+        var found = false;
+        let step = ROAD_SEEK / f32(ROAD_STEPS);
+        for (var i = 1; i <= ROAD_STEPS; i = i + 1) {
+            let t = step * f32(i);
+            let p = in.world + ray * t;
+            if (p.y <= ground_height(p.xz)) {
+                far = t;
+                near = t - step;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            for (var i = 0; i < ROAD_REFINE; i = i + 1) {
+                let mid = (near + far) * 0.5;
+                let p = in.world + ray * mid;
+                if (p.y <= ground_height(p.xz)) {
+                    far = mid;
+                } else {
+                    near = mid;
+                }
+            }
+            under = in.world + ray * far;
+        } else {
+            // Луч уходит над землёй (обрыв за насыпью): как прежде — вниз на высоту подъёма.
+            under = in.world + ray * min(in.lift / max(-ray.y, 0.02), 12.0);
+        }
+    }
     return vec4<f32>(apply_fog(ground_color(under) * shade(sun_visibility(in.world)), in.world), 1.0);
 }

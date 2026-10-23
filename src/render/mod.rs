@@ -964,9 +964,11 @@ impl Renderer {
                 texture_entry(0, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Uint),
                 texture_entry(1, wgpu::TextureViewDimension::D2Array, float),
                 sampler_entry(2),
+                texture_entry(3, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
         let tile_index = tile_index_texture(&device, &queue, level);
+        let heights = height_texture(&device, &queue, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
         let terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
@@ -975,6 +977,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tile_index) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tile_array) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(&device, wgpu::AddressMode::Repeat, 8)) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
         let terrain_pipeline = pipeline(&device, format, PipelineSpec {
@@ -2764,6 +2767,28 @@ fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level)
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &level.tiles.cells,
+        )
+        .create_view(&Default::default())
+}
+
+/// Сетка высот рельефа (`displace.bin`, вершины через `CELL`): по ней подложка дороги находит землю за полотном.
+fn height_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
+    let n = level.terrain.n as u32;
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("heights"),
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&level.terrain.heights),
         )
         .create_view(&Default::default())
 }
