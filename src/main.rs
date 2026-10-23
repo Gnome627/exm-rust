@@ -3,6 +3,10 @@
 //! Этап 1: просмотр карты. Грузит уровень из оригинальной папки `data` и показывает
 //! ландшафт, воду и расставленные модели со свободной камерой.
 
+/// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
+/// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.1";
+
 mod camera;
 mod cinematic;
 mod drive;
@@ -380,7 +384,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1005,6 +1009,8 @@ struct App {
     intro_num: usize,
     /// Консоль (`~` с `-console`).
     console: console::Console,
+    /// Клавиши и мышь из очереди окна выбрасываются до следующего кадра: только что грузилась карта.
+    discard_input: bool,
 }
 
 /// Идущий ролик.
@@ -1101,6 +1107,16 @@ impl App {
         self.keys.clear();
         self.fire = false;
         self.buttons = [false; 3];
+    }
+
+    /// Карта загружена (`CleanLevel`: `DiscardAllEvents`, `ResetAllImpulses(true)`): нажатое забывается, а ввод,
+    /// накопленный в очереди окна за загрузку, выбрасывается до следующего кадра. Оригинал читает клавиатуру
+    /// DirectInput, и нажатия за загрузку до игры не доходят; без этого `Esc` за заставкой новой игры открывал меню
+    /// раньше, чем первый шаг скриптов (`trFirstRolik`) начнёт катсцену, и катсцена ждала под меню.
+    fn forget_input_after_load(&mut self) {
+        self.release_input();
+        self.imp.events.clear();
+        self.discard_input = true;
     }
 
     /// Смены импульсов по порядку (`GameImpulse::SetImpulseState` → `HandleImpulse`).
@@ -1404,7 +1420,7 @@ impl App {
                     let sh = s.shared.borrow();
                     sh.levels.info(&sh.world.level_name).map(|i| i.music_blocks.clone())
                 });
-                audio.level_started(blocks.unwrap_or_default());
+                audio.level_started(blocks.unwrap_or_default(), self.level.name.eq_ignore_ascii_case(&main_menu_level(&self.game)));
             }
             audio.ui(&self.game, audio::FROM_HUD, std::mem::take(&mut hud.ui.sounds));
             audio.ambient(hud.take_ambient());
@@ -1783,6 +1799,15 @@ impl App {
             }
             return;
         }
+        // Нажатия, пришедшие за загрузку карты (`forget_input_after_load`), окну и игре не достаются; первый кадр
+        // после загрузки снимает запрет — Windows отдаёт кадр, только когда очередь ввода разобрана.
+        if self.discard_input {
+            match &event {
+                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => return,
+                WindowEvent::RedrawRequested => self.discard_input = false,
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -2047,9 +2072,9 @@ impl App {
                         }
                         Err(e) => eprintln!("загрузка сейва: {e:#}"),
                     }
-                    self.keys.clear();
                     self.last = Instant::now();
                     state.window.request_redraw();
+                    self.forget_input_after_load();
                     return;
                 }
                 // Новая игра или главное меню (`/map`): кадр заставки, карта, скрипты заново.
@@ -2072,9 +2097,9 @@ impl App {
                         }
                         Err(e) => eprintln!("загрузка карты: {e:#}"),
                     }
-                    self.keys.clear();
                     self.last = Instant::now();
                     state.window.request_redraw();
+                    self.forget_input_after_load();
                     return;
                 }
                 // Переезд (`/nextmap`): кадр заставки новой карты (`SplashWnd`), пока она грузится.
@@ -2095,9 +2120,9 @@ impl App {
                         }
                         Err(e) => eprintln!("переезд: {e:#}"),
                     }
-                    self.keys.clear();
                     self.last = Instant::now();
                     state.window.request_redraw();
+                    self.forget_input_after_load();
                     return;
                 }
                 match state.surface.get_current_texture() {

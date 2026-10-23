@@ -2801,6 +2801,50 @@ impl Script {
         let lua = &self.lua;
         lua.load(PRELUDE).set_name("пролог").exec()?;
         let g = lua.globals();
+        // `math.random` / `math.randomseed` (`lmathlib.c` Lua 5.0) на общем `rand()` движка, как в оригинале: CRT один
+        // на игру и засеян временем (`srand(time)`), поэтому `random(9)` главного меню каждый запуск разный. Свой
+        // `rand()` Lua 5.1 из `mlua` никто не засевает — он повторял бы одно и то же. `compat.lua` берёт
+        // `random = math.random` уже отсюда.
+        let math: Table = g.get("math")?;
+        math.set(
+            "random",
+            lua.create_function(|lua, args: Variadic<Value>| {
+                let r = (shared(lua).borrow_mut().rand.next() % 32767) as f64 / 32767.0;
+                let int = |i: usize| -> mlua::Result<f64> {
+                    match args.get(i) {
+                        Some(Value::Integer(n)) => Ok(*n as f64),
+                        Some(Value::Number(n)) => Ok(n.trunc()),
+                        Some(Value::String(s)) => s.to_str()?.trim().parse::<f64>().map(f64::trunc).map_err(|_| mlua::Error::runtime(format!("bad argument #{} to 'random' (number expected)", i + 1))),
+                        _ => Err(mlua::Error::runtime(format!("bad argument #{} to 'random' (number expected)", i + 1))),
+                    }
+                };
+                match args.len() {
+                    0 => Ok(r),
+                    1 => {
+                        let m = int(0)?;
+                        if m < 1.0 {
+                            return Err(mlua::Error::runtime("bad argument #1 to 'random' (interval is empty)"));
+                        }
+                        Ok((r * m).floor() + 1.0)
+                    }
+                    2 => {
+                        let (l, u) = (int(0)?, int(1)?);
+                        if l > u {
+                            return Err(mlua::Error::runtime("bad argument #2 to 'random' (interval is empty)"));
+                        }
+                        Ok((r * (u - l + 1.0)).floor() + l)
+                    }
+                    _ => Err(mlua::Error::runtime("wrong number of arguments")),
+                }
+            })?,
+        )?;
+        math.set(
+            "randomseed",
+            lua.create_function(|lua, seed: f64| {
+                shared(lua).borrow_mut().rand = crate::combat::Rand::new(seed as i64 as u32);
+                Ok(())
+            })?,
+        )?;
         let root = self.root.clone();
         g.set(
             "EXECUTE_SCRIPT",
@@ -3557,6 +3601,9 @@ impl Script {
         due.reverse();
         while let Some((i, name, entity)) = due.pop() {
             *self.shared.borrow_mut().report.fired.entry(name.clone()).or_default() += 1;
+            if std::env::var_os("EXM_DEBUG_TRIGGERS").is_some() {
+                println!("триггер {name} (время {:.2} с)", self.shared.borrow().world.clock);
+            }
             let result = self.lua.globals().get::<Function>(format!("trigger{name}")).and_then(|f| {
                 let this = self.lua.create_userdata(Handle::Entity(entity))?;
                 let thread = self.lua.create_thread(f)?;

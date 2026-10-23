@@ -207,11 +207,21 @@ impl Command {
 
 /// Игровое время оригинала (`GameTime`): миллисекунды; в году 12 месяцев по 31 дню (но
 /// `SetGameTime` зажимает день в 1…30), год 372 дня.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct GameTime {
     pub ms: i64,
     /// Время последней установки часов (`m_milliSeconds0`, `Seconds0` сейва): от него считает `Diff`.
     pub ms0: i64,
+}
+
+/// Часы нового мира (`ObjContainer::ObjContainer`: `setExpanded(8, 0, 14, 9, 1211)`) — 8 утра. Их видит карта, которая
+/// время не ставит (`mainmenu`): по ним погода выбирает восход, а не ночь.
+impl Default for GameTime {
+    fn default() -> Self {
+        let mut t = GameTime { ms: 0, ms0: 0 };
+        t.set(8, 0, 14, 9, 1211);
+        t
+    }
 }
 
 impl GameTime {

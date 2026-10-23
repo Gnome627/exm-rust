@@ -11,7 +11,7 @@ Ex Machina, в т.ч. Community Remaster) без изменений в ней. �
 cargo build --release
 ```
 
-`target/release/exm.exe` ищет папку игры (ту, где лежит `data/maps`) от текущей папки и от
+`target/release/exm-rust.exe` ищет папку игры (ту, где лежит `data/maps`) от текущей папки и от
 своей вверх по дереву; иначе — `--game <путь>`.
 
 ```bash
@@ -1256,11 +1256,11 @@ KEY_ESCAPE --mouse 2.2 960 388 down --mouse 2.25 960 388 up` — окно сох
 
 ```bash
 # фары: ET_PS_HLIGHT на кабине
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --press 1.5 IM_CAR_LIGHTS --drive 3 --throttle 0 --look 235 -5 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 1.5 IM_CAR_LIGHTS --drive 3 --throttle 0 --look 235 -5 --shot к.png
 # справка езды (F1), пауза, спрятанный интерфейс, меню-книга
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_UI_HELP --drive 3 --throttle 0 --shot к.png
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --press 1.5 IM_PAUSE --press 3 IM_PAUSE --drive 4 --throttle 1 --shot к.png
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_UI_TOGGLE_INTERFACE --drive 3.5 --throttle 0 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_UI_HELP --drive 3 --throttle 0 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 1.5 IM_PAUSE --press 3 IM_PAUSE --drive 4 --throttle 1 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_UI_TOGGLE_INTERFACE --drive 3.5 --throttle 0 --shot к.png
 ```
 
 `--press` нажимает импульс как `RaiseOneTimeImpulse` (езда держит его до опроса, окна — до разбора) или клавишу `KEY_…`
@@ -1383,15 +1383,15 @@ engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_
 
 ```bash
 # взрыв скрипта перед машиной: огненный шар через 0,15 с, дым через 0,5 с
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'CreateEffectTTLed("ET_PS_VEH_EXP1_MED1", CVector(3045, 349, 1440), Quaternion(0,0,0,1), 5000)' --drive 1.65 --throttle 0 --look 40 -8 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'CreateEffectTTLed("ET_PS_VEH_EXP1_MED1", CVector(3045, 349, 1440), Quaternion(0,0,0,1), 5000)' --drive 1.65 --throttle 0 --look 40 -8 --shot к.png
 # кольцо гранаты на полотне дороги
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'GetPlayerVehicle():SetPosition(CVector(3000, 320, 380)) CreateEffectTTLed("ET_PS_GRENADEROADEXPLOSION", CVector(3034, 317.5, 403), Quaternion(0,0,0,1), 5000)' --cam 3020 335 385 40 -45 --drive 2.3 --throttle 0 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'GetPlayerVehicle():SetPosition(CVector(3000, 320, 380)) CreateEffectTTLed("ET_PS_GRENADEROADEXPLOSION", CVector(3034, 317.5, 403), Quaternion(0,0,0,1), 5000)' --cam 3020 335 385 40 -45 --drive 2.3 --throttle 0 --shot к.png
 # свечение над землёй видно, под землёй (y 349 при рельефе 350,9) — нет
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'CreateEffectTTLed("ET_PS_GLOW", CVector(3030, 353, 1445), Quaternion(0,0,0,1), 5000)' --cam 3030 360 1440 0 -55 --drive 2.6 --throttle 0 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'CreateEffectTTLed("ET_PS_GLOW", CVector(3030, 353, 1445), Quaternion(0,0,0,1), 5000)' --cam 3030 360 1440 0 -55 --drive 2.6 --throttle 0 --shot к.png
 # осколки кирпичной стены
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'CreateEffectTTLed("ET_PS_CRASHBRICKWALL", CVector(3040, 349, 1437), Quaternion(0,0,0,1), 5000)' --cam 3034 353 1431 45 -25 --drive 1.8 --throttle 0 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --lua-at 1.5 'CreateEffectTTLed("ET_PS_CRASHBRICKWALL", CVector(3040, 349, 1437), Quaternion(0,0,0,1), 5000)' --cam 3034 353 1431 45 -25 --drive 1.8 --throttle 0 --shot к.png
 # бой: искры и дым разбитых групп кабины (EXM_DEBUG_BREAK=1 — какие группы разбиты)
-engine/target/release/exm.exe r1m1 --skip-intro --car 3025 1425 55 --drive 8 --throttle 0 --fire --look 55.6 -9 --cam 3019 354 1424 80 -30 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --drive 8 --throttle 0 --fire --look 55.6 -9 --cam 3019 354 1424 80 -30 --shot к.png
 ```
 
 Обстановка `world.xml`: линзы фонарей в пещере `r2m1` — `--cam 4020 228 7000 40 -2 --drive 2`; на `r1m2` узлы
@@ -1649,7 +1649,7 @@ MolokovozTrailer --steer 1 --throttle 0.7 --drive 14`.
 - Сейв: `LoadId`, `AttackState`, `CurAttackAction`, `NumExplodedLoads`, `CurLoadExploded`, анимация узла
   (`AnimAction`, `CurAnimTime`); груз — объект реестра со своим местом, `CollisionMode` и `Health`. Груз в руке
   встаёт на руку, брошенный — свободным телом.
-- `--aim-at сек bigboss1` целит в груз у крана в руке. Бой целиком: `engine/target/release/exm.exe r1m4 --shot k.png
+- `--aim-at сек bigboss1` целит в груз у крана в руке. Бой целиком: `engine/target/release/exm-rust.exe r1m4 --shot k.png
   --drive 110 --throttle 0 --lua-at 1 'GetPlayerVehicle():SetPosition(CVector(869, 271, 1257))' --fire --fire-from 2
   --aim-at 1 bigboss1`.
 
@@ -1694,10 +1694,10 @@ MolokovozTrailer --steer 1 --throttle 0.7 --drive 14`.
   видимый меш выше неё). Бой целиком (квест боя выдаётся по `r1m3_DestroyRadiationSource`):
 
 ```bash
-EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=3000 engine/target/release/exm.exe r2m1 --shot u.png --drive 120 --throttle 0 --lua-at 0.5 'GetPlayerVehicle():setGodMode(1) TakeQuest("r1m3_DestroyRadiationSource") CompleteQuest("r1m3_DestroyRadiationSource") TakeQuest("r2m1_DestroyAlienShip")' --lua-at 1 'TActivate("RolikBegin_UFO")' --press 2 IM_CINEMATIC_SKIP --press 4 IM_CINEMATIC_SKIP --press 6 IM_CINEMATIC_SKIP --press 8 IM_CINEMATIC_SKIP --press 10 IM_CINEMATIC_SKIP --fire --fire-from 12 --aim-at 12 AliensShip
+EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=3000 engine/target/release/exm-rust.exe r2m1 --shot u.png --drive 120 --throttle 0 --lua-at 0.5 'GetPlayerVehicle():setGodMode(1) TakeQuest("r1m3_DestroyRadiationSource") CompleteQuest("r1m3_DestroyRadiationSource") TakeQuest("r2m1_DestroyAlienShip")' --lua-at 1 'TActivate("RolikBegin_UFO")' --press 2 IM_CINEMATIC_SKIP --press 4 IM_CINEMATIC_SKIP --press 6 IM_CINEMATIC_SKIP --press 8 IM_CINEMATIC_SKIP --press 10 IM_CINEMATIC_SKIP --fire --fire-from 12 --aim-at 12 AliensShip
 ```
 
-Платформа: `EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=150 engine/target/release/exm.exe r2m1 --shot p.png --drive 120
+Платформа: `EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=150 engine/target/release/exm-rust.exe r2m1 --shot p.png --drive 120
 --throttle 0 --lua-at 0.5 'GetPlayerVehicle():setGodMode(1)' --lua-at 1 'TActivate("RolikBegin_OPARIS")' --press 3
 IM_CINEMATIC_SKIP --fire --fire-from 5 --aim-at 5 ParisBoss`.
 
@@ -1707,7 +1707,7 @@ IM_CINEMATIC_SKIP --fire --fire-from 5 --aim-at 5 ParisBoss`.
 прицел игрока ведёт объект сцены. Бой целиком:
 
 ```bash
-EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=500 engine/target/release/exm.exe r1m3 --skip-intro --shot b.png --drive 75 --throttle 0 --car 2550 5800 0 --lua-at 1.5 'local b=GetEntityByName("OracleFlyBoss"); b:SetPosition(CVector(2540.916, 341.577, 5954.685)); b:NoticePlayer(); ShowBossIndicator(b:GetId()); TActivate("TRIGGER_ORACLEAGRESSORDIE")' --fire --fire-from 3 --aim-at 2 OracleFlyBoss
+EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=500 engine/target/release/exm-rust.exe r1m3 --skip-intro --shot b.png --drive 75 --throttle 0 --car 2550 5800 0 --lua-at 1.5 'local b=GetEntityByName("OracleFlyBoss"); b:SetPosition(CVector(2540.916, 341.577, 5954.685)); b:NoticePlayer(); ShowBossIndicator(b:GetId()); TActivate("TRIGGER_ORACLEAGRESSORDIE")' --fire --fire-from 3 --aim-at 2 OracleFlyBoss
 ```
 
 ## Проход по API скриптов (21.10.2026)

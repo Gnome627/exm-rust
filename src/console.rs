@@ -491,7 +491,7 @@ impl Console {
         out.push(Sprite { texture: None, rect: Rect::new(0.0, 0.0, self.width, lines), uv: [0.0, 0.0, 1.0, 1.0], color: PANEL, quad: None });
         out.push(Sprite { texture: None, rect: Rect::new(0.0, lines - 2.0, self.width, 2.0), uv: [0.0, 0.0, 1.0, 1.0], color: EDGE, quad: None });
         let Some(font) = self.font.as_ref() else { return };
-        let version = format!("exm - release version build v{}", env!("CARGO_PKG_VERSION"));
+        let version = crate::RELEASE;
         let vh = text::line_height(font);
         print_fixed(font, self.width - version.chars().count() as f32 * CHAR_W, lines - vh - 3.0, version.chars(), VERSION, out);
         let mut y = lines - 3.0 * CHAR_H;

@@ -46,6 +46,11 @@ pub struct Audio {
     voice: Option<u64>,
     /// Радио (`RadioEngine`).
     radio: crate::radio::Radio,
+    /// Время до следующей строки отладки музыки (`EXM_DEBUG_TRIGGERS`).
+    debug_clock: f32,
+    /// Мир молчит — карта главного меню: в оригинале у неё пуст `<SoundsServer>` (`servers.xml`), и узлы звука
+    /// (моторы, выстрелы, обстановка) не звучат, слышна одна музыка. Движок грузит все звуки, поэтому глушит сам.
+    mute_world: bool,
 }
 
 /// Источник звука узла эффекта (`SgSoundSourceNode`): звук, петля, играющая часть, канал.
@@ -84,7 +89,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game) };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -126,9 +131,11 @@ impl Audio {
         self.channels.retain(|_, ch| sound.is_playing(*ch));
     }
 
-    /// `LoadLevel`: вид музыки — игра (`m_bMustStartNewMusic`), блок — случайный из блоков карты (`BlockMusicManager::Reset`).
-    pub fn level_started(&mut self, blocks: Vec<String>) {
+    /// `LoadLevel`: вид музыки — игра (`m_bMustStartNewMusic`), блок — случайный из блоков карты (`BlockMusicManager::Reset`);
+    /// на карте главного меню мир молчит (`mute_world`).
+    pub fn level_started(&mut self, blocks: Vec<String>, main_menu: bool) {
         self.blocks = blocks;
+        self.mute_world = main_menu;
         self.town = None;
         self.world_done.clear();
         // Узлы прежней карты уходят с ней.
@@ -151,7 +158,10 @@ impl Audio {
         for r in requests {
             match r {
                 Some(name) => {
-                    self.music.play_custom(&mut self.sound, &name, &self.blocks);
+                    let ok = self.music.play_custom(&mut self.sound, &name, &self.blocks);
+                    if std::env::var_os("EXM_DEBUG_TRIGGERS").is_some() {
+                        println!("музыка скрипта {name}: {}", if ok { "играет" } else { "не найдена" });
+                    }
                 }
                 None => self.music.set_hacked(Hacked::Game, &self.blocks),
             }
@@ -218,6 +228,9 @@ impl Audio {
     }
 
     fn start_node(&mut self, key: u64, effect: &str, at: Vec3, freq: f32) -> bool {
+        if self.mute_world {
+            return false;
+        }
         self.seed = self.seed.wrapping_mul(214013).wrapping_add(2531011);
         let r = (self.seed >> 16) & 0x7fff;
         let Some(p) = self.effects.prefab(effect) else { return false };
@@ -396,6 +409,9 @@ impl Audio {
     /// Источники звука обстановки карты (`world.xml`): играют, пока слушатель ближе `maxDist` их группы (дальше их не
     /// слышно); с петлёй — по кругу, без неё — один раз.
     pub fn world_sounds(&mut self, sounds: &[(String, Vec3, bool)], listener: Vec3) {
+        if self.mute_world {
+            return;
+        }
         for (i, (id, at, looped)) in sounds.iter().enumerate() {
             let key = WORLD_KEYS + i as u64;
             let Some(max) = self.sound.max_dist(id) else { continue };
@@ -482,5 +498,12 @@ impl Audio {
         self.free_nodes(dt);
         self.music.frame(&mut self.sound);
         self.sound.update(dt);
+        if std::env::var_os("EXM_DEBUG_TRIGGERS").is_some() {
+            self.debug_clock += dt;
+            if self.debug_clock >= 2.0 {
+                self.debug_clock = 0.0;
+                println!("музыка: {:?}, играет {}, ждёт {}, {}", self.music.hacked(), self.sound.music_playing(), self.sound.music_pending(), self.sound.debug_state());
+            }
+        }
     }
 }

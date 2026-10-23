@@ -590,6 +590,14 @@ impl Sound {
         s
     }
 
+    /// Отладка музыки: громкость группы, пауза микшера, голос музыки (на паузе ли).
+    pub fn debug_state(&self) -> String {
+        let Some(m) = &self.mixer else { return "без устройства".into() };
+        let m = m.lock().unwrap();
+        let voice = self.music.and_then(|id| m.voices.iter().find(|v| v.id == id)).map(|v| v.paused);
+        format!("громкость {}/{}, всё на паузе {}, голос музыки {:?}", m.groups[GROUP_MUSIC].volume, self.max_music, m.all_paused, voice)
+    }
+
     /// Следующая музыка ждёт, пока затихнет нынешняя.
     pub fn music_pending(&self) -> bool {
         self.next_music.is_some()

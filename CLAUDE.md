@@ -68,12 +68,12 @@ API, обновлять только отдельной задачей.
 только по просьбе. Всё проверяется снимком в файл и прогоном физики (из корня игры):
 
 ```bash
-engine/target/release/exm.exe r1m1 --shot кадр.png --cam x y z рыск тангаж   # кадр с точки
-engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --drive 8                 # 8 с езды, лог раз в секунду
-engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car x z рыск --drive 6 --throttle 0.5 --steer 1
-engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --drive 6.1 --brake 4                    # с 4-й секунды тормоз
-engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --drive 3.1 --throttle 0 --look 250 -5   # камера и орудия смотрят по рыску 250
-engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1425 55 --drive 6 --throttle 0 --fire --look 55.6 -9 --part CABIN_SMALL_GUN hurricane01   # бой другим оружием
+engine/target/release/exm-rust.exe r1m1 --shot кадр.png --cam x y z рыск тангаж   # кадр с точки
+engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --drive 8                 # 8 с езды, лог раз в секунду
+engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --car x z рыск --drive 6 --throttle 0.5 --steer 1
+engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --drive 6.1 --brake 4                    # с 4-й секунды тормоз
+engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --drive 3.1 --throttle 0 --look 250 -5   # камера и орудия смотрят по рыску 250
+engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --car 3025 1425 55 --drive 6 --throttle 0 --fire --look 55.6 -9 --part CABIN_SMALL_GUN hurricane01   # бой другим оружием
 ```
 
 `--trailer MolokovozTrailer` цепляет прицеп. `--part гнездо прототип` и `--vehicle прототип` переоснащают машину игрока, `--fire-from сек` и
@@ -84,6 +84,9 @@ engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1
 Отладка машины: `EXM_LOG_STEPS=15` — лог чаще (раз в 15 шагов, с курсом, тангажом и креном);
 `EXM_DEBUG_CAR=1` — расстановка колёс и центр масс при сборке, каждое колесо в логе (касание,
 длина подвески, сила пружины) и в конце положение всех чужих машин.
+
+Скрипты и музыка: `EXM_DEBUG_TRIGGERS=1` — каждое срабатывание триггера со временем, просьбы `PlayCustomMusic` и
+раз в 2 с состояние музыки (вид, играет ли, громкость группы, пауза). Так в окне видно, что делают скрипты карты.
 
 Куклы (тела погибших пешеходов, оборванные провода): `EXM_DEBUG_RAGDOLL=1` — их кости, середина и толчки.
 Ломаемые объекты и обломки: `EXM_DEBUG_BREAK=1` — смена состояния (сорван, убран), обломки и толчок им.
@@ -203,6 +206,15 @@ engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1
 Цвет считается в гамма-пространстве (форматы текстур и цели — без sRGB).
 
 ## Принятые решения
+
+- **Имя и версия.** Исполняемый файл — `exm-rust.exe` (`[[bin]]` в `Cargo.toml`, пакет по-прежнему `exm`). Подпись
+  релиза в главном меню и консоли — константа `RELEASE` в `src/main.rs`, сейчас «Ex Machina on Rust build alpha
+  v 0.0.0.1». **Номер поднимать с каждым обновлением**: в альфе минорное — четвёртое число, мажорное — третье; в
+  бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
+- **Главное меню** (`mainMenuLevelName`): мир молчит (`Audio::mute_world`). В оригинале у `mainmenu` пуст
+  `<SoundsServer>`, а `Sound3DServer` играет только звуки из списка карты; движок грузит все звуки (чтобы карты с
+  неполным списком не немели), поэтому глушит меню сам. Lua `math.random` идёт через общий `rand()` мира
+  (засеян временем в окне, `srand(time)` оригинала), иначе меню каждый раз стартовало бы с одной зоны.
 
 - **Физика — rapier, не ODE**, но машина устроена как у оригинала (`Vehicle::Update`): колёса — тела-шары на
   шарнирах (раздел README «Колёса на шарнирах»), мотор шарнира гонит колесо к оборотам двигателя с моментом
@@ -405,7 +417,7 @@ engine/target/release/exm.exe r1m1 --skip-intro --shot кадр.png --car 3025 1
 - Общие текстуры моделей ищутся по `data/models/ModelTextures.xml`, а не рядом с моделью.
 - В `grass.xml` записаны пути `.sam`, на диске лежат `.gam`.
 - Порог альфа-теста оригинала — 100/255, не 0,5.
-- Пока у пользователя открыто окно движка, `target/release/exm.exe` занят и не пересобирается:
+- Пока у пользователя открыто окно движка, `target/release/exm-rust.exe` занят и не пересобирается:
   свои проверки собирать в `--target-dir target/agent`.
 - Правки файлов скриптом Python в Windows: `open(…, 'w')` пишет CRLF, а `engine` хранит LF
   (`core.autocrlf=true`); писать с `newline=''` или байтами, иначе git видит изменёнными нетронутые файлы.

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Новый движок для ресурсов Ex Machina / Hard Truck Apocalypse"
 
+# Исполняемый файл — `exm-rust.exe`; подпись релиза с номером — `RELEASE` в `src/main.rs`.
+[[bin]]
+name = "exm-rust"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }

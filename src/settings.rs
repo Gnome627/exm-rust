@@ -58,10 +58,19 @@ fn profile_file(game: &Game, profile: &str) -> PathBuf {
     data_profiles(game).join(profile).join(game.config_str("profileFileName").unwrap_or("profile.xml"))
 }
 
-/// Выбранный профиль (`GetCurProfile`): свой `profile.txt`, иначе `profile` из `config.cfg`.
+/// Выбранный профиль (`GetCurProfile`): свой `profile.txt`, иначе `profile` из `config.cfg`. Такого профиля нет —
+/// первый из списка (`ProfileManager::Init`: «last used profile does not exist»); профилей нет вовсе — `None`, и
+/// меню просит создать профиль.
 pub fn current_profile(game: &Game) -> Option<String> {
-    let own = std::fs::read_to_string(dir(&game.root).join("profile.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    own.or_else(|| game.config_str("profile").filter(|p| !p.is_empty()).map(str::to_string)).filter(|p| profiles(game).contains(p))
+    current_profile_in(game, &game.root)
+}
+
+/// То же с папкой записи `root`.
+pub fn current_profile_in(game: &Game, root: &Path) -> Option<String> {
+    let own = std::fs::read_to_string(dir(root).join("profile.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let last = own.or_else(|| game.config_str("profile").filter(|p| !p.is_empty()).map(str::to_string));
+    let all = profiles_in(game, root);
+    last.filter(|p| all.contains(p)).or_else(|| all.into_iter().next())
 }
 
 /// Сделать профиль выбранным (`SetCurProfile`).

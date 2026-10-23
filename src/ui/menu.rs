@@ -594,7 +594,7 @@ impl Menu {
         }
         // `MainMenuUI::GameDataSetup`: версия — заголовок окна; профиль — `OnCurProfileChanged`.
         if let Some(v) = menu.main.and_then(|m| menu.ui.find(m, "wndVersion")) {
-            menu.ui.wnds[v].caption = "Ex Machina — exm".into();
+            menu.ui.wnds[v].caption = crate::RELEASE.into();
         }
         menu.profile_label();
         // `RequestDifficultyWnd::GameDataSetup`: список уровней.
@@ -781,6 +781,11 @@ impl Menu {
         self.in_game = false;
         self.close_all();
         self.show(game, Top::Main);
+        // `ProfileManager::Init`: профилей нет — сразу окно нового профиля (`IW_WND_NEW_PROFILE_ALONE`), отменить
+        // его нельзя, пока профиль не создан: без профиля игре некуда писать сейвы.
+        if self.profile.is_none() {
+            self.show(game, Top::NewProfile);
+        }
     }
 
     /// Новая игра началась: окна меню закрыты.
@@ -1396,10 +1401,17 @@ impl Menu {
                         let left = crate::settings::profiles_in(game, &self.root_dir);
                         match left.first() {
                             Some(first) => self.set_profile(game, &first.clone()),
-                            None => self.profile = None,
+                            None => {
+                                self.profile = None;
+                                self.profile_label();
+                            }
                         }
                     }
                     self.fill_profiles(game);
+                    // Удалён последний: окно нового профиля поверх окна профилей (`IW_WND_NEW_PROFILE`), без отмены.
+                    if self.profile.is_none() {
+                        self.show(game, Top::NewProfile);
+                    }
                 }
             }
             Ask::TakeKeys { impulse, existing, keys, prev } if r == 1 => {
@@ -2929,6 +2941,43 @@ mod tests {
         m.answered(&game, 1);
         assert!(!crate::settings::profiles_in(&game, &m.root_dir).contains(&"Тест".to_string()));
         assert_ne!(m.profile.as_deref(), Some("Тест"));
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Профилей нет вовсе — ни папки `data/profiles`, ни своей (`ProfileManager::Init`): главное меню сразу
+    /// открывает окно нового профиля, `Esc` и «Отмена» его не закрывают, `Enter` создаёт профиль по умолчанию, и у
+    /// него пустой список сейвов. Удалён последний профиль — окно снова.
+    #[test]
+    fn no_profiles_folder_asks_for_profile() {
+        let (mut game, _) = menu();
+        game.set_config("pathToProfiles", "нет_такой_папки_профилей");
+        let settings = Settings::load(&game);
+        let mut m = Menu::new(&game, settings, Bindings::defaults(&game));
+        m.root_dir = std::env::temp_dir().join(format!("exm_menu_test_{}_empty", std::process::id()));
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+        assert!(crate::settings::profiles_in(&game, &m.root_dir).is_empty());
+        m.profile = crate::settings::current_profile_in(&game, &m.root_dir);
+        assert_eq!(m.profile, None);
+        m.open_main(&game);
+        assert_eq!(m.top(), Some(Top::NewProfile));
+        let cancel = find(&m, Top::NewProfile, "btnCancel");
+        assert!(m.ui.wnds[cancel].style & WS_DISABLE != 0);
+        m.key(&game, KeyCode::Escape, true);
+        assert_eq!(m.top(), Some(Top::NewProfile));
+        m.key(&game, KeyCode::Enter, true);
+        let name = m.profile.clone().expect("профиль создан");
+        assert_eq!(name, m.ui.string("DefaultProfileName"));
+        assert_eq!(m.top(), Some(Top::Main));
+        assert_eq!(crate::settings::current_profile_in(&game, &m.root_dir).as_deref(), Some(name.as_str()));
+        assert!(crate::save::list(&game, &m.root_dir, &name).is_empty());
+        // Удалить единственный профиль — окно нового профиля поверх окна профилей.
+        let w = find(&m, Top::Main, "btnChangeProfile");
+        click(&mut m, &game, w);
+        let w = find(&m, Top::Profiles, "btnDelete");
+        click(&mut m, &game, w);
+        m.answered(&game, 1);
+        assert_eq!(m.profile, None);
+        assert_eq!(m.top(), Some(Top::NewProfile));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 }
