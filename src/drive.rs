@@ -5628,6 +5628,19 @@ impl Drive {
             }
             // Ящик (в том числе с тем, что не влезло в машину) — подвижное тело.
             if kind == Kind::Chest {
+                let mut pos = pos;
+                if shared.borrow_mut().world.place_free.remove(&id) {
+                    let taken: Vec<(Vec3, f32)> = {
+                        let sh = shared.borrow();
+                        collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world).into_iter().map(|o| (o.pos, o.radius)).collect()
+                    };
+                    if let Some(p) = self.valid_position(pos, 1.0, &taken) {
+                        pos = Vec3::new(p.x, level.terrain.height(p.x, p.z).max(pos.y), p.z);
+                        if let Some(e) = shared.borrow_mut().world.get_mut(id) {
+                            e.pos = pos;
+                        }
+                    }
+                }
                 self.add_chest(game, level, id, &proto, pos);
                 continue;
             }

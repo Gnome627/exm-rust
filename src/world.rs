@@ -273,6 +273,9 @@ pub struct World {
     pub commands: Vec<Command>,
     /// Объекты, созданные скриптами (`CreateNewObject`): бою и физике их ещё предстоит поставить.
     pub created: Vec<i32>,
+    /// Ящики «земли» (`FlushInReferenceChests`): бой ставит их на свободное место радиуса 1 м у точки
+    /// (`GetValidPosition`), а не в саму машину.
+    pub place_free: std::collections::HashSet<i32>,
     pub player: Option<i32>,
     pub level_name: String,
     /// Сторона карты, м.
@@ -1650,6 +1653,7 @@ impl World {
         if let Some(e) = self.get_mut(chest) {
             e.pos = pos;
         }
+        self.place_free.insert(chest);
         for o in objs {
             if let Some(h) = self.get(o).and_then(|e| e.holder) {
                 self.repo_take(h, o);
