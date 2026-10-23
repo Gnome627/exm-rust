@@ -8691,10 +8691,23 @@ impl Drive {
         let place = self.physics.car_transform(&self.player.car);
         let dir = dir.unwrap_or(place.z_axis.truncate());
         let yaw = dir.x.atan2(dir.z);
-        // `SetGamePositionOnGround`: на земле (машина сама сядет на подвеску).
-        let pos = Vec3::new(at.x, level.terrain.height(at.x, at.z) + 1.2, at.z);
+        // Свободное место у локации (`GetValidPosition` по шару машины), потом `SetGamePositionOnGround(pos, true)`:
+        // земля лучом с постройками и дорогами, над ней — высота колеса. Раньше машина вставала на рельеф + 1,2 м и
+        // на r1m3 у выезда с r1m2 (опора на метр выше рельефа) сидела корпусом в земле.
+        let radius = game.prototype_f32(&self.player.prototype, "IntersectionRadius").unwrap_or(0.0);
+        let taken: Vec<(Vec3, f32)> = {
+            let sh = script.shared.borrow();
+            collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world)
+                .into_iter()
+                .filter(|o| o.pos.distance(place.w_axis.truncate()) > 0.01)
+                .map(|o| (o.pos, o.radius))
+                .collect()
+        };
+        let spot = self.valid_position(at, radius, &taken).unwrap_or(at);
         let body = self.player.car.body();
-        self.physics.place_car(body, pos, Some(Quat::from_rotation_y(yaw)));
+        self.physics.place_car(body, Vec3::new(spot.x, level.terrain.height(spot.x, spot.z) + 50.0, spot.z), Some(Quat::from_rotation_y(yaw)));
+        self.put_on_ground(level, 0, spot);
+        let pos = self.physics.car_transform(&self.player.car).w_axis.truncate();
         self.orbit_yaw = yaw.to_degrees();
         self.look_from = pos;
         self.aim = pos + dir * 300.0;
