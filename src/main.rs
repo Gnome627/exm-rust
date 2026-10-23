@@ -43,6 +43,7 @@ mod ui;
 mod world;
 mod vehicle;
 mod skins;
+mod traces;
 mod sound;
 mod music;
 mod audio;

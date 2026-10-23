@@ -389,6 +389,8 @@ pub struct Renderer {
     tracer_buffer: wgpu::Buffer,
     /// Отрезки трассеров на этот кадр.
     tracers: Vec<(Vec3, Vec3)>,
+    /// Следы колёс кадра (`set_wheel_traces`).
+    wheel_traces: crate::particles::Frame,
     pub stats: Stats,
     /// Интерфейс поверх кадра.
     pub ui: ui::UiPass,
@@ -1295,6 +1297,7 @@ impl Renderer {
             tracer_pipeline,
             tracer_buffer,
             tracers: Vec::new(),
+            wheel_traces: Default::default(),
             water,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -2164,6 +2167,28 @@ impl Renderer {
     }
 
     /// Трассеры выстрелов на ближайший кадр: отрезки от дула до точки попадания.
+    /// Следы колёс (`WheelTraceMgr::Render`): полосы сечений с текстурой почвы — треугольниками в кадр частиц, со
+    /// смешиванием по альфе и альфа-тестом, глубина проверяется, но не пишется.
+    pub fn set_wheel_traces<'a>(&mut self, strips: impl Iterator<Item = (Option<PathBuf>, &'a [crate::traces::Section])>) {
+        let f = &mut self.wheel_traces;
+        f.vertices.clear();
+        f.draws.clear();
+        for (texture, sections) in strips {
+            let first = f.vertices.len() as u32;
+            let vertex = |p: Vec3, alpha: u8, u: f32, v: f32| crate::particles::Vertex { pos: p.to_array(), color: (alpha as u32) << 24 | 0x7F7F7F, uv: [u, v], shader: 4.0 };
+            for w in sections.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (a1, a2) = (vertex(a.p1, a.alpha, 0.0, a.v), vertex(a.p2, a.alpha, 1.0, a.v));
+                let (b1, b2) = (vertex(b.p1, b.alpha, 0.0, b.v), vertex(b.p2, b.alpha, 1.0, b.v));
+                f.vertices.extend([a1, a2, b1, a2, b2, b1]);
+            }
+            let count = f.vertices.len() as u32 - first;
+            if count > 0 {
+                f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, depth: true, first, count });
+            }
+        }
+    }
+
     pub fn set_tracers(&mut self, segments: impl Iterator<Item = (Vec3, Vec3)>) {
         self.tracers.clear();
         self.tracers.extend(segments.take(MAX_TRACERS));
@@ -2357,7 +2382,21 @@ impl Renderer {
         // Частицы кадра: билборды к камере (её право и верх).
         let (fwd, right) = (camera.forward(), camera.right());
         self.eye = camera.pos;
-        let pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y));
+        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y));
+        // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
+        // частиц.
+        if !self.wheel_traces.vertices.is_empty() {
+            let shift = self.wheel_traces.vertices.len() as u32;
+            for d in &mut pframe.draws {
+                d.first += shift;
+            }
+            let mut draws = self.wheel_traces.draws.clone();
+            draws.append(&mut pframe.draws);
+            pframe.draws = draws;
+            let mut vertices = self.wheel_traces.vertices.clone();
+            vertices.append(&mut pframe.vertices);
+            pframe.vertices = vertices;
+        }
         self.particle_pass.prepare(&self.device, &self.queue, &pframe);
         // Полоса трассера шириной в несколько сантиметров, развёрнутая к камере.
         let mut tracer_vertices: Vec<[f32; 3]> = Vec::with_capacity(self.tracers.len() * 6);

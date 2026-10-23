@@ -1797,6 +1797,9 @@ pub struct Drive {
     placed_nodes: HashMap<i32, u64>,
     node_moves: Vec<(u64, Mat4)>,
     splash_free: Vec<u64>,
+    /// Следы колёс (`WheelTraceMgr`) и номер шага для них (`m_lastFramestamp`: пропущенный шаг обрывает след).
+    traces: crate::traces::WheelTraces,
+    trace_step: u64,
     wheel_hit_timer: HashMap<(physics::RigidBodyHandle, usize), f32>,
     /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
     /// (`BulletLauncher`: `barrelNode->AddChild(tracerNode)`) и едет с машиной: у машины начало — в осях её корпуса,
@@ -2181,6 +2184,8 @@ impl Drive {
             placed_nodes: HashMap::new(),
             node_moves: Vec::new(),
             splash_free: Vec::new(),
+            traces: Default::default(),
+            trace_step: 0,
             wheel_hit_timer: HashMap::new(),
             seed: 0x2545_f491,
             shots: 0,
@@ -3562,8 +3567,14 @@ impl Drive {
     /// (`bIsBraking`: тормоз сильнее самоторможения) — с `_BRAKE`: свист шин; сменилась поверхность — прежний эффект
     /// отпускается. Колесо, ударившее землю быстрее 2 м/с, — `ET_PS_WHEEL_HIT` (не чаще раза в 0,1 с). Не скользит —
     /// эффект отпускается доиграть.
+    ///
+    /// Скользящее колесо оставляет и след (`TraceSkid`): на первом шаге скольжения полоса заводится, дальше каждый шаг —
+    /// сечение в точке касания, поднятой по нормали на десятую радиуса (не выше 0,1).
     fn wheel_splashes(&mut self, game: &Game) {
         let skid = game.config_f32("skidDeltaSpeed", 5.0);
+        let min_dist = game.config_f32("skidMinDist", 2.0);
+        let opaque = game.config_str("skidOpaque").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(127).clamp(0, 255) as u8;
+        self.trace_step += 1;
         for t in self.wheel_hit_timer.values_mut() {
             *t += physics::STEP;
         }
@@ -3579,6 +3590,14 @@ impl Drive {
             for t in touches {
                 let id = (body, t.wheel);
                 if t.slip > skid {
+                    let (index, generation) = body.into_raw_parts();
+                    let owner = ((index as u64) << 32 | generation as u64, t.wheel);
+                    if !self.traces.started(owner) {
+                        self.traces.start(owner, t.soil, self.trace_step);
+                    } else {
+                        let at = t.point + t.normal * (t.radius * 0.1).min(0.1);
+                        self.traces.add(at, t.axle, t.width, owner, t.soil, true, self.trace_step, min_dist, opaque);
+                    }
                     let brake = if braking { "_BRAKE" } else { "" };
                     let (surface, effect) = if t.road {
                         (None, format!("ET_PS_{}ROADSMOKE{brake}", t.effect_type))
@@ -6028,6 +6047,8 @@ impl Drive {
         }
         self.chests.retain(|c| !c.gone);
         let physics = &self.physics;
+        let textures = &physics.trace_textures;
+        renderer.set_wheel_traces(self.traces.strips().map(|(soil, s)| (textures.get(soil as usize).map(|t| game.resolve(t)), s)));
         renderer.set_tracers(self.tracers.iter().map(|&(a, b, _, body)| match body.filter(|&b| physics.has_body(b)) {
             Some(body) => {
                 let m = physics.body_transform(body);

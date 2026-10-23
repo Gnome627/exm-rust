@@ -16,6 +16,8 @@ const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 const FULL_STEER: f32 = 0.785_398_2;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
+/// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
+const SKID_TEXTURE: &str = r"data\fx\protector.tga";
 /// Затухание скорости и вращения всех тел мира, в долях за секунду (`dWorldSetDampingParameters`
 /// оригинала: 0,1 и 0,3).
 const LINEAR_DAMPING: f32 = 0.1;
@@ -77,6 +79,12 @@ pub struct WheelTouch {
     /// Скорость колеса и разница скорости обода с ней (`GetRimSpeed` − `GetSpeed`): скольжение.
     pub velocity: Vec3,
     pub slip: f32,
+    /// Для следа (`TraceSkid`): почва под касанием (номер текстуры следа, `trace_textures`), ось колеса в мире
+    /// (`Wheel::GetDirection`), его радиус и ширина (`GetWidth`).
+    pub soil: u16,
+    pub axle: Vec3,
+    pub radius: f32,
+    pub width: f32,
 }
 
 /// Ход машины для пересборки (`Physics::motion`).
@@ -208,6 +216,11 @@ pub struct Physics {
     /// Брызги грунта клеток почвы: номер в `splash_names`.
     soil_splash: Vec<u16>,
     splash_names: Vec<String>,
+    /// Почва для следов колёс (`SoilProps::m_idx`): у клетки — номер текстуры тайла в палитре карты, у дороги — номер
+    /// после палитры по текстуре следа набора (`_InitWheelTraces`); текстура следа по номеру.
+    soil_tile: Vec<u16>,
+    road_soil: HashMap<ColliderHandle, u16>,
+    pub trace_textures: Vec<String>,
     soil_side: usize,
     soil_cell: f32,
     /// Группировка тела каждой машины и тела боссов: части босса своих не задевают (`CollideBoss03PartAndVehiclePart`).
@@ -338,8 +351,9 @@ pub struct Car {
     top_speed: f32,
     /// Колёса: радиус, масса, осталось ли колесо на месте.
     wheel_props: Vec<(f32, f32, bool)>,
-    /// Тип колеса для брызг (`WheelSpec::effect_type`).
+    /// Тип колеса для брызг (`WheelSpec::effect_type`) и ширина колеса для следа (`WheelSpec::width`).
     wheel_effects: Vec<String>,
+    wheel_widths: Vec<f32>,
     /// Передача, обороты, ручной тормоз, сколько колёс касается земли.
     pub gear: usize,
     pub rpm: f32,
@@ -466,6 +480,9 @@ impl Physics {
             soil: Vec::new(),
             soil_splash: Vec::new(),
             splash_names: Vec::new(),
+            soil_tile: Vec::new(),
+            road_soil: HashMap::new(),
+            trace_textures: Vec::new(),
             soil_side: 0,
             soil_cell: 1.0,
             belongs: HashMap::new(),
@@ -512,6 +529,27 @@ impl Physics {
                     .unwrap_or_else(|| splashes.get("GRASS_GENERAL").cloned().unwrap_or_default())
             })
             .collect();
+        // Текстура следа тайла (`wheeltracetexture`): своя, иначе типа тайла, иначе `skidTexName`.
+        let skid = game.config_str("skidTexName").unwrap_or(SKID_TEXTURE).trim().to_string();
+        let type_traces: HashMap<String, String> = doc
+            .children_named("types")
+            .flat_map(|ts| ts.children_named("type"))
+            .filter_map(|t| Some((t.attr("name")?.to_string(), t.attr("wheeltracetexture")?.trim().to_string())))
+            .collect();
+        self.trace_textures = level
+            .tiles
+            .palette
+            .iter()
+            .map(|path| {
+                let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let name = file.split('.').next().unwrap_or(file);
+                let el = tiles.and_then(|ts| ts.children.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+                el.and_then(|e| e.attr("wheeltracetexture").map(|v| v.trim().to_string()))
+                    .or_else(|| el.and_then(|e| e.attr("type")).and_then(|t| type_traces.get(t).cloned()))
+                    .unwrap_or_else(|| skid.clone())
+            })
+            .collect();
+        self.soil_tile = level.tiles.cells.iter().map(|&c| c as u16).collect();
         let mut names: Vec<String> = splash.clone();
         names.sort();
         names.dedup();
@@ -629,7 +667,16 @@ impl Physics {
 
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
         // тоже отдельная сетка столкновений. Мосты из дорожных кусков держат машину именно так.
+        // Следы на дорогах: номера после палитры тайлов, по одному на каждую текстуру следа наборов (по порядку имён).
+        let skid = game.config_str("skidTexName").unwrap_or(SKID_TEXTURE).trim().to_string();
+        let mut road_traces: Vec<String> = level.roads.iter().map(|b| b.trace.clone().unwrap_or_else(|| skid.clone())).collect();
+        road_traces.sort();
+        road_traces.dedup();
+        let first_road_soil = self.trace_textures.len();
+        self.trace_textures.extend(road_traces.iter().cloned());
         for batch in &level.roads {
+            let trace = batch.trace.clone().unwrap_or_else(|| skid.clone());
+            let road_soil = (first_road_soil + road_traces.iter().position(|t| *t == trace).unwrap_or(0)) as u16;
             if batch.indices.len() < 3 {
                 continue;
             }
@@ -662,6 +709,7 @@ impl Physics {
                 let mesh = ColliderBuilder::trimesh_with_flags(points, triangles, TriMeshFlags::FIX_INTERNAL_EDGES);
                 let handle = self.colliders.insert_with_parent(mesh.friction(1.0), self.world_body, &mut self.bodies);
                 self.roads.insert(handle);
+                self.road_soil.insert(handle, road_soil);
                 count += 1;
             }
         }
@@ -708,10 +756,23 @@ impl Physics {
         if self.soil_side == 0 {
             return "GRASS";
         }
+        self.soil_splash.get(self.soil_index(x, z)).and_then(|&i| self.splash_names.get(i as usize)).map_or("GRASS", String::as_str)
+    }
+
+    /// Клетка карты тайлов под точкой, как `GetSoilProps` касаний колёс: `x / клетка + 0,5` нацело.
+    fn soil_index(&self, x: f32, z: f32) -> usize {
         let side = self.soil_side as i32;
-        let cx = ((x / self.soil_cell) as i32).clamp(0, side - 1) as usize;
-        let cz = ((z / self.soil_cell) as i32).clamp(0, side - 1) as usize;
-        self.soil_splash.get(cz * self.soil_side + cx).and_then(|&i| self.splash_names.get(i as usize)).map_or("GRASS", String::as_str)
+        let cx = ((x / self.soil_cell + 0.5) as i32).clamp(0, side - 1) as usize;
+        let cz = ((z / self.soil_cell + 0.5) as i32).clamp(0, side - 1) as usize;
+        cz * self.soil_side + cx
+    }
+
+    /// Почва следа под точкой рельефа (номер текстуры тайла).
+    fn soil_tile_at(&self, x: f32, z: f32) -> u16 {
+        if self.soil_side == 0 {
+            return 0;
+        }
+        self.soil_tile.get(self.soil_index(x, z)).copied().unwrap_or(0)
     }
 
     /// Путь пули: расстояние до первой преграды и что это. Ломаемые объекты и машины пулю
@@ -898,9 +959,11 @@ impl Physics {
                 let point = m.data.solver_contacts[0].point;
                 let n = m.data.normal;
                 let n = if n.y < 0.0 { -n } else { n };
-                Some((Vec3::new(point.x, point.y, point.z), Vec3::new(n.x, n.y, n.z), road))
+                let soil = if road { self.road_soil.get(&other).copied().unwrap_or(0) } else { self.soil_tile_at(point.x, point.z) };
+                Some((Vec3::new(point.x, point.y, point.z), Vec3::new(n.x, n.y, n.z), road, soil))
             });
-            let Some((point, normal, road)) = found else { continue };
+            let Some((point, normal, road, soil)) = found else { continue };
+            let axle = self.wheel_axles.get(&w.collider).map_or(Vec3::X, |a| Vec3::new(a.x, a.y, a.z));
             let b = &self.bodies[w.body];
             let (v, spin) = (*b.linvel(), *b.angvel());
             let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
@@ -912,6 +975,10 @@ impl Physics {
                 road,
                 velocity: Vec3::new(v.x, v.y, v.z),
                 slip: (spin.norm() * radius - v.norm()).abs(),
+                soil,
+                axle,
+                radius,
+                width: car.wheel_widths.get(i).copied().unwrap_or(radius),
             });
         }
         out
@@ -1558,6 +1625,7 @@ impl Physics {
             top_speed: spec.max_speed / 3.6,
             wheel_props: spec.wheels.iter().map(|w| (w.radius, w.mass, true)).collect(),
             wheel_effects: spec.wheels.iter().map(|w| w.effect_type.clone()).collect(),
+            wheel_widths: spec.wheels.iter().map(|w| w.width).collect(),
             gear: 0,
             rpm: 0.0,
             recent_rpm: std::collections::VecDeque::new(),

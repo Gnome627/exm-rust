@@ -1,4 +1,6 @@
 // Частицы: `ps_light.fx` / `ps_dust.fx` и варианты без тумана. Цвет вершины — D3DCOLOR (байты B, G, R, A).
+// Вид 4 — следы колёс (`WheelTraceMgr::Render`): текстура × цвет вершины × 2 (`TS_MODULATE2X`), прозрачность —
+// произведение, туман (`PushFog`) — к цвету тумана.
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var tex_sampler: sampler;
 
@@ -6,6 +8,8 @@ struct Out {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) uv: vec2<f32>,
+    @location(2) world: vec3<f32>,
+    @location(3) @interpolate(flat) kind: i32,
 };
 
 @vertex
@@ -13,8 +17,13 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
     var o: Out;
     o.pos = g.view_proj * vec4<f32>(pos, 1.0);
     o.uv = uv;
+    o.world = pos;
     var c = bgra.zyxw;
     let kind = i32(shader + 0.5);
+    o.kind = kind;
+    if (kind == 4) {
+        c = vec4<f32>(c.rgb * 2.0, c.a);
+    }
     // Пыль (0, 2): цвет × (рассеянный × освещённость сверху + окружение), прозрачность — своя.
     if (kind == 0 || kind == 2) {
         let lit = g.diffuse.rgb * clamp(dot(vec3<f32>(0.0, 1.0, 0.0), g.sun.xyz), 0.0, 1.0) + g.ambient.rgb;
@@ -38,9 +47,12 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 // `BM_ALPHA` с альфа-тестом `SetAlphaTest(1)`: `ALPHAREF` 1, `GREATEREQUAL` — не рисуется альфа, округлённая до 0 из 255.
 @fragment
 fn fs_alpha(i: Out) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, tex_sampler, i.uv) * i.color;
+    var c = textureSample(tex, tex_sampler, i.uv) * i.color;
     if (c.a < 0.5 / 255.0) {
         discard;
+    }
+    if (i.kind == 4) {
+        c = vec4<f32>(apply_fog(c.rgb, i.world), c.a);
     }
     return c;
 }

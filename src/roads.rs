@@ -27,6 +27,8 @@ pub struct RoadBatch {
     /// Полотно дороги: красится лайтмапом ландшафта и смешивается по альфе. Иначе это обрыв —
     /// обычная освещённая модель.
     pub ground: bool,
+    /// Текстура следов колёс набора (`WheelTrace` в `roads.xml`; нет — `skidTexName`).
+    pub trace: Option<String>,
     pub vertices: Vec<gam::Vertex>,
     pub indices: Vec<u16>,
 }
@@ -37,6 +39,7 @@ struct Set {
     min_x: [f32; 4],
     max_x: [f32; 4],
     size_z: [f32; 4],
+    trace: Option<String>,
 }
 
 struct Node {
@@ -59,7 +62,8 @@ fn load_sets(game: &Game, path: &Path) -> (Vec<Set>, HashMap<String, usize>) {
     let mut names = HashMap::new();
     let Ok(root) = xml::load(path) else { return (sets, names) };
     for set_el in root.children_named("Set") {
-        let mut set = Set { models: Default::default(), min_x: [0.0; 4], max_x: [0.0; 4], size_z: [1.0; 4] };
+        let trace = set_el.attr("WheelTrace").map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let mut set = Set { models: Default::default(), min_x: [0.0; 4], max_x: [0.0; 4], size_z: [1.0; 4], trace };
         for item in set_el.children_named("Item") {
             let kind = item.attr("type").and_then(|t| t.trim().parse::<usize>().ok()).unwrap_or(0);
             let Some(file) = item.attr("model") else { continue };
@@ -207,7 +211,7 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
     }
 
     let mut batches: Vec<RoadBatch> = Vec::new();
-    let mut open: HashMap<(Option<PathBuf>, bool), usize> = HashMap::new();
+    let mut open: HashMap<(Option<PathBuf>, bool, Option<String>), usize> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         if node.links[FWD].is_none() {
             continue;
@@ -221,11 +225,11 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         let ground = material.shader.to_ascii_lowercase().starts_with("road");
         let texture = material.diffuse_texture().map(|f| game.texture_path(&model.dir, f));
 
-        let key = (texture.clone(), ground);
+        let key = (texture.clone(), ground, set.trace.clone());
         let slot = match open.get(&key) {
             Some(&b) if batches[b].vertices.len() + mesh.vertices.len() <= MAX_BATCH_VERTICES => b,
             _ => {
-                batches.push(RoadBatch { texture, ground, vertices: Vec::new(), indices: Vec::new() });
+                batches.push(RoadBatch { texture, ground, trace: set.trace.clone(), vertices: Vec::new(), indices: Vec::new() });
                 open.insert(key, batches.len() - 1);
                 batches.len() - 1
             }
