@@ -1,6 +1,6 @@
 use super::TOIEntry;
 use crate::dynamics::{IslandManager, RigidBodyHandle, RigidBodySet};
-use crate::geometry::{ColliderParent, ColliderSet, CollisionEvent, NarrowPhase};
+use crate::geometry::{Aabb, ColliderHandle, ColliderParent, ColliderSet, CollisionEvent, NarrowPhase};
 use crate::math::Real;
 use crate::parry::utils::SortedPair;
 use crate::pipeline::{EventHandler, QueryPipeline};
@@ -8,6 +8,31 @@ use crate::prelude::{query_pipeline_generators, ActiveEvents, CollisionEventFlag
 use parry::query::{DefaultQueryDispatcher, QueryDispatcher};
 use parry::utils::hashmap::HashMap;
 use std::collections::BinaryHeap;
+
+/// exm: swept AABBs of the colliders of non-fixed bodies only (see `predict_impacts_at_next_positions`).
+struct SweptAabbOfMovingWithNextPosition<'a> {
+    bodies: &'a RigidBodySet,
+    colliders: &'a ColliderSet,
+}
+
+impl<'a> parry::partitioning::QbvhDataGenerator<ColliderHandle> for SweptAabbOfMovingWithNextPosition<'a> {
+    fn size_hint(&self) -> usize {
+        self.bodies.len()
+    }
+
+    fn for_each(&mut self, mut f: impl FnMut(ColliderHandle, Aabb)) {
+        for (_, rb) in self.bodies.iter().filter(|(_, rb)| !rb.is_fixed()) {
+            for h in &rb.colliders.0 {
+                let Some(co) = self.colliders.get(*h).filter(|co| co.is_enabled()) else {
+                    continue;
+                };
+                let Some(co_parent) = co.parent else { continue };
+                let next_position = rb.pos.next_position * co_parent.pos_wrt_parent;
+                f(*h, co.shape.compute_swept_aabb(&co.pos, &next_position))
+            }
+        }
+    }
+}
 
 pub enum PredictedImpacts {
     Impacts(HashMap<RigidBodyHandle, Real>),
@@ -225,6 +250,11 @@ impl CCDSolver {
     }
 
     /// Outputs the set of bodies as well as their first time-of-impact event.
+    ///
+    /// exm: `fixed` is the up-to-date query pipeline of the world (the one given to `PhysicsPipeline::step`). When it
+    /// is given, the swept-AABB tree is rebuilt over the colliders of non-fixed bodies only, and colliders of fixed
+    /// bodies are taken from `fixed` (their swept AABB is their current one): rebuilding the tree over every collider
+    /// of a big map (20 000 static colliders) cost ~4.7 ms per step while any CCD body was active.
     pub fn predict_impacts_at_next_positions(
         &mut self,
         dt: Real,
@@ -233,6 +263,7 @@ impl CCDSolver {
         colliders: &ColliderSet,
         narrow_phase: &NarrowPhase,
         events: &dyn EventHandler,
+        fixed: Option<&QueryPipeline>,
     ) -> PredictedImpacts {
         let mut frozen = HashMap::<_, Real>::default();
         let mut all_toi = BinaryHeap::new();
@@ -240,9 +271,31 @@ impl CCDSolver {
         let mut min_overstep = dt;
 
         // Update the query pipeline.
-        self.query_pipeline.update_with_generator(
-            query_pipeline_generators::SweptAabbWithNextPosition { bodies, colliders },
-        );
+        if fixed.is_some() {
+            self.query_pipeline
+                .update_with_generator(SweptAabbOfMovingWithNextPosition { bodies, colliders });
+        } else {
+            self.query_pipeline.update_with_generator(
+                query_pipeline_generators::SweptAabbWithNextPosition { bodies, colliders },
+            );
+        }
+        let moving = &self.query_pipeline;
+        let candidates = |aabb: &Aabb, f: &mut dyn FnMut(&ColliderHandle) -> bool| {
+            let mut go = true;
+            moving.colliders_with_aabb_intersecting_aabb(aabb, |ch| {
+                go = f(ch);
+                go
+            });
+            if let (true, Some(fixed)) = (go, fixed) {
+                fixed.colliders_with_aabb_intersecting_aabb(aabb, |ch| {
+                    let is_fixed = colliders.get(*ch).map_or(false, |co| {
+                        co.parent
+                            .map_or(true, |p| bodies.get(p.handle).map_or(true, |rb| rb.is_fixed()))
+                    });
+                    !is_fixed || f(ch)
+                });
+            }
+        };
 
         /*
          *
@@ -273,8 +326,7 @@ impl CCDSolver {
                         .shape
                         .compute_swept_aabb(&co1.pos, &predicted_collider_pos1);
 
-                    self.query_pipeline
-                        .colliders_with_aabb_intersecting_aabb(&aabb1, |ch2| {
+                    candidates(&aabb1, &mut |ch2| {
                             if *ch1 == *ch2 {
                                 // Ignore self-intersection.
                                 return true;
@@ -408,8 +460,7 @@ impl CCDSolver {
                 let co_next_pos1 = rb1.pos.next_position * co1_parent.pos_wrt_parent;
                 let aabb = co1.shape.compute_swept_aabb(&co1.pos, &co_next_pos1);
 
-                self.query_pipeline
-                    .colliders_with_aabb_intersecting_aabb(&aabb, |ch2| {
+                candidates(&aabb, &mut |ch2| {
                         let co2 = &colliders[*ch2];
 
                         let bh1 = co1.parent.map(|p| p.handle);
