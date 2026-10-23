@@ -571,10 +571,10 @@ impl Physics {
         self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).copied().unwrap_or((1.0, 0.3))
     }
 
-    /// Твёрдая обстановка карты: постройки, камни, мосты. Берётся сетка столкновений модели,
-    /// а если её нет — примитивы. Возвращает число поставленных тел.
-    /// Твёрдая модель: её сетка столкновений, а если её нет — примитивы. `index` — расстановка
-    /// уровня, за которую коллайдер отвечает (по ней пуля узнаёт, во что попала).
+    /// Твёрдая модель (постройки, камни, мосты): её сетка столкновений и все её примитивы вместе
+    /// (`Landscape::LinkNodeCollisionGeomsToCell`) — у части моделей (ратуша `townhall`) сетка закрывает
+    /// не всё, остальное — коробками. `index` — расстановка уровня, за которую коллайдер отвечает (по ней
+    /// пуля узнаёт, во что попала). Возвращает число поставленных коллайдеров.
     fn add_model_solid(&mut self, model: &gam::Model, pos: Vec3, rot: Quat, scale: Vec3, index: Option<usize>) -> usize {
         let place = iso(pos, rot);
         let mut count = 0;
@@ -589,7 +589,7 @@ impl Physics {
             let points = mesh.points.iter().map(|v| Point3::new(v[0] * scale.x, v[1] * scale.y, v[2] * scale.z)).collect();
             let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
             insert(self, ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
-            return 1;
+            count += 1;
         }
         for (shape, local) in geom_shapes(model, scale) {
             insert(self, ColliderBuilder::new(shape).position(place * local).friction(0.8));
@@ -1105,8 +1105,8 @@ impl Physics {
             let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
             shapes.push(ColliderBuilder::trimesh(points, triangles));
         }
-        let geoms = if shapes.is_empty() { &model.geoms[..] } else { &[] };
-        for geom in geoms {
+        // Сетка и примитивы вместе (`GetCollisionInfoByServerHandle`).
+        for geom in &model.geoms {
             let [x, y, z, w] = geom.rotation;
             let r = Quat::from_xyzw(x, y, z, w);
             let r = if r.length_squared() > 1e-6 { r.normalize() } else { Quat::IDENTITY };
@@ -1456,7 +1456,7 @@ impl Physics {
     /// Составной объект без физики (`ComplexPhysicObj::DisablePhysics`: босс) — тело, которое ставит на место его
     /// логика; пули, взрывы и машины его задевают, а сам он не падает и ни во что не упирается.
     ///
-    /// Части с геометрией столкновений модели (сетка или коробки и шары — `m_collisionInfos` частей) встают телу ею, а не
+    /// Части с геометрией столкновений модели (сетка и коробки и шары — `m_collisionInfos` частей) встают телу ею, а не
     /// габаритной коробкой: у составного объекта мелкие части висят внутри коробки крупной, и пуля иначе их не нашла бы.
     pub fn make_flyer(&mut self, car: &mut Car, parts: &[(usize, &gam::Model, Mat4)]) -> usize {
         self.bodies[car.body].set_body_type(RigidBodyType::KinematicPositionBased, true);
@@ -1469,19 +1469,18 @@ impl Physics {
                 let points = mesh.points.iter().map(|v| Point3::new(v[0], v[1], v[2])).collect();
                 let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
                 shapes.push(ColliderBuilder::trimesh(points, triangles).position(place));
-            } else {
-                for geom in &model.geoms {
-                    let [x, y, z, w] = geom.rotation;
-                    let gr = Quat::from_xyzw(x, y, z, w);
-                    let gr = if gr.length_squared() > 1e-6 { gr.normalize() } else { Quat::IDENTITY };
-                    let s = Vec3::from(geom.sizes);
-                    let shape = match geom.kind {
-                        gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
-                        gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
-                        _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
-                    };
-                    shapes.push(shape.position(place * iso(Vec3::from(geom.translation), gr)));
-                }
+            }
+            for geom in &model.geoms {
+                let [x, y, z, w] = geom.rotation;
+                let gr = Quat::from_xyzw(x, y, z, w);
+                let gr = if gr.length_squared() > 1e-6 { gr.normalize() } else { Quat::IDENTITY };
+                let s = Vec3::from(geom.sizes);
+                let shape = match geom.kind {
+                    gam::GEOM_SPHERE => ColliderBuilder::ball(s.x),
+                    gam::GEOM_CYLINDER => ColliderBuilder::cylinder(s.y * 0.5, s.x),
+                    _ => ColliderBuilder::cuboid(s.x * 0.5, s.y * 0.5, s.z * 0.5),
+                };
+                shapes.push(shape.position(place * iso(Vec3::from(geom.translation), gr)));
             }
             if shapes.is_empty() {
                 continue;
@@ -2298,5 +2297,41 @@ format!("коллайдеров {}, тел {}, пар {} (с телами на �
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ратуша (`townhall`): сетка столкновений закрывает только часть дома, остальное — коробки модели; ставятся и то,
+    /// и другое (`LinkNodeCollisionGeomsToCell`), иначе в пристройку можно въехать.
+    #[test]
+    fn townhall_collides_by_mesh_and_boxes() {
+        let root = Game::locate(None).expect("папка игры");
+        let model = gam::Model::load(&root.join("data/models/buildings/region1/townhall.gam")).expect("модель ратуши");
+        let mesh = model.collision.as_ref().expect("сетка столкновений");
+        let boxes = geom_shapes(&model, Vec3::ONE);
+        println!("ратуша: сетка {} треугольников, примитивов {}", mesh.triangles.len(), boxes.len());
+        assert!(!boxes.is_empty());
+    }
+
+    /// Ратуша Южного на `r1m1` (1956, 804): луч сверху на башню (её закрывает только коробка, сетки там нет) упирается в
+    /// крышу, а не в землю.
+    #[test]
+    fn townhall_tower_is_solid() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        physics.query.update(&physics.colliders);
+        let p = level.placements.iter().filter(|p| p.model.eq_ignore_ascii_case("townhall")).min_by(|a, b| a.pos.distance(Vec3::new(1956.0, a.pos.y, 804.0)).total_cmp(&b.pos.distance(Vec3::new(1956.0, b.pos.y, 804.0)))).expect("ратуша");
+        let tower = p.pos + p.rot * (Vec3::new(0.122, 8.235, 3.407) * p.scale);
+        const TOP: f32 = 3000.0;
+        let hit = physics.static_ray(Vec3::new(tower.x, TOP, tower.z), -Vec3::Y, TOP + 100.0).map(|d| TOP - d).expect("попадание");
+        let ground = level.terrain.height(tower.x, tower.z);
+        println!("ратуша в {}, башня: луч упёрся на {hit:.1}, земля {ground:.1}", p.pos);
+        assert!(hit > ground + 8.0, "башня проходима: {hit} над землёй {ground}");
     }
 }
