@@ -124,6 +124,9 @@ pub enum Command {
     ResetZone(i32),
     /// Приказ боссу из скрипта (`Boss03::NoticePlayer`, `StartPlacingDrone`, `StartMoving`).
     Boss(i32, BossOrder),
+    /// `MotherPanel:LeaveTown` из скрипта: выезд из города (`Town::SendVehicleOff`) в порядке команд — у оригинала он
+    /// идёт сразу, и следующие строки триггера перекрывают путь выезда своим (Пешт ставит машину на другой берег).
+    LeaveTown(bool),
     /// Модификатор свойства (`Obj::AddModifier` → `ApplyModifier` в `Update`): машине — `hp`, `maxhp`, `fuel`,
     /// `maxfuel`.
     Modify(i32, String, Modifier),
@@ -201,6 +204,7 @@ impl Command {
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
+            Command::LeaveTown(_) => -1,
         }
     }
 }

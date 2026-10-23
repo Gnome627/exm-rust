@@ -145,6 +145,8 @@ pub struct Shared {
     /// Города с условным выездом (`TownDlg::m_conditionalClosingInfoList`): имя города и карта, как их дал скрипт.
     /// Переезд их не стирает (`GameDataClear(true)`), сейв пишет узлом `<TownDlg>`.
     pub conditional_closing: Vec<(String, String)>,
+    /// `Location::m_timeOut`: сколько ещё до следующего `GE_OBJECT_IN_LOCATION` локации (по номеру объекта), с.
+    pub location_timeouts: HashMap<i32, f32>,
     /// Постэффект, заданный консолью (`g_postEffect`).
     pub post_effect: Option<String>,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
@@ -1771,7 +1773,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             Ok(())
         }),
         (Handle::Global(g), "LeaveTown") if g == "MotherPanel" => f!(move |lua, (_, quick): (Value, Value)| {
-            shared(lua).borrow_mut().talk.leave_town = Some(truthy(&quick));
+            // Панель закрывает интерфейс, а машину выводит бой — командой, по порядку со следующими командами скрипта.
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            sh.talk.leave_town = Some(truthy(&quick));
+            sh.world.commands.push(Command::LeaveTown(truthy(&quick)));
             Ok(())
         }),
         // `g_Console:executeCommand("\\имя значение")`: переменные консоли, которые трогают скрипты, — пружина
@@ -2480,6 +2486,7 @@ impl Script {
             movers: HashMap::new(),
             terrain: None,
             conditional_closing: Default::default(),
+            location_timeouts: Default::default(),
             post_effect: None,
             time_scale: 1.0,
             video: None,
@@ -3436,11 +3443,30 @@ impl Script {
             // Локации с людьми (`Location::m_npcs` — дети-люди): въезд машины игрока зовёт их к разговору.
             let npc_locations: HashSet<i32> = sh.world.npcs.keys().filter_map(|&n| sh.world.get(n).filter(|e| e.alive).and_then(|e| e.parent)).filter(|&l| sh.world.get(l).is_some_and(|e| e.alive && e.kind == Kind::Location)).collect();
             locations.extend(npc_locations.iter().copied());
+            // `Location::Update` работает только при идущем времени (`elapsedTime >= 0.001`): под панелью города (пауза)
+            // локации молчат. Иначе машина, стоящая в городе без пути въезда у ворот (Пешт), каждый шаг будила
+            // `GE_OBJECT_IN_LOCATION`, и `tr_PeshtTrue` перетирал выбор «переехать через мост».
+            if dt < 0.001 {
+                locations.clear();
+            }
             let player_vehicle = sh.world.player_vehicle();
             let mut talk_location = None;
             let mut pass_to: Option<String> = None;
+            let mut locations: Vec<i32> = locations.into_iter().collect();
+            locations.sort_unstable();
             for &loc in &locations {
                 let (center, radius, belong, name) = sh.world.get(loc).map(|e| (e.pos, e.radius, e.belong, e.name.clone())).unwrap_or_default();
+                // `TimeOutFinished`/`SetTimeOut(m_lookingTimeOut)`: «объект в локации» — раз в `LookingTimeOut` (1 с по
+                // умолчанию), для всех, кто внутри, а не каждый шаг.
+                let looking = sh.world.src.get(&loc).and_then(|n| n.attr_f32("LookingTimeOut")).unwrap_or(1.0);
+                let timeout = sh.location_timeouts.entry(loc).or_insert(0.0);
+                let report_inside = if *timeout > 0.0 {
+                    *timeout -= dt;
+                    false
+                } else {
+                    *timeout = looking;
+                    true
+                };
                 // `Location::_MustCheckObject`: локация с группировкой замечает только машины, чья
                 // группировка ей «своя»; у локаций войск (`_enter`, `_defend`, `_attack`, `_deploy`,
                 // `_caravan` в имени — `_InternalPostLoad`) годится любое отношение. Иначе выезд с
@@ -3468,7 +3494,7 @@ impl Script {
                         list.push(("GE_OBJECT_LEAVES_LOCATION", who));
                         inside.remove(&(loc, who));
                     }
-                    if now_in {
+                    if now_in && report_inside {
                         list.push(("GE_OBJECT_IN_LOCATION", who));
                     }
                 }

@@ -4783,6 +4783,9 @@ impl Drive {
         self.deferred = wait;
         for command in now {
             match command {
+                // Выезд сразу (`Hide(true)` → `SendVehicleOff`); панель закроется своим кадром, и её просьба выехать
+                // уже ничего не сделает — игрок не в городе.
+                Command::LeaveTown(quick) => self.leave_town(game, level, quick),
                 Command::SetPositionOnGround(id, p) if self.entities.iter().any(|e| *e == Some(id)) => {
                     let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
                     self.put_on_ground(level, n, p);
