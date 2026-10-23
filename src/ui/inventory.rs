@@ -1441,6 +1441,11 @@ impl Inventory {
         }
     }
 
+    /// Окно панели (`MotherPanel`).
+    pub fn panel_wnd(&self) -> usize {
+        self.panel
+    }
+
     /// Разговор идёт (окно `TalkWithNpcDlg` на экране).
     pub fn talking(&self) -> bool {
         self.talking

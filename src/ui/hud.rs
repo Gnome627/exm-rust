@@ -1176,6 +1176,12 @@ pub struct Hud {
     script_answer: Option<i32>,
     /// Затемнение перед другой картой (`FadePanelBeforeNextMap`): доля хода, `None` — переезда нет.
     passage_fade: Option<f32>,
+    /// Затемнение катсцены лежит под панелью снаряжения: панель показана позже, чем оно поднялось наверх
+    /// (`ShowWindow` ставит окно поверх, а затемнение уходит наверх только в начале — `MoveChildToFirstPosition`).
+    /// Так разговор с Беном после катсцены на r1m2 виден над чёрным, пока под паузой стоит проявление.
+    fade_under_panel: bool,
+    /// Панель была открыта в прошлом кадре интерфейса.
+    panel_was_open: bool,
     /// Открытое окно сообщения — вопрос панели.
     asking: bool,
     /// Таймер охоты (`CounterWnd`): окно и табло минут и секунд.
@@ -1243,7 +1249,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, asking: false, counter: None, boss: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
+        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, fade_under_panel: false, panel_was_open: false, asking: false, counter: None, boss: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1303,6 +1309,7 @@ impl Hud {
         if let Some(s) = drive.script.as_ref() {
             s.pump_journal();
         }
+        let open_before = self.panel_was_open;
         if let Some(inv) = self.inventory.as_mut() {
             if let Some(yes) = inv.answered.take() {
                 inv.answer(&mut self.ui, drive, game, yes);
@@ -1316,8 +1323,16 @@ impl Hud {
         // и закрывает модальные окна (`CloseAllModalWithCancelRet`).
         let cine = drive.cinema_view();
         if let Some(c) = self.cinema.as_mut() {
+            let fade_before = c.fade.is_some();
             c.update(&mut self.ui, game, &cine);
+            if c.fade.is_none() || !fade_before {
+                self.fade_under_panel = false;
+            }
         }
+        if !open_before && self.inventory_open() && self.cinema.as_ref().is_some_and(|c| c.fade.is_some()) {
+            self.fade_under_panel = true;
+        }
+        self.panel_was_open = self.inventory_open();
         self.close_modals(drive);
         // В городе и в катсцене главного окна нет (`ShowWindow(155, false)`); спрятанный игроком интерфейс уезжает и
         // приезжает анимацией (`toggle_interface`).
@@ -1469,7 +1484,8 @@ impl Hud {
     /// Спрайты кадра.
     pub fn sprites(&self) -> Vec<Sprite> {
         let speed = self.speedometer.as_ref().map(|s| (s.wnd, s.pointer.clone(), s.at, s.angle));
-        let mut out = self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
+        let panel = self.inventory.as_ref().filter(|i| i.open && self.fade_under_panel).map(|i| i.panel_wnd());
+        let (mut out, panel_at) = self.ui.paint_marked(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
             // Края индикатора урона (`IgrokaMochatWnd::OnPaint`): белые с альфой вспышки.
             if let Some(b) = self.borders.as_ref().filter(|b| b.wnd == id) {
                 for i in 0..4 {
@@ -1505,9 +1521,14 @@ impl Hud {
             if let Some(inv) = self.inventory.as_ref() {
                 inv.paint_over(&self.ui, id, original, clipped, out);
             }
-        });
-        // Затемнение катсцены — над всеми окнами (`MoveChildToFirstPosition`).
-        out.extend(self.cinema.as_ref().and_then(|c| c.fade_sprite(&self.ui)));
+        }, panel);
+        // Затемнение катсцены — над всеми окнами (`MoveChildToFirstPosition`), кроме панели, показанной после него.
+        if let Some(fade) = self.cinema.as_ref().and_then(|c| c.fade_sprite(&self.ui)) {
+            match panel_at {
+                Some(i) => out.insert(i, fade),
+                None => out.push(fade),
+            }
+        }
         // Затемнение перед другой картой (`FadePanelBeforeNextMap::CalcCurColor`): чёрный, прозрачность
         // растёт от 1 до 255 за `fadingTimeBeforeNextMap`, поверх всего.
         if let Some(f) = self.passage_fade {

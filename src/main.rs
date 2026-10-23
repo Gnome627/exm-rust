@@ -616,7 +616,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     }
                     hud.animate(physics::STEP);
                     // Открытый наладонник живёт каждый шаг, как в окне каждый кадр (журнал, подсказки кнопок).
-                    if hud.inventory_open() {
+                    // Просьба разговора от мира (`TalkWithNpcDlg:Show`, локация с людьми) открывает панель и в пути.
+                    let talk_asked = drive.script.as_ref().is_some_and(|s| {
+                        let sh = s.shared.borrow();
+                        sh.talk.show.is_some() || sh.talk.location.is_some()
+                    });
+                    if hud.inventory_open() || talk_asked {
                         hud.update(&drive, game, &level);
                     }
                     // Подсказки окон идут за последней точкой мыши прогона.

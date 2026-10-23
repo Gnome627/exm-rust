@@ -1250,13 +1250,25 @@ impl Ui {
     /// Спрайты всех окон: `extra` дорисовывает окно своего класса поверх фона (`OnPaint`),
     /// `over` — поверх его детей (`OnPaintOverChildren`).
     pub fn paint(&self, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), over: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>)) -> Vec<Sprite> {
-        let mut out = Vec::new();
-        let full = Rect::new(0.0, 0.0, self.width, self.height);
-        self.dispatch(self.root, &full, extra, over, &mut out);
-        out
+        self.paint_marked(extra, over, None).0
     }
 
-    fn dispatch(&self, id: usize, clip: &Rect, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), over: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), out: &mut Vec<Sprite>) {
+    /// `paint` и место в списке, с которого начинается окно `mark` (если оно рисуется): туда встаёт то, что
+    /// должно лечь под это окно и его детей.
+    pub fn paint_marked(&self, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), over: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), mark: Option<usize>) -> (Vec<Sprite>, Option<usize>) {
+        let mut out = Vec::new();
+        let full = Rect::new(0.0, 0.0, self.width, self.height);
+        let mut at = mark.map(|m| (m, None));
+        self.dispatch(self.root, &full, extra, over, &mut out, &mut at);
+        (out, at.and_then(|(_, i)| i))
+    }
+
+    fn dispatch(&self, id: usize, clip: &Rect, extra: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), over: &dyn Fn(usize, &Rect, &Rect, &mut Vec<Sprite>), out: &mut Vec<Sprite>, mark: &mut Option<(usize, Option<usize>)>) {
+        if let Some((m, at @ None)) = mark.as_mut() {
+            if *m == id {
+                *at = Some(out.len());
+            }
+        }
         let w = &self.wnds[id];
         let drawable = !w.bounds.is_empty() && w.style & WS_NODRAW == 0 && w.visible();
         let mut child_clip = *clip;
@@ -1272,7 +1284,7 @@ impl Ui {
             child_clip = clipped;
         }
         for &c in w.children.iter().rev() {
-            self.dispatch(c, &child_clip, extra, over, out);
+            self.dispatch(c, &child_clip, extra, over, out, mark);
         }
         if let Some((original, clipped)) = painted {
             over(id, &original, &clipped, out);
