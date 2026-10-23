@@ -241,6 +241,13 @@ impl ShopView {
             if let Some(w) = row.amount {
                 ui.wnds[w].caption = if amount > 0 { amount.to_string() } else { "-".into() };
             }
+            // Подсказка строки (`UpdateTooltip`): отказы города — «не покупает», затем через пробел «не продаёт».
+            let mut tip = if buy == crate::shop::NOT_BUYED { ui.string("NotBuyedByTown") } else { String::new() };
+            if sell == crate::shop::NOT_SELLED {
+                let sep = if tip.is_empty() { "" } else { " " };
+                tip = format!("{tip}{sep}{}", ui.string("NotSelledByTown"));
+            }
+            ui.wnds[row.wnd].tip = tip;
             row.active = sell >= 0 && amount > 0;
         }
     }
