@@ -1841,6 +1841,11 @@ impl Inventory {
             return false;
         }
         if down {
+            // Вкладки магазина нарисованы на `TabWnd`, а у оригинала каждая — кнопка: нажатие щёлкает
+            // (`ButtonWnd::OnMouseButton0`), выбор — при отпускании.
+            if self.in_shop() && self.shop.as_ref().is_some_and(|s| s.tab_at(ui, x, y).is_some()) {
+                ui.play_control("CONTROL_SOUND_BUTTON_CLICK_DEFAULT", None);
+            }
             if self.bar.as_mut().is_some_and(|b| ui.wnds[b.wnd].parent.is_some() && b.press(ui, x, y)) {
                 return false;
             }
