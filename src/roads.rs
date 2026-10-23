@@ -2,8 +2,8 @@
 //!
 //! Дорога — цепочка узлов; на каждый узел кладётся модель-кусок, изогнутая по сплайну
 //! Катмулла-Рома через соседние узлы и посаженная на рельеф. Тип куска задаёт число связей
-//! узла: конец, прямой, T- или X-перекрёсток. Алгоритм — как в `RoadManager` оригинала, кроме
-//! сшивки швов между кусками: соседи считают шов по одним и тем же точкам, и он сходится сам.
+//! узла: конец, прямой, T- или X-перекрёсток. Алгоритм — как в `RoadManager` оригинала, со сшивкой
+//! швов: граничные вершины куска встают на вершины уже посчитанного соседа (`CalcNodeData`).
 
 use crate::formats::{gam, xml};
 use crate::game::Game;
@@ -39,6 +39,12 @@ struct Set {
     min_x: [f32; 4],
     max_x: [f32; 4],
     size_z: [f32; 4],
+    min_z: [f32; 4],
+    max_z: [f32; 4],
+    /// Граничные вершины каждой модели типа (`m_boundVerts`): [0] дальний торец (наибольший z), [1] ближний,
+    /// [2] левая сторона (наименьший x), [3] правая; торцы — по x, стороны — по z. Повторы точек — в `fakes`.
+    bounds: [Vec<[Vec<usize>; 4]>; 4],
+    fakes: [Vec<[Vec<usize>; 4]>; 4],
     trace: Option<String>,
 }
 
@@ -63,7 +69,7 @@ fn load_sets(game: &Game, path: &Path) -> (Vec<Set>, HashMap<String, usize>) {
     let Ok(root) = xml::load(path) else { return (sets, names) };
     for set_el in root.children_named("Set") {
         let trace = set_el.attr("WheelTrace").map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-        let mut set = Set { models: Default::default(), min_x: [0.0; 4], max_x: [0.0; 4], size_z: [1.0; 4], trace };
+        let mut set = Set { models: Default::default(), min_x: [0.0; 4], max_x: [0.0; 4], size_z: [1.0; 4], min_z: [0.0; 4], max_z: [0.0; 4], bounds: Default::default(), fakes: Default::default(), trace };
         for item in set_el.children_named("Item") {
             let kind = item.attr("type").and_then(|t| t.trim().parse::<usize>().ok()).unwrap_or(0);
             let Some(file) = item.attr("model") else { continue };
@@ -84,9 +90,17 @@ fn load_sets(game: &Game, path: &Path) -> (Vec<Set>, HashMap<String, usize>) {
                     set.min_x[kind] = min_x;
                     set.max_x[kind] = max_x;
                     set.size_z[kind] = (max_z - min_z).max(0.001);
+                    (set.min_z[kind], set.max_z[kind]) = (min_z, max_z);
                 }
             }
             set.models[kind].push(model);
+        }
+        for kind in 0..4 {
+            for model in &set.models[kind] {
+                let (bounds, fakes) = border_vertices(model, set.min_x[kind], set.max_x[kind], set.min_z[kind], set.max_z[kind]);
+                set.bounds[kind].push(bounds);
+                set.fakes[kind].push(fakes);
+            }
         }
         if let Some(name) = set_el.attr("name") {
             names.entry(name.to_ascii_lowercase()).or_insert(sets.len());
@@ -94,6 +108,114 @@ fn load_sets(game: &Game, path: &Path) -> (Vec<Set>, HashMap<String, usize>) {
         sets.push(set);
     }
     (sets, names)
+}
+
+/// Граничные вершины куска по сторонам (`RoadSet::ReadFromXmlNode`): вершина у торца или стороны встаёт в список по
+/// порядку оси, если рядом (у дальнего торца — 0,01, у прочих — 0,1) нет такой же — иначе она в списке повторов.
+/// Габариты — первой модели типа.
+fn border_vertices(model: &gam::Model, min_x: f32, max_x: f32, min_z: f32, max_z: f32) -> ([Vec<usize>; 4], [Vec<usize>; 4]) {
+    let mut bounds: [Vec<usize>; 4] = Default::default();
+    let mut fakes: [Vec<usize>; 4] = Default::default();
+    let Some(mesh) = model.meshes.first() else { return (bounds, fakes) };
+    let at = |i: usize| Vec3::from(mesh.vertices[i].pos);
+    let mut add = |side: usize, axis: usize, tolerance: f32, idx: usize| {
+        let v = at(idx);
+        let list = &mut bounds[side];
+        let mut fresh = true;
+        let mut pos = list.len();
+        for (k, &other) in list.iter().enumerate() {
+            let o = at(other);
+            if o.distance(v) < tolerance {
+                fresh = false;
+            }
+            if o[axis] > v[axis] {
+                pos = k;
+                break;
+            }
+        }
+        if fresh {
+            list.insert(pos, idx);
+        } else {
+            fakes[side].push(idx);
+        }
+    };
+    for idx in 0..mesh.vertices.len() {
+        let v = at(idx);
+        if (v.z - min_z).abs() < 0.1 {
+            add(1, 0, 0.1, idx);
+        } else if (v.z - max_z).abs() < 0.1 {
+            add(0, 0, 0.01, idx);
+        } else if (v.x - min_x).abs() < 0.1 {
+            add(2, 2, 0.1, idx);
+        } else if (v.x - max_x).abs() < 0.1 {
+            add(3, 2, 0.1, idx);
+        }
+    }
+    (bounds, fakes)
+}
+
+/// Связь шва (`RoadManager::LinkToBorder`): узел за связью `link` и та его связь, что ведёт обратно сюда (через «друга»
+/// — к его продолжению). `None` в `expected` — как `nullptr` оригинала: ищется пустая связь соседа.
+fn link_to_border(nodes: &[Node], placed: &[Option<Vec<Vec3>>], sets: &[Set], rn: usize, idx: usize, link: usize) -> Option<Vec3> {
+    let n = &nodes[rn];
+    let (neighbour, expected) = match link {
+        0 => {
+            let next = n.links[0]?;
+            match nodes[next].friend.filter(|&f| nodes[f].links[BACK].is_some()) {
+                Some(f) => (nodes[f].links[BACK]?, Some(f)),
+                None => (next, Some(rn)),
+            }
+        }
+        1 => match n.links[1] {
+            Some(back) => (back, Some(rn)),
+            None => {
+                let f = n.friend?;
+                nodes[f].links[FWD]?;
+                (f, None)
+            }
+        },
+        2 | 3 => (n.links[link]?, Some(rn)),
+        _ => return None,
+    };
+    let back = (0..4).find(|&i| nodes[neighbour].links[i] == expected)?;
+    adjacent_point(nodes, placed, sets, neighbour, idx, back)
+}
+
+/// Вершина шва у соседа (`RoadManager::GetAdjPoint`): его граничная вершина номер `idx` со стороны `link`, если сосед
+/// уже посчитан; стороны, которые соседи проходят навстречу, читаются с конца.
+fn adjacent_point(nodes: &[Node], placed: &[Option<Vec<Vec3>>], sets: &[Set], rn: usize, idx: usize, link: usize) -> Option<Vec3> {
+    let verts = placed[rn].as_ref()?;
+    let n = &nodes[rn];
+    let link = match (n.inverted, link) {
+        (true, 0) => 1,
+        (true, 1) => 0,
+        _ => link,
+    };
+    let set = &sets[n.set];
+    let models = &set.bounds[n.kind];
+    let bound = &models.get(n.model.min(models.len().saturating_sub(1)))?[link];
+    if idx >= bound.len() {
+        return None;
+    }
+    let back = |other: Option<usize>| other.and_then(|o| (0..4).find(|&i| nodes[o].links[i] == Some(rn))).unwrap_or(4);
+    let reversed = match (n.kind, link) {
+        (2, 2) => back(n.links[2]) == 0,
+        (2, 3) => back(n.links[3]) == 1,
+        (1, 2) => match back(n.links[2]) {
+            1 => n.inverted,
+            0 => !n.inverted,
+            _ => false,
+        },
+        (1, 3) => match back(n.links[3]) {
+            0 => n.inverted,
+            1 => !n.inverted,
+            _ => false,
+        },
+        (0, 0) => n.links[0].is_some_and(|t| nodes[t].friend.is_some()),
+        (0, 1) => n.friend.is_some(),
+        _ => false,
+    };
+    verts.get(bound[if reversed { bound.len() - 1 - idx } else { idx }]).copied()
 }
 
 fn collect_nodes<'a>(el: &'a xml::Element, out: &mut Vec<&'a xml::Element>) {
@@ -210,12 +332,57 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         node.max_x = set.max_x[node.kind];
     }
 
+    // Вершины кусков в мире (`CalcNodeData`): на сплайн и на рельеф, а вершины шва — на вершину уже посчитанного соседа
+    // (`LinkToBorder`), иначе ответвления перекрёстков обрываются щелью. Порядок оригинала (`RebuildStructures`):
+    // перекрёстки, потом концы, потом прямые — прямые подтягиваются к перекрёсткам. Повторы граничных точек
+    // (`m_fakeBoundVerts`) встают на свою настоящую вершину.
+    let mut placed: Vec<Option<Vec<Vec3>>> = vec![None; nodes.len()];
+    let order = [&[1usize, 2][..], &[3], &[0]];
+    for kinds in order {
+        for i in 0..nodes.len() {
+            let node = &nodes[i];
+            if node.links[FWD].is_none() || !kinds.contains(&node.kind) {
+                continue;
+            }
+            let set = &sets[node.set];
+            let models = &set.models[node.kind];
+            let m = node.model.min(models.len().saturating_sub(1));
+            let Some(mesh) = models.get(m).and_then(|model| model.meshes.first()) else { continue };
+            let size_z = set.size_z[node.kind];
+            let bounds = &set.bounds[node.kind][m];
+            let mut world = Vec::with_capacity(mesh.vertices.len());
+            for (k, v) in mesh.vertices.iter().enumerate() {
+                let mz = if node.inverted { -v.pos[2] } else { v.pos[2] };
+                let t = ((size_z * 0.5 + mz) / size_z).clamp(0.0, 1.0);
+                let (on_road, _) = link_point(&nodes, i, t, v.pos[0], 0);
+                let y = if node.cliff { on_road.y + v.pos[1] } else { terrain.height(on_road.x, on_road.z) + v.pos[1] };
+                let mut at = Vec3::new(on_road.x, y, on_road.z);
+                if let Some((b, idx)) = (0..4).find_map(|b| bounds[b].iter().position(|&x| x == k).map(|idx| (b, idx))) {
+                    let link = if node.inverted { [1, 0, 3, 2][b] } else { b };
+                    if let Some(p) = link_to_border(&nodes, &placed, &sets, i, idx, link) {
+                        at = p;
+                    }
+                }
+                world.push(at);
+            }
+            let fakes = &set.fakes[node.kind][m];
+            for k in 0..mesh.vertices.len() {
+                let Some(f) = (0..4).find(|&f| fakes[f].contains(&k)) else { continue };
+                let own = Vec3::from(mesh.vertices[k].pos);
+                for &other in &bounds[f] {
+                    if own.distance(Vec3::from(mesh.vertices[other].pos)) < 0.1 {
+                        world[k] = world[other];
+                    }
+                }
+            }
+            placed[i] = Some(world);
+        }
+    }
+
     let mut batches: Vec<RoadBatch> = Vec::new();
     let mut open: HashMap<(Option<PathBuf>, bool, Option<String>), usize> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        if node.links[FWD].is_none() {
-            continue;
-        }
+        let Some(world) = placed[i].as_ref() else { continue };
         let set = &sets[node.set];
         let models = &set.models[node.kind];
         let Some(model) = models.get(node.model.min(models.len().saturating_sub(1))) else { continue };
@@ -237,11 +404,10 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         let batch = &mut batches[slot];
         let base = batch.vertices.len() as u16;
         let size_z = set.size_z[node.kind];
-        for v in &mesh.vertices {
+        for (v, at) in mesh.vertices.iter().zip(world) {
             let mz = if node.inverted { -v.pos[2] } else { v.pos[2] };
             let t = ((size_z * 0.5 + mz) / size_z).clamp(0.0, 1.0);
-            let (on_road, tangent) = link_point(&nodes, i, t, v.pos[0], 0);
-            let y = if node.cliff { on_road.y + v.pos[1] } else { terrain.height(on_road.x, on_road.z) + v.pos[1] };
+            let (_, tangent) = link_point(&nodes, i, t, v.pos[0], 0);
             // Нормаль поворачивается вместе с куском: модель смотрит вдоль +Z.
             let n = Vec3::from(v.normal);
             let nz = if node.inverted { -n.z } else { n.z };
@@ -250,7 +416,7 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
             // точку земли под дорогой и берёт тень там же, где её берёт ландшафт.
             let lift = if node.cliff { 0.0 } else { v.pos[1].clamp(0.0, 2.0) };
             let color = [v.color[0], v.color[1], v.color[2], (lift * 127.5).round() as u8];
-            batch.vertices.push(gam::Vertex { pos: [on_road.x, y, on_road.z], normal: normal.into(), color, ..*v });
+            batch.vertices.push(gam::Vertex { pos: at.to_array(), normal: normal.into(), color, ..*v });
         }
         // Зеркальный кусок вывернут наизнанку, поэтому обход граней тоже меняется.
         for tri in mesh.indices.chunks_exact(3) {
