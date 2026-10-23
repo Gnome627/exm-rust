@@ -202,6 +202,8 @@ pub struct Snapshot<'a> {
     /// Состояния квестов по порядку `quests.xml`: имя и состояние.
     pub quests: Vec<(String, crate::quests::State)>,
     pub journal: &'a crate::journal::Journal,
+    /// Города с условным выездом (`TownDlg::GameDataSave`): город и карта.
+    pub conditional_closing: &'a [(String, String)],
     pub levels: &'a crate::levelinfo::LevelInfos,
     /// Радар: радиус и что показывает (точки, машины, турели, расстояния).
     pub radar: (f32, [bool; 4]),
@@ -843,6 +845,11 @@ fn gui_node(s: &Snapshot) -> Element {
                 crate::journal::Target::None => {}
             }
         }
+    }
+    // Условные выезды городов (`TownDlg::GameDataSave`): после описаний квестов, как у оригинала.
+    let td = g.add(Element::new("TownDlg"));
+    for (town, level) in s.conditional_closing {
+        td.add(Element::new("ConditionalClosingInfo")).set("TownName", town).set("LevelName", level);
     }
     let h = g.add(Element::new("History"));
     h.set("VScrollPos", "0.000");

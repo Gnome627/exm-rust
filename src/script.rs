@@ -142,8 +142,9 @@ pub struct Shared {
     pub movers: HashMap<i32, (i32, crate::cinematic::CameraPath, f32)>,
     /// Рельеф карты (`ObjContainer::GetHeight`).
     pub terrain: Option<Rc<crate::level::Terrain>>,
-    /// Города с условным выездом (`TownDlg::SetConditionalClosingForTown`): имя города и карта, нижним регистром.
-    pub conditional_closing: std::collections::HashSet<(String, String)>,
+    /// Города с условным выездом (`TownDlg::m_conditionalClosingInfoList`): имя города и карта, как их дал скрипт.
+    /// Переезд их не стирает (`GameDataClear(true)`), сейв пишет узлом `<TownDlg>`.
+    pub conditional_closing: Vec<(String, String)>,
     /// Постэффект, заданный консолью (`g_postEffect`).
     pub post_effect: Option<String>,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
@@ -1807,13 +1808,20 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
         (Handle::Global(g), "SetConditionalClosingForTown" | "IsTownWithConditionalClosing") if g == "TownDlg" => {
             let set = key == "SetConditionalClosingForTown";
             f!(move |lua, (_, town, level, on): (Value, mlua::String, mlua::String, Option<Value>)| {
-                let k = (text(&town.as_bytes()).to_ascii_lowercase(), text(&level.as_bytes()).to_ascii_lowercase());
+                let (town, level) = (text(&town.as_bytes()), text(&level.as_bytes()));
                 let s = shared(lua);
                 let mut sh = s.borrow_mut();
+                let at = sh.conditional_closing.iter().position(|(t, l)| t.eq_ignore_ascii_case(&town) && l.eq_ignore_ascii_case(&level));
                 if !set {
-                    return Ok(sh.conditional_closing.contains(&k));
+                    return Ok(at.is_some());
                 }
-                if on.as_ref().is_some_and(truthy) { sh.conditional_closing.insert(k) } else { sh.conditional_closing.remove(&k) };
+                match (on.as_ref().is_some_and(truthy), at) {
+                    (true, None) => sh.conditional_closing.push((town, level)),
+                    (false, Some(i)) => {
+                        sh.conditional_closing.remove(i);
+                    }
+                    _ => {}
+                }
                 Ok(false)
             })
         }
@@ -2656,6 +2664,18 @@ impl Script {
 
     pub fn apply_save(&mut self, l: &crate::save::Loaded) {
         self.shared.borrow_mut().world.stats = l.stats.clone();
+        // Условные выезды городов (`TownDlg::GameDataLoad`): список заново из `<TownDlg>`. Скрипт ставит их один раз
+        // (`tr_Start0` на r1m3), и без этого после загрузки Пешт выпускал без вопроса о мосте.
+        {
+            let mut sh = self.shared.borrow_mut();
+            sh.conditional_closing.clear();
+            for c in l.gui.iter().filter_map(|g| g.child("TownDlg")).flat_map(|t| t.children_named("ConditionalClosingInfo")) {
+                let (town, level) = (c.attr("TownName").unwrap_or("").to_string(), c.attr("LevelName").unwrap_or("").to_string());
+                if !sh.conditional_closing.iter().any(|(t, lv)| *t == town && *lv == level) {
+                    sh.conditional_closing.push((town, level));
+                }
+            }
+        }
         // Команды: путь и строй (`Team::LoadRuntimeValues`, `Formation`).
         let teams = std::mem::take(&mut self.shared.borrow_mut().world.saved_teams);
         for (id, n) in teams {
@@ -3728,6 +3748,7 @@ mod tests {
                 triggers,
                 quests: Vec::new(),
                 journal: &sh.journal,
+                conditional_closing: &sh.conditional_closing,
                 levels: &sh.levels,
                 radar: (500.0, [false; 4]),
                 camera: (glam::Vec3::ZERO, 0.0, 0.0),

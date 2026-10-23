@@ -4458,6 +4458,7 @@ impl Drive {
             triggers,
             quests,
             journal: &sh.journal,
+            conditional_closing: &sh.conditional_closing,
             levels: &sh.levels,
             radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
             camera,
@@ -8659,8 +8660,8 @@ impl Drive {
         let (Some(t), Some(script)) = (self.in_town, self.script.as_ref()) else { return false };
         let town = &self.towns[t];
         let mut sh = script.shared.borrow_mut();
-        let key = (town.name.to_ascii_lowercase(), sh.world.level_name.to_ascii_lowercase());
-        if !sh.conditional_closing.contains(&key) {
+        let level = sh.world.level_name.clone();
+        if !sh.conditional_closing.iter().any(|(t, l)| t.eq_ignore_ascii_case(&town.name) && l.eq_ignore_ascii_case(&level)) {
             return false;
         }
         sh.world.events.push(("GE_TOWN_CONDITIONAL_CLOSING".into(), town.entity));
