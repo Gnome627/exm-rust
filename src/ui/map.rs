@@ -705,7 +705,9 @@ impl LocalMapView {
         let prices: Vec<(String, i32, i32)> = if let Some((_, shop)) = live {
             shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default().into_values().take(SELL_MAX).collect()
         } else {
-            o.prices.values().cloned().collect()
+            // Цены из сейва знают только номер прототипа (`SavePrices`): имя (и иконка) — по нему.
+            let order = game.prototype_order();
+            o.prices.iter().map(|(&pid, (name, sell, buy))| (if name.is_empty() { order.get(pid).cloned().unwrap_or_default() } else { name.clone() }, *sell, *buy)).collect()
         };
         let n = prices.len();
         // У живых цен «последняя» — последняя во всём списке товаров: из первых 10 её нет.
