@@ -4937,6 +4937,19 @@ impl Drive {
                     }
                 }
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.placed_models.contains_key(&id) => {
+                    // Пешеход (`PhysicUnit::SetPositionSelf` → `GetGroundPos(pos, true)`): земля лучом сверху по
+                    // неподвижному миру — по дорогам и постройкам, а не по рельефу (иначе он шёл по колено в полотне).
+                    if let Some(script) = self.script.as_ref() {
+                        let mut sh = script.shared.borrow_mut();
+                        if sh.world.walkers.contains_key(&id) {
+                            if let Some(e) = sh.world.get_mut(id) {
+                                const TOP: f32 = 3000.0;
+                                if let Some(d) = self.physics.static_ray(Vec3::new(e.pos.x, TOP, e.pos.z), -Vec3::Y, TOP + 100.0) {
+                                    e.pos.y = TOP - d;
+                                }
+                            }
+                        }
+                    }
                     self.placed_moves.insert(id);
                 }
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.placed_nodes.contains_key(&id) => {
