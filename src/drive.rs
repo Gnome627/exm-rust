@@ -1823,6 +1823,8 @@ pub struct Drive {
     /// Счётчики уничтоженного: турели, машины, объекты.
     pub destroyed: [u32; 3],
     pub enemy_shots: u32,
+    /// Выстрелы чужих по стрелкам (объект мира → сколько) — для итога прогона.
+    pub shots_by: HashMap<i32, u32>,
     pub enemy_hits: u32,
     /// Попадания по видам: мир, турели, ломаемые объекты, машины.
     pub hit_kinds: [u32; 4],
@@ -2207,6 +2209,7 @@ impl Drive {
             hits: 0,
             destroyed: [0; 3],
             enemy_shots: 0,
+            shots_by: HashMap::new(),
             enemy_hits: 0,
             hit_kinds: [0; 4],
             crash_damage: 0.0,
@@ -3757,6 +3760,9 @@ impl Drive {
                     self.enemy_shots += 1;
                     self.ai_shots += 1;
                 }
+            }
+            if let Some(id) = self.entity_of(who).filter(|_| who != Who::Player) {
+                *self.shots_by.entry(id).or_default() += 1;
             }
             // Отдача (`Gun::DoRecoil`): сила против оси дула и чуть вниз, в месте орудия.
             if let (true, Some(body)) = (spec.recoil > 0.0, self.unit(who).map(|u| u.car.body())) {

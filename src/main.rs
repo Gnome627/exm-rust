@@ -814,6 +814,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     drive.crash_damage,
                     drive.water_damage
                 );
+                // `EXM_DEBUG_AI=1`: кто сколько раз стрелял (машины ИИ и турели).
+                if let (true, Some(sc)) = (std::env::var_os("EXM_DEBUG_AI").is_some(), drive.script.as_ref()) {
+                    let sh = sc.shared.borrow();
+                    let mut by: Vec<(String, u32)> = drive.shots_by.iter().map(|(&id, &n)| (sh.world.get(id).map_or(id.to_string(), |e| e.name.clone()), n)).collect();
+                    by.sort_by(|a, b| b.1.cmp(&a.1));
+                    for (name, n) in by {
+                        println!("  стрелял {name}: {n}");
+                    }
+                }
                 print_scripts(&drive);
                 print_player_state(&drive, &level, "итог");
                 print_difficulty(game);
