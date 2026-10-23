@@ -74,6 +74,9 @@ fn coin(seed: &mut u32) -> bool {
     random(seed) >= 0.0
 }
 
+/// Сколько секунд остов стоит наверняка, прежде чем уйти из мира вне кадра (`_DeadActions`).
+const WRECK_LIFE: f32 = 60.0;
+
 /// Одна из двух анимаций гибели (`2 * rand() / 0x8000 == 1 ? DEATH1 : DEATH2`).
 fn death_action(seed: &mut u32) -> usize {
     if coin(seed) {
@@ -5695,6 +5698,10 @@ impl Drive {
                 Ok(spec) => {
                     let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
                     let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    if std::env::var_os("EXM_DEBUG_CAR").is_some() {
+                        let name = shared.borrow().world.get(id).map(|e| e.name.clone()).unwrap_or_default();
+                        println!("машина {name} ({proto}) в бою: орудий {}, переоснащение {refit:?}", unit.guns.len());
+                    }
                     if let Some(v) = self.drop_velocity.remove(&id) {
                         self.physics.set_body_velocity(unit.car.body(), v);
                     }
@@ -6078,6 +6085,14 @@ impl Drive {
                 if let Some(handle) = renderer.add_dynamic(game, model) {
                     renderer.set_dynamic(handle, at);
                 }
+            }
+        }
+        // `Vehicle::_DeadActions`: остов старше минуты убирается (`Remove`), как только его не видно — иначе горящие
+        // остовы копятся весь заезд.
+        for i in 0..self.others.len() {
+            let u = &self.others[i];
+            if u.dead && !u.gone && !u.is_boss() && u.since_death > WRECK_LIFE && !renderer.sphere_visible(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius.max(1.0)) {
+                self.vanish(i);
             }
         }
         // `IntRandom` дыма разрушенных групп — общий `rand()` боя.

@@ -385,7 +385,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false };
+    let mut app = App { inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -964,6 +964,8 @@ struct State {
 }
 
 struct App {
+    /// Окно снаряжения было открыто в прошлом кадре.
+    inventory_was_open: bool,
     args: Args,
     game: Game,
     level: Level,
@@ -2034,6 +2036,13 @@ impl App {
                     return;
                 }
                 self.update(dt);
+                // Окно снаряжения открылось: курсор — туда, где он сейчас. Закрытое окно движений мыши не получает, и
+                // подсветка ячейки и сведения о предмете иначе встали бы по последней точке до закрытия.
+                let open = self.inventory_open();
+                if open && !self.inventory_was_open {
+                    self.inventory_mouse("move", 0.0);
+                }
+                self.inventory_was_open = open;
                 self.frame_dt = dt;
                 self.menu_frame(event_loop);
                 self.console_frame(event_loop);
