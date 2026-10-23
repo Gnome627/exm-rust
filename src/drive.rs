@@ -1377,7 +1377,8 @@ fn collect_obstacles(
         }
     }
     if chest_radius > 0.01 {
-        for c in chests {
+        // Ушедший ящик (подобран, опустел) остаётся в списке до `sync`, а его тела уже нет.
+        for c in chests.iter().filter(|c| !c.gone) {
             let pos = physics.body_transform(c.body).w_axis.truncate();
             v.push(pilot::Obstacle { pos, vel: physics.body_velocity(c.body), radius: chest_radius, cuboid: None, owner: None });
         }
