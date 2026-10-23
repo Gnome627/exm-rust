@@ -2,7 +2,8 @@
 //! покрывает картинку под меню игры (`OnChangeGameMenuMode`: `BWFadeIn` + `Shift`) и катсцены CR. Кадр
 //! сцены сводится не в цель, а в свою текстуру, и полноэкранный проход рисует её в цель, как
 //! `post_film_ps11`: сепия (`dp3` яркости с 0,3/0,59/0,11 × цвет сепии, `lrp` с долей сепии) × рамка
-//! (`Frame.dds`) × царапины (`Scrach_dsdt.shader`: кадры `scrach%%.dds` по 15 в секунду) × мерцание
+//! (`Fr169.dds` — её грузит exe Community Remaster; `Frame.dds` оригинала с чёрными полями по 10% высоты он не берёт)
+//! × царапины (`Scrach_dsdt.shader`: кадры `scrach%%.dds` по 15 в секунду) × мерцание
 //! (треугольная волна 0,875…1 от `FilmIntensity`), а сверху и снизу — чёрные полосы кадра высотой
 //! `letterboxH` (25 из 768 высоты интерфейса). Смещение кадра по `Shift.bmp` (`texbem`) не повторено:
 //! в меню игры смещение ноль (последовательность `Shift` пустая).
@@ -129,7 +130,7 @@ impl FilmPass {
         let white = || super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let load = |p: &Path| dds::load(p).ok().map(|t| super::upload_texture(device, queue, &t));
         let dir = root.join("data/textures/OldFilm");
-        let frame = load(&dir.join("frame.dds")).unwrap_or_else(white);
+        let frame = load(&dir.join("fr169.dds")).or_else(|| load(&dir.join("frame.dds"))).unwrap_or_else(white);
         // Кадры царапин — по образцу `scrach%%.dds` из описания текстуры, по порядку, пока есть.
         let pattern = std::fs::read_to_string(dir.join("scrach_dsdt.shader")).ok().and_then(|t| {
             let start = t.find("name=\"FRAME\">")? + "name=\"FRAME\">".len();
