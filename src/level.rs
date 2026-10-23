@@ -368,6 +368,8 @@ pub fn read_scene(file: &std::path::Path) -> Result<xml::Element> {
 
 impl Level {
     pub fn load(game: &Game, name: &str) -> Result<Self> {
+        // Заставка: «ЗАГРУЗКА ...» (`Level::Load`, `LoadingDots`) — карта, рельеф, дороги, сцена.
+        crate::loading::put(0, "LoadingDots");
         let ssl = game.root.join("data/maps").join(format!("{name}.ssl"));
         let ini = xml::load(&ssl)?;
         let mut keys = HashMap::new();
@@ -407,7 +409,9 @@ impl Level {
         let patches = terrain.n as f32 / 16.0;
         let divider = keys.get("SKYDOMEDIVIDER").and_then(|v| v.trim().parse::<f32>().ok()).filter(|d| *d > 0.0).unwrap_or(8.0);
         let sky_dome_height = sky_dome_width(patches) / (divider * light.sky_dome_factor);
+        crate::loading::put(20, "LoadingDots");
         let roads = crate::roads::build(game, &file("ROADSET", "roads.xml"), &file("ROADMAP", "levelroads.xml"), &terrain);
+        crate::loading::put(40, "LoadingDots");
         let grass = dir.join("grass.xml");
 
         let mut placements = Vec::new();

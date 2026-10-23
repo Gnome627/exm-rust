@@ -967,9 +967,12 @@ impl Renderer {
                 texture_entry(3, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
+        // Заставка: текстуры ландшафта — ещё часть загрузки карты (`LoadingDots`).
+        crate::loading::put(60, "LoadingDots");
         let tile_index = tile_index_texture(&device, &queue, level);
         let heights = height_texture(&device, &queue, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
+        crate::loading::put(100, "LoadingDots");
         let terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
             layout: &terrain_layout,
@@ -1116,7 +1119,10 @@ impl Renderer {
         ids.sort_unstable();
         let mut models = Vec::new();
         let mut static_keys = Vec::new();
-        for id in ids {
+        // Заставка: «Загрузка статических объектов» с ходом по моделям (`SgStaticModelsServer`: `100 * processed / n`).
+        let mut counter = crate::loading::Counter::new("Loading+StaticModelsServer", ids.len());
+        for (done, id) in ids.into_iter().enumerate() {
+            counter.at(done);
             let instances = &by_model[&id];
             let Some(path) = game.model_file(id.0) else { continue };
             let loaded = gam::Model::load(&path).map_err(|e| format!("{e:#}")).and_then(|model| {
@@ -1308,6 +1314,7 @@ impl Renderer {
             ui: ui::UiPass::new(&device, &queue, format),
             video_tex: None,
             particles: {
+                crate::loading::put(0, "Loading+ParticlesServer");
                 let mut p = crate::particles::Particles::new(game, Some(&game.root.join("data/maps").join(&level.name)), Some(crate::particles::Ground::new(level)));
                 // Частицы обстановки `world.xml` (дым труб, огни): живут всю карту.
                 for (id, at) in &level.particles {

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.6";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.7";
 
 mod camera;
 mod cinematic;
@@ -57,6 +57,7 @@ mod particles;
 mod radio;
 mod video;
 mod ragdoll;
+mod loading;
 mod walkers;
 mod bosses;
 mod breakage;
@@ -2078,15 +2079,9 @@ impl App {
                 let Some(state) = &mut self.state else { return };
                 // Загрузка сейва (`LoadSavedGame`): кадр заставки карты сейва, игра из сейва.
                 if let Some(dir) = state.load_save.take() {
-                    if let (Ok(frame), Ok(l)) = (state.surface.get_current_texture(), save::read(&dir)) {
-                        if let Some(splash) = ui::splash::Splash::new(&self.game, &l.map) {
-                            let view = frame.texture.create_view(&Default::default());
-                            state.renderer.ui.sprites = splash.sprites();
-                            state.renderer.render(&view, &state.camera);
-                        }
-                        frame.present();
-                    }
-                    match load_game(&self.game, &mut state.renderer, &dir, self.args.fog) {
+                    let map = save::read(&dir).map(|l| l.map).unwrap_or_default();
+                    let fog = self.args.fog;
+                    match splash_load(&self.game, state, &map, LOAD_STAGES + 1, |r| load_game(&self.game, r, &dir, fog)) {
                         Ok((level, drive)) => {
                             self.level = level;
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
@@ -2108,15 +2103,8 @@ impl App {
                 }
                 // Новая игра или главное меню (`/map`): кадр заставки, карта, скрипты заново.
                 if let Some(name) = state.restart.take() {
-                    if let Ok(frame) = state.surface.get_current_texture() {
-                        if let Some(splash) = ui::splash::Splash::new(&self.game, &name) {
-                            let view = frame.texture.create_view(&Default::default());
-                            state.renderer.ui.sprites = splash.sprites();
-                            state.renderer.render(&view, &state.camera);
-                        }
-                        frame.present();
-                    }
-                    match start_level(&self.game, &mut state.renderer, &name, self.args.fog) {
+                    let fog = self.args.fog;
+                    match splash_load(&self.game, state, &name, LOAD_STAGES, |r| start_level(&self.game, r, &name, fog)) {
                         Ok((level, drive)) => {
                             self.level = level;
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
@@ -2133,15 +2121,9 @@ impl App {
                 }
                 // Переезд (`/nextmap`): кадр заставки новой карты (`SplashWnd`), пока она грузится.
                 if let Some(carry) = state.loading.take() {
-                    if let Ok(frame) = state.surface.get_current_texture() {
-                        if let Some(splash) = ui::splash::Splash::new(&self.game, &carry.passage.map) {
-                            let view = frame.texture.create_view(&Default::default());
-                            state.renderer.ui.sprites = splash.sprites();
-                            state.renderer.render(&view, &state.camera);
-                        }
-                        frame.present();
-                    }
-                    match next_map(&self.game, &mut state.renderer, carry, self.args.fog) {
+                    let fog = self.args.fog;
+                    let map = carry.passage.map.clone();
+                    match splash_load(&self.game, state, &map, LOAD_STAGES, |r| next_map(&self.game, r, carry, fog)) {
                         Ok((level, drive)) => {
                             self.level = level;
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
@@ -2324,6 +2306,33 @@ fn first_level(game: &Game) -> String {
     game.config_str("firstLevel").filter(|v| !v.is_empty()).unwrap_or("r1m1").to_string()
 }
 
+/// Стадии загрузки карты на заставке (смены надписи): «ЗАГРУЗКА ...», статические объекты, частицы, уровень,
+/// инициализация уровня; у сейва ещё «Загрузка сохранённой игры».
+const LOAD_STAGES: i32 = 5;
+
+/// Загрузка под заставкой карты `map` (`StartSplashing(num)`, ход — `loading::put` → `ShowSplash`): `load` грузит
+/// карту рендером окна, а заставка рисуется своим проходом мимо него.
+fn splash_load<R>(game: &Game, state: &mut State, map: &str, num: i32, load: impl FnOnce(&mut Renderer) -> R) -> R {
+    let main_menu = map.eq_ignore_ascii_case(&main_menu_level(game));
+    let Some(splash) = ui::splash::Splash::new(game, map, num, main_menu) else { return load(&mut state.renderer) };
+    let (device, queue) = (state.renderer.device.clone(), state.renderer.queue.clone());
+    let mut screen = ui::splash::Screen::new(splash, &device, &queue, state.config.format);
+    screen.present(&state.surface);
+    let surface = &state.surface;
+    let renderer = &mut state.renderer;
+    loading::scope(&mut |p, s| screen.put(surface, p, s), || load(renderer))
+}
+
+/// Бой и скрипты новой карты под заставкой: «ЗАГРУЗКА УРОВНЯ» (`LoadWorld`) и «ИНИЦИАЛИЗАЦИЯ УРОВНЯ» (`InitWorld`).
+fn stage_world() {
+    loading::put(0, "LoadWorld");
+}
+
+fn stage_init() {
+    loading::put(100, "LoadWorld");
+    loading::put(0, "InitWorld");
+}
+
 /// Загрузить карту заново, с новыми скриптами (`/map` из меню: новая игра, выход в главное меню):
 /// карта, её рендер на том же устройстве, бой.
 fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)) -> Result<(Level, Drive)> {
@@ -2331,9 +2340,12 @@ fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)
     let mut level = Level::load(game, name).with_context(|| format!("карта {name}"))?;
     prepare_level(game, &mut level);
     *renderer = renderer.for_level(game, &level, fog)?;
+    stage_world();
     let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
+    stage_init();
     drive.start_scripts(game, &level);
     drive.sync(game, &level, renderer);
+    loading::put(100, "InitWorld");
     println!("карта {name} загружена за {:.2} с", started.elapsed().as_secs_f32());
     Ok((level, drive))
 }
@@ -2359,12 +2371,16 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     let built = (|| -> Result<(Level, Drive)> {
         let level = Level::load(game, &saved.map).with_context(|| format!("карта {}", saved.map))?;
         *renderer = renderer.for_level(game, &level, fog)?;
+        stage_world();
         let mut drive = Drive::new(game, &level, renderer, None, &outfit).ok_or_else(|| anyhow::anyhow!("в сейве нет машины игрока"))?;
+        stage_init();
         drive.start_scripts(game, &level);
+        loading::put(100, "InitWorld");
         Ok((level, drive))
     })();
     level::set_scene(&map_dir, None);
     let (level, mut drive) = built?;
+    loading::put(0, "SavedGameLoading");
     if let Some(sc) = drive.script.as_mut() {
         sc.apply_save(&saved);
         sc.enc_start();
@@ -2620,7 +2636,9 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;
+    stage_world();
     let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
+    stage_init();
     drive.start_scripts_with(game, &level, Some(carry));
     if revisit {
         level::set_scene(&map_dir, None);
