@@ -1456,6 +1456,16 @@ impl Inventory {
             script.shared.borrow_mut().talk.location = None;
             return;
         }
+        // `MotherPanel:LeaveTown` из триггера (выезд из Пешта после вопроса о мосте): вне разговора его некому
+        // разобрать, кроме панели. Оригинал уезжает, только если игрок в городе на площади (`IsInTownRoot`).
+        let leave = script.shared.borrow_mut().talk.leave_town.take();
+        if let Some(quick) = leave {
+            if self.town.is_some() && self.cur_tab.is_none() && self.trade.is_none() {
+                self.leave_town = Some(quick);
+                self.leave(ui, drive, true);
+                return;
+            }
+        }
         let (show, location) = {
             let mut sh = script.shared.borrow_mut();
             (sh.talk.show.take(), sh.talk.location.take())
