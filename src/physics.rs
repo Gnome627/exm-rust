@@ -655,7 +655,12 @@ impl Physics {
             keys.sort_unstable();
             for key in keys {
                 let (points, triangles, _) = cells.remove(&key).unwrap_or_default();
-                let handle = self.colliders.insert_with_parent(ColliderBuilder::trimesh(points, triangles).friction(1.0), self.world_body, &mut self.bodies);
+                // Колесо-шар катится по плоскому полотну через внутренние рёбра соседних треугольников; без
+                // `FIX_INTERNAL_EDGES` касание о ребро давало наклонную нормаль, и колесо подскакивало на каждом
+                // треугольнике — на ровном асфальте четверть шагов какое-то колесо висело, машину трясло. Треугольники
+                // дорог ориентированы (вниз смотрят только стенки обрывов и низ мостов).
+                let mesh = ColliderBuilder::trimesh_with_flags(points, triangles, TriMeshFlags::FIX_INTERNAL_EDGES);
+                let handle = self.colliders.insert_with_parent(mesh.friction(1.0), self.world_body, &mut self.bodies);
                 self.roads.insert(handle);
                 count += 1;
             }
