@@ -1953,8 +1953,12 @@ impl App {
                     // Поверхность устарела (свёрнутое окно, смена режима) — пересоздать.
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         state.surface.configure(&state.renderer.device, &state.config);
+                        state.renderer.flush();
                     }
-                    Err(e) => eprintln!("кадр: {e}"),
+                    Err(e) => {
+                        eprintln!("кадр: {e}");
+                        state.renderer.flush();
+                    }
                 }
                 // Раз в секунду — частота кадров и куда уходит кадр, в заголовок окна.
                 self.meter.0 += 1;
@@ -2443,3 +2447,4 @@ fn digit(code: KeyCode) -> Option<usize> {
     let keys = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9, KeyCode::Digit0];
     keys.iter().position(|&k| k == code)
 }
+

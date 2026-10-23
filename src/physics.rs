@@ -34,6 +34,8 @@ const MASS_SCALE: f32 = 10.0;
 /// Днище корпуса для столкновений — на столько радиусов колеса выше оси. Ниже работают только
 /// колёса: с низким днищем машина садится носом и хвостом на любой бугор и вывешивает колёса.
 const HULL_FLOOR: f32 = 0.25;
+/// Клетка, на которые режутся сетки дорог для столкновений, м.
+const ROAD_CELL: f32 = 128.0;
 
 /// Ломаемый объект: стоит неподвижно, пока в него не въедут достаточно сильно. Целый — это
 /// коллайдеры на теле «мир»; сорванный получает своё подвижное тело, и они переходят на него.
@@ -631,11 +633,32 @@ impl Physics {
             if batch.indices.len() < 3 {
                 continue;
             }
-            let points = batch.vertices.iter().map(|v| Point3::new(v.pos[0], v.pos[1], v.pos[2])).collect();
-            let triangles = batch.indices.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
-            let handle = self.colliders.insert_with_parent(ColliderBuilder::trimesh(points, triangles).friction(1.0), self.world_body, &mut self.bodies);
-            self.roads.insert(handle);
-            count += 1;
+            // Пакет дорог одного материала тянется через всю карту: одной сеткой он попадал в пары широкой фазы с каждым
+            // подвижным телом на карте, и узкая каждый шаг обходила его дерево ради сотен пар. Сетка режется на клетки
+            // `ROAD_CELL` по середине треугольника — пары только с теми, кто рядом.
+            let mut cells: HashMap<(i32, i32), (Vec<Point3<f32>>, Vec<[u32; 3]>, HashMap<u16, u32>)> = HashMap::new();
+            for t in batch.indices.chunks_exact(3) {
+                let c = t.iter().fold(Vec3::ZERO, |a, &i| a + Vec3::from(batch.vertices[i as usize].pos)) / 3.0;
+                let cell = cells.entry(((c.x / ROAD_CELL).floor() as i32, (c.z / ROAD_CELL).floor() as i32)).or_default();
+                let mut tri = [0u32; 3];
+                for (k, &i) in t.iter().enumerate() {
+                    let next = cell.0.len() as u32;
+                    tri[k] = *cell.2.entry(i).or_insert_with(|| {
+                        let p = batch.vertices[i as usize].pos;
+                        cell.0.push(Point3::new(p[0], p[1], p[2]));
+                        next
+                    });
+                }
+                cell.1.push(tri);
+            }
+            let mut keys: Vec<(i32, i32)> = cells.keys().copied().collect();
+            keys.sort_unstable();
+            for key in keys {
+                let (points, triangles, _) = cells.remove(&key).unwrap_or_default();
+                let handle = self.colliders.insert_with_parent(ColliderBuilder::trimesh(points, triangles).friction(1.0), self.world_body, &mut self.bodies);
+                self.roads.insert(handle);
+                count += 1;
+            }
         }
         count
     }
@@ -2146,7 +2169,7 @@ impl Physics {
         let with_big = pairs.iter().filter(|p| big(p.collider1) || big(p.collider2)).count();
         let fixed = |h: ColliderHandle| self.colliders.get(h).and_then(|c| c.parent()).map_or(true, |b| !self.bodies[b].is_dynamic());
         let static_static = pairs.iter().filter(|p| fixed(p.collider1) && fixed(p.collider2)).count();
-        format!("коллайдеров {}, тел {}, пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
+format!("коллайдеров {}, тел {}, пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
     }
 
     pub fn broken_count(&self) -> usize {

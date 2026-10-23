@@ -118,6 +118,8 @@ struct Animated {
     meshes: Vec<usize>,
     /// Кадр ставит хозяин, время его не двигает (`PROP_DM_MANUAL_ANIMCONTROL`: подвеска колеса).
     manual: bool,
+    /// Поза костей последней выгрузки вершин: та же — пересчитывать нечего.
+    uploaded: Vec<Mat4>,
 }
 
 impl Animated {
@@ -129,7 +131,7 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false })
+        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new() })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -140,11 +142,15 @@ impl Animated {
 
     fn upload(&mut self, queue: &wgpu::Queue, gpu: &[MeshGpu]) {
         let bones = self.info.pose(&self.model).to_vec();
+        if bones == self.uploaded {
+            return;
+        }
         for &i in &self.meshes {
             if let Some(v) = crate::anim::deform(&self.model, gpu[i].source, &bones) {
                 queue.write_buffer(&gpu[i].vertices, 0, bytemuck::cast_slice(&v));
             }
         }
+        self.uploaded = bones;
     }
 }
 
@@ -402,6 +408,9 @@ pub struct Renderer {
     /// Что было видно в последнем кадре (`SgNode::m_frameVisible`): боковые грани пирамиды камеры, камера, взгляд и
     /// глубина тумана. До первого кадра — ничего.
     last_view: Option<([glam::Vec4; 4], Vec3, Vec3, f32)>,
+    /// Модели (статика, потом подвижные), попавшие в прошлый кадр: вершины анимаций пересчитываются только им
+    /// (`SgAnimatedModelNode::Think` вне кадра не идёт — узел догоняет время, когда снова виден). Пусто — все.
+    seen: Vec<bool>,
     /// Лайтмап карты — привязки общих данных окон с моделями строятся с ним.
     lightmap_view: wgpu::TextureView,
     /// Окна с моделями на ближайший кадр (`ModelWnd::OnPaint`).
@@ -1305,6 +1314,7 @@ impl Renderer {
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             film_on: false,
             last_view: None,
+            seen: Vec::new(),
             lightmap_view: lightmap,
             previews: HashMap::new(),
             placement_dynamic: HashMap::new(),
@@ -1761,6 +1771,13 @@ impl Renderer {
         Some(key)
     }
 
+    /// Кадр не нарисован (окно свёрнуто или в фоне, поверхность не отдала кадр): записи в буферы, сделанные за кадр
+    /// (`write_buffer`), копились бы в очереди до первой отправки — пустая отправка с опросом их отпускает.
+    pub fn flush(&mut self) {
+        self.queue.submit([]);
+        let _ = self.device.poll(wgpu::Maintain::Poll);
+    }
+
     /// Есть ли эффект с таким именем (`effects.xml`): узел `SgNodeObject` бывает не моделью, а эффектом.
     pub fn has_effect(&self, name: &str) -> bool {
         self.effects_lib.prefab(name).is_some()
@@ -2067,10 +2084,11 @@ impl Renderer {
         // Частицы живут временем игры (`SgParticlesNode::Think`).
         self.particles.update(dt);
         let queue = &self.queue;
-        // Время идёт у всех, вершины пересчитываются у показанных (у оригинала узел вне кадра не обновляется, а
-        // догоняет время, когда снова виден).
-        for m in self.models.iter_mut().chain(self.dynamic.iter_mut()) {
-            let shown = m.instance_count > 0;
+        // Время идёт у всех, вершины пересчитываются у показанных в прошлом кадре (у оригинала узел вне кадра не
+        // обновляется, а догоняет время, когда снова виден).
+        let seen = &self.seen;
+        for (i, m) in self.models.iter_mut().chain(self.dynamic.iter_mut()).enumerate() {
+            let shown = m.instance_count > 0 && seen.get(i).copied().unwrap_or(true);
             if let Some(a) = m.anim.as_mut() {
                 if !a.manual {
                     a.info.move_frame(&a.model, &a.clips, dt);
@@ -2453,6 +2471,7 @@ impl Renderer {
                 .map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), far))))
                 .chain(self.grass.iter().map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), GRASS_DISTANCE)))))
                 .collect();
+            self.seen = visible.iter().take(self.models.len() + self.dynamic.len()).map(|r| !r.is_empty()).collect();
             if std::env::var_os("EXM_PROFILE").is_some() {
                 let all: u32 = self.models.iter().chain(&self.dynamic).chain(&self.grass).map(|m| m.instance_count).sum();
                 let drawn: u32 = visible.iter().flatten().map(|r| r.end - r.start).sum();

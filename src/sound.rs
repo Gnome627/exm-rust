@@ -432,7 +432,11 @@ impl Sound {
 
     /// Сыграть файл (`PlaySound2D` / `PlaySound3D`): канал или `None`.
     pub fn play_file(&mut self, path: &Path, group: usize, at: Option<Vec3>, looped: bool) -> Option<u64> {
-        self.mixer.as_ref()?;
+        // Звук на общей паузе (окно в фоне, ролик) стоит: разовый, начатый сейчас, никто не услышит, а копился бы в
+        // списке голосов, пока игра идёт в фоне, — и кадр дорожал бы без предела.
+        if !looped && self.mixer.as_ref()?.lock().unwrap().all_paused {
+            return None;
+        }
         let pcm = self.pcm(path)?;
         let id = self.next_id;
         self.next_id += 1;
