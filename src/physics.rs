@@ -156,6 +156,17 @@ pub struct Input {
     pub auto_brake: bool,
 }
 
+/// Шаг руля (`Vehicle::_KeepSteer`): к цели со скоростью руля, к середине — быстрее, чем дальше вывернут. Знаки — с
+/// допуском, у руля на цели знак 0: шаг, у которого знак «до» или «после» ноль либо меняется, встаёт на цель. С
+/// `f32::signum` (у нуля +1) руль в покое дёргался через шаг на шаг вправо, и машину на прямой уводило вправо.
+fn keep_steer(current: f32, target: f32, speed: f32) -> f32 {
+    let sign = |x: f32| if x > 0.000_001 { 1 } else if x >= -0.000_001 { 0 } else { -1 };
+    let speed = if (target - current) * current < -0.000_001 { speed * (current.abs() * 2.0 + 1.0) } else { speed };
+    let dir = if target - current >= 0.0 { 1.0 } else { -1.0 };
+    let next = current + dir * speed * STEP;
+    if sign(next - target) * sign(current - target) <= 0 { target } else { next }
+}
+
 fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
     Isometry3::from_parts(Translation3::new(pos.x, pos.y, pos.z), UnitQuaternion::from_quaternion(Quaternion::new(rot.w, rot.x, rot.y, rot.z)))
 }
@@ -201,8 +212,6 @@ pub struct Physics {
     breakable_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
     solid_colliders: HashMap<ColliderHandle, usize>,
-    /// Пары, которые касались на прошлом шаге: удар считается один раз, в момент касания.
-    touching: HashSet<(ColliderHandle, ColliderHandle)>,
     /// Удары корпусов машин за последний шаг.
     pub impacts: Vec<Impact>,
     /// Коллайдер рельефа и коллайдеры дорог: колесо на дороге держится как на асфальте.
@@ -472,7 +481,6 @@ impl Physics {
             prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
             solid_colliders: HashMap::new(),
-            touching: HashSet::new(),
             impacts: Vec::new(),
             terrain: Some(terrain_collider),
             ground: terrain.clone(),
@@ -1675,7 +1683,9 @@ impl Physics {
         self.prof[2] += t3.elapsed().as_secs_f64();
     }
 
-    /// Новые касания корпусов машин: скорость сближения по нормали берётся до шага.
+    /// Касания корпусов машин (`CollideVehicleAnd…` — каждый кадр, пока касаются): скорость сближения по нормали берётся
+    /// до шага. Продолжающееся касание — тоже удар, со своей скоростью сближения: трущиеся машины скрежещут
+    /// (`ET_PS_VEHICLESPARKLE_SLOW`), а урон ему достаётся, только если сближение быстрее порога.
     fn collect_impacts(&mut self, car: &Car, parked: &[&mut Car], before: &HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)>) {
         self.impacts.clear();
         let mut touching = HashSet::new();
@@ -1690,12 +1700,12 @@ impl Physics {
                     }
                     let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
                     // Удар, сорвавший объект на этом шаге, уже разобран в `advance`; подвижным телом объект встретит
-                    // машину новым касанием на следующем шаге — поэтому и в `touching` его не записать.
+                    // машину на следующем шаге.
                     if self.breakable_colliders.get(&other).is_some_and(|&i| self.broken_now.iter().any(|&(p, _)| p == self.breakables[i].placement)) {
                         continue;
                     }
                     let key = if own.into_raw_parts() < other.into_raw_parts() { (own, other) } else { (other, own) };
-                    if !touching.insert(key) || self.touching.contains(&key) {
+                    if !touching.insert(key) {
                         continue;
                     }
                     let Some(manifold) = pair.manifolds.iter().find(|m| !m.points.is_empty()) else { continue };
@@ -1729,7 +1739,6 @@ impl Physics {
                 }
             }
         }
-        self.touching = touching;
     }
 
     /// Прицепить `trailer` к `tractor` (`Vehicle::_AttachExistingTrailer`): прицеп ставится так,
@@ -1964,12 +1973,7 @@ impl Physics {
             None if live => input.steer.clamp(-1.0, 1.0) * FULL_STEER,
             None => 0.0,
         };
-        let mut speed = car.steering_speed;
-        if (target - car.steer) * car.steer < -0.000_001 {
-            speed *= car.steer.abs() * 2.0 + 1.0;
-        }
-        let step = (target - car.steer).signum() * speed * STEP;
-        car.steer = if (car.steer + step - target).signum() != (car.steer - target).signum() { target } else { car.steer + step };
+        car.steer = keep_steer(car.steer, target, car.steering_speed);
 
         // Колёса: руль поворачивает рамку шарнира вокруг «вверх» корпуса; мотор (`_KeepGearBox`: у оригинала все колёса
         // ведущие) гонит колесо к оборотам двигателя с моментом передачи; тормоз — тот же мотор к нулю. Сопротивление
@@ -2303,6 +2307,24 @@ format!("коллайдеров {}, тел {}, пар {} (с телами на �
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Руль в покое стоит ровно в нуле, доходит до цели и не перелетает её.
+    #[test]
+    fn steer_rests_at_target() {
+        let mut s = 0.0;
+        for _ in 0..10 {
+            s = keep_steer(s, 0.0, 0.8);
+            assert_eq!(s, 0.0);
+        }
+        for _ in 0..120 {
+            s = keep_steer(s, 0.5, 0.8);
+        }
+        assert_eq!(s, 0.5);
+        for _ in 0..120 {
+            s = keep_steer(s, 0.0, 0.8);
+        }
+        assert_eq!(s, 0.0);
+    }
 
     /// Ратуша (`townhall`): сетка столкновений закрывает только часть дома, остальное — коробки модели; ставятся и то,
     /// и другое (`LinkNodeCollisionGeomsToCell`), иначе в пристройку можно въехать.

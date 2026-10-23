@@ -1710,7 +1710,7 @@ pub struct Drive {
     composites: Vec<Composite>,
     ragdolls: Vec<Ragdoll>,
     /// Погибшие пешеходы, что станут куклами в `sync` (там есть их узлы): номер и толчок (откуда, сила).
-    pending_ragdolls: Vec<(i32, Option<(Vec3, f32)>)>,
+    pending_ragdolls: Vec<(i32, Option<(Vec3, f32)>, usize)>,
     /// Ломаемые объекты расстановки, сменившие состояние: обломки, эффекты, волна и провода — в `sync`.
     breaks: Vec<BreakEvent>,
     /// Ломаемые объекты из скрипта (`CreateNewObject`): номер -> модель и её коллайдеры; `SetEnabled`/`SetDestroyed`
@@ -3453,7 +3453,7 @@ impl Drive {
                 // `ai_ragdoll_shell_coeff`.
                 if let Some(&walker) = self.walker_colliders.get(&collider) {
                     let by = self.entity_of(shot.who);
-                    self.kill_walker(walker, by, Some((at, game.config_f32("ai_ragdoll_shell_coeff", 12.0))));
+                    self.kill_walker(walker, by, Some((at, game.config_f32("ai_ragdoll_shell_coeff", 12.0))), crate::anim::DEATH1);
                     return;
                 }
                 let Some((victim, part)) = self.owner_of(collider) else { return };
@@ -3511,7 +3511,7 @@ impl Drive {
         let by = attacker.filter(|_| gun.is_some()).and_then(|w| self.entity_of(w));
         // Толчок кукле — от места волны с её силой, не больше 20.
         for id in near {
-            self.kill_walker(id, by, Some((at, blast.force.min(20.0))));
+            self.kill_walker(id, by, Some((at, blast.force.min(20.0))), crate::anim::DEATH1);
         }
         // `BlastWave::Update`: эффект волны (`Effect`) на первом шаге.
         if let Some(effect) = blast.proto.and_then(|p| game.prototype_order().get(p)).and_then(|p| game.prototype_attr(p, "Effect")).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
@@ -4527,6 +4527,12 @@ impl Drive {
                 let _ = target;
                 if let Some(h) = self.target_health.get_mut(t) {
                     *h = 0.0;
+                }
+                // Модели турели (основание, орудие, дот) — её расстановки, у них может не быть своего имени объекта: убранная
+                // засада пропадает целиком, а не стоит разбитой.
+                for (i, _) in level.placements.iter().enumerate().filter(|(_, p)| p.owner == Some(t)) {
+                    self.physics.remove_placement(i);
+                    self.hidden_placements.push(i);
                 }
             }
             println!("баррикада {name} убрана (Probability)");
@@ -5949,7 +5955,8 @@ impl Drive {
     /// Эффект удара машины (`vehiclecolliders.cpp`): о машину и свободное тело — `ET_PS_VEHICLESPARKLE` (до 10 м/с —
     /// `_SLOW`, до 1 м/с — ничего), о постройку — `ET_PS_STATICSSPARKLE`, о дорогу — `ET_PS_ROADSPARKLE`, о рельеф быстрее
     /// 10 м/с — `ET_PS_<брызги грунта>SPARKLE`, об устоявший ломаемый объект быстрее 1 м/с — `ET_PS_<EffectType>VEHICLEHIT`.
-    /// У каждой машины эффект удара не чаще раза в 0,1 с (`CanCreateCollisionEffect`).
+    /// У каждой машины эффект удара не чаще раза в 0,1 с (`CanCreateCollisionEffect`); касание разбирается каждый шаг, пока
+    /// длится, — таран со скрежетом звучит `_SLOW` (у CR быстрый `ET_PS_VEHICLESPARKLE` переопределён без звука).
     fn crash_effect(&mut self, game: &Game, level: &Level, impact: &physics::Impact) {
         let Some((victim, _)) = self.owner_of(impact.collider) else { return };
         let can = |d: &Drive, w: Who| d.unit(w).is_some_and(|u| d.clock - u.last_fx > 0.1);
@@ -5982,6 +5989,9 @@ impl Drive {
         let clock = self.clock;
         if let Some(u) = self.unit_mut(victim) {
             u.last_fx = clock;
+        }
+        if std::env::var_os("EXM_DEBUG_CRASH").is_some() {
+            println!("t={clock:.2} с: удар {:?} — {name}, сближение {speed:.1} м/с", victim);
         }
         self.effect(&name, at);
     }
@@ -6309,19 +6319,21 @@ impl Drive {
         }
         // Наехавшую машину кукла не толкает: её расталкивает сам корпус.
         for (id, by) in killed {
-            self.kill_walker(id, by, None);
+            self.kill_walker(id, by, None, crate::anim::DEATH2);
         }
     }
 
     /// Гибель пешехода (`PhysicUnit::SetState(DEAD)`): событие смерти, у убитого игроком — статистика `PeoplesKilled`;
     /// тело становится куклой (`RagDoll`) с позой этого кадра и толчком `cause` (`m_initVelocities`), пешеход убирается.
-    fn kill_walker(&mut self, id: i32, by: Option<i32>, cause: Option<(Vec3, f32)>) {
+    /// Узлу — действие гибели `action` (`SetProperty(8708)`: давят — `AT_DEATH2`, пуля и волна — `AT_DEATH1`): его эффекты
+    /// в `animmodels.xml` — крик и стон (`ET_PS_MANDEATH`, `ET_PS_MANDEATH_GUN`).
+    fn kill_walker(&mut self, id: i32, by: Option<i32>, cause: Option<(Vec3, f32)>, action: usize) {
         let Some(script) = self.script.as_ref() else { return };
         let mut sh = script.shared.borrow_mut();
         let sh = &mut *sh;
         let Some(w) = sh.world.walkers.get_mut(&id).filter(|w| w.dead.is_none()) else { return };
         w.dead = Some(60.0);
-        self.pending_ragdolls.push((id, cause));
+        self.pending_ragdolls.push((id, cause, action));
         let name = sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default();
         if let Some(e) = sh.world.get_mut(id) {
             e.alive = false;
@@ -7850,13 +7862,14 @@ impl Drive {
                 self.walker_colliders.retain(|_, w| *w != id);
             }
         }
-        for (id, cause) in std::mem::take(&mut self.pending_ragdolls) {
+        for (id, cause, action) in std::mem::take(&mut self.pending_ragdolls) {
             let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { break };
             let Some((pos, rot, proto, model)) = shared.borrow().world.get(id).map(|e| (e.pos, e.rot, e.prototype.clone(), e.model.clone())) else { continue };
             let model = model.or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase));
             // Узел пешехода переходит кукле (`m_physicBody->m_Node = nullptr`), пешеход убирается.
             if let (Some(model), Some(handle)) = (model, self.placed_models.remove(&id)) {
                 let mass = game.prototype_f32(&proto, "Mass").unwrap_or(1.0);
+                renderer.set_dynamic_effect_actions(game, handle, &[action]);
                 if let Some(r) = self.spawn_ragdoll(game, renderer, "RagDoll", &model, Some(handle), Mat4::from_rotation_translation(rot, pos), mass, 1.0, false, None) {
                     if let Some((at, force)) = cause {
                         self.ragdoll_impulse(r, at, force);

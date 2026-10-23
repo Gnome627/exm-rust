@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.1";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.2";
 
 mod camera;
 mod cinematic;
@@ -354,6 +354,7 @@ fn main() -> Result<()> {
     }
     let started = Instant::now();
     let game = Game::open(Game::locate(args.game.as_deref())?)?;
+    crash_log(&game.root);
     // Настройки игрока: сложность и прочее — сразу (`PP_DIFFICULTY_LEVEL` профиля).
     let settings = settings::Settings::load(&game);
     game.difficulty.set(settings.difficulty);
@@ -749,8 +750,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     renderer.remember_camera(&step_camera);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &level, &mut renderer);
-                    // Анимации моделей идут временем игры; в паузе стоят (в городе — идут, как катсцена).
-                    renderer.animate(if paused { 0 } else { (physics::STEP * 1000.0).round() as u32 });
+                    // Анимации моделей и частицы идут временем игры и в паузе стоят. Панель города модальная
+                    // (`ShowWindow(IW_DLG_MOTHER_PANEL, …, pause)` → `Pause()`, масштаб времени 0): в городе стоят
+                    // и они; идут только под катсценой города.
+                    let frozen = modal || (hud.inventory_open() && !(drive.in_town.is_some() && drive.cinematic_mode()));
+                    renderer.animate(if frozen { 0 } else { (physics::STEP * 1000.0).round() as u32 });
                     // Кадров между снимками не рисуется, а записи в буферы (`write_buffer`) копятся в очереди до
                     // отправки: пустая отправка с опросом их отпускает (в окне это делает каждый кадр).
                     renderer.queue.submit([]);
@@ -1668,8 +1672,10 @@ impl App {
             drive.physics.render_alpha = Some(state.pending / physics::STEP);
             drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
             drive.sync(&self.game, &self.level, &mut state.renderer);
-            // Анимации моделей (`SgAnimatedModelNode::Think`): в паузе вне города стоят.
-            state.anim_ms += if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt * 1000.0 };
+            // Анимации моделей (`SgAnimatedModelNode::Think`) и частицы: в паузе стоят, в городе тоже — панель города
+            // модальная и держит таймер (`MotherPanel` → `Pause()`); идут только под катсценой города.
+            let town_cine = drive.in_town.is_some() && drive.cinematic_mode() && !waits;
+            state.anim_ms += if modal && !town_cine { 0.0 } else { dt * 1000.0 };
             let whole = state.anim_ms.floor();
             state.anim_ms -= whole;
             state.renderer.animate(whole as u32);
@@ -2208,6 +2214,26 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Падение — в `exm_crash.log` в корне игры: окно без консоли теряет текст паники. Пишется текст, место, поток и
+/// стек (сборка с отладочной информацией — с именами функций); файл дописывается, старые падения остаются.
+fn crash_log(root: &std::path::Path) {
+    let path = root.join("exm_crash.log");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let stack = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "=== {RELEASE}, unix {when}, поток {thread}
+{info}
+{stack}
+");
+        }
+        previous(info);
+    }));
 }
 
 /// Строка в `exm_perf.log` в корне игры (файл начинается заново при каждом запуске).

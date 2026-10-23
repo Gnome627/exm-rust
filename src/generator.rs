@@ -523,4 +523,26 @@ mod tests {
         assert!(catalog.wares.iter().any(|w| w.proto.eq_ignore_ascii_case("potato")));
         assert!(catalog.wares.windows(2).all(|w| w[0].price <= w[1].price));
     }
+
+    /// У машин банд (`*EnemySpawn`, `BugForSale`) орудий по умолчанию нет — все орудия ставит генератор, и собранная
+    /// машина без них в бой выйти не должна.
+    #[test]
+    fn gang_vehicles_are_built_armed() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let catalog = Catalog::load(&game);
+        let items = Catalog2::load(&game);
+        let mut rand = Rand::new(11);
+        for gen in ["FelixsGangSmallGenerator", "FelixsGangGenerator", "r1m2BanditsGangGenerator", "ARGangGenerator", "r3_BanditesGenerator"] {
+            for rest in [500.0, 2_000.0, 5_000.0, 20_000.0] {
+                for _ in 0..10 {
+                    for m in catalog.generate(&game, &items, gen, rest, &mut rand) {
+                        let defaults = default_parts(&game, &m.proto);
+                        let refit: Vec<(String, String)> = m.parts.clone().into_iter().filter(|(s, p)| defaults.get(s) != Some(p)).collect();
+                        let spec = crate::vehicle::build_with(&game, &m.proto, &refit).unwrap();
+                        assert!(spec.parts.iter().any(|p| matches!(p.role, crate::vehicle::Role::Gun)), "{gen} на {rest}: {} {:?}", m.proto, m.parts);
+                    }
+                }
+            }
+        }
+    }
 }
