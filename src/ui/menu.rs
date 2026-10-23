@@ -457,6 +457,9 @@ pub struct Menu {
     /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
     profiles_wnd: Option<usize>,
     new_profile_wnd: Option<usize>,
+    /// Окна нового профиля: поверх окна профилей (`IW_WND_NEW_PROFILE`, с подложкой `wndBg`, затемняющей его) и одно
+    /// над главным меню (`IW_WND_NEW_PROFILE_ALONE`); `new_profile_wnd` — то, что показано или покажется.
+    new_profile_wnds: [Option<usize>; 2],
     pub profile: Option<String>,
     /// Время меню (секунды настоящего времени, `GetCurTimeUnscaled`), его двигает `frame`.
     clock: f32,
@@ -504,6 +507,10 @@ impl Menu {
             for item in doc.children_named("Item") {
                 if let (Some(class), Some(file)) = (item.attr("class"), item.attr("file")) {
                     files.entry(class.to_string()).or_insert_with(|| file.to_string());
+                    // У одного класса бывает несколько окон (`NewProfileWnd`: `IW_WND_NEW_PROFILE` и `_ALONE`) — и по `id`.
+                    if let Some(id) = item.attr("id") {
+                        files.entry(id.to_string()).or_insert_with(|| file.to_string());
+                    }
                 }
             }
         }
@@ -522,6 +529,7 @@ impl Menu {
         let credits_wnd = load(&mut ui, "CreditsWnd");
         let profiles_wnd = load(&mut ui, "ChangeProfileWnd");
         let new_profile_wnd = load(&mut ui, "NewProfileWnd");
+        let new_profile_alone = load(&mut ui, "IW_WND_NEW_PROFILE_ALONE");
         let load_wnd = load(&mut ui, "LoadWnd");
         // Меню в игре строится кодом (`CreateGameMenuWnd`): окно с панелью `PaneMenu`.
         let mut gm = blank("GameMenuWnd", Rect::new(0.0, 0.0, GAME_MENU_W, 630.0), WS_IS_VISIBLE | 0x4E00, "PaneMenu");
@@ -581,12 +589,14 @@ impl Menu {
             shots: [None; 2],
             profiles_wnd: None,
             new_profile_wnd: None,
+            new_profile_wnds: [None; 2],
             profile: crate::settings::current_profile(game),
             clock: 0.0,
         };
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
-        for w in [menu.main, difficulty, options, save, load_wnd, profiles_wnd, new_profile_wnd].into_iter().flatten() {
+        menu.new_profile_wnds = [new_profile_wnd, new_profile_alone.or(new_profile_wnd)];
+        for w in [menu.main, difficulty, options, save, load_wnd, profiles_wnd, new_profile_wnd, new_profile_alone].into_iter().flatten() {
             menu.register(game, w);
         }
         for p in pages.iter().flatten() {
@@ -784,8 +794,16 @@ impl Menu {
         // `ProfileManager::Init`: профилей нет — сразу окно нового профиля (`IW_WND_NEW_PROFILE_ALONE`), отменить
         // его нельзя, пока профиль не создан: без профиля игре некуда писать сейвы.
         if self.profile.is_none() {
-            self.show(game, Top::NewProfile);
+            self.show_new_profile(game);
         }
+    }
+
+    /// Окно нового профиля: поверх окна профилей — `IW_WND_NEW_PROFILE`, иначе — `IW_WND_NEW_PROFILE_ALONE`
+    /// (`ProfileManager::Init`, `DeleteProfile`: `IW_WND_NEW_PROFILE_ALONE - changeProfileVisible`).
+    fn show_new_profile(&mut self, game: &Game) {
+        let over_profiles = self.shown.contains(&Top::Profiles);
+        self.new_profile_wnd = self.new_profile_wnds[usize::from(!over_profiles)];
+        self.show(game, Top::NewProfile);
     }
 
     /// Новая игра началась: окна меню закрыты.
@@ -1410,7 +1428,7 @@ impl Menu {
                     self.fill_profiles(game);
                     // Удалён последний: окно нового профиля поверх окна профилей (`IW_WND_NEW_PROFILE`), без отмены.
                     if self.profile.is_none() {
-                        self.show(game, Top::NewProfile);
+                        self.show_new_profile(game);
                     }
                 }
             }
@@ -1693,7 +1711,7 @@ impl Menu {
                         self.ask(game, &text, 2, Ask::DeleteProfile(p));
                     }
                 }
-                "btnCreate" => self.show(game, Top::NewProfile),
+                "btnCreate" => self.show_new_profile(game),
                 "btnExit" => self.hide(Top::Profiles),
                 _ => {}
             },
@@ -2960,6 +2978,10 @@ mod tests {
         assert_eq!(m.profile, None);
         m.open_main(&game);
         assert_eq!(m.top(), Some(Top::NewProfile));
+        // Над главным меню — окно `IW_WND_NEW_PROFILE_ALONE`: без подложки `wndBg`, что затемняет окно профилей.
+        let alone = m.new_profile_wnd.expect("окно нового профиля");
+        assert_eq!(Some(alone), m.new_profile_wnds[1]);
+        assert!(m.ui.find(alone, "wndBg").is_none());
         let cancel = find(&m, Top::NewProfile, "btnCancel");
         assert!(m.ui.wnds[cancel].style & WS_DISABLE != 0);
         m.key(&game, KeyCode::Escape, true);
@@ -2978,6 +3000,10 @@ mod tests {
         m.answered(&game, 1);
         assert_eq!(m.profile, None);
         assert_eq!(m.top(), Some(Top::NewProfile));
+        // Поверх окна профилей — обычное окно, с подложкой.
+        let over = m.new_profile_wnd.expect("окно нового профиля");
+        assert_eq!(Some(over), m.new_profile_wnds[0]);
+        assert!(m.ui.find(over, "wndBg").is_some());
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 }
