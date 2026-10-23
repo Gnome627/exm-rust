@@ -410,6 +410,8 @@ pub struct Renderer {
     /// Что было видно в последнем кадре (`SgNode::m_frameVisible`): боковые грани пирамиды камеры, камера, взгляд и
     /// глубина тумана. До первого кадра — ничего.
     last_view: Option<([glam::Vec4; 4], Vec3, Vec3, f32)>,
+    /// Камера прошлого кадра: обратная матрица вида и проекции и место — для лучей через экран (`Unproject`).
+    last_camera: Option<(Mat4, Vec3)>,
     /// Модели (статика, потом подвижные), попавшие в прошлый кадр: вершины анимаций пересчитываются только им
     /// (`SgAnimatedModelNode::Think` вне кадра не идёт — узел догоняет время, когда снова виден). Пусто — все.
     seen: Vec<bool>,
@@ -1317,6 +1319,7 @@ impl Renderer {
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             film_on: false,
             last_view: None,
+            last_camera: None,
             seen: Vec::new(),
             lightmap_view: lightmap,
             previews: HashMap::new(),
@@ -1813,6 +1816,35 @@ impl Renderer {
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Stop { key, immediate: false });
         }
+    }
+
+    /// Узел `start_node` убран сразу (`UnlinkNode` + `RemoveNode`): частицы пропадают, звук глохнет.
+    pub fn remove_node(&mut self, key: u64) {
+        self.particles.stop(key, true);
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Stop { key, immediate: true });
+        }
+    }
+
+    /// Луч из камеры прошлого кадра через точку экрана (`Renderer::Unproject` оригинала; доли ширины и высоты, верх —
+    /// 0): место камеры и направление.
+    pub fn screen_ray(&self, x: f32, y: f32) -> Option<(Vec3, Vec3)> {
+        let (inverse, eye) = self.last_camera?;
+        let (nx, ny) = (x * 2.0 - 1.0, 1.0 - y * 2.0);
+        let near = inverse.project_point3(Vec3::new(nx, ny, 0.0));
+        let far = inverse.project_point3(Vec3::new(nx, ny, 1.0));
+        Some((eye, (far - near).normalize_or_zero()))
+    }
+
+    /// Камера для лучей через экран, когда кадр не рисуется (прогон рисует только последний).
+    pub fn remember_camera(&mut self, camera: &Camera) {
+        let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
+        self.last_camera = Some((camera.view_proj(aspect).inverse(), camera.pos));
+    }
+
+    /// Ширина кадра в точках.
+    pub fn width(&self) -> u32 {
+        self.size.0
     }
 
     /// `RemoveNode` прикреплённого эффекта: пропадает сразу.
@@ -2382,6 +2414,7 @@ impl Renderer {
         // Частицы кадра: билборды к камере (её право и верх).
         let (fwd, right) = (camera.forward(), camera.right());
         self.eye = camera.pos;
+        self.particles.pixel = 2.0 * (camera.fov_y().to_radians() * 0.5).tan() / self.size.1.max(1) as f32;
         let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y));
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
@@ -2503,6 +2536,7 @@ impl Renderer {
             let planes = side_planes(camera.view_proj(aspect));
             let far = self.globals.params[3];
             self.last_view = Some((planes, camera.pos, camera.forward(), far));
+            self.last_camera = Some((camera.view_proj(aspect).inverse(), camera.pos));
             let visible: Vec<Vec<std::ops::Range<u32>>> = self
                 .models
                 .iter()

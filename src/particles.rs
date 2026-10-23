@@ -1083,6 +1083,8 @@ pub struct Particles {
     ground: Option<Ground>,
     /// Сколько миллисекунд ещё не отдано частицам (шаг — целые мс, как `Think`).
     pending_ms: u32,
+    /// Размер точки экрана на расстоянии 1 от камеры (`2·tg(fov/2) / высота`): линии дождя толщиной в точку.
+    pub pixel: f32,
 }
 
 /// Период луча свечения (`ParticlesList::m_TLM(0x1F4)`), с.
@@ -1110,7 +1112,7 @@ impl Particles {
                 }
             }
         }
-        Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0 }
+        Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0, pixel: 0.002 }
     }
 
     fn system(&mut self, game: &Game, id: &str) -> Option<usize> {
@@ -1470,14 +1472,19 @@ impl Particles {
                 Self::push(out, sys, true, &v);
             }
             Class::Rain => {
-                // Капля — отрезок вверх на свой размер, сверху прозрачный; узкой полосой к камере.
+                // `RainPS::Render`: капля — линия (`M3DPT_LINELIST`) вверх на свой размер, внизу цвета частицы, вверху
+                // прозрачная чёрная, текстура белая. Линия — полосой к камере шириной в точку экрана.
                 for p in &l.particles {
                     let a = world(p);
                     let b = a + Vec3::Y * p.size;
-                    let side = (b - a).cross(cam - a).normalize_or_zero() * 0.01;
+                    let side = (b - a).cross(cam - a).normalize_or_zero() * (0.5 * self.pixel * (a - cam).length());
                     Self::quad(&mut v, [a - side, a + side, b + side, b - side], [p.clr, p.clr, 0, 0], [[0.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 1.0]], sh);
                 }
-                Self::push(out, sys, true, &v);
+                if !v.is_empty() {
+                    let first = out.vertices.len() as u32;
+                    out.vertices.extend_from_slice(&v);
+                    out.draws.push(Draw { texture: None, blend: sys.blend, depth: true, first, count: v.len() as u32 });
+                }
             }
             Class::LandSprite => {
                 // Пятно на земле (`LandSpritePS::Render`): шейдер `roadSprite.fx` (свет пыли и туман, подъём 0,05) —

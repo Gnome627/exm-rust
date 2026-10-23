@@ -698,10 +698,18 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     hud.close_modals(&drive);
                     let t1 = Instant::now();
                     // Лучи свечений идут к камере: в прогоне кадр рисуется только в конце, место камеры — каждый шаг.
-                    renderer.eye = match args.cam {
-                        Some([x, y, z, _, _]) => Vec3::new(x, y, z),
-                        None => drive.chase(0.0, &level).0,
+                    // Камера шага — и для лучей через экран (дождь, молнии).
+                    let step_camera = match args.cam {
+                        Some([x, y, z, yaw, pitch]) => Camera::new(Vec3::new(x, y, z), yaw, pitch),
+                        None => {
+                            let (pos, target) = drive.chase(0.0, &level);
+                            let mut c = Camera::new(pos, 0.0, 0.0);
+                            c.look_at(target);
+                            c
+                        }
                     };
+                    renderer.eye = step_camera.pos;
+                    renderer.remember_camera(&step_camera);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &level, &mut renderer);
                     // Анимации моделей идут временем игры; в паузе стоят (в городе — идут, как катсцена).

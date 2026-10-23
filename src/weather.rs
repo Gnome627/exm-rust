@@ -105,8 +105,19 @@ struct Thunder {
     started: i64,
     active: bool,
     lerp: f32,
-    /// Эффектов молнии: `ET_PS_LIGHT_WEATHER1` и `lightEffectName1…N` из погоды.
-    effects: usize,
+    /// Эффекты молнии: `ET_PS_LIGHT_WEATHER1` (`DefaultInitialize`) и `lightEffectName1…N` из погоды — список не
+    /// сбрасывается перед чтением, как у оригинала.
+    effects: Vec<String>,
+}
+
+/// Ненастье (`WeatherInclement`): эффект частиц (`inclementWeatherPS`) в `density` узлах (1…10) и звук (`soundName`),
+/// все — в `distance` (0…100) от камеры вдоль луча через середину верха экрана.
+#[derive(Clone)]
+pub struct Inclement {
+    pub effect: String,
+    pub sound: String,
+    pub density: usize,
+    pub distance: f32,
 }
 
 impl Thunder {
@@ -139,6 +150,7 @@ pub struct Kind {
     lightmaps: [String; 4],
     clouds: [String; 4],
     pub wind: Wind,
+    pub inclement: Option<Inclement>,
     thunder: Option<Thunder>,
 }
 
@@ -186,13 +198,32 @@ impl Kind {
             "WeatherInclement" | "WeatherThunderstorm" => item.attr_f32("reduceDistFactor").unwrap_or(1.0),
             _ => 1.0,
         };
+        let inclement = matches!(class.as_str(), "WeatherInclement" | "WeatherThunderstorm").then(|| Inclement {
+            effect: item.attr("inclementWeatherPS").unwrap_or("ET_PS_RAIN_WEATHER").trim().to_string(),
+            sound: item.attr("soundName").unwrap_or("ET_S_RAIN").trim().to_string(),
+            density: item.attr("density").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(5).clamp(1, 10) as usize,
+            distance: item.attr_f32("distance").unwrap_or(20.0),
+        });
         if class == "WeatherThunderstorm" {
-            let mut t = Thunder { min_duty: 300, max_duty: 600, min_period: 30_000, max_period: 60_000, worktime: 0, timeout: 0, last: 0, started: 0, active: false, lerp: 0.0, effects: 1 };
+            let mut t = Thunder {
+                min_duty: 300,
+                max_duty: 600,
+                min_period: 30_000,
+                max_period: 60_000,
+                worktime: 0,
+                timeout: 0,
+                last: 0,
+                started: 0,
+                active: false,
+                lerp: 0.0,
+                effects: vec!["ET_PS_LIGHT_WEATHER1".to_string()],
+            };
             t.redraw(rand);
             let int = |name: &str, d: i32| item.attr(name).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
             (t.min_duty, t.max_duty, t.min_period, t.max_period) = (int("minThunderDuty", t.min_duty), int("maxThunderDuty", t.max_duty), int("minThunderPeriod", t.min_period), int("maxThunderPeriod", t.max_period));
             t.redraw(rand);
-            t.effects = 1 + item.attr("lightEffectCount").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
+            let count = item.attr("lightEffectCount").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
+            t.effects.extend((1..=count).filter_map(|i| item.attr(&format!("lightEffectName{i}")).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)));
             thunder = Some(t);
         }
         Kind {
@@ -208,6 +239,7 @@ impl Kind {
             lightmaps: std::array::from_fn(|_| "LoadMe.txt".to_string()),
             clouds: std::array::from_fn(|_| "LoadMe.txt".to_string()),
             wind: Wind::read(item.child("WindInfo")),
+            inclement,
             thunder,
         }
     }
@@ -249,6 +281,10 @@ pub struct Weather {
     sun: Sun,
     /// Лайтмап и облака надо перечитать (`m_isWeatherActual`).
     pub stale: bool,
+    /// Молнии, начатые на шаге: эффект и столбец экрана (`rand() % r_width`) — их ставит бой по камере.
+    pub lightning: Vec<(String, u32)>,
+    /// Ширина экрана в точках для столбца молнии (`r_width`).
+    pub screen_width: u32,
 }
 
 impl Weather {
@@ -279,7 +315,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true };
+        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024 };
         w.set_active(current);
         Some(w)
     }
@@ -356,13 +392,13 @@ impl Weather {
             if now_ms - t.last > t.timeout as i64 {
                 t.redraw(rand);
                 (t.active, t.started, t.last, t.lerp) = (true, now_ms, now_ms, 1.0);
-                // Частицы молний — этап 6, но `rand()` на них тратится: сколько (`% 4`), какая
-                // (если их больше одной) и куда по ширине экрана.
-                for _ in 0..rand.next() % 4 {
-                    if t.effects > 1 {
-                        rand.next();
+                // Молнии: сколько (`% 4`), какая (если их больше одной) и в каком столбце экрана.
+                if !t.effects.is_empty() {
+                    for _ in 0..rand.next() % 4 {
+                        let index = if t.effects.len() > 1 { rand.next() as usize % t.effects.len() } else { 0 };
+                        let column = rand.next() % self.screen_width.max(1);
+                        self.lightning.push((t.effects[index].clone(), column));
                     }
-                    rand.next();
                 }
             }
             let elapsed = now_ms - t.started;

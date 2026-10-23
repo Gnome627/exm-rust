@@ -1799,6 +1799,9 @@ pub struct Drive {
     splash_free: Vec<u64>,
     /// Следы колёс (`WheelTraceMgr`) и номер шага для них (`m_lastFramestamp`: пропущенный шаг обрывает след).
     traces: crate::traces::WheelTraces,
+    /// Узлы ненастья (частицы и звук) и для какой погоды они заведены.
+    rain_nodes: Vec<u64>,
+    rain_for: Option<usize>,
     trace_step: u64,
     wheel_hit_timer: HashMap<(physics::RigidBodyHandle, usize), f32>,
     /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
@@ -2185,6 +2188,8 @@ impl Drive {
             node_moves: Vec::new(),
             splash_free: Vec::new(),
             traces: Default::default(),
+            rain_nodes: Vec::new(),
+            rain_for: None,
             trace_step: 0,
             wheel_hit_timer: HashMap::new(),
             seed: 0x2545_f491,
@@ -5457,6 +5462,58 @@ impl Drive {
         true
     }
 
+    /// Узлы ненастья и молнии. Дождь (`WeatherInclement`): `density` узлов эффекта и узел звука заводятся при смене
+    /// погоды (прежние убираются сразу, `TurnOffEffects`) и каждый кадр стоят в `distance` (0…100) от камеры вдоль луча
+    /// через середину верха экрана. Молния (`WeatherThunderstorm::Render`): эффект на 95% дальности обзора
+    /// (`GetDrawRadiusCells` клеток по 128) по лучу через свой столбец экрана на половине высоты, в 300 над землёй с
+    /// постройками (`GetHeightWithCollisions`), доигрывает и убирается сам. Гром — звук эффекта (`S_THUNDER`,
+    /// `thunder01.wav` в `sounds.xml`, группа `WEATHER` слышна на 5,5 км): у оригинала он не звучал никогда (в
+    /// `servers.xml` карт `S_THUNDER` записан без файла), здесь звуки берутся из `sounds.xml` — по просьбе пользователя
+    /// гром звучит.
+    fn sync_inclement(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        let current = self.weather.as_ref().map(|w| w.current);
+        if self.rain_for != current {
+            for key in std::mem::take(&mut self.rain_nodes) {
+                renderer.remove_node(key);
+            }
+            self.rain_for = current;
+            if let Some(inc) = self.weather.as_ref().and_then(|w| w.kind().inclement.clone()) {
+                if renderer.has_effect(&inc.effect) {
+                    for _ in 0..inc.density {
+                        self.rain_nodes.push(renderer.start_node(game, &inc.effect, Mat4::IDENTITY));
+                    }
+                }
+                if renderer.has_effect(&inc.sound) {
+                    self.rain_nodes.push(renderer.start_node(game, &inc.sound, Mat4::IDENTITY));
+                }
+            }
+        }
+        let Some(w) = self.weather.as_mut() else { return };
+        w.screen_width = renderer.width();
+        if let (Some(inc), Some((eye, finger))) = (w.kind().inclement.as_ref(), renderer.screen_ray(0.5, 0.0)) {
+            let at = Mat4::from_translation(eye + finger * inc.distance.clamp(0.0, 100.0));
+            for &key in &self.rain_nodes {
+                renderer.move_node(key, at);
+            }
+        }
+        let lightning = std::mem::take(&mut w.lightning);
+        if lightning.is_empty() {
+            return;
+        }
+        let divider = game.config_f32("lsViewDistanceDivider", 1.0);
+        let cells = ((divider * game.config_f32("r_drawDistanceScale", 8.0) + 4.0) as i32).max(4).min(game.config_f32("r_drawDistanceMaxCells", 12.0) as i32);
+        let dist = cells as f32 * 128.0 * 0.95;
+        let width = w.screen_width.max(1) as f32;
+        for (effect, column) in lightning {
+            let Some((eye, finger)) = renderer.screen_ray(column as f32 / width, 0.5) else { continue };
+            let (x, z) = (eye.x + finger.x * dist, eye.z + finger.z * dist);
+            const TOP: f32 = 3000.0;
+            let ground = self.physics.static_ray(Vec3::new(x, TOP, z), -Vec3::Y, TOP + 100.0).map_or(level.terrain.height(x, z), |d| TOP - d);
+            println!("погода: молния {effect} в {x:.0} {z:.0}, над землёй {ground:.0}");
+            self.effects.push((effect, Mat4::from_translation(Vec3::new(x, ground + 300.0, z))));
+        }
+    }
+
     /// Погода за шаг: просьбы скриптов (`UpdateWeather` — время суток заново, `SetWeather` — другая
     /// погода и время суток) и шаг самой погоды (ветер, молнии, облака; `UpdateWheatherParticles`).
     fn update_weather(&mut self) {
@@ -5965,6 +6022,8 @@ impl Drive {
     }
 
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        // Молнии — в разовые эффекты до их разбора: картинку ставит `sync_effects`, звук берёт тот же список.
+        self.sync_inclement(game, level, renderer);
         self.sync_effects(game, renderer);
         for p in std::mem::take(&mut self.hidden_placements) {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
