@@ -1311,8 +1311,10 @@ impl combat::View for SceneView<'_> {
         self.unit(id).and(self.fighters.get(&id)).map(|f| f.range)
     }
 
+    /// `GetHeightWithCollisions(x, z, false)`: луч сверху с 3000 м по неподвижному — рельеф, дороги, постройки.
     fn height(&self, x: f32, z: f32) -> f32 {
-        self.level.terrain.height(x, z)
+        const TOP: f32 = 3000.0;
+        self.drive.physics.static_ray(Vec3::new(x, TOP, z), -Vec3::Y, TOP + 100.0).map_or_else(|| self.level.terrain.height(x, z), |d| TOP - d)
     }
 
     fn land(&self) -> f32 {

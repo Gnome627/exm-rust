@@ -334,6 +334,7 @@ pub trait View {
     fn max_speed(&self, id: i32) -> f32;
     /// Дальность стрельбы цели (`GetMaxFiringRangeAI` машины или турели).
     fn range(&self, id: i32) -> Option<f32>;
+    /// Высота земли с постройками и дорогами (`GetHeightWithCollisions`).
     fn height(&self, x: f32, z: f32) -> f32;
     /// Сторона карты, м.
     fn land(&self) -> f32;
