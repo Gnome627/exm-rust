@@ -1799,8 +1799,8 @@ pub struct Drive {
     splash_free: Vec<u64>,
     wheel_hit_timer: HashMap<(physics::RigidBodyHandle, usize), f32>,
     /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
-    /// (`BulletLauncher`: `barrelNode->AddChild(tracerNode)`) и едет с машиной; у машины концы — в осях её корпуса,
-    /// у турели — в мире.
+    /// (`BulletLauncher`: `barrelNode->AddChild(tracerNode)`) и едет с машиной: у машины начало — в осях её корпуса,
+    /// конец — точка попадания в мире (`SpecifyTracer`: частицы протянуты к ней); у турели оба — в мире.
     tracers: Vec<(Vec3, Vec3, f32, Option<physics::RigidBodyHandle>)>,
     seed: u32,
     pub shots: u32,
@@ -3599,12 +3599,13 @@ impl Drive {
         }
     }
 
-    /// Трассер от `from` до `to` (мир): у машины — в осях её корпуса `owner`, чтобы ехал с ней.
+    /// Трассер от `from` до `to` (мир): у машины начало — в осях её корпуса `owner`, чтобы ехало с ней; конец
+    /// остаётся в мире — в осях корпуса он мотался за поворотом и креном машины на сотни метров дальности.
     fn push_tracer(&mut self, who: Who, owner: Mat4, from: Vec3, to: Vec3, life: f32) {
         match self.unit(who).map(|u| u.car.body()) {
             Some(body) => {
                 let inverse = owner.inverse();
-                self.tracers.push((inverse.transform_point3(from), inverse.transform_point3(to), life, Some(body)));
+                self.tracers.push((inverse.transform_point3(from), to, life, Some(body)));
             }
             None => self.tracers.push((from, to, life, None)),
         }
@@ -6019,7 +6020,7 @@ impl Drive {
         renderer.set_tracers(self.tracers.iter().map(|&(a, b, _, body)| match body.filter(|&b| physics.has_body(b)) {
             Some(body) => {
                 let m = physics.body_transform(body);
-                (m.transform_point3(a), m.transform_point3(b))
+                (m.transform_point3(a), b)
             }
             None => (a, b),
         }));
