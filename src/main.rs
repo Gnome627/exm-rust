@@ -1513,9 +1513,10 @@ impl App {
             if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused {
                 drive.paused_tick(&self.game, &self.level);
             }
-            drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
-            // Кадр рисует тела между последними двумя шагами: на доле накопленного времени.
+            // Кадр рисует тела между последними двумя шагами: на доле накопленного времени. Катсцена после шага
+            // наводит камеру уже на них.
             drive.physics.render_alpha = Some(state.pending / physics::STEP);
+            drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
             drive.sync(&self.game, &self.level, &mut state.renderer);
             // Анимации моделей (`SgAnimatedModelNode::Think`): в паузе вне города стоят.
             state.anim_ms += if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt * 1000.0 };

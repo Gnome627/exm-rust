@@ -3296,6 +3296,17 @@ impl Drive {
     /// поворот камеры, панель катсцены).
     pub fn cinematic_frame(&mut self, dt: f32, after: bool) {
         let Some(script) = self.script.as_ref() else { return };
+        // Машины-цели — на месте, где их рисует кадр (`render_alpha`), а не после последнего шага.
+        {
+            let mut sh = script.shared.borrow_mut();
+            let targets = [sh.cine.cur.look_at_id, sh.cine.cur.base_id];
+            sh.cine_poses.clear();
+            for id in targets.into_iter().filter(|&id| id != -1) {
+                let Some(unit) = self.entities.iter().position(|e| *e == Some(id)).and_then(|n| self.unit_by_link(n)) else { continue };
+                let place = self.physics.car_transform(&unit.car);
+                sh.cine_poses.insert(id, (place.w_axis.truncate(), Quat::from_mat4(&place)));
+            }
+        }
         if after {
             script.cinematic_after(dt);
         } else {

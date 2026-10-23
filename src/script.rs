@@ -91,6 +91,9 @@ pub struct Shared {
     /// катсцены последнего шага скриптов (их же разбирают триггеры) — для боя: въезд в город.
     pub cine: crate::cinematic::Cinematic,
     pub cine_events: Vec<crate::cinematic::Event>,
+    /// Места машин-целей катсцены такими, как их рисует кадр (между двумя шагами мира): реестр знает место после
+    /// последнего шага, и камера, наведённая по нему на машину, нарисованную между шагами, дрожала.
+    pub cine_poses: HashMap<i32, (Vec3, Quat)>,
     /// Просьбы скриптов к камере игры: развернуть за машину игрока
     /// (`SetCameraBehindPlayerVehicle`), повернуть к объекту (`SetCameraDirectionToObj`).
     pub camera_behind: bool,
@@ -2010,10 +2013,14 @@ fn new_cinematic(root: &Path, map_dir: &Path) -> crate::cinematic::Cinematic {
 }
 
 /// Цели катсцены — куда смотреть и от чего считать точки (`_GetPointToLookAt`, `_GetBasePoint`):
-/// места живых объектов реестра.
+/// места живых объектов реестра (машины — как в кадре, `Shared::cine_poses`).
 fn cine_objects(sh: &mut Shared) {
     let ids = [sh.cine.cur.look_at_id, sh.cine.cur.base_id];
-    let objects = ids.iter().filter(|&&id| id != -1).filter_map(|&id| sh.world.get(id).filter(|e| e.alive).map(|e| (id, (e.pos, e.rot)))).collect();
+    let objects = ids
+        .iter()
+        .filter(|&&id| id != -1)
+        .filter_map(|&id| sh.world.get(id).filter(|e| e.alive).map(|e| (id, sh.cine_poses.get(&id).copied().unwrap_or((e.pos, e.rot)))))
+        .collect();
     sh.cine.set_objects(objects);
 }
 
@@ -2402,6 +2409,7 @@ impl Script {
             report: Report::default(),
             cine: new_cinematic(root, map_dir),
             cine_events: Vec::new(),
+            cine_poses: HashMap::new(),
             camera_behind: false,
             camera_to: None,
             cine_root: root.to_path_buf(),
