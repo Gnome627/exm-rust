@@ -1758,6 +1758,9 @@ pub struct Drive {
     /// Проверочный ключ `--skip-intro` и место `--car`: катсцены первой секунды карты кончаются
     /// сразу, машина через секунду встаёт в точку снова (конец вступления r1m1 ставит её на старт).
     pub skip_intro: Option<Option<[f32; 3]>>,
+    /// Кадр ещё не рисовался: сервер оригинала обновляется каждый кадр до отрисовки (`CWorld::Update`), поэтому
+    /// триггеры `GE_TIME_PERIOD` с `timeout="0"` (вступление r1m1 — `trFirstRolik`) срабатывают до первого кадра.
+    pub first_frame: bool,
     /// Модели пустышек скриптов (`DummyObject`) по номеру объекта и убранные (`Remove`) — их
     /// модели снимет `sync`.
     placed_models: HashMap<i32, usize>,
@@ -2162,6 +2165,7 @@ impl Drive {
             held: physics::Input::default(),
             cine_owned: false,
             skip_intro: None,
+            first_frame: true,
             placed_models: HashMap::new(),
             placed_moves: HashSet::new(),
             walker_bodies: HashMap::new(),

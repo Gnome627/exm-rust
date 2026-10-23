@@ -380,7 +380,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -986,6 +986,8 @@ struct App {
     fire: bool,
     /// Мышь захвачена окном: её движение вращает камеру без зажатой кнопки.
     captured: bool,
+    /// Мышь была у модального окна на прошлом кадре (меню, снаряжение, разговор, сообщение, справка).
+    ui_mouse: bool,
     speed: f32,
     last: Instant,
     /// Замер для заголовка окна: кадры, время игры (физика, скрипты) и подготовки отрисовки
@@ -1628,6 +1630,13 @@ impl App {
             if modal || drive.paused {
                 state.pending = 0.0;
             }
+            // Первый кадр карты, на который не пришлось шага мира: скрипты — с нулевым временем до отрисовки.
+            if drive.first_frame && !modal && !drive.paused {
+                drive.first_frame = false;
+                if state.pending < physics::STEP {
+                    drive.paused_tick(&self.game, &self.level);
+                }
+            }
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
             drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt }, false);
             while state.pending >= physics::STEP {
@@ -2001,6 +2010,16 @@ impl App {
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
                 }
+                // Модальное окно забирает мышь у камеры, кто бы его ни открыл — клавиша или скрипт (разговор после
+                // катсцены, `GUI_BeginModalDlg`); закрылось — мышь снова у камеры.
+                let ui_mouse = self.modal_running();
+                if ui_mouse != self.ui_mouse {
+                    self.ui_mouse = ui_mouse;
+                    self.release_input();
+                    if self.focused {
+                        self.capture(!ui_mouse);
+                    }
+                }
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
                 // Загрузка сейва (`LoadSavedGame`): кадр заставки карты сейва, игра из сейва.
@@ -2100,7 +2119,12 @@ impl App {
                         let dt_ms = self.ui_tick.elapsed().as_secs_f32() * 1000.0;
                         self.ui_tick = Instant::now();
                         // Спрятанный игроком интерфейс прячет и курсор (`SetCursorShow(false)`), пока не откроется окно.
-                        let hidden = state.hud.as_ref().is_some_and(|h| h.interface_hidden() && !h.inventory_open() && !h.msgbox_open() && !h.help_open());
+                        let window_open = state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.msgbox_open() || h.help_open());
+                        let hidden = state.hud.as_ref().is_some_and(|h| h.interface_hidden()) && !window_open;
+                        // Катсцена прячет курсор (`CinemaPanel`, `CinemaFadePanel`: `SetCursorShow(false)`), если поверх
+                        // неё не открыто окно или меню.
+                        let menu_shown = self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game);
+                        let hidden = hidden || state.drive.as_ref().is_some_and(|d| d.cinematic_mode()) && !window_open && !menu_shown;
                         let menu_ui = self.menu.as_mut().filter(|m| m.open() || !m.in_game).map(|m| &mut m.ui);
                         let ui = match menu_ui {
                             Some(u) => Some(u),
