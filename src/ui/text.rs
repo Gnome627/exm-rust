@@ -49,6 +49,31 @@ impl Font {
     }
 }
 
+/// Шрифт Windows по имени (`Application::SetFont`, `FONT_TYPE_WINDOWS`): высота — как у шрифтов схемы, начертание —
+/// бит 1 жирный, бит 2 курсив.
+pub fn system_font(face: &str, height: f32, style: u32) -> Option<Font> {
+    ttf(face, height, style).map(|f| Font { ttf: Some((face.to_string(), style, height as u32)), ..f })
+}
+
+/// Ширина знака (`GetTextExtent` одного знака) без разметки строк.
+pub fn char_width(font: &Font, c: char) -> f32 {
+    font.advance(c)
+}
+
+/// Высота знака «A» — строки шрифта.
+pub fn line_height(font: &Font) -> f32 {
+    font.glyph('A').map_or(0.0, |g| font.glyph_size(g).1)
+}
+
+/// Один знак в точке (`DrawTextAbs` одного знака): без разметки, `@`, `#`, `|` — обычные знаки.
+pub fn draw_char(font: &Font, c: char, x: f32, y: f32, color: u32, out: &mut Vec<Sprite>) {
+    let Some(g) = font.glyph(c) else { return };
+    let (gw, gh) = font.glyph_size(g);
+    if gw > 0.0 {
+        out.push(Sprite { texture: font.pages.get(g.page).cloned(), rect: Rect::new(x + g.a, y, gw, gh), uv: g.uv, color, quad: None });
+    }
+}
+
 /// Шрифты по номерам `fonts.xml`.
 pub fn load_fonts(game: &Game) -> Vec<Font> {
     let path = game.config_str("ui_pathToFonts").map(str::to_string).unwrap_or_else(|| "data\\if\\fonts\\fonts.xml".into());

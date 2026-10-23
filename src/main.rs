@@ -44,6 +44,7 @@ mod world;
 mod vehicle;
 mod skins;
 mod traces;
+mod console;
 mod sound;
 mod music;
 mod audio;
@@ -105,6 +106,8 @@ exm [карта] [параметры]
   --lua-at сек 'код'    выполнить строку Lua на этой секунде --drive (телепорт, проверки)
   --save-to сек папка   записать сейв в папку на этой секунде прогона
   --load папка          начать с сейва (формат оригинала: папка с maps/currentmap.xml)
+  -console              консоль, как у игры: клавиша ~, строка Lua или /команда (/conCmdList — список)
+  --con сек 'строка'    в прогоне: открыть консоль и набрать строку на этой секунде
   --skip-intro          катсцены первой секунды карты (вступление r1m1) кончаются сразу; с --car машина
                         через секунду встаёт в точку снова (конец вступления ставит её на старт)
 
@@ -161,10 +164,14 @@ struct Args {
     save_to: Vec<(f32, PathBuf)>,
     /// Загрузить сейв из папки при старте (`--load папка`).
     load: Option<PathBuf>,
+    /// Консоль открывается клавишей `~` (`-console`, `m_isConsoleAllowed`).
+    console: bool,
+    /// Строки консоли на такой секунде прогона (`--con сек 'строка'`): консоль открыта, строка набрана.
+    con: Vec<(f32, String)>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -178,6 +185,11 @@ fn parse_args() -> Result<Args> {
             "--info" => args.info = true,
             "--scripts" => args.scripts = true,
             "--skip-intro" => args.skip_intro = true,
+            "-console" | "--console" => args.console = true,
+            "--con" => {
+                let at = value("--con")?.parse().context("--con ждёт секунды и строку")?;
+                args.con.push((at, value("--con")?));
+            }
             "--video" => args.video = Some(value("--video")?),
             "--save-to" => {
                 let at = value("--save-to")?.parse().context("--save-to ждёт секунды и папку")?;
@@ -365,9 +377,10 @@ fn main() -> Result<()> {
         return shot(&args, &game, level, path, settings);
     }
 
+    let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0 };
+    let mut app = App { args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -400,6 +413,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 drive.skip_intro = args.skip_intro.then_some(args.car);
                 drive.start_scripts(game, &level);
                 drive.run_lua(&args.lua);
+                // Консоль прогона (`--con`): открывается на секунде строки, вывод — в конце прогона.
+                let mut console = new_console(game, true);
                 let mut hud = ui::hud::Hud::new(game, &level.name);
                 // Меню: без карты — главное меню, иначе игра уже идёт.
                 let mut menu = ui::menu::Menu::new(game, settings, input::Bindings::load(game));
@@ -575,6 +590,24 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     for (_, code) in args.lua_at.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: lua {code}");
                         drive.run_lua(std::slice::from_ref(code));
+                    }
+                    for (_, line) in args.con.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
+                        println!("t={now:.1} с: консоль {line}");
+                        console.set_open(true);
+                        console.input_line(line);
+                    }
+                    console_script_io(&mut console, Some(&drive));
+                    loop {
+                        let lines = console.take_lines();
+                        if lines.is_empty() {
+                            break;
+                        }
+                        for l in lines {
+                            if let Some(act) = console_run(&mut console, &l, None, Some(&mut drive)) {
+                                println!("консоль: {act:?} — в прогоне не делается");
+                            }
+                            console_script_io(&mut console, Some(&drive));
+                        }
                     }
                     hud.animate(physics::STEP);
                     // Открытый наладонник живёт каждый шаг, как в окне каждый кадр (журнал, подсказки кнопок).
@@ -820,6 +853,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
                 renderer.film_on = menu.film() || drive.in_town.is_some();
+                // Консоль поверх всего; курсор виден.
+                console.sprites(1920.0, 1080.0, 0x100, &mut renderer.ui.sprites);
+                if !args.con.is_empty() {
+                    println!("консоль:\n{}", console.dump());
+                }
             }
             None => {
                 println!("на карте нет машины игрока");
@@ -963,6 +1001,8 @@ struct App {
     video: Option<Playing>,
     /// Ролики запуска (`video00…video03` при `autoPlayVideo`): следующий номер (`videoNum`).
     intro_num: usize,
+    /// Консоль (`~` с `-console`).
+    console: console::Console,
 }
 
 /// Идущий ролик.
@@ -1151,6 +1191,82 @@ impl App {
     }
 
     /// Кадр меню: просьбы к игре (`UM_…`) и меню гибели.
+    /// Консоль за кадр: просьбы скриптов, введённые строки и то, что они просят у игры (выход, карта, переезд, сейвы).
+    fn console_frame(&mut self, event_loop: &ActiveEventLoop) {
+        console_script_io(&mut self.console, self.state.as_ref().and_then(|s| s.drive.as_ref()));
+        let mut acts = Vec::new();
+        loop {
+            let lines = self.console.take_lines();
+            if lines.is_empty() {
+                break;
+            }
+            for l in lines {
+                let drive = self.state.as_mut().and_then(|s| s.drive.as_mut());
+                if let Some(act) = console_run(&mut self.console, &l, Some(&mut self.game), drive) {
+                    acts.push(act);
+                }
+                console_script_io(&mut self.console, self.state.as_ref().and_then(|s| s.drive.as_ref()));
+            }
+        }
+        for act in acts {
+            println!("консоль: {act:?}");
+            match act {
+                ConsoleAct::Quit => event_loop.exit(),
+                // `LoadMapFromConsole`: карта заново, скрипты заново.
+                ConsoleAct::Map(name) => {
+                    if !self.game.root.join("data/maps").join(&name).is_dir() {
+                        self.console.print(&format!("Нет карты {name}\n"));
+                        continue;
+                    }
+                    if let Some(m) = self.menu.as_mut() {
+                        m.start_game();
+                    }
+                    if let Some(s) = self.state.as_mut() {
+                        s.restart = Some(name);
+                    }
+                }
+                // `LoadMap(…, isContinuousMap)`: переезд с машиной и делами, без локации — на старт карты.
+                ConsoleAct::NextMap(name) => {
+                    if !self.game.root.join("data/maps").join(&name).is_dir() {
+                        self.console.print(&format!("Нет карты {name}\n"));
+                        continue;
+                    }
+                    match self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()) {
+                        Some(script) => script.shared.borrow_mut().passage = Some(script::Passage { map: name, location: String::new(), angle: -1, immediate: true, fading: 0.0 }),
+                        None => self.console.print("Скрипты не загружены\n"),
+                    }
+                }
+                // `LoadSavedGame`: папка сейва — путь или имя папки в сейвах профиля.
+                ConsoleAct::Load(name) => {
+                    let profile = self.menu.as_ref().and_then(|m| m.profile.clone()).unwrap_or_else(|| "default".into());
+                    let dir = if std::path::Path::new(&name).is_dir() { PathBuf::from(&name) } else { save::own_dir(&self.game.root, &profile).join(&name) };
+                    if !dir.is_dir() {
+                        self.console.print(&format!("Нет сейва {}\n", dir.display()));
+                        continue;
+                    }
+                    if let Some(m) = self.menu.as_mut() {
+                        m.start_game();
+                    }
+                    if let Some(s) = self.state.as_mut() {
+                        s.load_save = Some(dir);
+                    }
+                }
+                // `SaveGame(name, true)`.
+                ConsoleAct::Save(name) => {
+                    let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+                    if let Some(st) = self.state.as_mut() {
+                        if let Some(d) = st.drive.as_ref() {
+                            match save_now(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, &name, &name) {
+                                Ok(dir) => self.console.print(&format!("Сохранено в {}\n", dir.display())),
+                                Err(e) => self.console.print(&format!("Сейв не записан: {e:#}\n")),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn menu_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(menu) = self.menu.as_mut() else { return };
         menu.frame(&self.game, self.frame_dt);
@@ -1663,6 +1779,43 @@ impl App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
+                    // Клавиша консоли (`KEY_GRAVE`, `Application::HandleEvent`): открытую закрывает, закрытую открывает,
+                    // если игра запущена с `-console`; игре она не идёт.
+                    if code == KeyCode::Backquote {
+                        if pressed && !event.repeat {
+                            if self.console.is_open() {
+                                self.console.set_open(false);
+                            } else if self.console.allowed {
+                                self.console.set_open(true);
+                                self.release_input();
+                            }
+                        }
+                        return;
+                    }
+                    // Открытая консоль забирает клавиатуру (`SetKeyboardFocus`).
+                    if self.console.is_open() {
+                        if pressed {
+                            self.keys.insert(code);
+                        } else {
+                            self.keys.remove(&code);
+                        }
+                        if pressed {
+                            let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
+                            let shift = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+                            let script = self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref());
+                            let mut complete = |p: &str| script.and_then(|s| s.complete_global(p));
+                            match console_key(code, ctrl, shift) {
+                                Some(k) => self.console.key(k, &mut complete),
+                                None if !ctrl => {
+                                    for ch in event.text.as_deref().unwrap_or("").chars() {
+                                        self.console.key(console::Key::Char(ch), &mut complete);
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        return;
+                    }
                     // Клавиша — сначала импульсам (`GameImpulse::HandleKeyboardMouseEvent` видит каждое нажатие, а
                     // открытые окна гасят импульсы сами, `TruxxUiManager::HandleImpulse`), потом окну, которое было
                     // открыто до неё (`OnKey` меню, окна сообщения, разговора, панели).
@@ -1802,6 +1955,11 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
                 };
+                // Открытая консоль листает свой текст (`EV_MOUSE_WHEEL`: от себя — назад).
+                if self.console.is_open() {
+                    self.console.scroll(-(steps.round() as i64));
+                    return;
+                }
                 // Колесо — `KEY_MWHEEL` (`IM_GAME_ZOOM_CAMERA` → `OnGameZoom`); открытые окна гасят импульс и крутят своё.
                 if self.state.as_ref().is_some_and(|s| s.drive.is_some() && !s.free) {
                     let mode = self.game_mode();
@@ -1838,6 +1996,7 @@ impl App {
                 self.update(dt);
                 self.frame_dt = dt;
                 self.menu_frame(event_loop);
+                self.console_frame(event_loop);
                 self.audio_frame(dt);
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
@@ -1955,6 +2114,8 @@ impl App {
                             let views = ui.model_views(&state.renderer.ui.sprites);
                             state.renderer.set_model_views(&self.game, views);
                         }
+                        // Консоль — поверх всего (`Application::Render`: после интерфейса).
+                        self.console.sprites(1920.0, 1080.0, self.started.elapsed().as_millis() as u64, &mut state.renderer.ui.sprites);
                         // Плёнка: под меню игры и в городе (`OnEnterTown`: `BWFadeIn` + `Shift`, `OnLeaveTown` — гаснет).
                         let in_town = state.drive.as_ref().is_some_and(|d| d.in_town.is_some());
                         state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film()) || in_town;
@@ -2477,3 +2638,227 @@ fn digit(code: KeyCode) -> Option<usize> {
     keys.iter().position(|&k| k == code)
 }
 
+
+/// Команды консоли, которые есть в движке: свои консоли (`ConsoleImp::conCommands`) и игры (`Application`,
+/// `CMiracle3d`: выход, карта, переезд, сейвы, постэффект).
+const CONSOLE_COMMANDS: [&str; 14] = ["conClear", "conDump", "conCVarList", "conCmdList", "conDebug", "conExec", "conScript", "quit", "exit", "map", "nextmap", "load", "save", "g_postEffect"];
+
+/// Консоль игры: команды, переменные — строки `config.cfg` (имена как в файле, по порядку `strcmp`, как
+/// `RegisterCVar`), их значения при запуске, доля экрана `consoleScreenSize`.
+fn new_console(game: &Game, allowed: bool) -> console::Console {
+    let mut c = console::Console::new(allowed, game.config_f32("consoleScreenSize", 0.5));
+    c.commands = CONSOLE_COMMANDS.iter().map(|s| s.to_string()).collect();
+    if let Ok(bytes) = std::fs::read(game.root.join("data/config.cfg")) {
+        for line in encoding_rs::WINDOWS_1251.decode(&bytes).0.lines() {
+            if let Some((name, value)) = line.split_once('=') {
+                let name = name.trim();
+                if !name.is_empty() && !name.starts_with(['<', '/']) && !c.cvars.iter().any(|v| v == name) {
+                    c.cvars.push(name.to_string());
+                    c.defaults.insert(name.to_string(), value.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    c.cvars.sort();
+    c
+}
+
+/// Что консоль просит у игры (то, что делает не она): выход, карта заново, переезд, сейв.
+#[derive(Debug)]
+enum ConsoleAct {
+    Quit,
+    Map(String),
+    NextMap(String),
+    Load(String),
+    Save(String),
+}
+
+/// Просьбы скриптов к консоли (`g_Console`): вывод, строки как набранные, команды, открыть, очистить, размер.
+fn console_script_io(console: &mut console::Console, drive: Option<&Drive>) {
+    let Some(script) = drive.and_then(|d| d.script.as_ref()) else { return };
+    let io = std::mem::take(&mut script.shared.borrow_mut().console);
+    if io.clear {
+        console.clear();
+    }
+    if let Some(s) = io.screen {
+        console.set_screen(s);
+    }
+    if let Some(open) = io.toggle {
+        console.set_open(open);
+    }
+    for s in io.out {
+        console.print(&s);
+    }
+    for l in io.input {
+        console.input_line(&l);
+    }
+    for c in io.commands {
+        console.input_line(&c);
+    }
+}
+
+/// Строка консоли (`ProcessInputChar` по `Enter`): с `/` или `\` — команда или переменная (`executeCommand`), иначе —
+/// Lua (`executeScriptCommand`, ошибка — в вывод). `game` — `None` в прогоне: переменные там только смотрятся.
+fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, drive: Option<&mut Drive>) -> Option<ConsoleAct> {
+    let script = drive.as_ref().and_then(|d| d.script.as_ref());
+    if !line.starts_with(['\\', '/']) {
+        match script {
+            Some(script) => {
+                if let Err(e) = script.exec_console(line) {
+                    c.print(&format!("{e}\n"));
+                }
+            }
+            None => c.print("Скрипты не загружены\n"),
+        }
+        return None;
+    }
+    let tokens: Vec<&str> = line[1..].split(' ').filter(|t| !t.is_empty()).collect();
+    let Some(&name) = tokens.first() else {
+        c.print("No command or variable found\n");
+        return None;
+    };
+    // Одно слово после команды (`NumOfTokens == 2`).
+    let arg = tokens.get(1).copied().filter(|_| tokens.len() == 2);
+    let root = game.as_ref().map(|g| g.root.clone());
+    let at_root = |file: &str| root.as_ref().map_or_else(|| PathBuf::from(file), |r| r.join(file.replace('\\', "/")));
+    match name {
+        "conClear" => c.clear(),
+        "conDump" => match arg {
+            Some(file) => {
+                if std::fs::write(at_root(file), c.dump()).is_ok() {
+                    c.print(&format!("Dumped console text to file {file}\n"));
+                } else {
+                    c.print(&format!("Failed write file {file}\n"));
+                }
+            }
+            None => c.print("Usage: /conDump <file_name>\n"),
+        },
+        "conCVarList" => {
+            for v in c.cvars.clone() {
+                c.print(&format!("{v}\n"));
+            }
+        }
+        "conCmdList" => {
+            for v in c.commands.clone() {
+                c.print(&format!("{v}\n"));
+            }
+        }
+        "conDebug" => match arg.map(str::to_ascii_lowercase).as_deref() {
+            Some("on") => c.notify = true,
+            Some("off") => c.notify = false,
+            _ => c.print("Usage: /conDebug on|off\n"),
+        },
+        // Строки файла — как набранные; ведущие пробелы пропускаются, `#` — примечание. Файл — в кодировке
+        // windows-1251, если не начат меткой UTF-8.
+        "conExec" => match arg {
+            Some(file) => match std::fs::read(at_root(file)) {
+                Ok(bytes) => {
+                    let text = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
+                        Some(b) => String::from_utf8_lossy(b).into_owned(),
+                        None => encoding_rs::WINDOWS_1251.decode(&bytes).0.into_owned(),
+                    };
+                    for l in text.lines() {
+                        let l = l.trim_start_matches([' ', '\t']);
+                        if l.starts_with('#') {
+                            continue;
+                        }
+                        for ch in l.chars() {
+                            c.key(console::Key::Char(ch), &mut |_| None);
+                        }
+                        c.key(console::Key::Enter, &mut |_| None);
+                    }
+                }
+                Err(_) => c.print(&format!("Could not run file {file}\n")),
+            },
+            None => c.print("Usage: /conExec <filename>\n"),
+        },
+        "conScript" => match (arg, script) {
+            (Some(file), Some(script)) => {
+                if let Err(e) = script.exec_console_file(file) {
+                    c.print(&format!("{e}\n"));
+                }
+            }
+            (Some(_), None) => c.print("Скрипты не загружены\n"),
+            _ => c.print("Usage: /conScript <filename>\n"),
+        },
+        "quit" | "exit" => return Some(ConsoleAct::Quit),
+        // NOTE: у оригинала подсказки `/map` и `/nextmap` перепутаны местами.
+        "map" => match arg {
+            Some(m) => return Some(ConsoleAct::Map(m.to_string())),
+            None => c.print("Usage: /nextmap <map_name>\n"),
+        },
+        "nextmap" => match arg {
+            Some(m) => return Some(ConsoleAct::NextMap(m.to_string())),
+            None => c.print("Usage: /map <map_name>\n"),
+        },
+        "load" => match arg {
+            Some(f) => return Some(ConsoleAct::Load(f.to_string())),
+            None => c.print("Usage: /load <file_name>\n"),
+        },
+        "save" => match arg {
+            Some(f) => return Some(ConsoleAct::Save(f.to_string())),
+            None => c.print("Usage: /save <file_name>\n"),
+        },
+        "g_postEffect" => match (tokens.get(1), script) {
+            (Some(e), Some(script)) => script.shared.borrow_mut().post_effect = Some(e.to_string()),
+            (None, _) => c.print("input name of effect\n"),
+            _ => {}
+        },
+        _ => {
+            let Some(cvar) = c.cvars.iter().find(|v| v.as_str() == name).cloned() else {
+                c.print("No command or variable found\n");
+                return None;
+            };
+            let default = c.defaults.get(&cvar).cloned().unwrap_or_default();
+            if tokens.len() > 1 {
+                // Значение — остаток строки (строковые и цветовые переменные берут его целиком).
+                let value = tokens[1..].join(" ");
+                match game {
+                    Some(g) => {
+                        g.set_config(&cvar, &value);
+                        // Пружину камеры катсцены катсцена держит у себя (`cinematic_spring_coeff`).
+                        if let (Some(script), Ok(v)) = (script, value.parse::<f32>()) {
+                            if cvar.eq_ignore_ascii_case("cinematic_spring_coeff") {
+                                script.shared.borrow_mut().cine.spring = v;
+                            }
+                        }
+                        c.print(&format!("{cvar} changed to \"{value}\"\n"));
+                    }
+                    None => c.print(&format!("{cvar}: в прогоне переменные не меняются\n")),
+                }
+                return None;
+            }
+            let value = game.as_ref().and_then(|g| g.config_str(&cvar).map(str::to_string)).unwrap_or_else(|| default.clone());
+            c.print(&format!("\"{cvar}\" = \"{value}\" default: \"{default}\"\n"));
+        }
+    }
+    None
+}
+
+/// Клавиша — строке ввода консоли (коды клавиш `ProcessInputChar`: `Ctrl` — слово, копирование, вставка, `Ctrl+Tab`).
+fn console_key(code: KeyCode, ctrl: bool, shift: bool) -> Option<console::Key> {
+    use console::Key;
+    Some(match code {
+        KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::ArrowLeft if ctrl => Key::WordLeft,
+        KeyCode::ArrowRight if ctrl => Key::WordRight,
+        KeyCode::ArrowLeft => Key::Left,
+        KeyCode::ArrowRight => Key::Right,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::ArrowUp => Key::Up,
+        KeyCode::ArrowDown => Key::Down,
+        KeyCode::Escape => Key::Clear,
+        KeyCode::Tab if ctrl => Key::CtrlTab,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::KeyC if ctrl => Key::Copy,
+        KeyCode::Insert if ctrl => Key::Copy,
+        KeyCode::KeyV if ctrl => Key::Paste,
+        KeyCode::Insert if shift => Key::Paste,
+        _ => return None,
+    })
+}

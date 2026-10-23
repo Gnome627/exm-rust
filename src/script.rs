@@ -94,6 +94,8 @@ pub struct Shared {
     /// Места машин-целей катсцены такими, как их рисует кадр (между двумя шагами мира): реестр знает место после
     /// последнего шага, и камера, наведённая по нему на машину, нарисованную между шагами, дрожала.
     pub cine_poses: HashMap<i32, (Vec3, Quat)>,
+    /// Консоль (`g_Console`): вывод скриптов (`PrintF`, `println`) и их просьбы — к консоли игры.
+    pub console: ConsoleIo,
     /// Просьбы скриптов к камере игры: развернуть за машину игрока
     /// (`SetCameraBehindPlayerVehicle`), повернуть к объекту (`SetCameraDirectionToObj`).
     pub camera_behind: bool,
@@ -204,6 +206,18 @@ pub struct Passage {
     pub angle: i32,
     pub immediate: bool,
     pub fading: f32,
+}
+
+/// Скрипты и консоль игры (`g_Console`): текст в вывод (`PrintF`), строки как набранные (`InputLine`), команды
+/// (`executeCommand` — то, что не разобрано здесь), открыть или закрыть (`Toggle`), очистить, доля экрана.
+#[derive(Default)]
+pub struct ConsoleIo {
+    pub out: Vec<String>,
+    pub input: Vec<String>,
+    pub commands: Vec<String>,
+    pub toggle: Option<bool>,
+    pub clear: bool,
+    pub screen: Option<f32>,
 }
 
 /// Флаги скрипта реплики (`ConversationWnd::m_scriptFlags`): конец разговора, начало нового,
@@ -1774,7 +1788,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                 }
                 "g_posteffect" => sh.post_effect = Some(value.to_string()),
-                _ => *sh.report.missing_methods.entry(format!("console:{name}")).or_default() += 1,
+                // Прочее — консоли игры (её команды и переменные `config.cfg`).
+                _ => sh.console.commands.push(cmd.clone()),
             }
             Ok(())
         }),
@@ -1802,7 +1817,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 Ok(false)
             })
         }
-        (Handle::Global(g), "PrintF" | "Print") if g == "console" => f!(move |_, (_, args): (Value, Variadic<Value>)| {
+        (Handle::Global(g), "PrintF" | "Print") if g == "console" => f!(move |lua, (_, args): (Value, Variadic<Value>)| {
             let parts: Vec<String> = args
                 .iter()
                 .map(|v| match v {
@@ -1810,8 +1825,26 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     other => other.to_string().unwrap_or_default(),
                 })
                 .collect();
-            println!("lua: {}", parts.join(" "));
+            let line = parts.join(" ");
+            println!("lua: {}", line.trim_end());
+            shared(lua).borrow_mut().console.out.push(line);
             Ok(())
+        }),
+        (Handle::Global(g), "InputLine") if g == "console" => f!(move |lua, (_, line): (Value, mlua::String)| {
+            shared(lua).borrow_mut().console.input.push(text(&line.as_bytes()));
+            Ok(1)
+        }),
+        (Handle::Global(g), "Toggle") if g == "console" => f!(move |lua, (_, open): (Value, Value)| {
+            shared(lua).borrow_mut().console.toggle = Some(truthy(&open));
+            Ok(true)
+        }),
+        (Handle::Global(g), "Clear") if g == "console" => f!(move |lua, _: Variadic<Value>| {
+            shared(lua).borrow_mut().console.clear = true;
+            Ok(1)
+        }),
+        (Handle::Global(g), "SetScreenSize") if g == "console" => f!(move |lua, (_, size): (Value, f32)| {
+            shared(lua).borrow_mut().console.screen = Some(size);
+            Ok(1)
         }),
         (Handle::Global(g), _) if g == "Cinematic" => cinematic_method(lua, key),
         // Окно сообщения скрипта (`MsgManager::ShowMsgBox` → `RunMsgBoxDlg`): в оригинале оно модальное
@@ -2410,6 +2443,7 @@ impl Script {
             cine: new_cinematic(root, map_dir),
             cine_events: Vec::new(),
             cine_poses: HashMap::new(),
+            console: ConsoleIo::default(),
             camera_behind: false,
             camera_to: None,
             cine_root: root.to_path_buf(),
@@ -2777,9 +2811,11 @@ impl Script {
         )?;
         // Вывод скриптов (`println`, `print`, `LOG` в оригинале идут в консоль и лог).
         for name in ["println", "print", "LOG", "_ALERT"] {
+            // `println` — и в консоль (`g_Console:PrintF`), остальные — только в лог.
+            let to_console = name == "println";
             g.set(
                 name,
-                lua.create_function(|_, args: Variadic<Value>| {
+                lua.create_function(move |lua, args: Variadic<Value>| {
                     let parts: Vec<String> = args
                         .iter()
                         .map(|v| match v {
@@ -2788,6 +2824,9 @@ impl Script {
                         })
                         .collect();
                     println!("lua: {}", parts.join("\t"));
+                    if to_console {
+                        shared(lua).borrow_mut().console.out.push(format!("{}\n", parts.join("\t")));
+                    }
                     Ok(())
                 })?,
             )?;
@@ -3062,6 +3101,27 @@ impl Script {
 
     pub fn run_file(&self, path: &str) {
         run_file(&self.lua, &self.root, path);
+    }
+
+    /// Строка консоли (`executeScriptCommand`: источник `console_string`): ошибка — текстом.
+    pub fn exec_console(&self, code: &str) -> Result<(), String> {
+        let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+        self.lua.load(&compat50(&bytes)[..]).set_name("console_string").exec().map_err(|e| e.to_string())
+    }
+
+    /// Файл Lua из консоли (`/conScript`): ошибка — текстом.
+    pub fn exec_console_file(&self, path: &str) -> Result<(), String> {
+        let full = self.root.join(path.replace('\\', "/"));
+        let bytes = std::fs::read(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        self.lua.load(&compat50(&bytes)[..]).set_name(path).exec().map_err(|e| e.to_string())
+    }
+
+    /// Имя Lua для дополнения в консоли (`_GET_MOST_APPROPRIATE_GLOBAL_NAME` из `globalfunctions.lua`).
+    pub fn complete_global(&self, partial: &str) -> Option<String> {
+        let f: Function = self.lua.globals().get("_GET_MOST_APPROPRIATE_GLOBAL_NAME").ok()?;
+        let name = encoding_rs::WINDOWS_1251.encode(partial).0.into_owned();
+        let out: mlua::String = f.call(self.lua.create_string(&name).ok()?).ok()?;
+        Some(text(&out.as_bytes()))
     }
 
     /// Скрипт реплики с человеком `npc` (`RepliesManager::ExecuteScript`): `g_CurrentNpc` на время

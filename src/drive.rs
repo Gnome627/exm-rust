@@ -8609,7 +8609,10 @@ impl Drive {
             })
         };
         let Some((at, pair)) = found else {
-            eprintln!("Error: invalid location name '{}' in passage data ({})", p.location, map_dir.display());
+            // Без локации (`/nextmap`: `LoadMap` без данных переезда) машина остаётся на старте карты.
+            if !p.location.is_empty() {
+                eprintln!("Error: invalid location name '{}' in passage data ({})", p.location, map_dir.display());
+            }
             return;
         };
         let dir = if p.angle == -1 {

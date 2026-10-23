@@ -253,6 +253,11 @@ impl Game {
         self.config.get(&name.to_ascii_lowercase()).map(String::as_str)
     }
 
+    /// Переменная `config.cfg` на ходу (консоль: `/имя значение`); кто читает её при каждом обращении, видит сразу.
+    pub fn set_config(&mut self, name: &str, value: &str) {
+        self.config.insert(name.to_ascii_lowercase(), value.to_string());
+    }
+
     /// Число из `config.cfg`; `default` — значение, зашитое в оригинал.
     pub fn config_f32(&self, name: &str, default: f32) -> f32 {
         // Числа там бывают и в записи C: `2.f`.
