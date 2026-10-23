@@ -533,7 +533,7 @@ mod tests {
         let items = Catalog2::load(&game);
         let mut rand = Rand::new(11);
         for gen in ["FelixsGangSmallGenerator", "FelixsGangGenerator", "r1m2BanditsGangGenerator", "ARGangGenerator", "r3_BanditesGenerator"] {
-            for rest in [500.0, 2_000.0, 5_000.0, 20_000.0] {
+            for rest in [37.0, 150.0, 500.0, 2_000.0, 5_000.0, 20_000.0] {
                 for _ in 0..10 {
                     for m in catalog.generate(&game, &items, gen, rest, &mut rand) {
                         let defaults = default_parts(&game, &m.proto);

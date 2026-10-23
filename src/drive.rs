@@ -4402,6 +4402,26 @@ impl Drive {
             .collect()
     }
 
+    /// Машины, созданные, но ещё не вставшие в мир (`spawn_scripted` ставит их на кадре после шага, а волну
+    /// зоны, бродяг и караваны шаг заводит после `run_scripts`): в сейв — части прототипа с переоснащением
+    /// генератора. Иначе сейв в паузе сразу после волны писал пустой `Parts`, и загрузка собирала банду по
+    /// прототипу — у `*EnemySpawn` и `BugForSale` он без орудий.
+    fn pending_unit_parts<'a>(&'a self, game: &'a Game, world: &'a world::World) -> impl Iterator<Item = (i32, crate::save::UnitState)> + 'a {
+        let mut ids: Vec<i32> = self.spawn.iter().chain(&world.created).copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().filter_map(move |id| {
+            let e = world.get(id).filter(|e| e.alive && e.kind == Kind::Vehicle(None) && world.player_vehicle() != Some(id))?;
+            let refit = self.refits.get(&id).map_or(&[][..], Vec::as_slice);
+            let spec = vehicle::build_with(game, &e.prototype, refit).ok()?;
+            let mut seen = HashSet::new();
+            let parts = spec.parts.iter().filter(|p| !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+            let absent = refit.iter().filter(|(s, p)| p.is_empty() && !seen.contains(&s.to_ascii_uppercase())).map(|(s, _)| s.clone()).collect();
+            let health = e.health.map_or(spec.max_health.max(1.0), |(h, _)| h);
+            Some((id, crate::save::UnitState { parts, absent, wheels: Vec::new(), health, wreck: None, gone: false }))
+        })
+    }
+
     pub fn save_game(&self, game: &Game, dir: &std::path::Path, name: &str, camera: (Vec3, f32, f32), screenshot: Option<(&[u8], u32, u32)>, anims: &HashMap<i32, Vec<(String, usize, i32)>>) -> anyhow::Result<()> {
         let script = self.script.as_ref().ok_or_else(|| anyhow::anyhow!("скрипты не загружены"))?;
         let triggers = script.trigger_states();
@@ -4462,6 +4482,7 @@ impl Drive {
                     let wheels = u.wheels.iter().map(|w| w.attached()).collect();
                     Some((id, crate::save::UnitState { parts, absent, wheels, health: u.health, wreck, gone: u.gone }))
                 })
+                .chain(self.pending_unit_parts(game, &sh.world))
                 .collect(),
             ais: &sh.ais,
             headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
