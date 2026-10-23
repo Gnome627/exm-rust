@@ -3760,6 +3760,19 @@ mod tests {
         script.quests.state(id as i32).unwrap_or_default()
     }
 
+    /// Имена объектов — с учётом регистра (`ObjContainer::m_nameToIdMap`): триггер `BOTANIK` и человек `Botanik`
+    /// на r1m1 — разные объекты, `TActivate("BOTANIK")` включает триггер (на r1m2 так не брался квест Жонса).
+    #[test]
+    fn names_are_case_sensitive() {
+        let (_game, script) = r1m1();
+        let sh = script.shared.borrow();
+        let (upper, lower) = (sh.world.find("BOTANIK").unwrap(), sh.world.find("Botanik").unwrap());
+        assert_ne!(upper, lower);
+        assert!(matches!(sh.world.get(upper).unwrap().kind, Kind::Trigger(_)));
+        assert!(!matches!(sh.world.get(lower).unwrap().kind, Kind::Trigger(_)));
+        assert!(sh.world.find("botanik").is_none());
+    }
+
     /// Окно сообщения в триггере (`SpawnMessageBox` → `MsgManager:ShowMsgBox`): сопрограмма уступает,
     /// интерфейс получает строку 8801 с двумя кнопками, ответ продолжает триггер с номером кнопки.
     #[test]

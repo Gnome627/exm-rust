@@ -1100,8 +1100,8 @@ impl World {
             let mut hole = Entity::new(String::new(), String::new(), String::new(), Kind::Other, -1, None);
             (hole.id, hole.alive) = (id, false);
             let e = std::mem::replace(&mut self.entities[id as usize], hole);
-            if self.by_name.get(&e.name.to_ascii_lowercase()) == Some(&id) {
-                self.by_name.remove(&e.name.to_ascii_lowercase());
+            if self.by_name.get(&e.name) == Some(&id) {
+                self.by_name.remove(&e.name);
             }
             if let Some(r) = self.repos.remove(&id) {
                 p.repos.push((id, r));
@@ -1147,7 +1147,7 @@ impl World {
             self.passed.insert(id);
             debug_assert!(!self.entities[id as usize].alive, "номер {id} занят на новой карте");
             if !e.name.is_empty() {
-                self.by_name.insert(e.name.to_ascii_lowercase(), id);
+                self.by_name.insert(e.name.clone(), id);
             }
             self.entities[id as usize] = e;
         }
@@ -1206,7 +1206,7 @@ impl World {
         }
         // Имя убранного объекта свободно (`ObjContainer::RemoveObj`): `CamTochka` катсцен r2m1 заводится заново.
         if !e.name.is_empty() {
-            let key = e.name.to_ascii_lowercase();
+            let key = e.name.clone();
             if self.by_name.get(&key).is_none_or(|&old| !self.entities.get(old as usize).is_some_and(|x| x.alive)) {
                 self.by_name.insert(key, id);
             }
@@ -1252,17 +1252,19 @@ impl World {
 
     pub fn rename(&mut self, id: i32, name: &str) {
         let Some(e) = self.entities.get_mut(id as usize) else { return };
-        let old = std::mem::replace(&mut e.name, name.to_string()).to_ascii_lowercase();
+        let old = std::mem::replace(&mut e.name, name.to_string());
         if self.by_name.get(&old) == Some(&id) {
             self.by_name.remove(&old);
         }
         if !name.is_empty() {
-            self.by_name.insert(name.to_ascii_lowercase(), id);
+            self.by_name.insert(name.to_string(), id);
         }
     }
 
+    /// Объект по имени (`ObjContainer::GetObjIdByObjName`) — с учётом регистра, как `std::map<CStr>` оригинала:
+    /// на r1m2 триггер `ANTICWAR` и человек `Anticwar` (археолог Жонс) — разные объекты.
     pub fn find(&self, name: &str) -> Option<i32> {
-        self.by_name.get(&name.to_ascii_lowercase()).copied().filter(|&id| self.entities[id as usize].alive)
+        self.by_name.get(name).copied().filter(|&id| self.entities[id as usize].alive)
     }
 
     pub fn get(&self, id: i32) -> Option<&Entity> {
