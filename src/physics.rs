@@ -626,13 +626,6 @@ impl Physics {
         }
     }
 
-    /// Твёрдая модель, поставленная скриптом (`CreateNewDummyObject`).
-    pub fn add_solid(&mut self, game: &Game, model: &str, pos: Vec3, rot: Quat, scale: Vec3) {
-        if let Some(m) = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()) {
-            self.add_model_solid(&m, pos, rot, scale, None);
-        }
-    }
-
     pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
         self.load_soil(game, level);
         let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();

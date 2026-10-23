@@ -1496,6 +1496,8 @@ struct Composite {
     mass: f32,
     dies_at: Option<f64>,
     test_visibility: bool,
+    /// Когда разобрана (часы боя): до первого шага мира обломки не засыпают.
+    born: f64,
 }
 
 /// Обломок (`Member`): тело, кость, геометрия в кости, масса в единицах оригинала; выключен ли (улёгся на землю —
@@ -1768,6 +1770,9 @@ pub struct Drive {
     /// Модели пустышек скриптов (`DummyObject`) по номеру объекта и убранные (`Remove`) — их
     /// модели снимет `sync`.
     placed_models: HashMap<i32, usize>,
+    /// Столкновения твёрдых пустышек скриптов: снимаются с `Remove` вместе с моделью (на r1m3 убранный целый мост
+    /// иначе держал невидимым настилом обломки взорванного).
+    placed_solids: HashMap<i32, Vec<physics::ColliderHandle>>,
     /// Пустышки, которые скрипт переставил (`SetPosition`, `SetRotation`): модель — на место объекта в `sync`.
     placed_moves: HashSet<i32>,
     /// Тела пешеходов для пуль: номер объекта -> тело, коллайдер -> номер объекта.
@@ -2173,6 +2178,7 @@ impl Drive {
             skip_intro: None,
             first_frame: true,
             placed_models: HashMap::new(),
+            placed_solids: HashMap::new(),
             placed_moves: HashSet::new(),
             walker_bodies: HashMap::new(),
             walker_colliders: HashMap::new(),
@@ -4892,6 +4898,9 @@ impl Drive {
                     if let Some(h) = self.placed_models.remove(&id) {
                         self.unplaced.push(h);
                     }
+                    if let Some(colliders) = self.placed_solids.remove(&id) {
+                        self.physics.remove_colliders(&colliders);
+                    }
                     if let Some(key) = self.placed_nodes.remove(&id) {
                         self.splash_free.push(key);
                     }
@@ -5707,7 +5716,8 @@ impl Drive {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.scripted_breakables.insert(id, (model.clone(), colliders));
                 } else if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
-                    self.physics.add_solid(game, &model, pos, rot, Vec3::splat(scale));
+                    let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    self.placed_solids.insert(id, colliders);
                 } else if let Some((min, max)) = game.model_file(&model).and_then(|f| crate::formats::gam::Model::load(&f).ok()).and_then(|m| m.visible_bounds()) {
                     let (body, collider) = self.physics.spawn_ghost(Mat4::from_rotation_translation(rot, pos), Vec3::from(min) * scale, Vec3::from(max) * scale);
                     self.walker_bodies.insert(id, body);
@@ -8029,6 +8039,10 @@ impl Drive {
             let geom = Mat4::from_rotation_translation(r, Vec3::from(g.translation));
             let size = Vec3::from(g.sizes);
             let share = size.x * size.y * size.z / total * mass;
+            if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+                let at = (world * bone_pose * geom).w_axis;
+                println!("  обломок кости {bone} ({}): {:.1} {:.1} {:.1}", gam.bones.get(bone).map_or("", |b| b.name.as_str()), at.x, at.y, at.z);
+            }
             let body = self.physics.spawn_member(world * bone_pose * geom, size * 0.5, share);
             members.push(CompositeMember { body, bone, geom, mass: share, off: false, lost: false });
         }
@@ -8047,7 +8061,7 @@ impl Drive {
             println!("обломки {model} ({id}): геометрий {}, костей {}, масса {mass:.1}, место {pos:.2?}", gam.hier_geoms.len(), gam.bones.len());
         }
         renderer.set_dynamic(handle, world);
-        self.composites.push(Composite { id, handle, model: std::sync::Arc::new(gam), model_name: model.to_string(), members, origin: world, mass, dies_at: Some(self.clock + 60.0), test_visibility: true });
+        self.composites.push(Composite { id, handle, model: std::sync::Arc::new(gam), model_name: model.to_string(), members, origin: world, mass, dies_at: Some(self.clock + 60.0), test_visibility: true, born: self.clock });
         Some(self.composites.len() - 1)
     }
 
@@ -8076,6 +8090,10 @@ impl Drive {
         let size = level.terrain.world_size();
         let mut gone = Vec::new();
         for (k, c) in self.composites.iter_mut().enumerate() {
+            // `CheckDisablePhysics` у оригинала идёт в `Update` после шага мира, когда новый обломок уже падает. Здесь
+            // обломок можно увидеть раньше первого шага — с нулевой скоростью он уснул бы в воздухе (мост r1m3,
+            // незадетые куски столба).
+            let stepped = self.clock > c.born;
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
             let mut world = vec![None; c.model.bones.len()];
             for m in c.members.iter_mut() {
@@ -8102,7 +8120,7 @@ impl Drive {
                 if !m.lost {
                     (lo, hi) = (lo.min(p), hi.max(p));
                 }
-                if m.off || !self.physics.body_awake(m.body) {
+                if m.off || !stepped || !self.physics.body_awake(m.body) {
                     continue;
                 }
                 let (v, w) = self.physics.body_velocities(m.body);
