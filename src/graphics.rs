@@ -12,7 +12,7 @@
 pub enum Lighting {
     /// Как у оригинала: солнце и общий свет погоды, земля под моделью не влияет.
     Original,
-    /// Модели подкрашены лайтмапом земли под собой: в тени деревьев и построек, запечённой в лайтмап, машина
+    /// «Ground Ambient» в окне. Модели подкрашены лайтмапом земли под собой: в тени деревьев и построек, запечённой в лайтмап, машина
     /// темнеет, на открытом месте берёт оттенок земли — отражённый от земли свет (по-английски «ground bounce»,
     /// в таком виде — «lightmap-based ambient»).
     Enhanced,
@@ -47,7 +47,7 @@ pub const CHOICES: &[Choice] = &[
     Choice {
         key: "exm_lighting",
         label: "Освещение",
-        values: &["Оригинальное", "Улучшенное"],
+        values: &["Оригинальное", "Ground Ambient"],
         get: |g| (g.lighting == Lighting::Enhanced) as usize,
         set: |g, i| g.lighting = if i == 1 { Lighting::Enhanced } else { Lighting::Original },
     },

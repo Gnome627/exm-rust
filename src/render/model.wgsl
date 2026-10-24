@@ -175,17 +175,18 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         var ambient_light = g.ambient.rgb;
         var sun_light = g.diffuse.rgb;
         if (g.options.x > 0.5 && g.weather.w < 0.5) {
-            // Улучшенное освещение: общий свет — целиком от земли вокруг (запечённые тени и цвет лайтмапа), у
-            // солнечного — только оттенок земли вполсилы: его тень уже даёт карта теней.
+            // Ground Ambient: общий свет — на 70% от земли вокруг (запечённые тени и цвет лайтмапа), у солнечного —
+            // только оттенок земли на 30%: его тень уже даёт карта теней. Силы снижены по просьбе пользователя
+            // (24.10.2026: «слишком жёлтый»).
             let t = ground_tint(in.world, vn);
             let hue = t / max(dot(t, vec3<f32>(0.299, 0.587, 0.114)), 0.05);
-            ambient_light = ambient_light * t;
-            sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.5);
+            ambient_light = ambient_light * mix(vec3<f32>(1.0), t, 0.7);
+            sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.3);
         }
         light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (g.options.x > 0.5 && g.weather.w < 0.5) {
-        // Деревья без освещения — землёй вполсилы.
-        light = light * mix(vec3<f32>(1.0), ground_tint(in.world, vn), 0.5);
+        // Деревья без освещения — землёй на 35%.
+        light = light * mix(vec3<f32>(1.0), ground_tint(in.world, vn), 0.35);
     }
     // `diffuse()` шаблона CR: цвет к отражению кубической карты, на свет, плюс блик, на затенение.
     var reflection = 0.0;
