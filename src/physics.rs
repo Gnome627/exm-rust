@@ -41,6 +41,15 @@ const ROAD_CELL: f32 = 128.0;
 
 /// Ломаемый объект: стоит неподвижно, пока в него не въедут достаточно сильно. Целый — это
 /// коллайдеры на теле «мир»; сорванный получает своё подвижное тело, и они переходят на него.
+/// Машина на шаге для разбора ударов о ломаемые объекты: её тело, корпус с колёсами, масса и скорости до шага.
+struct Ram {
+    body: RigidBodyHandle,
+    colliders: Vec<ColliderHandle>,
+    mass: f32,
+    velocity: Vector3<f32>,
+    spin: Vector3<f32>,
+}
+
 struct BreakableBody {
     body: Option<RigidBodyHandle>,
     /// Формы столкновений: геомы модели, а без них — коробка `Size` прототипа.
@@ -1650,8 +1659,16 @@ impl Physics {
             self.unbury(body);
         }
         let t0 = std::time::Instant::now();
-        let velocity = *self.bodies[car.body].linvel();
-        let spin = *self.bodies[car.body].angvel();
+        // Скорости машин до шага и сил колёс: по ним — удар о ломаемый объект (`CollideVehicleAndBreakableObject`
+        // разбирает его до `dWorldStep` для любой машины, не только игрока).
+        let rams: Vec<Ram> = std::iter::once(&*car)
+            .chain(parked.iter().map(|c| &**c))
+            .map(|c| {
+                let b = &self.bodies[c.body];
+                let wheels = self.car_wheels.get(&c.body).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| w.collider).collect::<Vec<_>>());
+                Ram { body: c.body, colliders: c.colliders.iter().map(|c| c.0).chain(wheels).collect(), mass: c.game_mass, velocity: *b.linvel(), spin: *b.angvel() }
+            })
+            .collect();
         // Скорости тел до шага и до сил колёс: по ним считается сила удара. У оригинала удар разбирает обработчик
         // столкновений ODE (`CalcDamageToVehicles` → `dBodyGetPointVel`) до `dWorldStep`, на скоростях конца прошлого
         // шага; толчок подвески, который ещё погасит касание, в удар не входит.
@@ -1668,7 +1685,7 @@ impl Physics {
         }
         let t1 = std::time::Instant::now();
         let t2 = std::time::Instant::now();
-        self.advance(car, velocity, spin);
+        self.advance(&rams);
         let t3 = std::time::Instant::now();
         self.collect_impacts(car, parked, &before);
         self.prof[0] += (t1 - t0).as_secs_f64();
@@ -2031,8 +2048,8 @@ impl Physics {
         }
     }
 
-    /// Шаг мира и разбор того, что машина игрока сбила.
-    fn advance(&mut self, car: &Car, velocity: Vector3<f32>, spin: Vector3<f32>) {
+    /// Шаг мира и разбор того, что сбили машины (игрок и ИИ).
+    fn advance(&mut self, rams: &[Ram]) {
         self.pipeline.step(
             &self.gravity,
             &self.params,
@@ -2063,37 +2080,39 @@ impl Physics {
         // объект срывается. У оригинала удар разбирается до шага, и касание с сорванным объектом решает тот же шаг; здесь
         // шаг уже упёр машину в неподвижный объект, поэтому её скорость возвращается к той, что до шага: неуничтожимый
         // объект встретит её подвижным телом на следующем шаге, а сквозь уничтожимый она проезжает (касания нет).
-        let com = *self.bodies[car.body].center_of_mass();
         let mut hit = Vec::new();
-        // Корпус и колёса (`obj1` — часть машины или колесо).
-        let wheels: Vec<ColliderHandle> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| w.collider).collect());
-        let own_colliders: Vec<ColliderHandle> = car.colliders.iter().map(|c| c.0).chain(wheels).collect();
-        for (pair, own) in own_colliders.iter().flat_map(|&c| self.narrow.contact_pairs_with(c).map(move |p| (p, c))) {
-            if !pair.has_any_active_contact {
-                continue;
+        for ram in rams {
+            let com = *self.bodies[ram.body].center_of_mass();
+            let mut rammed = false;
+            // Корпус и колёса (`obj1` — часть машины или колесо).
+            for (pair, own) in ram.colliders.iter().flat_map(|&c| self.narrow.contact_pairs_with(c).map(move |p| (p, c))) {
+                if !pair.has_any_active_contact {
+                    continue;
+                }
+                let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
+                let Some(&index) = self.breakable_colliders.get(&other) else { continue };
+                let b = &self.breakables[index];
+                if b.broken || b.removed || hit.contains(&index) {
+                    continue;
+                }
+                let (Some(manifold), Some(first)) = (pair.manifolds.iter().find(|m| !m.points.is_empty()), self.colliders.get(pair.collider1)) else { continue };
+                let point = first.position() * manifold.points[0].local_p1;
+                let at_point = ram.velocity + ram.spin.cross(&(point - com));
+                let hit_velocity = at_point.dot(&manifold.data.normal).abs();
+                if ram.mass * hit_velocity * hit_velocity > b.critical_energy {
+                    hit.push(index);
+                    rammed = true;
+                }
             }
-            let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
-            let Some(&index) = self.breakable_colliders.get(&other) else { continue };
-            let b = &self.breakables[index];
-            if b.broken || b.removed || hit.contains(&index) {
-                continue;
-            }
-            let (Some(manifold), Some(first)) = (pair.manifolds.iter().find(|m| !m.points.is_empty()), self.colliders.get(pair.collider1)) else { continue };
-            let point = first.position() * manifold.points[0].local_p1;
-            let at_point = velocity + spin.cross(&(point - com));
-            let hit_velocity = at_point.dot(&manifold.data.normal).abs();
-            if car.game_mass * hit_velocity * hit_velocity > b.critical_energy {
-                hit.push(index);
+            if rammed {
+                let body = &mut self.bodies[ram.body];
+                body.set_linvel(ram.velocity, true);
+                body.set_angvel(ram.spin, true);
             }
         }
-        if !hit.is_empty() {
-            for index in hit {
-                self.break_loose(index, true);
-                self.broken_now.push((self.breakables[index].placement, true));
-            }
-            let body = &mut self.bodies[car.body];
-            body.set_linvel(velocity, true);
-            body.set_angvel(spin, true);
+        for index in hit {
+            self.break_loose(index, true);
+            self.broken_now.push((self.breakables[index].placement, true));
         }
     }
 
@@ -2348,5 +2367,39 @@ mod tests {
         let ground = level.terrain.height(tower.x, tower.z);
         println!("ратуша в {}, башня: луч упёрся на {hit:.1}, земля {ground:.1}", p.pos);
         assert!(hit > ground + 8.0, "башня проходима: {hit} над землёй {ground}");
+    }
+
+    /// Машина ИИ срывает ломаемый объект, как и игрок (`CollideVehicleAndBreakableObject` — для любой машины): на `r1m1`
+    /// не игрок на 20 м/с въезжает в неуничтожимый объект, игрок стоит в стороне.
+    #[test]
+    fn ai_car_breaks_object() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        physics.query.update(&physics.colliders);
+        let spec = crate::vehicle::build(&game, "Bug").expect("машина");
+        // Объект, который такая машина на 20 м/с точно срывает, на ровном месте и без соседей в 25 м.
+        let energy = 20.0 * 20.0 * spec.mass;
+        let flat = |p: Vec3| [(8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0)].iter().all(|(dx, dz)| (level.terrain.height(p.x + dx, p.z + dz) - p.y).abs() < 1.0);
+        let (placement, p) = level
+            .placements
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.breakable.is_some_and(|b| !b.destroyable && b.critical_energy < energy * 0.3))
+            .find(|(i, p)| flat(p.pos) && !level.placements.iter().enumerate().any(|(j, q)| j != *i && q.pos.distance(p.pos) < 25.0))
+            .expect("ломаемый объект");
+        let start = p.pos + Vec3::new(-9.0, 1.0, 0.0);
+        let mut player = physics.add_car(&spec, p.pos + Vec3::new(300.0, 2.0, 300.0), Quat::IDENTITY);
+        let mut ai = physics.add_car(&spec, Vec3::new(start.x, level.terrain.height(start.x, start.z) + 1.0, start.z), Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2));
+        physics.bodies[ai.body].set_linvel(Vector3::new(20.0, 0.0, 0.0), true);
+        let mut broken = Vec::new();
+        for _ in 0..60 {
+            physics.step(&mut player, Input::default(), &mut [&mut ai]);
+            broken.extend(physics.take_broken());
+        }
+        println!("объект {placement} «{}» в {}, порог {:.0}, сорвано {broken:?}", p.prototype, p.pos, p.breakable.unwrap().critical_energy);
+        assert!(broken.contains(&(placement, true)), "машина ИИ не сорвала объект: {broken:?}");
     }
 }
