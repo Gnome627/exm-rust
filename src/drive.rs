@@ -4858,15 +4858,17 @@ impl Drive {
             }
         }
         let Some(script) = self.script.as_mut() else { return };
-        let (commands, created) = {
+        let (commands, created, new_player) = {
             let mut sh = script.shared.borrow_mut();
-            (std::mem::take(&mut sh.world.commands), std::mem::take(&mut sh.world.created))
+            let new_player = sh.world.player_vehicle().filter(|&v| self.entities.first() != Some(&Some(v)));
+            (std::mem::take(&mut sh.world.commands), std::mem::take(&mut sh.world.created), new_player)
         };
         self.spawn.extend(created);
         // Команды машине, которая ещё не встала в бой (создана скриптом на этом шаге — `CreateVehicleEx`, `SetThrottle`,
-        // `SetExternalPathByName` подряд), ждут её: у оригинала объект готов сразу.
+        // `SetExternalPathByName` подряд), ждут её: у оригинала объект готов сразу. Так же ждут новую машину игрока, пока бой
+        // не пересадил его (`rebuild_player` в `sync`): `AddPlayerNewVehicle` главного меню и сразу путь зоны.
         let mut commands = std::mem::take(&mut self.deferred).into_iter().chain(commands).collect::<Vec<_>>();
-        let (wait, now): (Vec<_>, Vec<_>) = commands.drain(..).partition(|c| !matches!(c, Command::Kill(_)) && self.spawn.contains(&c.target()));
+        let (wait, now): (Vec<_>, Vec<_>) = commands.drain(..).partition(|c| !matches!(c, Command::Kill(_)) && (self.spawn.contains(&c.target()) || new_player == Some(c.target())));
         self.deferred = wait;
         for command in now {
             match command {
@@ -9006,11 +9008,18 @@ impl Drive {
         let sh = shared.borrow();
         let w = &sh.world;
         let proto = w.get(v).map_or_else(|| self.player.prototype.clone(), |e| e.prototype.clone());
-        let refit: Vec<(String, String)> = generator::slots(game, &proto)
-            .iter()
-            .filter(|s| s.parent.is_some())
-            .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| w.get(o)).map_or(String::new(), |e| e.prototype.clone())))
-            .collect();
+        // Новая машина от скрипта (`AddPlayerNewVehicle`: `CreateNewObject` + `g_Player:AddChild`) частей в реестре ещё не
+        // имеет — у оригинала их заводит создание объекта по прототипу; собрать по прототипу и завести их в реестр.
+        let fresh = v != old && parts.is_empty();
+        let refit: Vec<(String, String)> = if fresh {
+            Vec::new()
+        } else {
+            generator::slots(game, &proto)
+                .iter()
+                .filter(|s| s.parent.is_some())
+                .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| w.get(o)).map_or(String::new(), |e| e.prototype.clone())))
+                .collect()
+        };
         let mut spec = match vehicle::build_with(game, &proto, &refit) {
             Ok(s) => s,
             Err(e) => {
@@ -9103,6 +9112,20 @@ impl Drive {
         for g in &spec.guns {
             let affixes = parts.get(&g.slot).map(|&o| crate::affix::names(w, o).join(" ")).unwrap_or_default();
             println!("  орудие {} [{affixes}] в {}: урон {:.1}, темп {:.1}/мин, дальность {:.0}, разброс {:.3}°, обойма {}, перезарядка {:.2} с", g.prototype, g.slot, g.damage * g.pellets as f32, g.firing_rate, g.firing_range, g.grouping_angle.to_degrees(), g.charge_size, g.recharging_time);
+        }
+        drop(sh);
+        // Машина боя — первая (`Kind::Vehicle(Some(0))`): по ней её видят локации и прочее «кто где»; прежняя ушла из боя.
+        if v != old {
+            let mut sh = shared.borrow_mut();
+            if let Some(e) = sh.world.get_mut(old).filter(|e| e.kind == Kind::Vehicle(Some(0))) {
+                e.kind = Kind::Vehicle(None);
+            }
+            if let Some(e) = sh.world.get_mut(v) {
+                e.kind = Kind::Vehicle(Some(0));
+            }
+        }
+        if fresh {
+            self.register_player_parts();
         }
     }
 
