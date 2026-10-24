@@ -608,6 +608,12 @@ impl Sound {
         self.music_src.as_ref().map(|m| m.0.path.clone())
     }
 
+    /// Сколько голосов в микшере (для проверок).
+    #[cfg(test)]
+    pub fn voice_count(&self) -> usize {
+        self.mixer.as_ref().map_or(0, |m| m.lock().unwrap().voices.len())
+    }
+
     /// Микшер без устройства: каналы живут, пока их не выведут (для проверок).
     #[cfg(test)]
     pub fn with_test_mixer(game: &Game) -> Sound {

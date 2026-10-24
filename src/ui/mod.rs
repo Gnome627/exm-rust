@@ -638,6 +638,9 @@ impl Ui {
     pub fn play_control(&mut self, name: &str, looped: Option<bool>) -> u64 {
         let key = self.next_sound;
         self.next_sound += 1;
+        if std::env::var_os("EXM_DEBUG_UI_SOUND").is_some() {
+            println!("звук интерфейса {key}: {name}{}", if looped.unwrap_or(false) { " (петля)" } else { "" });
+        }
         self.sounds.push(UiSound::Control { key, name: name.to_string(), looped });
         key
     }
@@ -651,6 +654,9 @@ impl Ui {
     }
 
     pub fn stop_sound(&mut self, key: u64) {
+        if std::env::var_os("EXM_DEBUG_UI_SOUND").is_some() {
+            println!("звук интерфейса {key}: стоп");
+        }
         self.sounds.push(UiSound::Stop(key));
     }
 

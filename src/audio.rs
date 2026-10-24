@@ -20,8 +20,10 @@ pub struct Audio {
     pub music: Music,
     /// Звуки схемы интерфейса (`GfxServer::LoadSoundsFromXml`: `SoundInfo` — имя, файл, петля).
     controls: HashMap<String, (PathBuf, bool)>,
-    /// Каналы интерфейса: (станция, свой номер) → канал звука.
+    /// Каналы интерфейса: (станция, свой номер) → канал звука. Один голос может держать несколько номеров (`ui_voices`).
     channels: HashMap<(u8, u64), u64>,
+    /// Голоса интерфейса: канал → файл, петля и когда начат. Одинаковый звук интерфейса не складывается сам с собой.
+    ui_voices: HashMap<u64, (PathBuf, bool, std::time::Instant)>,
     /// Блоки музыки текущей карты (`LevelInfo::m_musicBlockNames`).
     blocks: Vec<String>,
     /// Город, в котором стоит игрок (`SetCurrentTown`).
@@ -77,6 +79,8 @@ const ONCE_KEYS: u64 = 1 << 60;
 const ENGINE_KEYS: u64 = 1 << 61;
 const HORN_KEY: u64 = (1 << 61) - 1;
 const WORLD_KEYS: u64 = 1 << 59;
+/// Разовый звук интерфейса, начатый раньше этого, не держит новую просьбу того же файла: щелчки подряд звучат каждый.
+const UI_SAME_SOUND: std::time::Duration = std::time::Duration::from_millis(60);
 
 impl Audio {
     pub fn new(game: &Game, settings: &Settings) -> Audio {
@@ -89,7 +93,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -104,31 +108,40 @@ impl Audio {
     }
 
     /// Просьбы станции окон к звуку.
+    /// Одинаковые звуки не складываются: окна, едущие разом (уход интерфейса езды при въезде в город — десяток окон,
+    /// смена вкладок), просят каждое свой `CONTROL_SOUND_ANIMATION_MOVE_DEFAULT`, и десять копий одного файла в фазе
+    /// громче одной раз в десять (жалоба тестировщика 24.10.2026). Звучащая петля того же файла принимает новый номер
+    /// на свой голос, разовый — если начат не раньше `UI_SAME_SOUND`; голос глохнет, когда его отпустят все номера.
     pub fn ui(&mut self, game: &Game, from: u8, sounds: Vec<UiSound>) {
         for s in sounds {
-            match s {
+            let (key, file, looped) = match s {
                 UiSound::Control { key, name, looped } => {
                     let Some((file, own)) = self.controls.get(&name).cloned() else { continue };
-                    if let Some(ch) = self.sound.play_file(&file, GROUP_2D, None, looped.unwrap_or(own)) {
-                        self.channels.insert((from, key), ch);
-                    }
+                    (key, file, looped.unwrap_or(own))
                 }
-                UiSound::File { key, path, looped } => {
-                    let file = game.resolve(&path);
-                    if let Some(ch) = self.sound.play_file(&file, GROUP_2D, None, looped) {
-                        self.channels.insert((from, key), ch);
-                    }
-                }
+                UiSound::File { key, path, looped } => (key, game.resolve(&path), looped),
                 UiSound::Stop(key) => {
                     if let Some(ch) = self.channels.remove(&(from, key)) {
-                        self.sound.stop(ch);
+                        if !self.channels.values().any(|&c| c == ch) {
+                            self.sound.stop(ch);
+                            self.ui_voices.remove(&ch);
+                        }
                     }
+                    continue;
                 }
+            };
+            let sound = &self.sound;
+            let same = self.ui_voices.iter().find(|(&ch, (f, l, at))| *f == file && *l == looped && (looped || at.elapsed() < UI_SAME_SOUND) && sound.is_playing(ch)).map(|(&ch, _)| ch);
+            let ch = same.or_else(|| self.sound.play_file(&file, GROUP_2D, None, looped));
+            if let Some(ch) = ch {
+                self.channels.insert((from, key), ch);
+                self.ui_voices.entry(ch).or_insert((file, looped, std::time::Instant::now()));
             }
         }
         // Кончившиеся каналы забываются.
         let sound = &self.sound;
         self.channels.retain(|_, ch| sound.is_playing(*ch));
+        self.ui_voices.retain(|ch, _| sound.is_playing(*ch));
     }
 
     /// `LoadLevel`: вид музыки — игра (`m_bMustStartNewMusic`), блок — случайный из блоков карты (`BlockMusicManager::Reset`);
@@ -505,5 +518,31 @@ impl Audio {
                 println!("музыка: {:?}, играет {}, ждёт {}, {}", self.music.hacked(), self.sound.music_playing(), self.sound.music_pending(), self.sound.debug_state());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Окна, едущие разом, не складывают свои звуки движения: десять просьб одной петли — один голос; он звучит, пока
+    /// его держит хоть одно окно. Разовые щелчки подряд (позже `UI_SAME_SOUND`) звучат каждый.
+    #[test]
+    fn same_ui_sounds_do_not_stack() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut a = Audio::new(&game, &Settings::load(&game));
+        a.sound = Sound::with_test_mixer(&game);
+        let moves: Vec<UiSound> = (1..=10).map(|key| UiSound::Control { key, name: "CONTROL_SOUND_ANIMATION_MOVE_DEFAULT".into(), looped: None }).collect();
+        a.ui(&game, 0, moves);
+        assert_eq!(a.sound.voice_count(), 1);
+        a.ui(&game, 0, (1..=9).map(UiSound::Stop).collect());
+        assert_eq!(a.sound.voice_count(), 1, "десятое окно ещё едет");
+        a.ui(&game, 0, vec![UiSound::Stop(10)]);
+        assert_eq!(a.sound.voice_count(), 0);
+        let click = |key| UiSound::Control { key, name: "CONTROL_SOUND_BUTTON_CLICK_DEFAULT".into(), looped: None };
+        a.ui(&game, 0, vec![click(20)]);
+        std::thread::sleep(UI_SAME_SOUND * 2);
+        a.ui(&game, 0, vec![click(21)]);
+        assert_eq!(a.sound.voice_count(), 2);
     }
 }
