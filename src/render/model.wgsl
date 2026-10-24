@@ -7,7 +7,7 @@ struct Material {
     flags: vec4<f32>,
     // x — дальность прорисовки (0 — без ограничения),
     // y — краска с деталями (машины): цвет = детали поверх краски, свет * затенение,
-    // z — лайтмап по второму набору UV
+    // z — лайтмап по второму набору UV, w — деталь полотна дороги по второму набору UV (`road_detail.fx`)
     extra: vec4<f32>,
     // Свет шейдеров CR (`template.fx`, `diffuse()`): x — откуда блик (1 альфа диффуза, 2 альфа карты нормалей,
     // 3 R² карты параметров), y — откуда отражение (1 альфа карты нормалей, 2 G² карты параметров), z — откуда
@@ -91,6 +91,9 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     }
     let params = textureSample(surface, albedo_sampler, lm_uv);
     let bump = textureSample(normal_map, albedo_sampler, in.uv);
+    // Деталь полотна повторяется (`DECLARE_DETAIL_SAMPLER` — Wrap), а сэмплер полотна прижат к краю: повтор — дробной
+    // частью UV, мип — по производным самих UV, иначе на шве повтора выборка прыгнула бы на мелкий мип.
+    let road_detail = textureSampleGrad(detail, albedo_sampler, fract(in.uv1), dpdx(in.uv1), dpdy(in.uv1));
     let ground = ground_light(in.world);
     // Нормаль, отражение и выборка кубической карты — до отбрасывания пикселя: производные и выборки текстур идут в
     // общем для всех пикселей порядке.
@@ -108,6 +111,15 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
         tex = vec4<f32>(mix(mask.rgb, tex.rgb, mask.a), 1.0);
+    }
+    if (material.flags.w > 0.5) {
+        // Полотно дороги (`road.fx`: диффуз × лайтмап × 2; `road_detail.fx`: ещё × деталь × 2). Множится и альфа: у
+        // лайтмапов карт она 255, поэтому полотно вдвое плотнее альфы своей текстуры, края остаются мягкими.
+        tex.a = tex.a * 2.0;
+        if (material.extra.w > 0.5) {
+            tex = tex * road_detail * 2.0;
+        }
+        tex.a = min(tex.a, 1.0);
     }
     // Порог альфа-теста оригинала: AlphaRef = 100 из 255.
     var threshold = 0.39;

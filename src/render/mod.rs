@@ -1191,8 +1191,9 @@ impl Renderer {
         let (mut road_batches, mut cliff_batches) = (Vec::new(), Vec::new());
         for batch in &level.roads {
             let (view, has_alpha) = factory.texture(batch.texture.as_deref(), &mut stats);
+            let detail = batch.detail.as_deref().map(|p| factory.texture(Some(p), &mut stats).0);
             let uniform = if batch.ground {
-                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0; 4], shade: [0.0; 4] }
+                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0, 0.0, 0.0, detail.is_some() as u8 as f32], shade: [0.0; 4] }
             } else {
                 MaterialUniform { diffuse: [1.0; 4], flags: [has_alpha as u8 as f32, 0.0, 0.0, 0.0], extra: [0.0; 4], shade: [0.0; 4] }
             };
@@ -1201,8 +1202,11 @@ impl Renderer {
                 vertices: vertex_buffer(&device, &batch.vertices),
                 indices: index_buffer(&device, &batch.indices),
                 index_count: batch.indices.len() as u32,
-                // Полотно дороги не повторяется поперёк: за краем текстуры — её же край.
-                bind_group: factory.bind(&view, batch.ground, uniform),
+                // Полотно дороги не повторяется поперёк: за краем текстуры — её же край (`DECLARE_DIFFUSE_SAMPLER_CLAMP`).
+                bind_group: match &detail {
+                    Some(d) => factory.bind_layers(&view, d, &factory.textures.white, &factory.textures.flat, &factory.textures.cube, true, uniform),
+                    None => factory.bind(&view, batch.ground, uniform),
+                },
             };
             if batch.ground {
                 road_batches.push(gpu)

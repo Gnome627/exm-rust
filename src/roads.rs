@@ -27,6 +27,8 @@ pub struct RoadBatch {
     /// Полотно дороги: красится лайтмапом ландшафта и смешивается по альфе. Иначе это обрыв —
     /// обычная освещённая модель.
     pub ground: bool,
+    /// Деталь полотна (шейдер `road_detail` наборов регионов 2–4): текстура вида `TEX_DETAIL` по второму набору UV.
+    pub detail: Option<PathBuf>,
     /// Текстура следов колёс набора (`WheelTrace` в `roads.xml`; нет — `skidTexName`).
     pub trace: Option<String>,
     pub vertices: Vec<gam::Vertex>,
@@ -380,7 +382,7 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
     }
 
     let mut batches: Vec<RoadBatch> = Vec::new();
-    let mut open: HashMap<(Option<PathBuf>, bool, Option<String>), usize> = HashMap::new();
+    let mut open: HashMap<(Option<PathBuf>, bool, Option<PathBuf>, Option<String>), usize> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         let Some(world) = placed[i].as_ref() else { continue };
         let set = &sets[node.set];
@@ -389,14 +391,16 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         let (Some(mesh), Some(_)) = (model.meshes.first(), model.skins.first()) else { continue };
         let skin = model.skins.get(node.skin).unwrap_or(&model.skins[0]);
         let Some(material) = skin.get(mesh.material) else { continue };
-        let ground = material.shader.to_ascii_lowercase().starts_with("road");
+        let shader = material.shader.to_ascii_lowercase();
+        let ground = shader.starts_with("road");
         let texture = material.diffuse_texture().map(|f| game.texture_path(&model.dir, f));
+        let detail = if shader == "road_detail" { material.texture(gam::TEX_DETAIL).map(|f| game.texture_path(&model.dir, f)) } else { None };
 
-        let key = (texture.clone(), ground, set.trace.clone());
+        let key = (texture.clone(), ground, detail.clone(), set.trace.clone());
         let slot = match open.get(&key) {
             Some(&b) if batches[b].vertices.len() + mesh.vertices.len() <= MAX_BATCH_VERTICES => b,
             _ => {
-                batches.push(RoadBatch { texture, ground, trace: set.trace.clone(), vertices: Vec::new(), indices: Vec::new() });
+                batches.push(RoadBatch { texture, ground, detail, trace: set.trace.clone(), vertices: Vec::new(), indices: Vec::new() });
                 open.insert(key, batches.len() - 1);
                 batches.len() - 1
             }
@@ -523,5 +527,25 @@ fn point4(nodes: &[Node], i: usize, depth: u8) -> Vec3 {
         side_point(nodes, next, n.max_x, depth)
     } else {
         nodes[i].org
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Полотно наборов регионов 2–4 — шейдер `road_detail`: диффуз и деталь `road_detail.dds` по своему набору UV.
+    #[test]
+    fn road_detail_material() {
+        let root = Game::locate(None).expect("папка игры");
+        let dir = root.join("data/models/roads/region3/dark_highway");
+        let file = std::fs::read_dir(&dir).expect("папка").filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "gam")).expect("модель");
+        let model = gam::Model::load(&file).expect("gam");
+        let mat = &model.skins[0][model.meshes[0].material];
+        assert!(mat.shader.eq_ignore_ascii_case("road_detail"), "шейдер {}", mat.shader);
+        let (file, uv_set) = mat.texture_uv(gam::TEX_DETAIL).expect("деталь");
+        assert!(file.eq_ignore_ascii_case("road_detail.dds") && uv_set == 1, "деталь {file}, набор UV {uv_set}");
+        // Второй набор UV у вершин свой — по нему деталь повторяется чаще диффуза.
+        assert!(model.meshes[0].vertices.iter().any(|v| v.uv1 != v.uv));
     }
 }
