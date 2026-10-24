@@ -848,7 +848,7 @@ impl Manager {
             self.quests.get_mut(&id).unwrap().arrived = inside;
             if entered {
                 stop_team(sh, q.caravan);
-                sh.world.events.push(("GE_TARGET_REACHED".into(), q.caravan));
+                sh.world.raise("GE_TARGET_REACHED", q.caravan);
                 self.set_status(sh, id, Status::Complete);
                 self.convoy_unsubscribe(id);
                 return;

@@ -221,6 +221,8 @@ pub struct Snapshot<'a> {
     pub ais: &'a HashMap<i32, crate::ai::Ai>,
     /// Машины ИИ (их частей нет в реестре): гнёзда с прототипами и здоровье — из боя.
     pub unit_parts: HashMap<i32, UnitState>,
+    /// Машины ИИ на внешнем пути: точки, следующая точка (`PathNum`), номер пути (`PathIndex`).
+    pub ext_paths: HashMap<i32, (Vec<glam::Vec2>, usize, i32)>,
     /// Боссы боя по номеру объекта.
     pub bosses: HashMap<i32, BossSave>,
     /// Краны (`BossMetalArm::SaveRuntimeValues`): груз в руке, стадия, бросок, сколько взорвано, взорван ли нынешний.
@@ -644,6 +646,15 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     if w.distractable.contains(&id) {
         n.child_or_add("Runtime").set("CanBeDistractedFromMoving", 1);
+    }
+    // Внешний путь (`Vehicle::SaveRuntimeValues`: `IsMovingAlongExternalPath`, `PathNum`, `PathIndex`, `<Path>` из
+    // `Path::SaveToXML`): после загрузки машина едет дальше, а не встаёт.
+    if let Some((points, next, index)) = s.ext_paths.get(&id) {
+        let rt = n.child_or_add("Runtime");
+        rt.set("IsMovingAlongExternalPath", 1).set("PathNum", next).set("PathIndex", index);
+        rt.children.retain(|c| c.name != "Path");
+        let text = points.iter().map(|p| format!("{:.3},{:.3}", p.x, p.y)).collect::<Vec<_>>().join(";");
+        rt.add(Element::new("Path")).set("Map", "GLOBAL").set("InSearching", 0).set("PathPoints", text);
     }
     // Крейсерская скорость (`Vehicle::SaveRuntimeValues`: `CruisingSpeed`).
     if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id)) {

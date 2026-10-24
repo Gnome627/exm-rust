@@ -80,6 +80,9 @@ pub struct Trigger {
     pub count: i32,
     /// Номера объектов, которые скрипт отметил (`AddTriggeredObjectID`, `ObjectIDs` в сейве).
     pub obj_ids: Vec<i32>,
+    /// Номер первого поднятого события (`World::event_seq`), которое триггер ещё слышит: включённый триггер подписан на
+    /// события с этой минуты (`m_eventRecipients`), а поднятые раньше — уже разосланы (`CauseEvent` → `PostMessage`).
+    pub since: u64,
 }
 
 /// Общие данные скриптов и движка: реестр объектов, триггеры, сводка.
@@ -566,7 +569,7 @@ impl WorldActions<'_> {
             }
             "TeamAIOnMoveFinished" | "TeamAIOnIdle" | "TeamAIOnAttack" | "TeamAIOnEnemyDestroyed" => Param::Id(0),
             "TeamAIOnStartDefend" => {
-                sh.world.events.push(("GE_ENEMY_DESTROYED".into(), id));
+                sh.world.raise("GE_ENEMY_DESTROYED", id);
                 sh.enemy_destroyed.push(id);
                 Param::Id(1)
             }
@@ -625,12 +628,12 @@ impl WorldActions<'_> {
                 if let Some(team) = sh.teams.get_mut(&id) {
                     team.formation.set_path(None);
                 }
-                sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                sh.world.raise("GE_TARGET_REACHED", id);
                 sh.reached.push(id);
                 Param::Id(1)
             }
             "TeamAIOnTargetUnreachable" => {
-                sh.world.events.push(("GE_TARGET_UNREACHED".into(), id));
+                sh.world.raise("GE_TARGET_UNREACHED", id);
                 Param::Id(1)
             }
             _ => {
@@ -1084,7 +1087,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(flag(crate::affix::apply_by_name(&mut sh.world, id, &text(&name.as_bytes()), &mut sh.rand)))
                 }),
                 "GetRadius" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.radius))),
-                "IsAlive" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).is_some_and(|e| e.alive))),
+                // `Obj::IsAlive`: не убран и не погиб (`_SetDeadStatus` при гибели). Остов машины у нас остаётся в реестре
+                // живым с нулевым здоровьем — для скриптов он мёртв (слежка r1m3: гибель беглеца проваливает квест).
+                "IsAlive" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).is_some_and(|e| e.alive && !(matches!(e.kind, Kind::Vehicle(_)) && e.health.is_some_and(|h| h.0 <= 0.0))))),
                 "GetParent" => f!(move |lua, _: Value| {
                     let parent = shared(lua).borrow().world.get(id).and_then(|e| e.parent);
                     object(lua, parent)
@@ -1182,10 +1187,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
                         let clock = sh.world.clock;
+                        let seq = sh.world.event_seq();
                         let t = &mut sh.triggers[i];
                         Ok(match key.as_str() {
                             "Activate" => {
-                                activate(t, clock);
+                                activate(t, clock, seq);
                                 Value::Nil
                             }
                             "Deactivate" => {
@@ -1338,7 +1344,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(sh.world.path_index)
                 }),
                 "PlaceToEndOfPath" if class == "Vehicle" => f!(move |lua, _: Value| {
-                    shared(lua).borrow_mut().world.commands.push(Command::PlaceToEndOfPath(id));
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    // `GE_TARGET_REACHED` оригинал рассылает в миг вызова: номер события — сейчас, хоть встанет машина в бою.
+                    let seq = sh.world.reserve_event();
+                    sh.world.commands.push(Command::PlaceToEndOfPath(id, seq));
                     Ok(())
                 }),
                 "SetThrottle" | "SetCustomLinearVelocity" if class == "Vehicle" => {
@@ -2062,8 +2072,13 @@ fn missing(lua: &Lua, class: &str, key: &str) -> mlua::Result<Function> {
 }
 
 /// Включить триггер (`Trigger::Activate`): ждёт событий, таймер отсчитывается заново.
-fn activate(t: &mut Trigger, clock: f64) {
+fn activate(t: &mut Trigger, clock: f64, seq: u64) {
     if t.has_script {
+        // Выключенный подписывается на события объектов сейчас: поднятое до включения (тем же скриптом строкой выше —
+        // `PlaceToEndOfPath` в `BOSSOILMINENDCINIMATIC` r1m3 перед `TActivate("RUNTORUNERENDRACE")`) его не будит.
+        if t.state == State::Off {
+            t.since = seq;
+        }
         t.state = State::Wait;
         t.due = clock + t.period.unwrap_or(0.0) as f64;
     }
@@ -3281,6 +3296,7 @@ impl Script {
                 call_obj: String::new(),
                 count: 0,
                 obj_ids: Vec::new(),
+                since: 0,
             };
             for e in t.children_named("event") {
                 let id = e.attr("eventid").unwrap_or("").trim().to_string();
@@ -3393,7 +3409,7 @@ impl Script {
                     sh.world.commands.push(Command::NodeAction(id, a, true));
                 }
                 if step.reached {
-                    sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                    sh.world.raise("GE_TARGET_REACHED", id);
                 }
             }
         }
@@ -3459,10 +3475,11 @@ impl Script {
                 sh.world.stats.add_time(crate::stats::GAME_TIME, &level, (mult as f64 * dt as f64 * 1000.0) as i64);
                 sh.world.time.advance(mult * dt);
             }
-            let events = std::mem::take(&mut sh.world.events);
+            let events: Vec<(String, i32, u64)> = std::mem::take(&mut sh.world.events);
             // Динамические квесты (`Town::Update`, `DynamicQuest*::Update` и их события).
-            crate::dynquests::update(&mut sh, dt, deaths, &events);
-            let raised: Vec<(String, String)> = events.into_iter().map(|(ev, id)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default())).collect();
+            let plain: Vec<(String, i32)> = events.iter().map(|(e, id, _)| (e.clone(), *id)).collect();
+            crate::dynquests::update(&mut sh, dt, deaths, &plain);
+            let raised: Vec<(String, String, u64)> = events.into_iter().map(|(ev, id, seq)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default(), seq)).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             // Локации видят машины и платформу-босса (`m_targetClasses`: `Vehicle`, `Boss02`).
             let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).map(|e| (e.id, e.pos, e.belong)).collect();
@@ -3566,7 +3583,7 @@ impl Script {
                         e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),
                         // Прочее — события, поднятые объектами (`CauseEvent`): цель достигнута, без здоровья,
                         // выезд из города по условию.
-                        _ => raised.iter().any(|(ev, name)| ev == event && name.eq_ignore_ascii_case(obj)),
+                        _ => raised.iter().any(|(ev, name, seq)| ev == event && name.eq_ignore_ascii_case(obj) && *seq >= t.since),
                     };
                     if hit && fire.is_none() {
                         fire = Some(obj.clone());
@@ -3816,6 +3833,7 @@ mod tests {
                 time_diff: 0.0,
                 ais: &sh.ais,
                 unit_parts: HashMap::new(),
+                ext_paths: HashMap::new(),
                 bosses: HashMap::new(),
                 arms: HashMap::new(),
                 arm_loads: HashMap::new(),

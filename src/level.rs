@@ -236,6 +236,9 @@ pub struct PlayerStart {
     /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`,
     /// `JadedEffect<i>`.
     pub groups: Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)>,
+    /// Внешний путь из сейва (`Vehicle::LoadRuntimeValues`: `IsMovingAlongExternalPath`, `PathNum`, `PathIndex` и
+    /// `<Path PathPoints>`): точки, следующая точка, номер пути.
+    pub path: Option<(Vec<glam::Vec2>, usize, i32)>,
 }
 
 /// Повреждения мешей частей машины сейва.
@@ -277,6 +280,24 @@ pub fn scene_anims(obj: &xml::Element) -> Vec<(String, usize, i32)> {
 /// Фары из сейва (`Vehicle::LoadRuntimeValues`: `Headlights` в `Runtime`).
 fn headlights_of(obj: &xml::Element) -> bool {
     obj.child("Runtime").and_then(|r| r.attr("Headlights")).is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+/// Внешний путь машины из сейва (`Runtime`: `IsMovingAlongExternalPath="1"`, `PathNum`, `PathIndex`, `<Path PathPoints>`).
+fn ext_path_of(obj: &xml::Element) -> Option<(Vec<glam::Vec2>, usize, i32)> {
+    let rt = obj.child("Runtime")?;
+    if !rt.attr("IsMovingAlongExternalPath").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+        return None;
+    }
+    let text = rt.child("Path")?.attr("PathPoints")?;
+    let points: Vec<glam::Vec2> = text
+        .split(';')
+        .filter_map(|xy| {
+            let (x, z) = xy.split_once(',')?;
+            Some(glam::Vec2::new(x.trim().parse().ok()?, z.trim().parse().ok()?))
+        })
+        .collect();
+    let int = |k: &str| rt.attr(k).and_then(|v| v.trim().parse::<i32>().ok());
+    (!points.is_empty()).then(|| (points, int("PathNum").unwrap_or(0).max(0) as usize, int("PathIndex").unwrap_or(0)))
 }
 
 /// Остов из сейва: `TimeAfterDeath` в `Runtime` (у живой машины его нет или он меньше нуля) или здоровье шасси 0.
@@ -648,6 +669,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         absent_wheels: Vec::new(),
         anims: scene_anims(car),
         groups: scene_groups(car),
+        path: None,
         id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
         name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
@@ -680,6 +702,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                 id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
                 anims: scene_anims(obj),
                 groups: scene_groups(obj),
+                path: ext_path_of(obj),
                 name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),

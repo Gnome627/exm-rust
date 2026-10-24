@@ -104,7 +104,7 @@ pub enum Command {
     /// Машина едет по внешнему пути (`Vehicle::SetExternalPath`): точки на земле.
     ExternalPath(i32, Vec<glam::Vec2>),
     /// `Vehicle::PlaceToEndOfPath`: на последнюю точку пути носом вдоль последнего отрезка.
-    PlaceToEndOfPath(i32),
+    PlaceToEndOfPath(i32, u64),
     /// `Vehicle::SetThrottle`, `SetCustomLinearVelocity`, `SetCustomControlEnabled`.
     Throttle(i32, f32),
     LinearVelocity(i32, f32),
@@ -200,7 +200,7 @@ impl Command {
     /// Кому команда.
     pub fn target(&self) -> i32 {
         match *self {
-            Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id) => id,
+            Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id, _) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
@@ -299,8 +299,10 @@ pub struct World {
     pub time_paused: bool,
     /// Секунд с начала карты.
     pub clock: f64,
-    /// События, поднятые объектами (`CauseEvent`): имя события и объект.
-    pub events: Vec<(String, i32)>,
+    /// События, поднятые объектами (`CauseEvent`): имя, объект и номер подъёма (`raise`) — по нему триггер, включённый
+    /// позже, событие не слышит (`Trigger::since`).
+    pub events: Vec<(String, i32, u64)>,
+    next_event: u64,
     /// Класс каждого прототипа (с наследованием), по имени в нижнем регистре.
     pub classes: HashMap<String, String>,
     /// Матрица решений прототипа (`DecisionMatrix`), если она есть.
@@ -1294,6 +1296,29 @@ impl World {
             Some(e) => e.children.iter().copied().filter(|&c| self.get(c).is_some_and(|x| x.alive)).collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Номер следующего поднятого события (подписка триггера, `Trigger::since`).
+    pub fn event_seq(&self) -> u64 {
+        self.next_event
+    }
+
+    /// Поднять событие объекта (`Obj::CauseEvent`).
+    pub fn raise(&mut self, event: &str, id: i32) {
+        let seq = self.reserve_event();
+        self.events.push((event.to_string(), id, seq));
+    }
+
+    /// Номер события, которое поднимет отложенная команда скрипта (`PlaceToEndOfPath`): у оригинала оно рассылается
+    /// сразу, в миг вызова, а у нас — когда бой выполнит команду.
+    pub fn reserve_event(&mut self) -> u64 {
+        self.next_event += 1;
+        self.next_event - 1
+    }
+
+    /// Поднять событие с номером, взятым раньше (`reserve_event`).
+    pub fn raise_at(&mut self, event: &str, id: i32, seq: u64) {
+        self.events.push((event.to_string(), id, seq));
     }
 
     /// Следующий `add` возьмёт номер `id`, если место свободно.

@@ -2869,7 +2869,7 @@ impl Drive {
         let index = self.set_ext_path(Who::Player, &town.exit.vehicle, level);
         self.towns[t].player_path = index;
         if quick {
-            self.place_to_end_of_path(Who::Player, level);
+            self.place_to_end_of_path(Who::Player, level, None);
             return;
         }
         self.town_ride = Some(TownRide { town: t, entering: false, index, placement: None });
@@ -2892,7 +2892,7 @@ impl Drive {
                 }
                 Event::End | Event::Skip => {
                     let Some(r) = self.town_ride.take() else { continue };
-                    self.place_to_end_of_path(Who::Player, level);
+                    self.place_to_end_of_path(Who::Player, level, None);
                     // `_OnSkipCinematic`: на въезде ворота сразу открыты, счётчик въезда — на один меньше.
                     if e == Event::Skip {
                         if self.towns[r.town].entering > 0 {
@@ -2960,24 +2960,24 @@ impl Drive {
 
     /// `Vehicle::PlaceToEndOfPath`: на последнюю точку пути носом вдоль последнего отрезка; путь
     /// пройден (`GE_TARGET_REACHED`).
-    fn place_to_end_of_path(&mut self, who: Who, level: &Level) {
+    fn place_to_end_of_path(&mut self, who: Who, level: &Level, seq: Option<u64>) {
         let Some(id) = self.entity_of(who) else { return };
         let Some(path) = self.ext_paths.get(&id) else { return };
         let Some(&end) = path.points.last() else {
-            self.path_done(id);
+            self.path_done(id, seq);
             return;
         };
         let rot = path.points.len().checked_sub(2).map(|i| path.points[i]).map(|prev| end - prev).filter(|d| d.length() > 0.01).map(|d| glam::Quat::from_rotation_y(d.x.atan2(d.z)));
         if let Some(body) = self.unit(who).map(|u| u.car.body()) {
             self.physics.place_car(body, Vec3::new(end.x, self.vehicle_ground(level, end.x, end.z) + 1.2, end.z), rot);
         }
-        self.path_done(id);
+        self.path_done(id, seq);
     }
 
     /// Путь пройден (`_SetIdleMoveStatusAndCauseTargetReached`): машина встаёт, событие объекту;
     /// машина игрока на пути въезда или выезда — катсцена города уходит в затемнение
     /// (`Town::_OnTargetReached` → `OnChangeMode(GS_GAME)`).
-    fn path_done(&mut self, id: i32) {
+    fn path_done(&mut self, id: i32, seq: Option<u64>) {
         let Some(path) = self.ext_paths.remove(&id) else { return };
         if Some(id) == self.entities.first().copied().flatten() {
             // `Town::_OnTargetReached`: машина игрока доехала свой путь города; после выезда — ворота закрываются.
@@ -2994,13 +2994,16 @@ impl Drive {
             self.held = physics::Input { auto_brake: true, ..Default::default() };
             if let Some(script) = self.script.as_ref() {
                 let mut sh = script.shared.borrow_mut();
-                sh.world.events.push(("GE_TARGET_REACHED".into(), id));
+                let seq = seq.unwrap_or_else(|| sh.world.reserve_event());
+                sh.world.raise_at("GE_TARGET_REACHED", id, seq);
                 if self.town_ride.as_ref().is_some_and(|r| r.index == path.index) {
                     sh.cine.change_mode(false);
                 }
             }
         } else if let Some(script) = self.script.as_ref() {
-            script.shared.borrow_mut().world.events.push(("GE_TARGET_REACHED".into(), id));
+            let mut sh = script.shared.borrow_mut();
+            let seq = seq.unwrap_or_else(|| sh.world.reserve_event());
+            sh.world.raise_at("GE_TARGET_REACHED", id, seq);
         }
     }
 
@@ -3022,7 +3025,7 @@ impl Drive {
             path.next += 1;
         }
         if path.next >= path.points.len() {
-            self.path_done(id);
+            self.path_done(id, None);
             return None;
         }
         let point = path.points[path.next];
@@ -4331,6 +4334,13 @@ impl Drive {
             }
         }
         self.entities = entities;
+        // Внешние пути машин сейва (`Vehicle::LoadRuntimeValues`): едут с той же точки.
+        for (n, v) in level.vehicles.iter().enumerate() {
+            let (Some((points, next, index)), Some(Some(id))) = (v.path.as_ref(), self.entities.get(n + 1)) else { continue };
+            let pts = self.path_points(points, level);
+            self.path_index = self.path_index.max(*index);
+            self.ext_paths.insert(*id, ExtPath { points: pts, next: (*next).min(points.len().saturating_sub(1)), index: *index });
+        }
         // Следы машин из сейва: последняя запись — «сейчас», прочие — на свой возраст раньше.
         for (vehicle, items) in std::mem::take(&mut w.saved_recollections) {
             let Some(latest) = items.iter().map(|i| i.0).reduce(f64::max) else { continue };
@@ -4538,6 +4548,12 @@ impl Drive {
                     Some((id, crate::save::BossSave { boss: (**boss).clone(), parts }))
                 })
                 .collect(),
+            ext_paths: self
+                .ext_paths
+                .iter()
+                .filter(|(id, _)| Some(**id) != self.entities.first().copied().flatten())
+                .map(|(&id, p)| (id, (p.points.iter().map(|q| glam::Vec2::new(q.x, q.z)).collect(), p.next, p.index)))
+                .collect(),
             unit_parts: (0..self.others.len())
                 .filter(|&i| !self.others[i].is_boss())
                 .filter_map(|i| {
@@ -4695,7 +4711,7 @@ impl Drive {
                 }
                 // Бессмертная без здоровья (`Vehicle::Update`): не гибнет, а каждый шаг шлёт `GE_VEHICLE_WITHOUT_HEALTH`.
                 if !unit.dead && unit.health <= 0.0 && sh.world.immortal.contains(&id) {
-                    sh.world.events.push(("GE_VEHICLE_WITHOUT_HEALTH".to_string(), id));
+                    sh.world.raise("GE_VEHICLE_WITHOUT_HEALTH", id);
                 }
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 e.size = unit.size;
@@ -4781,6 +4797,11 @@ impl Drive {
                 let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 let e_name = e.name.clone();
+                // Машину на внешнем пути ведёт путь (`MOVE_MOVING_ALONG_PATH`), а не место назначения: иначе один водитель
+                // за шаг тянули две силы — к цели роли и к точке пути, и машина металась между ними.
+                if self.ext_paths.contains_key(&id) {
+                    continue;
+                }
                 let Some((point, dir, formation_moving)) = e.destination.filter(|_| !unit.dead) else {
                     unit.car.pilot = None;
                     continue;
@@ -4980,9 +5001,9 @@ impl Drive {
                         self.set_ext_path(who, &path, level);
                     }
                 }
-                Command::PlaceToEndOfPath(id) => {
+                Command::PlaceToEndOfPath(id, seq) => {
                     if let Some(who) = self.who_of(id) {
-                        self.place_to_end_of_path(who, level);
+                        self.place_to_end_of_path(who, level, Some(seq));
                     }
                 }
                 // `SetThrottle` игрока — педаль, которую машина держит в катсцене (вне её педали —
@@ -5090,7 +5111,7 @@ impl Drive {
         }
         if let (Some(script), Some(player)) = (self.script.as_ref(), self.entity_of(Who::Player)) {
             let mut sh = script.shared.borrow_mut();
-            sh.world.events.push(("GE_RELATION_CHANGED".into(), player));
+            sh.world.raise("GE_RELATION_CHANGED", player);
             match victim_id {
                 Some(v) => crate::dynquests::relation_turned(&mut sh, v),
                 None => sh.world.dynamic.relation_changes.push(victim),
@@ -5175,6 +5196,11 @@ impl Drive {
             for (id, role) in &mut roles {
                 let Some(Who::Other(i)) = self.who_of(*id) else { continue };
                 if self.others[i].dead {
+                    continue;
+                }
+                // На внешнем пути роль не шагает (`Vehicle::Update`: `!m_bIsMovingAlongExternalPath ||
+                // m_bCanBeDistractedFromMoving`): машина едет по пути и в бой не ввязывается.
+                if self.ext_paths.contains_key(id) && !sh.world.distractable.contains(id) {
                     continue;
                 }
                 orders.push((*id, i, role.update(*id, &sh.tactics, physics::STEP, &view, &mut rand)));
@@ -8768,7 +8794,7 @@ impl Drive {
         if !sh.conditional_closing.iter().any(|(t, l)| t.eq_ignore_ascii_case(&town.name) && l.eq_ignore_ascii_case(&level)) {
             return false;
         }
-        sh.world.events.push(("GE_TOWN_CONDITIONAL_CLOSING".into(), town.entity));
+        sh.world.raise("GE_TOWN_CONDITIONAL_CLOSING", town.entity);
         println!("город {}: выезд по условию (GE_TOWN_CONDITIONAL_CLOSING)", town.name);
         true
     }
