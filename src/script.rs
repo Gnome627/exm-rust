@@ -3209,6 +3209,18 @@ impl Script {
         sh.cine.panel_frame(dt);
     }
 
+    /// Машина игрока погибла (`Vehicle::_SetDeadStatus`): `callScriptFunc("PlayerDead", GetPosition())` — `server.lua`
+    /// ставит над остовом пустышку и облетает её катсценой (`FlyAround`).
+    pub fn player_dead(&self, at: Vec3) {
+        let r = self.lua.globals().get::<Function>("PlayerDead").and_then(|f| {
+            let pos = self.lua.globals().get::<Function>("CVector")?.call::<Value>((at.x, at.y, at.z))?;
+            f.call::<()>(pos)
+        });
+        if let Err(e) = r {
+            self.shared.borrow_mut().report.error("PlayerDead", &e);
+        }
+    }
+
     /// Выполнить строку Lua (текст в UTF-8 переводится в cp1251, как у файлов игры).
     pub fn exec(&self, code: &str) {
         let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();

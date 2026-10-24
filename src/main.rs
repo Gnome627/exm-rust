@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.20";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.21";
 
 mod camera;
 mod cinematic;
@@ -713,8 +713,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             menu.open_game_menu(game, "DeathMenu");
                         }
                     }
-                    // Гибель игрока — меню гибели (`ShowDeathMenu`), когда катсцена кончилась.
-                    if drive.game_over && !death_shown && !drive.cinematic_mode() && !menu.open() {
+                    // Гибель игрока — меню гибели (`ShowDeathMenu`), когда облёт остова кончился.
+                    if drive.death_menu_due() && !death_shown && !menu.open() {
                         menu.open_game_menu(game, "DeathMenu");
                         death_shown = true;
                     }
@@ -1461,8 +1461,8 @@ impl App {
                 }
             }
         }
-        // Гибель игрока — меню гибели, когда катсцена кончилась (`OnGameModeChanged`).
-        let dead = self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.game_over && !d.cinematic_mode());
+        // Гибель игрока — меню гибели, когда облёт остова кончился (`OnGameModeChanged`).
+        let dead = self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.death_menu_due());
         if dead && !self.death_shown && menu.in_game && !menu.open() {
             menu.open_game_menu(&self.game, "DeathMenu");
             self.death_shown = true;

@@ -401,6 +401,15 @@ pub struct Inventory {
 /// Размер значка на предмете прилавка (`GeomSlot::AuxInfo::m_icoSz`).
 const BADGE: f32 = 15.0;
 
+/// `InventoryWnd::AddCBWindows`: кабина и кузов в окне снаряжения — у левого края и без своих анимаций (в XML кабина
+/// въезжает сверху, кузов снизу), панель въезжает и уезжает одним окном.
+fn cb_without_animations(ui: &mut Ui, w: usize) {
+    let wnd = &mut ui.wnds[w];
+    wnd.bounds.x = 0.0;
+    wnd.show_anim = None;
+    wnd.hide_anim = None;
+}
+
 impl Inventory {
     /// Собрать окна (`MotherPanel` и её дети) — спрятанными.
     pub fn new(game: &Game, ui: &mut Ui) -> Option<Inventory> {
@@ -426,6 +435,7 @@ impl Inventory {
                     ui.detach(x);
                 }
             }
+            cb_without_animations(ui, w);
         }
         // Гнёзда гаджетов (`CabinWnd::CreateGadgetWnd`): заготовки — гнёздам, их ставит раскладка.
         let mut slots = super::slots::Slots::new(ui);
@@ -491,6 +501,7 @@ impl Inventory {
                     ui.detach(x);
                 }
             }
+            cb_without_animations(ui, w);
         }
         if let Some(c) = ws_cabin {
             slots.register_gadgets(ui, c);

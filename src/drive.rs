@@ -1869,6 +1869,9 @@ pub struct Drive {
     pub wave_count: u32,
     /// Машина игрока погибла — игра окончена (в оригинале постэффект `Dead` и скрипт `PlayerDead`).
     pub game_over: bool,
+    /// Место гибели игрока, пока скрипт `PlayerDead` не позван (его зовёт ближайший шаг скриптов): облёт остова
+    /// катсценой, по её концу — меню гибели.
+    dead_call: Option<Vec3>,
     /// Удары по игроку с прошлого кадра интерфейса; их забирает интерфейс.
     pub player_hits: Vec<PlayerHit>,
     player_hits_total: u64,
@@ -2260,6 +2263,7 @@ impl Drive {
             water_damage: 0.0,
             wave_count: 0,
             game_over: false,
+            dead_call: None,
             player_hits: Vec::new(),
             player_hits_total: 0,
             script: None,
@@ -2597,6 +2601,7 @@ impl Drive {
         match victim {
             Who::Player => {
                 self.game_over = true;
+                self.dead_call = Some(chassis.w_axis.truncate());
                 println!("машина игрока уничтожена");
             }
             _ => self.destroyed[1] += 1,
@@ -3355,6 +3360,12 @@ impl Drive {
     /// Идёт катсцена (`GS_CINEMATIC`): клавиши игры не действуют.
     pub fn cinematic_mode(&self) -> bool {
         self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.mode == crate::cinematic::Mode::Cinematic)
+    }
+
+    /// Пора меню гибели (`OnGameModeChanged`: из катсцены в игру при погибшем игроке): игрок погиб, облёт остова
+    /// (`PlayerDead`) позван и кончился.
+    pub fn death_menu_due(&self) -> bool {
+        self.game_over && self.dead_call.is_none() && !self.cinematic_mode()
     }
 
     /// Катсцена для интерфейса: панель, затемнение, спрятан ли интерфейс игры.
@@ -4738,6 +4749,10 @@ impl Drive {
         self.deaths.clear();
         self.run_over_walkers();
         let Some(script) = self.script.as_mut() else { return };
+        // `Vehicle::_SetDeadStatus` машины игрока: `PlayerDead(GetPosition())` — облёт остова (`FlyAround`).
+        if let Some(at) = self.dead_call.take() {
+            script.player_dead(at);
+        }
         deaths.append(&mut self.dead_names);
         script.update(dt, &deaths, &mut self.inside);
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
@@ -5960,8 +5975,11 @@ impl Drive {
         // Целится машина, только пока её ведёт игрок (`playerDrives && !m_bCustomControl` → `_UpdateSeenObjAndWeapons`):
         // на внешнем пути и на управлении скрипта орудия стоят.
         let drives = self.entity_of(Who::Player).is_none_or(|id| !self.ext_paths.contains_key(&id) && !self.custom.contains(&id));
+        // Наводит прицел только режим игры (`bIsMousePointing`: `GS_GAME`): в катсцене (`Fly`, `FlyAround`, `FlyLinked`)
+        // камера летает сама, а орудия держат прежний угол к корпусу.
+        let pointing = drives && !self.cinematic_mode();
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, (alive && drives).then_some(self.aim), self.firing && alive && drives, None);
+        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.firing && alive && drives, None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;
