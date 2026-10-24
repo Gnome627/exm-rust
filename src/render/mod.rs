@@ -144,16 +144,21 @@ impl Animated {
     }
 
     fn upload(&mut self, queue: &wgpu::Queue, gpu: &[MeshGpu]) {
+        for (i, v) in self.deform(gpu) {
+            queue.write_buffer(&gpu[i].vertices, 0, bytemuck::cast_slice(&v));
+        }
+    }
+
+    /// Вершины мешей в нынешней позе (номер меша и вершины); поза та же, что у прошлой выгрузки, — пусто. Считается
+    /// без очереди: позы многих моделей — параллельно, а запись в буферы — потом одним потоком.
+    fn deform(&mut self, gpu: &[MeshGpu]) -> Vec<(usize, Vec<gam::Vertex>)> {
         let bones = self.info.pose(&self.model).to_vec();
         if bones == self.uploaded {
-            return;
+            return Vec::new();
         }
-        for &i in &self.meshes {
-            if let Some(v) = crate::anim::deform(&self.model, gpu[i].source, &bones) {
-                queue.write_buffer(&gpu[i].vertices, 0, bytemuck::cast_slice(&v));
-            }
-        }
+        let out = self.meshes.iter().filter_map(|&i| crate::anim::deform(&self.model, gpu[i].source, &bones).map(|v| (i, v))).collect();
         self.uploaded = bones;
+        out
     }
 }
 
@@ -309,6 +314,12 @@ pub struct Stats {
 pub struct Renderer {
     /// Части подготовки кадра на процессоре, мс с начала работы: см. `RENDER_NAMES`.
     pub prof: [f64; RENDER_PARTS],
+    /// Вызовов отрисовки моделей в каскадах теней с начала работы (замер).
+    pub shadow_draws: u64,
+    /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
+    pub cascade_prof: [f64; CASCADES],
+    /// Анимации кадра с начала работы, мс: ход частиц, позы и вершины моделей (замер).
+    pub anim_prof: [f64; 2],
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     depth: wgpu::TextureView,
@@ -427,6 +438,8 @@ pub struct Renderer {
     /// Расстановки, получившие своё действие анимации (турели): их экземпляр спрятан в статике и рисуется
     /// подвижной моделью со своей анимацией.
     placement_dynamic: HashMap<usize, usize>,
+    /// Последняя матрица, записанная расстановке (`set_placement`): та же не пишется заново.
+    placement_last: HashMap<usize, Mat4>,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -1254,6 +1267,9 @@ impl Renderer {
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout);
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
+            shadow_draws: 0,
+            cascade_prof: [0.0; CASCADES],
+            anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height),
             color: attachment(&device, format, width, height),
             format,
@@ -1344,6 +1360,7 @@ impl Renderer {
             lightmap_view: lightmap,
             previews: HashMap::new(),
             placement_dynamic: HashMap::new(),
+            placement_last: HashMap::new(),
             device,
             queue,
         };
@@ -2154,23 +2171,38 @@ impl Renderer {
 
     /// Анимации на кадр (`SgAnimatedModelNode::Think`): статика мира и подвижные идут на `dt` мс.
     pub fn animate(&mut self, dt: u32) {
-        // Частицы живут временем игры (`SgParticlesNode::Think`).
-        self.particles.update(dt);
-        let queue = &self.queue;
+        // Одним потоком: параллельно (частицы рядом с позами, позы по моделям) выходило не быстрее — работа мелкая и
+        // упирается в память, а запись в очередь wgpu идёт под замком (замер 24.10.2026).
+        let Renderer { particles, models, dynamic, queue, seen, anim_prof, .. } = self;
+        let (queue, seen) = (&*queue, &*seen);
+        let statics = models.len();
         // Время идёт у всех, вершины пересчитываются у показанных в прошлом кадре (у оригинала узел вне кадра не
         // обновляется, а догоняет время, когда снова виден).
-        let seen = &self.seen;
-        for (i, m) in self.models.iter_mut().chain(self.dynamic.iter_mut()).enumerate() {
+        // Ход анимации у всех; у показанных — вершины новой позы (без записи в буферы).
+        let pose = |i: usize, m: &mut ModelGpu| -> Vec<(usize, Vec<gam::Vertex>)> {
             let shown = m.instance_count > 0 && seen.get(i).copied().unwrap_or(true);
-            if let Some(a) = m.anim.as_mut() {
-                if !a.manual {
-                    a.info.move_frame(&a.model, &a.clips, dt);
-                }
-                if shown {
-                    a.upload(queue, &m.meshes);
-                }
+            let Some(a) = m.anim.as_mut() else { return Vec::new() };
+            if !a.manual {
+                a.info.move_frame(&a.model, &a.clips, dt);
+            }
+            if shown { a.deform(&m.meshes) } else { Vec::new() }
+        };
+        // Частицы живут временем игры (`SgParticlesNode::Think`).
+        let t = std::time::Instant::now();
+        particles.update(dt);
+        let particles_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let mut deformed: Vec<(usize, Vec<(usize, Vec<gam::Vertex>)>)> = models.iter_mut().enumerate().filter(|(_, m)| m.anim.is_some()).map(|(i, m)| (i, pose(i, m))).collect();
+        deformed.extend(dynamic.iter_mut().enumerate().filter(|(_, m)| m.anim.is_some()).map(|(i, m)| (statics + i, pose(statics + i, m))));
+        let models_ms = t.elapsed().as_secs_f64() * 1000.0;
+        for (i, meshes) in deformed {
+            let m = if i < statics { &models[i] } else { &dynamic[i - statics] };
+            for (mesh, v) in meshes {
+                queue.write_buffer(&m.meshes[mesh].vertices, 0, bytemuck::cast_slice(&v));
             }
         }
+        anim_prof[0] += particles_ms;
+        anim_prof[1] += models_ms;
     }
 
     /// Подвижная больше не нужна: скрыть и отдать следующему `add_dynamic` той же модели.
@@ -2232,6 +2264,11 @@ impl Renderer {
             return;
         }
         if let Some(Some((model, instance))) = self.placement_slots.get(placement) {
+            // Турели и обломки ставятся каждый кадр, а двигаются редко: та же матрица в буфер не пишется.
+            if self.placement_last.get(&placement) == Some(&transform) {
+                return;
+            }
+            self.placement_last.insert(placement, transform);
             self.queue.write_buffer(&self.models[*model].instances, *instance as u64 * 64, bytemuck::cast_slice(&transform.to_cols_array()));
         }
     }
@@ -2301,8 +2338,14 @@ impl Renderer {
     }
 
     pub fn set_dynamic(&mut self, handle: usize, transform: Mat4) {
+        // Место то же и модель показана — писать нечего: каждая запись в буфер стоит, а частей машин, турелей и
+        // обломков за кадр — сотни, и большинство стоит на месте.
+        let same = self.dynamic_world.get(handle).is_some_and(|w| *w == transform);
+        if same && self.dynamic.get(handle).is_some_and(|m| m.instance_count == 1) {
+            return;
+        }
         // Эффекты на точках едут с моделью.
-        if self.dynamic_world.get(handle).is_some_and(|w| *w != transform) {
+        if !same && handle < self.dynamic_world.len() {
             self.dynamic_world[handle] = transform;
             if !self.dynamic_effects[handle].current.is_empty() {
                 let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
@@ -2506,7 +2549,8 @@ impl Renderer {
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
         // каскады не рисуются.
         let cascade_count = if self.shadows_on { CASCADES } else { 0 };
-        for ((layer, bind), cascade) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).take(cascade_count) {
+        for (ci, ((layer, bind), cascade)) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).take(cascade_count).enumerate() {
+            let cascade_clock = std::time::Instant::now();
             let planes = side_planes(*cascade);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
@@ -2533,6 +2577,7 @@ impl Renderer {
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
                     for r in &ranges {
                         pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                        self.shadow_draws += 1;
                     }
                 }
             }
@@ -2543,6 +2588,8 @@ impl Renderer {
                 pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..batch.index_count, 0, 0..1);
             }
+            drop(pass);
+            self.cascade_prof[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
         }
         lap(2, &mut self.prof);
         {

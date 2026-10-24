@@ -2240,7 +2240,7 @@ impl Physics {
             &(),
         );
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
-        if debug_stages && t.elapsed().as_secs_f64() > 0.010 {
+        if debug_stages && (t.elapsed().as_secs_f64() > 0.010 || self.advances == 300) {
             println!("долгий шаг rapier {:.1} мс (шаг {}): {}", t.elapsed().as_secs_f64() * 1000.0, self.advances, self.pipeline.counters);
         }
         self.advances += 1;

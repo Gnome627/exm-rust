@@ -31,8 +31,14 @@ pub struct GridBroadPhase {
     grid: HashMap<(i32, i32), Vec<ColliderHandle>>,
     cells_of: HashMap<ColliderHandle, Vec<(i32, i32)>>,
     huge: HashSet<ColliderHandle>,
-    /// Пары, о которых узкая фаза уже знает.
-    pairs: HashSet<(ColliderHandle, ColliderHandle)>,
+    /// Пары, о которых узкая фаза уже знает, — по возрастанию номеров (`order`).
+    pairs: Vec<(ColliderHandle, ColliderHandle)>,
+}
+
+/// Порядок пар — по номерам коллайдеров: порядок обхода `HashSet` свой в каждом запуске, а от порядка пар зависит
+/// порядок решения контактов, и прогон бы не повторялся.
+fn order(&(a, b): &(ColliderHandle, ColliderHandle)) -> ((u32, u32), (u32, u32)) {
+    (a.into_raw_parts(), b.into_raw_parts())
 }
 
 impl GridBroadPhase {
@@ -73,9 +79,15 @@ impl BroadPhase for GridBroadPhase {
             self.pairs.retain(|&(a, b)| a != handle && b != handle);
         }
 
-        // Изменённые: новые габариты; неподвижные — в сетку.
+        // Изменённые: новые габариты; неподвижные — в сетку. Подвижный, оставшийся подвижным (каждый шаг — каждая
+        // машина), только меняет коробку: перекладка через `forget` стоила хэш-удалений и вставок на каждый.
         for &handle in modified_colliders {
             let Some(co) = colliders.get(handle) else { continue };
+            let movable = co.parent().and_then(|p| bodies.get(p)).is_some_and(|b| !b.is_fixed());
+            if movable && co.is_enabled() && self.moving.contains(&handle) {
+                self.aabbs.insert(handle, co.compute_aabb().loosened(prediction_distance));
+                continue;
+            }
             self.forget(handle);
             if !co.is_enabled() {
                 continue;
@@ -96,40 +108,62 @@ impl BroadPhase for GridBroadPhase {
             self.aabbs.insert(handle, aabb);
         }
 
-        // Пары подвижных: с огромными, с неподвижными по сетке и между собой.
-        let movers: Vec<ColliderHandle> = self.moving.iter().copied().collect();
-        let mut current = HashSet::new();
-        for (i, &a) in movers.iter().enumerate() {
-            let Some(box_a) = self.aabbs.get(&a) else { continue };
+        // Пары подвижных: с огромными, с неподвижными по сетке и между собой. Подвижные — по возрастанию левого
+        // края по X: пара между ними возможна, только пока следующий начинается левее конца этого (развёртка), а не
+        // всех со всеми (сотни коллайдеров машин — десятки тысяч проверок на шаг, 0,8 мс на `r1m3`).
+        let mut movers: Vec<(ColliderHandle, Aabb)> = self.moving.iter().filter_map(|&h| Some((h, *self.aabbs.get(&h)?))).collect();
+        movers.sort_unstable_by(|a, b| a.1.mins.x.total_cmp(&b.1.mins.x).then_with(|| a.0.into_raw_parts().cmp(&b.0.into_raw_parts())));
+        let mut current: Vec<(ColliderHandle, ColliderHandle)> = Vec::new();
+        for (i, &(a, box_a)) in movers.iter().enumerate() {
             for &b in &self.huge {
                 if self.aabbs.get(&b).is_some_and(|box_b| box_a.intersects(box_b)) {
-                    current.insert(key(a, b));
+                    current.push(key(a, b));
                 }
             }
-            for cell in Self::cells(box_a) {
+            for cell in Self::cells(&box_a) {
                 for &b in self.grid.get(&cell).into_iter().flatten() {
                     if self.aabbs.get(&b).is_some_and(|box_b| box_a.intersects(box_b)) {
-                        current.insert(key(a, b));
+                        current.push(key(a, b));
                     }
                 }
             }
-            for &b in &movers[i + 1..] {
-                if self.aabbs.get(&b).is_some_and(|box_b| box_a.intersects(box_b)) {
-                    current.insert(key(a, b));
+            for &(b, box_b) in &movers[i + 1..] {
+                if box_b.mins.x > box_a.maxs.x {
+                    break;
+                }
+                if box_a.intersects(&box_b) {
+                    current.push(key(a, b));
                 }
             }
         }
+        // Неподвижный в нескольких клетках находится несколько раз.
+        current.sort_unstable_by_key(order);
+        current.dedup();
 
-        // Пары — по номерам коллайдеров: порядок обхода `HashSet` свой в каждом запуске, а от
-        // порядка пар зависит порядок решения контактов, и прогон бы не повторялся.
-        let order = |(a, b): &(ColliderHandle, ColliderHandle)| (a.into_raw_parts(), b.into_raw_parts());
-        let mut added: Vec<_> = current.difference(&self.pairs).copied().collect();
-        added.sort_unstable_by_key(order);
-        for (a, b) in added {
-            events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(a, b)));
+        // Разница с прошлым шагом — слиянием двух упорядоченных списков; события — по номерам.
+        let (mut i, mut j) = (0, 0);
+        let mut gone = Vec::new();
+        while i < self.pairs.len() || j < current.len() {
+            match (self.pairs.get(i), current.get(j)) {
+                (Some(p), Some(c)) if order(p) == order(c) => {
+                    i += 1;
+                    j += 1;
+                }
+                (Some(p), Some(c)) if order(p) < order(c) => {
+                    gone.push(*p);
+                    i += 1;
+                }
+                (Some(_), Some(c)) | (None, Some(c)) => {
+                    events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(c.0, c.1)));
+                    j += 1;
+                }
+                (Some(p), None) => {
+                    gone.push(*p);
+                    i += 1;
+                }
+                (None, None) => break,
+            }
         }
-        let mut gone: Vec<_> = self.pairs.difference(&current).copied().collect();
-        gone.sort_unstable_by_key(order);
         for (a, b) in gone {
             if colliders.contains(a) && colliders.contains(b) {
                 events.push(BroadPhasePairEvent::DeletePair(ColliderPair::new(a, b)));

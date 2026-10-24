@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.15";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.16";
 
 mod camera;
 mod cinematic;
@@ -909,6 +909,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
                     let (render_before, sync_before) = (renderer.prof, drive.sync_prof);
                     let mut prof_mark = drive.prof;
+                    let shadow_draws_before = renderer.shadow_draws;
+                    let cascades_before = renderer.cascade_prof;
+                    let anim_before = renderer.anim_prof;
                     let mut phys_mark = drive.physics.prof;
                     let _ = perf::take();
                     for _ in 0..(bench / dt) as usize {
@@ -963,6 +966,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         v.sort_by(f64::total_cmp);
                         println!("  {name}: среднее {:.3}, 95% {:.3}, худший {:.3}", v.iter().sum::<f64>() / n as f64, v[((n as f64 * 0.95) as usize).min(n - 1)], v[n - 1]);
                     }
+                    println!("  вызовов отрисовки в тенях за кадр: {:.0}; каскады, мс: {:?}", (renderer.shadow_draws - shadow_draws_before) as f64 / n as f64, renderer.cascade_prof.iter().zip(&cascades_before).map(|(a, b)| format!("{:.3}", (a - b) / n as f64)).collect::<Vec<_>>());
+                    println!("  анимации: частицы {:.3}, модели {:.3}", (renderer.anim_prof[0] - anim_before[0]) / n as f64, (renderer.anim_prof[1] - anim_before[1]) / n as f64);
                     println!("  отрисовка по частям (среднее):");
                     for (k, name) in render::RENDER_NAMES.iter().enumerate() {
                         println!("    {name}: {:.3}", (renderer.prof[k] - render_before[k]) / n as f64);
