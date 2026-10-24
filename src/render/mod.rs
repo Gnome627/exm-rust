@@ -318,6 +318,11 @@ pub struct Renderer {
     pub shadow_draws: u64,
     /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
     pub cascade_prof: [f64; CASCADES],
+    /// Номер кадра и где была камера (место, взгляд, солнце), когда каскад последний раз рисовался; тени рисовались
+    /// на прошлом кадре.
+    frame_no: u64,
+    cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
+    shadows_drawn: bool,
     /// Анимации кадра с начала работы, мс: ход частиц, позы и вершины моделей (замер).
     pub anim_prof: [f64; 2],
     pub device: wgpu::Device,
@@ -1269,6 +1274,9 @@ impl Renderer {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
             cascade_prof: [0.0; CASCADES],
+            frame_no: 0,
+            cascade_cam: [None; CASCADES],
+            shadows_drawn: false,
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height),
             color: attachment(&device, format, width, height),
@@ -2536,11 +2544,25 @@ impl Renderer {
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
         self.globals.forward = camera.forward().extend(0.0).into();
+        // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
+        // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
+        // 7 мс), а их запись стоила процессору и видеокарте почти половину теней. Камера прыгнула (катсцена, телепорт),
+        // солнце сменилось или тени только что включились — перерисовываются все.
         let cascades = self.cascades(camera, aspect);
+        self.frame_no += 1;
+        let fwd_now = camera.forward();
+        let mut redraw = [false; CASCADES];
         for (i, cascade) in cascades.iter().enumerate() {
-            self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
-            self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&cascade.to_cols_array()));
+            let due = i == 0 || self.frame_no % 2 == (i % 2) as u64;
+            let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > 2.0 || f.dot(fwd_now) < 0.995 || s != self.sun_dir);
+            redraw[i] = self.shadows_on && (due || jumped || !self.shadows_drawn);
+            if redraw[i] {
+                self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
+                self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&cascade.to_cols_array()));
+                self.cascade_cam[i] = Some((camera.pos, fwd_now, self.sun_dir));
+            }
         }
+        self.shadows_drawn = self.shadows_on;
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         lap(1, &mut self.prof);
 
@@ -2548,8 +2570,10 @@ impl Renderer {
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
         // каскады не рисуются.
-        let cascade_count = if self.shadows_on { CASCADES } else { 0 };
-        for (ci, ((layer, bind), cascade)) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).take(cascade_count).enumerate() {
+        for (ci, ((layer, bind), cascade)) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).enumerate() {
+            if !redraw[ci] {
+                continue;
+            }
             let cascade_clock = std::time::Instant::now();
             let planes = side_planes(*cascade);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
