@@ -965,6 +965,13 @@ impl RigidBodyColliders {
             let co = colliders.index_mut_internal(*handle);
             let new_pos = parent_pos * co.parent.as_ref().unwrap().pos_wrt_parent;
 
+            // exm: a collider whose position did not change is not marked modified. Removing one collider from the
+            // fixed "world" body (a knocked-down tree) used to mark all its 24 000 colliders, and the broad and
+            // narrow phases then re-processed every one of them: 15 ms in one step.
+            if co.pos.0 == new_pos {
+                continue;
+            }
+
             if !co.changes.contains(ColliderChanges::MODIFIED) {
                 modified_colliders.push(*handle);
             }

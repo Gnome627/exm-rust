@@ -33,6 +33,10 @@ pub struct QueryPipeline {
     dilation_factor: Real,
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     workspace: QbvhUpdateWorkspace,
+    /// exm: the tree holds only colliders of fixed bodies and is rebuilt by its owner; the physics step must not
+    /// insert or refit moving colliders into it (`update_incremental` does nothing). CCD still reads its fixed
+    /// colliders.
+    pub static_only: bool,
 }
 
 struct QueryPipelineAsCompositeShape<'a> {
@@ -302,6 +306,7 @@ impl QueryPipeline {
             qbvh: Qbvh::new(),
             dilation_factor: 0.01,
             workspace: QbvhUpdateWorkspace::default(),
+            static_only: false,
         }
     }
 
@@ -319,6 +324,9 @@ impl QueryPipeline {
         removed_colliders: &[ColliderHandle],
         refit_and_rebalance: bool,
     ) {
+        if self.static_only {
+            return;
+        }
         // We remove first. This is needed to avoid the ABA problem: if a collider was removed
         // and another added right after with the same handle index, we can remove first, and
         // then update the new one (but only if its actually exists, to address the case where

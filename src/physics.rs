@@ -180,8 +180,52 @@ fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
     Isometry3::from_parts(Translation3::new(pos.x, pos.y, pos.z), UnitQuaternion::from_quaternion(Quaternion::new(rot.w, rot.x, rot.y, rot.z)))
 }
 
-/// Через сколько шагов дерево запросов строится заново (раз в секунду).
-const QUERY_REBUILD_STEPS: u64 = 60;
+/// Масса коллайдеров неподвижного мира — готовая нулевая: иначе при каждой смене набора коллайдеров тела «мир» (сорвано
+/// дерево, скрипт поставил модель, старт карты) rapier пересчитывал массу всех его 24 тысяч коллайдеров по форме, у
+/// сеток дорог — интегралами по треугольникам: 25–30 мс на шаг. Ломаемым она тоже нулевая, как была плотность 0.
+const NO_MASS: MassProperties = MassProperties { local_com: Point3::new(0.0, 0.0, 0.0), inv_mass: 0.0, inv_principal_inertia_sqrt: Vector3::new(0.0, 0.0, 0.0), principal_inertia_local_frame: UnitQuaternion::new_unchecked(Quaternion::new(1.0, 0.0, 0.0, 0.0)) };
+
+/// Коробки коллайдеров неподвижного мира (тело неподвижное или его нет) — для неподвижного дерева запросов.
+struct FixedAabbs<'a> {
+    bodies: &'a RigidBodySet,
+    colliders: &'a ColliderSet,
+}
+
+impl rapier3d::parry::partitioning::QbvhDataGenerator<ColliderHandle> for FixedAabbs<'_> {
+    fn size_hint(&self) -> usize {
+        self.colliders.len()
+    }
+
+    fn for_each(&mut self, mut f: impl FnMut(ColliderHandle, Aabb)) {
+        for (h, co) in self.colliders.iter_enabled() {
+            if co.parent().is_none_or(|b| self.bodies.get(b).is_none_or(|rb| rb.is_fixed())) {
+                f(h, co.compute_aabb());
+            }
+        }
+    }
+}
+
+/// Коробки коллайдеров подвижных тел (машины, колёса, обломки, ящики, куклы) — их дерево строится каждый шаг.
+struct MovingAabbs<'a> {
+    bodies: &'a RigidBodySet,
+    colliders: &'a ColliderSet,
+}
+
+impl rapier3d::parry::partitioning::QbvhDataGenerator<ColliderHandle> for MovingAabbs<'_> {
+    fn size_hint(&self) -> usize {
+        64
+    }
+
+    fn for_each(&mut self, mut f: impl FnMut(ColliderHandle, Aabb)) {
+        for (_, rb) in self.bodies.iter().filter(|(_, rb)| !rb.is_fixed() && rb.is_enabled()) {
+            for &h in rb.colliders() {
+                if let Some(co) = self.colliders.get(h).filter(|c| c.is_enabled()) {
+                    f(h, co.compute_aabb());
+                }
+            }
+        }
+    }
+}
 
 pub struct Physics {
     /// Неподвижное тело, на котором висит вся обстановка.
@@ -212,8 +256,15 @@ pub struct Physics {
     impulse_joints: ImpulseJointSet,
     multibody_joints: MultibodyJointSet,
     ccd: CCDSolver,
+    /// Деревья запросов (лучи, шары): неподвижный мир и подвижные тела отдельно. Одно общее дерево rapier обновлял по
+    /// шагам частично, оно портилось от движущихся машин, и его приходилось раз в секунду строить заново — на `r1m3`
+    /// это 5 мс ступенькой каждую секунду. Неподвижное строится, только когда неподвижный мир сменился (подпись
+    /// `static_sig`: число его коллайдеров и счётчик `static_version`); подвижное — каждый шаг, оно маленькое.
     query: QueryPipeline,
-    /// Шагов мира с начала — для перестройки дерева запросов.
+    query_moving: QueryPipeline,
+    static_version: u64,
+    static_sig: (usize, u64),
+    /// Шагов мира с начала.
     advances: u64,
     breakables: Vec<BreakableBody>,
     /// Сорванные на последних шагах (номера расстановок), пока бой их не забрал.
@@ -460,7 +511,8 @@ impl Physics {
             ColliderBuilder::heightfield(heights, Vector3::new(size, 1.0, size))
                 .translation(Vector3::new(size * 0.5, 0.0, size * 0.5))
                 .friction(1.0)
-                .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS),
+                .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS)
+                .mass_properties(NO_MASS),
             world_body,
             &mut bodies,
         );
@@ -485,7 +537,14 @@ impl Physics {
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
-            query: QueryPipeline::new(),
+            query: {
+                let mut q = QueryPipeline::new();
+                q.static_only = true;
+                q
+            },
+            query_moving: QueryPipeline::new(),
+            static_version: 0,
+            static_sig: (usize::MAX, 0),
             advances: 0,
             breakables: Vec::new(),
             broken_now: Vec::new(),
@@ -599,7 +658,7 @@ impl Physics {
         let place = iso(pos, rot);
         let mut count = 0;
         let insert = |this: &mut Self, collider: ColliderBuilder| {
-            let handle = this.colliders.insert_with_parent(collider, this.world_body, &mut this.bodies);
+            let handle = this.colliders.insert_with_parent(collider.mass_properties(NO_MASS), this.world_body, &mut this.bodies);
             if let Some(index) = index {
                 this.solid_colliders.insert(handle, index);
             }
@@ -633,6 +692,7 @@ impl Physics {
             if let Some(co) = self.colliders.get_mut(c) {
                 if co.is_enabled() != on {
                     co.set_enabled(on);
+                    self.static_version += 1;
                 }
             }
         }
@@ -673,7 +733,7 @@ impl Physics {
             let colliders: Vec<ColliderHandle> = shapes
                 .into_iter()
                 .map(|(shape, local)| {
-                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).density(0.0).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).mass_properties(NO_MASS).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
                     let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
                     self.breakable_colliders.insert(handle, self.breakables.len());
                     handle
@@ -728,7 +788,7 @@ impl Physics {
                 // треугольнике — на ровном асфальте четверть шагов какое-то колесо висело, машину трясло. Треугольники
                 // дорог ориентированы (вниз смотрят только стенки обрывов и низ мостов).
                 let mesh = ColliderBuilder::trimesh_with_flags(points, triangles, TriMeshFlags::FIX_INTERNAL_EDGES);
-                let handle = self.colliders.insert_with_parent(mesh.friction(1.0), self.world_body, &mut self.bodies);
+                let handle = self.colliders.insert_with_parent(mesh.friction(1.0).mass_properties(NO_MASS), self.world_body, &mut self.bodies);
                 self.roads.insert(handle);
                 self.road_soil.insert(handle, road_soil);
                 count += 1;
@@ -765,11 +825,11 @@ impl Physics {
         let towns = |c: ColliderHandle| self.town_layers.get(&c).is_some_and(|&n| n > 0);
         let fixed = |h: ColliderHandle, c: &Collider| !towns(h) && !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
         let groups = InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2));
-        let mut best = self.query.cast_ray(&self.bodies, &self.colliders, &ray, MAX, true, QueryFilter::default().groups(groups).predicate(&fixed)).map(|(_, toi)| toi);
+        let mut best = self.q_cast_ray(&ray, MAX, true, QueryFilter::default().groups(groups).predicate(&fixed)).map(|(_, toi)| toi);
         // Все касания луча с моделью города (у сетки — каждая грань, как `dCollide` луча с сеткой), по расстановкам.
         let mut by_town: HashMap<usize, (u32, Vec<f32>)> = HashMap::new();
         let only_towns = |h: ColliderHandle, _: &Collider| towns(h);
-        self.query.intersections_with_ray(&self.bodies, &self.colliders, &ray, MAX, true, QueryFilter::default().groups(groups).predicate(&only_towns), |h, first| {
+        self.q_intersections_with_ray(&ray, MAX, true, QueryFilter::default().groups(groups).predicate(&only_towns), |h, first| {
             let (Some(c), Some(&layers), Some(&index)) = (self.colliders.get(h), self.town_layers.get(&h), self.solid_colliders.get(&h)) else { return true };
             let hits = &mut by_town.entry(index).or_insert((layers, Vec::new())).1;
             hits.push(first.time_of_impact);
@@ -804,7 +864,7 @@ impl Physics {
         let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
         let fixed = |_: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
         let filter = QueryFilter::default().groups(InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2))).predicate(&fixed);
-        self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter).map(|(_, toi)| toi)
+        self.q_cast_ray(&ray, max, true, filter).map(|(_, toi)| toi)
     }
 
     /// Что за неподвижная преграда (`GeomObjectLandscape`, `GeomObjectRoad`, `GeomObjectStatics`).
@@ -853,7 +913,7 @@ impl Physics {
         };
         let not_own = |handle: ColliderHandle, _: &Collider| !self.solid_colliders.get(&handle).is_some_and(|p| own.contains(p));
         let filter = filter.predicate(&not_own);
-        let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter)?;
+        let (collider, distance) = self.q_cast_ray(&ray, max, true, filter)?;
         let hit = if let Some(&index) = self.breakable_colliders.get(&collider) {
             Hit::Breakable(self.breakables[index].placement)
         } else if let Some(&placement) = self.solid_colliders.get(&collider) {
@@ -871,7 +931,7 @@ impl Physics {
         let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
         let pass = |handle: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| except.contains(&b)) && !self.solid_colliders.get(&handle).is_some_and(|p| own.contains(p));
         let filter = QueryFilter::default().predicate(&pass);
-        let (collider, distance) = self.query.cast_ray(&self.bodies, &self.colliders, &ray, max, true, filter)?;
+        let (collider, distance) = self.q_cast_ray(&ray, max, true, filter)?;
         let hit = if self.colliders[collider].parent().is_some_and(|b| !self.bodies[b].is_fixed()) { Hit::Car(collider) } else { Hit::World(self.surface(collider)) };
         Some((distance, hit))
     }
@@ -959,6 +1019,7 @@ impl Physics {
         }
         self.remove_wheels(car.body);
         self.bodies[car.body].set_body_type(RigidBodyType::Fixed, true);
+        self.static_version += 1;
     }
 
     /// Толчок машине в единицах оригинала (`AddImpulse`).
@@ -1117,7 +1178,7 @@ impl Physics {
         let wanted = |collider: ColliderHandle, c: &Collider| {
             self.breakable_colliders.contains_key(&collider) || self.solid_colliders.contains_key(&collider) || c.parent().is_some_and(|b| !self.bodies[b].is_fixed())
         };
-        self.query.intersections_with_shape(&self.bodies, &self.colliders, &at, &Ball::new(radius), QueryFilter::default().predicate(&wanted), |collider| {
+        self.q_intersections_with_shape(&at, &Ball::new(radius), QueryFilter::default().predicate(&wanted), |collider| {
             if let Some(&index) = self.breakable_colliders.get(&collider) {
                 if !self.breakables[index].removed {
                     hits.push(Hit::Breakable(self.breakables[index].placement));
@@ -1214,6 +1275,7 @@ impl Physics {
         }
         let b = &mut self.bodies[body];
         b.set_body_type(RigidBodyType::Dynamic, true);
+        self.static_version += 1;
         b.set_linvel(Vector3::new(velocity.x, velocity.y, velocity.z), true);
     }
 
@@ -1247,6 +1309,7 @@ impl Physics {
         }
         let b = &mut self.bodies[body];
         b.set_body_type(RigidBodyType::KinematicPositionBased, true);
+        self.static_version += 1;
         b.set_linvel(Vector3::zeros(), true);
         b.set_angvel(Vector3::zeros(), true);
     }
@@ -1532,6 +1595,7 @@ impl Physics {
     /// габаритной коробкой: у составного объекта мелкие части висят внутри коробки крупной, и пуля иначе их не нашла бы.
     pub fn make_flyer(&mut self, car: &mut Car, parts: &[(usize, &gam::Model, Mat4)]) -> usize {
         self.bodies[car.body].set_body_type(RigidBodyType::KinematicPositionBased, true);
+        self.static_version += 1;
         let mut shaped = 0;
         for &(part, model, local) in parts {
             let (_, r, t) = local.to_scale_rotation_translation();
@@ -2110,8 +2174,56 @@ impl Physics {
         }
     }
 
+    /// Деревья запросов по нынешнему миру: подвижное — всегда, неподвижное — когда сменился неподвижный мир (или
+    /// `force`).
+    pub fn refresh_queries(&mut self, force: bool) {
+        let sig = (self.bodies.get(self.world_body).map_or(0, |b| b.colliders().len()), self.static_version);
+        if force || sig != self.static_sig {
+            self.query.update_with_generator(FixedAabbs { bodies: &self.bodies, colliders: &self.colliders });
+            self.static_sig = sig;
+        }
+        self.query_moving.update_with_generator(MovingAabbs { bodies: &self.bodies, colliders: &self.colliders });
+    }
+
+    /// Ближайшее касание луча в обоих деревьях запросов.
+    fn q_cast_ray(&self, ray: &Ray, max: f32, solid: bool, filter: QueryFilter) -> Option<(ColliderHandle, f32)> {
+        let fixed = self.query.cast_ray(&self.bodies, &self.colliders, ray, max, solid, filter);
+        let moving = self.query_moving.cast_ray(&self.bodies, &self.colliders, ray, fixed.map_or(max, |h| h.1), solid, filter);
+        moving.or(fixed)
+    }
+
+    /// Все касания луча в обоих деревьях (по одному на коллайдер).
+    fn q_intersections_with_ray(&self, ray: &Ray, max: f32, solid: bool, filter: QueryFilter, mut f: impl FnMut(ColliderHandle, RayIntersection) -> bool) {
+        let mut go = true;
+        self.query.intersections_with_ray(&self.bodies, &self.colliders, ray, max, solid, filter, |h, i| {
+            go = f(h, i);
+            go
+        });
+        if go {
+            self.query_moving.intersections_with_ray(&self.bodies, &self.colliders, ray, max, solid, filter, f);
+        }
+    }
+
+    /// Все коллайдеры, задетые формой, в обоих деревьях.
+    fn q_intersections_with_shape(&self, at: &Isometry3<f32>, shape: &dyn Shape, filter: QueryFilter, mut f: impl FnMut(ColliderHandle) -> bool) {
+        let mut go = true;
+        self.query.intersections_with_shape(&self.bodies, &self.colliders, at, shape, filter, |h| {
+            go = f(h);
+            go
+        });
+        if go {
+            self.query_moving.intersections_with_shape(&self.bodies, &self.colliders, at, shape, filter, f);
+        }
+    }
+
     /// Шаг мира и разбор того, что сбили машины (игрок и ИИ).
     fn advance(&mut self, rams: &[Ram]) {
+        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let debug_stages = *DEBUG.get_or_init(|| std::env::var_os("EXM_DEBUG_RAPIER").is_some());
+        if debug_stages && !self.pipeline.counters.enabled() {
+            self.pipeline.counters.enable();
+        }
+        let t = std::time::Instant::now();
         self.pipeline.step(
             &self.gravity,
             &self.params,
@@ -2127,15 +2239,13 @@ impl Physics {
             &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell },
             &(),
         );
-        // Дерево запросов (лучи, поиск земли колёсами) rapier обновляет по шагам частично, и от
-        // каждой движущейся машины оно портится: запросы дорожают без конца (за полторы минуты
-        // боя шаг вырастал с 0,4 до 3,5 мс, в окне кадр — до десятков мс). Раз в секунду оно
-        // строится заново — это 0,85 мс на `r1m1`.
+        // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
+        if debug_stages && t.elapsed().as_secs_f64() > 0.010 {
+            println!("долгий шаг rapier {:.1} мс (шаг {}): {}", t.elapsed().as_secs_f64() * 1000.0, self.advances, self.pipeline.counters);
+        }
         self.advances += 1;
         self.settle_breakables();
-        if self.advances % QUERY_REBUILD_STEPS == 0 {
-            self.query.update(&self.colliders);
-        }
+        self.refresh_queries(false);
 
         // Во что машина упёрлась на этом шаге (`CollideVehicleAndBreakableObject`): энергия удара — масса машины на
         // квадрат скорости сближения по нормали касания (без половины), скорость — в точке касания до шага. Сильнее порога
@@ -2431,7 +2541,7 @@ mod tests {
         );
         let mut physics = Physics::new(&level.terrain);
         physics.add_statics(&game, &level);
-        physics.query.update(&physics.colliders);
+        physics.refresh_queries(true);
         const TOP: f32 = 3000.0;
         // Луч сверху на самый высокий треугольник сетки столкновений: упирается в него, а не в землю.
         let mesh = model.collision.as_ref().expect("сетка");
@@ -2452,7 +2562,7 @@ mod tests {
         let level = Level::load(&game, "r1m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
         physics.add_statics(&game, &level);
-        physics.query.update(&physics.colliders);
+        physics.refresh_queries(true);
         let p = level.placements.iter().filter(|p| p.model.eq_ignore_ascii_case("townhall")).min_by(|a, b| a.pos.distance(Vec3::new(1956.0, a.pos.y, 804.0)).total_cmp(&b.pos.distance(Vec3::new(1956.0, b.pos.y, 804.0)))).expect("ратуша");
         let tower = p.pos + p.rot * (Vec3::new(0.122, 8.235, 3.407) * p.scale);
         const TOP: f32 = 3000.0;
@@ -2471,7 +2581,7 @@ mod tests {
         let level = Level::load(&game, "r1m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
         physics.add_statics(&game, &level);
-        physics.query.update(&physics.colliders);
+        physics.refresh_queries(true);
         let spec = crate::vehicle::build(&game, "Bug").expect("машина");
         // Объект, который такая машина на 20 м/с точно срывает, на ровном месте и без соседей в 25 м.
         let energy = 20.0 * 20.0 * spec.mass;

@@ -1394,6 +1394,9 @@ fn collect_obstacles(
 pub const PROF_PARTS: usize = 9;
 /// Части шага в замере `EXM_PROFILE`.
 pub const PROF_NAMES: [&str; PROF_PARTS] = ["волны", "физика", "удары", "вода, захват, орудия игрока", "турели", "снаряды", "остовы", "скрипты и ИИ", "остальное"];
+/// Части синхронизации с рендером (`Drive::sync`) для `EXM_PROFILE`.
+pub const SYNC_PARTS: usize = 8;
+pub const SYNC_NAMES: [&str; SYNC_PARTS] = ["погода и эффекты", "пересборка, группировки, кран", "ломаемые, куклы, скриптовые", "гибель, остовы", "машины", "снаряды и ящики", "следы и трассеры", "ворота, турели, обломки"];
 
 /// Турель сцены: цель со здоровьем, которая сама высматривает врага и стреляет.
 /// Кран-босс в бою (`BossMetalArm`): модель, тело из её геометрии, логика; с рендера — ход анимации и матрица
@@ -1865,6 +1868,8 @@ pub struct Drive {
     pub spawned_cars: u32,
     /// Сколько секунд ушло на части шага (для `EXM_PROFILE`): см. `PROF_NAMES`.
     pub prof: [f64; PROF_PARTS],
+    /// То же для синхронизации с рендером: см. `SYNC_NAMES`.
+    pub sync_prof: [f64; SYNC_PARTS],
     /// Зоны заражения карты, их числа, каталог частей для генератора банд; части машин, которые
     /// встанут в мир (номер реестра → гнездо и прототип); счётчик имён банд; где камера.
     zones: Vec<zones::Zone>,
@@ -2109,6 +2114,7 @@ impl Drive {
             chest_model: game.prototype_model(CHEST_PROTOTYPE).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
             static_obstacles,
             prof: [0.0; PROF_PARTS],
+            sync_prof: [0.0; SYNC_PARTS],
             zones: Vec::new(),
             zone_props: zones::Props::load(&game.root.join("data/gamedata/globalproperties.xml")),
             catalog: None,
@@ -6125,15 +6131,23 @@ impl Drive {
     }
 
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        let mut clock = std::time::Instant::now();
+        let mut lap = |slot: usize, prof: &mut [f64; SYNC_PARTS]| {
+            let now = std::time::Instant::now();
+            prof[slot] += (now - clock).as_secs_f64();
+            clock = now;
+        };
         // Молнии — в разовые эффекты до их разбора: картинку ставит `sync_effects`, звук берёт тот же список.
         self.sync_inclement(game, level, renderer);
         self.sync_effects(game, renderer);
+        lap(0, &mut self.sync_prof);
         for p in std::mem::take(&mut self.hidden_placements) {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
         self.rebuild_player(game, renderer);
         self.sync_belongs(game, renderer);
         self.sync_arms(game, renderer);
+        lap(1, &mut self.sync_prof);
         self.sync_breakables(game, level, renderer);
         self.sync_composites(level, renderer);
         self.sync_ragdolls(game, level, renderer);
@@ -6144,6 +6158,7 @@ impl Drive {
             renderer.release_dynamic(h);
         }
         self.sync_weather(game, level, renderer);
+        lap(2, &mut self.sync_prof);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`).
         let hidden = Mat4::from_scale(Vec3::ZERO);
         for kill in self.kills.drain(..) {
@@ -6174,6 +6189,7 @@ impl Drive {
         // `IntRandom` дыма разрушенных групп — общий `rand()` боя.
         let shared = self.script.as_ref().map(|s| s.shared.clone());
         let mut rand = || shared.as_ref().and_then(|s| s.try_borrow_mut().ok().map(|mut sh| sh.rand.next())).unwrap_or(0);
+        lap(3, &mut self.sync_prof);
         self.player.sync(game, &self.physics, renderer, &mut rand);
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand);
@@ -6182,6 +6198,7 @@ impl Drive {
             self.effects.append(&mut u.part_effects);
         }
         self.player.part_broken = false;
+        lap(4, &mut self.sync_prof);
         for i in 0..self.others.len() {
             if std::mem::take(&mut self.others[i].part_broken) {
                 self.radio_part_broken(i);
@@ -6224,6 +6241,7 @@ impl Drive {
             }
         }
         self.chests.retain(|c| !c.gone);
+        lap(5, &mut self.sync_prof);
         let physics = &self.physics;
         let textures = &physics.trace_textures;
         renderer.set_wheel_traces(self.traces.strips().map(|(soil, s)| (textures.get(soil as usize).map(|t| game.resolve(t)), s)));
@@ -6234,6 +6252,7 @@ impl Drive {
             }
             None => (a, b),
         }));
+        lap(6, &mut self.sync_prof);
         // Ворота городов: модель на месте, анимация — по состоянию, когда оно сменилось (`_SynchronizeGatesState`).
         for t in 0..self.towns.len() {
             let town_at = Mat4::from_rotation_translation(self.towns[t].rot, self.towns[t].pos);
@@ -6265,6 +6284,7 @@ impl Drive {
         for (placement, transform) in self.physics.moving_breakables() {
             renderer.set_placement(placement, transform);
         }
+        lap(7, &mut self.sync_prof);
     }
 
     /// Машина игрока для интерфейса.

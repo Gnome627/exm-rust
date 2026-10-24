@@ -30,6 +30,9 @@ const SKY_GRID: usize = 20;
 /// Сглаживание краёв: без него тонкие ветки и заборы вдали рассыпаются в точки.
 const SAMPLES: u32 = 4;
 /// Тени: три каскада по глубине от камеры, у каждого своя карта.
+/// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
+pub const RENDER_PARTS: usize = 6;
+pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка"];
 const CASCADES: usize = 3;
 const SHADOW_SIZE: u32 = 2048;
 const SHADOW_SPLITS: [f32; CASCADES] = [40.0, 150.0, 520.0];
@@ -304,6 +307,8 @@ pub struct Stats {
 }
 
 pub struct Renderer {
+    /// Части подготовки кадра на процессоре, мс с начала работы: см. `RENDER_NAMES`.
+    pub prof: [f64; RENDER_PARTS],
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     depth: wgpu::TextureView,
@@ -1248,6 +1253,7 @@ impl Renderer {
 
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout);
         let mut renderer = Self {
+            prof: [0.0; RENDER_PARTS],
             depth: attachment(&device, DEPTH_FORMAT, width, height),
             color: attachment(&device, format, width, height),
             format,
@@ -2443,11 +2449,21 @@ impl Renderer {
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
+        let mut clock = std::time::Instant::now();
+        let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
+            let now = std::time::Instant::now();
+            prof[slot] += (now - clock).as_secs_f64() * 1000.0;
+            clock = now;
+        };
         // Частицы кадра: билборды к камере (её право и верх).
         let (fwd, right) = (camera.forward(), camera.right());
         self.eye = camera.pos;
         self.particles.pixel = 2.0 * (camera.fov_y().to_radians() * 0.5).tan() / self.size.1.max(1) as f32;
-        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y));
+        // Только списки в пирамиде камеры и ближе конца тумана (у оригинала узел вне кадра не рисуется).
+        let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;
+        let view_planes = side_planes(camera.view_proj(aspect_now));
+        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, self.globals.params[3])));
+        lap(0, &mut self.prof);
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
         if !self.wheel_traces.vertices.is_empty() {
@@ -2483,6 +2499,7 @@ impl Renderer {
             self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&cascade.to_cols_array()));
         }
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
+        lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
@@ -2527,6 +2544,7 @@ impl Renderer {
                 pass.draw_indexed(0..batch.index_count, 0, 0..1);
             }
         }
+        lap(2, &mut self.prof);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -2577,7 +2595,8 @@ impl Renderer {
                 .chain(self.grass.iter().map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), GRASS_DISTANCE)))))
                 .collect();
             self.seen = visible.iter().take(self.models.len() + self.dynamic.len()).map(|r| !r.is_empty()).collect();
-            if std::env::var_os("EXM_PROFILE").is_some() {
+            static INSTANCES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *INSTANCES.get_or_init(|| std::env::var_os("EXM_PROFILE_INSTANCES").is_some()) {
                 let all: u32 = self.models.iter().chain(&self.dynamic).chain(&self.grass).map(|m| m.instance_count).sum();
                 let drawn: u32 = visible.iter().flatten().map(|r| r.end - r.start).sum();
                 println!("экземпляров в кадре: {drawn} из {all}");
@@ -2604,6 +2623,7 @@ impl Renderer {
                 }
             }
 
+            lap(3, &mut self.prof);
             // Обрывы — непрозрачные, полотно дорог — поверх ландшафта со смешиванием.
             pass.set_vertex_buffer(1, self.identity.slice(..));
             // Под полотном дорог земля рисуется заново — с тенью, лежащей на дороге.
@@ -2638,6 +2658,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bind, &[]);
             self.particle_pass.draw(&mut pass);
         }
+        lap(4, &mut self.prof);
         if self.film_on {
             self.film.draw(&self.device, &self.queue, &mut encoder, target);
         }
@@ -2646,6 +2667,7 @@ impl Renderer {
         }
         self.ui.draw(&self.device, &self.queue, &mut encoder, target);
         self.queue.submit([encoder.finish()]);
+        lap(5, &mut self.prof);
     }
 }
 

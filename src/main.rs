@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.14";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.15";
 
 mod camera;
 mod cinematic;
@@ -809,6 +809,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         println!("    {name}: {:.2} мс", t / n * 1000.0);
                     }
                     println!("{}", drive.physics.counters());
+                    println!("  синхронизация с рендером:");
+                    for (name, t) in drive::SYNC_NAMES.iter().zip(drive.sync_prof) {
+                        println!("    {name}: {:.3} мс", t / n * 1000.0);
+                    }
                 }
                 println!("сбито объектов: {}", drive.physics.broken_count());
                 if std::env::var_os("EXM_DEBUG_CAR").is_some() {
@@ -893,6 +897,81 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
                 renderer.film_on = menu.film() || drive.in_town.is_some();
+                // `EXM_BENCH=сек`: ещё столько секунд кадров как в окне на 144 Гц — шаги мира по накопленному времени,
+                // синхронизация, анимации, интерфейс, подготовка отрисовки и ожидание видеокарты; итог — среднее,
+                // 95-й процентиль и худший кадр по частям. Им меряется работа кадра без синхронизации с монитором.
+                if let Some(bench) = std::env::var("EXM_BENCH").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    let view = target.create_view(&Default::default());
+                    let dt = 1.0 / 144.0;
+                    let mut pending = 0.0f32;
+                    // Части: шаги, синхронизация, анимации, интерфейс, отрисовка (процессор), видеокарта.
+                    let mut frames: Vec<[f64; 6]> = Vec::new();
+                    let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
+                    let (render_before, sync_before) = (renderer.prof, drive.sync_prof);
+                    let mut prof_mark = drive.prof;
+                    let mut phys_mark = drive.physics.prof;
+                    let _ = perf::take();
+                    for _ in 0..(bench / dt) as usize {
+                        let mut f = [0.0f64; 6];
+                        let mut t = Instant::now();
+                        let mut lap = |slot: usize, f: &mut [f64; 6]| {
+                            let now = Instant::now();
+                            f[slot] += (now - t).as_secs_f64() * 1000.0;
+                            t = now;
+                        };
+                        pending += dt;
+                        while pending >= physics::STEP {
+                            drive.step(input, game, &level);
+                            pending -= physics::STEP;
+                        }
+                        drive.physics.render_alpha = Some(pending / physics::STEP);
+                        lap(0, &mut f);
+                        drive.sync(game, &level, &mut renderer);
+                        lap(1, &mut f);
+                        renderer.animate((dt * 1000.0) as u32);
+                        lap(2, &mut f);
+                        let (pos, target_at) = drive.chase(dt, &level);
+                        camera.pos = pos;
+                        camera.look_at(target_at);
+                        hud.update(&drive, game, &level);
+                        renderer.ui.sprites = hud.sprites();
+                        lap(3, &mut f);
+                        renderer.render(&view, &camera);
+                        lap(4, &mut f);
+                        let _ = renderer.device.poll(wgpu::Maintain::Wait);
+                        lap(5, &mut f);
+                        let (disk_ms, disk) = perf::take();
+                        let work: f64 = f[..5].iter().sum();
+                        if work > 8.0 {
+                            let parts: Vec<String> = drive.prof.iter().zip(&prof_mark).zip(drive::PROF_NAMES).map(|((a, b), n)| ((a - b) * 1000.0, n)).filter(|p| p.0 > 0.5).map(|(ms, n)| format!("{n} {ms:.1}")).collect();
+                            let phys: Vec<String> = drive.physics.prof.iter().zip(&phys_mark).map(|(a, b)| format!("{:.1}", (a - b) * 1000.0)).collect();
+                            println!("стенд: кадр {} — {work:.1} мс (шаги {:.1} [{}; физика: колёса/rapier/удары {}], синхронизация {:.1}, отрисовка {:.1}; с диска {disk_ms:.1}: {disk}) {}", frames.len(), f[0], parts.join(", "), phys.join("/"), f[1], f[4], drive.physics.counters());
+                        }
+                        prof_mark = drive.prof;
+                        phys_mark = drive.physics.prof;
+                        frames.push(f);
+                    }
+                    let names = ["шаги мира", "синхронизация", "анимации", "камера и интерфейс", "отрисовка (процессор)", "видеокарта"];
+                    let work = |f: &[f64; 6]| f[..5].iter().sum::<f64>();
+                    let mut works: Vec<f64> = frames.iter().map(work).collect();
+                    works.sort_by(f64::total_cmp);
+                    let n = works.len().max(1);
+                    let pct = |q: f64| works[((n as f64 * q) as usize).min(n - 1)];
+                    println!("стенд: {} кадров, работа кадра (без видеокарты): среднее {:.2} мс, 95% {:.2}, худший {:.2}", frames.len(), works.iter().sum::<f64>() / n as f64, pct(0.95), pct(1.0));
+                    for (k, name) in names.iter().enumerate() {
+                        let mut v: Vec<f64> = frames.iter().map(|f| f[k]).collect();
+                        v.sort_by(f64::total_cmp);
+                        println!("  {name}: среднее {:.3}, 95% {:.3}, худший {:.3}", v.iter().sum::<f64>() / n as f64, v[((n as f64 * 0.95) as usize).min(n - 1)], v[n - 1]);
+                    }
+                    println!("  отрисовка по частям (среднее):");
+                    for (k, name) in render::RENDER_NAMES.iter().enumerate() {
+                        println!("    {name}: {:.3}", (renderer.prof[k] - render_before[k]) / n as f64);
+                    }
+                    println!("  синхронизация по частям (среднее):");
+                    for (k, name) in drive::SYNC_NAMES.iter().enumerate() {
+                        println!("    {name}: {:.3}", (drive.sync_prof[k] - sync_before[k]) * 1000.0 / n as f64);
+                    }
+                }
                 // Консоль поверх всего; курсор виден.
                 console.sprites(1920.0, 1080.0, 0x100, &mut renderer.ui.sprites);
                 if !args.con.is_empty() {

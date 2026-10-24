@@ -933,6 +933,8 @@ struct List {
     /// `m_TLM` свечения (`GlowQuad`): луч до камеры упёрся во что-то (`m_LastVerdict`) и сколько секунд с прошлого луча.
     glow_hidden: bool,
     glow_age: f32,
+    /// Шар частиц в мире после хода (середина, радиус с размером частиц): по нему кадр не строит невидимое.
+    bounds: (Vec3, f32),
 }
 
 impl List {
@@ -963,7 +965,28 @@ impl List {
             opaque: false,
             glow_hidden: false,
             glow_age: f32::INFINITY,
+            bounds: (xform.w_axis.truncate(), f32::INFINITY),
         }
+    }
+
+    /// Шар частиц в мире (как их ставит `Particles::render`): середина коробки и радиус до дальнего угла плюс самая
+    /// крупная частица с запасом (полосы и хвосты тянутся от неё).
+    fn update_bounds(&mut self, sys: &System) {
+        if self.particles.is_empty() {
+            self.bounds = (self.xform.w_axis.truncate(), 0.0);
+            return;
+        }
+        let m = self.xform;
+        let scale = Mat3::from_mat4(m).x_axis.length().max(1.0);
+        let (mut lo, mut hi, mut size) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0.0f32);
+        for p in &self.particles {
+            let w = if sys.update_xform { m.transform_point3(p.locorigin) } else { p.origin + p.locorigin };
+            lo = lo.min(w);
+            hi = hi.max(w);
+            size = size.max(p.size);
+        }
+        let center = (lo + hi) * 0.5;
+        self.bounds = (center, (hi - center).length() + size * scale * 2.0 + 2.0);
     }
 
     /// `SetAutoMeshEmitterPoints`: точки поровну от `p1` до `p2`, а с радиусом — кольцо в плоскости x/z.
@@ -1275,6 +1298,7 @@ impl Particles {
                 }
                 l.xform = n.xform;
                 self.systems[*s].update(l, dt, 1.0, &mut self.rng, &mut self.splinters);
+                l.update_bounds(&self.systems[*s]);
                 // `IsFree`: пуст больше двух раз. Пока фаза запуска не прошла, список пуст по праву — не в счёт.
                 if l.particles.is_empty() && l.start1 <= l.phase_time {
                     l.empty_times += 1;
@@ -1313,17 +1337,27 @@ impl Particles {
     }
 
     /// Вершины кадра (`RenderNodeSet`: системы по шейдеру и текстуре, каждая — своим `Render`).
-    pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3) -> Frame {
+    /// `view` — плоскости пирамиды камеры (нормаль внутрь), взгляд и глубина конца тумана: списки вне их не строятся.
+    pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3, view: Option<(&[glam::Vec4; 4], Vec3, f32)>) -> Frame {
         let mut out = Frame::default();
         // Непрозрачные узлы — в проходе статики, раньше всех прозрачных (`SceneGraph::Render`).
         let mut order: Vec<(bool, u8, Option<&PathBuf>, u64, usize)> = Vec::new();
         for (&k, n) in &self.nodes {
             for (i, (s, l)) in n.lists.iter().enumerate() {
+                if let Some((planes, forward, far)) = view {
+                    let (c, r) = l.bounds;
+                    let inside = planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r) && (c - camera).dot(forward) - r <= far;
+                    if !inside {
+                        continue;
+                    }
+                }
                 let sys = &self.systems[*s];
                 order.push((!l.opaque, sys.shader, sys.texture.as_ref(), k, i));
             }
         }
         order.sort();
+        let total: usize = order.iter().map(|&(_, _, _, k, i)| self.nodes[&k].lists[i].1.particles.len()).sum();
+        out.vertices.reserve(total * 6);
         for (_, _, _, k, i) in order {
             let n = &self.nodes[&k];
             let (s, l) = &n.lists[i];
@@ -1346,10 +1380,11 @@ impl Particles {
     }
 
     /// Четырёхугольник двумя треугольниками (`FillQuadTriangles`: v, v+1, v+2 и v+2, v+3, v).
+    #[inline]
     fn quad(v: &mut Vec<Vertex>, p: [Vec3; 4], clr: [u32; 4], uv: [[f32; 2]; 4], shader: f32) {
-        for i in [0usize, 1, 2, 2, 3, 0] {
-            v.push(Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader });
-        }
+        // Одним куском: шесть вершин по отдельности стоили проверки ёмкости на каждую (дождь — тысячи частиц в кадре).
+        let at = |i: usize| Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader };
+        v.extend_from_slice(&[at(0), at(1), at(2), at(2), at(3), at(0)]);
     }
 
     /// `addStripePart`: полоса от `org0` до `org1`, раздвинутая поперёк взгляда на свой размер; со второго отрезка
@@ -1375,7 +1410,7 @@ impl Particles {
         // Место частицы в мире: под матрицей узла или `origin + locorigin`.
         let world = |p: &Particle| if local { m.transform_point3(p.locorigin) } else { p.origin + p.locorigin };
         let scale = Mat3::from_mat4(m).x_axis.length();
-        let mut v = Vec::new();
+        let mut v = Vec::with_capacity(l.particles.len() * 6);
         match sys.class {
             Class::Quad | Class::GlowQuad => {
                 if sys.class == Class::GlowQuad && l.glow_hidden {
@@ -1610,7 +1645,7 @@ mod tests {
             most = most.max(ps.count().1);
         }
         assert!(most > 0, "частиц нет");
-        let f = ps.frame(Vec3::new(100.0, 50.0, 90.0), Vec3::X, Vec3::Y);
+        let f = ps.frame(Vec3::new(100.0, 50.0, 90.0), Vec3::X, Vec3::Y, None);
         let _ = f;
         for _ in 0..2000 {
             ps.update(50);
