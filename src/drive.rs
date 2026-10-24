@@ -1910,7 +1910,8 @@ pub struct Drive {
     pick_ups: Vec<(usize, i32, String)>,
     /// Пути новых дронов тарелки (`SetFlyPathName` сразу после `CreateNewObject`) — до того, как они встанут в бой.
     drone_paths: HashMap<i32, String>,
-    /// Части прогона (`--part`): машина игрока из реестра получает их при первой пересборке.
+    /// Части прогона (`--part`): машина игрока из реестра получает их при первой пересборке. У загрузки сейва части
+    /// нужны только для сборки машины боя — объекты в реестре уже из сейва (`forget_outfit`).
     outfit_parts: Vec<(String, String)>,
     /// Сколько построек и машин скрипты поставили в мир.
     pub placed: u32,
@@ -2675,7 +2676,9 @@ impl Drive {
         let chosen: Vec<usize> = order.into_iter().filter(|&i| game.death.drop_gun_probability > rand.unit() * 0.99 && unit.parts[i].droppable).collect();
         let chassis = self.physics.car_transform(&unit.car);
         for &i in &chosen {
-            let gun = w.create(&unit.parts[i].prototype);
+            // `chest->AddChild(part)`: в ящик уходит сама часть из реестра — с аффиксами; раньше заводилась новая по
+            // прототипу, и аффиксы выпавшего орудия пропадали. Части нет в реестре (машина прогона) — новая.
+            let gun = w.take_dead_part(entity, &unit.parts[i].slot).unwrap_or_else(|| w.create(&unit.parts[i].prototype));
             added |= w.repo_add_object(chest, gun);
             let left = (rand.unit() * 0.3 + 0.2) * unit.parts[i].max_durability;
             if let Some(e) = w.get_mut(gun) {
@@ -5300,6 +5303,13 @@ impl Drive {
         let mut shots = Vec::new();
         for i in 0..self.others.len() {
             if self.others[i].dead {
+                // Орудия остова живут дальше (`Gun::Update` → `_UpdateNodeFiringAction`): спуска нет, и узел уходит в
+                // покой — пламя и петля звука выстрела гаснут. Раньше остов «стрелял» вечно.
+                for g in &mut self.others[i].guns {
+                    g.is_firing = false;
+                    g.step();
+                    g.update_node_action();
+                }
                 continue;
             }
             let chassis = self.physics.car_transform(&self.others[i].car);
@@ -6035,6 +6045,11 @@ impl Drive {
         for i in 0..self.turrets.len() {
             let target = self.turrets[i].target;
             if self.target_health[target] <= 0.0 {
+                // Орудие разрушенной турели уходит в покой, как у остова машины.
+                let g = &mut self.turrets[i].gun;
+                g.is_firing = false;
+                g.step();
+                g.update_node_action();
                 continue;
             }
             self.turrets[i].timer -= physics::STEP;
@@ -9015,6 +9030,13 @@ impl Drive {
             self.spawn.push(v);
         }
         println!("спутники переехали: {}", vehicles.iter().filter_map(|&v| sh.world.get(v).map(|e| e.name.clone())).collect::<Vec<_>>().join(", "));
+    }
+
+    /// Части машины игрока в реестре — из сейва (`Vehicle::LoadFromXML`): части `Outfit` собрали машину боя и в реестр
+    /// не идут. Раньше `register_player_parts` ставил вместо загруженных свежие по прототипам — каждая загрузка сейва
+    /// снимала с частей аффиксы, свойства и прочность.
+    pub fn forget_outfit(&mut self) {
+        self.outfit_parts.clear();
     }
 
     fn register_player_parts(&mut self) {

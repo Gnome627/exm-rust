@@ -1576,7 +1576,10 @@ impl App {
             }
             audio.ui(&self.game, audio::FROM_HUD, std::mem::take(&mut hud.ui.sounds));
             audio.ambient(hud.take_ambient());
-            paused |= (hud.inventory_open() && drive.in_town.is_none()) || hud.help_open() || drive.modal();
+            // Панель — модальное окно с паузой и в городе (`GUI_BeginModalDlg(forcePause)` → `CMiracle3d::Pause` →
+            // `PauseGroup(2)`): звуки мира молчат, шум зданий и музыка города — в других группах. Раньше в городе были
+            // слышны выстрелы и эффекты окружения.
+            paused |= hud.inventory_open() || hud.help_open() || drive.modal();
             audio.fight(std::mem::take(&mut drive.fight_events));
             let requests = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().music)).unwrap_or_default();
             audio.script_music(requests);
@@ -2526,6 +2529,7 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
         *renderer = renderer.for_level(game, &level, fog)?;
         stage_world();
         let mut drive = Drive::new(game, &level, renderer, None, &outfit).ok_or_else(|| anyhow::anyhow!("в сейве нет машины игрока"))?;
+        drive.forget_outfit();
         stage_init();
         drive.start_scripts(game, &level);
         loading::put(100, "InitWorld");

@@ -1831,6 +1831,17 @@ impl World {
         old
     }
 
+    /// Снять часть с остова (`SetPartByName(имя, nullptr, false)` в `Vehicle::_DropChests`): объект остаётся тем же — с
+    /// аффиксами и свойствами, машина к пересборке не помечается (она мертва).
+    pub fn take_dead_part(&mut self, vehicle: i32, slot: &str) -> Option<i32> {
+        let o = self.part_in(vehicle, slot)?;
+        self.entities[vehicle as usize].children.retain(|&c| c != o);
+        let e = &mut self.entities[o as usize];
+        e.parent = None;
+        e.slot = None;
+        Some(o)
+    }
+
     /// Пересадить игрока на другую машину (`Player::ChangeVehicleByExisting` без удаления прежней):
     /// прежняя перестаёт быть ребёнком игрока, новая встаёт на её место с её поворотом и
     /// группировкой. Бой пересоберёт машину игрока по новой (`Drive::rebuild_player`). Возвращает
