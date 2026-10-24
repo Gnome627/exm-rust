@@ -1193,7 +1193,7 @@ impl Renderer {
             let (view, has_alpha) = factory.texture(batch.texture.as_deref(), &mut stats);
             let detail = batch.detail.as_deref().map(|p| factory.texture(Some(p), &mut stats).0);
             let uniform = if batch.ground {
-                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0, 0.0, 0.0, detail.is_some() as u8 as f32], shade: [0.0; 4] }
+                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0, 0.0, 0.0, if detail.is_none() { 0.0 } else if batch.soft_detail { 2.0 } else { 1.0 }], shade: [0.0; 4] }
             } else {
                 MaterialUniform { diffuse: [1.0; 4], flags: [has_alpha as u8 as f32, 0.0, 0.0, 0.0], extra: [0.0; 4], shade: [0.0; 4] }
             };

@@ -18,6 +18,11 @@ const FWD: usize = 0;
 const BACK: usize = 1;
 /// Узлы ближе этого считаются одной точкой («друзья»): так стыкуются две цепочки.
 const FRIEND_DISTANCE: f32 = 1.0;
+/// Деталь полотна для наборов без своей (`road.fx`): общая `road_detail.dds` регионов 2–4 и шаг её повтора в мире, м
+/// (у моделей регионов 2–4 — 15–35 м).
+const PLANAR_DETAIL: &str = "data/models/roads/region2/dark_highway/road_detail.dds";
+const PLANAR_DETAIL_STEP: f32 = 25.0;
+
 /// В один буфер с 16-битными индексами больше не влезет.
 const MAX_BATCH_VERTICES: usize = 60_000;
 
@@ -29,6 +34,9 @@ pub struct RoadBatch {
     pub ground: bool,
     /// Деталь полотна (шейдер `road_detail` наборов регионов 2–4): текстура вида `TEX_DETAIL` по второму набору UV.
     pub detail: Option<PathBuf>,
+    /// Деталь своя, не из материала (наборы `road.fx`): берётся только её яркость, вполсилы — цвет асфальта и
+    /// разметка остаются.
+    pub soft_detail: bool,
     /// Текстура следов колёс набора (`WheelTrace` в `roads.xml`; нет — `skidTexName`).
     pub trace: Option<String>,
     pub vertices: Vec<gam::Vertex>,
@@ -394,13 +402,22 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         let shader = material.shader.to_ascii_lowercase();
         let ground = shader.starts_with("road");
         let texture = material.diffuse_texture().map(|f| game.texture_path(&model.dir, f));
-        let detail = if shader == "road_detail" { material.texture(gam::TEX_DETAIL).map(|f| game.texture_path(&model.dir, f)) } else { None };
+        // У `road.fx` (наборы региона 1) детали нет, и растянутый асфальт мылится. Своё улучшение (решение пользователя
+        // 24.10.2026): та же деталь `road_detail.dds`, что у регионов 2–4, по второму набору UV из места в мире.
+        let planar = shader == "road";
+        let detail = if shader == "road_detail" {
+            material.texture(gam::TEX_DETAIL).map(|f| game.texture_path(&model.dir, f))
+        } else if planar {
+            Some(game.root.join(PLANAR_DETAIL))
+        } else {
+            None
+        };
 
         let key = (texture.clone(), ground, detail.clone(), set.trace.clone());
         let slot = match open.get(&key) {
             Some(&b) if batches[b].vertices.len() + mesh.vertices.len() <= MAX_BATCH_VERTICES => b,
             _ => {
-                batches.push(RoadBatch { texture, ground, detail, trace: set.trace.clone(), vertices: Vec::new(), indices: Vec::new() });
+                batches.push(RoadBatch { texture, ground, detail, soft_detail: planar, trace: set.trace.clone(), vertices: Vec::new(), indices: Vec::new() });
                 open.insert(key, batches.len() - 1);
                 batches.len() - 1
             }
@@ -420,7 +437,8 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
             // точку земли под дорогой и берёт тень там же, где её берёт ландшафт.
             let lift = if node.cliff { 0.0 } else { v.pos[1].clamp(0.0, 2.0) };
             let color = [v.color[0], v.color[1], v.color[2], (lift * 127.5).round() as u8];
-            batch.vertices.push(gam::Vertex { pos: at.to_array(), normal: normal.into(), color, ..*v });
+            let uv1 = if planar { [at.x / PLANAR_DETAIL_STEP, at.z / PLANAR_DETAIL_STEP] } else { v.uv1 };
+            batch.vertices.push(gam::Vertex { pos: at.to_array(), normal: normal.into(), color, uv1, ..*v });
         }
         // Зеркальный кусок вывернут наизнанку, поэтому обход граней тоже меняется.
         for tri in mesh.indices.chunks_exact(3) {
