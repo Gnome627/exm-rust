@@ -29,16 +29,13 @@
 ## Справочник поведения
 
 Восстановленные исходники оригинала — приватный репозиторий `DeusExMachinaOrg/retruxxextra`
-(пользователь — участник, `gh` авторизован). **Туда ничего не коммитить.** Клонировать во
-временную папку сессии и только читать:
-
-```bash
-git clone --depth 1 https://github.com/DeusExMachinaOrg/retruxxextra
-```
+(пользователь — участник, `gh` авторизован). **Туда ничего не коммитить.** Постоянный клон — `retruxxextra/` в
+корне игры (рядом с `engine/` и `data/`; корень — не git-репозиторий, в `engine` и `emagent` клон не входит). Смотреть
+всегда оттуда, во временную папку не клонировать (решение пользователя 24.10.2026); освежить — `git -C retruxxextra pull`.
 
 Функции оттуда вынимать скриптом, а не читать файлы кусками с запасом (экономит контекст):
-`python engine/tools/retruxx.py fn Vehicle::_CalcSteeringForce --root <клон>` — тело функции,
-`... where m_repulsiveCoeff` — строки с именем (или переменная `RETRUXX=<клон>`).
+`python engine/tools/retruxx.py fn Vehicle::_CalcSteeringForce` — тело функции,
+`... where m_repulsiveCoeff` — строки с именем (клон берётся из корня игры сам; `--root`/`RETRUXX` — только для другого).
 
 Где что искать: `lib/engine/skelmodel.cpp` (формат `.gam`), `lib/engine/landscape/roads/`
 (дороги), `lib/engine/weather/` (небо, погода), `lib/game/view32.cpp` (камера, ввод),
