@@ -1675,9 +1675,6 @@ pub enum CameraMode {
     Fly,
 }
 
-/// Скорость свободной камеры, м/с (`camSpeed`).
-const FLY_SPEED: f32 = 200.0;
-
 /// Поездка машины игрока по пути въезда или выезда города (`Town::SendVehicleIn`,
 /// `SendVehicleOff`): город, въезд ли это, номер пути машины (`m_PlayerPathIndex`), отложенная
 /// постановка на начало пути (`m_VehicleShouldBeMoved`: первая и последняя точки) — её делает
@@ -1981,6 +1978,8 @@ pub struct Drive {
     /// углы задаёт мышь, дистанцию — колесо.
     camera_height: f32,
     camera_max_dist: f32,
+    /// Скорость свободной камеры, м/с (`camSpeed` из `config.cfg`; консоль меняет её на ходу).
+    pub fly_speed: f32,
     pub orbit_yaw: f32,
     pub orbit_pitch: f32,
     /// Режим камеры (`m_player.m_cameraMode`): за машиной, с бампера, свободная; у бамперной —
@@ -2282,6 +2281,7 @@ impl Drive {
             desired: distance,
             god: false,
             fade_before_map: game.config_f32("fadingTimeBeforeNextMap", 2.0),
+            fly_speed: game.config_f32("camSpeed", 200.0),
         })
     }
 
@@ -4182,6 +4182,9 @@ impl Drive {
             None => world::World::load(game, &map_dir, &level.name, level.terrain.world_size()),
             Some(c) => world::World::load_after(game, &map_dir, &level.name, level.terrain.world_size(), c.script.next_id()),
         };
+        // Новая игра — первая карта (`firstLevel`) не из сейва и не переездом: своё правило движка — погода без ненастья
+        // (иначе гром во вступлении r1m1) и скин машины игрока 0, а не случайный; скрипты карты могут сменить оба.
+        let new_game = carry.is_none() && !w.from_save && level.name.eq_ignore_ascii_case(&game.first_level());
         // Исходные предметы прилавков (`Workshop::LoadFromXML` в `SAVE_LEVEL`): у сейва — его список.
         if !w.from_save || again {
             w.record_original_stock();
@@ -4377,6 +4380,9 @@ impl Drive {
                 let mut sh = script.shared.borrow_mut();
                 self.weather = weather::Weather::load(game, &detail, weather::Sun::from_keys(&level.keys), &mut sh.rand);
                 if let Some(w) = self.weather.as_mut() {
+                    if new_game {
+                        w.set_calm();
+                    }
                     w.update_day_time(sh.world.time.list());
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
@@ -4404,6 +4410,10 @@ impl Drive {
                         if sh.world.src.get(&id).is_some_and(|n| n.attr("Skin").is_some() || n.attr("SkinNumber").is_some()) {
                             if let Some(e) = sh.world.get_mut(id) {
                                 e.skin = had;
+                            }
+                        } else if new_game && sh.world.player_vehicle() == Some(id) {
+                            if let Some(e) = sh.world.get_mut(id) {
+                                e.skin = 0;
                             }
                         }
                     }
@@ -9330,7 +9340,7 @@ impl Drive {
                 let right = Vec3::Y.cross(dir).normalize_or_zero();
                 let up = dir.cross(right);
                 let m = self.fly_move;
-                self.fly.0 += (right * m.x + up * m.y + dir * m.z) * FLY_SPEED * dt;
+                self.fly.0 += (right * m.x + up * m.y + dir * m.z) * self.fly_speed * dt;
                 return self.camera_at(self.fly.0, dir);
             }
             CameraMode::Follow => {}

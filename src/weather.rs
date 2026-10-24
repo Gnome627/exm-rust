@@ -333,6 +333,14 @@ impl Weather {
         &self.kinds[self.current]
     }
 
+    /// Первая погода карты без ненастья и грозы (у r1m1 — `r1m1_clear01`), если она есть. Своё правило движка для
+    /// новой игры: у оригинала погода карты при загрузке случайная, и вступление r1m1 иногда шло под гром.
+    pub fn set_calm(&mut self) {
+        if let Some(i) = self.kinds.iter().position(|k| k.inclement.is_none() && k.thunder.is_none()) {
+            self.set_active(i);
+        }
+    }
+
     /// `SetActiveWeather`: у грозы новая молния сразу (`SetUp`).
     pub fn set_active(&mut self, index: usize) {
         if index >= self.kinds.len() {

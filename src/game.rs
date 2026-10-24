@@ -264,6 +264,11 @@ impl Game {
         self.config.get(&name.to_ascii_lowercase()).and_then(|v| v.trim().trim_end_matches(['f', 'F']).parse().ok()).unwrap_or(default)
     }
 
+    /// Первая карта новой игры (`firstLevel`).
+    pub fn first_level(&self) -> String {
+        self.config_str("firstLevel").filter(|v| !v.is_empty()).unwrap_or("r1m1").to_string()
+    }
+
     /// Взрывная волна по имени прототипа.
     pub fn blast(&self, prototype: &str) -> Option<Blast> {
         self.prototype(prototype)?;

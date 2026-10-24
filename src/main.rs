@@ -395,7 +395,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false };
+    let mut app = App { inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1136,6 +1136,8 @@ struct App {
     mouse_delta: (f32, f32),
     looking: bool,
     fire: bool,
+    /// Катсцена шла на прошлом кадре: её начало отпускает импульсы (`CinematicInit`).
+    was_cinematic: bool,
     /// Мышь захвачена окном: её движение вращает камеру без зажатой кнопки.
     captured: bool,
     /// Мышь была у модального окна на прошлом кадре (меню, снаряжение, разговор, сообщение, справка).
@@ -1757,6 +1759,14 @@ impl App {
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             // Опрос импульсов езды (`CMiracle3d`, каждый кадр): гудок, переворот, фары, «выбраться», пауза.
             let mode = usize::from(drive.cinematic_mode());
+            // Начало катсцены отпускает все импульсы, нажатые клавиши помнятся (`CinematicInit`:
+            // `ResetAllImpulses(false)`): иначе отпускание клавиши в катсцене (в её раскладке газа нет) терялось, и после
+            // неё машина ехала и стреляла сама.
+            if mode == 1 && !self.was_cinematic {
+                self.imp.reset_all(false);
+                self.fire = false;
+            }
+            self.was_cinematic = mode == 1;
             poll_impulses(&mut self.imp, &self.game, drive, !state.free && !in_menu, mode);
             let imp = &mut self.imp;
             let input = if state.free || in_menu || drive.player_on_ext_path() {
@@ -2446,7 +2456,7 @@ fn main_menu_level(game: &Game) -> String {
 
 /// Первая карта новой игры (`firstLevel`).
 fn first_level(game: &Game) -> String {
-    game.config_str("firstLevel").filter(|v| !v.is_empty()).unwrap_or("r1m1").to_string()
+    game.first_level()
 }
 
 /// Стадии загрузки карты на заставке (смены надписи): «ЗАГРУЗКА ...», статические объекты, частицы, уровень,
@@ -3079,6 +3089,12 @@ fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, dr
                         if let (Some(script), Ok(v)) = (script, value.parse::<f32>()) {
                             if cvar.eq_ignore_ascii_case("cinematic_spring_coeff") {
                                 script.shared.borrow_mut().cine.spring = v;
+                            }
+                        }
+                        // Скорость свободной камеры бой держит у себя (`m_cameraSpeed`).
+                        if let (Some(d), Ok(v)) = (drive, value.parse::<f32>()) {
+                            if cvar.eq_ignore_ascii_case("camSpeed") {
+                                d.fly_speed = v;
                             }
                         }
                         c.print(&format!("{cvar} changed to \"{value}\"\n"));
