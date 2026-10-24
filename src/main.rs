@@ -944,6 +944,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         lap(4, &mut f);
                         let _ = renderer.device.poll(wgpu::Maintain::Wait);
                         lap(5, &mut f);
+                        if let Some(mut t) = renderer.gpu_timer.take() {
+                            t.collect(&renderer.device);
+                            renderer.gpu_timer = Some(t);
+                        }
                         let (disk_ms, disk) = perf::take();
                         let work: f64 = f[..5].iter().sum();
                         if work > 8.0 {
@@ -969,6 +973,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     }
                     println!("  вызовов отрисовки в тенях за кадр: {:.0}; каскады, мс: {:?}", (renderer.shadow_draws - shadow_draws_before) as f64 / n as f64, renderer.cascade_prof.iter().zip(&cascades_before).map(|(a, b)| format!("{:.3}", (a - b) / n as f64)).collect::<Vec<_>>());
                     println!("  анимации: частицы {:.3}, модели {:.3}", (renderer.anim_prof[0] - anim_before[0]) / n as f64, (renderer.anim_prof[1] - anim_before[1]) / n as f64);
+                    if let Some(t) = renderer.gpu_timer.as_ref() {
+                        let parts: Vec<String> = t.report().iter().map(|(l, ms)| format!("{l} {ms:.2}")).collect();
+                        println!("  видеокарта по частям (мс): {}", parts.join(", "));
+                    }
                     println!("  отрисовка по частям (среднее):");
                     for (k, name) in render::RENDER_NAMES.iter().enumerate() {
                         println!("    {name}: {:.3}", (renderer.prof[k] - render_before[k]) / n as f64);

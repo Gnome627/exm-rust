@@ -84,31 +84,52 @@ fn vs(in: VsIn) -> VsOut {
 
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление
+    // однородное, выборки в нём допустимы): трава и листва раньше платили за деталь, параметры, нормали и кубическую
+    // карту, которыми не пользуются, — при 2K это половина времени видеокарты на модели.
     var tex = textureSample(albedo, albedo_sampler, in.uv);
-    let mask = textureSample(detail, albedo_sampler, in.uv);
-    var lm_uv = in.uv;
-    if (material.extra.z > 0.5) {
-        lm_uv = in.uv1;
+    var mask = vec4<f32>(1.0);
+    if (material.extra.y > 0.5) {
+        mask = textureSample(detail, albedo_sampler, in.uv);
     }
-    let params = textureSample(surface, albedo_sampler, lm_uv);
-    let bump = textureSample(normal_map, albedo_sampler, in.uv);
+    var params = vec4<f32>(1.0);
+    if (material.shade.x > 2.5 || material.shade.y > 1.5 || material.shade.z > 1.5) {
+        var lm_uv = in.uv;
+        if (material.extra.z > 0.5) {
+            lm_uv = in.uv1;
+        }
+        params = textureSample(surface, albedo_sampler, lm_uv);
+    }
+    var bump = vec4<f32>(0.5, 0.5, 1.0, 0.0);
+    let bump_alpha = (material.shade.x > 1.5 && material.shade.x <= 2.5) || (material.shade.y > 0.5 && material.shade.y <= 1.5);
+    if (material.shade.w > 0.5 || bump_alpha) {
+        bump = textureSample(normal_map, albedo_sampler, in.uv);
+    }
     // Деталь полотна повторяется (`DECLARE_DETAIL_SAMPLER` — Wrap), а сэмплер полотна прижат к краю: повтор — дробной
     // частью UV, мип — по производным самих UV, иначе на шве повтора выборка прыгнула бы на мелкий мип.
-    let road_detail = textureSampleGrad(detail, albedo_sampler, fract(in.uv1), dpdx(in.uv1), dpdy(in.uv1));
-    let ground = ground_light(in.world);
+    var road_detail = vec4<f32>(0.5);
+    var ground = vec3<f32>(1.0);
+    if (material.flags.w > 0.5) {
+        if (material.extra.w > 0.5) {
+            road_detail = textureSampleGrad(detail, albedo_sampler, fract(in.uv1), dpdx(in.uv1), dpdy(in.uv1));
+        }
+        ground = ground_light(in.world);
+    }
     // Нормаль, отражение и выборка кубической карты — до отбрасывания пикселя: производные и выборки текстур идут в
     // общем для всех пикселей порядке.
     var vn = normalize(in.normal);
     if (!front) {
         vn = -vn;
     }
-    let bumped = perturb(vn, in.world, in.uv, bump.rgb);
     var n = vn;
     if (material.shade.w > 0.5) {
-        n = bumped;
+        n = perturb(vn, in.world, in.uv, bump.rgb);
     }
     let to_view = normalize(g.camera.xyz - in.world);
-    let cube = textureSample(cube_map, albedo_sampler, reflect(-to_view, n));
+    var cube = vec4<f32>(0.0);
+    if (material.shade.y > 0.5) {
+        cube = textureSample(cube_map, albedo_sampler, reflect(-to_view, n));
+    }
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
         tex = vec4<f32>(mix(mask.rgb, tex.rgb, mask.a), 1.0);
@@ -136,14 +157,19 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.flags.x > 0.5 && tex.a < threshold) {
         discard;
     }
-    // Точка выборки тени отодвинута по нормали, чтобы поверхность не затеняла саму себя.
-    let visibility = sun_visibility(in.world + vn * 0.12);
+    // Точка выборки тени отодвинута по нормали, чтобы поверхность не затеняла саму себя. У полотна дороги и травы тень
+    // лежит на самой поверхности — и считается один раз (раньше — дважды, 18 выборок карты теней на пиксель).
+    var shadow_at = in.world + vn * 0.12;
+    if (material.flags.w > 0.5) {
+        shadow_at = in.world;
+    }
+    let visibility = sun_visibility(shadow_at);
     var light = shade(visibility);
     var lum = 0.0;
     if (material.flags.w > 0.5) {
         // Тень лежит на самом полотне. Земля под ним перед этим перерисована подложкой
         // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
-        light = ground * shade(sun_visibility(in.world));
+        light = ground * light;
     } else if (material.flags.y < 0.5) {
         lum = max(dot(n, g.sun.xyz), 0.0) * visibility;
         light = clamp(g.ambient.rgb + g.diffuse.rgb * lum, vec3<f32>(0.0), vec3<f32>(1.0));

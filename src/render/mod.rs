@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 pub mod film;
+pub mod gputime;
 mod particles;
 pub mod ui;
 use crate::camera::Camera;
@@ -323,6 +324,8 @@ pub struct Renderer {
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
     shadows_drawn: bool,
+    /// Замер видеокарты по частям кадра (`EXM_GPU_TIMES`).
+    pub gpu_timer: Option<gputime::GpuTimer>,
     /// Анимации кадра с начала работы, мс: ход частиц, позы и вершины моделей (замер).
     pub anim_prof: [f64; 2],
     pub device: wgpu::Device,
@@ -461,7 +464,8 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
         .request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("exm"),
-                required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+                // Метки времени — только для замера видеокарты (`gputime.rs`), если адаптер их умеет.
+                required_features: wgpu::Features::TEXTURE_COMPRESSION_BC | gputime::GpuTimer::features(&adapter),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: Default::default(),
             },
@@ -1277,6 +1281,7 @@ impl Renderer {
             frame_no: 0,
             cascade_cam: [None; CASCADES],
             shadows_drawn: false,
+            gpu_timer: gputime::GpuTimer::new(&device, &queue),
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height),
             color: attachment(&device, format, width, height),
@@ -2567,6 +2572,10 @@ impl Renderer {
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(t) = self.gpu_timer.as_mut() {
+            t.begin_frame();
+            t.mark(&mut encoder, "начало");
+        }
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
         // каскады не рисуются.
@@ -2614,6 +2623,9 @@ impl Renderer {
             }
             drop(pass);
             self.cascade_prof[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "тени");
+            }
         }
         lap(2, &mut self.prof);
         {
@@ -2647,12 +2659,18 @@ impl Renderer {
                     pass.draw_indexed(0..*count, 0, 0..1);
                 }
             }
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "очистка и небо");
+            }
 
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(1, &self.terrain_bind, &[]);
             pass.set_vertex_buffer(0, self.terrain_vertices.slice(..));
             pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "земля");
+            }
 
             let planes = side_planes(camera.view_proj(aspect));
             let far = self.globals.params[3];
@@ -2672,25 +2690,37 @@ impl Renderer {
                 let drawn: u32 = visible.iter().flatten().map(|r| r.end - r.start).sum();
                 println!("экземпляров в кадре: {drawn} из {all}");
             }
-            for two_sided in [false, true] {
-                pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
-                for (model, ranges) in self.models.iter().chain(&self.dynamic).chain(&self.grass).zip(&visible) {
-                    if ranges.is_empty() {
-                        continue;
-                    }
-                    pass.set_vertex_buffer(1, model.instances.slice(..));
-                    for mesh in &model.meshes {
-                        let material = &model.materials[mesh.material];
-                        if material.two_sided != two_sided {
+            // Статика мира, подвижные, трава — по группам (непрозрачное: порядок на картинку не влияет), чтобы замер
+            // видеокарты видел каждую.
+            let groups: [(&[ModelGpu], usize, &'static str); 3] = [
+                (&self.models, 0, "статика мира"),
+                (&self.dynamic, self.models.len(), "подвижные модели"),
+                (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
+            ];
+            for (group, first, label) in groups {
+                for two_sided in [false, true] {
+                    pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
+                    for (model, ranges) in group.iter().zip(&visible[first..]) {
+                        if ranges.is_empty() {
                             continue;
                         }
-                        pass.set_bind_group(1, &material.bind_group, &[]);
-                        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                        for r in ranges {
-                            pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                        pass.set_vertex_buffer(1, model.instances.slice(..));
+                        for mesh in &model.meshes {
+                            let material = &model.materials[mesh.material];
+                            if material.two_sided != two_sided {
+                                continue;
+                            }
+                            pass.set_bind_group(1, &material.bind_group, &[]);
+                            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
+                            for r in ranges {
+                                pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                            }
                         }
                     }
+                }
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark_pass(&mut pass, label);
                 }
             }
 
@@ -2705,6 +2735,9 @@ impl Renderer {
                 pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..batch.index_count, 0, 0..1);
             }
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "подложка дорог");
+            }
             for (pipeline, batches) in [(&self.model_pipeline, &self.cliffs), (&self.road_pipeline, &self.roads)] {
                 pass.set_pipeline(pipeline);
                 for batch in batches {
@@ -2714,11 +2747,17 @@ impl Renderer {
                     pass.draw_indexed(0..batch.index_count, 0, 0..1);
                 }
             }
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "обрывы и полотно дорог");
+            }
 
             if let Some((vertices, count)) = &self.water {
                 pass.set_pipeline(&self.water_pipeline);
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.draw(0..*count, 0..1);
+            }
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "вода");
             }
             if !tracer_vertices.is_empty() {
                 pass.set_pipeline(&self.tracer_pipeline);
@@ -2728,15 +2767,29 @@ impl Renderer {
             // Частицы — после всего прозрачного (`RenderNodeSet` частиц): глубина не пишется.
             pass.set_bind_group(0, &self.globals_bind, &[]);
             self.particle_pass.draw(&mut pass);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "трассеры и частицы");
+            }
+        }
+        if let Some(t) = self.gpu_timer.as_mut() {
+            let label = if t.inside_passes { "сведение MSAA" } else { "сцена" };
+            t.mark(&mut encoder, label);
         }
         lap(4, &mut self.prof);
         if self.film_on {
             self.film.draw(&self.device, &self.queue, &mut encoder, target);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "плёнка");
+            }
         }
         if !self.ui.sprites.is_empty() {
             self.draw_previews(&mut encoder);
         }
         self.ui.draw(&self.device, &self.queue, &mut encoder, target);
+        if let Some(t) = self.gpu_timer.as_mut() {
+            t.mark(&mut encoder, "интерфейс");
+            t.resolve(&mut encoder);
+        }
         self.queue.submit([encoder.finish()]);
         lap(5, &mut self.prof);
     }
