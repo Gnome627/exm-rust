@@ -2902,7 +2902,13 @@ impl Drive {
         let dir = (*last - *first).normalize_or_zero();
         let rot = (dir.length() > 0.1).then(|| glam::Quat::from_rotation_y(dir.x.atan2(dir.y)));
         let body = self.player.car.body();
-        self.physics.place_car(body, Vec3::new(first.x, level.terrain.height(first.x, first.y) + 1.2, first.y), rot);
+        // `SetGamePositionOnGround(pos, true, false)`: земля для машины — со слоями города (въезд в туннель Минина).
+        self.physics.place_car(body, Vec3::new(first.x, self.vehicle_ground(level, first.x, first.y) + 1.2, first.y), rot);
+    }
+
+    /// Земля под машиной (`GetGroundPos(pos, true, forVehicle = true)`): рельеф, дороги, постройки, город — по слоям.
+    fn vehicle_ground(&self, level: &Level, x: f32, z: f32) -> f32 {
+        self.physics.ground_for_vehicle(x, z).unwrap_or_else(|| level.terrain.height(x, z))
     }
 
     /// `Vehicle::SetExternalPath`: машина едет по точкам; номер пути.
@@ -2926,7 +2932,7 @@ impl Drive {
         };
         let rot = path.points.len().checked_sub(2).map(|i| path.points[i]).map(|prev| end - prev).filter(|d| d.length() > 0.01).map(|d| glam::Quat::from_rotation_y(d.x.atan2(d.z)));
         if let Some(body) = self.unit(who).map(|u| u.car.body()) {
-            self.physics.place_car(body, Vec3::new(end.x, level.terrain.height(end.x, end.z) + 1.2, end.z), rot);
+            self.physics.place_car(body, Vec3::new(end.x, self.vehicle_ground(level, end.x, end.z) + 1.2, end.z), rot);
         }
         self.path_done(id);
     }
@@ -3286,9 +3292,7 @@ impl Drive {
     /// колеса (`hover_height`, без колёс — половина высоты машины), курс прежний, наклон — по нормали рельефа (`getNormal`).
     fn put_on_ground(&mut self, level: &Level, n: usize, pos: Vec3) {
         let Some(unit) = self.unit_by_link(n) else { return };
-        const TOP: f32 = 3000.0;
-        let terrain = level.terrain.height(pos.x, pos.z);
-        let ground = self.physics.static_ray(Vec3::new(pos.x, TOP, pos.z), -Vec3::Y, TOP + 100.0).map_or(terrain, |d| TOP - d);
+        let ground = self.physics.ground_for_vehicle(pos.x, pos.z).unwrap_or_else(|| level.terrain.height(pos.x, pos.z));
         let hover = unit.car.hover_height().unwrap_or(unit.size.y * 0.5);
         let h = |x: f32, z: f32| level.terrain.height(x, z);
         let normal = Vec3::new(h(pos.x - 1.0, pos.z) - h(pos.x + 1.0, pos.z), 2.0, h(pos.x, pos.z - 1.0) - h(pos.x, pos.z + 1.0)).normalize();

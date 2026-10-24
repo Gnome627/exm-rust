@@ -67,6 +67,8 @@ def cmd_where(name, limit):
 
 
 if __name__ == "__main__":
+    # Консоль Windows по умолчанию в cp1251: битые байты исходников роняли печать.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     a = sys.argv[1:]
     opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
     # Постоянный клон — в корне игры рядом с `engine/` (не в каком-либо репозитории).

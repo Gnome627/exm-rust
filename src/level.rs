@@ -726,7 +726,11 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
     }
     if let Some(model) = game.prototype_model(proto) {
         if game.model_file(model).is_some() {
-            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid: false, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, object: name.to_string(), loose: false, prototype: proto.to_string(), belong, skin: 0, cfg: 0 });
+            // Город (`Town` — `SimplePhysicObj`, `m_bCollisionTrimeshAllowed = true`) твёрдый своей моделью: сеткой и
+            // примитивами. У большинства городов постройки стоят в `world.xml`, а Минин (`minintown`) и заправки — одной
+            // моделью прототипа, и без этого были проходимы насквозь.
+            let solid = class == "Town";
+            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, object: name.to_string(), loose: false, prototype: proto.to_string(), belong, skin: 0, cfg: 0 });
         }
         return;
     }

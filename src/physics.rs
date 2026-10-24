@@ -221,6 +221,8 @@ pub struct Physics {
     breakable_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
     solid_colliders: HashMap<ColliderHandle, usize>,
+    /// Коллайдеры моделей городов -> `NumCollisionLayersBelowVehicle` прототипа (`ground_for_vehicle`).
+    town_layers: HashMap<ColliderHandle, u32>,
     /// Удары корпусов машин за последний шаг.
     pub impacts: Vec<Impact>,
     /// Коллайдер рельефа и коллайдеры дорог: колесо на дороге держится как на асфальте.
@@ -490,6 +492,7 @@ impl Physics {
             prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
             solid_colliders: HashMap::new(),
+            town_layers: HashMap::new(),
             impacts: Vec::new(),
             terrain: Some(terrain_collider),
             ground: terrain.clone(),
@@ -643,6 +646,14 @@ impl Physics {
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
             let Some(model) = model else { continue };
             count += self.add_model_solid(model, p.pos, p.rot, p.scale, Some(index));
+            // Модель города: машину на неё ставят по слоям (`TownPrototypeInfo`: по умолчанию 2).
+            if !p.prototype.is_empty() && game.prototype_attr(&p.prototype, "Class") == Some("Town") {
+                let layers = game.prototype_attr(&p.prototype, "NumCollisionLayersBelowVehicle").and_then(|v| v.trim().parse().ok()).unwrap_or(2);
+                let added: Vec<ColliderHandle> = self.solid_colliders.iter().filter(|(_, &i)| i == index).map(|(&c, _)| c).collect();
+                for c in added {
+                    self.town_layers.insert(c, layers);
+                }
+            }
         }
         // Ломаемые объекты: геомы модели (правка CR «Treecollisionfix», `BreakableObjectPrototypeInfo::RefreshFromXml`:
         // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
@@ -743,6 +754,52 @@ impl Physics {
 
     /// Первая неподвижная преграда на луче (рельеф, дороги, постройки): подвижные тела — машины,
     /// обломки, сорванные объекты — луч не замечает (`InfoCone::TraceTo`).
+    /// Земля под машиной (`GetHeightWithCollisions(x, z, forVehicle = true)` → `TraceLine` с `smartCollideWithTowns`):
+    /// луч сверху с 3000 м по неподвижному, но модель города он проходит по слоям — из её касаний берётся N-е с конца
+    /// (`NumCollisionLayersBelowVehicle`, 0 — как обычная преграда). Так машина встаёт на нижний слой города (въезд в
+    /// туннель Минина), а не на крышу над ним. Высота земли или `None`.
+    pub fn ground_for_vehicle(&self, x: f32, z: f32) -> Option<f32> {
+        const TOP: f32 = 3000.0;
+        const MAX: f32 = TOP + 100.0;
+        let ray = Ray::new(Point3::new(x, TOP, z), -Vector3::y());
+        let towns = |c: ColliderHandle| self.town_layers.get(&c).is_some_and(|&n| n > 0);
+        let fixed = |h: ColliderHandle, c: &Collider| !towns(h) && !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
+        let groups = InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2));
+        let mut best = self.query.cast_ray(&self.bodies, &self.colliders, &ray, MAX, true, QueryFilter::default().groups(groups).predicate(&fixed)).map(|(_, toi)| toi);
+        // Все касания луча с моделью города (у сетки — каждая грань, как `dCollide` луча с сеткой), по расстановкам.
+        let mut by_town: HashMap<usize, (u32, Vec<f32>)> = HashMap::new();
+        let only_towns = |h: ColliderHandle, _: &Collider| towns(h);
+        self.query.intersections_with_ray(&self.bodies, &self.colliders, &ray, MAX, true, QueryFilter::default().groups(groups).predicate(&only_towns), |h, first| {
+            let (Some(c), Some(&layers), Some(&index)) = (self.colliders.get(h), self.town_layers.get(&h), self.solid_colliders.get(&h)) else { return true };
+            let hits = &mut by_town.entry(index).or_insert((layers, Vec::new())).1;
+            hits.push(first.time_of_impact);
+            // Луч с примитивом в ODE — одно касание (вход); с сеткой — каждая пересечённая грань.
+            if c.shape().as_trimesh().is_none() {
+                return true;
+            }
+            let mut t = first.time_of_impact;
+            for _ in 0..16 {
+                let next = Ray::new(ray.point_at(t + 0.01), ray.dir);
+                match c.shape().cast_ray(c.position(), &next, MAX - t, false) {
+                    Some(d) => {
+                        t += 0.01 + d;
+                        hits.push(t);
+                    }
+                    None => break,
+                }
+            }
+            true
+        });
+        for (layers, mut hits) in by_town.into_values() {
+            hits.sort_by(f32::total_cmp);
+            let pick = hits.len().saturating_sub(layers as usize);
+            if let Some(&t) = hits.get(pick) {
+                best = Some(best.map_or(t, |b| b.min(t)));
+            }
+        }
+        best.map(|t| TOP - t)
+    }
+
     pub fn static_ray(&self, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
         let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
         let fixed = |_: ColliderHandle, c: &Collider| !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
@@ -2353,6 +2410,37 @@ mod tests {
         let boxes = geom_shapes(&model, Vec3::ONE);
         println!("ратуша: сетка {} треугольников, примитивов {}", mesh.triangles.len(), boxes.len());
         assert!(!boxes.is_empty());
+    }
+
+    /// Город Минин на `r1m3` (`TownMinin`, модель `minintown`): твёрдый — луч сверху на центр упирается в него.
+    #[test]
+    fn minin_town_is_solid() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m3").expect("карта");
+        let p = level.placements.iter().find(|p| p.model.eq_ignore_ascii_case("minintown")).expect("расстановка minintown");
+        let model = gam::Model::load(&game.model_file("minintown").expect("файл")).expect("модель");
+        println!(
+            "minintown в {} (масштаб {}): сетка {:?} треугольников, примитивов {} {:?}, иерархических {}",
+            p.pos,
+            p.scale,
+            model.collision.as_ref().map(|c| c.triangles.len()),
+            model.geoms.len(),
+            model.geoms.iter().map(|g| g.kind).collect::<Vec<_>>(),
+            model.hier_geoms.len()
+        );
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        physics.query.update(&physics.colliders);
+        const TOP: f32 = 3000.0;
+        // Луч сверху на самый высокий треугольник сетки столкновений: упирается в него, а не в землю.
+        let mesh = model.collision.as_ref().expect("сетка");
+        let top = mesh.triangles.iter().map(|t| t.map(|i| Vec3::from(mesh.points[i as usize]))).max_by(|a, b| (a[0].y + a[1].y + a[2].y).total_cmp(&(b[0].y + b[1].y + b[2].y))).expect("треугольник");
+        let at = p.pos + p.rot * ((top[0] + top[1] + top[2]) / 3.0);
+        let ground = level.terrain.height(at.x, at.z);
+        let hit = physics.static_ray(Vec3::new(at.x, TOP, at.z), -Vec3::Y, TOP + 100.0).map(|d| TOP - d).expect("попадание");
+        println!("луч сверху в {at} упёрся на {hit:.1}, земля {ground:.1}");
+        assert!(hit > ground + 2.0, "город проходим: {hit} при земле {ground}");
     }
 
     /// Ратуша Южного на `r1m1` (1956, 804): луч сверху на башню (её закрывает только коробка, сетки там нет) упирается в
