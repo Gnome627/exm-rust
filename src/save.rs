@@ -326,6 +326,11 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             n.set("ModelName", m);
         }
     }
+    // Узел `SgNodeObj` (свойство 44 `ModelFile`: имя эффекта или модели) — пожар Глухоя; без него загрузка ставила пустой
+    // узел, и огонь пропадал.
+    if let Some(m) = e.model.as_ref().filter(|_| e.class == "SgNodeObj") {
+        n.set("ModelFile", m.to_ascii_uppercase());
+    }
     let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.model.is_some() || w.walkers.contains_key(&id);
     if had(&n, "Pos") || (physical && e.pos != Vec3::ZERO) || (!w.src.contains_key(&id) && e.pos != Vec3::ZERO) {
         n.set("Pos", fmt_vec(e.pos));

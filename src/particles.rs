@@ -689,6 +689,40 @@ impl System {
         l.origin += dest;
     }
 
+    /// `ParticleSystem::AddParticle` (RVA 0x8E9B00): частица в точке `pos` мира — в голову списка, жизнь от излучателя,
+    /// притягиватели начальные; у локальной системы место — в осях узла.
+    fn add_particle(&self, l: &mut List, pos: Vec3, rng: &mut Rng) {
+        let mut p = Particle::default();
+        p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
+        p.time0 = l.time;
+        let at = if self.update_xform { l.xform.inverse().transform_point3(pos) } else { pos - l.xform.w_axis.truncate() };
+        p.dir = at.normalize_or_zero();
+        p.locorigin = at;
+        p.forigin = at;
+        let local = Mat3::from_mat4(l.xform);
+        for a in &self.attrs {
+            a.init_particle(&mut p, l.time, &local, self.orient, self.scaleparts, rng);
+        }
+        if !self.update_xform {
+            p.vel += l.world_vel * self.parent_dep;
+        }
+        p.accel = Vec3::ZERO;
+        p.rotaccel = Vec3::ZERO;
+        p.ttl = p.fade;
+        p.origin = l.xform.w_axis.truncate();
+        p.size = self.particle_size(&p);
+        p.clr = self.particle_color(&p, 1.0);
+        l.particles.insert(0, p);
+    }
+
+    /// `ParticleSystem::MoveParticles` (RVA 0x8E6410): первые частицы списка — в точки `poses` мира по порядку.
+    fn move_particles(&self, l: &mut List, poses: &[Vec3]) {
+        let inverse = l.xform.inverse();
+        for (p, &pos) in l.particles.iter_mut().zip(poses) {
+            p.locorigin = if self.update_xform { inverse.transform_point3(pos) } else { pos - p.origin };
+        }
+    }
+
     /// `ParticleSystem::Update` и `PhysicModelPS::Update`.
     fn update(&mut self, l: &mut List, dt: f32, fader: f32, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
         if l.start1 > l.phase_time {
@@ -804,6 +838,15 @@ impl System {
                 if !((!self.create_one || self.emitter.wtime.length == 0.1) && (l.particles.len() as u32) < l.max_particles) {
                     break;
                 }
+            }
+        }
+        for (add, poses) in std::mem::take(&mut l.pending) {
+            if add {
+                for pos in poses {
+                    self.add_particle(l, pos, rng);
+                }
+            } else {
+                self.move_particles(l, &poses);
             }
         }
         for j in 0..l.particles.len() {
@@ -935,6 +978,10 @@ struct List {
     glow_age: f32,
     /// Шар частиц в мире после хода (середина, радиус с размером частиц): по нему кадр не строит невидимое.
     bounds: (Vec3, f32),
+    /// Просьбы боя к частицам до следующего хода (`PROP_PS_ADD_PARTICLES`, `PROP_PS_MOVE_PARTICLES`): у оригинала узел
+    /// успевает сделать `Reset` первым `Think`, а пуля добавляет частицы потом. Здесь узел и просьба приходят в одном
+    /// `sync` — ход применяет их после своего `Reset`, иначе он бы их выбросил.
+    pending: Vec<(bool, Vec<Vec3>)>,
 }
 
 impl List {
@@ -966,6 +1013,7 @@ impl List {
             glow_hidden: false,
             glow_age: f32::INFINITY,
             bounds: (xform.w_axis.truncate(), f32::INFINITY),
+            pending: Vec::new(),
         }
     }
 
@@ -1237,6 +1285,24 @@ impl Particles {
     pub fn move_to(&mut self, key: u64, xform: Mat4) {
         if let Some(n) = self.nodes.get_mut(&key) {
             n.xform = xform;
+        }
+    }
+
+    /// `PROP_PS_ADD_PARTICLES` всем системам узла (`ParticlesServer::AddParticles`): по частице в каждую точку мира.
+    pub fn add_particles(&mut self, key: u64, poses: &[Vec3]) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            for (_, l) in &mut n.lists {
+                l.pending.push((true, poses.to_vec()));
+            }
+        }
+    }
+
+    /// `PROP_PS_MOVE_PARTICLES` всем системам узла (`ParticlesServer::MoveParticles`): первые частицы — в точки мира.
+    pub fn move_particles(&mut self, key: u64, poses: &[Vec3]) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            for (_, l) in &mut n.lists {
+                l.pending.push((false, poses.to_vec()));
+            }
         }
     }
 
@@ -1651,6 +1717,34 @@ mod tests {
             ps.update(50);
         }
         assert!(!ps.nodes.contains_key(&key) || ps.count().1 < most, "эффект не кончается");
+    }
+
+    /// Трассер пули (`ET_PS_TRACER1`): две добавленные частицы — полоса от дула до точки попадания, без своих частиц
+    /// излучателя; отпущенный узел пропадает, когда они отживут (0,1–0,25 с).
+    #[test]
+    fn tracer_strip() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut ps = Particles::new(&game, None, None);
+        let node = Mat4::from_translation(Vec3::new(20.0, 1.0, 0.0));
+        let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], node, false).expect("узел");
+        let (from, end, at) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(300.0, 1.0, 0.0), Vec3::new(80.0, 1.0, 0.0));
+        ps.add_particles(key, &[from, end]);
+        ps.move_particles(key, &[from, at]);
+        ps.stop(key, false);
+        ps.update(17);
+        assert_eq!(ps.count().1, 2);
+        let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None);
+        let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
+        let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!((lo - from.x).abs() < 0.5 && (hi - at.x).abs() < 0.5, "полоса {lo}..{hi}");
+        // Толщина — `ScaleParts` 0,02: тонкая нить, а не жирный отрезок.
+        let ys: Vec<f32> = f.vertices.iter().map(|v| v.pos[1]).collect();
+        let h = ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(h < 0.1, "толщина {h}");
+        for _ in 0..30 {
+            ps.update(17);
+        }
+        assert!(!ps.nodes.contains_key(&key), "узел трассера не ушёл");
     }
 
     /// Ключи цвета: пропуски заполняются между заданными по байтам.

@@ -46,6 +46,8 @@ pub struct BarView {
     buttons: Vec<NpcButton>,
     /// Бар, который показан (`m_barId`).
     pub bar: Option<i32>,
+    /// Окно было на экране на прошлом ходе: список строится, когда оно встаёт на экран (`OnBeforeAddToWndStation`).
+    pub on_screen: bool,
     pressed: Option<usize>,
     rand: crate::combat::Rand,
 }
@@ -85,7 +87,7 @@ impl BarView {
             ui.wnds[list].bounds.w -= client_w - ui.wnds[p.button].bounds.w;
         }
         ui.detach(wnd);
-        Some(BarView { wnd, list, pattern, buttons: Vec::new(), bar: None, pressed: None, rand: crate::combat::Rand::new(1) })
+        Some(BarView { wnd, list, pattern, buttons: Vec::new(), bar: None, on_screen: false, pressed: None, rand: crate::combat::Rand::new(1) })
     }
 
     /// `NpcList::CreateItems`: кнопка на каждого человека бара, у которого есть первая реплика

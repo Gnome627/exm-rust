@@ -428,6 +428,9 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
     // Все форматы начинаются с позиции и нормали; цвет (если есть) идёт перед UV.
     let has_color = matches!(vertex_type, 8 | 9 | 16);
     let uv_offset = if has_color { 28 } else { 24 };
+    // Второй набор UV — только у форматов `…T2`, `…T3` (`VERTEX_XYZNCT2` 9, `VERTEX_XYZNT2` 10, `VERTEX_XYZNT3` 11). У
+    // `VERTEX_XYZNT1T` (15) и `VERTEX_XYZNCT1T` (16) за UV лежит касательная — её читали как вторую UV.
+    let second_uv = matches!(vertex_type, 9 | 10 | 11) && vertex_size >= uv_offset + 16;
     ensure!(vertex_size >= uv_offset + 8, "меш {name:?}: формат вершины {vertex_type} короче ожидаемого");
 
     let raw = r.bytes(vertex_size * vertex_count)?;
@@ -438,7 +441,7 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
             pos: [f(v, 0), f(v, 4), f(v, 8)],
             normal: [f(v, 12), f(v, 16), f(v, 20)],
             uv: [f(v, uv_offset), f(v, uv_offset + 4)],
-            uv1: if vertex_size >= uv_offset + 16 { [f(v, uv_offset + 8), f(v, uv_offset + 12)] } else { [f(v, uv_offset), f(v, uv_offset + 4)] },
+            uv1: if second_uv { [f(v, uv_offset + 8), f(v, uv_offset + 12)] } else { [f(v, uv_offset), f(v, uv_offset + 4)] },
             // D3DCOLOR лежит как BGRA.
             color: if has_color { [v[26], v[25], v[24], v[27]] } else { [255; 4] },
         })

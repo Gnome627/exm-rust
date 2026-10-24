@@ -379,7 +379,9 @@ pub struct Inventory {
     /// Бар (`BarDlg`), окно разговора (`TalkWithNpcDlg`), реплики игры и идущий разговор; бар
     /// города с барменом и без него (`GetBarWithBarmanForTown`, `GetBarWithoutBarmanForTown`);
     /// полоса-украшение панели над баром (`wndDecorBar`, `AdjustDecor`).
-    bar: Option<super::bar::BarView>,
+    /// Окна бара (`BarDlg`, gui 2) и второго здания (gui 3): у оригинала это два окна — при смене вкладки одно уезжает со
+    /// своим списком людей, другое въезжает со своим. Одно общее окно меняло список прямо в уезжающем окне.
+    bars: [Option<super::bar::BarView>; 2],
     talk: Option<super::bar::TalkView>,
     replies: crate::dialogs::Replies,
     conversation: Option<crate::dialogs::Conversation>,
@@ -388,6 +390,8 @@ pub struct Inventory {
     field_talk: bool,
     bar_building: Option<i32>,
     other_bar: Option<i32>,
+    /// В городе одно здание (`MotherPanel::GetOnlyBuilding`: заправка): въезд — сразу в него, `Esc` — выезд.
+    only_building: bool,
     decor_bar: Option<usize>,
     /// Журнал заданий (`TakSebeQuestLogWnd`) и журнал игрока (`JournalWnd`).
     questlog: Option<super::journal::QuestLogView>,
@@ -521,7 +525,7 @@ impl Inventory {
             Some(g)
         });
         let badge_tex = [ui.icon("ItemUncompatible"), ui.icon("ItemTooRich")];
-        let bar = super::bar::BarView::new(game, ui, panel);
+        let bars = [super::bar::BarView::new(game, ui, panel), super::bar::BarView::new(game, ui, panel)];
         let talk = super::bar::TalkView::new(game, ui, panel);
         let replies = crate::dialogs::Replies::load(game);
         println!("реплики: {}", replies.len());
@@ -538,7 +542,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bar, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, decor_bar, questlog, journal, local_map, global_map, map_local: true };
+        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
         // Панели встают по местам только через `ShowPanels`: из заготовки все уходят.
         for w in inv.panel_windows() {
             ui.detach(w);
@@ -680,7 +684,7 @@ impl Inventory {
             // `OnBar`, `OnAdditionalBuilding`: окно бара справа.
             self.remove_panel_by_slot(ui, Slot::Right);
             town_first(&mut panels, ui);
-            panels.extend(self.bar.as_ref().map(|b| (Slot::Right, b.wnd)));
+            panels.extend(self.bars[bar_index(tab)].as_ref().map(|b| (Slot::Right, b.wnd)));
         } else {
             if tab.is_some() {
                 town_first(&mut panels, ui);
@@ -739,7 +743,8 @@ impl Inventory {
             self.journal.as_ref().map(|j| j.wnd),
             self.local_map.as_ref().map(|m| m.wnd),
             self.global_map.as_ref().map(|m| m.wnd),
-            self.bar.as_ref().map(|b| b.wnd),
+            self.bars[0].as_ref().map(|b| b.wnd),
+            self.bars[1].as_ref().map(|b| b.wnd),
             self.talk.as_ref().map(|t| t.dlg),
         ]
         .into_iter()
@@ -856,7 +861,7 @@ impl Inventory {
     /// `AdjustDecor`: полоса над баром — пока бар на месте.
     fn adjust_decor(&self, ui: &mut Ui) {
         let Some(d) = self.decor_bar else { return };
-        let bar = self.bar.as_ref().is_some_and(|b| ui.wnds[b.wnd].parent == Some(self.panel));
+        let bar = self.bars.iter().flatten().any(|b| ui.wnds[b.wnd].parent == Some(self.panel));
         let here = ui.wnds[d].parent == Some(self.panel);
         if bar && !here {
             ui.wnds[d].parent = Some(self.panel);
@@ -1126,8 +1131,9 @@ impl Inventory {
 
     /// Въезд в город (`MotherPanel::OnEnterTown` + `OnTown`): площадь города, вкладки зданий,
     /// название и герб группировки (иконка `Belong_<группировка>`).
-    pub fn show_town(&mut self, ui: &mut Ui, drive: &Drive, t: usize) {
+    pub fn show_town(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, t: usize) {
         let Some(town) = drive.towns.get(t) else { return };
+        self.only_building = town.buildings == 1;
         // `OnTown`: группировка города встречена (`UM_BELONG_MET`).
         if let Some(s) = drive.script.as_ref() {
             s.shared.borrow_mut().world.met_clans.push(town.belong);
@@ -1163,6 +1169,21 @@ impl Inventory {
             ui.wnds[c].image = ui.icon_at(&format!("Belong_{}", town.belong), 1);
         }
         self.open = true;
+        // `OnTown`: у города с одним зданием — сразу его вкладка (`SetCurTab(GetTabForBuilding(onlyBuilding))`), без
+        // площади: заправка открывается мастерской.
+        if self.only_building {
+            if self.workshop_building.is_some() {
+                self.set_view(ui, Some("Characteristic"));
+                println!("мастерская открыта");
+                self.refresh(ui, drive, game);
+            } else if self.shop_building.is_some() {
+                self.open_shop(ui, drive, game);
+            } else if self.bar_building.is_some() {
+                self.open_bar(ui, drive, "Bar");
+            } else if self.other_bar.is_some() {
+                self.open_bar(ui, drive, "AdditionalBuilding");
+            }
+        }
     }
 
     /// `IM_UI_MENUBOOK` (`MotherPanel::GameDataUpdate` 3): открытая панель в пути закрывается (в городе и в разговоре —
@@ -1195,7 +1216,8 @@ impl Inventory {
             return false;
         }
         if self.town.is_some() {
-            if self.cur_tab.is_some() {
+            // Из здания — на площадь; у города с одним зданием площади нет — выезд (`hasOnlyBuilding` → `Hide`).
+            if self.cur_tab.is_some() && !self.only_building {
                 self.set_view(ui, None);
                 return false;
             }
@@ -1284,8 +1306,11 @@ impl Inventory {
         }
         self.update_video(ui, drive, game);
         // Портреты людей бара и собеседника.
-        if let Some(b) = self.bar.as_mut().filter(|b| ui.wnds[b.wnd].parent.is_some()) {
-            b.tick(ui);
+        self.sync_bars(ui, drive);
+        for b in self.bars.iter_mut().flatten() {
+            if ui.wnds[b.wnd].parent.is_some() {
+                b.tick(ui);
+            }
         }
         if let Some(t) = self.talk.as_mut().filter(|_| self.talking) {
             t.tick(ui);
@@ -1398,15 +1423,36 @@ impl Inventory {
     /// список людей, у которых есть что сказать.
     fn open_bar(&mut self, ui: &mut Ui, drive: &Drive, tab: &'static str) {
         let b = if tab == "Bar" { self.bar_building } else { self.other_bar };
-        let (Some(b), Some(script)) = (b, drive.script.as_ref()) else { return };
+        let Some(b) = b.filter(|_| drive.script.is_some()) else { return };
         self.set_view(ui, Some(tab));
-        if let Some(v) = self.bar.as_mut() {
-            v.setup(ui, script, &self.replies, b);
-            // `NpcList`: каждый человек бара — `UM_BELONG_MET`, у оригинала с номером человека вместо группировки.
-            let npcs: Vec<i32> = v.npcs();
-            script.shared.borrow_mut().world.met_clans.extend(npcs);
+        let i = bar_index(Some(tab));
+        if let Some(v) = self.bars[i].as_mut() {
+            v.bar = Some(b);
+            v.on_screen = false;
         }
+        // `NpcList::SetUpForBar`: список строится сразу, только если окно уже на экране, иначе — когда встанет.
+        self.sync_bars(ui, drive);
         println!("бар открыт");
+    }
+
+    /// `NpcList::OnBeforeAddToWndStation` → `CreateItems`: список людей строится, когда окно бара встаёт на экран. После
+    /// разговора оно возвращается, когда окно разговора уедет, — к этому времени триггер, включённый ответом
+    /// (`TActivate('ANTICWAR')` у Жонса в Порто), уже взял квест, и человек без первой реплики из списка уходит. Раньше
+    /// список строился в миг конца разговора, до триггера.
+    fn sync_bars(&mut self, ui: &mut Ui, drive: &Drive) {
+        let Some(script) = drive.script.as_ref() else { return };
+        for v in self.bars.iter_mut().flatten() {
+            let now = ui.wnds[v.wnd].parent.is_some();
+            if now && !v.on_screen {
+                if let Some(b) = v.bar {
+                    v.setup(ui, script, &self.replies, b);
+                    // `NpcList`: каждый человек бара — `UM_BELONG_MET`, у оригинала с номером человека вместо группировки.
+                    let npcs: Vec<i32> = v.npcs();
+                    script.shared.borrow_mut().world.met_clans.extend(npcs);
+                }
+            }
+            v.on_screen = now;
+        }
     }
 
     /// Подходит ли справка экрану панели (`HelpManager::IsHelpIdValidForCurrentInterfaceState`): окно экрана на виду и
@@ -1446,7 +1492,7 @@ impl Inventory {
             }
             // `IsInTownRoot`: площадь города.
             "HELP_ID_TOWN" => self.town.is_some() && self.cur_tab.is_none() && ui.in_tree(self.panel),
-            "HELP_ID_BAR" => matches!(self.cur_tab, Some("Bar" | "AdditionalBuilding")) && still(self.bar.as_ref().map(|b| b.wnd)),
+            "HELP_ID_BAR" => matches!(self.cur_tab, Some("Bar" | "AdditionalBuilding")) && still(self.bars[bar_index(self.cur_tab)].as_ref().map(|b| b.wnd)),
             "HELP_ID_TALK_WITH_NPC" => self.talking && still(self.talk.as_ref().map(|t| t.dlg)),
             _ => false,
         }
@@ -1872,7 +1918,7 @@ impl Inventory {
             if self.in_shop() && self.shop.as_ref().is_some_and(|s| s.tab_at(ui, x, y).is_some()) {
                 ui.play_control("CONTROL_SOUND_BUTTON_CLICK_DEFAULT", None);
             }
-            if self.bar.as_mut().is_some_and(|b| ui.wnds[b.wnd].parent.is_some() && b.press(ui, x, y)) {
+            if self.bars.iter_mut().flatten().any(|b| ui.wnds[b.wnd].parent.is_some() && b.press(ui, x, y)) {
                 return false;
             }
             if self.cur_tab == Some("Questlog") && self.questlog.as_mut().is_some_and(|q| q.model_press(ui, x, y)) {
@@ -1948,7 +1994,7 @@ impl Inventory {
         if let Some((_, v)) = self.video.as_mut() {
             v.release();
         }
-        if let Some(npc) = self.bar.as_mut().filter(|b| ui.wnds[b.wnd].parent.is_some()).and_then(|b| b.release(ui, x, y)) {
+        if let Some(npc) = self.bars.iter_mut().flatten().filter(|b| ui.wnds[b.wnd].parent.is_some()).find_map(|b| b.release(ui, x, y)) {
             self.begin_talk(ui, drive, npc);
             return false;
         }
@@ -2431,7 +2477,7 @@ impl Inventory {
     pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
         // Рисуется всё, что сейчас на экране (`OnPaint` окна), в том числе уезжающее после смены вкладки или закрытия
         // панели: содержимое уходит вместе с окном, а не в момент нажатия.
-        if let Some(b) = self.bar.as_ref() {
+        for b in self.bars.iter().flatten() {
             b.paint(ui, id, original, clipped, self.mouse, out);
         }
         if let Some((owner, g)) = self.all_grids().find(|(_, g)| g.wnd == id) {
@@ -2631,4 +2677,9 @@ fn weapon_group(drive: &Drive, slot: &str, g: usize) {
     let has_gun = w.player_gun_slots().iter().any(|s| s == slot);
     let catalog = w.items.clone();
     w.weapon_groups.add(&catalog, slot, Some(g), has_gun);
+}
+
+/// Окно какого здания у вкладки: бар с барменом — первое (`BarDlg` gui 2), второе здание — второе (gui 3).
+fn bar_index(tab: Option<&str>) -> usize {
+    usize::from(tab != Some("Bar"))
 }

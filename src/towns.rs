@@ -170,6 +170,8 @@ pub struct Town {
     pub other_bar: Option<i32>,
     pub shop: Option<i32>,
     pub workshop: Option<i32>,
+    /// Сколько всего зданий (`Town::GetAllBuildings`): у заправки одно — мастерская.
+    pub buildings: u32,
     /// Торговля из сейва (`ShouldInitializeWorkshops="0"` в `Runtime` города): товары не генерируются.
     pub stock: Option<crate::shop::Stock>,
     /// Ворота и счётчик въезда игрока (`m_playerEnteringTownCount`), номер пути машины игрока (`m_PlayerPathIndex`).
@@ -227,6 +229,7 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
             other_bar: None,
             shop: None,
             workshop: None,
+            buildings: 0,
             stock: None,
             gate: gate_of(game, proto, obj.child("Runtime")),
             entering: 0,
@@ -245,6 +248,9 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
             let bp = b.attr("Prototype").unwrap_or("");
             let Some(id) = b.attr("Name").and_then(|n| world.find(n)) else { continue };
             let attr = |a: &str| b.attr(a).or_else(|| game.prototype_attr(bp, a)).map(|v| v.trim().to_ascii_lowercase());
+            if matches!(game.prototype_attr(bp, "Class"), Some("Bar" | "Workshop")) {
+                t.buildings += 1;
+            }
             match game.prototype_attr(bp, "Class") {
                 Some("Bar") => {
                     if attr("WithBarman").is_some_and(|v| v == "true" || v == "1") {

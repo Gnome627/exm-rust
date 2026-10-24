@@ -600,7 +600,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     if std::mem::take(&mut drive.town_entered) {
                         if let Some(t) = drive.in_town {
-                            hud.show_town(&drive, t);
+                            hud.show_town(&drive, game, t);
                         }
                     }
                     if let Some(quick) = hud.take_leave_town() {
@@ -1843,7 +1843,7 @@ impl App {
             if let Some(hud) = state.hud.as_mut() {
                 if std::mem::take(&mut drive.town_entered) {
                     if let Some(t) = drive.in_town {
-                        hud.show_town(drive, t);
+                        hud.show_town(drive, &self.game, t);
                         self.imp.reset_all(true);
                         self.keys.clear();
                         self.fire = false;

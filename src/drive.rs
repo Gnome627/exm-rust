@@ -35,8 +35,27 @@ const NO_BATTLE_TIME: f32 = 7.0;
 
 /// Дальность луча прицела.
 const AIM_REACH: f32 = 600.0;
-/// Сколько секунд виден трассер.
+/// Предел наклона камеры следования вверх и вниз, градусы (`CM_FOLLOWMODE`: `clamp(m_rotPitch, ±0.44879895)` — π/7).
+const FOLLOW_PITCH_LIMIT: f32 = 180.0 / 7.0;
+/// Сколько секунд видна молния (отрезок `tracer.wgsl`).
 const TRACER_LIFE: f32 = 0.06;
+/// Сколько секунд узел трассера-эффекта едет за стволом: дольше живущих частиц (`ParticleAgeMin` трассеров — 0,25 с).
+const TRACER_FX_LIFE: f32 = 0.5;
+
+/// Трассер пули: узел эффекта `TracerEffect` — ребёнок ствола (`barrelNode->AddChild(tracerNode)`) в 20 м впереди
+/// пули; две частицы — у дула и в точке попадания (`PROP_PS_ADD_PARTICLES` + `SpecifyTracer`).
+struct TracerFx {
+    effect: String,
+    /// Тело машины стрелка (узел едет с ним) и место узла в его осях; у турели — место узла в мире.
+    body: Option<physics::RigidBodyHandle>,
+    local: Mat4,
+    /// Начало пули, конец её луча на дальности и точка попадания — в мире.
+    from: Vec3,
+    end: Vec3,
+    at: Vec3,
+    key: Option<u64>,
+    life: f32,
+}
 /// Обломки и отлетевшие колёса исчезают через минуту (`SetDeadTimer(60000)`).
 const DEBRIS_LIFE: f32 = 60.0;
 /// Ящик из убитой машины лежит две минуты (`LifeTime` прототипа `vanishingChest`).
@@ -1852,6 +1871,8 @@ pub struct Drive {
     /// (`BulletLauncher`: `barrelNode->AddChild(tracerNode)`) и едет с машиной: у машины начало — в осях её корпуса,
     /// конец — точка попадания в мире (`SpecifyTracer`: частицы протянуты к ней); у турели оба — в мире.
     tracers: Vec<(Vec3, Vec3, f32, Option<physics::RigidBodyHandle>)>,
+    /// Трассеры пуль — эффекты `TracerEffect` (`BulletLauncher::_LaunchShells`, `Bullet::Update`, `SpecifyTracer`).
+    tracer_fx: Vec<TracerFx>,
     seed: u32,
     pub shots: u32,
     pub hits: u32,
@@ -2242,6 +2263,7 @@ impl Drive {
             firing: false,
             fire_groups: [false; crate::weapongroups::GROUPS],
             tracers: Vec::new(),
+            tracer_fx: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
             node_moves: Vec::new(),
@@ -3722,6 +3744,15 @@ impl Drive {
         }
     }
 
+    /// Трассер пули эффектом (`BulletLauncher::_LaunchShells`): узел в 20 м впереди дула по лучу пули, в осях машины.
+    #[allow(clippy::too_many_arguments)]
+    fn push_tracer_fx(&mut self, who: Who, owner: Mat4, effect: &str, from: Vec3, way: Vec3, end: Vec3, at: Vec3) {
+        let node = Mat4::from_translation(from + way * 20.0);
+        let body = self.unit(who).map(|u| u.car.body());
+        let local = if body.is_some() { owner.inverse() * node } else { node };
+        self.tracer_fx.push(TracerFx { effect: effect.to_string(), body, local, from, end, at, key: None, life: TRACER_FX_LIFE });
+    }
+
     fn work_guns(&mut self, game: &Game, level: &Level, who: Who, owner: Mat4, aim: Option<Vec3>, firing: bool, gate: Option<(Vec3, Option<Who>)>) {
         let count = match who {
             Who::Turret(_) => 1,
@@ -3792,11 +3823,6 @@ impl Drive {
             gun.just_shot = true;
             gun.was_shot = true;
             gun.volley = gun.volley.saturating_sub(1);
-            gun.tracer += 1;
-            let traced = gun.tracer >= gun.spec.tracer_range;
-            if traced {
-                gun.tracer = 0;
-            }
             let spec = gun.spec.clone();
             let salvo_index = gun.volley as usize;
             let gun_id = match self.gun_names.iter().position(|n| *n == spec.prototype) {
@@ -3853,8 +3879,20 @@ impl Drive {
                     for _ in 0..spec.pellets {
                         let way = deviate(dir, spec.grouping_angle, &mut self.seed);
                         let hit = self.ray(who, from, way, spec.firing_range);
-                        if traced {
-                            self.push_tracer(who, owner, from, from + way * hit.map_or(spec.firing_range, |h| h.0), TRACER_LIFE);
+                        // `BulletLauncher::_LaunchShells`: счёт до трассера — по пуле, только у орудия с его эффектом.
+                        let traced = spec.tracer.as_ref().is_some_and(|(_, range)| {
+                            let gun = self.gun_mut(who, index);
+                            gun.tracer += 1;
+                            let due = gun.tracer >= *range;
+                            if due {
+                                gun.tracer = 0;
+                            }
+                            due
+                        });
+                        if let Some((effect, _)) = spec.tracer.as_ref().filter(|_| traced) {
+                            let end = from + way * spec.firing_range;
+                            let at = hit.map_or(end, |h| from + way * h.0);
+                            self.push_tracer_fx(who, owner, effect, from, way, end, at);
                         }
                         if let Some((distance, what)) = hit {
                             self.shell_hit(game, level, shot, from + way * distance, way, what);
@@ -4205,7 +4243,8 @@ impl Drive {
         }
         // Пустышки сцены со своей моделью (`ModelName`: дома и люди, которых ставили скрипты) встают в мир так же,
         // как поставленные скриптом, — их двигают, убирают и анимируют те же команды.
-        let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "DummyObject" && e.model.is_some()).map(|e| e.id).collect();
+        // Узлы `SgNodeObj` сейва (`ModelFile`: пожар Глухоя) — тоже: без этого огонь пропадал после загрузки.
+        let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "DummyObject" | "SgNodeObj") && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
         // Пешеходы сцены (`PhysicUnit` с путями `PathsNames`) — тем же путём, что у `CreateHuman`: модель ходит, пули их
         // находят, гибель делает куклу.
@@ -5956,6 +5995,9 @@ impl Drive {
             t.2 -= physics::STEP;
             t.2 > 0.0
         });
+        for t in &mut self.tracer_fx {
+            t.life -= physics::STEP;
+        }
         let chassis = self.physics.car_transform(&self.player.car);
 
         self.crash(game, level);
@@ -6364,6 +6406,32 @@ impl Drive {
             }
             None => (a, b),
         }));
+        // Трассеры пуль: новый узел получает две частицы (`Bullet::Update`: дуло и конец луча) и тут же сдвигает вторую в
+        // точку попадания (`SpecifyTracer`), пуля уходит — узел отпущен доиграть (`~Bullet`: `CanBeFree`); пока частицы
+        // живы, узел едет со стволом.
+        self.tracer_fx.retain_mut(|t| {
+            let m = match t.body {
+                Some(b) if physics.has_body(b) => physics.body_transform(b) * t.local,
+                Some(_) => return false,
+                None => t.local,
+            };
+            match t.key {
+                Some(key) => {
+                    if t.life <= 0.0 {
+                        return false;
+                    }
+                    renderer.move_node(key, m);
+                }
+                None => {
+                    let key = renderer.start_node(game, &t.effect, m);
+                    renderer.particles.add_particles(key, &[t.from, t.end]);
+                    renderer.particles.move_particles(key, &[t.from, t.at]);
+                    renderer.free_node(key);
+                    t.key = Some(key);
+                }
+            }
+            true
+        });
         lap(6, &mut self.sync_prof);
         // Ворота городов: модель на месте, анимация — по состоянию, когда оно сменилось (`_SynchronizeGatesState`).
         for t in 0..self.towns.len() {
@@ -9304,7 +9372,7 @@ impl Drive {
             CameraMode::Follow => {}
         }
         self.orbit_yaw = (self.orbit_yaw + dx * MOUSE_SENSITIVITY).rem_euclid(360.0);
-        self.orbit_pitch = (self.orbit_pitch - dy * MOUSE_SENSITIVITY).clamp(-80.0, 35.0);
+        self.orbit_pitch = (self.orbit_pitch - dy * MOUSE_SENSITIVITY).clamp(-FOLLOW_PITCH_LIMIT, FOLLOW_PITCH_LIMIT);
     }
 
     pub fn zoom_camera(&mut self, steps: f32) {
@@ -9358,7 +9426,7 @@ impl Drive {
         }
         if std::mem::take(&mut self.cine_owned) {
             self.orbit_yaw = forward.x.atan2(forward.z).to_degrees().rem_euclid(360.0);
-            self.orbit_pitch = forward.y.clamp(-1.0, 1.0).asin().to_degrees().clamp(-80.0, 35.0);
+            self.orbit_pitch = forward.y.clamp(-1.0, 1.0).asin().to_degrees().clamp(-FOLLOW_PITCH_LIMIT, FOLLOW_PITCH_LIMIT);
         }
         self.camera_up = Vec3::Y;
         self.camera_zoom = 1.0;

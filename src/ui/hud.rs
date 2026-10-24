@@ -940,6 +940,8 @@ const MSG_SPACE: f32 = 8.0;
 const MSG_SHOW_MS: f32 = 5000.0;
 const MSG_FADE_MS: f32 = 1500.0;
 const MSG_EDGE: (f32, f32) = (10.0, 5.0);
+/// Кегль важных сообщений (`FadingMsgItem::AuxInfo::m_importantFontSize`).
+const IMPORTANT_FONT_SIZE: f32 = 16.0;
 
 impl FadingList {
     /// `GameDataSetup`: обычные — `IW_WND_FADING_MSG_LIST`, важные — `IW_WND_IMPORTANT_FADING_MSG_LIST`.
@@ -959,8 +961,8 @@ impl FadingList {
     fn add(&mut self, ui: &mut Ui, text: String) {
         let important = self.important;
         let w = ui.wnds[self.wnd].bounds.w;
-        // Шрифт: обычные — 1, важные — подобранный под 16 (здесь — 0).
-        let font = if important { 0 } else { 1 };
+        // Шрифт: обычные — 1, важные — шрифт 0, пересозданный кеглем 16 (`help::GetScaledFontId(0, m_importantFontSize)`).
+        let font = if important { super::text::scaled_font(&mut ui.fonts, 0, IMPORTANT_FONT_SIZE) } else { 1 };
         let text_h = ui.fonts.get(font).map_or(0.0, |f| {
             let lines = super::text::wrap(f, &text, 0.0, 0.0, w - MSG_EDGE.0 * 2.0);
             lines.last().map_or(0.0, |l| l.y + super::text::extent(f, &l.text).1)
@@ -1577,8 +1579,13 @@ impl Hud {
             }
             return;
         };
+        // Идёт разговор (`IsPanelPresent(IW_DLG_TALK_WITH_NPC)`) — ни одна клавиша панели ничего не делает: разговор
+        // кончают только `EndConversation` и `LeaveTown`. Раньше `E` в разговоре вне города снимал панель вместе с ним.
+        if inv.talking() {
+            return;
+        }
         match name {
-            // В городе (`ToggleTab(TAB_INVENTORY_VS_SHOP)`): магазин или характеристики; во время разговора — ничего.
+            // В городе (`ToggleTab(TAB_INVENTORY_VS_SHOP)`): магазин или характеристики.
             "IM_UI_INVENTORY" if inv.town.is_some() => {
                 inv.toggle_tab(&mut self.ui, drive, game, "Inventory");
             }
@@ -1751,9 +1758,9 @@ impl Hud {
     }
 
     /// Игрок въехал в город: панель на площади города (`MotherPanel::OnTown`).
-    pub fn show_town(&mut self, drive: &Drive, t: usize) {
+    pub fn show_town(&mut self, drive: &Drive, game: &Game, t: usize) {
         if let Some(inv) = self.inventory.as_mut() {
-            inv.show_town(&mut self.ui, drive, t);
+            inv.show_town(&mut self.ui, drive, game, t);
         }
     }
 

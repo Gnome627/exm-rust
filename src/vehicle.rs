@@ -135,8 +135,9 @@ pub struct GunSpec {
     pub action_dist: f32,
     /// Ракета бросает цель, развернувшись больше чем на ~143° (`WithAngleLimit`).
     pub angle_limit: bool,
-    /// Каждая какая пуля оставляет трассер.
-    pub tracer_range: u32,
+    /// Трассер (`TracerEffect`, `TracerRange`): эффект и каждая какая пуля его оставляет. Без эффекта или с нулём —
+    /// трассеров нет (`BulletLauncher::_Fire`); у большей части огнестрела оригинала их нет.
+    pub tracer: Option<(String, u32)>,
 }
 
 pub struct WheelSpec {
@@ -575,7 +576,13 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             initial_velocity: number("InitialVelocity").unwrap_or(0.0),
             action_dist: number("ActionDist").unwrap_or(0.0),
             angle_limit: flag(game.prototype_attr(proto, "WithAngleLimit")).unwrap_or(true),
-            tracer_range: number("TracerRange").unwrap_or(1.0).max(1.0) as u32,
+            tracer: game
+                .prototype_attr(proto, "TracerEffect")
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(|e| (e.to_string(), number("TracerRange").unwrap_or(1.0) as i32))
+                .filter(|&(_, r)| r > 0)
+                .map(|(e, r)| (e, r as u32)),
         });
         spec.parts.push(detail(&barrel_id, local * Mat4::from_translation(barrel_at), index));
     }

@@ -746,6 +746,11 @@ impl QuestLogView {
             Hit::Combo => {
                 self.combo.press(ui, Some(super::combo::ComboHit::Text));
             }
+            // Кнопки меток (`NavPointButton` — `ButtonWnd`) нарисованы строками списка, а не окнами, и общий щелчок
+            // `Ui::click_at` их не видит: щёлкают сами (`ButtonWnd::OnMouseButton0`).
+            Hit::RowNav(_) | Hit::ChildNav(_) | Hit::DizNav => {
+                ui.play_control("CONTROL_SOUND_BUTTON_CLICK_DEFAULT", None);
+            }
             _ => {}
         }
         if !matches!(h, Hit::Combo | Hit::ComboItem(_)) {

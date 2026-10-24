@@ -671,6 +671,8 @@ impl World {
             let kind = kind_of_class(&class);
             // Модель пустышки (`DummyObject::_GetPropertyInternal`, свойство 44 `ModelName`).
             let model = obj.attr("ModelName").filter(|m| !m.is_empty() && class == "DummyObject").map(str::to_ascii_lowercase);
+            // Узел `SgNodeObj` (`SetPropertyById` 44 `ModelFile` → `SetSgNode`).
+            let model = model.or_else(|| obj.attr("ModelFile").map(str::trim).filter(|m| !m.is_empty() && class == "SgNodeObj").map(str::to_ascii_lowercase));
             self.own_id(obj);
             let dq = class.starts_with("DynamicQuest");
             let id = self.add(Entity {

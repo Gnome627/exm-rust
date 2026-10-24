@@ -354,8 +354,13 @@ fn player_schwarz(world: &World) -> u32 {
     money.wrapping_add(world.player_vehicle().and_then(|v| world.schwarz.get(&v).copied()).unwrap_or(0))
 }
 
+/// Сообщения поручений, которые оригинал шлёт в список важных (`SM_IMPORTANT_FADING_MESSAGE`, 66564): смена
+/// отношений (`DynamicQuestManager`), итог поручения и охоты, провал из-за вражды нанимателя, провал каравана.
+/// Деньги (`fm_player_add_money`/`give_money`) — обычные (`SM_FADING_MESSAGE`).
+const IMPORTANT_MESSAGES: [&str; 5] = ["fm_relation_changed", "fm_dynamic_quest_completed", "fm_hunt_completed", "fm_dynamic_quest_failed_because_hirer_becames_enemy", "fm_convoy_failed"];
+
 fn message(sh: &mut Shared, text: &str, params: Vec<MsgParam>) {
-    sh.messages.push(Message { important: false, by_id: true, text: text.into(), params });
+    sh.messages.push(Message { important: IMPORTANT_MESSAGES.contains(&text), by_id: true, text: text.into(), params });
 }
 
 /// Сообщение с кратким описанием квеста (`GetParamsForEnumeredMsg` для 2 и 17): описание из журнала
