@@ -2663,15 +2663,6 @@ impl Renderer {
                 t.mark_pass(&mut pass, "очистка и небо");
             }
 
-            pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_bind_group(1, &self.terrain_bind, &[]);
-            pass.set_vertex_buffer(0, self.terrain_vertices.slice(..));
-            pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
-            if let Some(t) = self.gpu_timer.as_mut() {
-                t.mark_pass(&mut pass, "земля");
-            }
-
             let planes = side_planes(camera.view_proj(aspect));
             let far = self.globals.params[3];
             self.last_view = Some((planes, camera.pos, camera.forward(), far));
@@ -2722,6 +2713,16 @@ impl Renderer {
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
+            }
+            // Земля — после непрозрачных моделей и травы: её шейдер (четыре тайла, лайтмап, тень 3×3) не тратится на
+            // пиксели, которые они закрыли (ранний тест глубины). Непрозрачное с тестом глубины от порядка не зависит.
+            pass.set_pipeline(&self.terrain_pipeline);
+            pass.set_bind_group(1, &self.terrain_bind, &[]);
+            pass.set_vertex_buffer(0, self.terrain_vertices.slice(..));
+            pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "земля");
             }
 
             lap(3, &mut self.prof);
