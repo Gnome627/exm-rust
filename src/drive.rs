@@ -5689,6 +5689,7 @@ impl Drive {
             fog_reduce: w.kind().reduce,
             clouds_offset: w.clouds_offset,
             stars: w.day_time == weather::NIGHT,
+            inclement: w.kind().inclement.is_some(),
         });
     }
 

@@ -17,6 +17,8 @@ struct Globals {
     // Погода: x — сдвиг облаков, y — сила тени (`ShadowTransparency` / 128), z — тени есть (1)
     // или нет (0), w — окно с моделью интерфейса (1: альфа 1, `ModelWnd`).
     weather: vec4<f32>,
+    // Опции графики (`graphics.rs`): x — улучшенное освещение (1), y — сила солнца на небе (0 — нет, в ненастье 0,35).
+    options: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -62,6 +64,22 @@ fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
     let t = clamp((depth - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
     return mix(color, g.fog.rgb, t);
+}
+
+// Свет от земли вокруг модели — улучшенное освещение (`graphics.rs`): лайтмап × 2, четыре выборки на 2,5 м
+// вокруг точки, отодвинутой на 1,5 м по нормали (стена берёт землю перед собой, а не запечённую тень у своего
+// подножия). Обращённое к небу земля красит слабее: крыша видит небо, а под ней в лайтмапе — тень самой постройки.
+fn ground_tint(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let size = g.params.x;
+    let c = world.xz + n.xz * 1.5;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let o = vec2<f32>(select(-2.5, 2.5, (i & 1) == 1), select(-2.5, 2.5, (i & 2) == 2));
+        let p = c + o;
+        sum = sum + textureSampleLevel(lightmap, lightmap_sampler, vec2<f32>(p.x / size, 1.0 - p.y / size), 0.0).rgb;
+    }
+    let up = clamp(n.y, 0.0, 1.0);
+    return mix(sum * 0.5, vec3<f32>(1.0), up * 0.65);
 }
 
 // Цвет земли в точке: лайтмап хранится севером вверх (v = -z). Всё, что лежит на земле —

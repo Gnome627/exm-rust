@@ -172,7 +172,20 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         light = ground * light;
     } else if (material.flags.y < 0.5) {
         lum = max(dot(n, g.sun.xyz), 0.0) * visibility;
-        light = clamp(g.ambient.rgb + g.diffuse.rgb * lum, vec3<f32>(0.0), vec3<f32>(1.0));
+        var ambient_light = g.ambient.rgb;
+        var sun_light = g.diffuse.rgb;
+        if (g.options.x > 0.5 && g.weather.w < 0.5) {
+            // Улучшенное освещение: общий свет — целиком от земли вокруг (запечённые тени и цвет лайтмапа), у
+            // солнечного — только оттенок земли вполсилы: его тень уже даёт карта теней.
+            let t = ground_tint(in.world, vn);
+            let hue = t / max(dot(t, vec3<f32>(0.299, 0.587, 0.114)), 0.05);
+            ambient_light = ambient_light * t;
+            sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.5);
+        }
+        light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (g.options.x > 0.5 && g.weather.w < 0.5) {
+        // Деревья без освещения — землёй вполсилы.
+        light = light * mix(vec3<f32>(1.0), ground_tint(in.world, vn), 0.5);
     }
     // `diffuse()` шаблона CR: цвет к отражению кубической карты, на свет, плюс блик, на затенение.
     var reflection = 0.0;

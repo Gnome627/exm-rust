@@ -126,7 +126,17 @@ const CREDITS_POINTER_AXIS: f32 = 181.0;
 const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
-const TABS: [(&str, &str); 4] = [("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
+/// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
+const GFX_SLOTS: [(&str, &str, &str); 7] = [
+    ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
+    ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
+    ("cbGrass", "lblGrass", "emboss_cbGrass"),
+    ("cbShadows", "lblShadows", "emboss_cbShadows"),
+    ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
+    ("cbBlum", "lblBlum", "emboss_cbBlum"),
+    ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
+];
+const TABS: [(&str, &str); 4] =[("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
 
 /// Импульсы, которые игрок может перепривязать (`l_impulsesForEdit`).
 const IMPULSES_FOR_EDIT: [&str; 29] = [
@@ -1088,15 +1098,43 @@ impl Menu {
                 let sel = modes.iter().position(|&m| m == (s.width, s.height)).unwrap_or(0);
                 let names = modes.iter().map(|(w, h)| format!("{w}x{h}")).collect();
                 self.set_combo(self.page_child(0, "cbResolution"), names, sel);
-                self.set_slider(self.page_child(0, "sliderGamma"), 0, 100, (s.gamma * 100.0).round() as i32);
-                self.set_slider(self.page_child(0, "sliderFarDistance"), 0, 100, (s.far_distance * 100.0).round() as i32);
-                // Качество графики, воды, травы, теней, фильтрации, свечения и сглаживания движок не
-                // меняет — списки выключены.
-                for name in ["cbGraphicQuality", "cbWaterQuality", "cbGrass", "cbShadows", "cbFiltration", "cbBlum", "cbAntialiasing"] {
-                    if let Some(c) = self.page_child(0, name) {
-                        self.ui.wnds[c].style |= WS_DISABLE;
-                        // Выключенное окно — цвет схемы 3.
-                        self.ui.wnds[c].color = 3;
+                // Ползунок гаммы — яркость (`graphics.rs`).
+                self.set_slider(self.page_child(0, "sliderGamma"), 0, 100, (s.graphics.brightness * 100.0).round() as i32);
+                if let Some(l) = self.page_child(0, "lblGamma") {
+                    self.ui.wnds[l].caption = "Яркость".into();
+                }
+                // Списки опций оригинала движок не делает: их строки занимают опции движка (`graphics::CHOICES`) по
+                // порядку, лишние и дальность обзора спрятаны. Шаг строк в разметке неровный (у списка воды отступ
+                // больше) — строки встают через шаг «гамма → качество графики».
+                let top = |m: &Self, name: &str| m.page_child(0, name).map(|w| m.ui.wnds[w].bounds.y);
+                let (first, step) = match (top(self, "lblGamma"), top(self, "lblGraphicQuality")) {
+                    (Some(g), Some(q)) => (q, q - g),
+                    _ => (0.0, 0.0),
+                };
+                for (i, (cb, lbl, emboss)) in GFX_SLOTS.iter().enumerate() {
+                    if let (Some(y), true) = (top(self, lbl), step > 0.0) {
+                        let dy = first + step * i as f32 - y;
+                        for name in [cb, lbl, emboss] {
+                            if let Some(w) = self.page_child(0, name) {
+                                self.ui.wnds[w].bounds.y += dy;
+                            }
+                        }
+                    }
+                    let choice = crate::graphics::CHOICES.get(i);
+                    for name in [cb, lbl, emboss] {
+                        if let Some(w) = self.page_child(0, name) {
+                            self.ui.show(w, choice.is_some());
+                        }
+                    }
+                    let Some(c) = choice else { continue };
+                    if let Some(l) = self.page_child(0, lbl) {
+                        self.ui.wnds[l].caption = c.label.into();
+                    }
+                    self.set_combo(self.page_child(0, cb), c.values.iter().map(|v| v.to_string()).collect(), (c.get)(&s.graphics));
+                }
+                for name in ["sliderFarDistance", "btnFarDistancePrev", "btnFarDistanceNext", "lblFarDistance"] {
+                    if let Some(w) = self.page_child(0, name) {
+                        self.ui.show(w, false);
                     }
                 }
                 if let Some(o) = self.options.as_mut() {
@@ -1644,9 +1682,8 @@ impl Menu {
             "sliderSpeakVolume" => s.speech = v,
             "sliderMouseSensitivity" => s.mouse_sensitivity = v as f32 * 0.01,
             "sliderNumReplies" => s.replies = v as f32 * 0.01,
-            // Видео применяется «Применить».
-            "sliderGamma" => s.gamma = v as f32 * 0.01,
-            "sliderFarDistance" => s.far_distance = v as f32 * 0.01,
+            // Яркость — сразу (рендер берёт опции графики каждый кадр), разрешение — «Применить».
+            "sliderGamma" => s.graphics.brightness = v as f32 * 0.01,
             _ => return,
         }
         self.acts.push(Act::Settings);
@@ -1678,7 +1715,13 @@ impl Menu {
                     o.video = Some(m);
                 }
             }
-            _ => {}
+            name => {
+                // Опция графики движка — сразу.
+                if let Some(c) = GFX_SLOTS.iter().position(|s| s.0 == name).and_then(|slot| crate::graphics::CHOICES.get(slot)) {
+                    (c.set)(&mut self.settings.graphics, i);
+                    self.acts.push(Act::Settings);
+                }
+            }
         }
     }
 
@@ -2347,8 +2390,6 @@ impl Menu {
             }
             "btnGammaPrev" => self.step_slider(game, "sliderGamma", 0, -1),
             "btnGammaNext" => self.step_slider(game, "sliderGamma", 0, 1),
-            "btnFarDistancePrev" => self.step_slider(game, "sliderFarDistance", 0, -1),
-            "btnFarDistanceNext" => self.step_slider(game, "sliderFarDistance", 0, 1),
             "btnMusicVolumePrev" => self.step_slider(game, "sliderMusicVolume", 1, -1),
             "btnMusicVolumeNext" => self.step_slider(game, "sliderMusicVolume", 1, 1),
             "btnEffectsVolumePrev" => self.step_slider(game, "sliderEffectsVolume", 1, -1),
@@ -2840,6 +2881,37 @@ mod tests {
         m.answered(&game, 2);
         assert_eq!(m.bindings.impulse_for(&["KEY_W".to_string()]), Some("IM_CAR_ACC"));
         assert_eq!(m.top(), Some(Top::Game));
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    #[test]
+    fn video_page_shows_engine_graphics() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnVideo");
+        click(&mut m, &game, w);
+        let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
+        // Строки опций движка — по таблице, лишние строки оригинала и дальность спрятаны.
+        for (i, (cb, lbl, _)) in GFX_SLOTS.iter().enumerate() {
+            assert_eq!(visible(&m, cb), i < crate::graphics::CHOICES.len(), "{cb}");
+            if let Some(c) = crate::graphics::CHOICES.get(i) {
+                assert_eq!(m.ui.wnds[m.page_child(0, lbl).unwrap()].caption, c.label);
+                let Kind::Combo(combo) = &m.widgets[&m.page_child(0, cb).unwrap()].kind else { panic!("{cb} не список") };
+                assert_eq!(combo.items.len(), c.values.len());
+            }
+        }
+        assert!(!visible(&m, "sliderFarDistance"));
+        // Выбор в списке — сразу в настройки.
+        let cb = m.page_child(0, "cbGraphicQuality").unwrap();
+        m.on_combo(cb, 1);
+        assert_eq!(m.settings.graphics.lighting, crate::graphics::Lighting::Enhanced);
+        let cb = m.page_child(0, "cbWaterQuality").unwrap();
+        m.on_combo(cb, 0);
+        assert!(!m.settings.graphics.sun);
+        assert_eq!(m.take_acts(), vec![Act::Settings, Act::Settings]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

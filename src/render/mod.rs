@@ -4,6 +4,7 @@
 
 pub mod film;
 pub mod gputime;
+mod grade;
 mod particles;
 pub mod ui;
 use crate::camera::Camera;
@@ -55,6 +56,8 @@ struct Globals {
     splits: [f32; 4],
     shadow_vp: [[[f32; 4]; 4]; CASCADES],
     weather: [f32; 4],
+    /// Опции графики (`graphics.rs`): x — улучшенное освещение, y — сила солнца на небе.
+    options: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -71,6 +74,8 @@ pub struct Look {
     pub fog_reduce: f32,
     pub clouds_offset: f32,
     pub stars: bool,
+    /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет.
+    pub inclement: bool,
 }
 
 #[repr(C)]
@@ -351,6 +356,7 @@ pub struct Renderer {
     sky: Option<(wgpu::BindGroup, wgpu::Buffer, wgpu::Buffer, u32)>,
     stars: Option<wgpu::BindGroup>,
     show_stars: bool,
+    inclement: bool,
     sky_width: f32,
     sky_layout: wgpu::BindGroupLayout,
     /// Чем перестраивать привязку общих данных при смене лайтмапа.
@@ -431,6 +437,9 @@ pub struct Renderer {
     /// Плёнка под меню игры (`OldFilm`) и включена ли она.
     film: film::FilmPass,
     pub film_on: bool,
+    /// Опции графики (`graphics.rs`): окно ставит их каждый кадр из настроек. Яркость — проход `grade`.
+    pub graphics: crate::graphics::Graphics,
+    grade: grade::GradePass,
     /// Что было видно в последнем кадре (`SgNode::m_frameVisible`): боковые грани пирамиды камеры, камера, взгляд и
     /// глубина тумана. До первого кадра — ничего.
     last_view: Option<([glam::Vec4; 4], Vec3, Vec3, f32)>,
@@ -820,6 +829,7 @@ impl Renderer {
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
             // Без погоды — тени как днём у `Weather_Clear` (23 / 128).
             weather: [0.0, 23.0 / 128.0, 1.0, 0.0],
+            options: [0.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1302,6 +1312,7 @@ impl Renderer {
             sky,
             stars: None,
             show_stars: false,
+            inclement: false,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
             sky_layout,
             globals_layout,
@@ -1367,6 +1378,8 @@ impl Renderer {
             attached: HashMap::new(),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             film_on: false,
+            graphics: Default::default(),
+            grade: grade::GradePass::new(&device, format, width, height),
             last_view: None,
             last_camera: None,
             seen: Vec::new(),
@@ -1413,6 +1426,7 @@ impl Renderer {
         self.sun_dir = look.sun;
         self.shadows_on = look.shadows;
         self.show_stars = look.stars;
+        self.inclement = look.inclement;
     }
 
     /// Сменить лайтмап земли (`ChangeLightmapTexture`).
@@ -2397,6 +2411,7 @@ impl Renderer {
     pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
         let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)?;
         r.collect_effects = self.collect_effects;
+        r.graphics = self.graphics;
         Ok(r)
     }
 
@@ -2466,6 +2481,7 @@ impl Renderer {
             self.depth = attachment(&self.device, DEPTH_FORMAT, width, height);
             self.color = attachment(&self.device, self.format, width, height);
             self.film.resize(&self.device, width, height);
+            self.grade.resize(&self.device, width, height);
         }
     }
 
@@ -2570,7 +2586,20 @@ impl Renderer {
             }
         }
         self.shadows_drawn = self.shadows_on;
+        // Солнца нет ночью (погода показывает звёзды, а свет «солнца» у неё — луна на горизонте); в ненастье оно
+        // втрое тусклее — тучи текстуры неба закрывают его не везде.
+        let sun = if !self.graphics.sun || self.show_stars {
+            0.0
+        } else if self.inclement {
+            0.35
+        } else {
+            1.0
+        };
+        self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, 0.0, 0.0];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
+        // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он.
+        let gamma = self.graphics.gamma();
+        let grade_on = (gamma - 1.0).abs() > 0.005;
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -2636,7 +2665,13 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.color,
                     // Под плёнкой кадр сводится в её текстуру, а в цель его рисует она.
-                    resolve_target: Some(if self.film_on { &self.film.scene } else { target }),
+                    resolve_target: Some(if self.film_on {
+                        &self.film.scene
+                    } else if grade_on {
+                        &self.grade.scene
+                    } else {
+                        target
+                    }),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2780,9 +2815,15 @@ impl Renderer {
         }
         lap(4, &mut self.prof);
         if self.film_on {
-            self.film.draw(&self.device, &self.queue, &mut encoder, target);
+            self.film.draw(&self.device, &self.queue, &mut encoder, if grade_on { &self.grade.scene } else { target });
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "плёнка");
+            }
+        }
+        if grade_on {
+            self.grade.draw(&self.queue, &mut encoder, target, gamma);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "яркость");
             }
         }
         if !self.ui.sprites.is_empty() {

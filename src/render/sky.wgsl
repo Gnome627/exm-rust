@@ -7,6 +7,8 @@ struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
+    // Направление от камеры на точку купола.
+    @location(2) dir: vec3<f32>,
 };
 
 @vertex
@@ -18,13 +20,38 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) alph
     // Облака плывут (`m_cloudsOffset` в первом наборе координат).
     out.uv = uv + vec2<f32>(g.weather.x);
     out.alpha = alpha;
+    out.dir = pos;
     return out;
+}
+
+// Солнце (опция движка, у оригинала его нет): диск и ореол по направлению света погоды, цветом её солнечного
+// света. Облака купола его закрывают по своей цветности: голубое небо насыщенное, облако — серое или белое
+// (насыщенность мала); за облаком диск почти пропадает, ореол слабеет втрое — пятно света сквозь облако.
+// Возвращает прибавку цвета и её непрозрачность (поверх края купола, растворённого в тумане).
+fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
+    let s = normalize(g.sun.xyz);
+    if (g.options.y <= 0.0 || s.y <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let c = max(dot(normalize(dir), s), 0.0);
+    let disc = smoothstep(0.99975, 0.99988, c);
+    let glow = pow(c, 900.0) * 0.8 + pow(c, 60.0) * 0.18;
+    let hi = max(max(tex.r, tex.g), tex.b);
+    let saturation = (hi - min(min(tex.r, tex.g), tex.b)) / max(hi, 0.001);
+    // Пороги сняты с кадров r1m1: ясное небо — насыщенность ~0,55, дождевые тучи и белые облака — 0,2 и ниже.
+    let cloud = 1.0 - smoothstep(0.2, 0.45, saturation);
+    // Сила солнца от рендера: 1, в ненастье 0,35.
+    let strength = (disc * (1.0 - cloud * 0.92) + glow * (1.0 - cloud * 0.7)) * g.options.y;
+    // Цвет света погоды, доведённый до яркости 1: на закате — тёплый, днём — почти белый.
+    let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
+    return vec4<f32>(mix(tint, vec3<f32>(1.0), disc * 0.6) * strength, clamp(strength, 0.0, 1.0));
 }
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(clouds, clouds_sampler, in.uv).rgb;
-    return vec4<f32>(tex * g.sky.rgb * 2.0, in.alpha);
+    let s = sun(in.dir, tex);
+    return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, max(in.alpha, s.a));
 }
 
 // Звёзды ночью — поверх облаков, по неподвижным координатам, цвет текстуры как есть.
@@ -35,6 +62,7 @@ fn vs_stars(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2
     out.clip.z = out.clip.w;
     out.uv = uv;
     out.alpha = alpha;
+    out.dir = pos;
     return out;
 }
 

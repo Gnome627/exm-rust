@@ -5,13 +5,14 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.17";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.18";
 
 mod camera;
 mod cinematic;
 mod drive;
 mod formats;
 mod game;
+mod graphics;
 mod grass;
 mod input;
 mod journal;
@@ -178,10 +179,12 @@ struct Args {
     console: bool,
     /// Строки консоли на такой секунде прогона (`--con сек 'строка'`): консоль открыта, строка набрана.
     con: Vec<(f32, String)>,
+    /// Опции графики прогона поверх настроек (`--gfx 'lighting=1,sun=1,brightness=0.6'`, `graphics.rs`).
+    gfx: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new() };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -257,6 +260,7 @@ fn parse_args() -> Result<Args> {
                 args.look = Some((yaw, pitch));
             }
             "--steer" => args.steer = value("--steer")?.parse().context("--steer ждёт число")?,
+            "--gfx" => args.gfx = Some(value("--gfx")?),
             "--fog" => {
                 let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
                 let end: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
@@ -397,13 +401,17 @@ fn main() -> Result<()> {
 }
 
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
-fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, settings: settings::Settings) -> Result<()> {
+fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings) -> Result<()> {
     let (width, height) = args.size;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
     let started = Instant::now();
     let mut renderer = Renderer::new(device, queue, format, width, height, game, &level, args.fog)?;
+    if let Some(g) = &args.gfx {
+        settings.graphics.apply_str(g);
+    }
+    renderer.graphics = settings.graphics;
     println!("ресурсы загружены за {:.2} с", started.elapsed().as_secs_f32());
     print_info(&level, Some(&renderer));
 
@@ -897,6 +905,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
                 renderer.film_on = menu.film() || drive.in_town.is_some();
+                renderer.graphics = menu.settings.graphics;
                 // `EXM_BENCH=сек`: ещё столько секунд кадров как в окне на 144 Гц — шаги мира по накопленному времени,
                 // синхронизация, анимации, интерфейс, подготовка отрисовки и ожидание видеокарты; итог — среднее,
                 // 95-й процентиль и худший кадр по частям. Им меряется работа кадра без синхронизации с монитором.
@@ -2299,6 +2308,9 @@ impl App {
                         // Плёнка: под меню игры и в городе (`OnEnterTown`: `BWFadeIn` + `Shift`, `OnLeaveTown` — гаснет).
                         let in_town = state.drive.as_ref().is_some_and(|d| d.in_town.is_some());
                         state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film()) || in_town;
+                        if let Some(m) = self.menu.as_ref() {
+                            state.renderer.graphics = m.settings.graphics;
+                        }
                         state.renderer.render(&view, &state.camera);
                         let draw = drawing.elapsed().as_secs_f64();
                         self.meter.2 += draw;

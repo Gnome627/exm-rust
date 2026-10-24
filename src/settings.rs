@@ -21,9 +21,8 @@ pub struct Settings {
     pub music: i32,
     pub effects: i32,
     pub speech: i32,
-    /// Гамма (`gammaGamma`, 0…1) и дальность обзора (доля 0…1).
-    pub gamma: f32,
-    pub far_distance: f32,
+    /// Опции графики движка с яркостью (`gammaGamma`) — `graphics.rs`.
+    pub graphics: crate::graphics::Graphics,
     /// `PP_DIFFICULTY_LEVEL`: номер уровня в `DifficultyLevels`.
     pub difficulty: usize,
     /// `PP_MOUSE_SENSITIVITY` (в пределах `mouseMinSensitivity…mouseMaxSensitivity`), `PP_MOUSE_XAXIS_FLIP`,
@@ -129,8 +128,7 @@ impl Settings {
             music: num("mus_Volume", 100.0) as i32,
             effects: num("snd_3dVolume", 100.0) as i32,
             speech: num("snd_2dVolume", 100.0) as i32,
-            gamma: num("gammaGamma", 0.5),
-            far_distance: num("lsViewDistanceDivider", 1.0).clamp(0.0, 1.0),
+            graphics: crate::graphics::Graphics { brightness: num("gammaGamma", 0.5).clamp(0.0, 1.0), ..Default::default() },
             difficulty: 1,
             mouse_sensitivity: 0.5,
             flip_x: false,
@@ -179,8 +177,6 @@ impl Settings {
             "mus_Volume" => self.music = f.map_or(self.music, |x| x as i32),
             "snd_3dVolume" => self.effects = f.map_or(self.effects, |x| x as i32),
             "snd_2dVolume" => self.speech = f.map_or(self.speech, |x| x as i32),
-            "gammaGamma" => self.gamma = f.unwrap_or(self.gamma),
-            "farDistance" => self.far_distance = f.unwrap_or(self.far_distance),
             "PP_DIFFICULTY_LEVEL" => self.difficulty = f.map_or(self.difficulty, |x| x.max(0.0) as usize),
             "PP_MOUSE_SENSITIVITY" => self.mouse_sensitivity = f.unwrap_or(self.mouse_sensitivity),
             "PP_MOUSE_XAXIS_FLIP" => self.flip_x = b,
@@ -188,6 +184,9 @@ impl Settings {
             "PP_NUM_RADIO_REPLIES_COEFF" => self.replies = f.unwrap_or(self.replies),
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             _ => {
+                if self.graphics.apply_param(id, v) {
+                    return;
+                }
                 if let Some(h) = id.strip_prefix("PP_") {
                     if h.starts_with("HELP_ID_") {
                         if b {
@@ -211,8 +210,6 @@ impl Settings {
         }
         self.difficulty = self.difficulty.min(game.difficulty.levels.len().saturating_sub(1));
         self.replies = self.replies.clamp(0.0, 1.0);
-        self.gamma = self.gamma.clamp(0.0, 1.0);
-        self.far_distance = self.far_distance.clamp(0.0, 1.0);
         self.width = self.width.max(320);
         self.height = self.height.max(240);
     }
@@ -223,8 +220,14 @@ impl Settings {
         let d = dir(root);
         std::fs::create_dir_all(&d)?;
         let config = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\tgammaGamma=\"{:.2}\"\n\tfarDistance=\"{:.2}\" />\n",
-            self.width, self.height, self.fullscreen, self.music, self.effects, self.speech, self.gamma, self.far_distance
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"{} />\n",
+            self.width,
+            self.height,
+            self.fullscreen,
+            self.music,
+            self.effects,
+            self.speech,
+            self.graphics.attrs()
         );
         std::fs::write(d.join("config.xml"), config)?;
         if let Some(p) = profile {
@@ -274,8 +277,11 @@ mod tests {
         s.apply_param("PP_DIFFICULTY_LEVEL", "3");
         s.apply_param("PP_MOUSE_YAXIS_FLIP", "1");
         s.apply_param("mus_Volume", "42");
+        s.apply_param("exm_lighting", "1");
+        s.apply_param("gammaGamma", "0.63");
         s.clamp(&game);
         assert_eq!((s.difficulty, s.flip_y, s.music), (3, true, 42));
+        assert_eq!(s.graphics.lighting, crate::graphics::Lighting::Enhanced);
         // Запись и чтение — во временной папке, не в корне игры.
         let tmp = std::env::temp_dir().join(format!("exm_settings_test_{}", std::process::id()));
         s.save(&tmp, Some("Тест")).expect("запись");
