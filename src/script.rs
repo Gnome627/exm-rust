@@ -771,6 +771,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 skin: 0,
             });
             sh.world.created.push(id);
+            // Заготовка заводит своих детей (`ObjPrefab::CreateChildren`): интерьер дома отца r1m3 `InFatherHause_01`.
+            sh.world.create_prefab_children(id);
             // Машина: `CreateObject` → `SetRandomSkin` (выбирает бой: ему известны модели частей).
             if sh.world.get(id).is_some_and(|e| matches!(e.kind, Kind::Vehicle(_))) {
                 sh.world.random_skins.push(id);
@@ -882,10 +884,24 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 "SetPosition" | "SetGamePositionOnGround" => {
                     let ground_call = key == "SetGamePositionOnGround";
                     f!(move |lua, (_, v): (Value, Value)| {
-                    if let Some(p) = read_vector(&v) {
+                    if let Some(mut p) = read_vector(&v) {
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
                         let old = sh.world.get(id).map(|e| e.pos);
+                        // Заготовка садится на землю (`ObjPrefab::SetPositionSelf` → `GetGroundPos`) и тащит детей на свой
+                        // сдвиг (`ObjPrefab::SetPosition`), а не на просимое место.
+                        let parts = sh.world.prefab_parts(id);
+                        if sh.world.get(id).is_some_and(|e| e.class == "ObjPrefab") {
+                            if let Some(t) = sh.terrain.as_ref() {
+                                p.y = t.height(p.x, p.z);
+                            }
+                        }
+                        let shift = p - old.unwrap_or(p);
+                        for c in parts {
+                            let to = sh.world.entities[c as usize].pos + shift;
+                            sh.world.entities[c as usize].pos = to;
+                            sh.world.commands.push(Command::SetPosition(c, to));
+                        }
                         if let Some(e) = sh.world.get_mut(id) {
                             e.pos = p;
                         }
@@ -967,6 +983,17 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                             e.rot = r;
                         }
                         sh.world.commands.push(Command::SetRotation(id, r));
+                        // Дети заготовки поворачиваются вокруг неё на её поворот (`ObjPrefab::SetRotation`).
+                        if let Some((pos, old_rot)) = old {
+                            let turn = r * old_rot.inverse();
+                            for c in sh.world.prefab_parts(id) {
+                                let e = &mut sh.world.entities[c as usize];
+                                let (to, rot) = (pos + turn * (e.pos - pos), turn * e.rot);
+                                (e.pos, e.rot) = (to, rot);
+                                sh.world.commands.push(Command::SetPosition(c, to));
+                                sh.world.commands.push(Command::SetRotation(c, rot));
+                            }
+                        }
                         // Станции тарелки поворачиваются вокруг неё (`Boss04::SetRotation`).
                         if let Some((pos, old_rot)) = old {
                             let turn = r * old_rot.inverse();
@@ -1074,6 +1101,11 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     // Предмет уходит и со склада, ящик — со всем содержимым.
                     if sh.world.get(id).is_some_and(|e| e.holder.is_some() || e.kind == Kind::Chest) {
                         sh.world.remove(id);
+                    }
+                    // Заготовка уходит с детьми (`ObjPrefab::Remove`).
+                    for c in sh.world.prefab_parts(id) {
+                        sh.world.entities[c as usize].alive = false;
+                        sh.world.commands.push(Command::Kill(c));
                     }
                     if let Some(e) = sh.world.get_mut(id) {
                         e.alive = false;

@@ -584,7 +584,7 @@ fn skins_to_load(dir: &std::path::Path) -> HashMap<String, Vec<usize>> {
     out
 }
 
-fn parse_rot(v: Option<Vec<f32>>) -> Quat {
+pub(crate) fn parse_rot(v: Option<Vec<f32>>) -> Quat {
     match v.as_deref() {
         Some([x, y, z, w]) => {
             let q = Quat::from_xyzw(*x, *y, *z, *w);

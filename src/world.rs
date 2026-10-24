@@ -265,6 +265,16 @@ impl GameTime {
     }
 }
 
+/// Ребёнок заготовки (`ObjInfo`): прототип, модель пустышки и её масштаб, место и поворот от заготовки.
+#[derive(Clone, Debug)]
+pub struct PrefabChild {
+    pub prototype: String,
+    pub model: Option<String>,
+    pub scale: f32,
+    pub rel_pos: Vec3,
+    pub rel_rot: Quat,
+}
+
 #[derive(Default)]
 pub struct World {
     /// Объекты, приехавшие с игроком с другой карты (`put_passed`): их не создают заново, и случайный скин
@@ -351,6 +361,9 @@ pub struct World {
     /// Пешеходы (`PhysicUnit`) по номеру и числа их прототипов (нижним регистром).
     pub walkers: std::collections::BTreeMap<i32, crate::walkers::Walker>,
     pub walker_props: HashMap<String, crate::walkers::Props>,
+    /// Дети заготовок `ObjPrefab` (`ObjInfos`) по имени прототипа в нижнем регистре: их заводит `CreateNewObject` скрипта
+    /// (`ObjPrefab::CreateChildren`); заготовки сцены разбирает загрузка карты.
+    pub prefab_children: HashMap<String, Vec<PrefabChild>>,
     pub new_trailers: std::collections::HashSet<i32>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
@@ -531,6 +544,27 @@ impl World {
             })
             .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
+        w.prefab_children = game
+            .prototype_names()
+            .filter(|n| game.prototype_attr(n, "Class") == Some("ObjPrefab"))
+            .filter_map(|n| {
+                let infos = game.prototype_chain(n).iter().find_map(|p| p.child("ObjInfos"))?;
+                let children = infos
+                    .children_named("ObjInfo")
+                    .filter_map(|i| {
+                        let v3 = |k: &str| i.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ZERO);
+                        Some(PrefabChild {
+                            prototype: i.attr("Prototype")?.to_string(),
+                            model: i.attr("ModelName").map(str::trim).filter(|m| !m.is_empty()).map(str::to_ascii_lowercase),
+                            scale: i.attr_f32("Scale").unwrap_or(1.0),
+                            rel_pos: v3("RelPos"),
+                            rel_rot: crate::level::parse_rot(i.attr_floats("RelRot")),
+                        })
+                    })
+                    .collect();
+                Some((n.to_ascii_lowercase(), children))
+            })
+            .collect();
         // Пешеходы (`PhysicUnitPrototypeInfo::LoadFromXML`): `TurnSpeed` — в градусах.
         let d = crate::walkers::Props::default();
         w.walker_props = game
@@ -1232,6 +1266,34 @@ impl World {
             self.entities.push(e);
         }
         id
+    }
+
+    /// Дети заготовки, только что созданной скриптом (`ObjPrefab::CreateChildren`): `<имя>_Child<N>` на своих местах от
+    /// заготовки; у пустышки с моделью — модель и масштаб из `ObjInfo` (масштаб — только при модели, как у оригинала).
+    pub fn create_prefab_children(&mut self, prefab: i32) {
+        let Some((name, proto, pos, rot, belong)) = self.get(prefab).map(|e| (e.name.clone(), e.prototype.to_ascii_lowercase(), e.pos, e.rot, e.belong)) else { return };
+        let Some(children) = self.prefab_children.get(&proto).cloned() else { return };
+        for (n, c) in children.iter().enumerate() {
+            let (class, kind) = self.class_of(&c.prototype);
+            let mut e = Entity::new(format!("{name}_Child{}", n + 1), c.prototype.clone(), class, kind, belong, Some(prefab));
+            (e.pos, e.rot) = (pos + rot * c.rel_pos, rot * c.rel_rot);
+            if let Some(m) = c.model.as_ref().filter(|_| e.class == "DummyObject") {
+                e.model = Some(m.clone());
+            }
+            if c.model.is_some() {
+                e.scale = c.scale;
+            }
+            let id = self.add(e);
+            self.created.push(id);
+        }
+    }
+
+    /// Живые дети заготовки `ObjPrefab` (её `m_physicObjs` и прочие), если `id` — заготовка.
+    pub fn prefab_parts(&self, id: i32) -> Vec<i32> {
+        match self.get(id).filter(|e| e.class == "ObjPrefab") {
+            Some(e) => e.children.iter().copied().filter(|&c| self.get(c).is_some_and(|x| x.alive)).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Следующий `add` возьмёт номер `id`, если место свободно.
