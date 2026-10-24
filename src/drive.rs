@@ -1364,15 +1364,38 @@ fn collect_obstacles(
     settlements: &[(i32, f32)],
     world: &world::World,
 ) -> Vec<pilot::Obstacle> {
-    let mut v = statics.to_vec();
+    collect_obstacles_near(physics, player, others, chests, chest_radius, targets, target_health, statics, settlements, world, None)
+}
+
+/// То же, но только препятствия, которые достают до шара обзора хоть одной из машин `near` (место и `LookRadius`):
+/// дальше их водитель ИИ не замечает (`steering_force`), а копировать и перебирать все деревья карты каждый шаг
+/// стоило 0,4 мс на `r1m3`.
+#[allow(clippy::too_many_arguments)]
+fn collect_obstacles_near(
+    physics: &physics::Physics,
+    player: &Unit,
+    others: &[Unit],
+    chests: &[Chest],
+    chest_radius: f32,
+    targets: &[(Vec3, f32)],
+    target_health: &[f32],
+    statics: &[pilot::Obstacle],
+    settlements: &[(i32, f32)],
+    world: &world::World,
+    near: Option<&[(Vec3, f32)]>,
+) -> Vec<pilot::Obstacle> {
+    let keep = |pos: Vec3, radius: f32| near.is_none_or(|n| n.iter().any(|&(at, look)| pos.distance_squared(at) < (radius + look).powi(2)));
+    let mut v: Vec<pilot::Obstacle> = statics.iter().filter(|o| keep(o.pos, o.radius)).cloned().collect();
     let units = std::iter::once(player).chain(others.iter()).enumerate();
     for (key, u) in units.filter(|(_, u)| !u.gone && u.radius > 0.01) {
         let pos = physics.car_transform(&u.car).w_axis.truncate();
-        v.push(pilot::Obstacle { pos, vel: physics.car_velocity(&u.car), radius: u.radius, cuboid: None, owner: Some(key) });
+        if keep(pos, u.radius) {
+            v.push(pilot::Obstacle { pos, vel: physics.car_velocity(&u.car), radius: u.radius, cuboid: None, owner: Some(key) });
+        }
     }
-    v.extend(physics.breakable_obstacles().map(|(pos, vel, radius)| pilot::Obstacle { pos, vel, radius, cuboid: None, owner: None }));
+    v.extend(physics.breakable_obstacles().filter(|&(pos, _, radius)| keep(pos, radius)).map(|(pos, vel, radius)| pilot::Obstacle { pos, vel, radius, cuboid: None, owner: None }));
     for (&(pos, radius), &health) in targets.iter().zip(target_health) {
-        if health > 0.0 && radius > 0.01 {
+        if health > 0.0 && radius > 0.01 && keep(pos, radius) {
             v.push(pilot::Obstacle { pos, vel: Vec3::ZERO, radius, cuboid: None, owner: None });
         }
     }
@@ -1380,11 +1403,13 @@ fn collect_obstacles(
         // Ушедший ящик (подобран, опустел) остаётся в списке до `sync`, а его тела уже нет.
         for c in chests.iter().filter(|c| !c.gone) {
             let pos = physics.body_transform(c.body).w_axis.truncate();
-            v.push(pilot::Obstacle { pos, vel: physics.body_velocity(c.body), radius: chest_radius, cuboid: None, owner: None });
+            if keep(pos, chest_radius) {
+                v.push(pilot::Obstacle { pos, vel: physics.body_velocity(c.body), radius: chest_radius, cuboid: None, owner: None });
+            }
         }
     }
     for &(id, radius) in settlements {
-        if let Some(e) = world.get(id) {
+        if let Some(e) = world.get(id).filter(|e| keep(e.pos, radius)) {
             v.push(pilot::Obstacle { pos: e.pos, vel: Vec3::ZERO, radius, cuboid: None, owner: None });
         }
     }
@@ -1394,6 +1419,9 @@ fn collect_obstacles(
 pub const PROF_PARTS: usize = 9;
 /// Части шага в замере `EXM_PROFILE`.
 pub const PROF_NAMES: [&str; PROF_PARTS] = ["волны", "физика", "удары", "вода, захват, орудия игрока", "турели", "снаряды", "остовы", "скрипты и ИИ", "остальное"];
+/// Части «скриптов и ИИ» шага для `EXM_PROFILE`.
+pub const AI_PARTS: usize = 5;
+pub const AI_NAMES: [&str; AI_PARTS] = ["скрипты и водители", "бой ИИ", "зоны", "странники", "прочее"];
 /// Части синхронизации с рендером (`Drive::sync`) для `EXM_PROFILE`.
 pub const SYNC_PARTS: usize = 8;
 pub const SYNC_NAMES: [&str; SYNC_PARTS] = ["погода и эффекты", "пересборка, группировки, кран", "ломаемые, куклы, скриптовые", "гибель, остовы", "машины", "снаряды и ящики", "следы и трассеры", "ворота, турели, обломки"];
@@ -1870,6 +1898,8 @@ pub struct Drive {
     pub prof: [f64; PROF_PARTS],
     /// То же для синхронизации с рендером: см. `SYNC_NAMES`.
     pub sync_prof: [f64; SYNC_PARTS],
+    /// Части «скриптов и ИИ» шага: см. `AI_NAMES`.
+    pub ai_prof: [f64; AI_PARTS],
     /// Зоны заражения карты, их числа, каталог частей для генератора банд; части машин, которые
     /// встанут в мир (номер реестра → гнездо и прототип); счётчик имён банд; где камера.
     zones: Vec<zones::Zone>,
@@ -2115,6 +2145,7 @@ impl Drive {
             static_obstacles,
             prof: [0.0; PROF_PARTS],
             sync_prof: [0.0; SYNC_PARTS],
+            ai_prof: [0.0; AI_PARTS],
             zones: Vec::new(),
             zone_props: zones::Props::load(&game.root.join("data/gamedata/globalproperties.xml")),
             catalog: None,
@@ -4723,7 +4754,19 @@ impl Drive {
         {
             let mut sh = script.shared.borrow_mut();
             let driving = self.entities.iter().skip(1).any(|id| id.and_then(|id| sh.world.get(id)).is_some_and(|e| e.destination.is_some()));
-            let obstacles = if driving { collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world) } else { Vec::new() };
+            // Только то, что достаёт до шара обзора хоть одной едущей машины.
+            let near: Vec<(Vec3, f32)> = self
+                .entities
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter_map(|(n, id)| {
+                    let unit = self.others.get(n - 1).filter(|u| !u.dead)?;
+                    sh.world.get((*id)?).filter(|e| e.destination.is_some())?;
+                    Some((self.physics.car_transform(&unit.car).w_axis.truncate(), unit.look_radius))
+                })
+                .collect();
+            let obstacles = if driving { collect_obstacles_near(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world, Some(&near)) } else { Vec::new() };
             for (n, id) in self.entities.iter().enumerate().skip(1) {
                 let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
                 let Some(e) = sh.world.get_mut(id) else { continue };
@@ -5954,15 +5997,27 @@ impl Drive {
                 u.recollection.record(clock, center);
             }
         }
+        let mut sub = std::time::Instant::now();
+        let mut part = |k: usize, prof: &mut [f64; AI_PARTS]| {
+            let now = std::time::Instant::now();
+            prof[k] += (now - sub).as_secs_f64();
+            sub = now;
+        };
         self.run_scripts(game, level, physics::STEP);
+        part(0, &mut self.ai_prof);
         self.met_targets();
         self.town_cinematic_events(level);
         self.cinematic_guns();
         self.spawn_convoys(game, level);
+        part(4, &mut self.ai_prof);
         self.fight(game, level);
+        part(1, &mut self.ai_prof);
         self.infect(game, level);
+        part(2, &mut self.ai_prof);
         self.wander(game, level);
+        part(3, &mut self.ai_prof);
         self.update_weather();
+        part(4, &mut self.ai_prof);
         lap(7, &mut self.prof);
         self.update_chests(level);
         self.chest_hint(game);

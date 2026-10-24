@@ -912,6 +912,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     let shadow_draws_before = renderer.shadow_draws;
                     let cascades_before = renderer.cascade_prof;
                     let anim_before = renderer.anim_prof;
+                    let ai_before = drive.ai_prof;
                     let mut phys_mark = drive.physics.prof;
                     let _ = perf::take();
                     for _ in 0..(bench / dt) as usize {
@@ -971,6 +972,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     println!("  отрисовка по частям (среднее):");
                     for (k, name) in render::RENDER_NAMES.iter().enumerate() {
                         println!("    {name}: {:.3}", (renderer.prof[k] - render_before[k]) / n as f64);
+                    }
+                    println!("  скрипты и ИИ по частям (среднее за кадр):");
+                    for (k, name) in drive::AI_NAMES.iter().enumerate() {
+                        println!("    {name}: {:.3}", (drive.ai_prof[k] - ai_before[k]) * 1000.0 / n as f64);
                     }
                     println!("  синхронизация по частям (среднее):");
                     for (k, name) in drive::SYNC_NAMES.iter().enumerate() {
