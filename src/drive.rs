@@ -1604,6 +1604,8 @@ struct Projectile {
     fly_time: f32,
     model: Option<String>,
     handle: Option<usize>,
+    /// Действие модели, уже отданное рендеру: `STAND2` в полёте (эффект следа), `DEATH1` — ракета без топлива.
+    action: Option<usize>,
 }
 
 /// Взрывная волна, которая сработает на следующем шаге (в оригинале — через кадр).
@@ -3789,6 +3791,7 @@ impl Drive {
                 fly_time,
                 model: spec.shell.model.clone(),
                 handle: None,
+                action: None,
             };
             match kind {
                 GunKind::Bullet => {
@@ -6180,8 +6183,10 @@ impl Drive {
                 self.radio_part_broken(i);
             }
         }
-        // Снаряды: модель носом по полёту.
+        // Снаряды: модель носом по полёту. Ушедший гасит эффекты (узел снят, `ImmediateRemove="0"`: частицы следа
+        // доживают своё).
         for (model, handle) in self.retired.drain(..) {
+            renderer.set_dynamic_effect_actions(game, handle, &[]);
             renderer.set_dynamic(handle, hidden);
             self.spare.entry(model).or_default().push(handle);
         }
@@ -6190,8 +6195,14 @@ impl Drive {
             if p.handle.is_none() {
                 p.handle = self.spare.get_mut(model).and_then(Vec::pop).or_else(|| renderer.add_dynamic(game, model));
             }
-            if let Some(handle) = p.handle {
-                renderer.set_dynamic(handle, Mat4::from_rotation_translation(Quat::from_rotation_arc(Vec3::Z, p.dir), p.pos));
+            let Some(handle) = p.handle else { continue };
+            renderer.set_dynamic(handle, Mat4::from_rotation_translation(Quat::from_rotation_arc(Vec3::Z, p.dir), p.pos));
+            // Ракета, мина и сгусток рождаются с `SetNodeAction(1)` — `STAND2`: на нём эффекты точек модели (огонь и
+            // след `ET_PS_ROCKET_BIG`, `ET_PS_GR`); у ракеты без топлива — `SetNodeAction(8)`, `DEATH1`, без эффектов.
+            let action = if matches!(p.flight, Flight::Falling { .. }) { crate::anim::DEATH1 } else { crate::anim::STAND2 };
+            if p.action != Some(action) {
+                renderer.set_dynamic_action(game, handle, action, true);
+                p.action = Some(action);
             }
         }
         for chest in &mut self.chests {
