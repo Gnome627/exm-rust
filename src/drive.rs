@@ -9495,10 +9495,17 @@ impl Drive {
     fn caravan_under_attack(&mut self, team: i32, attacker: i32) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let Some(t) = self.wander_teams.get_mut(&team) else { return };
+        let first_hit = t.attacker.is_none();
         t.attacker = Some(attacker);
         let members = Self::members(&shared.borrow(), team);
         let guards: Vec<i32> = members.iter().copied().filter(|v| t.guards.contains(v)).collect();
         if guards.is_empty() {
+            if first_hit {
+                let sh = shared.borrow();
+                let proto = sh.world.get(team).map_or(String::new(), |e| e.prototype.clone());
+                let away: Vec<String> = t.guards.iter().filter_map(|g| sh.world.get(*g).filter(|e| e.alive).map(|e| format!("{g} у {:.0} {:.0}", e.pos.x, e.pos.z))).collect();
+                println!("странники: караван {team} ({proto}) подбит, охраны при нём нет (охрана по прототипу: {}, живая вне каравана: {away:?}) — стреляет по {attacker} сам", t.guards.len());
+            }
             return;
         }
         let guard = match t.guard_team {
