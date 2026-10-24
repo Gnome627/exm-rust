@@ -5818,12 +5818,12 @@ impl Drive {
         self.notice_enemies();
         self.update_fight();
         self.radio_subscribe();
+        let mut clock = std::time::Instant::now();
         // Волны, поднятые на прошлом шаге.
         for wave in std::mem::take(&mut self.waves) {
             self.blast(game, level, wave);
         }
 
-        let mut clock = std::time::Instant::now();
         let mut lap = |slot: usize, prof: &mut [f64; PROF_PARTS]| {
             let now = std::time::Instant::now();
             prof[slot] += (now - clock).as_secs_f64();

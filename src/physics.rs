@@ -1055,7 +1055,12 @@ impl Physics {
     pub fn sphere_hits(&self, center: Vec3, radius: f32) -> Vec<Hit> {
         let mut hits = Vec::new();
         let at = Isometry3::translation(center.x, center.y, center.z);
-        self.query.intersections_with_shape(&self.bodies, &self.colliders, &at, &Ball::new(radius), QueryFilter::default(), |collider| {
+        // Рельеф, дороги и сетки построек волне не нужны, а точная проверка шара с ними дорогая (разрыв мины стоил
+        // 11 мс): они отсеиваются до неё, по коробкам.
+        let wanted = |collider: ColliderHandle, c: &Collider| {
+            self.breakable_colliders.contains_key(&collider) || self.solid_colliders.contains_key(&collider) || c.parent().is_some_and(|b| !self.bodies[b].is_fixed())
+        };
+        self.query.intersections_with_shape(&self.bodies, &self.colliders, &at, &Ball::new(radius), QueryFilter::default().predicate(&wanted), |collider| {
             if let Some(&index) = self.breakable_colliders.get(&collider) {
                 if !self.breakables[index].removed {
                     hits.push(Hit::Breakable(self.breakables[index].placement));

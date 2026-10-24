@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.11";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.12";
 
 mod camera;
 mod cinematic;
@@ -58,6 +58,11 @@ mod radio;
 mod video;
 mod ragdoll;
 mod loading;
+mod perf;
+
+/// Кадр (в прогоне — шаг с синхронизацией) дольше этого — фриз: о нём отдельная строка с разбивкой. В прогоне порог
+/// задаёт `EXM_LONG_MS` (и любая загрузка с диска тогда печатается).
+const LONG_FRAME_MS: f64 = 20.0;
 mod walkers;
 mod bosses;
 mod breakage;
@@ -386,7 +391,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false };
+    let mut app = App { inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -713,6 +718,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     hud.poll_ask(&mut drive, game);
                     // Первую секунду машина просто садится на подвеску.
                     let t0 = Instant::now();
+                    let prof_before = drive.prof;
                     // Окно снаряжения и город ставят игру на паузу; катсцена идёт и в городе
                     // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит. Окно
                     // сообщения триггера держит всё (`DoModal` с паузой).
@@ -781,6 +787,17 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     lap_time += (t1 - t0).as_secs_f64();
                     lap_steps += 1;
                     sync_time += t1.elapsed().as_secs_f64();
+                    // Долгий шаг (фриз в окне): из чего он и сколько в нём чтения с диска.
+                    let (disk_ms, disk) = perf::take();
+                    let whole = t0.elapsed().as_secs_f64() * 1000.0;
+                    let long = std::env::var("EXM_LONG_MS").ok().and_then(|v| v.parse().ok());
+                    if whole > long.unwrap_or(LONG_FRAME_MS) || (long.is_some() && disk_ms > 0.0) {
+                        // Части игры этого шага (`EXM_PROFILE`), самые долгие.
+                        let mut parts: Vec<(f64, &str)> = drive.prof.iter().zip(&prof_before).zip(drive::PROF_NAMES).map(|((a, b), n)| ((a - b) * 1000.0, n)).filter(|p| p.0 > 0.5).collect();
+                        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        let parts: Vec<String> = parts.iter().map(|(ms, n)| format!("{n} {ms:.1}")).collect();
+                        println!("t={now:.2} с: долгий шаг {whole:.1} мс (игра {:.1} [{}], синхронизация {:.1}; с диска {disk_ms:.1} мс: {disk})", (t1 - t0).as_secs_f64() * 1000.0, parts.join(", "), t1.elapsed().as_secs_f64() * 1000.0);
+                    }
                 }
                 let n = (steps + 1) as f64;
                 println!("шаг: физика и игра {:.2} мс, синхронизация с рендером {:.2} мс", step_time / n * 1000.0, sync_time / n * 1000.0);
@@ -1018,6 +1035,8 @@ struct App {
     /// Замер для заголовка окна: кадры, время игры (физика, скрипты) и подготовки отрисовки
     /// на процессоре с прошлого обновления заголовка.
     meter: (u32, f64, f64, Instant),
+    /// Худшая работа кадра (игра и отрисовка, без ожидания монитора) с прошлого обновления заголовка, мс.
+    worst_frame: f64,
     /// Звук и музыка (только в окне).
     audio: Option<audio::Audio>,
     /// Окно в фокусе (`PauseAllSounds`, когда нет).
@@ -2180,7 +2199,16 @@ impl App {
                         let in_town = state.drive.as_ref().is_some_and(|d| d.in_town.is_some());
                         state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film()) || in_town;
                         state.renderer.render(&view, &state.camera);
-                        self.meter.2 += drawing.elapsed().as_secs_f64();
+                        let draw = drawing.elapsed().as_secs_f64();
+                        self.meter.2 += draw;
+                        // Работа кадра без ожидания монитора; долгий кадр — строка в `exm_perf.log` с разбивкой.
+                        let game_ms = (updated - now).as_secs_f64() * 1000.0;
+                        let work = game_ms + draw * 1000.0;
+                        let (disk_ms, disk) = perf::take();
+                        self.worst_frame = self.worst_frame.max(work);
+                        if work > LONG_FRAME_MS {
+                            perf_log(&self.game.root, &format!("{:8.1} с   долгий кадр {work:.1} мс (игра {game_ms:.1}, отрисовка {:.1}; с диска {disk_ms:.1} мс: {disk})", self.started.elapsed().as_secs_f64(), draw * 1000.0));
+                        }
                         frame.present();
                     }
                     // Поверхность устарела (свёрнутое окно, смена режима) — пересоздать.
@@ -2201,13 +2229,15 @@ impl App {
                     let (frames, game, draw, _) = self.meter;
                     let n = frames.max(1) as f64;
                     let line = format!(
-                        "exm — {}: {:.0} к/с, кадр {:.1} мс (игра {:.1}, отрисовка {:.1} мс)",
+                        "exm — {}: {:.0} к/с, кадр {:.1} мс (игра {:.1}, отрисовка {:.1} мс; худший {:.1} мс)",
                         self.level.name,
                         n / since,
                         since / n * 1000.0,
                         game / n * 1000.0,
-                        draw / n * 1000.0
+                        draw / n * 1000.0,
+                        self.worst_frame
                     );
+                    self.worst_frame = 0.0;
                     state.window.set_title(&line);
                     // То же — в `exm_perf.log` в корне игры (в полноэкранном режиме заголовка не видно): время от запуска,
                     // фокус окна.

@@ -118,20 +118,24 @@ impl ParticlePass {
         if let Some((b, _)) = &self.buffer {
             queue.write_buffer(b, 0, bytes);
         }
-        for d in &frame.draws {
-            let Some(path) = d.texture.as_ref() else { continue };
-            if self.textures.contains_key(path) {
-                continue;
-            }
-            let bind = match dds::load(path) {
-                Ok(t) => Some(Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &t))),
-                Err(e) => {
-                    eprintln!("частицы: {}: {e:#}", path.display());
-                    None
-                }
-            };
-            self.textures.insert(path.clone(), bind);
+        for path in frame.draws.iter().filter_map(|d| d.texture.as_ref()) {
+            self.load(device, queue, path);
         }
+    }
+
+    /// Текстура частиц в кэш (при первой встрече или заранее, на заставке — `Renderer::preload`).
+    pub fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) {
+        if self.textures.contains_key(path) {
+            return;
+        }
+        let bind = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
+            Ok(t) => Some(Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &t))),
+            Err(e) => {
+                eprintln!("частицы: {}: {e:#}", path.display());
+                None
+            }
+        };
+        self.textures.insert(path.to_path_buf(), bind);
     }
 
     /// Нарисовать куски кадра (глобальные данные — группа 0, уже привязаны).

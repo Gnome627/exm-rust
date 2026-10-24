@@ -1115,12 +1115,31 @@ impl Particles {
         Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0, pixel: 0.002 }
     }
 
+    /// Все системы карты заранее (на заставке): разбор `.psys` посреди боя давал фриз на первом эффекте каждого вида.
+    /// Возвращает их текстуры и модели частиц — рендеру, чтобы и их загрузить заранее.
+    pub fn preload(&mut self, game: &Game) -> (Vec<std::path::PathBuf>, Vec<String>) {
+        let mut ids: Vec<String> = self.files.keys().cloned().collect();
+        ids.sort();
+        let (mut textures, mut models) = (Vec::new(), Vec::new());
+        for id in ids {
+            let Some(s) = self.system(game, &id) else { continue };
+            let sys = &self.systems[s];
+            if let Some(t) = sys.texture.as_ref().filter(|t| !textures.contains(*t)) {
+                textures.push(t.clone());
+            }
+            if !sys.model.is_empty() && !models.contains(&sys.model) {
+                models.push(sys.model.clone());
+            }
+        }
+        (textures, models)
+    }
+
     fn system(&mut self, game: &Game, id: &str) -> Option<usize> {
         let key = id.trim().to_ascii_uppercase();
         if let Some(&s) = self.by_id.get(&key) {
             return s;
         }
-        let loaded = self.files.get(&key).and_then(|f| System::load(game, f)).map(|s| {
+        let loaded = self.files.get(&key).and_then(|f| crate::perf::disk(crate::perf::Disk::Particles, || System::load(game, f))).map(|s| {
             self.systems.push(s);
             self.systems.len() - 1
         });

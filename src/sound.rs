@@ -44,8 +44,12 @@ struct Pcm {
     data: Vec<i16>,
 }
 
+/// Образец, который читает и декодирует фоновый поток: пусто — ещё грузится (голос молчит и ждёт), `None` — не
+/// прочитался. Декодирование на главном потоке давало фриз на первом выстреле или взрыве каждого вида (OGG — десятки мс).
+type Slot = std::sync::OnceLock<Option<Pcm>>;
+
 enum Source {
-    Sample(Arc<Pcm>),
+    Sample(Arc<Slot>),
     /// Поток: отсчёты подкладывает главный поток (музыка — `Sound::update`, ролик — проигрыватель). Декодировать в
     /// потоке вывода нельзя: он держит замок микшера и не успевает — в звуке щелчки и шум.
     Queue(Arc<Mutex<Feed>>),
@@ -174,7 +178,16 @@ impl Mixer {
             }
             for f in 0..frames {
                 let s = match &mut v.source {
-                    Source::Sample(p) => {
+                    Source::Sample(slot) => {
+                        let p = match slot.get() {
+                            // Ещё грузится: голос ждёт с начала.
+                            None => break,
+                            Some(None) => {
+                                done.push(v.id);
+                                break;
+                            }
+                            Some(Some(p)) => p,
+                        };
                         let n = p.data.len() / p.channels as usize;
                         if n == 0 {
                             done.push(v.id);
@@ -280,7 +293,9 @@ pub struct Sound {
     pub groups: Vec<Group>,
     group_ids: HashMap<String, usize>,
     pub items: HashMap<String, Item>,
-    cache: HashMap<PathBuf, Option<Arc<Pcm>>>,
+    cache: HashMap<PathBuf, Arc<Slot>>,
+    /// Очередь фонового потока чтения образцов (заводится при первом звуке).
+    loader: Option<std::sync::mpsc::Sender<(PathBuf, Arc<Slot>)>>,
     next_id: u64,
     /// Музыка (`PlayMusic`): играющий канал, следующая и её петля, затухание (`m_CurValue`, `m_MaxValue`).
     music: Option<u64>,
@@ -324,7 +339,7 @@ impl Sound {
                 items.insert(id.to_ascii_lowercase(), Item { files, group });
             }
         }
-        let mut s = Sound { mixer: None, _stream: None, groups, group_ids, items, cache: HashMap::new(), next_id: 1, music: None, next_music: None, fade: None, max_music: 255, fade_time: 2.0, music_src: None };
+        let mut s = Sound { mixer: None, _stream: None, groups, group_ids, items, cache: HashMap::new(), loader: None, next_id: 1, music: None, next_music: None, fade: None, max_music: 255, fade_time: 2.0, music_src: None };
         if enabled && game.config_str("snd_Enable").is_none_or(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1") {
             s.open_device();
         }
@@ -418,16 +433,28 @@ impl Sound {
         }
     }
 
-    fn pcm(&mut self, path: &Path) -> Option<Arc<Pcm>> {
+    /// Образец файла: из кэша или в очередь фонового чтения (голос зазвучит, когда он готов).
+    fn pcm(&mut self, path: &Path) -> Option<Arc<Slot>> {
         if let Some(p) = self.cache.get(path) {
-            return p.clone();
+            return (!matches!(p.get(), Some(None))).then(|| p.clone());
         }
-        let p = load_pcm(path).map(Arc::new);
-        if p.is_none() {
-            eprintln!("звук: не прочитать {}", path.display());
-        }
-        self.cache.insert(path.to_path_buf(), p.clone());
-        p
+        let slot = Arc::new(Slot::new());
+        let loader = self.loader.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, Arc<Slot>)>();
+            let _ = std::thread::Builder::new().name("звук: чтение".into()).spawn(move || {
+                for (path, slot) in rx {
+                    let p = crate::perf::disk(crate::perf::Disk::Sound, || load_pcm(&path));
+                    if p.is_none() {
+                        eprintln!("звук: не прочитать {}", path.display());
+                    }
+                    let _ = slot.set(p);
+                }
+            });
+            tx
+        });
+        let _ = loader.send((path.to_path_buf(), slot.clone()));
+        self.cache.insert(path.to_path_buf(), slot.clone());
+        Some(slot)
     }
 
     /// Сыграть файл (`PlaySound2D` / `PlaySound3D`): канал или `None`.

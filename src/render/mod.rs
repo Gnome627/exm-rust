@@ -1247,7 +1247,7 @@ impl Renderer {
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout);
-        Ok(Self {
+        let mut renderer = Self {
             depth: attachment(&device, DEPTH_FORMAT, width, height),
             color: attachment(&device, format, width, height),
             format,
@@ -1340,7 +1340,24 @@ impl Renderer {
             placement_dynamic: HashMap::new(),
             device,
             queue,
-        })
+        };
+        renderer.preload(game);
+        Ok(renderer)
+    }
+
+    /// Загрузки на заставке, а не посреди игры: системы частиц всех эффектов карты, их текстуры и модели частиц. Иначе
+    /// первый эффект каждого вида (разрыв мины, попадание) читал файлы с диска в кадре — фриз.
+    fn preload(&mut self, game: &Game) {
+        let t = std::time::Instant::now();
+        let (textures, models) = self.particles.preload(game);
+        for path in &textures {
+            self.particle_pass.load(&self.device, &self.queue, path);
+        }
+        for model in &models {
+            self.cached(game, &(model.to_ascii_lowercase(), 0, 0));
+        }
+        let _ = crate::perf::take();
+        println!("заранее: частицы — {} текстур, {} моделей, {:.0} мс", textures.len(), models.len(), t.elapsed().as_secs_f64() * 1000.0);
     }
 
     /// Свет и туман погоды на время суток (`WeatherManager`): цвета, солнце, тени, туман, облака,
@@ -1626,7 +1643,8 @@ impl Renderer {
     fn cached(&mut self, game: &Game, key: &ModelKey) -> Option<()> {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
-            let model = gam::Model::load(&game.model_file(model_id)?).ok()?;
+            let file = game.model_file(model_id)?;
+            let model = crate::perf::disk(crate::perf::Disk::Model, || gam::Model::load(&file)).ok()?;
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 device: &self.device,
@@ -2648,7 +2666,7 @@ impl TextureCache {
         if let Some(found) = self.cubes.get(&key) {
             return found.clone();
         }
-        let view = match dds::load(path) {
+        let view = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
             Ok(tex) if tex.faces == 6 => upload_texture(device, queue, &tex),
             Ok(_) => self.cube.clone(),
             Err(_) => {
@@ -2665,7 +2683,7 @@ impl TextureCache {
         if let Some(found) = self.map.get(&key) {
             return found.clone();
         }
-        let entry = match dds::load(path) {
+        let entry = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
             Ok(tex) => {
                 let has_alpha = match tex.format {
                     dds::Format::Bc1 => false,
