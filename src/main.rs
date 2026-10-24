@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.16";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.17";
 
 mod camera;
 mod cinematic;
@@ -914,6 +914,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                     let anim_before = renderer.anim_prof;
                     let ai_before = drive.ai_prof;
                     let mut phys_mark = drive.physics.prof;
+                    let mut render_mark = renderer.prof;
                     let _ = perf::take();
                     for _ in 0..(bench / dt) as usize {
                         let mut f = [0.0f64; 6];
@@ -953,10 +954,13 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, sett
                         if work > 8.0 {
                             let parts: Vec<String> = drive.prof.iter().zip(&prof_mark).zip(drive::PROF_NAMES).map(|((a, b), n)| ((a - b) * 1000.0, n)).filter(|p| p.0 > 0.5).map(|(ms, n)| format!("{n} {ms:.1}")).collect();
                             let phys: Vec<String> = drive.physics.prof.iter().zip(&phys_mark).map(|(a, b)| format!("{:.1}", (a - b) * 1000.0)).collect();
+                            let rparts: Vec<String> = renderer.prof.iter().zip(&render_mark).zip(render::RENDER_NAMES).map(|((a, b), n)| (a - b, n)).filter(|p| p.0 > 0.5).map(|(ms, n)| format!("{n} {ms:.1}")).collect();
+                            println!("стенд: кадр {} — отрисовка по частям: {}", frames.len(), rparts.join(", "));
                             println!("стенд: кадр {} — {work:.1} мс (шаги {:.1} [{}; физика: колёса/rapier/удары {}], синхронизация {:.1}, отрисовка {:.1}; с диска {disk_ms:.1}: {disk}) {}", frames.len(), f[0], parts.join(", "), phys.join("/"), f[1], f[4], drive.physics.counters());
                         }
                         prof_mark = drive.prof;
                         phys_mark = drive.physics.prof;
+                        render_mark = renderer.prof;
                         frames.push(f);
                     }
                     let names = ["шаги мира", "синхронизация", "анимации", "камера и интерфейс", "отрисовка (процессор)", "видеокарта"];

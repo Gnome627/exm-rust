@@ -1385,6 +1385,8 @@ impl Renderer {
     /// первый эффект каждого вида (разрыв мины, попадание) читал файлы с диска в кадре — фриз.
     fn preload(&mut self, game: &Game) {
         let t = std::time::Instant::now();
+        // Модели и текстуры машин — в файловый кэш фоном (первая встреча машины не ждёт диск).
+        crate::perf::warm(&game.root);
         let (textures, models) = self.particles.preload(game);
         for path in &textures {
             self.particle_pass.load(&self.device, &self.queue, path);

@@ -28,6 +28,32 @@ pub fn disk<T>(kind: Disk, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Прогреть файловый кэш Windows: фоновый поток один раз за запуск читает (и выбрасывает) файлы моделей и текстур машин,
+/// орудий и снарядов. Первая встреча машины (появление врагов, остов после гибели) читала их с диска в кадре — на
+/// холодном диске до десятков мс; после прогрева то же чтение идёт из памяти. Память — файлового кэша системы, не игры.
+pub fn warm(root: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let root = root.to_path_buf();
+    ONCE.call_once(move || {
+        let _ = std::thread::Builder::new().name("прогрев файлов".into()).spawn(move || {
+            let mut stack: Vec<std::path::PathBuf> = ["vehicles", "guns", "ammo", "textures"].iter().map(|d| root.join("data/models").join(d)).collect();
+            let mut buf = vec![0u8; 1 << 20];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for e in entries.flatten() {
+                    let path = e.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(mut f) = std::fs::File::open(&path) {
+                        use std::io::Read;
+                        while matches!(f.read(&mut buf), Ok(n) if n > 0) {}
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// Загрузки с прошлого вызова: всего миллисекунд и строка «модели 2 (14.1 мс), частицы 3 (6.0 мс)»; счётчики обнуляются.
 pub fn take() -> (f64, String) {
     let mut total = 0.0;
