@@ -16,7 +16,7 @@
 | № | ! | Задача | Статус | Владелец | Итог / что нужно |
 |---|---|---|---|---|---|
 | 23 | — | [#1](https://github.com/Gnome627/exm-rust/issues/1) Сейв не хранит скорость машин: после загрузки все, и игрок, стоят | проверить в игре | Claude 26.10 | Сейв не писал ход машин. Теперь как `PhysicObj`/`Vehicle::SaveRuntimeValues`: `LinearVelocity`, `AngularVelocity`, `CurrentGear`, `EngineRPM`, колёса `Wheels/WheelInfo/Wheel` со скоростями; загрузка ставит их корпусу и колёсам (`set_saved_motion`). Прогон r1m2 `--car 2275 6933 0`, сейв на 110 км/ч: после `--load` 111,7 → 94 → 78 км/ч накатом (было 0). Сейв оригинала `00000000` — 2,5 км/ч, как записано. Тест `saved_motion_reads_original_runtime`. alpha 0.0.0.35; ответ в issue дан |
-| 24 | — | [#3](https://github.com/Gnome627/exm-rust/issues/3) Сайд-квесты не переключаются сами: выполнил один — следующий не становится активным | в работе | Claude 26.10 | ветка `agent/claude/24-active-quest` |
+| 24 | — | [#3](https://github.com/Gnome627/exm-rust/issues/3) Сайд-квесты не переключаются сами: выполнил один — следующий не становится активным | ждёт данных | Claude 26.10 | Сверено с retruxx построчно (`UpdateOnQuestStateChanged`, `UpdateOnDynamicQuestStateChanged`, `MakeNavPointOnFirstFitStaticQuest`/`DynamicQuest`, `CanNavPointBeAdded`, `AuxLevelInfo::GetCoordinate`) — расхождений нет. Метка переходит только на квест с целью на этой карте, как у оригинала. В issue спрошены вид квестов, карта, сейв |
 | — | — | [#4](https://github.com/Gnome627/exm-rust/issues/4) Лишние мешки засад, наложены на расставленные в редакторе | см. №8 | | |
 
 ## Список пользователя от 25.10.2026 (alpha 0.0.0.27 → 0.0.0.28)
