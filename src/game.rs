@@ -472,6 +472,14 @@ pub struct DeathProps {
     pub info_update_timeout: f32,
     /// Цена единицы здоровья машины в мастерской (`HealthUnitPrice`).
     pub health_unit_price: f32,
+    /// Обводка цели (`MainGameInterfaceWnd::UpdateContours`): цвета ARGB объекта сведений — своего и врага
+    /// (`ColorFriend`, `ColorEnemy`), захваченного ракетами (`ColorTargetCaptured`), и ширины (`TargetInfoContourWidth`,
+    /// `TargetCapturedContourWidth`) — доля экрана в `contour.fx`.
+    pub color_friend: u32,
+    pub color_enemy: u32,
+    pub color_captured: u32,
+    pub info_contour_width: f32,
+    pub captured_contour_width: f32,
 }
 
 impl DeathProps {
@@ -491,6 +499,11 @@ impl DeathProps {
             info_area_radius: 70.0,
             info_update_timeout: 0.2,
             health_unit_price: 1.0,
+            color_friend: 0xff87e400,
+            color_enemy: 0xffff3300,
+            color_captured: 0xffff8700,
+            info_contour_width: 0.007,
+            captured_contour_width: 0.007,
         };
         // Нужное свойство лежит в одном из разделов файла — ищем по имени атрибута.
         fn attr<'a>(el: &'a xml::Element, name: &str) -> Option<&'a str> {
@@ -520,6 +533,12 @@ impl DeathProps {
             d.info_area_radius = number("InfoAreaRadius").map_or(d.info_area_radius, f32::trunc);
             d.info_update_timeout = number("InfoObjUpdateTimeout").unwrap_or(d.info_update_timeout);
             d.health_unit_price = number("HealthUnitPrice").unwrap_or(d.health_unit_price);
+            let color = |name: &str| attr(&doc, name).and_then(|v| u32::from_str_radix(v.trim(), 16).ok());
+            d.color_friend = color("ColorFriend").unwrap_or(d.color_friend);
+            d.color_enemy = color("ColorEnemy").unwrap_or(d.color_enemy);
+            d.color_captured = color("ColorTargetCaptured").unwrap_or(d.color_captured);
+            d.info_contour_width = number("TargetInfoContourWidth").unwrap_or(d.info_contour_width);
+            d.captured_contour_width = number("TargetCapturedContourWidth").unwrap_or(d.captured_contour_width);
         }
         d
     }

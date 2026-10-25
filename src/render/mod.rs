@@ -2,6 +2,7 @@
 //!
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
+mod contour;
 pub mod film;
 pub mod gputime;
 mod grade;
@@ -101,6 +102,13 @@ struct SkyVertex {
 }
 
 /// Как красить модель: солнцем (обычная статика) или цветом земли под ней (трава).
+/// Узел обводки: подвижная модель или объект уровня по номеру расстановки (турель).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ContourNode {
+    Dynamic(usize),
+    Placement(usize),
+}
+
 #[derive(Clone, Copy)]
 enum Shading {
     Lit,
@@ -440,6 +448,9 @@ pub struct Renderer {
     /// Опции графики (`graphics.rs`): окно ставит их каждый кадр из настроек. Яркость — проход `grade`.
     pub graphics: crate::graphics::Graphics,
     grade: grade::GradePass,
+    /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
+    contour: contour::ContourPass,
+    contours: Vec<(usize, Vec<ContourNode>)>,
     /// Что было видно в последнем кадре (`SgNode::m_frameVisible`): боковые грани пирамиды камеры, камера, взгляд и
     /// глубина тумана. До первого кадра — ничего.
     last_view: Option<([glam::Vec4; 4], Vec3, Vec3, f32)>,
@@ -1284,6 +1295,7 @@ impl Renderer {
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout);
+        let contour = contour::ContourPass::new(&device, format, &globals_layout, &model_buffers, (width, height));
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
@@ -1380,6 +1392,8 @@ impl Renderer {
             film_on: false,
             graphics: Default::default(),
             grade: grade::GradePass::new(&device, format, width, height),
+            contour,
+            contours: Vec::new(),
             last_view: None,
             last_camera: None,
             seen: Vec::new(),
@@ -2482,6 +2496,48 @@ impl Renderer {
             self.color = attachment(&self.device, self.format, width, height);
             self.film.resize(&self.device, width, height);
             self.grade.resize(&self.device, width, height);
+            self.contour.resize(&self.device, width, height);
+        }
+    }
+
+    /// Обводки кадра (`SceneGraph::InsertInContourList`): узлы объекта, цвет ARGB и ширина — не больше
+    /// `contour::SLOTS`.
+    pub fn set_contours(&mut self, list: Vec<(Vec<ContourNode>, u32, f32)>) {
+        self.contours.clear();
+        for (slot, (nodes, color, width)) in list.into_iter().take(contour::SLOTS).enumerate() {
+            self.contour.set(&self.queue, slot, color, width);
+            self.contours.push((slot, nodes));
+        }
+    }
+
+    /// Модель и экземпляры узла обводки; невидимого (убранного) — нет.
+    fn contour_draw(&self, node: ContourNode) -> Option<(&ModelGpu, std::ops::Range<u32>)> {
+        let dynamic = |h: usize| self.dynamic.get(h).filter(|m| m.instance_count > 0).map(|m| (m, 0..m.instance_count));
+        match node {
+            ContourNode::Dynamic(h) => dynamic(h),
+            ContourNode::Placement(p) => match self.placement_dynamic.get(&p) {
+                Some(&h) => dynamic(h),
+                None => self.placement_slots.get(p).copied().flatten().and_then(|(mi, inst)| self.models.get(mi).map(|m| (m, inst..inst + 1))),
+            },
+        }
+    }
+
+    fn draw_contours(&self, pass: &mut wgpu::RenderPass, slot: Option<usize>) {
+        for (s, nodes) in &self.contours {
+            if let Some(slot) = slot {
+                if *s != slot {
+                    continue;
+                }
+                pass.set_bind_group(1, &self.contour.binds[slot], &[]);
+            }
+            for (model, range) in nodes.iter().filter_map(|&n| self.contour_draw(n)) {
+                pass.set_vertex_buffer(1, model.instances.slice(..));
+                for mesh in &model.meshes {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, range.clone());
+                }
+            }
         }
     }
 
@@ -2659,6 +2715,23 @@ impl Renderer {
             }
         }
         lap(2, &mut self.prof);
+        // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
+        if !self.contours.is_empty() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("contour mask"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.contour.mask,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.contour.mask_pipeline);
+            pass.set_bind_group(0, &self.globals_bind, &[]);
+            self.draw_contours(&mut pass, None);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -2807,6 +2880,14 @@ impl Renderer {
             self.particle_pass.draw(&mut pass);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "трассеры и частицы");
+            }
+            // Обводка — последней, поверх прозрачного и частиц (`RenderContouredNodes` после оверлеев).
+            if !self.contours.is_empty() {
+                pass.set_pipeline(&self.contour.outline_pipeline);
+                pass.set_bind_group(0, &self.globals_bind, &[]);
+                for slot in 0..contour::SLOTS {
+                    self.draw_contours(&mut pass, Some(slot));
+                }
             }
         }
         if let Some(t) = self.gpu_timer.as_mut() {

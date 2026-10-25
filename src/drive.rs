@@ -6522,7 +6522,39 @@ impl Drive {
         for (placement, transform) in self.physics.moving_breakables() {
             renderer.set_placement(placement, transform);
         }
+        renderer.set_contours(self.contours(game, level));
         lap(7, &mut self.sync_prof);
+    }
+
+    /// Обводки кадра (`MainGameInterfaceWnd::UpdateContours`): захваченная ракетами цель — `ColorTargetCaptured`, объект
+    /// сведений (если это не она) — цветом отношения его группировки к игроку (`GetColorForInfoContour`: враг — `ColorEnemy`,
+    /// от нейтрала до своего — `ColorFriend`). Только живые и не убранные машины и турели (`ComplexPhysicObj`, флаги 8 и 2),
+    /// все их части и колёса (`Vehicle::_PutContour`); в катсцене интерфейса игры нет — и обводок.
+    fn contours(&self, game: &Game, level: &Level) -> Vec<(Vec<render::ContourNode>, u32, f32)> {
+        if self.cinematic_mode() || self.player.dead {
+            return Vec::new();
+        }
+        let nodes = |who: Who| -> Vec<render::ContourNode> {
+            match who {
+                // Дот целиком: все части составной цели (`StaticAutoGun` — `ComplexPhysicObj`, его части и орудие).
+                Who::Turret(t) => level.placements.iter().enumerate().filter(|(_, p)| p.owner == Some(t)).map(|(i, _)| render::ContourNode::Placement(i)).collect(),
+                _ => self.unit(who).map_or(Vec::new(), |u| u.parts.iter().chain(&u.wheels).filter(|p| p.attached()).filter_map(|p| p.handle).map(render::ContourNode::Dynamic).collect()),
+            }
+        };
+        let valid = |w: Who| w != Who::Player && self.alive(w);
+        let d = &game.death;
+        let mut out = Vec::new();
+        let locked = self.locked.filter(|&w| valid(w));
+        if let Some(w) = locked {
+            out.push((nodes(w), d.color_captured, d.captured_contour_width));
+        }
+        if let Some(w) = self.info.filter(|&w| valid(w) && Some(w) != locked) {
+            let tolerance = self.tolerance(self.player.belong, self.belong(w, level));
+            let color = if tolerance > game::ENEMY && tolerance <= game::OWN { d.color_friend } else { d.color_enemy };
+            out.push((nodes(w), color, d.info_contour_width));
+        }
+        out.retain(|c| !c.0.is_empty());
+        out
     }
 
     /// Машина игрока для интерфейса.
