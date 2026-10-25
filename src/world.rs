@@ -473,6 +473,13 @@ pub struct Passed {
     pub repos: Vec<(i32, Repository)>,
     pub props: Vec<(i32, crate::affix::Props)>,
     pub fuel: Vec<(i32, (f32, f32))>,
+    /// Гаджеты машин по гнёздам (`Vehicle::m_gadgets`): объекты едут детьми машины, а их места — здесь; без этого на
+    /// новой карте гаджеты оказывались ни в одном гнезде и пропадали.
+    pub gadgets: Vec<(i32, std::collections::BTreeMap<i32, i32>)>,
+    /// Скорость и момент от скриптов (`Cabin::SetMaxSpeed`…: у оригинала — свойства самой кабины) и исходные узлы объектов
+    /// (по ним сейв решает, какие поля писать).
+    pub speeds: Vec<(i32, Speeds)>,
+    pub src: Vec<(i32, xml::Element)>,
     pub schwarz: Vec<(i32, u32)>,
     pub controllers: Vec<(i32, crate::companions::Controller)>,
     pub god: Vec<i32>,
@@ -1157,6 +1164,15 @@ impl World {
             if let Some(v) = self.fuel.remove(&id) {
                 p.fuel.push((id, v));
             }
+            if let Some(v) = self.gadgets.remove(&id) {
+                p.gadgets.push((id, v));
+            }
+            if let Some(v) = self.speeds.remove(&id) {
+                p.speeds.push((id, v));
+            }
+            if let Some(v) = self.src.remove(&id) {
+                p.src.push((id, v));
+            }
             if let Some(v) = self.schwarz.remove(&id) {
                 p.schwarz.push((id, v));
             }
@@ -1199,6 +1215,9 @@ impl World {
         self.repos.extend(p.repos);
         self.props.extend(p.props);
         self.fuel.extend(p.fuel);
+        self.gadgets.extend(p.gadgets);
+        self.speeds.extend(p.speeds);
+        self.src.extend(p.src);
         self.schwarz.extend(p.schwarz);
         self.controllers.extend(p.controllers);
         self.god.extend(p.god);
