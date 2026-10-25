@@ -49,7 +49,7 @@ struct TracerFx {
     /// Тело машины стрелка (узел едет с ним) и место узла в его осях; у турели — место узла в мире.
     body: Option<physics::RigidBodyHandle>,
     local: Mat4,
-    /// Начало пули, конец её луча на дальности и точка попадания — в мире.
+    /// Начало пули (у машины — в осях её корпуса, как `local`), конец её луча на дальности и точка попадания — в мире.
     from: Vec3,
     end: Vec3,
     at: Vec3,
@@ -3841,6 +3841,9 @@ impl Drive {
         let node = Mat4::from_translation(from + way * 20.0);
         let body = self.unit(who).map(|u| u.car.body());
         let local = if body.is_some() { owner.inverse() * node } else { node };
+        // Дуло — в осях машины, как и узел: частицы рождаются в `sync`, когда машина уже сдвинулась с шага выстрела, и
+        // начало трассера в мировых координатах шага отставало от ствола на ходу.
+        let from = if body.is_some() { owner.inverse().transform_point3(from) } else { from };
         self.tracer_fx.push(TracerFx { effect: effect.to_string(), body, local, from, end, at, key: None, life: TRACER_FX_LIFE });
     }
 
@@ -6520,10 +6523,13 @@ impl Drive {
         // точку попадания (`SpecifyTracer`), пуля уходит — узел отпущен доиграть (`~Bullet`: `CanBeFree`); пока частицы
         // живы, узел едет со стволом.
         self.tracer_fx.retain_mut(|t| {
-            let m = match t.body {
-                Some(b) if physics.has_body(b) => physics.body_transform(b) * t.local,
+            let (m, from) = match t.body {
+                Some(b) if physics.has_body(b) => {
+                    let body = physics.body_transform(b);
+                    (body * t.local, body.transform_point3(t.from))
+                }
                 Some(_) => return false,
-                None => t.local,
+                None => (t.local, t.from),
             };
             match t.key {
                 Some(key) => {
@@ -6534,8 +6540,8 @@ impl Drive {
                 }
                 None => {
                     let key = renderer.start_node(game, &t.effect, m);
-                    renderer.particles.add_particles(key, &[t.from, t.end]);
-                    renderer.particles.move_particles(key, &[t.from, t.at]);
+                    renderer.particles.add_particles(key, &[from, t.end]);
+                    renderer.particles.move_particles(key, &[from, t.at]);
                     renderer.free_node(key);
                     t.key = Some(key);
                 }
