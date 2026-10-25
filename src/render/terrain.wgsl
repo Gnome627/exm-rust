@@ -28,8 +28,8 @@ fn layer(cell: vec2<i32>) -> i32 {
     return i32(textureLoad(tile_index, c, 0).r);
 }
 
-// Цвет земли без тени в точке мира.
-fn ground_color(world: vec3<f32>) -> vec3<f32> {
+// Рисунок тайлов в точке (серый: цвет даёт лайтмап).
+fn tile_color(world: vec3<f32>) -> vec3<f32> {
     let p = world.xz / TILE - 0.5;
     let base = vec2<i32>(floor(p));
     let f = fract(p);
@@ -38,13 +38,35 @@ fn ground_color(world: vec3<f32>) -> vec3<f32> {
     let t10 = textureSample(tiles, tile_sampler, uv, layer(base + vec2<i32>(1, 0))).rgb;
     let t01 = textureSample(tiles, tile_sampler, uv, layer(base + vec2<i32>(0, 1))).rgb;
     let t11 = textureSample(tiles, tile_sampler, uv, layer(base + vec2<i32>(1, 1))).rgb;
-    let tile = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
-    return tile * ground_light(world);
+    return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+}
+
+// Нормаль рельефа в точке — по сетке высот (разность через 2 м).
+fn terrain_normal(xz: vec2<f32>) -> vec3<f32> {
+    let e = 2.0;
+    let hx = ground_height(xz + vec2<f32>(e, 0.0)) - ground_height(xz - vec2<f32>(e, 0.0));
+    let hz = ground_height(xz + vec2<f32>(0.0, e)) - ground_height(xz - vec2<f32>(0.0, e));
+    return normalize(vec3<f32>(-hx, 2.0 * e, -hz));
+}
+
+// Земля под светом источников (`lslight.fx` оригинала — по ячейкам ландшафта): `world` — точка земли, `lit` — точка, по
+// которой туман (у подложки дороги — само полотно). Цвет поверхности для «улучшенных» — рисунок тайла с оттенком
+// лайтмапа без его яркости: ночной лайтмап тёмный, а свет фонаря показывает землю как есть.
+fn ground_with_lights(color: vec3<f32>, tile: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> vec3<f32> {
+    if (g.lights.x < 0.5) {
+        return apply_fog(color, lit);
+    }
+    let lm = ground_light(world);
+    let hue = clamp(lm / max(dot(lm, vec3<f32>(0.299, 0.587, 0.114)), 0.05), vec3<f32>(0.0), vec3<f32>(2.0));
+    let albedo = tile * (vec3<f32>(0.6) + hue * 0.4);
+    return fog_and_lights(color, albedo, light_sum(world, terrain_normal(world.xz)), lit);
 }
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(apply_fog(ground_color(in.world) * shade(sun_visibility(in.world)), in.world), 1.0);
+    let tile = tile_color(in.world);
+    let color = tile * ground_light(in.world) * shade(sun_visibility(in.world));
+    return vec4<f32>(ground_with_lights(color, tile, in.world, in.world), 1.0);
 }
 
 // Высота нарисованного рельефа в точке — по тем же треугольникам, что и сетка ландшафта (`terrain_mesh`:
@@ -134,5 +156,7 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
             under = in.world + ray * min(in.lift / max(-ray.y, 0.02), 12.0);
         }
     }
-    return vec4<f32>(apply_fog(ground_color(under) * shade(sun_visibility(in.world)), in.world), 1.0);
+    let tile = tile_color(under);
+    let color = tile * ground_light(under) * shade(sun_visibility(in.world));
+    return vec4<f32>(ground_with_lights(color, tile, under, in.world), 1.0);
 }

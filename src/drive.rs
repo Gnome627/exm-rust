@@ -1865,6 +1865,9 @@ pub struct Drive {
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
+    /// Фонари `LightObj` по объекту реестра (`Renderer::add_lamp`) и снятые до кадра.
+    placed_lamps: HashMap<i32, u64>,
+    lamps_out: Vec<u64>,
     node_moves: Vec<(u64, Mat4)>,
     splash_free: Vec<u64>,
     /// Следы колёс (`WheelTraceMgr`) и номер шага для них (`m_lastFramestamp`: пропущенный шаг обрывает след).
@@ -2293,6 +2296,8 @@ impl Drive {
             tracer_fx: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
+            placed_lamps: HashMap::new(),
+            lamps_out: Vec::new(),
             node_moves: Vec::new(),
             splash_free: Vec::new(),
             traces: Default::default(),
@@ -3203,6 +3208,9 @@ impl Drive {
         // Брызги колёс: отпущенные доигрывают, новые рождаются, живые едут за точкой касания.
         for key in std::mem::take(&mut self.splash_free) {
             renderer.free_node(key);
+        }
+        for key in std::mem::take(&mut self.lamps_out) {
+            renderer.remove_lamp(key);
         }
         for (key, m) in std::mem::take(&mut self.node_moves) {
             renderer.move_node(key, m);
@@ -4347,6 +4355,10 @@ impl Drive {
         // Узлы `SgNodeObj` сейва (`ModelFile`: пожар Глухоя) — тоже: без этого огонь пропадал после загрузки.
         let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "DummyObject" | "SgNodeObj") && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
+        // Фонари сцены (`LightObj`, дети столбов: `LightObject2` → свет `LS_LIGHT_TEST2`) — тем же путём; горят по погоде
+        // (`Renderer::set_lamps`).
+        let lamps: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "LightObj").map(|e| e.id).collect();
+        w.created.extend(lamps);
         // Пешеходы сцены (`PhysicUnit` с путями `PathsNames`) — тем же путём, что у `CreateHuman`: модель ходит, пули их
         // находят, гибель делает куклу.
         let walkers: Vec<i32> = w.walkers.keys().copied().filter(|&id| w.get(id).is_some_and(|e| e.alive)).collect();
@@ -5166,6 +5178,9 @@ impl Drive {
                     if let Some(key) = self.placed_nodes.remove(&id) {
                         self.splash_free.push(key);
                     }
+                    if let Some(key) = self.placed_lamps.remove(&id) {
+                        self.lamps_out.push(key);
+                    }
                 }
                 Command::ExternalPath(id, path) => {
                     if let Some(who) = self.who_of(id).filter(|w| matches!(w, Who::Player | Who::Other(_))) {
@@ -5907,6 +5922,13 @@ impl Drive {
             stars: w.day_time == weather::NIGHT,
             inclement: w.kind().inclement.is_some(),
         });
+        // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
+        // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
+        let night = w.day_time == weather::NIGHT;
+        renderer.set_lamps(game, !shadows);
+        for u in self.others.iter_mut().filter(|u| !u.dead) {
+            u.set_headlights(night);
+        }
     }
 
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
@@ -5988,6 +6010,14 @@ impl Drive {
                     let model = e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase));
                     (model, e.map_or(1.0, |e| e.scale), e.map_or(0, |e| e.skin.max(0) as usize))
                 };
+                // Фонарь (`LightObj`: узел со светом `LS_*` или эффектом `ET_LS_*`) — горит, пока погода гасит тени.
+                if game.prototype_attr(&proto, "Class") == Some("LightObj") {
+                    if let Some(m) = model.as_ref() {
+                        let key = renderer.add_lamp(game, m, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                        self.placed_lamps.insert(id, key);
+                    }
+                    continue;
+                }
                 // Узел — эффект (`SgNodeObject::SetSgNode` с именем из `effects.xml`): постоянный узел частиц и звука на месте.
                 if let Some(effect) = model.as_ref().filter(|m| game.model_file(m).is_none()).map(|m| m.to_ascii_uppercase()).filter(|m| renderer.has_effect(m)) {
                     let key = renderer.start_node(game, &effect, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
@@ -8701,6 +8731,25 @@ impl Drive {
             self.effects.push((e, center));
         }
         self.break_ropes(game, level, renderer, ev.placement, !ev.removed);
+        let owner = self.script.as_ref().and_then(|s| s.shared.borrow().world.find(&p.object));
+        if let Some(owner) = owner.filter(|_| !p.object.is_empty()) {
+            self.stifle_lights(renderer, owner);
+        }
+    }
+
+    /// `BreakableObject::_StifleChildLights`: фонари сорванного или снесённого столба гаснут насовсем (`Remove`).
+    fn stifle_lights(&mut self, renderer: &mut Renderer, owner: i32) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let children = sh.world.get(owner).map(|e| e.children.clone()).unwrap_or_default();
+        for c in children {
+            if sh.world.get(c).is_some_and(|e| e.alive && e.class == "LightObj") {
+                sh.world.remove(c);
+                if let Some(key) = self.placed_lamps.remove(&c) {
+                    renderer.remove_lamp(key);
+                }
+            }
+        }
     }
 
     /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта (`CreateNewObject`: его твёрдая модель — не ломаемое
@@ -8740,6 +8789,7 @@ impl Drive {
         if let Some(blast) = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())).filter(|_| destroyed) {
             self.waves.push(Wave { at: pos, blast, attacker: None, gun: None });
         }
+        self.stifle_lights(renderer, id);
     }
 
     /// Команда дронов босса и сколько в ней живых машин (`m_droneTeam->GetNumVehicles`).

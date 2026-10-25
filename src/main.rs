@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.36";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.37";
 
 mod camera;
 mod cinematic;
@@ -1021,6 +1021,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     // Отражениям SSR нужен прошлый кадр (`render/ssr.rs`): снимок — второй кадр с той же камеры.
     if renderer.graphics.reflections == graphics::Reflections::Ssr {
         renderer.render(&target.create_view(&Default::default()), &camera);
+    }
+    // Тени фонарей («Улучшенные» источники света) набирают кэш граней за несколько кадров (`render/lights.rs`).
+    if renderer.graphics.lights == graphics::Lights::Improved {
+        for _ in 0..40 {
+            renderer.render(&target.create_view(&Default::default()), &camera);
+            if !renderer.lights.building() {
+                break;
+            }
+        }
     }
     renderer.render(&target.create_view(&Default::default()), &camera);
     // EXM_PROFILE: сколько стоит кадр отрисовки — подготовка на процессоре и кадр целиком с

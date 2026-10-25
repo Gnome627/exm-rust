@@ -28,6 +28,9 @@ struct Globals {
     prev_view_proj: mat4x4<f32>,
     prev_camera: vec4<f32>,
     prev_forward: vec4<f32>,
+    // Источники света (`lights.rs`): x — сколько их, y — опция (1 «Оригинальные», 2 «Улучшенные»), z — конец затухания
+    // от камеры (`FadeEnd`).
+    lights: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -36,6 +39,22 @@ struct Globals {
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
 // История SSR: rgb — прошлый кадр, a — его глубина вдоль взгляда (небо — 60000).
 @group(0) @binding(5) var ssr_history: texture_2d<f32>;
+
+// Источник света (`lights.rs`, `GpuLight`): место и радиус; цвет и вид (w: 0 — точечный, 1 — прожектор); луч прожектора
+// и его сила; x — первый слой карты теней (−1 — без теней), y — слой текстуры прожектора; матрица прожектора.
+struct Light {
+    pos: vec4<f32>,
+    color: vec4<f32>,
+    dir: vec4<f32>,
+    info: vec4<f32>,
+    vp: mat4x4<f32>,
+};
+@group(0) @binding(6) var<storage, read> lights: array<Light>;
+@group(0) @binding(7) var<storage, read> light_faces: array<mat4x4<f32>>;
+// Атлас карт теней источников: клетка = слой, по `LIGHT_TILES` в строке (`lights.rs`, `TILES_X`).
+@group(0) @binding(8) var light_shadows: texture_depth_2d;
+const LIGHT_TILES: i32 = 7;
+@group(0) @binding(9) var projector_tex: texture_2d_array<f32>;
 
 // Точка мира в истории SSR: xy — доли кадра, z — глубина точки вдоль взгляда камеры истории; за камерой — z < 0.
 fn ssr_project(q: vec3<f32>) -> vec3<f32> {
@@ -169,4 +188,118 @@ fn ground_tint(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 fn ground_light(world: vec3<f32>) -> vec3<f32> {
     let size = g.params.x;
     return textureSample(lightmap, lightmap_sampler, vec2<f32>(world.x / size, 1.0 - world.z / size)).rgb * 2.0;
+}
+
+// Доля света источника `i` в точке по его карте теней (1 — освещена, без карты — 1): у фонаря грань кубической карты —
+// по главной оси от него к точке (+X, −X, +Y, −Y, +Z, −Z, как `lights.rs`), у фары — её конус. Точка отодвинута по
+// нормали на долю расстояния (тексель грани в 90° на 512 точек — ~0,4% расстояния), край размыт четырьмя выборками.
+fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
+    let info = lights[i].info;
+    if (info.x < 0.0) {
+        return 1.0;
+    }
+    var layer = i32(info.x);
+    let d = world - lights[i].pos.xyz;
+    let p = world + n * (0.04 + length(d) * 0.008);
+    if (lights[i].color.w < 0.5) {
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) {
+            layer = layer + select(1, 0, d.x > 0.0);
+        } else if (a.y >= a.z) {
+            layer = layer + select(3, 2, d.y > 0.0);
+        } else {
+            layer = layer + select(5, 4, d.z > 0.0);
+        }
+    }
+    let c = light_faces[layer] * vec4<f32>(p, 1.0);
+    if (c.w <= 0.0) {
+        return 1.0;
+    }
+    let q = c.xyz / c.w;
+    if (q.z <= 0.0 || q.z >= 1.0) {
+        return 1.0;
+    }
+    let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    let atlas = vec2<f32>(textureDimensions(light_shadows));
+    let tile = atlas.x / f32(LIGHT_TILES);
+    let corner = vec2<f32>(f32(layer % LIGHT_TILES), f32(layer / LIGHT_TILES));
+    // Выборки не выходят за клетку: край — на полтора текселя внутри.
+    let edge = 1.5 / tile;
+    let texel = 0.5 / tile;
+    var sum = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let o = vec2<f32>(select(-texel, texel, (k & 1) == 1), select(-texel, texel, (k & 2) == 2));
+        let t = clamp(uv + o, vec2<f32>(edge), vec2<f32>(1.0 - edge));
+        sum = sum + textureSampleCompareLevel(light_shadows, shadow_sampler, (corner + t) * tile / atlas, q.z);
+    }
+    return sum * 0.25;
+}
+
+// Свет источников в точке с нормалью `n` (опция «Источники света»). «Оригинальные» — множитель кадра сверх единицы, как
+// оверлей оригинала (`DESTCOLOR, ONE`): точечный — `lslight.fx`/`objectlight.fx` (`df` от половины радиуса, `pow(dp, 0,3)`),
+// прожектор — `objectprojector.fx` (текстура пятна × то же × `Intensity`), оба гаснут к концу затухания от камеры.
+// «Улучшенные» — освещённость: окно по радиусу × обратный квадрат × косинус × тень; шейдер множит её на цвет
+// поверхности и прибавляет до тумана. Только выборки без производных: ветвление неоднородное.
+fn light_sum(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let count = u32(g.lights.x);
+    if (count == 0u || g.weather.w > 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let fade = g.lights.z;
+    let ff = clamp(1.0 - (distance(g.camera.xyz, world) - fade * 0.7) / (fade * 0.3), 0.0, 1.0);
+    if (ff <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let improved = g.lights.y > 1.5;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let pos = lights[i].pos;
+        let to = pos.xyz - world;
+        let dist2 = dot(to, to);
+        let r = pos.w;
+        if (dist2 >= r * r) {
+            continue;
+        }
+        let dist = sqrt(dist2);
+        let kind = lights[i].color.w;
+        var color = lights[i].color.rgb;
+        var dp = 0.0;
+        if (kind > 0.5) {
+            let c = lights[i].vp * vec4<f32>(world, 1.0);
+            if (c.w <= 0.0) {
+                continue;
+            }
+            let uv = vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+            if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+                continue;
+            }
+            let dir = lights[i].dir;
+            color = textureSampleLevel(projector_tex, lightmap_sampler, uv, i32(lights[i].info.y), 0.0).rgb * dir.w;
+            dp = dot(n, -dir.xyz);
+        } else {
+            dp = dot(n, to / max(dist, 0.001));
+        }
+        if (dp <= 0.0) {
+            continue;
+        }
+        if (improved) {
+            let k = dist2 / (r * r);
+            let win = clamp(1.0 - k * k, 0.0, 1.0);
+            let power = select(0.18, 0.03, kind > 0.5) * r * r;
+            let e = min(power * win * win / (dist2 + 1.0), 4.0) * dp;
+            sum = sum + color * e * ff * light_visibility(i, world, n);
+        } else {
+            let df = clamp(1.0 - (dist - r * 0.5) / (r * 0.5), 0.0, 1.0);
+            sum = sum + color * clamp(ff * df * pow(dp, 0.3), 0.0, 1.0);
+        }
+    }
+    return sum;
+}
+
+// Цвет с туманом и светом источников: «улучшенные» — `albedo × свет` до тумана, «оригинальные» — кадр × (1 + свет).
+fn fog_and_lights(color: vec3<f32>, albedo: vec3<f32>, ls: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    if (g.lights.y > 1.5) {
+        return apply_fog(color + albedo * ls, world);
+    }
+    return apply_fog(color, world) * (vec3<f32>(1.0) + ls);
 }
