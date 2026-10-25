@@ -118,16 +118,22 @@ impl Game {
             }
         }
 
+        // Прототипы — только из файлов, до которых `gameobjects.xml` доходит по `<Folder File>`
+        // (`PrototypeManager::_LoadFromFolder`): лишние xml в папке (остатки снятого мода — `masteryguns.xml`
+        // Upgrade 2.0 без своих моделей) оригинал не видит. Иначе генератор банд брал такие орудия, а машина
+        // собиралась без них. Без `gameobjects.xml` — все xml папки.
         let mut prototypes = HashMap::new();
-        if let Ok(dir) = std::fs::read_dir(root.join("data/gamedata/gameobjects")) {
-            for entry in dir.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
-                    match xml::load(&path) {
-                        Ok(doc) => collect_prototypes(&doc, &mut prototypes),
-                        Err(e) => eprintln!("{}: {e:#}", path.display()),
-                    }
-                }
+        let mut files = Vec::new();
+        gameobject_files(&root.join("data/gamedata/gameobjects/gameobjects.xml"), &mut files);
+        if files.is_empty() {
+            if let Ok(dir) = std::fs::read_dir(root.join("data/gamedata/gameobjects")) {
+                files = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml"))).collect();
+            }
+        }
+        for path in &files {
+            match xml::load(path) {
+                Ok(doc) => collect_prototypes(&doc, &mut prototypes),
+                Err(e) => eprintln!("{}: {e:#}", path.display()),
             }
         }
         let mut order = Vec::new();
@@ -625,6 +631,29 @@ fn prototype_order(path: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// Файлы прототипов по порядку обхода (`_LoadGameObjectsFolderFromXML`): сам файл, потом его `<Folder File>`
+/// (путь — от папки файла), вложенные `<Folder>` без файла — внутри того же файла.
+fn gameobject_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(doc) = xml::load(path) else { return };
+    if out.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str())) {
+        return;
+    }
+    out.push(path.to_path_buf());
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fn walk(el: &xml::Element, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for child in el.children.iter().filter(|c| c.name.eq_ignore_ascii_case("Folder")) {
+            match child.attr("File") {
+                Some(f) if !f.is_empty() => gameobject_files(&dir.join(f), out),
+                _ => walk(child, dir, out),
+            }
+        }
+    }
+    let root = if doc.name.eq_ignore_ascii_case("Prototypes") { Some(&doc) } else { doc.child("Prototypes") };
+    if let Some(root) = root {
+        walk(root, dir, out);
+    }
+}
+
 fn collect_prototypes(el: &xml::Element, out: &mut HashMap<String, xml::Element>) {
     if el.name.eq_ignore_ascii_case("Prototype") {
         if let Some(name) = el.attr("Name") {
@@ -645,6 +674,22 @@ mod tests {
         r.set(1002, 1005, NEUTRAL as f32);
         r.pristine = r.table.clone();
         r
+    }
+
+    /// Прототипы — по `<Folder File>` от `gameobjects.xml`, а лишний xml рядом (остаток мода) не читается.
+    #[test]
+    fn prototype_files_follow_folders() {
+        let dir = std::env::temp_dir().join(format!("exm_gameobjects_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gameobjects.xml"), r#"<Prototypes><Folder Name="A" File="A.xml" /><Folder Name="B"><Folder Name="C" File="c.xml" /></Folder></Prototypes>"#).unwrap();
+        std::fs::write(dir.join("a.xml"), r#"<Prototypes><Prototype Name="a1" /></Prototypes>"#).unwrap();
+        std::fs::write(dir.join("c.xml"), r#"<Prototypes><Prototype Name="c1" /></Prototypes>"#).unwrap();
+        std::fs::write(dir.join("stray.xml"), r#"<Prototypes><Prototype Name="s1" /></Prototypes>"#).unwrap();
+        let mut files = Vec::new();
+        gameobject_files(&dir.join("gameobjects.xml"), &mut files);
+        let names: Vec<String> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_ascii_lowercase()).collect();
+        assert_eq!(names, ["gameobjects.xml", "a.xml", "c.xml"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
