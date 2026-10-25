@@ -59,6 +59,8 @@ struct Globals {
     weather: [f32; 4],
     /// Опции графики (`graphics.rs`): x — улучшенное освещение, y — сила солнца на небе.
     options: [f32; 4],
+    /// Цвет растений погоды (`CI_PLANT`, `LIGHT_PLANT` шейдеров деревьев CR).
+    plant: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -67,6 +69,8 @@ pub struct Look {
     pub fog: Vec3,
     pub ambient: Vec3,
     pub diffuse: Vec3,
+    /// Цвет растений (`CI_PLANT`): им умножаются деревья и кусты без освещения (`tree_nolights.fx`: `tex × LIGHT_PLANT`).
+    pub plant: Vec3,
     pub sun: Vec3,
     pub shadows: bool,
     /// `ShadowTransparency` погоды (0…128 и больше).
@@ -841,6 +845,7 @@ impl Renderer {
             // Без погоды — тени как днём у `Weather_Clear` (23 / 128).
             weather: [0.0, 23.0 / 128.0, 1.0, 0.0],
             options: [0.0; 4],
+            plant: [1.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1431,6 +1436,7 @@ impl Renderer {
         self.globals.sun = look.sun.extend(0.0).into();
         self.globals.ambient = look.ambient.extend(1.0).into();
         self.globals.diffuse = look.diffuse.extend(1.0).into();
+        self.globals.plant = look.plant.extend(1.0).into();
         self.globals.fog = look.fog.extend(1.0).into();
         self.globals.sky = look.sky.extend(1.0).into();
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;

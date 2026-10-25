@@ -19,6 +19,8 @@ struct Globals {
     weather: vec4<f32>,
     // Опции графики (`graphics.rs`): x — улучшенное освещение (1), y — сила солнца на небе (0 — нет, в ненастье 0,35).
     options: vec4<f32>,
+    // Цвет растений погоды (`CI_PLANT`): деревья и кусты без освещения — текстура × он (`tree_nolights.fx`).
+    plant: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;

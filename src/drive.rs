@@ -5881,6 +5881,7 @@ impl Drive {
             fog: w.color(weather::FOG),
             ambient: w.color(weather::AMBIENT),
             diffuse: w.color(weather::DIFFUSE),
+            plant: w.color(weather::PLANT),
             sun: w.sun_dir(),
             shadows,
             shadow_transparency,
