@@ -21,6 +21,8 @@ struct Globals {
     options: vec4<f32>,
     // Цвет растений погоды (`CI_PLANT`): деревья и кусты без освещения — текстура × он (`tree_nolights.fx`).
     plant: vec4<f32>,
+    // Цвет блика моделей (`LIGHT_SPECULAR`): цвет погоды `CI_SPECULAR`, в окне модели интерфейса — белый.
+    specular: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;

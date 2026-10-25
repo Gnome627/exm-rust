@@ -29,9 +29,13 @@ pub fn load(path: &Path) -> Result<Texture> {
     if bytes.starts_with(b"DDS ") {
         parse_dds(&bytes).with_context(|| format!("DDS {}", path.display()))
     } else {
-        // У TGA нет сигнатуры — формат по расширению.
+        // У TGA нет сигнатуры: формат по расширению, а файл без узнаваемой сигнатуры — тоже TGA. D3DX оригинала
+        // (`D3DXCreateTextureFromFile`) смотрит на содержимое, не на расширение: карты нормалей r2_man
+        // (`maska01b.dds`, `maska03b.dds`, `respirator01b.dds`) — TGA под именем .dds. Без них блик и отражение
+        // брались из белой заглушки в полную силу — противогазы блестели целиком.
         let tga = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga"));
         let img = if tga { image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga) } else { image::load_from_memory(&bytes) }
+            .or_else(|e| image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga).map_err(|_| e))
             .with_context(|| format!("текстура {}", path.display()))?
             .into_rgba8();
         Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))

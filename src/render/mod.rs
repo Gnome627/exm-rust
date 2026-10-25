@@ -61,6 +61,9 @@ struct Globals {
     options: [f32; 4],
     /// Цвет растений погоды (`CI_PLANT`, `LIGHT_PLANT` шейдеров деревьев CR).
     plant: [f32; 4],
+    /// Цвет блика моделей (`LIGHT_SPECULAR`, `AnimatedModelsServer::UpdateGlobalRenderingParams`: цвет погоды
+    /// `CI_SPECULAR`).
+    specular: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -71,6 +74,8 @@ pub struct Look {
     pub diffuse: Vec3,
     /// Цвет растений (`CI_PLANT`): им умножаются деревья и кусты без освещения (`tree_nolights.fx`: `tex × LIGHT_PLANT`).
     pub plant: Vec3,
+    /// Цвет блика моделей (`CI_SPECULAR`): у погод днём белый, утром и вечером вполовину, ночью в четверть.
+    pub specular: Vec3,
     pub sun: Vec3,
     pub shadows: bool,
     /// `ShadowTransparency` погоды (0…128 и больше).
@@ -848,6 +853,7 @@ impl Renderer {
             weather: [0.0, 23.0 / 128.0, 1.0, 0.0],
             options: [0.0; 4],
             plant: [1.0; 4],
+            specular: [1.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1439,6 +1445,7 @@ impl Renderer {
         self.globals.ambient = look.ambient.extend(1.0).into();
         self.globals.diffuse = look.diffuse.extend(1.0).into();
         self.globals.plant = look.plant.extend(1.0).into();
+        self.globals.specular = look.specular.extend(1.0).into();
         self.globals.fog = look.fog.extend(1.0).into();
         self.globals.sky = look.sky.extend(1.0).into();
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
@@ -1637,9 +1644,9 @@ impl Renderer {
             }
             drop(own);
             // `SetTargetTextureLens`: 45° по длинной стороне текстуры, ближняя и дальняя плоскости 1 и 1000,
-            // камера в начале координат смотрит вдоль +z. Свет — один направленный (-1, -1, -1); его цвета
-            // оригинал не задаёт (в памяти что было), берём рассеянный свет сцены и белый направленный.
-            // Тумана и теней нет, альфа — 1 (`weather.w`).
+            // камера в начале координат смотрит вдоль +z. Свет — один направленный (-1, -1, -1); цвета фиксированного
+            // света оригинал не задаёт, а шейдерам их ставит `AnimatedModel::Render(cfg)` → `SetShaderParams`:
+            // рассеянный 0,5, направленный 0,7, блик 1. Тумана и теней нет, альфа — 1 (`weather.w`).
             let aspect = px.0 as f32 / px.1 as f32;
             let half = 0.785_398_2f32 * 0.5;
             let fov_y = if px.0 >= px.1 { 2.0 * (half.tan() / aspect).atan() } else { half * 2.0 };
@@ -1648,7 +1655,9 @@ impl Renderer {
             g.camera = [0.0, 0.0, 0.0, 1.0];
             g.forward = [0.0, 0.0, 1.0, 0.0];
             g.sun = Vec3::ONE.normalize().extend(0.0).into();
-            g.diffuse = [1.0, 1.0, 1.0, 1.0];
+            g.ambient = [0.5, 0.5, 0.5, 1.0];
+            g.diffuse = [0.7, 0.7, 0.7, 1.0];
+            g.specular = [1.0; 4];
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
             g.weather = [0.0, 0.0, 0.0, 1.0];
