@@ -996,6 +996,11 @@ impl Physics {
         }
     }
 
+    /// Тело корпуса машины, чьё колесо — этот коллайдер.
+    pub fn wheel_owner(&self, collider: ColliderHandle) -> Option<RigidBodyHandle> {
+        self.car_wheels.iter().find(|(_, ws)| ws.iter().flatten().any(|w| w.collider == collider)).map(|(&b, _)| b)
+    }
+
     /// Тела колёс машины (на месте).
     fn wheel_bodies(&self, chassis: RigidBodyHandle) -> Vec<RigidBodyHandle> {
         self.car_wheels.get(&chassis).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| w.body).collect())
@@ -1699,6 +1704,19 @@ impl Physics {
             let collider = ColliderBuilder::cuboid(half.x, half.y, half.z).translation(Vector3::new(c.x, c.y, c.z)).density(0.0).friction(0.3).active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS);
             colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
         }
+        // Подрезанный низ частей (шасси у многих машин — целиком) — только для пуль и волн: ни с чем не сталкивается, как
+        // шары орудий. Иначе выстрел по шасси проходил насквозь в землю (решение пользователя 25.10.2026: урон по шасси и
+        // колёсам проходит от всего).
+        for &(part, center, half) in &spec.hull {
+            let (top, bottom) = ((center.y + half.y).min(floor), center.y - half.y);
+            if top - bottom > 0.05 {
+                let collider = ColliderBuilder::cuboid(half.x, (top - bottom) * 0.5, half.z)
+                    .translation(Vector3::new(center.x, (top + bottom) * 0.5, center.z))
+                    .density(0.0)
+                    .collision_groups(InteractionGroups::new(Group::GROUP_3, Group::NONE));
+                colliders.push((self.colliders.insert_with_parent(collider, body, &mut self.bodies), part));
+            }
+        }
 
         // Шары орудий ни с чем не сталкиваются (как датчики они замедляли шаг в 14 раз): пустая
         // маска столкновений, а лучи пуль и шары взрывов их всё равно находят.
@@ -1853,7 +1871,9 @@ impl Physics {
                         continue;
                     }
                     let point = first.position() * manifold.points[0].local_p1;
-                    let other_body = self.colliders.get(other).and_then(|c| c.parent());
+                    // Колесо чужой машины — та же машина (таран по колёсам — удар машин, урон по шасси); скорость точки —
+                    // по её корпусу.
+                    let other_body = self.colliders.get(other).and_then(|c| c.parent()).map(|b| if before.contains_key(&b) { b } else { self.wheel_owner(other).unwrap_or(b) });
                     let closing = point_velocity(Some(c.body), &point) - point_velocity(other_body, &point);
                     let speed = closing.dot(&manifold.data.normal).abs();
                     let other_is_car = other_body.is_some_and(|b| before.contains_key(&b));
@@ -2573,6 +2593,29 @@ mod tests {
         let ground = level.terrain.height(tower.x, tower.z);
         println!("ратуша в {}, башня: луч упёрся на {hit:.1}, земля {ground:.1}", p.pos);
         assert!(hit > ground + 8.0, "башня проходима: {hit} над землёй {ground}");
+    }
+
+    /// Пуля видит колесо и подрезанный низ шасси (решение пользователя 25.10.2026: урон по ним проходит): луч сбоку на
+    /// высоте оси переднего колеса упирается в колесо этой машины, луч между осями ниже пола корпуса — в корпус.
+    #[test]
+    fn bullet_sees_wheel_and_chassis_bottom() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Sml301").expect("машина");
+        let at = Vec3::new(3000.0, level.terrain.height(3000.0, 1400.0) + 50.0, 1400.0);
+        let car = physics.add_car(&spec, at, Quat::IDENTITY);
+        physics.refresh_queries(true);
+        let wheel = spec.wheels[0].mount.w_axis.truncate();
+        let (_, hit) = physics.bullet_ray(None, &[], at + Vec3::new(-6.0, wheel.y, wheel.z), Vec3::X, 20.0).expect("луч в колесо");
+        let Hit::Car(c) = hit else { panic!("луч в колесо попал не в машину") };
+        assert_eq!(physics.wheel_owner(c), Some(car.body), "колесо не своей машины");
+        let floor = spec.wheels.iter().map(|w| w.mount.w_axis.y + w.radius * HULL_FLOOR).fold(f32::MIN, f32::max);
+        let (_, hit) = physics.bullet_ray(None, &[], at + Vec3::new(-6.0, floor - 0.05, 0.0), Vec3::X, 20.0).expect("луч в низ шасси");
+        let Hit::Car(c) = hit else { panic!("луч в низ шасси попал не в машину") };
+        // У Sml301 кабина шире шасси и тоже уходит ниже пола: сбоку первой встречается она.
+        assert!(car.part_of(c).is_some(), "низ корпуса — не часть машины");
     }
 
     /// Машина ИИ срывает ломаемый объект, как и игрок (`CollideVehicleAndBreakableObject` — для любой машины): на `r1m1`

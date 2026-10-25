@@ -2338,11 +2338,20 @@ impl Drive {
     }
 
     /// Чья это часть корпуса: машина и номер части.
+    /// Колесо — урон по шасси (у оригинала `Wheel` не часть машины, и урон по нему пропадал; решение пользователя
+    /// 25.10.2026: по колёсам и шасси проходит любой урон).
     fn owner_of(&self, collider: physics::ColliderHandle) -> Option<(Who, usize)> {
         if let Some(part) = self.player.car.part_of(collider) {
             return Some((Who::Player, part));
         }
-        self.others.iter().enumerate().find_map(|(i, u)| Some((Who::Other(i), u.car.part_of(collider)?)))
+        if let Some(found) = self.others.iter().enumerate().find_map(|(i, u)| Some((Who::Other(i), u.car.part_of(collider)?))) {
+            return Some(found);
+        }
+        let body = self.physics.wheel_owner(collider)?;
+        if self.player.car.body() == body {
+            return Some((Who::Player, 0));
+        }
+        self.others.iter().position(|u| u.car.body() == body).map(|i| (Who::Other(i), 0))
     }
 
     fn belong(&self, who: Who, level: &Level) -> i32 {
@@ -3648,6 +3657,8 @@ impl Drive {
         if let Some(effect) = blast.proto.and_then(|p| game.prototype_order().get(p)).and_then(|p| game.prototype_attr(p, "Effect")).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
             self.effect(&effect, at);
         }
+        // Часть — один раз на волну: у части бывает несколько коробок (подрезанный низ), колесо бьёт по шасси.
+        let mut struck: Vec<(Who, usize)> = Vec::new();
         for hit in self.physics.sphere_hits(at, blast.radius) {
             match hit {
                 physics::Hit::Car(collider) => {
@@ -3657,6 +3668,10 @@ impl Drive {
                         continue;
                     }
                     let Some((victim, part)) = self.owner_of(collider) else { continue };
+                    if struck.contains(&(victim, part)) {
+                        continue;
+                    }
+                    struck.push((victim, part));
                     let Some(unit) = self.unit(victim) else { continue };
                     let center = unit.part_matrix(part, self.physics.car_transform(&unit.car)).w_axis.truncate();
                     let (dist, parts) = (center.distance(at), unit.real_parts as f32);
