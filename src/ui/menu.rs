@@ -2919,7 +2919,10 @@ mod tests {
         let cb = m.page_child(0, "cbWaterQuality").unwrap();
         m.on_combo(cb, 0);
         assert!(!m.settings.graphics.sun);
-        assert_eq!(m.take_acts(), vec![Act::Settings, Act::Settings]);
+        let cb = m.page_child(0, "cbGrass").unwrap();
+        m.on_combo(cb, 2);
+        assert_eq!(m.settings.graphics.reflections, crate::graphics::Reflections::Ssr);
+        assert_eq!(m.take_acts(), vec![Act::Settings, Act::Settings, Act::Settings]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

@@ -18,9 +18,24 @@ pub enum Lighting {
     Enhanced,
 }
 
+/// Отражения на блестящих моделях (машины, стёкла, металл) и на воде.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reflections {
+    /// Как у оригинала: кубическая карта материала (`texCUBE` шаблона CR, `lerp(color, Cubemap, Reflection)`);
+    /// вода — цвет неба погоды.
+    Cubemap,
+    /// Лёгкое: вместо неподвижной кубической карты — небо и земля погоды (цвет неба, туман у горизонта, лайтмап
+    /// снизу). Меняется с временем суток — ночью машина не отражает дневное небо; выборок не больше, чем у кубической.
+    Sky,
+    /// Отражения в экранном пространстве (screen space reflections): луч отражения идёт по глубине прошлого кадра
+    /// и берёт его цвет. Мимо экрана, в небо и за спину камеры — кубическая карта, как у оригинала.
+    Ssr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
     pub lighting: Lighting,
+    pub reflections: Reflections,
     /// Солнце на небе: диск и ореол, за облаками тускнеет.
     pub sun: bool,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
@@ -29,7 +44,7 @@ pub struct Graphics {
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, sun: true, brightness: 0.5 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, sun: true, brightness: 0.5 }
     }
 }
 
@@ -52,6 +67,19 @@ pub const CHOICES: &[Choice] = &[
         set: |g, i| g.lighting = if i == 1 { Lighting::Enhanced } else { Lighting::Original },
     },
     Choice { key: "exm_sun", label: "Солнце", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1 },
+    Choice {
+        key: "exm_reflections",
+        label: "Отражения",
+        values: &["Cubemap", "Небо", "SSR"],
+        get: |g| g.reflections as usize,
+        set: |g, i| {
+            g.reflections = match i {
+                1 => Reflections::Sky,
+                2 => Reflections::Ssr,
+                _ => Reflections::Cubemap,
+            }
+        },
+    },
 ];
 
 impl Graphics {
@@ -104,8 +132,8 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        g.apply_str("lighting=1,sun=0,brightness=0.7");
-        assert_eq!((g.lighting, g.sun), (Lighting::Enhanced, false));
+        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2");
+        assert_eq!((g.lighting, g.sun, g.reflections), (Lighting::Enhanced, false, Reflections::Ssr));
         assert!((g.brightness - 0.7).abs() < 1e-6);
         let mut back = Graphics::default();
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {

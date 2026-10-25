@@ -218,7 +218,19 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     } else if (material.shade.z > 0.5) {
         ambient = pow(in.color.r, 1.25);
     }
-    var color = mix(tex.rgb, cube.rgb, reflection) * light;
+    // Отражение — по опции «Отражения» (`graphics.rs`). Кубическая карта светится светом точки, как у оригинала; небо
+    // погоды и кадр SSR уже освещены, их свет точки не трогает. Промах SSR — кубическая карта.
+    var env = cube.rgb * light;
+    if (reflection > 0.0 && g.weather.w < 0.5 && g.options.z > 0.5) {
+        let r = reflect(-to_view, n);
+        if (g.options.z > 1.5) {
+            let s = ssr_trace(in.world, r);
+            env = mix(env, s.rgb, s.a);
+        } else {
+            env = sky_env(r, in.world);
+        }
+    }
+    var color = mix(tex.rgb * light, env, reflection);
     if (material.shade.x > 0.5) {
         let r_dot_v = max(dot(reflect(-g.sun.xyz, n), to_view), 0.0);
         color = color + pow(r_dot_v * lum * specular, 4.0) * g.specular.rgb * 4.0;

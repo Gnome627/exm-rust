@@ -6,6 +6,7 @@ mod contour;
 pub mod film;
 pub mod gputime;
 mod grade;
+mod ssr;
 mod particles;
 pub mod ui;
 use crate::camera::Camera;
@@ -64,6 +65,10 @@ struct Globals {
     /// Цвет блика моделей (`LIGHT_SPECULAR`, `AnimatedModelsServer::UpdateGlobalRenderingParams`: цвет погоды
     /// `CI_SPECULAR`).
     specular: [f32; 4],
+    /// Камера кадра, записанного в историю SSR (`ssr.rs`): матрица, место (w — история есть) и взгляд.
+    prev_view_proj: [[f32; 4]; 4],
+    prev_camera: [f32; 4],
+    prev_forward: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -471,6 +476,9 @@ pub struct Renderer {
     /// Опции графики (`graphics.rs`): окно ставит их каждый кадр из настроек. Яркость — проход `grade`.
     pub graphics: crate::graphics::Graphics,
     grade: grade::GradePass,
+    /// История SSR (опция «Отражения»): кадр и глубина для лучей следующего кадра, и камера, которой она снята.
+    ssr: ssr::SsrPass,
+    ssr_camera: Option<(Mat4, Vec3, Vec3)>,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
     contours: Vec<(usize, Vec<ContourNode>)>,
@@ -559,10 +567,39 @@ fn attachment(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, he
             sample_count: SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Глубину кадра после сцены читает проход истории SSR (`ssr.rs`).
+            usage: if format == DEPTH_FORMAT {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            },
             view_formats: &[],
         })
         .create_view(&Default::default())
+}
+
+/// Группа 0 кадра (`globals.wgsl`): данные кадра, лайтмап, карта теней, история SSR.
+fn globals_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    lightmap: &wgpu::TextureView,
+    shadow_array: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    history: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lightmap) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(device, wgpu::AddressMode::ClampToEdge, 1)) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_array) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(history) },
+        ],
+    })
 }
 
 fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> wgpu::Sampler {
@@ -868,6 +905,9 @@ impl Renderer {
             options: [0.0; 4],
             plant: [1.0; 4],
             specular: [1.0; 4],
+            prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            prev_camera: [0.0; 4],
+            prev_forward: [0.0, 0.0, 1.0, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -888,6 +928,7 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                texture_entry(5, wgpu::TextureViewDimension::D2, float),
             ],
         });
 
@@ -967,17 +1008,8 @@ impl Renderer {
                 white.clone()
             }
         };
-        let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lightmap) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(&device, wgpu::AddressMode::ClampToEdge, 1)) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shadow_array) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
-            ],
-        });
+        let ssr = ssr::SsrPass::new(&device);
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history);
 
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1419,6 +1451,8 @@ impl Renderer {
             film_on: false,
             graphics: Default::default(),
             grade: grade::GradePass::new(&device, format, width, height),
+            ssr,
+            ssr_camera: None,
             contour,
             contours: Vec::new(),
             last_view: None,
@@ -1482,18 +1516,13 @@ impl Renderer {
             }
         };
         let view = upload_texture(&self.device, &self.queue, &tex);
-        self.lightmap_view = view.clone();
-        self.globals_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &self.globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.globals_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(&self.device, wgpu::AddressMode::ClampToEdge, 1)) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
-            ],
-        });
+        self.lightmap_view = view;
+        self.rebuild_globals_bind();
+    }
+
+    /// Группа 0 кадра заново: сменился лайтмап или текстура истории SSR.
+    fn rebuild_globals_bind(&mut self) {
+        self.globals_bind = globals_bind_group(&self.device, &self.globals_layout, &self.globals_buffer, &self.lightmap_view, &self.shadow_array, &self.shadow_sampler, &self.ssr.history);
     }
 
     /// Привязка текстуры купола неба (облака или звёзды), повторяющейся по краям.
@@ -1675,6 +1704,9 @@ impl Renderer {
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
             g.weather = [0.0, 0.0, 0.0, 1.0];
+            // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
+            g.options[2] = 0.0;
+            g.prev_camera[3] = 0.0;
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("model wnd globals"),
                 layout: &self.globals_layout,
@@ -1684,6 +1716,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ssr.history) },
                 ],
             });
             let p = self.previews.get_mut(&v.key).expect("окно с моделью заведено выше");
@@ -2683,11 +2716,25 @@ impl Renderer {
         } else {
             1.0
         };
-        self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, 0.0, 0.0];
+        // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята.
+        let ssr_on = self.graphics.reflections == crate::graphics::Reflections::Ssr;
+        if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
+            self.rebuild_globals_bind();
+        }
+        match self.ssr_camera.filter(|_| ssr_on && self.ssr.valid) {
+            Some((vp, pos, fwd)) => {
+                self.globals.prev_view_proj = vp.to_cols_array_2d();
+                self.globals.prev_camera = pos.extend(1.0).into();
+                self.globals.prev_forward = fwd.extend(0.0).into();
+            }
+            None => self.globals.prev_camera[3] = 0.0,
+        }
+        self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, self.graphics.reflections as u8 as f32, 0.0];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
-        // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он.
+        // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
+        // туда же и при середине: из этой текстуры кадр берёт история.
         let gamma = self.graphics.gamma();
-        let grade_on = (gamma - 1.0).abs() > 0.005;
+        let grade_on = (gamma - 1.0).abs() > 0.005 || (ssr_on && !self.film_on);
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -2925,6 +2972,18 @@ impl Renderer {
         if let Some(t) = self.gpu_timer.as_mut() {
             let label = if t.inside_passes { "сведение MSAA" } else { "сцена" };
             t.mark(&mut encoder, label);
+        }
+        if ssr_on {
+            // Сведённый кадр до плёнки и яркости — в историю следующего кадра.
+            let vp = camera.view_proj(aspect);
+            let scene = if self.film_on { &self.film.scene } else { &self.grade.scene };
+            self.ssr.draw(&self.device, &self.queue, &mut encoder, scene, &self.depth, vp.inverse(), camera.pos, camera.forward());
+            self.ssr_camera = Some((vp, camera.pos, camera.forward()));
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "история SSR");
+            }
+        } else {
+            self.ssr_camera = None;
         }
         lap(4, &mut self.prof);
         if self.film_on {

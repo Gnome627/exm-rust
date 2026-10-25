@@ -17,18 +17,96 @@ struct Globals {
     // Погода: x — сдвиг облаков, y — сила тени (`ShadowTransparency` / 128), z — тени есть (1)
     // или нет (0), w — окно с моделью интерфейса (1: альфа 1, `ModelWnd`).
     weather: vec4<f32>,
-    // Опции графики (`graphics.rs`): x — улучшенное освещение (1), y — сила солнца на небе (0 — нет, в ненастье 0,35).
+    // Опции графики (`graphics.rs`): x — улучшенное освещение (1), y — сила солнца на небе (0 — нет, в ненастье 0,35),
+    // z — отражения (0 кубическая карта, 1 небо погоды, 2 SSR).
     options: vec4<f32>,
     // Цвет растений погоды (`CI_PLANT`): деревья и кусты без освещения — текстура × он (`tree_nolights.fx`).
     plant: vec4<f32>,
     // Цвет блика моделей (`LIGHT_SPECULAR`): цвет погоды `CI_SPECULAR`, в окне модели интерфейса — белый.
     specular: vec4<f32>,
+    // Камера кадра в истории SSR (`ssr.rs`): матрица, место (w — история есть) и взгляд.
+    prev_view_proj: mat4x4<f32>,
+    prev_camera: vec4<f32>,
+    prev_forward: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
 @group(0) @binding(2) var lightmap_sampler: sampler;
 @group(0) @binding(3) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+// История SSR: rgb — прошлый кадр, a — его глубина вдоль взгляда (небо — 60000).
+@group(0) @binding(5) var ssr_history: texture_2d<f32>;
+
+// Точка мира в истории SSR: xy — доли кадра, z — глубина точки вдоль взгляда камеры истории; за камерой — z < 0.
+fn ssr_project(q: vec3<f32>) -> vec3<f32> {
+    let c = g.prev_view_proj * vec4<f32>(q, 1.0);
+    if (c.w <= 0.01) {
+        return vec3<f32>(0.0, 0.0, -1.0);
+    }
+    let ndc = c.xy / c.w;
+    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, dot(q - g.prev_camera.xyz, g.prev_forward.xyz));
+}
+
+fn ssr_depth(uv: vec2<f32>) -> f32 {
+    let size = vec2<f32>(textureDimensions(ssr_history));
+    return textureLoad(ssr_history, vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0)), 0).a;
+}
+
+// Отражение в экранном пространстве (опция «Отражения» — SSR): луч из `p` по `r` шагами, растущими с расстоянием
+// (0,4 м у поверхности — до ~800 м за 28 шагов), против глубины прошлого кадра; первая точка за поверхностью кадра
+// уточняется делением пополам. Толщина поверхности — длина шага: ушёл глубже — луч прошёл за предметом, промах.
+// Возвращает цвет и уверенность 0…1 (к краям кадра и концу луча — на нет); промах — 0, тогда остаётся кубическая карта.
+// Только выборки без производных — можно звать в неоднородном ветвлении.
+fn ssr_trace(p: vec3<f32>, r: vec3<f32>) -> vec4<f32> {
+    if (g.prev_camera.w < 0.5) {
+        return vec4<f32>(0.0);
+    }
+    var a = 0.0;
+    var t = 0.4;
+    var hit = false;
+    for (var i = 0; i < 28; i = i + 1) {
+        let s = ssr_project(p + r * t);
+        if (s.z < 0.0 || any(s.xy < vec2<f32>(0.0)) || any(s.xy > vec2<f32>(1.0))) {
+            break;
+        }
+        let behind = s.z - ssr_depth(s.xy);
+        if (behind > 0.0) {
+            hit = behind < max(0.5, t - a);
+            break;
+        }
+        a = t;
+        t = t * 1.25 + 0.3;
+    }
+    if (!hit) {
+        return vec4<f32>(0.0);
+    }
+    var b = t;
+    for (var i = 0; i < 5; i = i + 1) {
+        let m = (a + b) * 0.5;
+        let s = ssr_project(p + r * m);
+        if (s.z > ssr_depth(s.xy)) {
+            b = m;
+        } else {
+            a = m;
+        }
+    }
+    let uv = ssr_project(p + r * b).xy;
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let w = smoothstep(0.0, 0.06, edge) * (1.0 - smoothstep(500.0, 800.0, b));
+    return vec4<f32>(textureSampleLevel(ssr_history, lightmap_sampler, uv, 0.0).rgb, w);
+}
+
+// Лёгкие отражения (опция «Отражения» — небо): небо погоды над горизонтом, туман у него, земля под точкой снизу
+// (лайтмап × 2 на среднюю яркость тайлов). Вместо неподвижной кубической карты — то, что вокруг сейчас: ночью
+// темно, на закате тёпло. Одна выборка лайтмапа без производных.
+fn sky_env(r: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    if (r.y >= 0.0) {
+        return mix(g.fog.rgb, g.sky.rgb, smoothstep(0.0, 0.35, r.y));
+    }
+    let size = g.params.x;
+    let ground = textureSampleLevel(lightmap, lightmap_sampler, vec2<f32>(world.x / size, 1.0 - world.z / size), 0.0).rgb * 0.8;
+    return mix(g.fog.rgb, ground, smoothstep(0.0, 0.25, -r.y));
+}
 
 // Доля солнечного света в точке: 1 — на солнце, 0 — в тени. Каскад выбирается по глубине,
 // край тени размывается выборкой 3x3.
