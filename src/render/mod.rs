@@ -6,6 +6,7 @@ mod contour;
 pub mod film;
 pub mod gputime;
 mod grade;
+pub mod lights;
 mod ssr;
 mod particles;
 pub mod ui;
@@ -69,6 +70,9 @@ struct Globals {
     prev_view_proj: [[f32; 4]; 4],
     prev_camera: [f32; 4],
     prev_forward: [f32; 4],
+    /// Источники света (`lights.rs`): x — сколько их в буфере, y — опция (1 оригинальные, 2 улучшенные), z — конец
+    /// затухания от камеры.
+    lights: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -247,6 +251,12 @@ struct ModelGpu {
     chunks: Vec<Chunk>,
     /// Анимация модели (у подвижной — своя, со своими буферами вершин двигающихся мешей).
     anim: Option<Box<Animated>>,
+    /// Статика: копия матриц экземпляров в порядке буфера — карты теней источников света отбирают их поштучно
+    /// (`lights.rs`); у подвижных и травы пусто.
+    cpu: Vec<[f32; 16]>,
+    /// Радиус модели (от начала) и её габариты в своих осях.
+    radius: f32,
+    bounds: [Vec3; 2],
 }
 
 /// Клетка экземпляров модели: диапазон в буфере экземпляров и описывающий шар.
@@ -499,6 +509,8 @@ pub struct Renderer {
     placement_dynamic: HashMap<usize, usize>,
     /// Последняя матрица, записанная расстановке (`set_placement`): та же не пишется заново.
     placement_last: HashMap<usize, Mat4>,
+    /// Источники света (`lights.rs`): фонари, фары, их карты теней.
+    pub lights: lights::LightPass,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -587,7 +599,9 @@ fn globals_bind_group(
     shadow_array: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
     history: &wgpu::TextureView,
+    lights: &lights::LightPass,
 ) -> wgpu::BindGroup {
+    let [l6, l7, l8, l9] = lights.entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("globals"),
         layout,
@@ -598,6 +612,10 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_array) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(history) },
+            l6,
+            l7,
+            l8,
+            l9,
         ],
     })
 }
@@ -908,6 +926,7 @@ impl Renderer {
             prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             prev_camera: [0.0; 4],
             prev_forward: [0.0, 0.0, 1.0, 0.0],
+            lights: [0.0, 1.0, lights::FADE_END, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -929,6 +948,10 @@ impl Renderer {
                     count: None,
                 },
                 texture_entry(5, wgpu::TextureViewDimension::D2, float),
+                lights::layout_entries()[0],
+                lights::layout_entries()[1],
+                lights::layout_entries()[2],
+                lights::layout_entries()[3],
             ],
         });
 
@@ -1009,7 +1032,8 @@ impl Renderer {
             }
         };
         let ssr = ssr::SsrPass::new(&device);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history);
+        let light_pass = lights::LightPass::new(&device, &queue, game, Some(&level.dir), &cascade_layout);
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history, &light_pass);
 
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1239,6 +1263,7 @@ impl Renderer {
             });
             match loaded {
                 Ok(((meshes, materials), radius, model)) => {
+                    let bounds = [Vec3::from(model.bbox_min), Vec3::from(model.bbox_max)];
                     let anim = Animated::new(std::sync::Arc::new(model), &meshes).map(Box::new);
                     stats.models += 1;
                     stats.instances += instances.len();
@@ -1256,7 +1281,7 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id.0), chunks, anim });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
                     static_keys.push((id.0.to_string(), id.1, id.2));
                 }
                 Err(e) => stats.failed_models.push(format!("{}: {e}", id.0)),
@@ -1286,6 +1311,9 @@ impl Renderer {
                                 casts_shadow: false,
                                 chunks,
                                 anim: None,
+                                cpu: Vec::new(),
+                                radius,
+                                bounds: [Vec3::ZERO; 2],
                             });
                         }
                         Err(e) => stats.failed_models.push(format!("{}: {e}", kind.model.display())),
@@ -1462,6 +1490,7 @@ impl Renderer {
             previews: HashMap::new(),
             placement_dynamic: HashMap::new(),
             placement_last: HashMap::new(),
+            lights: light_pass,
             device,
             queue,
         };
@@ -1522,7 +1551,7 @@ impl Renderer {
 
     /// Группа 0 кадра заново: сменился лайтмап или текстура истории SSR.
     fn rebuild_globals_bind(&mut self) {
-        self.globals_bind = globals_bind_group(&self.device, &self.globals_layout, &self.globals_buffer, &self.lightmap_view, &self.shadow_array, &self.shadow_sampler, &self.ssr.history);
+        self.globals_bind = globals_bind_group(&self.device, &self.globals_layout, &self.globals_buffer, &self.lightmap_view, &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights);
     }
 
     /// Привязка текстуры купола неба (облака или звёзды), повторяющейся по краям.
@@ -1599,7 +1628,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks, anim });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks, anim, cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
         self.dynamic_keys.push((key, radius));
         self.dynamic_world.push(Mat4::IDENTITY);
         self.dynamic_effects.push(Default::default());
@@ -1707,6 +1736,7 @@ impl Renderer {
             // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
             g.options[2] = 0.0;
             g.prev_camera[3] = 0.0;
+            let [l6, l7, l8, l9] = self.lights.entries();
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("model wnd globals"),
                 layout: &self.globals_layout,
@@ -1717,6 +1747,10 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ssr.history) },
+                    l6,
+                    l7,
+                    l8,
+                    l9,
                 ],
             });
             let p = self.previews.get_mut(&v.key).expect("окно с моделью заведено выше");
@@ -1962,12 +1996,105 @@ impl Renderer {
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Start { key, effect: effect.to_string(), at: at.w_axis.truncate() });
         }
+        // Источники света заготовки (`SgPointLightSourceNode`, `SgProjectorNode`) — с узлом.
+        let lights = self.lights.prefab(&self.effects_lib, effect, key as u32);
+        if !lights.is_empty() {
+            self.lights.world.insert(key, (at, lights));
+        }
         key
+    }
+
+    /// Фонарь `LightObj` (`SgNodeObj` с моделью `ModelFile`: свет `LS_*` или эффект `ET_*`). Горит, пока погода гасит
+    /// тени (`set_lamps`, `ai::UpdateLights`: `SetSgNode` / `DeleteSgNode`). Номер — для `remove_lamp`.
+    pub fn add_lamp(&mut self, game: &Game, model: &str, at: Mat4) -> u64 {
+        let key = self.next_effect;
+        self.next_effect += 1;
+        self.lights.lamps.insert(key, lights::Lamp { model: model.trim().to_string(), at, node: None });
+        if self.lights.lamps_on {
+            self.light_lamp(game, key);
+        }
+        key
+    }
+
+    fn light_lamp(&mut self, game: &Game, key: u64) {
+        let Some((model, at)) = self.lights.lamps.get(&key).filter(|l| l.node.is_none()).map(|l| (l.model.clone(), l.at)) else { return };
+        // Модель узла — имя света сервера (`CreateServerControlledNode` с `0x800000`) или заготовка эффекта.
+        let node = match self.lights.desc(&model) {
+            Some(d) => {
+                let n = self.next_effect;
+                self.next_effect += 1;
+                self.lights.world.insert(n, (at, vec![d]));
+                n
+            }
+            None => self.start_node(game, &model, at),
+        };
+        if let Some(l) = self.lights.lamps.get_mut(&key) {
+            l.node = Some(node);
+        }
+    }
+
+    fn put_out_lamp(&mut self, key: u64) {
+        if let Some(node) = self.lights.lamps.get_mut(&key).and_then(|l| l.node.take()) {
+            self.remove_node(node);
+        }
+    }
+
+    /// Фонарь убран (`BreakableObject::_StifleChildLights`: столб сорван или снесён; `Remove` скрипта).
+    pub fn remove_lamp(&mut self, key: u64) {
+        self.put_out_lamp(key);
+        self.lights.lamps.remove(&key);
+    }
+
+    /// Фонари горят или нет (`ai::UpdateLights`): горят, когда погода не показывает теней — ночью и в ненастье, где у
+    /// погоды `ShadowVisibility="0"`.
+    pub fn set_lamps(&mut self, game: &Game, on: bool) {
+        if self.lights.lamps_on == on {
+            return;
+        }
+        self.lights.lamps_on = on;
+        let mut keys: Vec<u64> = self.lights.lamps.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            if on {
+                self.light_lamp(game, key);
+            } else {
+                self.put_out_lamp(key);
+            }
+        }
+    }
+
+    /// Источники кадра: узлы в мире (фонари, эффекты со светом) и эффекты на точках показанных подвижных — фары
+    /// (`ET_PS_PROJECTOR_*` на `LP_PROJECTOR` действия `RESERVED2`).
+    fn light_sources(&mut self) -> Vec<lights::Source> {
+        let mut out: Vec<lights::Source> = Vec::new();
+        for (&key, (at, descs)) in &self.lights.world {
+            out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc }));
+        }
+        let mut found = Vec::new();
+        for (h, e) in self.dynamic_effects.iter().enumerate() {
+            if e.current.is_empty() || self.dynamic[h].instance_count == 0 {
+                continue;
+            }
+            for (lp, key) in &e.current {
+                let d = self.lights.prefab(&self.effects_lib, &lp.effect, *key as u32);
+                if !d.is_empty() {
+                    found.push((h, *key, lp.lp.clone(), d));
+                }
+            }
+        }
+        for (h, key, lp, descs) in found {
+            let at = self.lp_matrix(h, &lp);
+            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc }));
+        }
+        out
     }
 
     /// Узел `start_node` переехал (`SetOriginAbs`).
     pub fn move_node(&mut self, key: u64, at: Mat4) {
         self.particles.move_to(key, at);
+        if let Some(w) = self.lights.world.get_mut(&key) {
+            w.0 = at;
+        }
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Move { key, at: at.w_axis.truncate() });
         }
@@ -1976,6 +2103,7 @@ impl Renderer {
     /// Узел `start_node` отпущен доиграть (`CanBeFree` у потомков, `InsertInRemoveIfFree`).
     pub fn free_node(&mut self, key: u64) {
         self.particles.stop(key, false);
+        self.lights.world.remove(&key);
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Stop { key, immediate: false });
         }
@@ -1984,6 +2112,7 @@ impl Renderer {
     /// Узел `start_node` убран сразу (`UnlinkNode` + `RemoveNode`): частицы пропадают, звук глохнет.
     pub fn remove_node(&mut self, key: u64) {
         self.particles.stop(key, true);
+        self.lights.world.remove(&key);
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Stop { key, immediate: true });
         }
@@ -2174,7 +2303,12 @@ impl Renderer {
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
         // Экземпляр в статике сжимается в точку и не виден.
         self.queue.write_buffer(&self.models[mi].instances, inst as u64 * 64, bytemuck::cast_slice(&Mat4::from_scale(Vec3::ZERO).to_cols_array()));
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, chunks, anim: Some(Box::new(anim)) });
+        let radius = self.models[mi].radius;
+        if let Some(c) = self.models[mi].cpu.get_mut(inst as usize) {
+            let old = std::mem::replace(c, Mat4::from_scale(Vec3::ZERO).to_cols_array());
+            self.lights.moved(&old, c, radius);
+        }
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
         // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
         // не уходит (её не отпускают).
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
@@ -2378,6 +2512,11 @@ impl Renderer {
             }
             self.placement_last.insert(placement, transform);
             self.queue.write_buffer(&self.models[*model].instances, *instance as u64 * 64, bytemuck::cast_slice(&transform.to_cols_array()));
+            let radius = self.models[*model].radius;
+            if let Some(c) = self.models[*model].cpu.get_mut(*instance as usize) {
+                let old = std::mem::replace(c, transform.to_cols_array());
+                self.lights.moved(&old, c, radius);
+            }
         }
     }
 
@@ -2730,6 +2869,13 @@ impl Renderer {
             None => self.globals.prev_camera[3] = 0.0,
         }
         self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, self.graphics.reflections as u8 as f32, 0.0];
+        // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
+        // младший байт цвета погоды): днём 0,3, ночью ~1.
+        let improved = self.graphics.lights == crate::graphics::Lights::Improved;
+        let sources = self.light_sources();
+        let strength = 1.3 - self.globals.specular[2];
+        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved);
+        self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, 0.0];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
         // туда же и при середине: из этой текстуры кадр берёт история.
@@ -2792,6 +2938,9 @@ impl Renderer {
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "тени");
             }
+        }
+        if !light_views.is_empty() {
+            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.dynamic, &light_views);
         }
         lap(2, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.

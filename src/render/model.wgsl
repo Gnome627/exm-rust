@@ -240,5 +240,10 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (g.weather.w > 0.5) {
         return vec4<f32>(color, 1.0);
     }
-    return vec4<f32>(apply_fog(color, in.world), tex.a);
+    // Источники света (опция «Источники света»): фонари и фары.
+    var ls = vec3<f32>(0.0);
+    if (g.lights.x > 0.5) {
+        ls = light_sum(in.world, n);
+    }
+    return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), tex.a);
 }

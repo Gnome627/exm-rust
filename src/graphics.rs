@@ -32,10 +32,23 @@ pub enum Reflections {
     Ssr,
 }
 
+/// Источники света: фонари на столбах (`LightObj`, включаются, когда погода гасит тени) и фары машин (прожектор
+/// `SgProjectorNode` на `LP_PROJECTOR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lights {
+    /// Как у оригинала (`LightsServer`, `ProjectorsServer`, шейдеры `lslight.fx`, `objectlight.fx`, `objectprojector.fx`):
+    /// освещённое светлеет до двух раз (смешивание `DESTCOLOR, ONE`: кадр × (1 + свет)), сквозь препятствия, без теней.
+    Original,
+    /// Свет ложится на цвет поверхности (текстура × свет) с затуханием по расстоянию, а предметы на его пути отбрасывают
+    /// тень: у фонаря — кубическая карта теней на шесть граней, у фары — карта по её конусу.
+    Improved,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
     pub lighting: Lighting,
     pub reflections: Reflections,
+    pub lights: Lights,
     /// Солнце на небе: диск и ореол, за облаками тускнеет.
     pub sun: bool,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
@@ -44,7 +57,7 @@ pub struct Graphics {
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, sun: true, brightness: 0.5 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, sun: true, brightness: 0.5 }
     }
 }
 
@@ -79,6 +92,13 @@ pub const CHOICES: &[Choice] = &[
                 _ => Reflections::Cubemap,
             }
         },
+    },
+    Choice {
+        key: "exm_lights",
+        label: "Источники света",
+        values: &["Оригинальные", "Улучшенные"],
+        get: |g| (g.lights == Lights::Improved) as usize,
+        set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
     },
 ];
 
@@ -132,8 +152,8 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2");
-        assert_eq!((g.lighting, g.sun, g.reflections), (Lighting::Enhanced, false, Reflections::Ssr));
+        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2,lights=1");
+        assert_eq!((g.lighting, g.sun, g.reflections, g.lights), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved));
         assert!((g.brightness - 0.7).abs() < 1e-6);
         let mut back = Graphics::default();
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {

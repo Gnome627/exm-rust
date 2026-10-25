@@ -23,9 +23,20 @@ pub struct Prefab {
     pub variants: Vec<Vec<SoundNode>>,
     /// Системы частиц вариантов (`SgParticlesNode`: `id` сервера частиц) и узел ли это `SgParticlesOpaqueNode`.
     pub particles: Vec<Vec<(String, bool)>>,
+    /// Источники света вариантов: точечный свет (`SgPointLightSourceNode`, `id` в `LightsServer`) или прожектор
+    /// (`SgProjectorNode`, `id` в `ProjectorsServer`; `true`) — фары машин на `LP_PROJECTOR`.
+    pub lights: Vec<Vec<(String, bool)>>,
 }
 
 impl Prefab {
+    /// Источники света варианта по случайному числу `r` (тот же вариант, что у частиц).
+    pub fn light_ids(&self, r: u32) -> &[(String, bool)] {
+        if self.lights.is_empty() {
+            return &[];
+        }
+        &self.lights[r as usize % self.lights.len()]
+    }
+
     /// Источники звука варианта по случайному числу `r`.
     /// Системы частиц варианта по случайному числу `r`.
     pub fn particle_ids(&self, r: u32) -> &[(String, bool)] {
@@ -88,6 +99,9 @@ impl Library {
                     let mut ps = Vec::new();
                     collect_particles(node, &mut ps);
                     p.particles.push(ps);
+                    let mut ls = Vec::new();
+                    collect_lights(node, &mut ls);
+                    p.lights.push(ls);
                 };
                 if multi {
                     for c in n.children_named("Node") {
@@ -150,6 +164,19 @@ fn collect_particles(n: &xml::Element, out: &mut Vec<(String, bool)>) {
     }
     for c in n.children_named("Node") {
         collect_particles(c, out);
+    }
+}
+
+/// Источники света в заготовке: сам узел и потомки (`SgPointLightSourceNode`, `SgProjectorNode` — `true`).
+fn collect_lights(n: &xml::Element, out: &mut Vec<(String, bool)>) {
+    let class = n.attr("class").map(str::trim);
+    if matches!(class, Some("SgPointLightSourceNode" | "SgProjectorNode")) {
+        if let Some(id) = n.attr("id") {
+            out.push((id.trim().to_string(), class == Some("SgProjectorNode")));
+        }
+    }
+    for c in n.children_named("Node") {
+        collect_lights(c, out);
     }
 }
 
@@ -232,6 +259,12 @@ mod tests {
         // Повтор имени — последняя (только частицы); у `multi` — несколько вариантов.
         assert!(lib.prefab("ET_PS_VEHICLESPARKLE").unwrap().sounds(0).is_empty());
         assert!(lib.prefab("ET_PS_WOODVEHICLEHIT").unwrap().variants.len() > 1);
+        // Источники света: прожектор фар на `LP_PROJECTOR`, точечный свет с бликом линзы.
+        assert_eq!(lib.prefab("ET_PS_PROJECTOR_TANK").unwrap().light_ids(0), &[("PS_PROJECTOR".to_string(), true)]);
+        let lens = lib.prefab("ET_LS_LIGHT_YELLOW_LENS").unwrap();
+        assert_eq!(lens.light_ids(0), &[("LS_LIGHT_YELLOW".to_string(), false)]);
+        assert_eq!(lens.particle_ids(0).len(), 1);
+        assert!(lib.prefab("ET_PS_BUMBLEBEE_FIRE").unwrap().light_ids(0).is_empty());
         let mv = lib.action_effects("bumblebee01gun", crate::anim::MOVE1);
         assert!(mv.iter().any(|e| e.lp == "LP_FIRE01" && e.effect == "ET_PS_BUMBLEBEE_FIRE" && e.restart && !e.immediate));
         let mut m = ModelEffects::default();
