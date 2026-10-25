@@ -325,6 +325,10 @@ pub struct World {
     pub ground_origin: HashMap<i32, i32>,
     /// Квестовые предметы игрока (`Player::m_questItemPrototypeNames`).
     pub quest_items: Vec<String>,
+    /// Сколько безымянных машин игрок получил (`Player::m_curNumForVehicleWithoutName`, `NumVehicleWithoutName` сейва).
+    pub vehicles_without_name: i32,
+    /// Остаток жизни ящиков из сейва (`ChestLifeTime`): бой берёт его, ставя ящик в мир.
+    pub chest_life: HashMap<i32, f32>,
     /// Машин, уничтоженных игроком на этой карте (статистика `VehiclesKilled<карта>`): от неё зависит,
     /// выпадает ли груз из остова.
     /// Товары зданий города (`Workshop::m_articles`) по номеру здания и товары прототипов городов
@@ -480,11 +484,19 @@ pub struct Passed {
     /// (по ним сейв решает, какие поля писать).
     pub speeds: Vec<(i32, Speeds)>,
     pub src: Vec<(i32, xml::Element)>,
+    /// Сцепки тягач — прицеп (`Vehicle::m_trailerObjId`: прицеп едет с тягачом, `SetPassedToAnotherMapStatus`).
+    pub trailers: Vec<(i32, i32)>,
+    /// Своё управление орудиями машины и «отвлекается ли» она (у оригинала — поля самой машины, `SetCustomControlEnabled`,
+    /// `SetCanBeDistractedFromMoving`): спутник везёт их с собой.
+    pub custom_weapons: Vec<(i32, (i32, Vec3, i32))>,
+    pub custom_fire: Vec<(i32, (bool, i32))>,
+    pub distractable: Vec<i32>,
     pub schwarz: Vec<(i32, u32)>,
     pub controllers: Vec<(i32, crate::companions::Controller)>,
     pub god: Vec<i32>,
     pub immortal: Vec<i32>,
     pub quest_items: Vec<String>,
+    pub vehicles_without_name: i32,
     pub time: GameTime,
     pub relations: crate::game::SharedRelations,
 }
@@ -734,8 +746,16 @@ impl World {
                     self.rope_links.insert(name, ropes);
                 }
             }
+            if kind == Kind::Chest {
+                if let Some(l) = obj.child("Runtime").and_then(|r| r.attr_f32("ChestLifeTime")) {
+                    self.chest_life.insert(id, l);
+                }
+            }
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
+                if let Some(n) = obj.child("Runtime").and_then(|r| r.attr("NumVehicleWithoutName")).and_then(|v| v.trim().parse().ok()) {
+                    self.vehicles_without_name = n;
+                }
             }
             if self.entities[id as usize].class == "Town" {
                 let vehicles = game.prototype_attr(&self.entities[id as usize].prototype, "Vehicles").unwrap_or("").to_string();
@@ -1147,7 +1167,7 @@ impl World {
             }
         }
         ids.sort_unstable();
-        let mut p = Passed { player, quest_items: std::mem::take(&mut self.quest_items), time: self.time, relations: self.relations.clone(), ..Default::default() };
+        let mut p = Passed { player, quest_items: std::mem::take(&mut self.quest_items), vehicles_without_name: self.vehicles_without_name, time: self.time, relations: self.relations.clone(), ..Default::default() };
         for &id in &ids {
             let mut hole = Entity::new(String::new(), String::new(), String::new(), Kind::Other, -1, None);
             (hole.id, hole.alive) = (id, false);
@@ -1172,6 +1192,18 @@ impl World {
             }
             if let Some(v) = self.src.remove(&id) {
                 p.src.push((id, v));
+            }
+            if let Some(t) = self.trailers.remove(&id) {
+                p.trailers.push((id, t));
+            }
+            if let Some(v) = self.custom_weapons.remove(&id) {
+                p.custom_weapons.push((id, v));
+            }
+            if let Some(v) = self.custom_fire.remove(&id) {
+                p.custom_fire.push((id, v));
+            }
+            if self.distractable.remove(&id) {
+                p.distractable.push(id);
             }
             if let Some(v) = self.schwarz.remove(&id) {
                 p.schwarz.push((id, v));
@@ -1218,11 +1250,20 @@ impl World {
         self.gadgets.extend(p.gadgets);
         self.speeds.extend(p.speeds);
         self.src.extend(p.src);
+        // Прицеп встаёт к тягачу заново (`_AttachExistingTrailer` с постановкой на сцепку): его место — со старой карты.
+        for &(_, t) in &p.trailers {
+            self.new_trailers.insert(t);
+        }
+        self.trailers.extend(p.trailers);
+        self.custom_weapons.extend(p.custom_weapons);
+        self.custom_fire.extend(p.custom_fire);
+        self.distractable.extend(p.distractable);
         self.schwarz.extend(p.schwarz);
         self.controllers.extend(p.controllers);
         self.god.extend(p.god);
         self.immortal.extend(p.immortal);
         self.quest_items = p.quest_items;
+        self.vehicles_without_name = p.vehicles_without_name;
         self.time = p.time;
         self.relations = p.relations;
         self.player = Some(p.player);
@@ -1861,6 +1902,16 @@ impl World {
         Some(o)
     }
 
+    /// `Player::AddChild` машины: безымянная получает имя `PlayerVehicle_<игрок>_<n>` — по нему её находят триггеры и сейв.
+    pub fn name_player_vehicle(&mut self, vehicle: i32) {
+        let Some(player) = self.player else { return };
+        if self.get(vehicle).is_some_and(|e| e.name.is_empty() && matches!(e.kind, Kind::Vehicle(_))) {
+            let name = format!("PlayerVehicle_{player}_{}", self.vehicles_without_name);
+            self.vehicles_without_name += 1;
+            self.rename(vehicle, &name);
+        }
+    }
+
     /// Пересадить игрока на другую машину (`Player::ChangeVehicleByExisting` без удаления прежней):
     /// прежняя перестаёт быть ребёнком игрока, новая встаёт на её место с её поворотом и
     /// группировкой. Бой пересоберёт машину игрока по новой (`Drive::rebuild_player`). Возвращает
@@ -1878,6 +1929,7 @@ impl World {
             e.kind = Kind::Vehicle(None);
         }
         self.adopt(player, new);
+        self.name_player_vehicle(new);
         let place = old.and_then(|o| self.get(o)).map(|e| (e.pos, e.rot, e.belong));
         let e = &mut self.entities[new as usize];
         if let Some((pos, rot, belong)) = place {

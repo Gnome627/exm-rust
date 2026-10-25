@@ -946,6 +946,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         let s = shared(lua);
                         let w = &mut s.borrow_mut().world;
                         w.adopt(id, c);
+                        if w.player == Some(id) {
+                            w.name_player_vehicle(c);
+                        }
                         // Ящик берёт ребёнка на склад (`Chest::AddChild`).
                         if w.get(id).is_some_and(|e| e.kind == crate::world::Kind::Chest) && w.get(c).is_some_and(|e| e.holder.is_none()) {
                             w.repo_add_object(id, c);
@@ -2833,9 +2836,18 @@ impl Script {
         {
             let mut sh = self.shared.borrow_mut();
             let sh = &mut *sh;
+            // Что у оригинала живёт всю игру, а не с картой: статистика, группы оружия (`WeaponGroupManager` интерфейса) и
+            // имена целей поручений «уничтожить» (`DynamicQuestDestroy::m_namesForTargets` — статический). Раньше группы
+            // оружия сбрасывались каждым переездом.
             let stats = std::mem::take(&mut sh.world.stats);
+            let groups = std::mem::take(&mut sh.world.weapon_groups);
+            let names = std::mem::take(&mut sh.world.dynamic.names);
             sh.world = world;
             sh.world.stats = stats;
+            sh.world.weapon_groups = groups;
+            if sh.world.dynamic.names.is_empty() {
+                sh.world.dynamic.names = names;
+            }
             sh.save_allowed = true;
             sh.triggers.clear();
             sh.ais.clear();
@@ -3854,6 +3866,7 @@ mod tests {
                 arm_loads: HashMap::new(),
                 boss_nodes: HashMap::new(),
                 headlights: std::collections::HashSet::new(),
+                chest_life: HashMap::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),
                 wanderers: &[],

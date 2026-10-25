@@ -150,7 +150,7 @@ pub struct CaravanAsk {
 pub struct Manager {
     pub quests: BTreeMap<i32, Quest>,
     pub towns: BTreeMap<i32, TownState>,
-    names: Vec<String>,
+    pub names: Vec<String>,
     pub protos: [Proto; 5],
     probability: f32,
     /// Игрок взял охоту (`Player::m_huntQuestIsTaken`): других охот ему не предлагают.

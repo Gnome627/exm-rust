@@ -234,6 +234,8 @@ pub struct Snapshot<'a> {
     pub boss_nodes: HashMap<i32, (bool, Vec<Element>)>,
     /// Машины с включёнными фарами (`Headlights` в `Runtime`).
     pub headlights: std::collections::HashSet<i32>,
+    /// Сколько секунд ещё лежат ящики с временем жизни (`Chest::SaveRuntimeValues`: `ChestLifeTime`).
+    pub chest_life: HashMap<i32, f32>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
     pub part_anims: &'a HashMap<i32, Vec<(String, usize, i32)>>,
     /// Повреждения мешей частей машин боя (`VehiclePart::SaveRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
@@ -361,6 +363,8 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             if !w.quest_items.is_empty() {
                 n.add(Element::new("QuestItems")).set("PrototypeNames", w.quest_items.join(" "));
             }
+            // `Player::SaveRuntimeValues`: счётчик имён безымянных машин игрока.
+            n.child_or_add("Runtime").set("NumVehicleWithoutName", w.vehicles_without_name);
         }
         Kind::Location => {
             if w.inactive.contains(&id) {
@@ -469,6 +473,9 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     // Фары (`Vehicle::SaveRuntimeValues`: `Headlights`, только включённые).
     if s.headlights.contains(&id) {
         n.child_or_add("Runtime").set("Headlights", 1);
+    }
+    if let Some(life) = s.chest_life.get(&id) {
+        n.child_or_add("Runtime").set("ChestLifeTime", format!("{life:.3}"));
     }
     // Остов (`Vehicle::SaveRuntimeValues`): сколько прошло с гибели, вид урона, сколько частей слетело.
     if let Some((since, damage, blown)) = s.unit_parts.get(&id).and_then(|u| u.wreck) {
@@ -766,6 +773,8 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
     let mut d = Element::new("DynamicScene");
     d.set("PhysicTimeAccumulator", "0.000");
     d.children.push(w.relations.borrow().save_xml());
+    // Имена целей поручений «уничтожить» (`DynamicQuestDestroy::SaveNamesForTargetsToXml`): читались, но не писались.
+    d.add(Element::new("TargetNamesForDestroy")).set("Names", w.dynamic.names.join(" "));
     for e in w.entities.iter().filter(|e| e.alive && e.parent.is_none() && e.holder.is_none()) {
         // Прилавки — внутри зданий.
         if e.prototype.is_empty() && e.class == "GeomRepository" {

@@ -2705,10 +2705,11 @@ impl Drive {
     }
 
     /// Поставить в мир ящик-объект (ящики сцены, ящик с тем, что не влезло в машину): на землю.
-    fn add_chest(&mut self, game: &Game, level: &Level, entity: i32, prototype: &str, pos: Vec3) {
+    fn add_chest(&mut self, game: &Game, level: &Level, entity: i32, prototype: &str, pos: Vec3, saved: Option<f32>) {
         let ground = level.terrain.height(pos.x, pos.z);
         let at = Vec3::new(pos.x, pos.y.max(ground) + CHEST_HALF.y, pos.z);
-        let life = game.prototype_f32(prototype, "LifeTime").filter(|&l| l > 0.0);
+        // Остаток жизни из сейва (`Chest::LoadRuntimeValues`: `ChestLifeTime`), иначе полный срок прототипа.
+        let life = game.prototype_f32(prototype, "LifeTime").filter(|&l| l > 0.0).map(|l| saved.unwrap_or(l));
         let body = self.physics.spawn_debris(Mat4::from_translation(at), Vec3::ZERO, CHEST_HALF, Vec3::ZERO, Vec3::ZERO, 15.0);
         self.chests.push(Chest { entity, body, handle: None, life, gone: false });
     }
@@ -4438,7 +4439,8 @@ impl Drive {
         // Ящики сцены (тайники, грузы): тела на земле, содержимое — уже на их складах.
         let scene_chests: Vec<(i32, String, Vec3)> = w.entities.iter().filter(|e| e.kind == Kind::Chest && e.alive && e.holder.is_none()).map(|e| (e.id, e.prototype.clone(), e.pos)).collect();
         for (id, proto, pos) in scene_chests {
-            self.add_chest(game, level, id, &proto, pos);
+            let saved = w.chest_life.remove(&id);
+            self.add_chest(game, level, id, &proto, pos, saved);
         }
         let started = std::time::Instant::now();
         let passage = carry.as_ref().map(|c| c.passage.clone());
@@ -4648,6 +4650,7 @@ impl Drive {
                 .chain(self.pending_unit_parts(game, &sh.world))
                 .collect(),
             ais: &sh.ais,
+            chest_life: self.chests.iter().filter(|c| !c.gone).filter_map(|c| Some((c.entity, c.life?))).collect(),
             headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
             part_anims: anims,
             part_groups: std::iter::once(Who::Player)
@@ -5852,7 +5855,8 @@ impl Drive {
                         }
                     }
                 }
-                self.add_chest(game, level, id, &proto, pos);
+                let saved = shared.borrow_mut().world.chest_life.remove(&id);
+                self.add_chest(game, level, id, &proto, pos, saved);
                 continue;
             }
             if game.prototype_attr(&proto, "Class") == Some("BossMetalArm") {
