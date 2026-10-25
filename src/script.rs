@@ -3886,6 +3886,7 @@ mod tests {
                 arm_loads: HashMap::new(),
                 boss_nodes: HashMap::new(),
                 headlights: std::collections::HashSet::new(),
+                motions: HashMap::new(),
                 chest_life: HashMap::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),

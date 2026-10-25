@@ -107,6 +107,17 @@ pub struct Motion {
     recent_rpm: std::collections::VecDeque<f32>,
 }
 
+/// Ход машины в сейве (`Runtime` машины: `LinearVelocity`, `AngularVelocity`, `CurrentGear`, `EngineRPM`; колёса —
+/// `Wheels/WheelInfo/Wheel`: место, поворот, скорости). Скорости — мировые, как `dBodyGetLinearVel`/`AngularVel`.
+#[derive(Clone, Debug, Default)]
+pub struct SavedMotion {
+    pub lin: Vec3,
+    pub ang: Vec3,
+    pub wheels: Vec<Option<(Vec3, Quat, Vec3, Vec3)>>,
+    pub gear: Option<usize>,
+    pub rpm: Option<f32>,
+}
+
 /// Обо что ударился корпус машины.
 #[derive(Clone, Copy)]
 pub enum Obstacle {
@@ -1226,6 +1237,51 @@ impl Physics {
                 .collect()
         });
         Motion { lin: *chassis.linvel(), ang: *chassis.angvel(), wheels, gear: car.gear, rpm: car.rpm, avg_rpm: car.avg_rpm, recent_rpm: car.recent_rpm.clone() }
+    }
+
+    /// Ход машины для сейва (`PhysicObj::SaveRuntimeValues`, `Vehicle::SaveRuntimeValues`): скорости корпуса, колёса
+    /// по номеру (место, поворот, скорости — узел `Wheel`), передача и обороты.
+    pub fn saved_motion(&self, car: &Car) -> SavedMotion {
+        let v = |x: &Vector3<f32>| Vec3::new(x.x, x.y, x.z);
+        let chassis = &self.bodies[car.body];
+        let wheels = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| {
+            ws.iter()
+                .map(|w| {
+                    w.as_ref().map(|w| {
+                        let b = &self.bodies[w.body];
+                        let (t, q) = (b.position().translation.vector, b.position().rotation.coords);
+                        (Vec3::new(t.x, t.y, t.z), Quat::from_xyzw(q.x, q.y, q.z, q.w), v(b.linvel()), v(b.angvel()))
+                    })
+                })
+                .collect()
+        });
+        SavedMotion { lin: v(chassis.linvel()), ang: v(chassis.angvel()), wheels, gear: Some(car.gear), rpm: Some(car.rpm) }
+    }
+
+    /// Ход из сейва (`LoadRuntimeValues`) на только что собранную машину: скорости корпуса и колёс, передача, обороты.
+    /// Колёса остаются на местах крепления (их ставит сборка) — место из сейва не берётся: у машин команд оригинал
+    /// пишет его в осях команды, а подвеска сядет за шаг.
+    pub fn set_saved_motion(&mut self, car: &mut Car, m: &SavedMotion) {
+        let chassis = &mut self.bodies[car.body];
+        chassis.set_linvel(Vector3::new(m.lin.x, m.lin.y, m.lin.z), true);
+        chassis.set_angvel(Vector3::new(m.ang.x, m.ang.y, m.ang.z), true);
+        let wheels: Vec<Option<RigidBodyHandle>> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().map(|w| w.as_ref().map(|w| w.body)).collect());
+        for (i, wb) in wheels.into_iter().enumerate() {
+            let Some(wb) = wb else { continue };
+            let b = &mut self.bodies[wb];
+            let (lin, ang) = m.wheels.get(i).copied().flatten().map_or((m.lin, None), |(_, _, l, a)| (l, Some(a)));
+            b.set_linvel(Vector3::new(lin.x, lin.y, lin.z), true);
+            if let Some(a) = ang {
+                b.set_angvel(Vector3::new(a.x, a.y, a.z), true);
+            }
+        }
+        if let Some(g) = m.gear {
+            car.gear = g.min(GEAR_RATIOS.len() - 1);
+        }
+        if let Some(r) = m.rpm {
+            car.rpm = r;
+            car.avg_rpm = r;
+        }
     }
 
     /// Перенести ход на машину. Колёса — только если их столько же и стоят они так же (та же машина).
