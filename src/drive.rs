@@ -5611,9 +5611,9 @@ impl Drive {
             let props = self.zone_props;
             let ask = {
                 let strength = || {
-                    let money = shared.borrow().world.get(shared.borrow().world.player.unwrap_or(-1)).map_or(0, |e| e.money);
-                    let include_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
-                    let player = self.player.schwarz(game) + if include_money { money.max(0) as f32 } else { 0.0 };
+                    // `_GetPlayerSchwarz` — сила машины игрока (`Vehicle::GetSchwarz`), без денег: деньги прибавляет только
+                    // `Player::GetSchwarz` (награды поручений). С деньгами банды выходили крупнее и чаще.
+                    let player = self.player.schwarz(game);
                     // Враги в шаре обзора игрока (`GetNearbyObstacles`).
                     let enemies: f32 = (0..self.others.len())
                         .map(Who::Other)
