@@ -1075,6 +1075,8 @@ impl Inventory {
             g.scroll = 0.0;
         }
         if let Some(s) = self.shop.as_mut() {
+            // Режим списка — из профиля (`WareWnd::OnCurProfileChanged`).
+            s.full = script.shared.borrow().help.ware_full;
             s.setup(ui, game, &script.shared.borrow().world, b, &t.name);
         }
         self.refresh(ui, drive, game);
@@ -2079,6 +2081,9 @@ impl Inventory {
             if let (Some((_, true)), true, Some(script)) = (&hit, mode, drive.script.as_ref()) {
                 if let Some(s) = self.shop.as_mut() {
                     s.toggle_mode(ui, game, &script.shared.borrow().world);
+                    // `OnModeBtnClicked`: режим пишется в профиль (`PP_WARELIST_MODE`).
+                    let mut sh = script.shared.borrow_mut();
+                    (sh.help.ware_full, sh.help.dirty) = (s.full, true);
                 }
             }
         }

@@ -35,6 +35,8 @@ pub struct Settings {
     pub autohelp: bool,
     /// Экраны, справка которых уже показана (`PP_HELP_ID_*` = 1): имена справки (`HELP_ID_INVENTORY`…).
     pub help_shown: std::collections::BTreeSet<String>,
+    /// `PP_WARELIST_MODE`: 0 — список товаров магазина показывает все товары (`MODE_FULL`), 1 — только продаваемые.
+    pub ware_full: bool,
 }
 
 /// Папка записи движка.
@@ -136,6 +138,7 @@ impl Settings {
             replies: 1.0,
             autohelp: false,
             help_shown: Default::default(),
+            ware_full: false,
         };
         if let Ok(doc) = xml::load(&dir(&game.root).join("config.xml")) {
             for (k, v) in &doc.attrs {
@@ -154,6 +157,7 @@ impl Settings {
     pub fn load_profile(&mut self, game: &Game, root: &Path, profile: &str) {
         (self.difficulty, self.mouse_sensitivity, self.flip_x, self.flip_y, self.replies, self.autohelp) = (1, 0.5, false, false, 1.0, false);
         self.help_shown.clear();
+        self.ware_full = false;
         for (id, v) in profile_params(&profile_file(game, profile)) {
             self.apply_param(&id, &v);
         }
@@ -183,6 +187,7 @@ impl Settings {
             "PP_MOUSE_YAXIS_FLIP" => self.flip_y = b,
             "PP_NUM_RADIO_REPLIES_COEFF" => self.replies = f.unwrap_or(self.replies),
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
+            "PP_WARELIST_MODE" => self.ware_full = v == "0",
             _ => {
                 if self.graphics.apply_param(id, v) {
                     return;
@@ -242,13 +247,14 @@ impl Settings {
         std::fs::create_dir_all(&d)?;
         let shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
         let text = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<profile\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\"{shown} />\n",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<profile\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\"\n\tPP_WARELIST_MODE=\"{}\"{shown} />\n",
             self.difficulty,
             self.mouse_sensitivity,
             self.flip_x as u8,
             self.flip_y as u8,
             self.replies,
-            self.autohelp as u8
+            self.autohelp as u8,
+            if self.ware_full { 0 } else { 1 }
         );
         std::fs::write(d.join("settings.xml"), text)
     }
@@ -279,8 +285,9 @@ mod tests {
         s.apply_param("mus_Volume", "42");
         s.apply_param("exm_lighting", "1");
         s.apply_param("gammaGamma", "0.63");
+        s.apply_param("PP_WARELIST_MODE", "0");
         s.clamp(&game);
-        assert_eq!((s.difficulty, s.flip_y, s.music), (3, true, 42));
+        assert_eq!((s.difficulty, s.flip_y, s.music, s.ware_full), (3, true, 42, true));
         assert_eq!(s.graphics.lighting, crate::graphics::Lighting::Enhanced);
         // Запись и чтение — во временной папке, не в корне игры.
         let tmp = std::env::temp_dir().join(format!("exm_settings_test_{}", std::process::id()));

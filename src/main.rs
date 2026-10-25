@@ -595,6 +595,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         let mut sh = sc.shared.borrow_mut();
                         if !sh.help.inited {
                             (sh.help.autohelp, sh.help.shown, sh.help.inited) = (menu.settings.autohelp, menu.settings.help_shown.clone(), true);
+                            sh.help.ware_full = menu.settings.ware_full;
                         }
                         sh.help.dirty = false;
                     }
@@ -1735,9 +1736,11 @@ impl App {
                 let mut sh = sc.shared.borrow_mut();
                 if !sh.help.inited {
                     (sh.help.autohelp, sh.help.shown, sh.help.inited) = (menu.settings.autohelp, menu.settings.help_shown.clone(), true);
+                    sh.help.ware_full = menu.settings.ware_full;
                 }
                 if std::mem::take(&mut sh.help.dirty) {
                     (menu.settings.autohelp, menu.settings.help_shown) = (sh.help.autohelp, sh.help.shown.clone());
+                    menu.settings.ware_full = sh.help.ware_full;
                     if let Some(p) = menu.profile.clone() {
                         if let Err(e) = menu.settings.save_profile(&self.game.root, &p) {
                             eprintln!("профиль {p}: {e}");
