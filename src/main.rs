@@ -745,7 +745,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // `EXM_DEBUG_RADIO=1`: сообщения радио (группировка, вид, реплика) — в лог.
                     if std::env::var("EXM_DEBUG_RADIO").is_ok() {
                         drive.collect_effects = true;
-                        drive.effects.clear();
+                        drive.take_effects();
                         for (b, k, m) in std::mem::take(&mut drive.radio) {
                             println!("t={:.1} с: радио — группировка {b}, вид {k}, {m}", i as f32 * physics::STEP);
                         }
@@ -1590,7 +1590,7 @@ impl App {
             drive.collect_effects = true;
             state.renderer.collect_effects = true;
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
-            audio.once(std::mem::take(&mut drive.effects).into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
+            audio.once(drive.take_effects().into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
             audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());

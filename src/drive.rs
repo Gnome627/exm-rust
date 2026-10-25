@@ -1984,6 +1984,8 @@ pub struct Drive {
     pub fight_events: Vec<u8>,
     /// Разовые эффекты в мире (`CreateEffectNode`): рендер рождает их частицы в `sync`, звук окна забирает потом.
     pub effects: Vec<(String, Mat4)>,
+    /// Сколько первых из `effects` уже рождены частицами (`spawn_effects`).
+    effects_spawned: usize,
     /// Эффекты скриптов (`CreateEffectTTLed`…) после того, как их частицы родились, — звуку окна.
     pub script_effects: Vec<(String, Vec3, Option<f32>)>,
     /// Осколки систем `PhysicModel` (`particleSplinter`): тело, модель, сколько жить, масштаб.
@@ -2222,6 +2224,7 @@ impl Drive {
             no_battle: 0.0,
             fight_events: Vec::new(),
             effects: Vec::new(),
+            effects_spawned: 0,
             script_effects: Vec::new(),
             splinters: Vec::new(),
             collect_effects: false,
@@ -3165,6 +3168,28 @@ impl Drive {
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
 
+    /// Частицы разовых эффектов (`Drive::effects`), ещё не рождённые. Зовётся и в начале `sync`, и в конце: эффекты,
+    /// добавленные посреди `sync` (взрыв бочки `BreakEffect`, поломка части), в окне иначе забирал звук до следующего
+    /// `sync` — взрыв звучал, а частиц не было.
+    fn spawn_effects(&mut self, game: &Game, renderer: &mut Renderer) {
+        let from = self.effects_spawned.min(self.effects.len());
+        for (name, at) in &self.effects[from..] {
+            renderer.spawn_effect(game, name, *at, None);
+        }
+        if self.collect_effects {
+            self.effects_spawned = self.effects.len();
+        } else {
+            self.effects.clear();
+            self.effects_spawned = 0;
+        }
+    }
+
+    /// Разовые эффекты для звука окна (частицы им уже рождены).
+    pub fn take_effects(&mut self) -> Vec<(String, Mat4)> {
+        self.effects_spawned = 0;
+        std::mem::take(&mut self.effects)
+    }
+
     /// Частицы разовых эффектов боя и скриптов, модели частиц, осколки `PhysicModel` (`particleSplinter`: модель с
     /// массой, своей физикой и таймером гибели).
     fn sync_effects(&mut self, game: &Game, renderer: &mut Renderer) {
@@ -3182,12 +3207,7 @@ impl Drive {
                 None => s.key = Some(renderer.start_node(game, &s.effect, at)),
             }
         }
-        for (name, at) in &self.effects {
-            renderer.spawn_effect(game, name, *at, None);
-        }
-        if !self.collect_effects {
-            self.effects.clear();
-        }
+        self.spawn_effects(game, renderer);
         let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().effects)).unwrap_or_default();
         for (name, at, ttl) in &scripted {
             renderer.spawn_effect(game, name, Mat4::from_translation(*at), *ttl);
@@ -6555,6 +6575,7 @@ impl Drive {
             renderer.set_placement(placement, transform);
         }
         renderer.set_contours(self.contours(game, level));
+        self.spawn_effects(game, renderer);
         lap(7, &mut self.sync_prof);
     }
 
