@@ -1871,9 +1871,8 @@ impl Inventory {
             return;
         }
         self.update_bunches(ui, drive, game);
-        if self.hover.is_none() && self.held.is_none() {
-            self.hover = self.garage.as_ref().filter(|g| g.shown(ui)).and_then(|g| g.row_obj_at(ui, self.mouse.0, self.mouse.1));
-        }
+        // Строки кабин и кузовов мастерской (`CBButton`) сведений не показывают: их картинка — `RepositoryItemWnd`, но
+        // всплывание у `ItemWnd` запускает только склад (`OnUpdateWhileNoDrag` его клеток), а список складом не является.
         let Some(obj) = self.hover else { return };
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
