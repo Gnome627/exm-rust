@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.40";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.41";
 
 mod camera;
 mod cinematic;
@@ -413,6 +413,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     }
     renderer.graphics = settings.graphics;
     println!("ресурсы загружены за {:.2} с", started.elapsed().as_secs_f32());
+    println!("сглаживание: выборок {} (видеокарта умеет {:?})", settings.graphics.samples(), graphics::supported_samples());
     print_info(&level, Some(&renderer));
 
     let target = renderer.device.create_texture(&wgpu::TextureDescriptor {

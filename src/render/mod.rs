@@ -32,8 +32,6 @@ const GRASS_DISTANCE: f32 = 260.0;
 /// Радиус атмосферы из настроек движка: насколько купол неба загибается к краям.
 const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
-/// Сглаживание краёв: без него тонкие ветки и заборы вдали рассыпаются в точки.
-const SAMPLES: u32 = 4;
 /// Тени: три каскада по глубине от камеры, у каждого своя карта.
 /// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
 pub const RENDER_PARTS: usize = 6;
@@ -229,10 +227,10 @@ pub struct ModelView {
     pub items: Vec<ViewItem>,
 }
 
-/// Текстура окна с моделью: размер, цели (MSAA-цвет, глубина), общие данные кадра окна, экземпляры.
+/// Текстура окна с моделью: размер, цели (MSAA-цвет — с MSAA, глубина), общие данные кадра окна, экземпляры.
 struct Preview {
     size: (u32, u32),
-    color: wgpu::TextureView,
+    color: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
     globals: wgpu::Buffer,
@@ -384,8 +382,11 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     depth: wgpu::TextureView,
-    /// Многовыборочный буфер цвета; в цель кадра он сводится в конце прохода.
-    color: wgpu::TextureView,
+    /// Многовыборочный буфер цвета; в цель кадра он сводится в конце прохода. Без MSAA его нет: сцена рисуется прямо в
+    /// цель.
+    color: Option<wgpu::TextureView>,
+    /// Выборок на точку у целей и конвейеров сцены сейчас (опция «Сглаживание», `Graphics::samples`).
+    samples: u32,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     background: wgpu::Color,
@@ -451,6 +452,8 @@ pub struct Renderer {
     /// Освобождённые подвижные по модели и скину — их отдают снова, а не заводят новые.
     dynamic_free: HashMap<ModelKey, Vec<usize>>,
     material_layout: wgpu::BindGroupLayout,
+    /// Набор привязок земли: на нём собираются конвейеры земли и подложки дорог (`set_samples`).
+    terrain_layout: wgpu::BindGroupLayout,
     repeat_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
     textures: TextureCache,
@@ -531,15 +534,35 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
         .request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("exm"),
-                // Метки времени — только для замера видеокарты (`gputime.rs`), если адаптер их умеет.
-                required_features: wgpu::Features::TEXTURE_COMPRESSION_BC | gputime::GpuTimer::features(&adapter),
+                // Метки времени — только для замера видеокарты (`gputime.rs`), если адаптер их умеет. MSAA 2× и 8× —
+                // умения конкретной видеокарты: без `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` wgpu даёт только 1 и 4.
+                required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
+                    | gputime::GpuTimer::features(&adapter)
+                    | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: Default::default(),
             },
             None,
         )
         .await?;
+    crate::graphics::set_supported_samples(sample_counts(&adapter, &device));
     Ok((adapter, device, queue))
+}
+
+/// Числа выборок MSAA, которые устройство умеет для всех целей сцены: цвет кадра (окно — `Bgra8Unorm` или
+/// `Rgba8Unorm`, снимок — `Rgba8Unorm`) и глубина.
+fn sample_counts(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Vec<u32> {
+    if !device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+        return vec![1, 4];
+    }
+    let formats = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm, DEPTH_FORMAT];
+    crate::graphics::SAMPLE_COUNTS
+        .into_iter()
+        .filter(|&n| formats.iter().all(|&f| {
+            let features = adapter.get_texture_format_features(f);
+            features.flags.sample_count_supported(n) && (n == 1 || f == DEPTH_FORMAT || features.flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE))
+        }))
+        .collect()
 }
 
 /// Имя спрайта кадра ролика.
@@ -574,13 +597,14 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &dds::Texture
     texture.create_view(&wgpu::TextureViewDescriptor { dimension, ..Default::default() })
 }
 
-fn attachment(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::TextureView {
+/// Цель прохода сцены: `samples` выборок на точку (опция «Сглаживание»).
+fn attachment(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32, samples: u32) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("attachment"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
-            sample_count: SAMPLES,
+            sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
             format,
             // Глубину кадра после сцены читает проход истории SSR (`ssr.rs`).
@@ -695,9 +719,14 @@ struct PipelineSpec<'a> {
     bias: bool,
     /// Подложка дороги: входы `vs_road`/`fs_road`, цвет пишется, глубина — нет.
     underlay: bool,
+    /// Шейдер моделей (`override A2C` в `model.wgsl`): `Some(true)` — альфа-тест покрытием выборок, если кадр с MSAA.
+    coverage: Option<bool>,
 }
 
-fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSpec) -> wgpu::RenderPipeline {
+fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, spec: PipelineSpec) -> wgpu::RenderPipeline {
+    let a2c = spec.coverage == Some(true) && samples > 1;
+    let constants: HashMap<String, f64> = spec.coverage.map(|_| ("A2C".to_string(), a2c as u8 as f64)).into_iter().collect();
+    let options = wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(spec.label),
         source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("globals.wgsl"), spec.source).into()),
@@ -714,7 +743,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSp
             module: &module,
             entry_point: Some(if spec.underlay { "vs_road" } else { "vs" }),
             buffers: spec.buffers,
-            compilation_options: Default::default(),
+            compilation_options: options.clone(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
@@ -724,7 +753,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSp
                 blend: spec.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-            compilation_options: Default::default(),
+            compilation_options: options,
         }),
         primitive: wgpu::PrimitiveState {
             // Как в Direct3D: лицевая грань обходится по часовой стрелке.
@@ -739,10 +768,78 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, spec: PipelineSp
             stencil: Default::default(),
             bias: if spec.bias { wgpu::DepthBiasState { constant: -8, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() },
         }),
-        multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+        multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: a2c, ..Default::default() },
         multiview: None,
         cache: None,
     })
+}
+
+/// Вершины моделей (`gam::Vertex`) и матрица экземпляра — у моделей, дорог, теней и обводки.
+const MODEL_BUFFERS: [wgpu::VertexBufferLayout; 2] = [
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<gam::Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 8 => Float32x2],
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: 64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
+    },
+];
+
+const SKY_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<SkyVertex>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32],
+};
+
+/// Конвейеры прохода сцены: их число выборок — опция «Сглаживание», при её смене они собираются заново
+/// (`Renderer::set_samples`).
+struct ScenePipelines {
+    sky: wgpu::RenderPipeline,
+    stars: wgpu::RenderPipeline,
+    terrain: wgpu::RenderPipeline,
+    model: wgpu::RenderPipeline,
+    model_two_sided: wgpu::RenderPipeline,
+    road: wgpu::RenderPipeline,
+    road_underlay: wgpu::RenderPipeline,
+    water: wgpu::RenderPipeline,
+    tracer: wgpu::RenderPipeline,
+}
+
+/// Наборы привязок, на которых стоят конвейеры сцены.
+struct SceneLayouts<'a> {
+    globals: &'a wgpu::BindGroupLayout,
+    sky: &'a wgpu::BindGroupLayout,
+    terrain: &'a wgpu::BindGroupLayout,
+    material: &'a wgpu::BindGroupLayout,
+}
+
+fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts) -> ScenePipelines {
+    fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
+        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
+    }
+    let stars_source = include_str!("sky.wgsl").replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
+    let model_layouts = [l.globals, l.material];
+    // Модели, дороги, трава: один шейдер, разные режимы. Покрытием выборок — только непрозрачные: у полотна дорог
+    // альфа — смешивание.
+    let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", include_str!("model.wgsl"), &model_layouts, &MODEL_BUFFERS, cull, blend) };
+    ScenePipelines {
+        sky: pipeline(device, format, samples, spec("sky", include_str!("sky.wgsl"), &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
+        stars: pipeline(device, format, samples, spec("stars", &stars_source, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
+        terrain: pipeline(device, format, samples, spec("terrain", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
+        model: pipeline(device, format, samples, model_spec(true, false)),
+        model_two_sided: pipeline(device, format, samples, model_spec(false, false)),
+        road: pipeline(device, format, samples, model_spec(true, true)),
+        road_underlay: pipeline(device, format, samples, PipelineSpec {
+            bias: true,
+            underlay: true,
+            ..spec("road underlay", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
+        }),
+        water: pipeline(device, format, samples, spec("water", include_str!("water.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
+        tracer: pipeline(device, format, samples, spec("tracer", include_str!("tracer.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
+    }
 }
 
 const POSITION_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
@@ -1036,7 +1133,9 @@ impl Renderer {
                 white.clone()
             }
         };
-        let ssr = ssr::SsrPass::new(&device);
+        // Сглаживание по умолчанию; выбранное игроком рендер ставит в первом кадре (`set_samples`), когда окно отдаст опции.
+        let samples = crate::graphics::Graphics::default().samples();
+        let ssr = ssr::SsrPass::new(&device, samples);
         let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&level.dir), &cascade_layout);
         let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history, &light_pass);
 
@@ -1044,34 +1143,6 @@ impl Renderer {
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
             entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1)],
-        });
-        let sky_pipeline = pipeline(&device, format, PipelineSpec {
-            label: "sky",
-            source: include_str!("sky.wgsl"),
-            layouts: &[&globals_layout, &sky_layout],
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<SkyVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32],
-            }],
-            cull: false,
-            blend: true,
-            bias: false,
-            underlay: false,
-        });
-        let stars_pipeline = pipeline(&device, format, PipelineSpec {
-            label: "stars",
-            source: &include_str!("sky.wgsl").replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs("),
-            layouts: &[&globals_layout, &sky_layout],
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<SkyVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32],
-            }],
-            cull: false,
-            blend: true,
-            bias: false,
-            underlay: false,
         });
         let sky = level.clouds.as_deref().and_then(|path| match dds::load(path) {
             Ok(tex) => {
@@ -1119,16 +1190,6 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
-        let terrain_pipeline = pipeline(&device, format, PipelineSpec {
-            label: "terrain",
-            source: include_str!("terrain.wgsl"),
-            layouts: &[&globals_layout, &terrain_layout],
-            buffers: &[POSITION_LAYOUT],
-            cull: true,
-            blend: false,
-            bias: false,
-            underlay: false,
-        });
         let (terrain_vertices, terrain_indices, terrain_index_count) = terrain_mesh(&device, level);
 
         // --- Модели, дороги, трава: один шейдер, разные режимы ---
@@ -1144,29 +1205,6 @@ impl Renderer {
                 texture_entry(6, wgpu::TextureViewDimension::Cube, float),
             ],
         });
-        let model_buffers = [
-            wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<gam::Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 8 => Float32x2],
-            },
-            wgpu::VertexBufferLayout {
-                array_stride: 64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
-            },
-        ];
-        let model_layouts = [&globals_layout, &material_layout];
-        let model_spec = |cull, blend| PipelineSpec {
-            label: "model",
-            source: include_str!("model.wgsl"),
-            layouts: &model_layouts,
-            buffers: &model_buffers,
-            cull,
-            blend,
-            bias: blend,
-            underlay: false,
-        };
         let shadow_pipeline = {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("shadow"),
@@ -1180,7 +1218,7 @@ impl Renderer {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("shadow"),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &model_buffers, compilation_options: Default::default() },
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &MODEL_BUFFERS, compilation_options: Default::default() },
                 fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[], compilation_options: Default::default() }),
                 // Без отсечения граней: листва и тонкие стенки отбрасывают тень обеими сторонами.
                 primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
@@ -1197,19 +1235,8 @@ impl Renderer {
                 cache: None,
             })
         };
-        let model_pipeline = pipeline(&device, format, model_spec(true, false));
-        let model_pipeline_two_sided = pipeline(&device, format, model_spec(false, false));
-        let road_pipeline = pipeline(&device, format, model_spec(true, true));
-        let road_underlay_pipeline = pipeline(&device, format, PipelineSpec {
-            label: "road underlay",
-            source: include_str!("terrain.wgsl"),
-            layouts: &[&globals_layout, &terrain_layout],
-            buffers: &model_buffers,
-            cull: true,
-            blend: false,
-            bias: true,
-            underlay: true,
-        });
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, water: water_pipeline, tracer: tracer_pipeline } =
+            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
 
         let repeat_sampler = sampler(&device, wgpu::AddressMode::Repeat, 8);
         let clamp_sampler = sampler(&device, wgpu::AddressMode::ClampToEdge, 8);
@@ -1357,27 +1384,7 @@ impl Renderer {
         stats.textures = factory.textures.map.len();
 
         // --- Вода ---
-        let water_pipeline = pipeline(&device, format, PipelineSpec {
-            label: "water",
-            source: include_str!("water.wgsl"),
-            layouts: &[&globals_layout],
-            buffers: &[POSITION_LAYOUT],
-            cull: false,
-            blend: true,
-            bias: false,
-            underlay: false,
-        });
         let water = water_mesh(&device, level);
-        let tracer_pipeline = pipeline(&device, format, PipelineSpec {
-            label: "tracer",
-            source: include_str!("tracer.wgsl"),
-            layouts: &[&globals_layout],
-            buffers: &[POSITION_LAYOUT],
-            cull: false,
-            blend: true,
-            bias: false,
-            underlay: false,
-        });
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tracers"),
             size: (MAX_TRACERS * 6 * 12) as u64,
@@ -1386,8 +1393,8 @@ impl Renderer {
         });
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
-        let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout);
-        let contour = contour::ContourPass::new(&device, format, &globals_layout, &model_buffers, (width, height));
+        let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
+        let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
@@ -1397,8 +1404,9 @@ impl Renderer {
             shadows_drawn: false,
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
             anim_prof: [0.0; 2],
-            depth: attachment(&device, DEPTH_FORMAT, width, height),
-            color: attachment(&device, format, width, height),
+            depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
+            color: (samples > 1).then(|| attachment(&device, format, width, height, samples)),
+            samples,
             format,
             size: (width, height),
             // Фон залит цветом тумана: в него уходит и горизонт, и край купола неба.
@@ -1449,6 +1457,7 @@ impl Renderer {
             dynamic_logo: HashMap::new(),
             dynamic_free: HashMap::new(),
             material_layout,
+            terrain_layout,
             repeat_sampler,
             clamp_sampler,
             textures,
@@ -1677,8 +1686,8 @@ impl Renderer {
                 });
                 let preview = Preview {
                     size: px,
-                    color: attachment(&self.device, self.format, px.0, px.1),
-                    depth: attachment(&self.device, DEPTH_FORMAT, px.0, px.1),
+                    color: (self.samples > 1).then(|| attachment(&self.device, self.format, px.0, px.1, self.samples)),
+                    depth: attachment(&self.device, DEPTH_FORMAT, px.0, px.1, self.samples),
                     resolve,
                     globals,
                     bind: None,
@@ -1777,8 +1786,8 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("model wnd"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &p.color,
-                    resolve_target: Some(&p.resolve),
+                    view: p.color.as_ref().unwrap_or(&p.resolve),
+                    resolve_target: p.color.as_ref().map(|_| &p.resolve),
                     // `ClearViewport(M3DCLEAR_CZ, 0)`: прозрачный чёрный.
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
@@ -2714,11 +2723,34 @@ impl Renderer {
     pub fn resize(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 && (width, height) != self.size {
             self.size = (width, height);
-            self.depth = attachment(&self.device, DEPTH_FORMAT, width, height);
-            self.color = attachment(&self.device, self.format, width, height);
+            self.depth = attachment(&self.device, DEPTH_FORMAT, width, height, self.samples);
+            self.color = (self.samples > 1).then(|| attachment(&self.device, self.format, width, height, self.samples));
             self.film.resize(&self.device, width, height);
             self.grade.resize(&self.device, width, height);
             self.contour.resize(&self.device, width, height);
+        }
+    }
+
+    /// Сменить число выборок сцены (опция «Сглаживание»): цели кадра и окон с моделями, конвейеры сцены, частиц и
+    /// обводки, проход истории SSR (глубину он читает многовыборочной или простой) — заново.
+    fn set_samples(&mut self, samples: u32) {
+        let (device, (width, height)) = (&self.device, self.size);
+        self.samples = samples;
+        self.depth = attachment(device, DEPTH_FORMAT, width, height, samples);
+        self.color = (samples > 1).then(|| attachment(device, self.format, width, height, samples));
+        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout });
+        (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
+        (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
+        (self.road_pipeline, self.road_underlay_pipeline, self.water_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.water, p.tracer);
+        self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
+        self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
+        self.ssr = ssr::SsrPass::new(device, samples);
+        self.ssr_camera = None;
+        self.rebuild_globals_bind();
+        // Окна с моделями уже поставлены на этот кадр (`set_model_views`) — их цели меняются на месте.
+        for p in self.previews.values_mut() {
+            p.color = (samples > 1).then(|| attachment(&self.device, self.format, p.size.0, p.size.1, samples));
+            p.depth = attachment(&self.device, DEPTH_FORMAT, p.size.0, p.size.1, samples);
         }
     }
 
@@ -2878,6 +2910,9 @@ impl Renderer {
         } else {
             1.0
         };
+        if self.graphics.samples() != self.samples {
+            self.set_samples(self.graphics.samples());
+        }
         // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята.
         let ssr_on = self.graphics.reflections == crate::graphics::Reflections::Ssr;
         if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
@@ -2984,18 +3019,20 @@ impl Renderer {
             self.draw_contours(&mut pass, None);
         }
         {
+            // Под плёнкой кадр сводится в её текстуру, а в цель его рисует она. Без MSAA сводить нечего — сцена рисуется
+            // туда сразу.
+            let out = if self.film_on {
+                &self.film.scene
+            } else if grade_on {
+                &self.grade.scene
+            } else {
+                target
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color,
-                    // Под плёнкой кадр сводится в её текстуру, а в цель его рисует она.
-                    resolve_target: Some(if self.film_on {
-                        &self.film.scene
-                    } else if grade_on {
-                        &self.grade.scene
-                    } else {
-                        target
-                    }),
+                    view: self.color.as_ref().unwrap_or(out),
+                    resolve_target: self.color.as_ref().map(|_| out),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

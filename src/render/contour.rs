@@ -98,6 +98,7 @@ impl ContourPass {
         globals_layout: &wgpu::BindGroupLayout,
         buffers: &[wgpu::VertexBufferLayout],
         (width, height): (u32, u32),
+        samples: u32,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("contour"),
@@ -158,7 +159,7 @@ impl ContourPass {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState { count: super::SAMPLES, ..Default::default() },
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             multiview: None,
             cache: None,
         });

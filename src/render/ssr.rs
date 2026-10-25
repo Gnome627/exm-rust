@@ -18,7 +18,7 @@ pub const SKY_DEPTH: f32 = 60000.0;
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
-@group(0) @binding(1) var depth: texture_depth_multisampled_2d;
+@group(0) @binding(1) var depth: DEPTH_TYPE;
 struct Params {
     inv_view_proj: mat4x4<f32>,
     camera: vec4<f32>,
@@ -84,7 +84,8 @@ fn history_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::
 }
 
 impl SsrPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `samples` — выборок у глубины сцены (опция «Сглаживание»): с MSAA она читается многовыборочной, без — простой.
+    pub fn new(device: &wgpu::Device, samples: u32) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssr"),
             entries: &[
@@ -104,7 +105,7 @@ impl SsrPass {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
+                        multisampled: samples > 1,
                     },
                     count: None,
                 },
@@ -118,7 +119,11 @@ impl SsrPass {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssr"),
-            source: wgpu::ShaderSource::Wgsl(format!("const SKY: f32 = {SKY_DEPTH:.1};\n{SHADER}").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("const SKY: f32 = {SKY_DEPTH:.1};\n{SHADER}")
+                    .replace("DEPTH_TYPE", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
+                    .into(),
+            ),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ssr"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -159,7 +164,7 @@ impl SsrPass {
         true
     }
 
-    /// Кадр `scene` (сведённый, того же размера) и глубина сцены `depth` (MSAA) — в историю. `inv_view_proj`,
+    /// Кадр `scene` (сведённый, того же размера) и глубина сцены `depth` (с выборками, как у `new`) — в историю. `inv_view_proj`,
     /// `camera`, `forward` — камера этого кадра.
     pub fn draw(
         &mut self,
