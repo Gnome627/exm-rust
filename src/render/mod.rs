@@ -254,6 +254,20 @@ struct Chunk {
 /// Сторона клетки отсечения, м.
 const CHUNK: f32 = 256.0;
 
+/// Субмарина катсцены r1m4 (`submarina`, `sub_script.gam`): клип `STAND2` записан с кадром 40 мс — 1668 кадров, 67 с,
+/// а катсцена `lodka3`, которая его запускает, идёт 18 с. В оригинале весь клип (нос, выдвижение `joint4`, переворот
+/// `joint5`) виден в ней, и к въезду игрока нос открыт целиком; ход кадров оригинала (`SgAnimatedModelNode::Think` →
+/// `MoveFrame`) тот же, что у нас, и откуда ускорение — в retruxx не найдено. Решение пользователя 25.10.2026: явное
+/// правило — кадр 10 мс (весь клип за 16,7 с, `AnimatedModel::SetFps`).
+fn submarine_clip_speed(model_id: &str, model: &mut gam::Model) {
+    if !model_id.eq_ignore_ascii_case("submarina") {
+        return;
+    }
+    for a in model.animations.iter_mut().filter(|a| a.name.eq_ignore_ascii_case("STAND2")) {
+        a.fps = 10;
+    }
+}
+
 /// Радиус модели по её габаритам из `.gam` (от начала модели).
 fn model_radius(model: &gam::Model) -> f32 {
     Vec3::from(model.bbox_min).length().max(Vec3::from(model.bbox_max).length())
@@ -1727,7 +1741,8 @@ impl Renderer {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
             let file = game.model_file(model_id)?;
-            let model = crate::perf::disk(crate::perf::Disk::Model, || gam::Model::load(&file)).ok()?;
+            let mut model = crate::perf::disk(crate::perf::Disk::Model, || gam::Model::load(&file)).ok()?;
+            submarine_clip_speed(model_id, &mut model);
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 device: &self.device,
