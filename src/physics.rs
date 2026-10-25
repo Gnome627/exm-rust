@@ -301,6 +301,8 @@ pub struct Physics {
     flyers: HashSet<RigidBodyHandle>,
     /// Неподвижное тело невидимых стен `player_passmap.bin` (`GeomObjectPassCell`): держат только машину игрока.
     pass_body: Option<RigidBodyHandle>,
+    /// Ломаемые объекты расстановки, которые при постановке сели на землю не там, где записаны: рендер двигает их модели.
+    pub grounded: Vec<usize>,
 }
 
 /// Геомы модели (`GetCollisionInfoByServerHandle`) формами rapier в осях модели, с масштабом экземпляра.
@@ -599,6 +601,7 @@ impl Physics {
             belongs: HashMap::new(),
             flyers: HashSet::new(),
             pass_body: None,
+            grounded: Vec::new(),
         }
     }
 
@@ -774,9 +777,42 @@ impl Physics {
         // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
         // Сетку столкновений ломаемым не дают: `CollisionTrimeshAllowed` ни у одного прототипа нет. Отдельная группа
         // столкновений — чтобы камера не дёргалась от каждого дерева между ней и машиной.
+        // Спящий ломаемый объект при постановке садится на землю (`BreakableObject::SetPositionSelf` → `GetGroundPos(pos,
+        // true)`: луч сверху по рельефу, дорогам, постройкам и уже поставленным объектам, без своей геометрии). Высоты в
+        // сцене записаны оригиналом, но CR местами сменил рельеф, и объекты висели в воздухе. Луч — не с 3000 м, как у
+        // `GetHeightWithCollisions`, а с 5 м над записанным местом: иначе бочки баррикады под кроной огромного дерева r3m1
+        // садились на ветви в 25 м над дорогой.
+        self.refresh_queries(true);
+        let mut placed: HashMap<(i32, i32), Vec<ColliderHandle>> = HashMap::new();
+        let cell = |v: Vec3| ((v.x / 16.0).floor() as i32, (v.z / 16.0).floor() as i32);
         for (index, p) in level.placements.iter().enumerate() {
             let Some(b) = p.breakable else { continue };
-            let place = iso(p.pos, p.rot);
+            let mut pos = p.pos;
+            if !p.loose {
+                let top = pos.y + 5.0;
+                let ray = Ray::new(Point3::new(pos.x, top, pos.z), -Vector3::y());
+                let mut best = self.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top + 100.0);
+                let (cx, cz) = cell(pos);
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        for &h in placed.get(&(cx + dx, cz + dz)).into_iter().flatten() {
+                            let co = &self.colliders[h];
+                            if let Some(t) = co.shape().cast_ray(co.position(), &ray, best.unwrap_or(top + 100.0), true) {
+                                best = Some(t);
+                            }
+                        }
+                    }
+                }
+                // Луч, начатый внутри скалы или постройки (касание сразу), места не знает — объект остаётся, где записан.
+                if let Some(t) = best.filter(|&t| t > 0.01) {
+                    let y = top - t;
+                    if (y - pos.y).abs() > 0.01 {
+                        pos.y = y;
+                        self.grounded.push(index);
+                    }
+                }
+            }
+            let place = iso(pos, p.rot);
             let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
             let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
@@ -794,6 +830,7 @@ impl Physics {
                     handle
                 })
                 .collect();
+            placed.entry(cell(pos)).or_default().extend(colliders.iter().copied());
             self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
             // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
             if p.loose {
@@ -2652,6 +2689,33 @@ mod tests {
         let ground = level.terrain.height(tower.x, tower.z);
         println!("ратуша в {}, башня: луч упёрся на {hit:.1}, земля {ground:.1}", p.pos);
         assert!(hit > ground + 8.0, "башня проходима: {hit} над землёй {ground}");
+    }
+
+    /// Ломаемые объекты садятся на землю при постановке (`BreakableObject::SetPositionSelf`): на `r3m1` пальма, записанная
+    /// в сцене на 25 м выше рельефа, встаёт на рельеф, а коробки завода — на постройки, не под них.
+    #[test]
+    fn breakables_sit_on_ground() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r3m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        let at = |name: &str| {
+            let i = level.placements.iter().position(|p| p.object == name).unwrap_or_else(|| panic!("нет {name}"));
+            (physics.breakable_place(i).expect("место").w_axis.truncate(), level.placements[i].pos)
+        };
+        // Пальма на скале: остаётся на ней (в сцене — на метр ниже верха скалы).
+        let (palm, was) = at("r3_tropicpalma1170");
+        assert!((palm.y - was.y).abs() < 2.0 && palm.y > level.terrain.height(palm.x, palm.z) + 10.0, "пальма на {} (в сцене {})", palm.y, was.y);
+        let (box2, was) = at("factory_box2");
+        assert!(box2.y > level.terrain.height(box2.x, box2.z) + 2.0, "коробка ушла под постройку: {box2} (в сцене {was})");
+        let mut moved: Vec<(f32, &str, Vec3)> = physics
+            .grounded
+            .iter()
+            .map(|&i| (physics.breakable_place(i).unwrap().w_axis.y - level.placements[i].pos.y, level.placements[i].object.as_str(), level.placements[i].pos))
+            .collect();
+        moved.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+        println!("сели {} из ломаемых; сильнее всего: {:?}", moved.len(), &moved[..moved.len().min(12)]);
     }
 
     /// Невидимые стены `player_passmap.bin` на `r1m1`: читаются, держат машину игрока, а чужую пропускают. Машина ставится

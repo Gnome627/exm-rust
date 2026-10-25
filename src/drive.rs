@@ -2063,6 +2063,13 @@ impl Drive {
         };
         let mut physics = physics::Physics::new(&level.terrain);
         let solids = physics.add_statics(game, level);
+        // Ломаемые объекты, севшие на землю при постановке, — модель туда же.
+        for &i in &physics.grounded {
+            if let Some(m) = physics.breakable_place(i) {
+                let p = &level.placements[i];
+                renderer.set_placement(i, Mat4::from_scale_rotation_translation(p.scale, p.rot, m.w_axis.truncate()));
+            }
+        }
         // Сцена хранит высоту машины приблизительно; ставим её над землёй, дальше сядет сама.
         let grounded = |pos: Vec3| Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
         let mut player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
