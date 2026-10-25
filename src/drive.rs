@@ -25,6 +25,14 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
+mod ghosts;
+pub use ghosts::Ghost;
+
+/// Позы своей машины по сети — каждый такой шаг.
+pub fn ghost_send_every() -> u32 {
+    ghosts::SEND_EVERY
+}
+
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
 const FIGHT_CLEAR: u8 = 0;
 const FIGHT_ALARM: u8 = 1;
@@ -1758,6 +1766,8 @@ pub struct Drive {
     pub player: Unit,
     /// Чужие машины из сцены: стоят на тормозе, их можно толкать и расстрелять.
     pub others: Vec<Unit>,
+    /// Машины других игроков по сети (`ghosts.rs`): в бою их нет.
+    pub ghosts: Vec<Ghost>,
     turrets: Vec<Turret>,
     arms: Vec<Arm>,
     platforms: Vec<Platform>,
@@ -1854,10 +1864,8 @@ pub struct Drive {
     info_timer: f32,
     seen_for: f32,
     pub locked: Option<Who>,
-    /// Гашетка нажата.
-    pub firing: bool,
-    /// Нажаты ли импульсы групп оружия (`IM_CAR_FIRE_0`…`4` или `IM_CAR_FIRE_ALL`).
-    pub fire_groups: [bool; crate::weapongroups::GROUPS],
+    /// Ввод игрока: педали, гашетка и группы оружия (пишут окно и прогон, читает шаг мира).
+    pub input: crate::sim::PlayerInput,
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
     /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
     /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
@@ -2160,6 +2168,7 @@ impl Drive {
             physics,
             player,
             others,
+            ghosts: Vec::new(),
             turrets,
             arms: Vec::new(),
             platforms: Vec::new(),
@@ -2277,8 +2286,7 @@ impl Drive {
             info_timer: 0.0,
             seen_for: 0.0,
             locked: None,
-            firing: false,
-            fire_groups: [false; crate::weapongroups::GROUPS],
+            input: crate::sim::PlayerInput::default(),
             tracers: Vec::new(),
             tracer_fx: Vec::new(),
             splashes: HashMap::new(),
@@ -3825,7 +3833,7 @@ impl Drive {
         let all_firing = firing;
         for index in 0..count {
             let firing = match &groups {
-                Some(g) => all_firing && g.group_of(&self.gun(who, index).spec.slot).is_some_and(|i| self.fire_groups[i]),
+                Some(g) => all_firing && g.group_of(&self.gun(who, index).spec.slot).is_some_and(|i| self.input.fire_groups[i]),
                 None => all_firing,
             };
             // Прочность орудия на нуле — оно молчит (`IsDurabilityEnoughForFiring`).
@@ -5235,7 +5243,10 @@ impl Drive {
             let mut sh = script.shared.borrow_mut();
             sh.world.raise("GE_RELATION_CHANGED", player);
             match victim_id {
-                Some(v) => crate::dynquests::relation_turned(&mut sh, v),
+                Some(v) => {
+                    let who = sh.world.host();
+                    crate::dynquests::relation_turned(&mut sh, v, who);
+                }
                 None => sh.world.dynamic.relation_changes.push(victim),
             }
         }
@@ -6026,7 +6037,7 @@ impl Drive {
         self.spawn = waiting;
     }
 
-    pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
+    pub fn step(&mut self, game: &Game, level: &Level) {
         self.sync_frozen();
         self.apply_speeds();
         self.step_bosses(level);
@@ -6061,9 +6072,9 @@ impl Drive {
             self.physics.force_car_at(self.player.car.body(), lift, Vec3::ZERO);
         }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
-        let input = self.player_input(input);
+        let input = self.player_input(self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
-        self.physics.step(&mut self.player.car, input, &mut parked);
+        self.physics.step(&mut [(&mut self.player.car, input)], &mut parked);
         self.wheel_splashes(game);
         lap(1, &mut self.prof);
         self.tracers.retain_mut(|t| {
@@ -6096,7 +6107,7 @@ impl Drive {
         // камера летает сама, а орудия держат прежний угол к корпусу.
         let pointing = drives && !self.cinematic_mode();
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.firing && alive && drives, None);
+        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.input.firing && alive && drives, None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;
@@ -6428,6 +6439,7 @@ impl Drive {
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand);
         }
+        self.sync_ghosts(game, renderer, &mut rand);
         for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
             self.effects.append(&mut u.part_effects);
         }

@@ -10,6 +10,8 @@ pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.28";
 mod camera;
 mod cinematic;
 mod drive;
+mod sim;
+mod net;
 mod formats;
 mod game;
 mod graphics;
@@ -119,6 +121,12 @@ exm [карта] [параметры]
   --load папка          начать с сейва (формат оригинала: папка с maps/currentmap.xml)
   -console              консоль, как у игры: клавиша ~, строка Lua или /команда (/conCmdList — список)
   --con сек 'строка'    в прогоне: открыть консоль и набрать строку на этой секунде
+  --host <порт>         принять игроков по сети на UDP-порту (listen-server: играет и хост); нужен --password
+  --join <ip:порт>      присоединиться к хосту; нужен --password
+  --password <пароль>   пароль сессии (у хоста обязателен)
+  --nick <имя>          ник в сети (по умолчанию «Игрок»)
+  --net-id <XXXX>       свой сетевой идентификатор, 4 символа A-Z0-9 (иначе случайный)
+  --net-wait <сек>      в --shot: до начала прогона ждать подключения (хост — первого игрока, клиент — ответа хоста)
   --skip-intro          катсцены первой секунды карты (вступление r1m1) кончаются сразу; с --car машина
                         через секунду встаёт в точку снова (конец вступления ставит её на старт)
 
@@ -181,10 +189,17 @@ struct Args {
     con: Vec<(f32, String)>,
     /// Опции графики прогона поверх настроек (`--gfx 'lighting=1,sun=1,brightness=0.6'`, `graphics.rs`).
     gfx: Option<String>,
+    /// Сеть: порт хоста (`--host`) или адрес хоста (`--join`), пароль, ник, свой идентификатор, сколько ждать подключения.
+    host: Option<u16>,
+    join: Option<String>,
+    password: Option<String>,
+    nick: Option<String>,
+    net_id: Option<String>,
+    net_wait: f32,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None, host: None, join: None, password: None, nick: None, net_id: None, net_wait: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -261,6 +276,12 @@ fn parse_args() -> Result<Args> {
             }
             "--steer" => args.steer = value("--steer")?.parse().context("--steer ждёт число")?,
             "--gfx" => args.gfx = Some(value("--gfx")?),
+            "--host" => args.host = Some(value("--host")?.parse().context("--host ждёт номер порта")?),
+            "--join" => args.join = Some(value("--join")?),
+            "--password" => args.password = Some(value("--password")?),
+            "--nick" => args.nick = Some(value("--nick")?),
+            "--net-id" => args.net_id = Some(value("--net-id")?),
+            "--net-wait" => args.net_wait = value("--net-wait")?.parse().context("--net-wait ждёт секунды")?,
             "--fog" => {
                 let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
                 let end: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
@@ -286,7 +307,36 @@ fn parse_args() -> Result<Args> {
             }
         }
     }
+    if args.host.is_some() && args.join.is_some() {
+        bail!("--host и --join вместе нельзя: либо хост, либо клиент");
+    }
+    if (args.host.is_some() || args.join.is_some()) && args.password.as_deref().is_none_or(str::is_empty) {
+        bail!("для сети нужен пароль: --password <пароль> (у хоста он обязателен)");
+    }
     Ok(args)
+}
+
+/// Сессия по аргументам: хост (`--host`), клиент (`--join`) или ничего. Хост называет карту сессии.
+fn open_net(args: &Args) -> Result<Option<sim::Net>> {
+    let password = args.password.clone().unwrap_or_default();
+    let nick = args.nick.clone().unwrap_or_else(|| "Игрок".to_string());
+    let id = match &args.net_id {
+        Some(s) => net::NetId::parse(s).with_context(|| format!("--net-id {s}: нужны ровно 4 символа A-Z0-9"))?,
+        None => net::NetId::random(),
+    };
+    let session = if let Some(port) = args.host {
+        let mut s = net::Session::host(port, &password, &nick, id)?;
+        s.set_map(&args.map);
+        println!("сеть: хост на порту {}, игрок {} ({id}), карта {}", s.local_port(), s.nick(), args.map);
+        s
+    } else if let Some(addr) = &args.join {
+        let s = net::Session::join(addr, &password, &nick, id)?;
+        println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
+        s
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(sim::Net::new(session)))
 }
 
 /// Показать машины сцены без физики, там, где они записаны: для кадра без езды и для карт без
@@ -388,20 +438,21 @@ fn main() -> Result<()> {
         print_info(&level, None);
         return Ok(());
     }
+    let net = open_net(&args)?;
     if let Some(path) = &args.shot {
-        return shot(&args, &game, level, path, settings);
+        return shot(&args, &game, level, path, settings, net);
     }
 
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
+    let mut app = App { net, inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
-fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings) -> Result<()> {
+fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings, mut net: Option<sim::Net>) -> Result<()> {
     let (width, height) = args.size;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
@@ -432,6 +483,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 drive.skip_intro = args.skip_intro.then_some(args.car);
                 drive.start_scripts(game, &level);
                 drive.run_lua(&args.lua);
+                if let Some(net) = &mut net {
+                    net.wait(&level.name, args.net_wait);
+                }
                 // Консоль прогона (`--con`): открывается на секунде строки, вывод — в конце прогона.
                 let mut console = new_console(game, true);
                 let mut hud = ui::hud::Hud::new(game, &level.name);
@@ -463,6 +517,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 // EXM_LOG_STEPS — печатать чаще (по умолчанию раз в секунду).
                 let every = std::env::var("EXM_LOG_STEPS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60).max(1);
                 for i in 0..=steps {
+                    if let Some(net) = &mut net {
+                        net.pace(i);
+                    }
                     if i % every == 0 {
                         let place = drive.physics.car_transform(&drive.player.car);
                         let p = place.w_axis;
@@ -525,9 +582,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         camera.pos = cp;
                         camera.look_at(ct);
                     }
-                    drive.firing = args.fire && now >= args.fire_from;
+                    drive.input.firing = args.fire && now >= args.fire_from;
                     // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
-                    drive.fire_groups = [drive.firing; crate::weapongroups::GROUPS];
+                    drive.input.fire_groups = [drive.input.firing; crate::weapongroups::GROUPS];
                     let mode = if !menu.in_game { 2 } else { usize::from(drive.cinematic_mode()) };
                     for (_, name) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {name}");
@@ -735,8 +792,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let modal = drive.modal() || menu.pauses() || drive.paused || hud.help_open();
                     let paused = (hud.inventory_open() && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
+                    if let Some(net) = &mut net {
+                        net.frame(&mut drive, &level.name);
+                    }
                     if !hud.inventory_open() && !modal {
-                        drive.step(if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
+                        sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     } else if hud.inventory_open() && !modal {
                         drive.paused_tick(game, &level);
                     }
@@ -860,6 +920,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 }
                 print_scripts(&drive);
                 print_player_state(&drive, &level, "итог");
+                if let Some(net) = &net {
+                    net.report(&drive);
+                }
                 print_difficulty(game);
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
@@ -934,10 +997,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             t = now;
                         };
                         pending += dt;
-                        while pending >= physics::STEP {
-                            drive.step(input, game, &level);
-                            pending -= physics::STEP;
-                        }
+                        sim::advance(&mut drive, net.as_mut(), &mut pending, input, game, &level);
                         drive.physics.render_alpha = Some(pending / physics::STEP);
                         lap(0, &mut f);
                         drive.sync(game, &level, &mut renderer);
@@ -1106,6 +1166,8 @@ struct State {
 }
 
 struct App {
+    /// Сетевая сессия (`--host`/`--join`): машины других игроков — призраки боя (`drive/ghosts.rs`).
+    net: Option<sim::Net>,
     /// Окно снаряжения было открыто в прошлом кадре.
     inventory_was_open: bool,
     args: Args,
@@ -1793,10 +1855,10 @@ impl App {
             // `IM_CAR_FIRE_0`); группа стреляет своим импульсом или `IM_CAR_FIRE_ALL` (`WeaponGroup::CanFire`).
             let all = self.imp.state("IM_CAR_FIRE_ALL");
             for (g, name) in crate::weapongroups::IMPULSES.iter().enumerate() {
-                drive.fire_groups[g] = self.imp.state(name) || all;
+                drive.input.fire_groups[g] = self.imp.state(name) || all;
             }
-            let fire = drive.fire_groups.iter().any(|&f| f);
-            drive.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
+            let fire = drive.input.fire_groups.iter().any(|&f| f);
+            drive.input.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let mut held = |name: &str| self.imp.state(name) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
@@ -1818,10 +1880,10 @@ impl App {
             }
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
             drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt }, false);
-            while state.pending >= physics::STEP {
-                drive.step(input, &self.game, &self.level);
-                state.pending -= physics::STEP;
+            if let Some(net) = &mut self.net {
+                net.frame(drive, &self.level.name);
             }
+            sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
             // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
             if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused {
                 drive.paused_tick(&self.game, &self.level);

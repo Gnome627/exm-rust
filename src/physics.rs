@@ -1738,6 +1738,44 @@ impl Physics {
         shaped
     }
 
+    /// Машина другого игрока по сети (призрак): корпус и колёса кинематические — их ставит поток поз владельца, а не
+    /// шаг мира. В призрак можно врезаться (для своей машины он — стена с бесконечной массой), сам он ни во что не
+    /// упирается: кинематическое тело с неподвижным миром пар не заводит.
+    pub fn make_ghost(&mut self, car: &Car) {
+        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+            self.bodies[b].set_body_type(RigidBodyType::KinematicPositionBased, true);
+        }
+    }
+
+    /// Поставить призрак на позу `pos`, `rot` к концу следующего шага; колёса — на точки крепления. `teleport` — сразу,
+    /// без пути от прежнего места (первая поза, скачок).
+    pub fn move_ghost(&mut self, car: &Car, pos: Vec3, rot: Quat, teleport: bool) {
+        let place = iso(pos, rot);
+        let wheels: Vec<(RigidBodyHandle, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| (w.body, w.mount)).collect());
+        let targets = std::iter::once((car.body, place)).chain(wheels.into_iter().map(|(b, mount)| {
+            let (_, r, t) = mount.to_scale_rotation_translation();
+            (b, place * iso(t, r))
+        }));
+        for (b, at) in targets.collect::<Vec<_>>() {
+            if teleport {
+                self.bodies[b].set_position(at, true);
+                self.forget_pose(b);
+            }
+            self.bodies[b].set_next_kinematic_position(at);
+        }
+    }
+
+    /// Твёрд ли призрак: возник внутри своей машины (гость встаёт на старт хоста) — проходим, пока не разъедутся;
+    /// иначе кинематическое тело выдавило бы машину с ударом насмерть.
+    pub fn set_ghost_solid(&mut self, car: &Car, solid: bool) {
+        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+            let colliders: Vec<ColliderHandle> = self.bodies[b].colliders().to_vec();
+            for c in colliders {
+                self.colliders[c].set_enabled(solid);
+            }
+        }
+    }
+
     /// Группировка машины — для фильтра столкновений с боссами.
     pub fn set_belong(&mut self, car: &Car, belong: i32) {
         self.belongs.insert(car.body, belong);
@@ -1891,16 +1929,18 @@ impl Physics {
         }
     }
 
-    /// Один шаг длиной `STEP`: машина игрока слушается ввода, остальные стоят на тормозе.
-    pub fn step(&mut self, car: &mut Car, input: Input, parked: &mut [&mut Car]) {
+    /// Один шаг длиной `STEP`: управляемые машины (`controlled`: машина игрока, а в сетевой игре — каждого игрока на
+    /// этой стороне) слушаются своего ввода, остальные (`parked`) стоят на тормозе. Управляемые идут первыми во всех
+    /// списках шага: они же «игроки» для невидимых стен `player_passmap.bin`.
+    pub fn step(&mut self, controlled: &mut [(&mut Car, Input)], parked: &mut [&mut Car]) {
         self.remember_poses();
-        for body in std::iter::once(car.body).chain(parked.iter().map(|c| c.body)) {
+        for body in controlled.iter().map(|(c, _)| c.body).chain(parked.iter().map(|c| c.body)) {
             self.unbury(body);
         }
         let t0 = std::time::Instant::now();
         // Скорости машин до шага и сил колёс: по ним — удар о ломаемый объект (`CollideVehicleAndBreakableObject`
         // разбирает его до `dWorldStep` для любой машины, не только игрока).
-        let rams: Vec<Ram> = std::iter::once(&*car)
+        let rams: Vec<Ram> = controlled.iter().map(|(c, _)| &**c)
             .chain(parked.iter().map(|c| &**c))
             .map(|c| {
                 let b = &self.bodies[c.body];
@@ -1911,22 +1951,24 @@ impl Physics {
         // Скорости тел до шага и до сил колёс: по ним считается сила удара. У оригинала удар разбирает обработчик
         // столкновений ODE (`CalcDamageToVehicles` → `dBodyGetPointVel`) до `dWorldStep`, на скоростях конца прошлого
         // шага; толчок подвески, который ещё погасит касание, в удар не входит.
-        let before: HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)> = std::iter::once(&*car)
+        let before: HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)> = controlled.iter().map(|(c, _)| &**c)
             .chain(parked.iter().map(|c| &**c))
             .map(|c| {
                 let b = &self.bodies[c.body];
                 (c.body, (*b.linvel(), *b.angvel(), *b.center_of_mass()))
             })
             .collect();
-        self.control(car, input, true);
+        for (car, input) in controlled.iter_mut() {
+            self.control(car, *input, true);
+        }
         for other in parked.iter_mut() {
             self.control(other, Input::default(), false);
         }
         let t1 = std::time::Instant::now();
         let t2 = std::time::Instant::now();
-        self.advance(&rams);
+        self.advance(&rams, controlled.len());
         let t3 = std::time::Instant::now();
-        self.collect_impacts(car, parked, &before);
+        self.collect_impacts(controlled, parked, &before);
         self.prof[0] += (t1 - t0).as_secs_f64();
         self.prof[1] += (t3 - t2).as_secs_f64();
         self.prof[2] += t3.elapsed().as_secs_f64();
@@ -1935,13 +1977,13 @@ impl Physics {
     /// Касания корпусов машин (`CollideVehicleAnd…` — каждый кадр, пока касаются): скорость сближения по нормали берётся
     /// до шага. Продолжающееся касание — тоже удар, со своей скоростью сближения: трущиеся машины скрежещут
     /// (`ET_PS_VEHICLESPARKLE_SLOW`), а урон ему достаётся, только если сближение быстрее порога.
-    fn collect_impacts(&mut self, car: &Car, parked: &[&mut Car], before: &HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)>) {
+    fn collect_impacts(&mut self, controlled: &[(&mut Car, Input)], parked: &[&mut Car], before: &HashMap<RigidBodyHandle, (Vector3<f32>, Vector3<f32>, Point3<f32>)>) {
         self.impacts.clear();
         let mut touching = HashSet::new();
         let point_velocity = |body: Option<RigidBodyHandle>, point: &Point3<f32>| {
             body.and_then(|b| before.get(&b)).map_or(Vector3::zeros(), |(lin, ang, com)| lin + ang.cross(&(point - com)))
         };
-        for c in std::iter::once(car).chain(parked.iter().map(|c| &**c)) {
+        for c in controlled.iter().map(|(c, _)| &**c).chain(parked.iter().map(|c| &**c)) {
             for &(own, _) in &c.colliders {
                 for pair in self.narrow.contact_pairs_with(own) {
                     if !pair.has_any_active_contact {
@@ -2335,13 +2377,23 @@ impl Physics {
         }
     }
 
-    /// Шаг мира и разбор того, что сбили машины (игрок и ИИ).
-    fn advance(&mut self, rams: &[Ram]) {
+    /// Шаг мира и разбор того, что сбили машины (игроки и ИИ). Первые `players` из `rams` — машины игроков.
+    fn advance(&mut self, rams: &[Ram], players: usize) {
         static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let debug_stages = *DEBUG.get_or_init(|| std::env::var_os("EXM_DEBUG_RAPIER").is_some());
         if debug_stages && !self.pipeline.counters.enabled() {
             self.pipeline.counters.enable();
         }
+        // Коллайдеры машин игроков (корпус и колёса): их одних держат невидимые стены. Машина одна — берётся готовый список.
+        let merged: Vec<ColliderHandle>;
+        let player: &[ColliderHandle] = match &rams[..players.min(rams.len())] {
+            [] => &[],
+            [one] => &one.colliders,
+            many => {
+                merged = many.iter().flat_map(|r| r.colliders.iter().copied()).collect();
+                &merged
+            }
+        };
         let t = std::time::Instant::now();
         self.pipeline.step(
             &self.gravity,
@@ -2355,7 +2407,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player: rams.first().map_or(&[][..], |r| &r.colliders[..]) },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player },
             &(),
         );
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
@@ -2756,7 +2808,7 @@ mod tests {
             for _ in 0..240 {
                 let vy = physics.bodies[mover].linvel().y;
                 physics.bodies[mover].set_linvel(Vector3::new(12.0, vy, 0.0), true);
-                physics.step(&mut me, Input::default(), &mut [&mut other]);
+                physics.step(&mut [(&mut me, Input::default())], &mut [&mut other]);
             }
             physics.bodies[mover].translation().x
         };
@@ -2816,7 +2868,7 @@ mod tests {
         physics.bodies[ai.body].set_linvel(Vector3::new(20.0, 0.0, 0.0), true);
         let mut broken = Vec::new();
         for _ in 0..60 {
-            physics.step(&mut player, Input::default(), &mut [&mut ai]);
+            physics.step(&mut [(&mut player, Input::default())], &mut [&mut ai]);
             broken.extend(physics.take_broken());
         }
         println!("объект {placement} «{}» в {}, порог {:.0}, сорвано {broken:?}", p.prototype, p.pos, p.breakable.unwrap().critical_energy);

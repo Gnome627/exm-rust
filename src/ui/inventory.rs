@@ -1399,7 +1399,7 @@ impl Inventory {
             // `UpdateSlotsStylesCompatibleWithVehicle` и `UpdateSlotsStylesTooRich`: части машины
             // и гаджеты, которые машине не встанут; всё, что дороже денег игрока.
             let (vehicle, parts) = drive.player_parts();
-            let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+            let money = sh.world.money_of(sh.world.host());
             g.badges.clear();
             for (it, _) in &g.items {
                 let part = sh.world.get(it.obj).is_some_and(|e| e.class == "Gadget" || e.class == "CompoundGun" || crate::affix::GUN_CLASSES.contains(&e.class.as_str()) || matches!(e.class.as_str(), "Cabin" | "Basket" | "Chassis" | "Wheel" | "VehiclePart"));
@@ -1878,7 +1878,7 @@ impl Inventory {
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
         let (vehicle_proto, parts) = drive.player_parts();
-        let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+        let money = sh.world.money_of(sh.world.host());
         let ctx = super::iteminfo::Context { town: self.town.map(|_| (self.shop_building, self.workshop_building)), vehicle: self.vehicle, vehicle_proto: &vehicle_proto, parts: &parts, money };
         self.info = super::iteminfo::rows(ui, game, &sh.world, &ctx, obj);
     }
@@ -2141,7 +2141,8 @@ impl Inventory {
                 let mut sh = script.shared.borrow_mut();
                 if Some(to) == counter {
                     if let Some(b) = self.shop_building {
-                        crate::garage::sell_from_slot(game, &mut sh.world, b, to, h.from, &slot);
+                        let who = sh.world.host();
+                        crate::garage::sell_from_slot(game, &mut sh.world, who, b, to, h.from, &slot);
                     }
                 } else {
                     crate::garage::uninstall_to(&mut sh.world, h.from, &slot, to, origin);
@@ -2179,11 +2180,12 @@ impl Inventory {
         use super::garage::Action;
         let (Some(script), Some(b), Some(v)) = (drive.script.as_ref(), self.workshop_building, self.vehicle) else { return };
         println!("мастерская: {a:?}");
+        let who = script.shared.borrow().world.host();
         match a {
-            Action::RefuelAll => crate::garage::max_refuel(&mut script.shared.borrow_mut().world, v),
-            Action::RepairAll => crate::garage::max_repair(game, &mut script.shared.borrow_mut().world, b, v),
-            Action::RechargeAll => crate::garage::max_recharge(game, &mut script.shared.borrow_mut().world, v),
-            Action::Service(s, obj, units) => crate::garage::buy_service(game, &mut script.shared.borrow_mut().world, b, v, s, obj, units),
+            Action::RefuelAll => crate::garage::max_refuel(&mut script.shared.borrow_mut().world, who, v),
+            Action::RepairAll => crate::garage::max_repair(game, &mut script.shared.borrow_mut().world, who, b, v),
+            Action::RechargeAll => crate::garage::max_recharge(game, &mut script.shared.borrow_mut().world, who, v),
+            Action::Service(s, obj, units) => crate::garage::buy_service(game, &mut script.shared.borrow_mut().world, who, b, v, s, obj, units),
             Action::Buy(obj) => {
                 let t = crate::garage::start_trade(game, &mut script.shared.borrow_mut().world, b, obj, v);
                 if t.is_some() {
@@ -2204,15 +2206,14 @@ impl Inventory {
             // `SkinsWnd::BuySkin`: тот же скин — сообщение, не хватает денег — сообщение, иначе −10 и скин остаётся.
             Action::BuySkin(skin, saved) => {
                 let mut sh = script.shared.borrow_mut();
-                let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+                let money = sh.world.money_of(sh.world.host());
                 if skin == saved {
                     self.message = Some(ui.string("SkinAlreadySet"));
                 } else if money < super::garage::SKIN_PRICE {
                     self.message = Some(ui.string("NotEnoughGold"));
                 } else {
-                    if let Some(e) = sh.world.player.and_then(|p| sh.world.get_mut(p)) {
-                        e.money -= super::garage::SKIN_PRICE;
-                    }
+                    let who = sh.world.host();
+                    sh.world.spend(who, super::garage::SKIN_PRICE);
                     drop(sh);
                     if let Some(g) = self.garage.as_mut() {
                         g.skin_bought(ui);
@@ -2224,7 +2225,7 @@ impl Inventory {
                 // `CheckGold`, потом `CheckLeftItems`: остались предметы на продаваемой части — вопрос.
                 let Some(t) = self.trade.as_ref() else { return };
                 let sh = script.shared.borrow();
-                let money = sh.world.player.and_then(|p| sh.world.get(p)).map_or(0, |e| e.money);
+                let money = sh.world.money_of(sh.world.host());
                 match crate::garage::trade_cost(game, &sh.world, t) {
                     Some(c) if c as i64 > money => self.message = Some(ui.string("NotEnoughGold")),
                     Some(_) if crate::garage::trade_left_items(game, &sh.world, t) => {
@@ -2257,7 +2258,8 @@ impl Inventory {
     /// Купить по сделке (`Buy`) и вернуться в мастерскую (`FinishTrade`).
     fn trade_buy(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let (Some(script), Some(t)) = (drive.script.as_ref(), self.trade.take()) else { return };
-        let done = crate::garage::trade_buy(game, &mut script.shared.borrow_mut().world, &t);
+        let who = script.shared.borrow().world.host();
+        let done = crate::garage::trade_buy(game, &mut script.shared.borrow_mut().world, who, &t);
         match done {
             Ok(()) => {
                 println!("мастерская: куплено");
@@ -2312,7 +2314,10 @@ impl Inventory {
         let done = {
             let mut sh = script.shared.borrow_mut();
             match (Some(h.from) == counter && h.slot.is_none(), self.shop_building) {
-                (true, Some(b)) => crate::garage::buy_into_slot(game, &mut sh.world, b, h.from, h.item.obj, vehicle, slot),
+                (true, Some(b)) => {
+                    let who = sh.world.host();
+                    crate::garage::buy_into_slot(game, &mut sh.world, who, b, h.from, h.item.obj, vehicle, slot)
+                }
                 _ => crate::garage::install(game, &mut sh.world, vehicle, slot, h.item.obj, self.town.is_some()),
             }
         };
@@ -2327,7 +2332,8 @@ impl Inventory {
     /// сообщения.
     fn buy_from_counter(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) {
         let (Some(script), Some(b), Some(c)) = (drive.script.as_ref(), self.shop_building, self.counter_owner) else { return };
-        let done = crate::shop::buy_from_counter(game, &mut script.shared.borrow_mut().world, b, c, obj, vehicle, origin);
+        let who = script.shared.borrow().world.host();
+        let done = crate::shop::buy_from_counter(game, &mut script.shared.borrow_mut().world, who, b, c, obj, vehicle, origin);
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
@@ -2340,7 +2346,8 @@ impl Inventory {
     /// Продать орудие или гаджет из кузова на прилавок; места на прилавке нет — «NotEnoughSpace».
     fn sell_to_counter(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32) {
         let (Some(script), Some(b), Some(c), Some(v)) = (drive.script.as_ref(), self.shop_building, self.counter_owner, self.vehicle) else { return };
-        let done = crate::shop::sell_to_counter(game, &mut script.shared.borrow_mut().world, b, c, v, obj);
+        let who = script.shared.borrow().world.host();
+        let done = crate::shop::sell_to_counter(game, &mut script.shared.borrow_mut().world, who, b, c, v, obj);
         if !done && self.counter_takes(drive, obj) {
             self.message = Some(ui.string("NotEnoughSpace"));
         }
@@ -2396,7 +2403,8 @@ impl Inventory {
     /// Купить штуку товара строки (`WareList::SellWare`): отказ — окно сообщения.
     fn buy(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, proto: &str) {
         let (Some(script), Some(b), Some(v)) = (drive.script.as_ref(), self.shop_building, self.vehicle) else { return };
-        let done = crate::shop::sell_to_player(game, &mut script.shared.borrow_mut().world, b, proto, v);
+        let who = script.shared.borrow().world.host();
+        let done = crate::shop::sell_to_player(game, &mut script.shared.borrow_mut().world, who, b, proto, v);
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
@@ -2414,7 +2422,8 @@ impl Inventory {
         {
             let mut sh = script.shared.borrow_mut();
             let sh = &mut *sh;
-            crate::shop::buy_from_player(game, &mut sh.world, &mut sh.rand, b, v, obj);
+            let who = sh.world.host();
+            crate::shop::buy_from_player(game, &mut sh.world, &mut sh.rand, who, b, v, obj);
         }
         if let Some(s) = self.shop.as_mut() {
             s.rebuild(ui, game, &script.shared.borrow().world);
