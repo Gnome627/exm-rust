@@ -9300,9 +9300,9 @@ impl Drive {
         if original == 0 || added.is_empty() {
             return false;
         }
+        // `GetFullDescriptionWithAffixes`: имя поднятого предмета — с приставками и окончаниями аффиксов.
         for obj in &added {
-            let proto = sh.world.get(*obj).map_or(String::new(), |e| e.prototype.clone());
-            sh.messages.push(Message { important: false, by_id: true, text: "fm_item_pickup".into(), params: vec![MsgParam::Proto(proto)] });
+            sh.messages.push(Message { important: false, by_id: true, text: "fm_item_pickup".into(), params: vec![MsgParam::Obj(*obj)] });
         }
         if original != added.len() {
             sh.messages.push(Message { important: false, by_id: true, text: "fm_items_remained_on_ground".into(), params: vec![MsgParam::Str("IM_UI_INVENTORY".into())] });

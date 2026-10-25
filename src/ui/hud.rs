@@ -1411,7 +1411,16 @@ impl Hud {
         let incoming = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().messages)).unwrap_or_default();
         for m in incoming {
             let text = if m.by_id { self.ui.string(&m.text) } else { m.text.clone() };
-            let text = self.ui.format(&text, &m.params);
+            // Предмет — полным именем с аффиксами (`GetFullDescriptionWithAffixes`).
+            let params: Vec<crate::script::MsgParam> = m
+                .params
+                .iter()
+                .map(|p| match p {
+                    crate::script::MsgParam::Obj(o) => crate::script::MsgParam::Str(drive.script.as_ref().map_or(String::new(), |s| super::iteminfo::full_name(&self.ui, &s.shared.borrow().world, *o))),
+                    p => p.clone(),
+                })
+                .collect();
+            let text = self.ui.format(&text, &params);
             let list = if m.important { self.important.as_mut() } else { self.messages.as_mut() };
             if let Some(list) = list {
                 list.add(&mut self.ui, text);

@@ -539,6 +539,7 @@ impl Ui {
             let mismatch = || match p {
                 MsgParam::Num(n) => format!("PARAM_MISMATCH_{n}"),
                 MsgParam::Str(s) | MsgParam::Proto(s) | MsgParam::Dyn(s, _) => format!("PARAM_MISMATCH_{s}"),
+                MsgParam::Obj(o) => format!("PARAM_MISMATCH_{o}"),
             };
             let insert = match (kind, p) {
                 ('d', MsgParam::Num(n)) => n.to_string(),
@@ -1325,6 +1326,12 @@ impl Ui {
             }
             let c = if m.full { Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h) } else { w.client() };
             self.imaged(original, clipped, &c, m.color, Some(m.key.clone()), [0.0, 0.0, 1.0, 1.0], out);
+            return;
+        }
+        // `RepositoryWnd::OnPaint` (склад: кузов, «земля», прилавок) базовый `Wnd::OnPaint` не зовёт — ни подложки, ни рамки
+        // панели: клетки, подсветку и контур по клеткам (`IzvratRepositoryWnd::DrawFrame`) рисует сама панель снаряжения.
+        // Раньше прямоугольник панели оставался вокруг кузова с вырезанным под орудие углом.
+        if w.class == "RepositoryWnd" {
             return;
         }
         if w.class == "ImageWnd" {

@@ -279,6 +279,9 @@ pub enum MsgParam {
     Str(String),
     /// Предмет для `%s`: полное имя прототипа (`GetFullDescriptionWithAffixes`).
     Proto(String),
+    /// Предмет-объект для `%s`: полное имя с аффиксами (`Obj::GetFullDescriptionWithAffixes`); интерфейс заменяет его
+    /// строкой (`Hud`: `iteminfo::full_name`), пока объект жив.
+    Obj(i32),
     /// Строка для `%s`, в которой ещё свои параметры: описание динамического квеста
     /// (`FormatStringForDynamicQuest`).
     Dyn(String, Vec<MsgParam>),
