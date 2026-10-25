@@ -15,7 +15,7 @@
 
 | № | ! | Задача | Статус | Владелец | Итог / что нужно |
 |---|---|---|---|---|---|
-| 23 | — | [#1](https://github.com/Gnome627/exm-rust/issues/1) Сейв не хранит скорость машин: после загрузки все, и игрок, стоят | в работе | Claude 26.10 | ветка `agent/claude/23-save-velocity` |
+| 23 | — | [#1](https://github.com/Gnome627/exm-rust/issues/1) Сейв не хранит скорость машин: после загрузки все, и игрок, стоят | проверить в игре | Claude 26.10 | Сейв не писал ход машин. Теперь как `PhysicObj`/`Vehicle::SaveRuntimeValues`: `LinearVelocity`, `AngularVelocity`, `CurrentGear`, `EngineRPM`, колёса `Wheels/WheelInfo/Wheel` со скоростями; загрузка ставит их корпусу и колёсам (`set_saved_motion`). Прогон r1m2 `--car 2275 6933 0`, сейв на 110 км/ч: после `--load` 111,7 → 94 → 78 км/ч накатом (было 0). Сейв оригинала `00000000` — 2,5 км/ч, как записано. Тест `saved_motion_reads_original_runtime`. alpha 0.0.0.35 |
 | 24 | — | [#3](https://github.com/Gnome627/exm-rust/issues/3) Сайд-квесты не переключаются сами: выполнил один — следующий не становится активным | свободна | | |
 | — | — | [#4](https://github.com/Gnome627/exm-rust/issues/4) Лишние мешки засад, наложены на расставленные в редакторе | см. №8 | | |
 

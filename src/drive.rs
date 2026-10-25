@@ -2078,6 +2078,10 @@ impl Drive {
         player.set_headlights(start.headlights);
         player.load_anims(&start.anims);
         player.load_groups(game, renderer, &start.groups);
+        // Ход из сейва (`LoadRuntimeValues`): машина едет дальше, как ехала.
+        if let Some(m) = start.motion.as_ref().filter(|_| place.is_none()) {
+            physics.set_saved_motion(&mut player.car, m);
+        }
         let mut others = Vec::new();
         for other in &level.vehicles {
             // Части из сцены (сейв: что выдал генератор), здоровье — из сейва.
@@ -2093,6 +2097,9 @@ impl Drive {
                     }
                     unit.load_anims(&other.anims);
                     unit.load_groups(game, renderer, &other.groups);
+                    if let Some(m) = &other.motion {
+                        physics.set_saved_motion(&mut unit.car, m);
+                    }
                     others.push(unit);
                 }
                 Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
@@ -4714,6 +4721,15 @@ impl Drive {
                 .chain(self.pending_unit_parts(game, &sh.world))
                 .collect(),
             ais: &sh.ais,
+            motions: std::iter::once(Who::Player)
+                .chain((0..self.others.len()).map(Who::Other))
+                .filter_map(|who| {
+                    let u = self.unit(who).filter(|u| !u.gone && !u.is_boss())?;
+                    let id = self.entity_of(who)?;
+                    let protos = u.wheels.iter().map(|w| w.prototype.clone()).collect();
+                    Some((id, (self.physics.saved_motion(&u.car), protos)))
+                })
+                .collect(),
             chest_life: self.chests.iter().filter(|c| !c.gone).filter_map(|c| Some((c.entity, c.life?))).collect(),
             headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
             part_anims: anims,

@@ -287,6 +287,8 @@ pub struct PlayerStart {
     /// Внешний путь из сейва (`Vehicle::LoadRuntimeValues`: `IsMovingAlongExternalPath`, `PathNum`, `PathIndex` и
     /// `<Path PathPoints>`): точки, следующая точка, номер пути.
     pub path: Option<(Vec<glam::Vec2>, usize, i32)>,
+    /// Ход из сейва: скорости корпуса и колёс, передача, обороты (`motion_of`).
+    pub motion: Option<crate::physics::SavedMotion>,
 }
 
 /// Повреждения мешей частей машины сейва.
@@ -328,6 +330,36 @@ pub fn scene_anims(obj: &xml::Element) -> Vec<(String, usize, i32)> {
 /// Фары из сейва (`Vehicle::LoadRuntimeValues`: `Headlights` в `Runtime`).
 fn headlights_of(obj: &xml::Element) -> bool {
     obj.child("Runtime").and_then(|r| r.attr("Headlights")).is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+/// Ход машины из сейва (`PhysicObj::LoadRuntimeValues`: `LinearVelocity`, `AngularVelocity`; `Vehicle`: `CurrentGear`,
+/// `EngineRPM`, колёса `Wheels/WheelInfo/Wheel` со своим `Runtime`). Скорость не записана — она меньше порога
+/// `SaveRuntimeValues` (квадрат 0,01), то есть ноль. `WheelInfo` без `Id` берёт прежний номер, как у оригинала.
+fn motion_of(obj: &xml::Element) -> Option<crate::physics::SavedMotion> {
+    let rt = obj.child("Runtime")?;
+    let vec = |n: &xml::Element, k: &str| n.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
+    let mut m = crate::physics::SavedMotion {
+        lin: vec(rt, "LinearVelocity").unwrap_or(Vec3::ZERO),
+        ang: vec(rt, "AngularVelocity").unwrap_or(Vec3::ZERO),
+        wheels: Vec::new(),
+        gear: rt.attr("CurrentGear").and_then(|v| v.trim().parse::<i32>().ok()).map(|g| g.clamp(0, 4) as usize),
+        rpm: rt.attr_f32("EngineRPM"),
+    };
+    let mut id = 0usize;
+    for info in rt.child("Wheels").into_iter().flat_map(|w| w.children_named("WheelInfo")) {
+        id = info.attr("Id").and_then(|v| v.trim().parse().ok()).unwrap_or(id);
+        let Some(w) = info.child("Wheel") else { continue };
+        let wrt = w.child("Runtime");
+        let pos = vec(w, "Pos").unwrap_or(Vec3::ZERO);
+        let lin = wrt.and_then(|r| vec(r, "LinearVelocity")).unwrap_or(Vec3::ZERO);
+        let ang = wrt.and_then(|r| vec(r, "AngularVelocity")).unwrap_or(Vec3::ZERO);
+        if m.wheels.len() <= id {
+            m.wheels.resize(id + 1, None);
+        }
+        m.wheels[id] = Some((pos, parse_rot(w.attr_floats("Rot")), lin, ang));
+    }
+    let any = ["LinearVelocity", "AngularVelocity", "CurrentGear", "EngineRPM"].iter().any(|k| rt.attr(k).is_some());
+    (any || !m.wheels.is_empty()).then_some(m)
 }
 
 /// Внешний путь машины из сейва (`Runtime`: `IsMovingAlongExternalPath="1"`, `PathNum`, `PathIndex`, `<Path PathPoints>`).
@@ -720,6 +752,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         anims: scene_anims(car),
         groups: scene_groups(car),
         path: None,
+        motion: motion_of(car),
         id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
         name: car.attr("Name").unwrap_or("").to_string(),
         belong: car.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(1100),
@@ -753,6 +786,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                 anims: scene_anims(obj),
                 groups: scene_groups(obj),
                 path: ext_path_of(obj),
+                motion: motion_of(obj),
                 name: obj.attr("Name").unwrap_or("").to_string(),
                 belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
                 pos: Vec3::new(p[0], p[1], p[2]),
@@ -965,5 +999,32 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>, wi
             skin: 0,
             cfg: 0,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ход машины из сейва в виде оригинала: скорости корпуса, передача, обороты, колёса; `WheelInfo` без `Id`
+    /// берёт прежний номер; скорости ниже порога не записаны — ноль.
+    #[test]
+    fn saved_motion_reads_original_runtime() {
+        let car = xml::parse(
+            r#"<Object Prototype="Bug01" Pos="0 0 0"><Runtime LinearVelocity="1 2 30" CurrentGear="7" EngineRPM="3500">
+            <Wheels><WheelInfo Id="1" present="1"><Wheel Pos="1 2 3" Rot="0 0 0 1"><Runtime AngularVelocity="-40 0 0"/></Wheel></WheelInfo>
+            <WheelInfo present="0"/></Wheels></Runtime></Object>"#,
+        )
+        .unwrap();
+        let m = motion_of(&car).unwrap();
+        assert_eq!(m.lin, Vec3::new(1.0, 2.0, 30.0));
+        assert_eq!(m.ang, Vec3::ZERO);
+        assert_eq!((m.gear, m.rpm), (Some(4), Some(3500.0)));
+        assert_eq!(m.wheels.len(), 2);
+        assert!(m.wheels[0].is_none());
+        let (pos, _, lin, ang) = m.wheels[1].unwrap();
+        assert_eq!((pos, lin, ang), (Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(-40.0, 0.0, 0.0)));
+        let still = xml::parse(r#"<Object Prototype="Bug01"><Runtime Headlights="1"/></Object>"#).unwrap();
+        assert!(motion_of(&still).is_none());
     }
 }
