@@ -31,6 +31,8 @@ struct Globals {
     // Источники света (`lights.rs`): x — сколько их, y — опция (1 «Оригинальные», 2 «Улучшенные»), z — конец затухания
     // от камеры (`FadeEnd`).
     lights: vec4<f32>,
+    // Сторона текселя каскадов солнечных теней, м: тени источников размываются так же (`light_visibility`).
+    sun_texel: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -190,9 +192,23 @@ fn ground_light(world: vec3<f32>) -> vec3<f32> {
     return textureSample(lightmap, lightmap_sampler, vec2<f32>(world.x / size, 1.0 - world.z / size)).rgb * 2.0;
 }
 
+// Сторона текселя солнечной тени в точке, м: каскад — по глубине, как в `sun_visibility`.
+fn sun_texel_at(world: vec3<f32>) -> f32 {
+    let depth = dot(world - g.camera.xyz, g.forward.xyz);
+    if (depth > g.splits.y) {
+        return g.sun_texel.z;
+    }
+    if (depth > g.splits.x) {
+        return g.sun_texel.y;
+    }
+    return g.sun_texel.x;
+}
+
 // Доля света источника `i` в точке по его карте теней (1 — освещена, без карты — 1): у фонаря грань кубической карты —
 // по главной оси от него к точке (+X, −X, +Y, −Y, +Z, −Z, как `lights.rs`), у фары — её конус. Точка отодвинута по
-// нормали на долю расстояния (тексель грани в 90° на 512 точек — ~0,4% расстояния), край размыт четырьмя выборками.
+// нормали на долю расстояния (тексель грани в 90° на 512 точек — ~0,4% расстояния). Край — как у солнца: девять
+// выборок через тексель солнечного каскада на той же глубине (в текселях карты источника; не мельче её текселя), чтобы
+// тени фонарей и фар не были резче солнечных.
 fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     let info = lights[i].info;
     if (info.x < 0.0) {
@@ -225,14 +241,23 @@ fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     let corner = vec2<f32>(f32(layer % LIGHT_TILES), f32(layer / LIGHT_TILES));
     // Выборки не выходят за клетку: край — на полтора текселя внутри.
     let edge = 1.5 / tile;
-    let texel = 0.5 / tile;
-    var sum = 0.0;
-    for (var k = 0; k < 4; k = k + 1) {
-        let o = vec2<f32>(select(-texel, texel, (k & 1) == 1), select(-texel, texel, (k & 2) == 2));
-        let t = clamp(uv + o, vec2<f32>(edge), vec2<f32>(1.0 - edge));
-        sum = sum + textureSampleCompareLevel(light_shadows, shadow_sampler, (corner + t) * tile / atlas, q.z);
+    // Тексель карты источника в метрах на глубине точки: грань куба — 90° (tg 45° = 1), фара — 60° (tg 30°).
+    var depth = max(max(abs(d.x), abs(d.y)), abs(d.z));
+    var half_tan = 1.0;
+    if (lights[i].color.w > 0.5) {
+        depth = dot(d, lights[i].dir.xyz);
+        half_tan = 0.57735;
     }
-    return sum * 0.25;
+    let light_texel = 2.0 * max(depth, 0.01) * half_tan / tile;
+    let step = max(sun_texel_at(world) / light_texel, 1.0) / tile;
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let t = clamp(uv + vec2<f32>(f32(x), f32(y)) * step, vec2<f32>(edge), vec2<f32>(1.0 - edge));
+            sum = sum + textureSampleCompareLevel(light_shadows, shadow_sampler, (corner + t) * tile / atlas, q.z);
+        }
+    }
+    return sum / 9.0;
 }
 
 // Свет источников в точке с нормалью `n` (опция «Источники света»). «Оригинальные» — множитель кадра сверх единицы, как

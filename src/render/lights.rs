@@ -49,6 +49,11 @@ const SPOT_NEAR: f32 = 2.5;
 const PROJECTOR_TEXTURE: u32 = 128;
 /// Экземпляров статики в картах теней за кадр.
 const CASTERS: usize = 16384;
+/// Клетка сетки травы для отбора в карты теней, м.
+const GRASS_CELL: f32 = 16.0;
+/// Дальше этого от источника трава в его карту теней не идёт: её тень там уже не разглядеть, а кустиков на 80 м
+/// конуса фары — тысячи.
+const GRASS_SHADOW_REACH: f32 = 40.0;
 /// Угол прожектора по вертикали (`ProjectorsServer::RenderItem`: `SetFovY(π/3)`).
 const PROJECTOR_FOV: f32 = std::f32::consts::FRAC_PI_3;
 
@@ -188,6 +193,8 @@ pub struct LightPass {
     face_binds: Vec<wgpu::BindGroup>,
     pub projector_texture: wgpu::TextureView,
     casters: wgpu::Buffer,
+    /// Трава по клеткам [`GRASS_CELL`]: номера экземпляров каждого вида (в порядке `ModelGpu::cpu`).
+    grass_cells: Vec<HashMap<(i32, i32), Vec<u32>>>,
     /// Вызовов отрисовки в картах теней с начала работы (замер).
     pub draws: u64,
 }
@@ -346,8 +353,58 @@ impl LightPass {
             face_binds,
             projector_texture,
             casters,
+            grass_cells: Vec::new(),
             draws: 0,
         }
+    }
+
+    /// Сетка травы для карт теней (вызывается раз, когда трава загружена).
+    pub(super) fn index_grass(&mut self, grass: &[ModelGpu]) {
+        self.grass_cells = grass
+            .iter()
+            .map(|g| {
+                let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+                for (i, m) in g.cpu.iter().enumerate() {
+                    cells.entry(((m[12] / GRASS_CELL).floor() as i32, (m[14] / GRASS_CELL).floor() as i32)).or_default().push(i as u32);
+                }
+                cells
+            })
+            .collect();
+    }
+
+    /// Кустики травы в карту теней источника: по клеткам сетки не дальше [`GRASS_SHADOW_REACH`] от него, в пирамиде
+    /// `planes` и не дальше дальности травы от камеры `eye` (дальше она не рисуется — и тени не даёт). Номер модели в
+    /// ответе — `base + вид травы` (`draw_shadows` берёт её из травы).
+    fn gather_grass(&self, grass: &[ModelGpu], base: usize, pos: Vec3, radius: f32, planes: &[Vec4; 4], eye: Vec3, matrices: &mut Vec<[f32; 16]>) -> Vec<(usize, u32, u32)> {
+        let reach = radius.min(GRASS_SHADOW_REACH);
+        let mut out = Vec::new();
+        for (gi, g) in grass.iter().enumerate() {
+            let Some(cells) = self.grass_cells.get(gi) else { continue };
+            let start = matrices.len();
+            let r = reach + g.radius;
+            let (x0, x1) = (((pos.x - r) / GRASS_CELL).floor() as i32, ((pos.x + r) / GRASS_CELL).floor() as i32);
+            let (z0, z1) = (((pos.z - r) / GRASS_CELL).floor() as i32, ((pos.z + r) / GRASS_CELL).floor() as i32);
+            for cx in x0..=x1 {
+                for cz in z0..=z1 {
+                    for &i in cells.get(&(cx, cz)).into_iter().flatten() {
+                        let a = &g.cpu[i as usize];
+                        let c = Vec3::new(a[12], a[13], a[14]);
+                        let rr = g.radius * Vec3::new(a[0], a[1], a[2]).length();
+                        if c.distance(pos) > reach + rr || c.distance(eye) > super::GRASS_DISTANCE || !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -rr) {
+                            continue;
+                        }
+                        if matrices.len() >= CASTERS {
+                            break;
+                        }
+                        matrices.push(*a);
+                    }
+                }
+            }
+            if matrices.len() > start {
+                out.push((base + gi, start as u32, (matrices.len() - start) as u32));
+            }
+        }
+        out
     }
 
     /// Описание по имени узла сервера (`LS_LIGHT_TEST2`, `PS_PROJECTOR`).
@@ -538,8 +595,10 @@ impl LightPass {
 
     /// Карты теней кадра. Фонарь: статика — в кэш граней, когда он получил место или рядом сдвинулась статика; грань с
     /// подвижными моделями (или с ними в прошлой карте) — копия кэша и поверх подвижные, остальные остаются. Фара —
-    /// статика и подвижные в её конусе каждый кадр. Сначала проход кэша, потом проход кадра.
-    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], dynamic: &[ModelGpu], views: &[View]) {
+    /// статика и подвижные в её конусе каждый кадр. Сначала проход кэша, потом проход кадра. Трава отбрасывает тень
+    /// вместе со статикой — вырезом по альфе своей текстуры (`shadow.wgsl`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], views: &[View], eye: Vec3) {
         let moved = std::mem::take(&mut self.moved);
         let mut matrices: Vec<[f32; 16]> = Vec::new();
         let mut ops = Vec::new();
@@ -555,7 +614,9 @@ impl LightPass {
                 .collect();
             let Some(slot) = v.slot else {
                 let (layer, vp) = v.faces[0];
-                let statics = Self::gather(models, v.pos, v.radius, &side_planes(vp), &mut matrices);
+                let planes = side_planes(vp);
+                let mut statics = Self::gather(models, v.pos, v.radius, &planes, &mut matrices);
+                statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
                 ops.push(Op { cache: false, layer, vp, copy: false, statics, dynamics });
                 continue;
             };
@@ -572,7 +633,9 @@ impl LightPass {
                 if !moved_near {
                     budget -= 1;
                 }
-                let statics = Self::gather(models, v.pos, v.radius, &side_planes(vp), &mut matrices);
+                let planes = side_planes(vp);
+                let mut statics = Self::gather(models, v.pos, v.radius, &planes, &mut matrices);
+                statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
                 ops.push(Op { cache: true, layer, vp, copy: false, statics, dynamics: Vec::new() });
                 built |= 1 << f;
             }
@@ -643,7 +706,7 @@ impl LightPass {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.face_binds[op.layer], &[]);
                 for &(mi, start, count) in &op.statics {
-                    let m = &models[mi];
+                    let m = models.get(mi).unwrap_or_else(|| &grass[mi - models.len()]);
                     pass.set_vertex_buffer(1, self.casters.slice(start as u64 * 64..(start + count) as u64 * 64));
                     for mesh in &m.meshes {
                         pass.set_bind_group(1, &m.materials[mesh.material].bind_group, &[]);
