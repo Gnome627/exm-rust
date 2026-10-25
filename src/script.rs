@@ -355,6 +355,13 @@ impl Shared {
         t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_))))).collect()
     }
 
+    /// Состав команды для скриптов (`Team::m_vehicles`): живые машины-дети, и те, что созданы на этом шаге и ещё не
+    /// встали в бой, — `TeamCreate` и сразу `GetVehicle(i)` в одном скрипте.
+    pub fn team_members(&self, team: i32) -> Vec<i32> {
+        let Some(t) = self.world.get(team) else { return Vec::new() };
+        t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect()
+    }
+
     /// Команда машины: родитель, если он команда.
     pub fn team_of(&self, vehicle: i32) -> Option<i32> {
         self.world.get(vehicle)?.parent.filter(|&p| self.world.get(p).is_some_and(|e| is_team(&e.class)))
@@ -1130,6 +1137,13 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     sh.world.commands.push(Command::Kill(id));
                     Ok(())
                 }),
+                // Машины команды (`Team::GetVehicle(index)`: `m_vehicles[index]` или nil, `Team::GetNumVehicles`). Без этого
+                // `rbteam:GetVehicle(i)` катсцены святилища r3m1 доставался игроку: роботов не переносило, груз шёл ему.
+                "GetVehicle" if is_team(&class) => f!(move |lua, (_, n): (Value, Option<i64>)| {
+                    let v = shared(lua).borrow().team_members(id).get(n.unwrap_or(0).max(0) as usize).copied();
+                    object(lua, v)
+                }),
+                "GetNumVehicles" if is_team(&class) => f!(move |lua, _: Value| Ok(shared(lua).borrow().team_members(id).len() as i64)),
                 // Игрок.
                 "GetVehicle" => f!(move |lua, _: Value| {
                     let v = shared(lua).borrow().world.player_vehicle();
@@ -3902,6 +3916,20 @@ mod tests {
         assert!(matches!(sh.world.get(upper).unwrap().kind, Kind::Trigger(_)));
         assert!(!matches!(sh.world.get(lower).unwrap().kind, Kind::Trigger(_)));
         assert!(sh.world.find("botanik").is_none());
+    }
+
+    /// `Team:GetVehicle(i)` — машина команды по номеру, за концом — nil, `GetNumVehicles` — их число; сразу после
+    /// `TeamCreate`, в том же скрипте (катсцена святилища r3m1 переносит так роботов).
+    #[test]
+    fn team_get_vehicle_is_team_member() {
+        let (_game, script) = r1m1();
+        script.exec("local t = TeamCreate(\"TestTeam\",1002,CVector(3080,300,1460),{\"Sml301\",\"Sml301\"},nil,1) \
+            __n = t:GetNumVehicles() __v0 = t:GetVehicle(0):GetName() __v1 = t:GetVehicle(1):GetName() __v2 = t:GetVehicle(2)");
+        let g = script.lua.globals();
+        assert_eq!(g.get::<i32>("__n").unwrap(), 2);
+        assert_eq!(g.get::<String>("__v0").unwrap(), "TestTeam_vehicle_0");
+        assert_eq!(g.get::<String>("__v1").unwrap(), "TestTeam_vehicle_1");
+        assert!(g.get::<Value>("__v2").unwrap().is_nil());
     }
 
     /// Окно сообщения в триггере (`SpawnMessageBox` → `MsgManager:ShowMsgBox`): сопрограмма уступает,
