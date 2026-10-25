@@ -204,6 +204,54 @@ pub struct Level {
     /// Чужие машины, записанные в сцене: охрана баррикад, машины поселений.
     pub vehicles: Vec<PlayerStart>,
     pub targets: Vec<Target>,
+    /// Невидимые стены для машины игрока (`player_passmap.bin`, `LinkPassMapCellToCollisionCell`): клетки 16 м со
+    /// значением 0 (номер по X, номер по Z). Берутся только те, что граничат с проходимыми: внутрь запретной области
+    /// машина не попадает.
+    pub pass_walls: Vec<(u32, u32)>,
+}
+
+/// Сторона клетки `player_passmap.bin`, м (`passCellEdgeLen`: `landSize·128 / (4·landSize) · 0,5`).
+pub const PASS_CELL: f32 = 16.0;
+
+/// `PlayerPassMap::LoadFromBinaryFile`: версия 1 — бит на блок 2×2 клетки, версия 2 — бит на клетку; бит клетки (x, z) —
+/// номер `z + x·сторона`, 1 — проезд, 0 — стена. Нет файла — стен нет.
+fn load_pass_walls(path: &std::path::Path) -> Vec<(u32, u32)> {
+    let Ok(data) = std::fs::read(path) else { return Vec::new() };
+    let Ok(file) = Tagged::parse(&data) else { return Vec::new() };
+    let Some(chunk) = file.chunk(0x0BAD_F00D) else { return Vec::new() };
+    let words: Vec<u32> = chunk.rest().chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let Some((&stored, bits)) = words.split_first() else { return Vec::new() };
+    let stored = stored as usize;
+    let half = match file.version() {
+        1 => true,
+        2 => false,
+        v => {
+            eprintln!("{}: неизвестная версия {v}", path.display());
+            return Vec::new();
+        }
+    };
+    let side = if half { stored * 2 } else { stored };
+    if side == 0 || side > 4096 {
+        return Vec::new();
+    }
+    let bit = |i: usize| bits.get(i >> 5).is_some_and(|w| w & (1 << (i & 31)) != 0);
+    let open = |x: usize, z: usize| if half { bit(z / 2 + (x / 2) * stored) } else { bit(z + x * stored) };
+    let mut walls = Vec::new();
+    for x in 0..side {
+        for z in 0..side {
+            if open(x, z) {
+                continue;
+            }
+            let near_open = [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| {
+                let (nx, nz) = (x as i64 + dx, z as i64 + dz);
+                (0..side as i64).contains(&nx) && (0..side as i64).contains(&nz) && open(nx as usize, nz as usize)
+            });
+            if near_open {
+                walls.push((x as u32, z as u32));
+            }
+        }
+    }
+    walls
 }
 
 pub struct PlayerStart {
@@ -469,7 +517,9 @@ impl Level {
         };
 
         let skins_to_load = skins_to_load(&dir);
+        let pass_walls = load_pass_walls(&file("PLAYERPASSMAP", "player_passmap.bin"));
         Ok(Self {
+            pass_walls,
             skins_to_load,
             name: name.to_string(),
             dir,

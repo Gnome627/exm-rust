@@ -189,6 +189,8 @@ const NO_MASS: MassProperties = MassProperties { local_com: Point3::new(0.0, 0.0
 struct FixedAabbs<'a> {
     bodies: &'a RigidBodySet,
     colliders: &'a ColliderSet,
+    /// Тело невидимых стен игрока: лучам и поиску земли их не видно.
+    pass: Option<RigidBodyHandle>,
 }
 
 impl rapier3d::parry::partitioning::QbvhDataGenerator<ColliderHandle> for FixedAabbs<'_> {
@@ -198,7 +200,7 @@ impl rapier3d::parry::partitioning::QbvhDataGenerator<ColliderHandle> for FixedA
 
     fn for_each(&mut self, mut f: impl FnMut(ColliderHandle, Aabb)) {
         for (h, co) in self.colliders.iter_enabled() {
-            if co.parent().is_none_or(|b| self.bodies.get(b).is_none_or(|rb| rb.is_fixed())) {
+            if co.parent() != self.pass && co.parent().is_none_or(|b| self.bodies.get(b).is_none_or(|rb| rb.is_fixed())) {
                 f(h, co.compute_aabb());
             }
         }
@@ -297,6 +299,8 @@ pub struct Physics {
     /// Группировка тела каждой машины и тела боссов: части босса своих не задевают (`CollideBoss03PartAndVehiclePart`).
     belongs: HashMap<RigidBodyHandle, i32>,
     flyers: HashSet<RigidBodyHandle>,
+    /// Неподвижное тело невидимых стен `player_passmap.bin` (`GeomObjectPassCell`): держат только машину игрока.
+    pass_body: Option<RigidBodyHandle>,
 }
 
 /// Геомы модели (`GetCollisionInfoByServerHandle`) формами rapier в осях модели, с масштабом экземпляра.
@@ -335,10 +339,24 @@ struct Hooks<'a> {
     soil: &'a [(f32, f32)],
     soil_side: usize,
     soil_cell: f32,
+    /// Тело невидимых стен и коллайдеры машины игрока (корпус и колёса) на этом шаге.
+    pass_body: Option<RigidBodyHandle>,
+    player: &'a [ColliderHandle],
+}
+
+impl Hooks<'_> {
+    fn is_wall_pair(&self, b1: Option<RigidBodyHandle>, b2: Option<RigidBodyHandle>) -> bool {
+        self.pass_body.is_some() && (b1 == self.pass_body || b2 == self.pass_body)
+    }
 }
 
 impl PhysicsHooks for Hooks<'_> {
     fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
+        // `CollideVehicleAndPassCell`: стена держит только машину игрока.
+        if self.is_wall_pair(c.rigid_body1, c.rigid_body2) {
+            let other = if c.rigid_body1 == self.pass_body { c.collider2 } else { c.collider1 };
+            return self.player.contains(&other).then_some(SolverFlags::COMPUTE_IMPULSES);
+        }
         let dynamic = |b: Option<RigidBodyHandle>| b.is_some_and(|b| c.bodies[b].is_dynamic());
         if !dynamic(c.rigid_body1) && !dynamic(c.rigid_body2) {
             return None;
@@ -360,6 +378,20 @@ impl PhysicsHooks for Hooks<'_> {
     /// оси — в полтора раза больше (`mu2`). Грунт — тайл рельефа под точкой касания (`SoilProps::m_friction`); дорога и
     /// постройки — 1.
     fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        // Стена только отталкивает вбок: касания с вертикальной долей нормали отброшены — полом она не служит. Трение
+        // `PlayerPassMapUnpassableMu` (0,3), без второго направления (`mu2 = 0`, `dContactApprox1`).
+        if self.is_wall_pair(c.rigid_body1, c.rigid_body2) {
+            if c.normal.y.abs() > 0.001 {
+                c.solver_contacts.clear();
+                return;
+            }
+            for sc in c.solver_contacts.iter_mut() {
+                sc.friction = 0.3;
+                sc.friction2 = 0.0;
+                sc.restitution = 0.0;
+            }
+            return;
+        }
         // Рельеф выталкивает только вверх, как рельеф ODE оригинала (нормаль — нормаль поверхности, глубина — под
         // высотой). Треугольники heightfield двусторонние: тело, чья середина ушла под поверхность, rapier толкал вниз,
         // и машина, поставленная частично в землю, проваливалась. Нормаль касания смотрит от первого коллайдера ко второму.
@@ -566,6 +598,7 @@ impl Physics {
             soil_cell: 1.0,
             belongs: HashMap::new(),
             flyers: HashSet::new(),
+            pass_body: None,
         }
     }
 
@@ -698,7 +731,29 @@ impl Physics {
         }
     }
 
+    /// Невидимые стены машины игрока (`World::Load` → `LinkPassMapCellToCollisionCell`): на каждую запретную клетку —
+    /// коробка 16 × 50 × 16 м с серединой на высоте рельефа в середине клетки. Стены — на своём неподвижном теле: лучи
+    /// их не видят, хук пропускает только машину игрока.
+    fn add_pass_walls(&mut self, level: &Level) {
+        if level.pass_walls.is_empty() {
+            return;
+        }
+        let body = self.bodies.insert(RigidBodyBuilder::fixed());
+        let half = crate::level::PASS_CELL * 0.5;
+        for &(x, z) in &level.pass_walls {
+            let (px, pz) = ((x as f32 + 0.5) * crate::level::PASS_CELL, (z as f32 + 0.5) * crate::level::PASS_CELL);
+            let py = level.terrain.height(px, pz);
+            let collider = ColliderBuilder::cuboid(half, 25.0, half)
+                .translation(Vector3::new(px, py, pz))
+                .friction(0.3)
+                .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::MODIFY_SOLVER_CONTACTS);
+            self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        }
+        self.pass_body = Some(body);
+    }
+
     pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
+        self.add_pass_walls(level);
         self.load_soil(game, level);
         let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();
         let mut count = 0;
@@ -1856,6 +1911,10 @@ impl Physics {
                         continue;
                     }
                     let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
+                    // Невидимая стена только толкает: ни урона, ни искр (`CollideVehicleAndPassCell`).
+                    if self.pass_body.is_some() && self.colliders.get(other).and_then(|c| c.parent()) == self.pass_body {
+                        continue;
+                    }
                     // Удар, сорвавший объект на этом шаге, уже разобран в `advance`; подвижным телом объект встретит
                     // машину на следующем шаге.
                     if self.breakable_colliders.get(&other).is_some_and(|&i| self.broken_now.iter().any(|&(p, _)| p == self.breakables[i].placement)) {
@@ -2202,7 +2261,7 @@ impl Physics {
     pub fn refresh_queries(&mut self, force: bool) {
         let sig = (self.bodies.get(self.world_body).map_or(0, |b| b.colliders().len()), self.static_version);
         if force || sig != self.static_sig {
-            self.query.update_with_generator(FixedAabbs { bodies: &self.bodies, colliders: &self.colliders });
+            self.query.update_with_generator(FixedAabbs { bodies: &self.bodies, colliders: &self.colliders, pass: self.pass_body });
             self.static_sig = sig;
         }
         self.query_moving.update_with_generator(MovingAabbs { bodies: &self.bodies, colliders: &self.colliders });
@@ -2259,7 +2318,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player: rams.first().map_or(&[][..], |r| &r.colliders[..]) },
             &(),
         );
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
@@ -2593,6 +2652,54 @@ mod tests {
         let ground = level.terrain.height(tower.x, tower.z);
         println!("ратуша в {}, башня: луч упёрся на {hit:.1}, земля {ground:.1}", p.pos);
         assert!(hit > ground + 8.0, "башня проходима: {hit} над землёй {ground}");
+    }
+
+    /// Невидимые стены `player_passmap.bin` на `r1m1`: читаются, держат машину игрока, а чужую пропускают. Машина ставится
+    /// на проходимую клетку у стены и разгоняется в неё.
+    #[test]
+    fn player_passmap_walls_hold_player_only() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m1").expect("карта");
+        assert!(level.pass_walls.len() > 100, "стен {}", level.pass_walls.len());
+        let walls: HashSet<(u32, u32)> = level.pass_walls.iter().copied().collect();
+        // Ровная стена: клетка-стена, а на 3 клетки к −X — проезд, и по Z рядом такие же стены (не угол).
+        let flat = |x: u32, z: u32| {
+            let (px, pz) = ((x as f32 + 0.5) * 16.0, (z as f32 + 0.5) * 16.0);
+            (level.terrain.height(px, pz) - level.terrain.height(px - 40.0, pz)).abs() < 1.5 && level.water.level_at(px - 40.0, pz) <= 0.0
+        };
+        let &(x, z) = level
+            .pass_walls
+            .iter()
+            .find(|&&(x, z)| x > 6 && (1..=3).all(|d| !walls.contains(&(x - d, z))) && walls.contains(&(x, z + 1)) && walls.contains(&(x, z - 1)) && flat(x, z))
+            .expect("ровная стена");
+        let wall_x = x as f32 * 16.0;
+        let start = Vec3::new(wall_x - 30.0, 0.0, (z as f32 + 0.5) * 16.0);
+        let run = |player: bool| {
+            let mut physics = Physics::new(&level.terrain);
+            physics.add_statics(&game, &level);
+            physics.refresh_queries(true);
+            let spec = crate::vehicle::build(&game, "Bug").expect("машина");
+            let at = Vec3::new(start.x, level.terrain.height(start.x, start.z) + 1.5, start.z);
+            let far = Vec3::new(start.x - 300.0, level.terrain.height(start.x - 300.0, start.z) + 1.5, start.z);
+            let east = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+            let (mut me, mut other) = if player {
+                (physics.add_car(&spec, at, east), physics.add_car(&spec, far, east))
+            } else {
+                (physics.add_car(&spec, far, east), physics.add_car(&spec, at, east))
+            };
+            let mover = if player { me.body } else { other.body };
+            for _ in 0..240 {
+                let vy = physics.bodies[mover].linvel().y;
+                physics.bodies[mover].set_linvel(Vector3::new(12.0, vy, 0.0), true);
+                physics.step(&mut me, Input::default(), &mut [&mut other]);
+            }
+            physics.bodies[mover].translation().x
+        };
+        let (held, passed) = (run(true), run(false));
+        println!("стена x {wall_x}: игрок встал на {held:.1}, чужая доехала до {passed:.1}");
+        assert!(held < wall_x + 1.0, "игрок прошёл стену: {held}");
+        assert!(passed > wall_x + 10.0, "чужую машину стена держит: {passed}");
     }
 
     /// Пуля видит колесо и подрезанный низ шасси (решение пользователя 25.10.2026: урон по ним проходит): луч сбоку на
