@@ -792,7 +792,9 @@ impl MaterialFactory<'_> {
             let detail = if skinned { layer(self, gam::TEX_DETAIL, stats) } else { self.textures.white.clone() };
             // Карта параметров (Skinned) и лайтмап (`DiffuseAO`, `SpecularAO`) — вид 2; у лайтмапа свой набор UV.
             let surface = if skinned || shade[2] == 2.0 { layer(self, gam::TEX_PARAMS, stats) } else { self.textures.white.clone() };
-            let lightmap_uv1 = shade[2] == 2.0 && mat.texture_uv(gam::TEX_PARAMS).is_some_and(|t| t.1 == 1);
+            // Шейдеры AO берут лайтмап всегда по `TEXCOORD1` (`tex2D(LightmapSampler, input.UVMap1)`), номер набора UV
+            // текстуры в материале не читают: у труб region1 (`tube1..3.gam`) он 0 — AO ложился по первой раскладке.
+            let lightmap_uv1 = shade[2] == 2.0;
             let normal = match (shade[3] > 0.5, mat.texture(gam::TEX_BUMP)) {
                 (true, Some(f)) => {
                     let p = self.game.texture_path(&model.dir, f);
