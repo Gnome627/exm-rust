@@ -73,6 +73,8 @@ struct Globals {
     /// Источники света (`lights.rs`): x — сколько их в буфере, y — опция (1 оригинальные, 2 улучшенные), z — конец
     /// затухания от камеры.
     lights: [f32; 4],
+    /// Сторона текселя каскадов солнечных теней, м (x, y, z — ближний, средний, дальний).
+    sun_texel: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -927,6 +929,7 @@ impl Renderer {
             prev_camera: [0.0; 4],
             prev_forward: [0.0, 0.0, 1.0, 0.0],
             lights: [0.0, 1.0, lights::FADE_END, 0.0],
+            sun_texel: [0.05; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1032,7 +1035,7 @@ impl Renderer {
             }
         };
         let ssr = ssr::SsrPass::new(&device);
-        let light_pass = lights::LightPass::new(&device, &queue, game, Some(&level.dir), &cascade_layout);
+        let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&level.dir), &cascade_layout);
         let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history, &light_pass);
 
         // --- Небо ---
@@ -1311,7 +1314,7 @@ impl Renderer {
                                 casts_shadow: false,
                                 chunks,
                                 anim: None,
-                                cpu: Vec::new(),
+                                cpu: sorted,
                                 radius,
                                 bounds: [Vec3::ZERO; 2],
                             });
@@ -1447,7 +1450,10 @@ impl Renderer {
             repeat_sampler,
             clamp_sampler,
             textures,
-            grass: grass_models,
+            grass: {
+                light_pass.index_grass(&grass_models);
+                grass_models
+            },
             road_pipeline,
             road_underlay_pipeline,
             roads: road_batches,
@@ -2832,6 +2838,11 @@ impl Renderer {
         // 7 мс), а их запись стоила процессору и видеокарте почти половину теней. Камера прыгнула (катсцена, телепорт),
         // солнце сменилось или тени только что включились — перерисовываются все.
         let cascades = self.cascades(camera, aspect);
+        // Сторона текселя каждого каскада в метрах (у ортогональной матрицы строка x — 1/радиус): по ней тени источников
+        // света размываются так же, как солнечные (`light_visibility`), и считается она каждый кадр — ночью тоже.
+        for (i, c) in cascades.iter().enumerate() {
+            self.globals.sun_texel[i] = 2.0 / (c.row(0).truncate().length().max(1e-6) * SHADOW_SIZE as f32);
+        }
         self.frame_no += 1;
         let fwd_now = camera.forward();
         let mut redraw = [false; CASCADES];
@@ -2940,7 +2951,7 @@ impl Renderer {
             }
         }
         if !light_views.is_empty() {
-            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.dynamic, &light_views);
+            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &light_views, camera.pos);
         }
         lap(2, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
