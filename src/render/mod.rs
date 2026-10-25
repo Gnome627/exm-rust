@@ -1296,7 +1296,7 @@ impl Renderer {
         let placement_slots = placement_keys.iter().map(|(id, instance)| model_index.get(id).map(|&m| (m, new_slot[id][*instance as usize]))).collect();
 
         let mut grass_models = Vec::new();
-        match grass::load(game, &level.grass, &level.terrain) {
+        match grass::load(game, &level.grass, &level.terrain, &level.roads) {
             Ok(kinds) => {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|model| {
