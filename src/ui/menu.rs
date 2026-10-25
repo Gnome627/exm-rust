@@ -1500,6 +1500,12 @@ impl Menu {
     fn hit_in(&self, id: usize, x: f32, y: f32) -> Option<usize> {
         let r = self.ui.screen_rect(id);
         let w = &self.ui.wnds[id];
+        // Прокручиваемый список рисует строки только в своих границах (`ScrollWnd`): строки, уехавшие за край, мышь не
+        // ловят — иначе скрытая строка раскладки под ползунком чувствительности забирала щелчок.
+        let clipped = Some(id) == self.bind_list() || self.top().and_then(|t| self.ls_list(t)).is_some_and(|l| l.wnd == id);
+        if clipped && !inside(&r, x, y) {
+            return None;
+        }
         for &c in &w.children {
             if let Some(h) = self.hit_in(c, x, y) {
                 return Some(h);
@@ -1511,6 +1517,8 @@ impl Menu {
     /// Мышь (координаты интерфейса 1920×1080): `move`, `down`, `up`, `wheel`.
     pub fn mouse(&mut self, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
         self.mouse = (x, y);
+        // Мышь видит только верхнее окно (окно сообщения, иначе верхнее окно меню) — как модальные окна оригинала.
+        self.ui.modal = self.msgbox.as_ref().map(|(m, _)| m.wnd).or_else(|| self.top().and_then(|t| self.wnd_of(t)));
         self.ui.pointer(x, y, action);
         if let Some((m, _)) = self.msgbox.as_mut() {
             let down = match action {
@@ -2915,6 +2923,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
+    /// Верхние окна закрывают нижние: ползунок чувствительности ловит мышь сам, а не скрытые прокруткой строки
+    /// раскладки под ним; кнопки главного меню под открытыми настройками не нажимаются.
+    #[test]
+    fn upper_windows_block_lower() {
+        let (game, mut m) = menu();
+        m.open_main(&game);
+        fn under(m: &Menu, id: usize, out: &mut Vec<usize>) {
+            if m.widgets.contains_key(&id) {
+                out.push(id);
+            }
+            for &c in &m.ui.wnds[id].children {
+                under(m, c, out);
+            }
+        }
+        let mut main_items = Vec::new();
+        under(&m, m.wnd_of(Top::Main).expect("главное меню"), &mut main_items);
+        let w = find(&m, Top::Main, "itemOptions");
+        click(&mut m, &game, w);
+        let w = find(&m, Top::Options, "tabBtnControl");
+        click(&mut m, &game, w);
+        let slider = find(&m, Top::Options, "sliderMouseSensitivity");
+        let r = m.ui.screen_rect(slider);
+        m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "down", 0.0);
+        assert_eq!(m.pressed, Some(slider), "нажат не ползунок");
+        m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "up", 0.0);
+        assert!(m.msgbox.is_none(), "щелчок ушёл в раскладку");
+        for id in main_items {
+            let r = m.ui.screen_rect(id);
+            m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "down", 0.0);
+            m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "up", 0.0);
+            assert!(m.msgbox.is_none() && m.top() == Some(Top::Options), "под настройками нажалась кнопка главного меню");
+        }
+    }
+
     #[test]
     fn mouse_button_and_scroll_in_bindings() {
         let (game, mut m) = menu();
@@ -2932,9 +2974,12 @@ mod tests {
         m.answered(&game, 1);
         assert_eq!(m.bindings.impulse_for(&["KEY_RBUTTON".to_string()]), Some("IM_CAR_FIRE_1"));
         // У «Атаки группы 2» другая клавиша — правая кнопка свободна и уходит тормозу.
+        // Десятая строка скрыта за краем списка — сначала пролистать к ней.
         let fire1 = m.options.as_ref().unwrap().rows[9][2];
+        m.scroll_to(BIND_ITEM_H * 3.0);
         click(&mut m, &game, fire1);
         m.key(&game, KeyCode::KeyT, true);
+        m.scroll_to(0.0);
         click(&mut m, &game, brake);
         m.mouse(&game, 10.0, 10.0, "right", 0.0);
         assert_eq!(m.bindings.impulse_for(&["KEY_RBUTTON".to_string()]), Some("IM_CAR_HAND_BREAK"));

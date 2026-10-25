@@ -407,6 +407,9 @@ pub struct Ui {
     /// Мышь над интерфейсом и кнопка, на которой она нажата (`ButtonWnd`: состояния «наведена», «нажата»).
     pointer: Option<(f32, f32)>,
     pressed_button: Option<usize>,
+    /// Модальное окно станции (`WndStation::m_modalWnd`): пока оно есть, мышь — наведение, нажатие, щелчок — видит только
+    /// его и его потомков. Иначе кнопки главного меню под открытыми настройками подсвечивались и нажимались.
+    pub modal: Option<usize>,
     /// Подсказка под курсором (`Wnd::OnTick`, `CreateTooltipWnd`).
     tooltip: Option<Tooltip>,
     /// Курсор интерфейса (`data\\cursors\\default.cursor`): картинка, размер, горячая точка, аппаратный ли.
@@ -485,7 +488,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { pointer: None, pressed_button: None, tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
+        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -1164,6 +1167,9 @@ impl Ui {
             // `GetWndForMousePoint`: прозрачное для мыши (`WS_TRANSPARENT`) и выключенное окно — не попадание.
             (w.style & (256 | WS_DISABLE) == 0).then_some(id)
         }
+        if let Some(m) = self.modal.filter(|&m| m < self.wnds.len()) {
+            return walk(self, m, x, y);
+        }
         let root = &self.wnds[self.root];
         root.children.iter().find_map(|&c| walk(self, c, x, y))
     }
@@ -1408,8 +1414,9 @@ impl Ui {
                 // Окно без фона рисует рамку-панель (`AddFlatAxialPane0`); кнопка — по состоянию (`ButtonWnd::OnNcPaint`:
                 // обычная, нажата под курсором, под курсором), как кнопки режима карты.
                 None => {
-                    let over = self.pointer.is_some_and(|(x, y)| x >= original.x && y >= original.y && x < original.x + original.w && y < original.y + original.h);
                     let id = self.wnds.iter().position(|o| std::ptr::eq(o, w));
+                    let reachable = self.modal.is_none_or(|m| id.is_some_and(|i| self.is_under(i, m)));
+                    let over = reachable && self.pointer.is_some_and(|(x, y)| x >= original.x && y >= original.y && x < original.x + original.w && y < original.y + original.h);
                     let state = if w.class != "ButtonWnd" || w.style & WS_DISABLE != 0 || !over {
                         0
                     } else if id.is_some() && self.pressed_button == id {
