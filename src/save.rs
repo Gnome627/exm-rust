@@ -775,7 +775,7 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
     d.children.push(w.relations.borrow().save_xml());
     // Имена целей поручений «уничтожить» (`DynamicQuestDestroy::SaveNamesForTargetsToXml`): читались, но не писались.
     d.add(Element::new("TargetNamesForDestroy")).set("Names", w.dynamic.names.join(" "));
-    for e in w.entities.iter().filter(|e| e.alive && e.parent.is_none() && e.holder.is_none()) {
+    for e in w.entities.iter().filter(|e| e.alive && e.parent.is_none() && e.holder.is_none() && !w.remote.contains(&e.id)) {
         // Прилавки — внутри зданий.
         if e.prototype.is_empty() && e.class == "GeomRepository" {
             continue;

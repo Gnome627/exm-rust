@@ -277,6 +277,8 @@ pub struct PrefabChild {
 
 #[derive(Default)]
 pub struct World {
+    /// Машины других игроков по сети (у хоста, `drive/ghosts.rs`): в сейв не пишутся.
+    pub remote: Vec<i32>,
     /// Объекты, приехавшие с игроком с другой карты (`put_passed`): их не создают заново, и случайный скин
     /// (`CreateObject` → `SetRandomSkin`) им не выпадает.
     pub passed: std::collections::HashSet<i32>,

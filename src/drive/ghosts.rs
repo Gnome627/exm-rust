@@ -1,71 +1,180 @@
-//! Машины других игроков по сети (призраки). Владелец считает свою машину сам и шлёт позы (`net::Pose`), здесь они
-//! показываются: модель по прототипу владельца, кинематическое тело (в него врезаются, само оно не падает и ни во что
-//! не упирается), позы — с задержкой `DELAY` между двумя принятыми. Бой, ИИ и номера `Who` призраков не видят: они в
-//! своём списке `Drive::ghosts`, а не в `others`. Урон по призраку владельцу не передаётся — ограничение первого шага.
+//! Машины других игроков и ИИ хоста по сети (призраки). Каждый считает свою машину сам и шлёт позы (`net::Pose`); хост
+//! шлёт ещё и позы своих машин ИИ рядом с другими игроками (`key` — номер в `Drive::entities`), а гость своих машин ИИ
+//! не показывает (`sync_frozen` их прячет): противники у всех — хоста.
+//!
+//! Призрак — обычный `Unit` в `Drive::others` с `remote`: собран по снаряжению владельца (`net::Outfit`,
+//! `vehicle::build_with`), тело динамическое — его ведёт к позе скорость (`Physics::drive_remote`), колёса катятся
+//! сами с рулём владельца (`Car::remote`). Так в него врезаются как в машину, а не в стену. Орудия наводятся в точку
+//! владельца и жмут спуск по его маске — снаряды летят и у нас, но урон считает только тот, чья машина: урон по
+//! призраку уходит владельцу (`net::Damage`, `net_hurt`), урон от снарядов призрака по своей машине не идёт — его
+//! пришлёт владелец призрака. Гибель — по позе (`alive`), тем же эффектом и разлётом, что у своих машин.
+//!
+//! Катсцены идут у хоста: гость свои заканчивает сразу (кроме въезда в город), а камеру, панель и затемнение берёт из
+//! `net::Cine` хоста и стоит, пока она идёт.
 
-use super::{Drive, Unit};
+use super::{Agent, Drive, Unit, Who, WRECK_LIFE};
 use crate::game::Game;
+use crate::level::Level;
 use crate::net;
 use crate::physics;
 use crate::render::Renderer;
 use crate::script::Message;
 use crate::vehicle;
 use glam::{Quat, Vec3};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// Задержка показа: призрак рисуется на столько позади последней позы — между двумя принятыми, а не догадкой вперёд.
-const DELAY: f64 = 0.1;
-/// Сколько поз помнить (30 в секунду — секунда с запасом).
+const DELAY: f64 = 0.15;
+/// Сколько поз помнить.
 const KEEP: usize = 40;
 /// Дальше последней позы призрак ведётся по её скорости не больше этого, потом стоит.
 const EXTRAPOLATE: f64 = 0.25;
-/// Скачок дальше этого (м) за шаг — телепорт, а не путь (5 м за 1/60 с — 1000 км/ч).
-const JUMP: f32 = 5.0;
-/// Ближе этого (м) к своей машине призрак проходим (`set_ghost_solid`).
-const APART: f32 = 8.0;
-/// Позы шлются каждый второй шаг: 30 в секунду.
+/// Отстал от позы дальше этого (м) — телепорт, а не путь.
+/// Ближе этого призрак после скачка (своего или его) проходим, пока машины не разъедутся на `PASS + 2`.
+const PASS: f32 = 8.0;
+const JUMP: f32 = 6.0;
+/// Поз нет дольше этого (с) — живой призрак прячется (владелец уехал из зоны хоста, машина ИИ убрана).
+const STALE: f64 = 2.0;
+/// Спрятанный призрак без поз дольше этого (с) освобождает место в `others`.
+const FORGET: f64 = 30.0;
+/// Позы своей машины — каждый второй шаг (30 в секунду), машин ИИ хоста — каждый четвёртый.
 pub const SEND_EVERY: u32 = 2;
+const AI_EVERY: u32 = 4;
+/// Машины ИИ хоста дальше этого (м) от всех других игроков не шлются.
+const AI_RANGE: f32 = 450.0;
+/// Остов машины ИИ шлётся ещё столько секунд после гибели (чтобы гибель дошла).
+const AI_DEAD_SEND: f32 = 3.0;
+/// Снаряжение повторяется раз в столько шагов (пакет мог потеряться).
+const OUTFIT_EVERY: u32 = 120;
+/// Катсцена хоста старше этого (с) — кончилась (связь пропала).
+const CINE_FRESH: f64 = 1.0;
+/// Ключ стрелка «не машина» (турель, взрыв без стрелка).
+const NOBODY: u32 = u32::MAX;
+
+/// Сеть в бою: кто мы, урон наружу и внутрь, катсцена хоста, свободные места призраков.
+pub struct NetRole {
+    pub host: bool,
+    pub me: net::NetId,
+    /// Часы сессии, секунды (ставит `sim::Net`).
+    pub now: f64,
+    /// Урон по чужим машинам — отправить владельцам.
+    pub outbox: Vec<net::Damage>,
+    /// Урон по своим машинам от чужих — применить в начале шага.
+    inbox: Vec<net::Damage>,
+    /// Идёт применение пришедшего урона: `net_hurt` пропускает.
+    applying: bool,
+    /// Катсцена хоста и когда пришла.
+    cine: Option<(net::Cine, f64)>,
+    /// Места в `others`, освобождённые ушедшими призраками.
+    free: Vec<usize>,
+    /// Снаряжение, отправленное по ключу: свёртка и шаг.
+    sent_outfit: HashMap<u32, (u32, u32)>,
+    /// Где своя машина была на прошлом шаге (скачок — `PASS`).
+    own: Option<Vec3>,
+}
+
+impl NetRole {
+    pub fn new(host: bool, me: net::NetId) -> NetRole {
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None }
+    }
+}
+
+/// Что отправить после шага.
+#[derive(Default)]
+pub struct NetOut {
+    pub poses: Vec<net::Pose>,
+    pub outfits: Vec<net::Outfit>,
+    pub cine: Option<net::Cine>,
+    pub damages: Vec<net::Damage>,
+}
 
 pub struct Ghost {
     pub id: net::NetId,
+    /// Какая машина владельца: 0 — его машина игрока, иначе машина ИИ хоста.
+    pub key: u32,
     pub nick: String,
-    /// Прототип, по которому собрана модель (`unit`); сменился у владельца — собрать заново.
-    built: String,
-    unit: Option<Unit>,
+    /// Место в `Drive::others`.
+    slot: Option<usize>,
+    /// С каким прототипом и свёрткой снаряжения собран юнит.
+    built: Option<(String, u32)>,
+    /// Последнее снаряжение владельца.
+    outfit: Option<net::Outfit>,
     /// Принятые позы со временем владельца (номер шага × `STEP`) по возрастанию.
     poses: VecDeque<(f64, net::Pose)>,
     /// Время владельца минус наше время приёма: наименьшее (самый быстрый пакет), медленно ползёт вверх — так часы
     /// владельца переводятся в наши без синхронизации.
     offset: Option<f64>,
-    /// Ушёл: модель и тело убираются в `sync_ghosts`.
-    gone: bool,
     /// Тело уже стоит на позе (иначе первая поза — телепортом).
     placed: bool,
-    /// Твёрдый: в него врезаются. Возник рядом со своей машиной — проходим, пока не разъедутся.
-    solid: bool,
-    /// Где была своя машина на прошлом шаге: её телепорт на призрак — тоже повод стать проходимым.
-    mine: Option<Vec3>,
+    /// Проходим: возник внутри своей машины (общий старт, телепорт скрипта) — коллайдеры выключены, пока не разъедутся;
+    /// иначе две машины в одном месте разлетаются с ударом насмерть.
+    pass: bool,
+    /// Когда пришла последняя поза (наши часы).
+    heard: f64,
+    /// Ушёл: место освобождается в `sync_ghosts`.
+    gone: bool,
+    /// У хоста: объект реестра машины другого игрока (его видят ИИ и скрипты).
+    entity: Option<i32>,
 }
 
 impl Ghost {
+    fn new(id: net::NetId, key: u32) -> Ghost {
+        Ghost { id, key, nick: String::new(), slot: None, built: None, outfit: None, poses: VecDeque::new(), offset: None, placed: false, pass: false, heard: 0.0, gone: false, entity: None }
+    }
+
     pub fn last(&self) -> Option<&net::Pose> {
         self.poses.back().map(|p| &p.1)
     }
 
     pub fn shown(&self) -> bool {
-        self.unit.is_some() && !self.gone
+        self.slot.is_some() && !self.gone
     }
 }
 
 /// Позиция и поворот позы.
 fn place_of(p: &net::Pose) -> (Vec3, Quat) {
     let q = Quat::from_array(p.rot);
-    (Vec3::from_array(p.pos), if q.length_squared() > 1e-6 { q.normalize() } else { Quat::IDENTITY })
+    (Vec3::from_array(p.pos), if q.length_squared() > 1e-6 && q.is_finite() { q.normalize() } else { Quat::IDENTITY })
 }
 
 /// Числа позы годятся (не NaN и не за краем мира): пакет с мусором не должен уронить физику.
 fn sane(p: &net::Pose) -> bool {
-    p.pos.iter().chain(&p.rot).chain(&p.vel).all(|v| v.is_finite() && v.abs() < 1.0e6)
+    p.pos.iter().chain(&p.rot).chain(&p.vel).chain(&p.ang).chain(p.aim.iter().flatten()).all(|v| v.is_finite() && v.abs() < 1.0e6) && p.steer.is_finite()
+}
+
+fn agent_code(a: Agent) -> u8 {
+    match a {
+        Agent::Shell => 0,
+        Agent::Wave => 1,
+        Agent::Ram => 2,
+        Agent::World => 3,
+    }
+}
+
+fn agent_of(c: u8) -> Agent {
+    match c {
+        0 => Agent::Shell,
+        1 => Agent::Wave,
+        2 => Agent::Ram,
+        _ => Agent::World,
+    }
+}
+
+/// Части машины по гнёздам — как их собирает `vehicle::build_with`.
+fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
+    let mut parts: Vec<(String, String)> = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+    parts.truncate(net::MAX_PARTS);
+    parts
+}
+
+/// Модели и тело юнита — прочь (место призрака занимает другой).
+fn release_unit(physics: &mut physics::Physics, renderer: &mut Renderer, unit: &Unit) {
+    for piece in unit.parts.iter().chain(&unit.wheels) {
+        if let Some(h) = piece.handle {
+            renderer.release_dynamic(h);
+        }
+    }
+    physics.remove_car(&unit.car);
 }
 
 impl Drive {
@@ -77,8 +186,25 @@ impl Drive {
         }
     }
 
-    /// Событие сессии: вход и уход игроков, позы. `now` — наше время в секундах (часы сессии), `map` — наша карта.
+    fn remote(&self, who: Option<Who>) -> bool {
+        matches!(who, Some(Who::Other(i)) if self.others.get(i).is_some_and(|u| u.remote))
+    }
+
+    fn ghost_at(&mut self, id: net::NetId, key: u32) -> usize {
+        match self.ghosts.iter().position(|g| g.id == id && g.key == key && !g.gone) {
+            Some(i) => i,
+            None => {
+                self.ghosts.push(Ghost::new(id, key));
+                self.ghosts.len() - 1
+            }
+        }
+    }
+
+    /// Событие сессии: вход и уход игроков, позы, снаряжение, урон, катсцена. `now` — часы сессии, `map` — наша карта.
     pub fn net_event(&mut self, event: net::Event, now: f64, map: &str) {
+        if let Some(n) = self.net.as_mut() {
+            n.now = now;
+        }
         match event {
             net::Event::Joined(p) => self.net_message(format!("К вашему путешествию присоединился {}", p.nick)),
             net::Event::Connected { .. } => {}
@@ -91,23 +217,35 @@ impl Drive {
                 for g in &mut self.ghosts {
                     g.gone = true;
                 }
+                if let Some(n) = self.net.as_mut() {
+                    n.cine = None;
+                }
             }
             net::Event::Rejected(text) => self.net_message(format!("Хост отказал: {text}")),
+            net::Event::Outfit(o) => {
+                let i = self.ghost_at(o.id, o.key);
+                self.ghosts[i].outfit = Some(o);
+            }
+            net::Event::Damage(d) => {
+                if let Some(n) = self.net.as_mut() {
+                    n.inbox.push(d);
+                }
+            }
+            net::Event::Cine(c) => {
+                if let Some(n) = self.net.as_mut().filter(|n| !n.host) {
+                    n.cine = Some((c, now));
+                }
+            }
             net::Event::Pose(p) => {
                 // Другая карта — не показывать (переезд с другими игроками — следующий этап); ушёл туда — убрать.
-                if p.map != map || !sane(&p) {
-                    if p.map != map {
-                        self.drop_ghost(p.id);
-                    }
+                if p.map != map {
+                    self.drop_ghost(p.id);
                     return;
                 }
-                let i = match self.ghosts.iter().position(|g| g.id == p.id && !g.gone) {
-                    Some(i) => i,
-                    None => {
-                        self.ghosts.push(Ghost { id: p.id, nick: String::new(), built: String::new(), unit: None, poses: VecDeque::new(), offset: None, gone: false, placed: false, solid: true, mine: None });
-                        self.ghosts.len() - 1
-                    }
-                };
+                if !sane(&p) {
+                    return;
+                }
+                let i = self.ghost_at(p.id, p.key);
                 let g = &mut self.ghosts[i];
                 let t = p.step as f64 * physics::STEP as f64;
                 // Номер шага у владельца начался заново (новая карта, перезапуск) — прежние позы не в счёт.
@@ -124,6 +262,7 @@ impl Drive {
                     Some(prev) if o > prev => prev + (o - prev).min(0.001),
                     _ => o,
                 });
+                g.heard = now;
                 g.poses.push_back((t, p));
                 while g.poses.len() > KEEP {
                     g.poses.pop_front();
@@ -138,123 +277,422 @@ impl Drive {
         }
     }
 
-    /// Своя поза для сети: игрок `id`, шаг `step`, прототип и место машины игрока.
-    pub fn net_pose(&self, id: net::NetId, step: u32, map: &str) -> net::Pose {
-        let (_, rot, pos) = self.physics.car_transform(&self.player.car).to_scale_rotation_translation();
-        let vel = self.physics.car_velocity(&self.player.car);
-        net::Pose {
+    /// Поза машины `who` для сети.
+    fn pose_of(&self, who: Who, id: net::NetId, key: u32, step: u32, map: &str) -> Option<net::Pose> {
+        let u = self.unit(who)?;
+        let (_, rot, pos) = self.physics.car_transform(&u.car).to_scale_rotation_translation();
+        let mut fire = 0u16;
+        for (i, g) in u.guns.iter().enumerate().take(16) {
+            if g.is_firing {
+                fire |= 1 << i;
+            }
+        }
+        Some(net::Pose {
             id,
+            key,
             step,
-            proto: self.player.prototype.clone(),
+            proto: u.prototype.clone(),
             map: map.to_string(),
             pos: pos.to_array(),
             rot: rot.to_array(),
-            vel: vel.to_array(),
-            ang: [0.0; 3],
-            health: self.player.health,
-            alive: !self.player.dead,
-        }
+            vel: self.physics.car_velocity(&u.car).to_array(),
+            ang: self.physics.car_angvel(&u.car).to_array(),
+            health: u.health,
+            alive: !u.dead,
+            belong: u.belong,
+            steer: u.car.steer(),
+            damage: u.last_damage.min(255) as u8,
+            fire,
+            outfit: net::Outfit::hash(&u.prototype, &outfit_parts(u)),
+            aim: u.aimed.filter(|_| !u.dead).map(|a| a.to_array()),
+        })
     }
 
-    /// Перед шагом мира: призраки — к позе на время `now - DELAY` (по часам владельца), между двумя принятыми.
-    pub fn move_ghosts(&mut self, now: f64) {
-        let mine = self.physics.car_transform(&self.player.car).w_axis.truncate();
-        for g in &mut self.ghosts {
-            let (Some(unit), Some(offset), false) = (g.unit.as_ref(), g.offset, g.gone) else { continue };
-            // К концу шага, который сейчас будет.
-            let t = now + physics::STEP as f64 + offset - DELAY;
-            let Some((pos, rot)) = sample(&g.poses, t) else { continue };
-            let jump = !g.placed || physics_distance(&self.physics, unit, pos) > JUMP;
-            self.physics.move_ghost(&unit.car, pos, rot, jump);
-            g.placed = true;
-            let apart = mine.distance(pos) > APART;
-            let mine_jumped = g.mine.is_none_or(|m| m.distance(mine) > JUMP);
-            g.mine = Some(mine);
-            // Телепорт призрака на свою машину или своей на призрак (старт, телепорт скрипта) — проходим, пока не
-            // разъедутся.
-            if (jump || mine_jumped) && !apart && g.solid {
-                self.physics.set_ghost_solid(&unit.car, false);
-                g.solid = false;
-            } else if apart && !g.solid {
-                self.physics.set_ghost_solid(&unit.car, true);
-                g.solid = true;
-            }
+    /// После шага: что отправить — своя поза, у хоста позы машин ИИ рядом с другими игроками, снаряжение при смене,
+    /// катсцена хоста, урон по чужим машинам.
+    pub fn net_out(&mut self, step: u32, map: &str) -> NetOut {
+        let Some(role) = self.net.as_ref() else { return NetOut::default() };
+        let (me, host) = (role.me, role.host);
+        let mut out = NetOut::default();
+        let mut send: Vec<(Who, u32)> = Vec::new();
+        if step % SEND_EVERY == 0 {
+            send.push((Who::Player, 0));
         }
-    }
-
-    /// В `sync`: призракам без модели — собрать машину по прототипу, ушедшим — убрать модели и тело; остальных
-    /// нарисовать.
-    pub(super) fn sync_ghosts(&mut self, game: &Game, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32) {
-        for g in &mut self.ghosts {
-            let want = g.last().map(|p| p.proto.clone());
-            let rebuild = g.gone || want.as_ref().is_some_and(|w| *w != g.built);
-            if rebuild {
-                if let Some(unit) = g.unit.take() {
-                    for piece in unit.parts.iter().chain(&unit.wheels) {
-                        if let Some(h) = piece.handle {
-                            renderer.release_dynamic(h);
-                        }
-                    }
-                    self.physics.remove_car(&unit.car);
-                }
-                g.placed = false;
-            }
-            if g.gone {
-                continue;
-            }
-            if g.unit.is_none() {
-                let Some(p) = g.last() else { continue };
-                let proto = p.proto.clone();
-                let (pos, rot) = place_of(p);
-                g.built = proto.clone();
-                let spec = match vehicle::build(game, &proto) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("сеть: машина {} ({}) не собралась по прототипу {proto}: {e:#}", g.nick, g.id);
+        if host && step % AI_EVERY == 0 {
+            let near: Vec<Vec3> = self.ghosts.iter().filter(|g| g.key == 0 && !g.gone).filter_map(|g| g.slot).filter(|&s| !self.others[s].hidden).map(|s| self.physics.car_transform(&self.others[s].car).w_axis.truncate()).collect();
+            if !near.is_empty() {
+                for (i, u) in self.others.iter().enumerate() {
+                    if u.remote || u.hidden || u.gone || (u.dead && u.since_death > AI_DEAD_SEND) {
                         continue;
                     }
-                };
-                let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, self.player.belong);
-                unit.prototype = proto.clone();
-                self.physics.make_ghost(&unit.car);
-                self.physics.move_ghost(&unit.car, pos, rot, true);
-                g.placed = true;
-                g.solid = self.physics.car_transform(&self.player.car).w_axis.truncate().distance(pos) > APART;
-                if !g.solid {
-                    self.physics.set_ghost_solid(&unit.car, false);
+                    let at = self.physics.car_transform(&u.car).w_axis.truncate();
+                    if near.iter().any(|p| p.distance(at) < AI_RANGE) {
+                        send.push((Who::Other(i), i as u32 + 1));
+                    }
                 }
-                println!("сеть: призрак {} ({}) — {proto} в ({:.1} {:.1} {:.1})", g.nick, g.id, pos.x, pos.y, pos.z);
-                g.unit = Some(unit);
-            }
-            if let Some(unit) = g.unit.as_mut() {
-                unit.sync(game, &self.physics, renderer, rand);
             }
         }
-        self.ghosts.retain(|g| !g.gone);
+        for (who, key) in send {
+            let Some(p) = self.pose_of(who, me, key, step, map) else { continue };
+            let u = self.unit(who).unwrap();
+            let due = self.net.as_ref().unwrap().sent_outfit.get(&key).is_none_or(|&(h, at)| h != p.outfit || step.wrapping_sub(at) >= OUTFIT_EVERY);
+            if due {
+                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u) });
+                self.net.as_mut().unwrap().sent_outfit.insert(key, (p.outfit, step));
+            }
+            out.poses.push(p);
+        }
+        // Катсцена хоста: пока идёт — каждые два шага, иначе раз в полсекунды (что кончилась).
+        if host {
+            if let Some(script) = self.script.as_ref() {
+                let sh = script.shared.borrow();
+                let owns = sh.cine.owns_camera();
+                // Облёт остова после гибели (`PlayerDead`) — личный: гостю не показывается.
+                let active = !self.game_over && (sh.cine.mode == crate::cinematic::Mode::Cinematic || owns);
+                if step % if active { 2 } else { 30 } == 0 {
+                    let v = sh.cine.view();
+                    let cam = sh.cine.cam;
+                    out.cine = Some(net::Cine {
+                        active,
+                        pos: cam.pos.to_array(),
+                        rot: cam.rot.to_array(),
+                        zoom: if owns { cam.zoom.max(0.01) } else { 0.0 },
+                        panel: v.panel,
+                        gui_hidden: v.gui_hidden,
+                        fade: v.fade,
+                        text: v.text.or_else(|| v.scroll_msg.map(|m| m.text)).unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        out.damages = std::mem::take(&mut self.net.as_mut().unwrap().outbox);
+        out
+    }
+
+    /// Урон по машине в сети (из `hurt_unit`): применять ли его здесь. Урон по чужой машине от своего уходит владельцу,
+    /// урон по своей от снарядов чужой не идёт — его пришлёт её владелец; тараны каждый считает своей машине сам.
+    pub(super) fn net_hurt(&mut self, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent) -> bool {
+        let Some(role) = self.net.as_ref() else { return true };
+        if role.applying {
+            return true;
+        }
+        let host = role.host;
+        if self.remote(Some(victim)) {
+            if matches!(agent, Agent::Ram | Agent::World) {
+                return false;
+            }
+            let by = match attacker {
+                Some(Who::Player) => 0,
+                Some(Who::Other(i)) if host && !self.remote(attacker) => i as u32 + 1,
+                Some(Who::Turret(_)) | None if host => NOBODY,
+                _ => return false,
+            };
+            let Who::Other(slot) = victim else { return false };
+            let Some(g) = self.ghosts.iter().find(|g| g.slot == Some(slot) && !g.gone) else { return false };
+            let d = net::Damage { from: role.me, to: g.id, key: g.key, by, seq: 0, part: part.min(u16::MAX as usize) as u16, raw, kind: kind.min(255) as u8, agent: agent_code(agent) };
+            self.net.as_mut().unwrap().outbox.push(d);
+            return false;
+        }
+        if self.remote(attacker) {
+            return agent == Agent::Ram;
+        }
+        // У гостя противники — хоста: свои машины ИИ и турели урона не наносят.
+        !(!host && matches!(attacker, Some(Who::Other(_) | Who::Turret(_))))
+    }
+
+    /// Катсцена хоста идёт (у гостя).
+    pub fn net_cine_on(&self) -> bool {
+        !self.game_over && self.net.as_ref().and_then(|n| n.cine.as_ref().map(|c| (c, n.now))).is_some_and(|((c, at), now)| c.active && now - at < CINE_FRESH)
+    }
+
+    /// Камера катсцены хоста: место и поворот, если катсцена держит камеру.
+    pub(super) fn net_cine_cam(&self) -> Option<(Vec3, Quat, f32)> {
+        if !self.net_cine_on() {
+            return None;
+        }
+        let (c, _) = self.net.as_ref()?.cine.as_ref()?;
+        let q = Quat::from_array(c.rot);
+        (c.zoom > 0.0 && q.is_finite() && q.length_squared() > 1e-6).then(|| (Vec3::from_array(c.pos), q.normalize(), c.zoom))
+    }
+
+    /// Панель катсцены хоста для интерфейса гостя.
+    pub(super) fn net_cine_view(&self) -> Option<crate::cinematic::View> {
+        if !self.net_cine_on() {
+            return None;
+        }
+        let (c, _) = self.net.as_ref()?.cine.as_ref()?;
+        Some(crate::cinematic::View { panel: c.panel, text: (!c.text.is_empty()).then(|| c.text.clone()), fade: c.fade, gui_hidden: c.gui_hidden, ..Default::default() })
+    }
+
+    /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, и облёта
+    /// своего остова после гибели.
+    pub(super) fn net_skip_own_cine(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| !n.host) && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over
+    }
+
+    /// Перед шагом мира: пришедший урон — своим машинам; призраки — к позе на время `now - DELAY` по часам владельца,
+    /// орудия — в точку владельца по его спуску; гибель по позе.
+    pub fn move_ghosts(&mut self, now: f64, game: &Game, level: &Level) {
+        let Some(role) = self.net.as_mut() else { return };
+        role.now = now;
+        let host = role.host;
+        for d in std::mem::take(&mut role.inbox) {
+            let victim = match d.key {
+                0 => Who::Player,
+                k if host && (k as usize) <= self.others.len() && !self.others[k as usize - 1].remote => Who::Other(k as usize - 1),
+                _ => continue,
+            };
+            let attacker = self.ghosts.iter().find(|g| g.id == d.from && g.key == d.by && !g.gone).and_then(|g| g.slot).map(Who::Other);
+            let part = if self.unit(victim).is_some_and(|u| (d.part as usize) < u.parts.len()) { d.part as usize } else { 0 };
+            self.net.as_mut().unwrap().applying = true;
+            self.hurt_unit(game, level, victim, part, d.raw, d.kind as usize, attacker, agent_of(d.agent), true, None);
+            self.net.as_mut().unwrap().applying = false;
+        }
+        // Своя машина прыгнула (телепорт скрипта, `--car`, старт после вступления) — призраки рядом становятся проходимы.
+        let own = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        let role = self.net.as_mut().unwrap();
+        let own_jump = own.is_some_and(|p| role.own.is_none_or(|q| q.distance(p) > JUMP));
+        role.own = own;
+        for gi in 0..self.ghosts.len() {
+            let g = &self.ghosts[gi];
+            let (Some(slot), Some(offset), false) = (g.slot, g.offset, g.gone) else { continue };
+            let Some(last) = g.last() else { continue };
+            let (alive, damage, health) = (last.alive, last.damage, last.health);
+            // К концу шага, который сейчас будет.
+            let t = now + physics::STEP as f64 + offset - DELAY;
+            let Some(s) = sample(&g.poses, t) else { continue };
+            let placed = g.placed;
+            let unit = &mut self.others[slot];
+            if unit.gone {
+                continue;
+            }
+            if unit.hidden {
+                // Замолчал: спуск отпущен, узлы орудий уходят в покой (пламя и петля звука гаснут), как у остова.
+                for g in &mut unit.guns {
+                    g.is_firing = false;
+                    g.step();
+                    g.update_node_action();
+                }
+                continue;
+            }
+            if unit.dead {
+                // Остов живёт сам (`dead_step`); позы его не двигают.
+                continue;
+            }
+            unit.health = health.min(unit.max_health);
+            unit.car.remote = Some(s.steer);
+            let at = self.physics.car_transform(&unit.car).w_axis.truncate();
+            let jump = !placed || at.distance(s.pos) > JUMP;
+            if (now * 60.0) as u64 % 30 == 0 && std::env::var("EXM_DEBUG_NET").is_ok() {
+                println!("сеть {now:.2} с: призрак {}:{} в ({:.1} {:.1} {:.1}), поза ({:.1} {:.1} {:.1}), расхождение {:.2} м, скорость {:.1} м/с{}", g.id, g.key, at.x, at.y, at.z, s.pos.x, s.pos.y, s.pos.z, at.distance(s.pos), s.vel.length(), if jump { ", скачок" } else { "" });
+            }
+            self.physics.drive_remote(&unit.car, s.pos, s.rot, s.vel, s.ang, jump);
+            self.ghosts[gi].placed = true;
+            let near = own.map(|p| p.distance(s.pos));
+            let pass = self.ghosts[gi].pass;
+            let want = if (jump || own_jump) && near.is_some_and(|d| d < PASS) { true } else if near.is_none_or(|d| d > PASS + 2.0) { false } else { pass };
+            if want != pass {
+                self.ghosts[gi].pass = want;
+                self.physics.set_car_solid(&self.others[slot].car, !want);
+            }
+            // Орудия: всегда заряжены (обойму и перезарядку считает владелец), стреляют по его маске.
+            let unit = &mut self.others[slot];
+            for g in &mut unit.guns {
+                g.shells = g.spec.charge_size.max(1);
+                g.charging = None;
+            }
+            unit.net_fire = Some(s.fire);
+            let chassis = self.physics.car_transform(&self.others[slot].car);
+            self.work_guns(game, level, Who::Other(slot), chassis, s.aim, s.fire != 0, None);
+            if !alive {
+                // Гибель владельца (`kill_unit` без ящика и волны: их считает владелец): эффект по виду урона и разлёт.
+                let u = &mut self.others[slot];
+                u.last_damage = damage as usize;
+                let key = ["DestroyEffectPiercing", "DestroyEffectBlast", "DestroyEffectEnergy", "DestroyEffectWater"][u.last_damage.min(super::WATER)];
+                let name = game.prototype_attr(&u.prototype, key).unwrap_or("ET_PS_VEH_EXP").trim().to_string();
+                let at = self.physics.car_transform(&u.car).w_axis.truncate();
+                self.effect(&name, at);
+                let mut seed = self.seed;
+                let u = &mut self.others[slot];
+                u.die(game, &mut self.physics, &mut seed);
+                self.seed = seed;
+            }
+        }
+    }
+
+    /// В `sync`: призракам без юнита и со сменившимся снаряжением — собрать машину, ожившим — пересобрать, замолчавшим
+    /// — спрятать, ушедшим — освободить место.
+    pub(super) fn sync_ghosts(&mut self, game: &Game, renderer: &mut Renderer) {
+        let Some(role) = self.net.as_ref() else { return };
+        let (now, host) = (role.now, role.host);
+        for gi in 0..self.ghosts.len() {
+            let g = &self.ghosts[gi];
+            let stale = now - g.heard;
+            if let Some(slot) = g.slot {
+                let u = &self.others[slot];
+                let release = g.gone || (stale > FORGET && (u.hidden || u.dead)) || (stale > STALE && u.dead && u.since_death > WRECK_LIFE);
+                if release {
+                    self.release_ghost(gi);
+                    continue;
+                }
+                if stale > STALE && !u.dead && !u.hidden {
+                    self.others[slot].hidden = true;
+                    self.physics.disable_car(&self.others[slot].car);
+                    continue;
+                }
+                if stale <= STALE && u.hidden && !u.dead {
+                    self.others[slot].hidden = false;
+                    self.physics.enable_car(&self.others[slot].car);
+                    self.ghosts[gi].placed = false;
+                }
+            }
+            let g = &self.ghosts[gi];
+            if g.gone || stale > STALE {
+                continue;
+            }
+            let Some(p) = g.last() else { continue };
+            // Снаряжение: то, что совпало со свёрткой позы; нет такого — по прототипу, пока не придёт.
+            let parts = g.outfit.as_ref().filter(|o| o.proto == p.proto && net::Outfit::hash(&o.proto, &o.parts) == p.outfit).map(|o| o.parts.clone());
+            let want = (p.proto.clone(), if parts.is_some() { p.outfit } else { 0 });
+            let revived = g.slot.is_some_and(|s| self.others[s].dead) && p.alive;
+            let rebuild = g.built.as_ref() != Some(&want) && (g.built.as_ref().is_none_or(|b| b.0 != want.0) || parts.is_some());
+            if !(g.slot.is_none() || revived || rebuild) {
+                continue;
+            }
+            if !p.alive && g.slot.is_none() {
+                // Остов, которого мы не видели живым, — не собирать.
+                continue;
+            }
+            let (pos, rot) = place_of(p);
+            let (belong, health, steer) = (p.belong, p.health, p.steer);
+            let spec = match vehicle::build_with(game, &want.0, parts.as_deref().unwrap_or(&[])) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("сеть: машина {} ({}:{}) не собралась по прототипу {}: {e:#}", g.nick, g.id, g.key, want.0);
+                    self.ghosts[gi].built = Some(want);
+                    continue;
+                }
+            };
+            let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, belong);
+            unit.prototype = want.0.clone();
+            unit.remote = true;
+            unit.car.remote = Some(steer);
+            unit.health = health.clamp(0.0, unit.max_health);
+            let slot = match self.ghosts[gi].slot.or_else(|| self.net.as_mut().unwrap().free.pop()) {
+                Some(s) => {
+                    release_unit(&mut self.physics, renderer, &self.others[s]);
+                    self.others[s] = unit;
+                    s
+                }
+                None => {
+                    self.others.push(unit);
+                    self.entities.push(None);
+                    self.others.len() - 1
+                }
+            };
+            let g = &mut self.ghosts[gi];
+            g.slot = Some(slot);
+            g.placed = false;
+            g.pass = false;
+            println!("сеть: призрак {} ({}:{}) — {} в ({:.1} {:.1} {:.1}){}", g.nick, g.id, g.key, want.0, pos.x, pos.y, pos.z, if parts.is_some() { ", снаряжение владельца" } else { "" });
+            g.built = Some(want.clone());
+            // У хоста машина другого игрока — объект реестра: её видят ИИ (враги нападают и на неё) и скрипты.
+            if host && g.key == 0 {
+                if let Some(script) = self.script.as_ref() {
+                    let mut sh = script.shared.borrow_mut();
+                    let id = match g.entity.filter(|&id| sh.world.get(id).is_some_and(|e| e.alive)) {
+                        Some(id) => id,
+                        None => {
+                            let id = sh.world.create(&want.0);
+                            sh.world.remote.push(id);
+                            id
+                        }
+                    };
+                    if let Some(e) = sh.world.get_mut(id) {
+                        e.prototype = want.0.clone();
+                        e.belong = belong;
+                        e.pos = pos;
+                        e.kind = crate::world::Kind::Vehicle(Some(slot + 1));
+                    }
+                    g.entity = Some(id);
+                    self.entities[slot + 1] = Some(id);
+                }
+            }
+        }
+        self.ghosts.retain(|g| !g.gone || g.slot.is_some());
+    }
+
+    /// Освободить место призрака: юнит спрятан (модели и тело уйдут, когда место займёт другой), объект реестра убран.
+    fn release_ghost(&mut self, gi: usize) {
+        let g = &mut self.ghosts[gi];
+        g.gone = true;
+        let Some(slot) = g.slot.take() else { return };
+        let u = &mut self.others[slot];
+        (u.hidden, u.dead, u.gone) = (true, true, true);
+        self.physics.disable_car(&u.car);
+        if let (Some(id), Some(script)) = (g.entity.take(), self.script.as_ref()) {
+            let mut sh = script.shared.borrow_mut();
+            sh.world.remove(id);
+            sh.world.remote.retain(|&r| r != id);
+        }
+        self.entities[slot + 1] = None;
+        if let Some(n) = self.net.as_mut() {
+            n.free.push(slot);
+        }
+    }
+
+    /// Уход с карты: машины других игроков — прочь из реестра (покинутая карта их не хранит).
+    pub(super) fn forget_remote(&mut self) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        for id in std::mem::take(&mut sh.world.remote) {
+            sh.world.remove(id);
+        }
     }
 }
 
-fn physics_distance(physics: &physics::Physics, unit: &Unit, pos: Vec3) -> f32 {
-    physics.car_transform(&unit.car).w_axis.truncate().distance(pos)
+/// Поза на время владельца.
+struct Sample {
+    pos: Vec3,
+    rot: Quat,
+    vel: Vec3,
+    ang: Vec3,
+    steer: f32,
+    fire: u16,
+    aim: Option<Vec3>,
 }
 
 /// Поза на время владельца `t`: между двумя принятыми — по прямой и сферически, после последней — по её скорости
-/// не дальше `EXTRAPOLATE`, до первой — первая.
-fn sample(poses: &VecDeque<(f64, net::Pose)>, t: f64) -> Option<(Vec3, Quat)> {
+/// не дальше `EXTRAPOLATE`, до первой — первая. Спуск и прицел — ближайшей позы не позже `t`.
+fn sample(poses: &VecDeque<(f64, net::Pose)>, t: f64) -> Option<Sample> {
+    let of = |p: &net::Pose, pos: Vec3, rot: Quat| Sample { pos, rot, vel: Vec3::from_array(p.vel), ang: Vec3::from_array(p.ang), steer: p.steer, fire: p.fire, aim: p.aim.map(Vec3::from_array) };
     let (first_t, first) = poses.front()?;
     if t <= *first_t {
-        return Some(place_of(first));
+        let (pos, rot) = place_of(first);
+        return Some(of(first, pos, rot));
     }
     for (a, b) in poses.iter().zip(poses.iter().skip(1)) {
         if t <= b.0 {
             let k = ((t - a.0) / (b.0 - a.0).max(1e-6)) as f32;
             let (pa, ra) = place_of(&a.1);
             let (pb, rb) = place_of(&b.1);
-            return Some((pa.lerp(pb, k), ra.slerp(rb, k)));
+            let mut s = of(&a.1, pa.lerp(pb, k), ra.slerp(rb, k));
+            s.vel = Vec3::from_array(a.1.vel).lerp(Vec3::from_array(b.1.vel), k);
+            s.ang = Vec3::from_array(a.1.ang).lerp(Vec3::from_array(b.1.ang), k);
+            s.steer = a.1.steer + (b.1.steer - a.1.steer) * k;
+            if let (Some(x), Some(y)) = (a.1.aim, b.1.aim) {
+                s.aim = Some(Vec3::from_array(x).lerp(Vec3::from_array(y), k));
+            }
+            return Some(s);
         }
     }
     let (last_t, last) = poses.back()?;
     let (pos, rot) = place_of(last);
     let ahead = (t - last_t).min(EXTRAPOLATE) as f32;
-    Some((pos + Vec3::from_array(last.vel) * ahead, rot))
+    let mut s = of(last, pos + Vec3::from_array(last.vel) * ahead, rot);
+    // Позы перестали приходить — спуск не держать.
+    if t - last_t > EXTRAPOLATE {
+        s.fire = 0;
+    }
+    Some(s)
 }

@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -29,10 +29,14 @@ const RESENDS: [Duration; 2] = [Duration::from_millis(200), Duration::from_milli
 pub const NICK_CHARS: usize = 24;
 const MAGIC: [u8; 2] = *b"EX";
 /// Больше стольких пакетов за один опрос не читать (чтобы шквал не съел шаг).
-const MAX_READ: usize = 1024;
+const MAX_READ: usize = 4096;
+/// Сколько номеров чужого урона помнить (повторы `Damage` отсекаются по ним).
+const SEEN_DAMAGE: usize = 512;
+/// Частей в `Outfit` не больше стольких (пакет не должен расти без края).
+pub const MAX_PARTS: usize = 32;
 
 /// Идентификатор игрока: 4 символа `[A-Z0-9]` (`--net-id XXXX` или случайный).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct NetId([u8; 4]);
 
 impl NetId {
@@ -87,10 +91,12 @@ pub struct PlayerInfo {
     pub id: NetId,
 }
 
-/// Поза машины игрока: владелец считает её сам и шлёт потоком, у остальных она — призрак.
-#[derive(Clone, Debug, PartialEq)]
+/// Поза машины: владелец считает её сам и шлёт потоком, у остальных она — удалённая машина. Машина игрока — ключ 0,
+/// машины ИИ хоста — номер в его `Drive::others` + 1.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pose {
     pub id: NetId,
+    pub key: u32,
     /// Номер шага владельца: по нему отбрасываются опоздавшие пакеты.
     pub step: u32,
     /// Прототип машины (по нему у приёмника строится модель призрака).
@@ -104,6 +110,79 @@ pub struct Pose {
     pub ang: [f32; 3],
     pub health: f32,
     pub alive: bool,
+    /// Группировка машины (цвет на радаре, кто кому враг).
+    pub belong: i32,
+    /// Поворот руля, радианы (колёса призрака поворачивают так же).
+    pub steer: f32,
+    /// Вид последнего урона (`Unit::last_damage`): по нему призрак гибнет так же — взрывом, огнём.
+    pub damage: u8,
+    /// Какие орудия жмут спуск: бит по орудию в порядке гнёзд (`Drive::gun_order`).
+    pub fire: u16,
+    /// Свёртка снаряжения (`Outfit::hash`): сменилась — призрак ждёт `Outfit` и пересобирается.
+    pub outfit: u32,
+    /// Куда смотрят орудия.
+    pub aim: Option<[f32; 3]>,
+}
+
+/// Снаряжение машины: прототип и части по гнёздам — у приёмника машина собирается так же (`vehicle::build_with`), с
+/// теми же орудиями в том же порядке.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Outfit {
+    pub id: NetId,
+    pub key: u32,
+    pub proto: String,
+    pub parts: Vec<(String, String)>,
+}
+
+impl Outfit {
+    /// Свёртка FNV-1a прототипа и частей (части — по порядку гнёзд).
+    pub fn hash(proto: &str, parts: &[(String, String)]) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        let mut eat = |s: &str| {
+            for b in s.bytes().chain(std::iter::once(0)) {
+                h ^= b as u32;
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        };
+        eat(proto);
+        for (slot, part) in parts {
+            eat(slot);
+            eat(part);
+        }
+        h
+    }
+}
+
+/// Урон по чужой машине: считает тот, кто стрелял, а применяет владелец машины (`Drive::hurt_unit`). Идёт с повторами,
+/// приёмник отсекает повторы по `(from, seq)`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Damage {
+    /// Кто бил (подставляет хост по адресу).
+    pub from: NetId,
+    /// Чья машина и какая (ключ позы).
+    pub to: NetId,
+    pub key: u32,
+    /// Чья машина била (ключ позы стрелка у `from`).
+    pub by: u32,
+    pub seq: u32,
+    pub part: u16,
+    pub raw: f32,
+    /// Вид урона (`PIERCING`…) и чем (снаряд, волна).
+    pub kind: u8,
+    pub agent: u8,
+}
+
+/// Катсцена хоста: камера и что на панели. Пока она идёт, у гостей та же камера и тот же текст, а машина стоит.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Cine {
+    pub active: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub zoom: f32,
+    pub panel: bool,
+    pub gui_hidden: bool,
+    pub fade: Option<u8>,
+    pub text: String,
 }
 
 /// Сообщение протокола.
@@ -117,6 +196,9 @@ pub enum Message {
     Left(PlayerInfo),
     Ping,
     Bye,
+    Outfit(Outfit),
+    Damage(Damage),
+    Cine(Cine),
 }
 
 const T_HELLO: u8 = 1;
@@ -127,6 +209,9 @@ const T_JOINED: u8 = 5;
 const T_LEFT: u8 = 6;
 const T_PING: u8 = 7;
 const T_BYE: u8 = 8;
+const T_OUTFIT: u8 = 9;
+const T_DAMAGE: u8 = 10;
+const T_CINE: u8 = 11;
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -179,6 +264,12 @@ impl Out {
     fn id(&mut self, id: NetId) {
         self.0.extend_from_slice(&id.0);
     }
+    /// Длинная строка: два байта длины (до `max`).
+    fn text(&mut self, s: &str, max: usize) {
+        let s = clip(s, max);
+        self.u16(s.len() as u16);
+        self.0.extend_from_slice(s.as_bytes());
+    }
     fn player(&mut self, p: &PlayerInfo) {
         self.u8(p.slot);
         self.id(p.id);
@@ -222,6 +313,17 @@ impl<'a> In<'a> {
         let n = self.u8()? as usize;
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
+    fn text(&mut self) -> Option<String> {
+        let n = self.u16()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+    fn flag(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
     fn id(&mut self) -> Option<NetId> {
         let b = self.take(4)?;
         b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).then(|| NetId([b[0], b[1], b[2], b[3]]))
@@ -262,6 +364,7 @@ impl Message {
             Message::Pose(p) => {
                 let mut o = Out::new(T_POSE);
                 o.id(p.id);
+                o.u32(p.key);
                 o.u32(p.step);
                 o.str(&p.proto);
                 o.str(&p.map);
@@ -271,6 +374,53 @@ impl Message {
                 o.f32s(&p.ang);
                 o.f32(p.health);
                 o.u8(p.alive as u8);
+                o.u32(p.belong as u32);
+                o.f32(p.steer);
+                o.u8(p.damage);
+                o.u16(p.fire);
+                o.u32(p.outfit);
+                o.u8(p.aim.is_some() as u8);
+                if let Some(a) = &p.aim {
+                    o.f32s(a);
+                }
+                o.0
+            }
+            Message::Outfit(f) => {
+                let mut o = Out::new(T_OUTFIT);
+                o.id(f.id);
+                o.u32(f.key);
+                o.str(&f.proto);
+                o.u8(f.parts.len().min(MAX_PARTS) as u8);
+                for (slot, part) in f.parts.iter().take(MAX_PARTS) {
+                    o.str(slot);
+                    o.str(part);
+                }
+                o.0
+            }
+            Message::Damage(d) => {
+                let mut o = Out::new(T_DAMAGE);
+                o.id(d.from);
+                o.id(d.to);
+                o.u32(d.key);
+                o.u32(d.by);
+                o.u32(d.seq);
+                o.u16(d.part);
+                o.f32(d.raw);
+                o.u8(d.kind);
+                o.u8(d.agent);
+                o.0
+            }
+            Message::Cine(c) => {
+                let mut o = Out::new(T_CINE);
+                o.u8(c.active as u8);
+                o.f32s(&c.pos);
+                o.f32s(&c.rot);
+                o.f32(c.zoom);
+                o.u8(c.panel as u8);
+                o.u8(c.gui_hidden as u8);
+                o.u8(c.fade.is_some() as u8);
+                o.u8(c.fade.unwrap_or(0));
+                o.text(&c.text, 1000);
                 o.0
             }
             Message::Joined(p) => {
@@ -317,6 +467,7 @@ impl Message {
             T_REJECT => Message::Reject { text: i.str()? },
             T_POSE => {
                 let id = i.id()?;
+                let key = i.u32()?;
                 let step = i.u32()?;
                 let proto = i.str()?;
                 let map = i.str()?;
@@ -325,12 +476,52 @@ impl Message {
                 let vel = i.f32s()?;
                 let ang = i.f32s()?;
                 let health = i.f32()?;
-                let alive = match i.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return None,
-                };
-                Message::Pose(Pose { id, step, proto, map, pos, rot, vel, ang, health, alive })
+                let alive = i.flag()?;
+                let belong = i.u32()? as i32;
+                let steer = i.f32()?;
+                let damage = i.u8()?;
+                let fire = i.u16()?;
+                let outfit = i.u32()?;
+                let aim = if i.flag()? { Some(i.f32s()?) } else { None };
+                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, alive, belong, steer, damage, fire, outfit, aim })
+            }
+            T_OUTFIT => {
+                let id = i.id()?;
+                let key = i.u32()?;
+                let proto = i.str()?;
+                let n = i.u8()? as usize;
+                if n > MAX_PARTS {
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let slot = i.str()?;
+                    parts.push((slot, i.str()?));
+                }
+                Message::Outfit(Outfit { id, key, proto, parts })
+            }
+            T_DAMAGE => {
+                let from = i.id()?;
+                let to = i.id()?;
+                let key = i.u32()?;
+                let by = i.u32()?;
+                let seq = i.u32()?;
+                let part = i.u16()?;
+                let raw = i.f32()?;
+                let kind = i.u8()?;
+                Message::Damage(Damage { from, to, key, by, seq, part, raw, kind, agent: i.u8()? })
+            }
+            T_CINE => {
+                let active = i.flag()?;
+                let pos = i.f32s()?;
+                let rot = i.f32s()?;
+                let zoom = i.f32()?;
+                let panel = i.flag()?;
+                let gui_hidden = i.flag()?;
+                let has_fade = i.flag()?;
+                let fade = i.u8()?;
+                let text = i.text()?;
+                Message::Cine(Cine { active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text })
             }
             T_JOINED => Message::Joined(i.player()?),
             T_LEFT => Message::Left(i.player()?),
@@ -357,6 +548,12 @@ pub enum Event {
     Disconnected(String),
     /// Поза чужого игрока (id — владелец, подставлен хостом, подделать нельзя).
     Pose(Pose),
+    /// Снаряжение чужой машины.
+    Outfit(Outfit),
+    /// Урон по своей машине (`key`) от чужого выстрела — применить.
+    Damage(Damage),
+    /// Клиент: катсцена хоста.
+    Cine(Cine),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -403,8 +600,11 @@ pub struct Session {
     last_hello: Instant,
     last_ping: Instant,
     resend: Vec<Resend>,
-    /// Последний номер шага по игрокам: опоздавшие позы отбрасываются.
-    steps: HashMap<NetId, u32>,
+    /// Последний номер шага по машинам (игрок, ключ): опоздавшие позы отбрасываются.
+    steps: HashMap<(NetId, u32), u32>,
+    /// Свой счётчик урона и номера уже принятого чужого (повторы отсекаются).
+    damage_seq: u32,
+    seen_damage: std::collections::VecDeque<(NetId, u32)>,
     timeout: Duration,
     buf: Vec<u8>,
 }
@@ -430,8 +630,10 @@ impl Session {
             last_ping: now,
             resend: Vec::new(),
             steps: HashMap::new(),
+            damage_seq: 0,
+            seen_damage: std::collections::VecDeque::new(),
             timeout: TIMEOUT,
-            buf: vec![0; 2048],
+            buf: vec![0; 8192],
         })
     }
 
@@ -527,12 +729,58 @@ impl Session {
 
     /// Послать свою позу: хост — всем клиентам, клиент — хосту (после `Welcome`). Идентификатор ставится свой.
     pub fn send_pose(&mut self, pose: &Pose) {
+        let mut p = pose.clone();
+        p.id = self.id;
+        self.broadcast(&Message::Pose(p));
+    }
+
+    /// Послать снаряжение своей машины (так же, как позу).
+    pub fn send_outfit(&mut self, outfit: &Outfit) {
+        let mut f = outfit.clone();
+        f.id = self.id;
+        self.broadcast(&Message::Outfit(f));
+    }
+
+    /// Катсцена хоста — всем клиентам (клиент не шлёт).
+    pub fn send_cine(&mut self, cine: &Cine) {
+        if self.host {
+            self.broadcast(&Message::Cine(cine.clone()));
+        }
+    }
+
+    /// Урон по машине игрока `d.to`: с повторами, клиент — через хоста. Номер ставится свой.
+    pub fn send_damage(&mut self, d: &Damage) {
+        if self.state != State::Connected || d.to == self.id {
+            return;
+        }
+        self.damage_seq = self.damage_seq.wrapping_add(1);
+        let mut d = d.clone();
+        d.from = self.id;
+        d.seq = self.damage_seq;
+        let to = if self.host { self.peers.iter().find(|p| p.info.id == d.to).and_then(|p| p.addr) } else { self.host_addr };
+        if let Some(to) = to {
+            self.send_repeated(to, &Message::Damage(d), Instant::now());
+        }
+    }
+
+    /// Урон ещё не принимали? (повторы — нет)
+    fn new_damage(&mut self, d: &Damage) -> bool {
+        if self.seen_damage.contains(&(d.from, d.seq)) {
+            return false;
+        }
+        self.seen_damage.push_back((d.from, d.seq));
+        while self.seen_damage.len() > SEEN_DAMAGE {
+            self.seen_damage.pop_front();
+        }
+        true
+    }
+
+    /// Хост — всем клиентам, клиент — хосту.
+    fn broadcast(&mut self, msg: &Message) {
         if self.state != State::Connected {
             return;
         }
-        let mut p = pose.clone();
-        p.id = self.id;
-        let data = Message::Pose(p).encode();
+        let data = msg.encode();
         if self.host {
             for peer in &self.peers {
                 if let Some(a) = peer.addr {
@@ -611,13 +859,18 @@ impl Session {
 
     /// Новая поза свежее прежней? (сравнение с переходом через край `u32`)
     fn fresh(&mut self, pose: &Pose) -> bool {
-        match self.steps.get(&pose.id) {
+        match self.steps.get(&(pose.id, pose.key)) {
             Some(&last) if (pose.step.wrapping_sub(last) as i32) <= 0 => false,
             _ => {
-                self.steps.insert(pose.id, pose.step);
+                self.steps.insert((pose.id, pose.key), pose.step);
                 true
             }
         }
+    }
+
+    /// Забыть шаги поз игрока (зашёл заново, ушёл).
+    fn forget_steps(&mut self, id: NetId) {
+        self.steps.retain(|k, _| k.0 != id);
     }
 
     fn host_handle(&mut self, msg: Message, from: SocketAddr, now: Instant, events: &mut Vec<Event>) {
@@ -649,7 +902,7 @@ impl Session {
                 let slot = (1..MAX_PLAYERS as u8).find(|s| self.peers.iter().all(|p| p.info.slot != *s)).unwrap_or(1);
                 let info = PlayerInfo { slot, nick: clean_nick(&nick), id };
                 self.peers.push(Peer { info: info.clone(), addr: Some(from), heard: now });
-                self.steps.remove(&id);
+                self.forget_steps(id);
                 self.send_welcome(from, slot);
                 let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).filter(|&a| a != from).collect();
                 for a in others {
@@ -660,9 +913,9 @@ impl Session {
             Message::Pose(mut pose) => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
-                // Владелец — тот, с чьего адреса пришло, а не то, что написано в пакете.
+                // Владелец — тот, с чьего адреса пришло, а не то, что написано в пакете; у клиента машина одна — своя.
                 pose.id = self.peers[i].info.id;
-                if !self.fresh(&pose) {
+                if pose.key != 0 || !self.fresh(&pose) {
                     return;
                 }
                 let data = Message::Pose(pose.clone()).encode();
@@ -672,6 +925,35 @@ impl Session {
                     }
                 }
                 events.push(Event::Pose(pose));
+            }
+            Message::Outfit(mut f) => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                f.id = self.peers[i].info.id;
+                if f.key != 0 {
+                    return;
+                }
+                let data = Message::Outfit(f.clone()).encode();
+                for peer in &self.peers {
+                    if let Some(a) = peer.addr.filter(|&a| a != from) {
+                        self.send_raw(a, &data);
+                    }
+                }
+                events.push(Event::Outfit(f));
+            }
+            Message::Damage(mut d) => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                d.from = self.peers[i].info.id;
+                if !self.new_damage(&d) {
+                    return;
+                }
+                if d.to == self.id {
+                    events.push(Event::Damage(d));
+                } else if let Some(to) = self.peers.iter().find(|p| p.info.id == d.to).and_then(|p| p.addr) {
+                    // Чужой урон другому клиенту — дальше, с теми же повторами (номер — стрелка).
+                    self.send_repeated(to, &Message::Damage(d), now);
+                }
             }
             Message::Ping => {
                 if let Some(i) = self.peer_by_addr(from) {
@@ -683,8 +965,8 @@ impl Session {
                     self.drop_peer(i, now, events);
                 }
             }
-            // Ответы хоста хосту не нужны.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) => {}
+            // Ответы хоста хосту не нужны, катсцену шлёт только хост.
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) => {}
         }
     }
 
@@ -696,7 +978,7 @@ impl Session {
     /// Убрать игрока у хоста: `Left` остальным (с повторами) и в события.
     fn drop_peer(&mut self, i: usize, now: Instant, events: &mut Vec<Event>) {
         let peer = self.peers.remove(i);
-        self.steps.remove(&peer.info.id);
+        self.forget_steps(peer.info.id);
         let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
         for a in others {
             self.send_repeated(a, &Message::Left(peer.info.clone()), now);
@@ -743,7 +1025,7 @@ impl Session {
             }
             Message::Joined(info) => {
                 if self.state == State::Connected && info.id != self.id && self.peers.iter().all(|p| p.info.id != info.id) {
-                    self.steps.remove(&info.id);
+                    self.forget_steps(info.id);
                     self.peers.push(Peer { info: info.clone(), addr: None, heard: now });
                     events.push(Event::Joined(info));
                 }
@@ -751,13 +1033,28 @@ impl Session {
             Message::Left(info) => {
                 if let Some(i) = self.peers.iter().position(|p| p.info.id == info.id).filter(|_| info.id != self.id) {
                     let peer = self.peers.remove(i);
-                    self.steps.remove(&peer.info.id);
+                    self.forget_steps(peer.info.id);
                     events.push(Event::Left(peer.info));
                 }
             }
             Message::Pose(pose) => {
                 if self.state == State::Connected && pose.id != self.id && self.peers.iter().any(|p| p.info.id == pose.id) && self.fresh(&pose) {
                     events.push(Event::Pose(pose));
+                }
+            }
+            Message::Outfit(f) => {
+                if self.state == State::Connected && f.id != self.id && self.peers.iter().any(|p| p.info.id == f.id) {
+                    events.push(Event::Outfit(f));
+                }
+            }
+            Message::Damage(d) => {
+                if self.state == State::Connected && d.to == self.id && self.new_damage(&d) {
+                    events.push(Event::Damage(d));
+                }
+            }
+            Message::Cine(c) => {
+                if self.state == State::Connected {
+                    events.push(Event::Cine(c));
                 }
             }
             Message::Bye => {
@@ -811,7 +1108,7 @@ mod tests {
     }
 
     fn pose(owner: &str, step: u32) -> Pose {
-        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true }
+        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true, ..Default::default() }
     }
 
     fn info(slot: u8, nick: &str, i: &str) -> PlayerInfo {
@@ -846,10 +1143,16 @@ mod tests {
             Message::Reject { text: "неверный пароль".into() },
             Message::Pose(pose("ZZ99", 123_456)),
             Message::Pose(Pose { alive: false, proto: String::new(), ..pose("0000", u32::MAX) }),
+            Message::Pose(Pose { key: 17, belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), ..pose("AI01", 9) }),
             Message::Joined(info(3, "Новый", "NEW3")),
             Message::Left(info(3, "Новый", "NEW3")),
             Message::Ping,
             Message::Bye,
+            Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())] }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![] }),
+            Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0 }),
+            Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into() }),
+            Message::Cine(Cine::default()),
         ];
         for m in messages {
             let bytes = m.encode();
@@ -874,7 +1177,8 @@ mod tests {
         hello[5] = b'a';
         assert_eq!(Message::decode(&hello), None);
         let mut bad = Message::Pose(pose("AB12", 1)).encode();
-        let at = bad.len() - 1 - 4;
+        let health = 87.5f32.to_le_bytes();
+        let at = bad.windows(4).position(|w| w == health).expect("здоровье в позе");
         bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert_eq!(Message::decode(&bad), None);
     }
@@ -992,6 +1296,50 @@ mod tests {
         let steps = |e: &[Event]| e.iter().filter_map(|e| if let Event::Pose(p) = e { Some((p.id, p.step)) } else { None }).collect::<Vec<_>>();
         assert_eq!(steps(&ev[2]), vec![(id("HOST"), 1), (id("ANNA"), 8)]);
         assert_eq!(steps(&ev[0]), vec![(id("ANNA"), 8)]);
+    }
+
+    #[test]
+    fn outfit_and_damage_go_through_host() {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        host.set_map("r1m1");
+        let addr = format!("127.0.0.1:{}", host.local_port());
+        let mut a = Session::join(&addr, "secret", "Анна", id("ANNA")).unwrap();
+        let mut b = Session::join(&addr, "secret", "Борис", id("BORS")).unwrap();
+        pump(&mut [&mut host, &mut a, &mut b], 100);
+
+        // Снаряжение Анны видят хост и Борис; машины ИИ (ключ не 0) от клиента хост не пересылает.
+        let f = Outfit { id: id("XXXX"), key: 0, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())] };
+        a.send_outfit(&f);
+        a.send_outfit(&Outfit { key: 5, ..f.clone() });
+        a.send_pose(&Pose { key: 5, ..pose("ANNA", 3) });
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
+        let want = Event::Outfit(Outfit { id: id("ANNA"), ..f.clone() });
+        for e in [&ev[0], &ev[2]] {
+            assert_eq!(e.iter().filter(|e| matches!(e, Event::Outfit(_))).collect::<Vec<_>>(), vec![&want], "{e:?}");
+            assert!(!e.iter().any(|e| matches!(e, Event::Pose(_))));
+        }
+
+        // Урон Анны по Борису — через хоста, один раз, хотя уходит с повторами; от кого — подставлено хостом.
+        a.send_damage(&Damage { from: id("BORS"), to: id("BORS"), key: 0, by: 0, seq: 0, part: 2, raw: 30.0, kind: 1, agent: 0 });
+        a.send_damage(&Damage { from: id("XXXX"), to: id("HOST"), key: 7, by: 0, seq: 0, part: 0, raw: 5.0, kind: 0, agent: 1 });
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 400);
+        let got = |e: &[Event]| e.iter().filter_map(|e| if let Event::Damage(d) = e { Some(d.clone()) } else { None }).collect::<Vec<_>>();
+        let to_b = got(&ev[2]);
+        assert_eq!(to_b.len(), 1, "{to_b:?}");
+        assert_eq!((to_b[0].from, to_b[0].raw, to_b[0].part), (id("ANNA"), 30.0, 2));
+        let to_host = got(&ev[0]);
+        assert_eq!(to_host.len(), 1, "{to_host:?}");
+        assert_eq!((to_host[0].from, to_host[0].key), (id("ANNA"), 7));
+        assert!(got(&ev[1]).is_empty());
+
+        // Катсцену шлёт только хост.
+        a.send_cine(&Cine { active: true, ..Default::default() });
+        host.send_cine(&Cine { active: true, text: "т".into(), ..Default::default() });
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
+        for e in [&ev[1], &ev[2]] {
+            assert_eq!(e.iter().filter(|e| matches!(e, Event::Cine(c) if c.active && c.text == "т")).count(), 1, "{e:?}");
+        }
+        assert!(!ev[0].iter().any(|e| matches!(e, Event::Cine(_))));
     }
 
     #[test]

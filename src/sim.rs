@@ -3,7 +3,7 @@
 //! игроков встают на позы (`Drive::move_ghosts`), после шага уходит своя поза. Без сети порядок вызовов и числа те же,
 //! что были до сети.
 
-use crate::drive::{ghost_send_every, Drive};
+use crate::drive::{Drive, NetRole};
 use crate::game::Game;
 use crate::level::Level;
 use crate::net;
@@ -59,10 +59,12 @@ impl Net {
     pub fn frame(&mut self, drive: &mut Drive, map: &str) {
         self.poll(map);
         let now = self.now();
+        let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
+        role.now = now;
         for event in std::mem::take(&mut self.queued) {
             drive.net_event(event, now, map);
         }
-        for g in drive.ghosts.iter_mut().filter(|g| g.nick.is_empty()) {
+        for g in drive.ghosts.iter_mut().filter(|g| g.nick.is_empty() && g.key == 0) {
             if let Some(p) = self.session.players().find(|p| p.id == g.id) {
                 g.nick = p.nick.clone();
             }
@@ -123,33 +125,52 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         // `EXM_DEBUG_NET=1`: каждая принятая поза.
         net::Event::Pose(p) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: поза {} шаг {} {} ({:.1} {:.1} {:.1})", p.id, p.step, p.proto, p.pos[0], p.pos[1], p.pos[2]),
         net::Event::Pose(_) => {}
+        net::Event::Outfit(o) => println!("сеть {now:.1} с: снаряжение {}:{} — {}, частей {}", o.id, o.key, o.proto, o.parts.len()),
+        net::Event::Damage(d) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: урон от {}:{} по {} часть {} — {:.1}", d.from, d.by, d.key, d.part, d.raw),
+        net::Event::Damage(_) => {}
+        net::Event::Cine(c) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: катсцена хоста {}, камера {}", c.active, c.zoom > 0.0),
+        net::Event::Cine(_) => {}
     }
 }
 
 /// Перед шагом мира: ввод уже лежит в `Drive::input`; призраки встают на позы к концу шага.
-fn before_step(drive: &mut Drive, net: Option<&mut Net>) {
+fn before_step(drive: &mut Drive, net: Option<&mut Net>, game: &Game, level: &Level) {
     if let Some(net) = net {
-        drive.move_ghosts(net.now());
+        drive.move_ghosts(net.now(), game, level);
     }
 }
 
-/// После шага мира: своя поза — каждый `SEND_EVERY`-й шаг (30 в секунду).
+/// После шага мира: позы (своя — 30 в секунду, у хоста машины ИИ рядом с другими игроками), снаряжение, катсцена
+/// хоста, урон по чужим машинам (`Drive::net_out`).
 fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
     let Some(net) = net else { return };
     net.steps = net.steps.wrapping_add(1);
-    if net.steps % ghost_send_every() == 0 {
-        let pose = drive.net_pose(net.session.id(), net.steps, &level.name);
-        if std::env::var("EXM_DEBUG_NET").is_ok() && net.steps % 60 == 0 {
-            println!("сеть {:.2} с: своя поза шаг {} ({:.1} {:.1} {:.1}), связь {:?}", net.now(), pose.step, pose.pos[0], pose.pos[1], pose.pos[2], net.session.state());
+    let out = drive.net_out(net.steps, &level.name);
+    let debug = std::env::var("EXM_DEBUG_NET").is_ok();
+    for o in &out.outfits {
+        net.session.send_outfit(o);
+    }
+    for pose in &out.poses {
+        if debug && pose.key == 0 && net.steps % 60 == 0 {
+            println!("сеть {:.2} с: своя поза шаг {} ({:.1} {:.1} {:.1}), ИИ {}, связь {:?}", net.now(), pose.step, pose.pos[0], pose.pos[1], pose.pos[2], out.poses.len() - 1, net.session.state());
         }
-        net.session.send_pose(&pose);
+        net.session.send_pose(pose);
+    }
+    if let Some(c) = &out.cine {
+        net.session.send_cine(c);
+    }
+    for d in &out.damages {
+        if debug {
+            println!("сеть {:.2} с: свой урон по {}:{} часть {} — {:.1}", net.now(), d.to, d.key, d.part, d.raw);
+        }
+        net.session.send_damage(d);
     }
 }
 
 /// Один шаг мира (`physics::STEP`) с педалями `pedals`.
 pub fn step(drive: &mut Drive, mut net: Option<&mut Net>, pedals: physics::Input, game: &Game, level: &Level) {
     drive.input.pedals = pedals;
-    before_step(drive, net.as_deref_mut());
+    before_step(drive, net.as_deref_mut(), game, level);
     drive.step(game, level);
     after_step(drive, net, level);
 }

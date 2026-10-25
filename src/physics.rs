@@ -482,6 +482,9 @@ pub struct Car {
     pub cruise: f32,
     /// Момент, навязанный скриптом (`Vehicle::SetForcedMaxTorque`), — вместо момента кабины.
     pub forced_torque: Option<f32>,
+    /// Машина другого игрока по сети: руль владельца. Мотора нет — колёса катятся сами, корпус ведёт поток поз
+    /// (`drive_remote`).
+    pub remote: Option<f32>,
 }
 
 impl Car {
@@ -504,6 +507,11 @@ impl Car {
     pub fn set_max_fuel(&mut self, max: f32) {
         self.engine.max_fuel = max.max(0.0);
         self.fuel = self.fuel.min(self.engine.max_fuel);
+    }
+
+    /// Поворот руля, радианы.
+    pub fn steer(&self) -> f32 {
+        self.steer
     }
 
     /// Самоторможение двигателя (`SelfBrakingCoeff`).
@@ -1157,6 +1165,19 @@ impl Physics {
         }
     }
 
+    /// Твёрда ли машина (корпус и колёса): выключенные коллайдеры не сталкиваются и не ловят лучи. Сеть: призрак, возникший
+    /// внутри своей машины, проходим, пока они не разъедутся.
+    pub fn set_car_solid(&mut self, car: &Car, solid: bool) {
+        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+            let colliders: Vec<ColliderHandle> = self.bodies.get(b).map_or(Vec::new(), |b| b.colliders().to_vec());
+            for c in colliders {
+                if let Some(c) = self.colliders.get_mut(c) {
+                    c.set_enabled(solid);
+                }
+            }
+        }
+    }
+
     /// Вернуть спрятанную машину в мир (`PhysicObj::SetVisible` → `EnablePhysics`).
     pub fn enable_car(&mut self, car: &Car) {
         for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
@@ -1688,6 +1709,58 @@ impl Physics {
         Vec3::new(v.x, v.y, v.z)
     }
 
+    /// Угловая скорость корпуса, рад/с.
+    pub fn car_angvel(&self, car: &Car) -> Vec3 {
+        let v = self.bodies[car.body].angvel();
+        Vec3::new(v.x, v.y, v.z)
+    }
+
+    /// Колёса машины другого игрока (`Car::remote`): руль владельца, мотора и тормоза нет — колёса катятся по земле
+    /// сами, как у оригинала свободное колесо на шарнире.
+    fn coast(&mut self, car: &mut Car, steer: f32, rotation: UnitQuaternion<f32>) {
+        car.steer = steer;
+        car.on_ground = 0;
+        let wheels: Vec<(usize, ColliderHandle, ImpulseJointHandle, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
+        for (i, collider, joint, mount) in wheels {
+            let steering = car.wheels[i].1;
+            if let Some(j) = self.impulse_joints.get_mut(joint) {
+                j.data.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
+                j.data.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
+                j.data.set_motor_max_force(JointAxis::AngX, 0.0);
+            }
+            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer * steering) * Vector3::x()));
+            if self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact) {
+                car.on_ground += 1;
+            }
+        }
+    }
+
+    /// Повести машину другого игрока к позе владельца: скорость — его скорость плюс поправка к месту и повороту
+    /// (за `1 / gain` с), чтобы тело оставалось телом — в него врезаются, оно толкается и подпрыгивает на подвеске, а за
+    /// шаг-другой сходится с владельцем. `teleport` — сразу на место (первая поза, скачок).
+    pub fn drive_remote(&mut self, car: &Car, pos: Vec3, rot: Quat, vel: Vec3, ang: Vec3, teleport: bool) {
+        if teleport {
+            self.place_car(car.body, pos, Some(rot));
+        }
+        const GAIN: f32 = 10.0;
+        const MAX_FIX: f32 = 15.0;
+        let body = &self.bodies[car.body];
+        let t = body.translation();
+        let q = body.rotation();
+        let now = Quat::from_xyzw(q.i, q.j, q.k, q.w);
+        let fix = ((pos - Vec3::new(t.x, t.y, t.z)) * GAIN).clamp_length_max(MAX_FIX);
+        let mut turn = rot * now.inverse();
+        if turn.w < 0.0 {
+            turn = -turn;
+        }
+        let (axis, angle) = turn.to_axis_angle();
+        let spin = if angle.is_finite() && axis.is_finite() { axis * angle * GAIN } else { Vec3::ZERO };
+        let (v, w) = (vel + fix, ang + spin);
+        let b = &mut self.bodies[car.body];
+        b.set_linvel(Vector3::new(v.x, v.y, v.z), true);
+        b.set_angvel(Vector3::new(w.x, w.y, w.z), true);
+    }
+
     /// Составной объект без физики (`ComplexPhysicObj::DisablePhysics`: босс) — тело, которое ставит на место его
     /// логика; пули, взрывы и машины его задевают, а сам он не падает и ни во что не упирается.
     ///
@@ -1736,44 +1809,6 @@ impl Physics {
         }
         self.flyers.insert(car.body);
         shaped
-    }
-
-    /// Машина другого игрока по сети (призрак): корпус и колёса кинематические — их ставит поток поз владельца, а не
-    /// шаг мира. В призрак можно врезаться (для своей машины он — стена с бесконечной массой), сам он ни во что не
-    /// упирается: кинематическое тело с неподвижным миром пар не заводит.
-    pub fn make_ghost(&mut self, car: &Car) {
-        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
-            self.bodies[b].set_body_type(RigidBodyType::KinematicPositionBased, true);
-        }
-    }
-
-    /// Поставить призрак на позу `pos`, `rot` к концу следующего шага; колёса — на точки крепления. `teleport` — сразу,
-    /// без пути от прежнего места (первая поза, скачок).
-    pub fn move_ghost(&mut self, car: &Car, pos: Vec3, rot: Quat, teleport: bool) {
-        let place = iso(pos, rot);
-        let wheels: Vec<(RigidBodyHandle, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| (w.body, w.mount)).collect());
-        let targets = std::iter::once((car.body, place)).chain(wheels.into_iter().map(|(b, mount)| {
-            let (_, r, t) = mount.to_scale_rotation_translation();
-            (b, place * iso(t, r))
-        }));
-        for (b, at) in targets.collect::<Vec<_>>() {
-            if teleport {
-                self.bodies[b].set_position(at, true);
-                self.forget_pose(b);
-            }
-            self.bodies[b].set_next_kinematic_position(at);
-        }
-    }
-
-    /// Твёрд ли призрак: возник внутри своей машины (гость встаёт на старт хоста) — проходим, пока не разъедутся;
-    /// иначе кинематическое тело выдавило бы машину с ударом насмерть.
-    pub fn set_ghost_solid(&mut self, car: &Car, solid: bool) {
-        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
-            let colliders: Vec<ColliderHandle> = self.bodies[b].colliders().to_vec();
-            for c in colliders {
-                self.colliders[c].set_enabled(solid);
-            }
-        }
     }
 
     /// Группировка машины — для фильтра столкновений с боссами.
@@ -1926,6 +1961,7 @@ impl Physics {
             pilot: None,
             cruise: spec.max_speed / 3.6,
             forced_torque: None,
+            remote: None,
         }
     }
 
@@ -2161,6 +2197,10 @@ impl Physics {
             (*body.rotation(), *body.linvel(), body.mass())
         };
         if !self.bodies[car.body].is_dynamic() {
+            return;
+        }
+        if let Some(steer) = car.remote {
+            self.coast(car, steer, rotation);
             return;
         }
         let forward = rotation * Vector3::z();
