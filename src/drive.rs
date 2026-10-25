@@ -1822,6 +1822,13 @@ pub struct Drive {
     /// Столкновения твёрдых пустышек скриптов: снимаются с `Remove` вместе с моделью (на r1m3 убранный целый мост
     /// иначе держал невидимым настилом обломки взорванного).
     placed_solids: HashMap<i32, Vec<physics::ColliderHandle>>,
+    /// Где твёрдая пустышка встала (место и поворот): `SetPosition` на то же место (`CreateNewDummyObject` ставит сразу
+    /// после создания) её не трогает — опору на ней (`ground_for_vehicle`) ищут по неподвижному миру.
+    placed_at: HashMap<i32, (Vec3, Quat)>,
+    /// Твёрдые пустышки, которые скрипт двигает (`SetPosition`: `cinematicMover` катсцены везёт субмарину r1m4): их
+    /// геометрия — на своём кинематическом теле, которое едет вместе с моделью. Раньше столкновения оставались там, где
+    /// пустышку создали, и машина проезжала сквозь приплывшую субмарину в воду.
+    moving_solids: HashMap<i32, physics::RigidBodyHandle>,
     /// Пустышки, которые скрипт переставил (`SetPosition`, `SetRotation`): модель — на место объекта в `sync`.
     placed_moves: HashSet<i32>,
     /// Тела пешеходов для пуль: номер объекта -> тело, коллайдер -> номер объекта.
@@ -2242,6 +2249,8 @@ impl Drive {
             first_frame: true,
             placed_models: HashMap::new(),
             placed_solids: HashMap::new(),
+            placed_at: HashMap::new(),
+            moving_solids: HashMap::new(),
             placed_moves: HashSet::new(),
             walker_bodies: HashMap::new(),
             walker_colliders: HashMap::new(),
@@ -5080,6 +5089,9 @@ impl Drive {
                     if let Some(colliders) = self.placed_solids.remove(&id) {
                         self.physics.remove_colliders(&colliders);
                     }
+                    if let Some(body) = self.moving_solids.remove(&id) {
+                        self.physics.remove_body(body);
+                    }
                     if let Some(key) = self.placed_nodes.remove(&id) {
                         self.splash_free.push(key);
                     }
@@ -5924,6 +5936,7 @@ impl Drive {
                 } else if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.placed_solids.insert(id, colliders);
+                    self.placed_at.insert(id, (pos, rot));
                 } else if let Some((min, max)) = game.model_file(&model).and_then(|f| crate::formats::gam::Model::load(&f).ok()).and_then(|m| m.visible_bounds()) {
                     let (body, collider) = self.physics.spawn_ghost(Mat4::from_rotation_translation(rot, pos), Vec3::from(min) * scale, Vec3::from(max) * scale);
                     self.walker_bodies.insert(id, body);
@@ -8194,6 +8207,18 @@ impl Drive {
                 if let Some((model, colliders)) = self.scripted_breakables.get_mut(&id) {
                     self.physics.remove_colliders(colliders);
                     *colliders = self.physics.add_switchable_solid(game, model, at);
+                }
+                // Твёрдая пустышка поехала: её геометрия переходит с неподвижного мира на своё кинематическое тело.
+                if let Some(&body) = self.moving_solids.get(&id) {
+                    self.physics.place_car(body, e.pos, Some(e.rot));
+                } else if self.placed_at.get(&id).is_some_and(|&(p, r)| p.distance(e.pos) > 0.01 || r.angle_between(e.rot) > 0.001) {
+                    let colliders = self.placed_solids.remove(&id).unwrap_or_default();
+                    self.physics.remove_colliders(&colliders);
+                    let model = e.model.clone().or_else(|| game.prototype_model(&e.prototype).map(str::to_ascii_lowercase));
+                    if let Some(m) = model.and_then(|m| game.model_file(&m)).and_then(|f| crate::formats::gam::Model::load(&f).ok()) {
+                        let body = self.physics.add_kinematic_model(&m, e.pos, e.rot);
+                        self.moving_solids.insert(id, body);
+                    }
                 }
             }
             // Пешеход убран (конец ли пути, скрипт ли) — его тела больше нет.

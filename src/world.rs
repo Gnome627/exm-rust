@@ -1288,6 +1288,7 @@ impl World {
 
     pub fn add(&mut self, mut e: Entity) -> i32 {
         // Свой номер из сейва — на зарезервированное пустое место, иначе следующий.
+        let loading = self.want_id.is_some();
         let own = self.want_id.take().filter(|&i| self.entities.get(i as usize).is_some_and(|x| !x.alive && x.name.is_empty() && x.prototype.is_empty() && x.children.is_empty()));
         let id = own.unwrap_or(self.entities.len() as i32);
         e.id = id;
@@ -1309,10 +1310,13 @@ impl World {
             }
             _ => {}
         }
-        // Имя убранного объекта свободно (`ObjContainer::RemoveObj`): `CamTochka` катсцен r2m1 заводится заново.
+        // Имя убранного объекта свободно (`ObjContainer::RemoveObj`): `CamTochka` катсцен r2m1 заводится заново. Созданный на
+        // ходу объект забирает имя и у живого (`ObjContainer::_Add`: `m_nameToIdMap[name] = objId`): на r1m4 катсцена дважды
+        // заводит субмарину `Subm`, и `SetNodeAction(AT_STAND2)` открывает отсек у второй — по ней едет игрок; раньше
+        // открывалась первая, и игрок бился о закрытую вторую.
         if !e.name.is_empty() {
             let key = e.name.clone();
-            if self.by_name.get(&key).is_none_or(|&old| !self.entities.get(old as usize).is_some_and(|x| x.alive)) {
+            if !loading || self.by_name.get(&key).is_none_or(|&old| !self.entities.get(old as usize).is_some_and(|x| x.alive)) {
                 self.by_name.insert(key, id);
             }
         }
