@@ -188,6 +188,9 @@ pub struct Shared {
 pub struct HelpState {
     pub autohelp: bool,
     pub shown: std::collections::BTreeSet<String>,
+    /// Режим списка товаров магазина (`PP_WARELIST_MODE`): все товары — `true`. Живёт в профиле, как у оригинала,
+    /// поэтому раскрытый список не сворачивается до конца прохождения.
+    pub ware_full: bool,
     pub requests: Vec<(String, bool)>,
     pub inited: bool,
     pub dirty: bool,
@@ -1043,6 +1046,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     if let Some(e) = w.get_mut(id) {
                         e.skin = skin;
                     }
+                    // Случайный скин нового объекта у оригинала ставится при создании (`CreateObject` → `SetRandomSkin`), до
+                    // этого `SetSkin`; у нас просьба ждёт `sync` и затёрла бы скин скрипта (Лиса r1m1 в катсценах не голубая).
+                    w.random_skins.retain(|&r| r != id);
                     Ok(())
                 }),
                 "SetRandomSkin" => f!(move |lua, _: Variadic<Value>| {

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.28";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.29";
 
 mod camera;
 mod cinematic;
@@ -652,6 +652,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         let mut sh = sc.shared.borrow_mut();
                         if !sh.help.inited {
                             (sh.help.autohelp, sh.help.shown, sh.help.inited) = (menu.settings.autohelp, menu.settings.help_shown.clone(), true);
+                            sh.help.ware_full = menu.settings.ware_full;
                         }
                         sh.help.dirty = false;
                     }
@@ -804,7 +805,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // `EXM_DEBUG_RADIO=1`: сообщения радио (группировка, вид, реплика) — в лог.
                     if std::env::var("EXM_DEBUG_RADIO").is_ok() {
                         drive.collect_effects = true;
-                        drive.effects.clear();
+                        drive.take_effects();
                         for (b, k, m) in std::mem::take(&mut drive.radio) {
                             println!("t={:.1} с: радио — группировка {b}, вид {k}, {m}", i as f32 * physics::STEP);
                         }
@@ -1651,7 +1652,7 @@ impl App {
             drive.collect_effects = true;
             state.renderer.collect_effects = true;
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
-            audio.once(std::mem::take(&mut drive.effects).into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
+            audio.once(drive.take_effects().into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
             audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
@@ -1797,9 +1798,11 @@ impl App {
                 let mut sh = sc.shared.borrow_mut();
                 if !sh.help.inited {
                     (sh.help.autohelp, sh.help.shown, sh.help.inited) = (menu.settings.autohelp, menu.settings.help_shown.clone(), true);
+                    sh.help.ware_full = menu.settings.ware_full;
                 }
                 if std::mem::take(&mut sh.help.dirty) {
                     (menu.settings.autohelp, menu.settings.help_shown) = (sh.help.autohelp, sh.help.shown.clone());
+                    menu.settings.ware_full = sh.help.ware_full;
                     if let Some(p) = menu.profile.clone() {
                         if let Err(e) = menu.settings.save_profile(&self.game.root, &p) {
                             eprintln!("профиль {p}: {e}");

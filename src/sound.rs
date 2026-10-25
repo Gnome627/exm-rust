@@ -25,9 +25,17 @@ pub struct Group {
     mult: f32,
     pub min_dist: f32,
     pub max_dist: f32,
+    /// Слышна на любом расстоянии: группа `WEATHER` и её дети (гром).
+    unlimited: bool,
     /// `m_currentVolume`, 0…255.
     volume: u8,
 }
+
+/// Дальность 3D-звука в его `minDist`: дальше `HEARING_END` звук молчит, от `HEARING_FADE` стихает. Решение пользователя
+/// 25.10.2026: по затуханию FMOD 3 (`min/dist`, за `maxDist` — постоянная громкость) огонь, вода и кран r1m4 были слышны
+/// за сотни метров; у оригинала далёкие узлы звука отсекает сцена, а её правило не восстановлено. Гром — без предела.
+const HEARING_FADE: f32 = 4.5;
+const HEARING_END: f32 = 6.0;
 
 /// Звук из `sounds.xml` (`Sound3DServer::SoundItem`): файлы (у `DOUBLE` — начало и конец, у `TRIPLE` — начало,
 /// петля, конец) и группа.
@@ -156,7 +164,11 @@ impl Mixer {
         let (pos, fwd, up) = self.listener;
         let d = at - pos;
         let dist = d.length();
-        let att = if dist <= g.min_dist { 1.0 } else { g.min_dist / dist.min(g.max_dist) };
+        let mut att = if dist <= g.min_dist { 1.0 } else { g.min_dist / dist.min(g.max_dist) };
+        if !g.unlimited {
+            let (fade, end) = (g.min_dist * HEARING_FADE, g.min_dist * HEARING_END);
+            att *= ((end - dist) / (end - fade)).clamp(0.0, 1.0);
+        }
         let right = up.cross(fwd).normalize_or_zero();
         // Левая система координат игры: «вправо» — up × forward.
         let pan = if dist > 0.001 { (d / dist).dot(right).clamp(-1.0, 1.0) } else { 0.0 };
@@ -497,10 +509,10 @@ impl Sound {
         self.with(ch, |v| v.looped = looped);
     }
 
-    /// Дальше этого звук не слышен (`maxDist` его группы).
+    /// Дальше этого звук не слышен: `maxDist` его группы, но не дальше `HEARING_END` её `minDist` (кроме грома).
     pub fn max_dist(&self, id: &str) -> Option<f32> {
         let item = self.items.get(&id.to_ascii_lowercase())?;
-        (!item.files.is_empty()).then(|| self.groups.get(item.group).map_or(1500.0, |g| g.max_dist))
+        (!item.files.is_empty()).then(|| self.groups.get(item.group).map_or(1500.0, |g| if g.unlimited { g.max_dist } else { g.max_dist.min(g.min_dist * HEARING_END) }))
     }
 
     /// Частей у звука `sounds.xml` (у `DOUBLE` — 2, у `TRIPLE` — 3).
@@ -668,7 +680,8 @@ impl Sound {
 /// `CM3DSoundManager::_LoadSoundGroupFromXml`.
 fn load_group(e: &crate::formats::xml::Element, parent: Option<usize>, out: &mut Vec<Group>) {
     let p = parent.map(|p| out[p].clone());
-    let mut g = Group { name: e.attr("id").unwrap_or("").to_string(), parent, mult: p.as_ref().map_or(1.0, |p| p.mult), min_dist: p.as_ref().map_or(10.0, |p| p.min_dist), max_dist: p.as_ref().map_or(1500.0, |p| p.max_dist), volume: 0 };
+    let mut g = Group { name: e.attr("id").unwrap_or("").to_string(), parent, mult: p.as_ref().map_or(1.0, |p| p.mult), min_dist: p.as_ref().map_or(10.0, |p| p.min_dist), max_dist: p.as_ref().map_or(1500.0, |p| p.max_dist), unlimited: p.as_ref().is_some_and(|p| p.unlimited), volume: 0 };
+    g.unlimited |= g.name.eq_ignore_ascii_case("WEATHER");
     if let Some(v) = e.attr_f32("volume") {
         g.mult = v * 0.01;
     }

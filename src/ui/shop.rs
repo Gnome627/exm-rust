@@ -149,7 +149,7 @@ impl ShopView {
         let town_picture = ui.find(wnd, "wndTownPicture");
         let goods_tab = [ui.icon_at("Goods", 0), ui.icon_at("Goods", 1)];
         let guns_tab = [ui.icon_at("GunsAndGadgets", 0), ui.icon_at("GunsAndGadgets", 1)];
-        let full = profile_full(game);
+        let full = false;
         ui.detach(wnd);
         let mut view = ShopView { wnd, tab, gun_pattern, gun_wnd: None, tabs: vec![Tab::Goods], cur: 0, guns_tab, ware, list, mode_btn, town_picture, rows, row_images, goods_tab, full, building: None, mark: None };
         view.update_mode_button(ui);
@@ -166,6 +166,7 @@ impl ShopView {
             self.tabs.push(Tab::Guns);
         }
         self.select(ui, 0);
+        self.update_mode_button(ui);
         if let Some(p) = self.town_picture {
             let name = world.get(building).map(|e| e.name.clone()).unwrap_or_default();
             ui.wnds[p].image = ui.icon(&name).or_else(|| ui.icon(town_name)).or_else(|| ui.icon("InventoryTown"));
@@ -383,14 +384,3 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-/// Режим списка из профиля игрока (`PP_WARELIST_MODE`): 0 — все товары. Без записи — только
-/// продаваемые (`WareList::m_curMode` по умолчанию).
-fn profile_full(game: &Game) -> bool {
-    let profiles = game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/");
-    let Some(profile) = game.config_str("profile").filter(|p| !p.trim().is_empty()) else { return false };
-    let path = game.root.join(profiles).join(profile.trim()).join("profile.xml");
-    let Ok(doc) = crate::formats::xml::load(&path) else { return false };
-    let params = doc.child("Params");
-    let value = params.into_iter().flat_map(|p| p.children_named("Param")).find(|p| p.attr("Id") == Some("PP_WARELIST_MODE")).and_then(|p| p.child("Value")).and_then(|v| v.attr("GAIParam_Value"));
-    value.is_some_and(|v| v.trim() == "0")
-}

@@ -57,7 +57,7 @@ struct TracerFx {
     /// Тело машины стрелка (узел едет с ним) и место узла в его осях; у турели — место узла в мире.
     body: Option<physics::RigidBodyHandle>,
     local: Mat4,
-    /// Начало пули, конец её луча на дальности и точка попадания — в мире.
+    /// Начало пули (у машины — в осях её корпуса, как `local`), конец её луча на дальности и точка попадания — в мире.
     from: Vec3,
     end: Vec3,
     at: Vec3,
@@ -1992,6 +1992,8 @@ pub struct Drive {
     pub fight_events: Vec<u8>,
     /// Разовые эффекты в мире (`CreateEffectNode`): рендер рождает их частицы в `sync`, звук окна забирает потом.
     pub effects: Vec<(String, Mat4)>,
+    /// Сколько первых из `effects` уже рождены частицами (`spawn_effects`).
+    effects_spawned: usize,
     /// Эффекты скриптов (`CreateEffectTTLed`…) после того, как их частицы родились, — звуку окна.
     pub script_effects: Vec<(String, Vec3, Option<f32>)>,
     /// Осколки систем `PhysicModel` (`particleSplinter`): тело, модель, сколько жить, масштаб.
@@ -2231,6 +2233,7 @@ impl Drive {
             no_battle: 0.0,
             fight_events: Vec::new(),
             effects: Vec::new(),
+            effects_spawned: 0,
             script_effects: Vec::new(),
             splinters: Vec::new(),
             collect_effects: false,
@@ -2903,7 +2906,9 @@ impl Drive {
         self.town_ride = None;
         self.in_town = Some(t);
         self.town_entered = true;
-        self.near_town = None;
+        // Машина остаётся в локации въезда (`Location` не видит её выхода, пока она в городе): после выезда подсказка
+        // «Нажмите гудок…» не повторяется — она только на новый вход в локацию (`Town::_OnObjectEntersLocation`).
+        self.near_town = Some(t);
         let body = self.player.car.body();
         let place = self.physics.car_transform(&self.player.car);
         self.physics.place_car(body, place.w_axis.truncate(), None);
@@ -2918,7 +2923,15 @@ impl Drive {
         let town = self.towns[t].clone();
         if let Some(script) = self.script.as_ref() {
             let mut sh = script.shared.borrow_mut();
-            sh.weather.push(None);
+            // `OnLeaveTown`: время суток пересчитывается, и если за время в городе оно сменилось — сообщение
+            // `66563` с номером 10 + время суток (`fm_sunrise`, `fm_day`, `fm_sunset`, `fm_night`).
+            if let Some(w) = self.weather.as_mut() {
+                if w.update_day_time(sh.world.time.list()) {
+                    let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
+                    println!("сообщение: {text}");
+                    sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
+                }
+            }
             // `TruxxUiManager::OnLeaveTown`: цены города, какими игрок их оставил (`ObjectInfo::SavePrices`).
             let prices = town.shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default();
             let map = sh.world.level_name.clone();
@@ -3163,6 +3176,28 @@ impl Drive {
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
 
+    /// Частицы разовых эффектов (`Drive::effects`), ещё не рождённые. Зовётся и в начале `sync`, и в конце: эффекты,
+    /// добавленные посреди `sync` (взрыв бочки `BreakEffect`, поломка части), в окне иначе забирал звук до следующего
+    /// `sync` — взрыв звучал, а частиц не было.
+    fn spawn_effects(&mut self, game: &Game, renderer: &mut Renderer) {
+        let from = self.effects_spawned.min(self.effects.len());
+        for (name, at) in &self.effects[from..] {
+            renderer.spawn_effect(game, name, *at, None);
+        }
+        if self.collect_effects {
+            self.effects_spawned = self.effects.len();
+        } else {
+            self.effects.clear();
+            self.effects_spawned = 0;
+        }
+    }
+
+    /// Разовые эффекты для звука окна (частицы им уже рождены).
+    pub fn take_effects(&mut self) -> Vec<(String, Mat4)> {
+        self.effects_spawned = 0;
+        std::mem::take(&mut self.effects)
+    }
+
     /// Частицы разовых эффектов боя и скриптов, модели частиц, осколки `PhysicModel` (`particleSplinter`: модель с
     /// массой, своей физикой и таймером гибели).
     fn sync_effects(&mut self, game: &Game, renderer: &mut Renderer) {
@@ -3180,12 +3215,7 @@ impl Drive {
                 None => s.key = Some(renderer.start_node(game, &s.effect, at)),
             }
         }
-        for (name, at) in &self.effects {
-            renderer.spawn_effect(game, name, *at, None);
-        }
-        if !self.collect_effects {
-            self.effects.clear();
-        }
+        self.spawn_effects(game, renderer);
         let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().effects)).unwrap_or_default();
         for (name, at, ttl) in &scripted {
             renderer.spawn_effect(game, name, Mat4::from_translation(*at), *ttl);
@@ -3819,6 +3849,9 @@ impl Drive {
         let node = Mat4::from_translation(from + way * 20.0);
         let body = self.unit(who).map(|u| u.car.body());
         let local = if body.is_some() { owner.inverse() * node } else { node };
+        // Дуло — в осях машины, как и узел: частицы рождаются в `sync`, когда машина уже сдвинулась с шага выстрела, и
+        // начало трассера в мировых координатах шага отставало от ствола на ходу.
+        let from = if body.is_some() { owner.inverse().transform_point3(from) } else { from };
         self.tracer_fx.push(TracerFx { effect: effect.to_string(), body, local, from, end, at, key: None, life: TRACER_FX_LIFE });
     }
 
@@ -5859,6 +5892,7 @@ impl Drive {
             fog: w.color(weather::FOG),
             ambient: w.color(weather::AMBIENT),
             diffuse: w.color(weather::DIFFUSE),
+            plant: w.color(weather::PLANT),
             sun: w.sun_dir(),
             shadows,
             shadow_transparency,
@@ -6502,10 +6536,13 @@ impl Drive {
         // точку попадания (`SpecifyTracer`), пуля уходит — узел отпущен доиграть (`~Bullet`: `CanBeFree`); пока частицы
         // живы, узел едет со стволом.
         self.tracer_fx.retain_mut(|t| {
-            let m = match t.body {
-                Some(b) if physics.has_body(b) => physics.body_transform(b) * t.local,
+            let (m, from) = match t.body {
+                Some(b) if physics.has_body(b) => {
+                    let body = physics.body_transform(b);
+                    (body * t.local, body.transform_point3(t.from))
+                }
                 Some(_) => return false,
-                None => t.local,
+                None => (t.local, t.from),
             };
             match t.key {
                 Some(key) => {
@@ -6516,8 +6553,8 @@ impl Drive {
                 }
                 None => {
                     let key = renderer.start_node(game, &t.effect, m);
-                    renderer.particles.add_particles(key, &[t.from, t.end]);
-                    renderer.particles.move_particles(key, &[t.from, t.at]);
+                    renderer.particles.add_particles(key, &[from, t.end]);
+                    renderer.particles.move_particles(key, &[from, t.at]);
                     renderer.free_node(key);
                     t.key = Some(key);
                 }
@@ -6557,6 +6594,7 @@ impl Drive {
             renderer.set_placement(placement, transform);
         }
         renderer.set_contours(self.contours(game, level));
+        self.spawn_effects(game, renderer);
         lap(7, &mut self.sync_prof);
     }
 

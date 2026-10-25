@@ -1309,11 +1309,6 @@ impl GarageView {
         }
     }
 
-    /// Деталь строки под курсором (для окна сведений).
-    pub fn row_obj_at(&self, ui: &Ui, x: f32, y: f32) -> Option<i32> {
-        let i = self.cur?;
-        self.lists[i].rows.iter().find(|r| r.picture.is_some_and(|p| on_screen(ui, p) && inside(&ui.screen_rect(p), x, y))).map(|r| r.obj)
-    }
 }
 
 /// Имя и значок строки службы (`GetServiceName`, `GetServiceIco`): заправка — «Заправка»; ремонт — машина

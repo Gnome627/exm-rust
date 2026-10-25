@@ -184,9 +184,16 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
             sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.3);
         }
         light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
-    } else if (g.options.x > 0.5 && g.weather.w < 0.5) {
-        // Деревья без освещения — землёй на 35%.
-        light = light * mix(vec3<f32>(1.0), ground_tint(in.world, vn), 0.35);
+    } else {
+        // Деревья и кусты без освещения: текстура × цвет растений погоды (`tree_nolights.fx`: `LIGHT_PLANT`), ночью
+        // темнеют вместе с миром; в окне модели интерфейса погоды нет.
+        if (g.weather.w < 0.5) {
+            light = light * g.plant.rgb;
+        }
+        if (g.options.x > 0.5 && g.weather.w < 0.5) {
+            // Улучшенное освещение: ещё и землёй на 35%.
+            light = light * mix(vec3<f32>(1.0), ground_tint(in.world, vn), 0.35);
+        }
     }
     // `diffuse()` шаблона CR: цвет к отражению кубической карты, на свет, плюс блик, на затенение.
     var reflection = 0.0;

@@ -1075,6 +1075,8 @@ impl Inventory {
             g.scroll = 0.0;
         }
         if let Some(s) = self.shop.as_mut() {
+            // Режим списка — из профиля (`WareWnd::OnCurProfileChanged`).
+            s.full = script.shared.borrow().help.ware_full;
             s.setup(ui, game, &script.shared.borrow().world, b, &t.name);
         }
         self.refresh(ui, drive, game);
@@ -1871,9 +1873,8 @@ impl Inventory {
             return;
         }
         self.update_bunches(ui, drive, game);
-        if self.hover.is_none() && self.held.is_none() {
-            self.hover = self.garage.as_ref().filter(|g| g.shown(ui)).and_then(|g| g.row_obj_at(ui, self.mouse.0, self.mouse.1));
-        }
+        // Строки кабин и кузовов мастерской (`CBButton`) сведений не показывают: их картинка — `RepositoryItemWnd`, но
+        // всплывание у `ItemWnd` запускает только склад (`OnUpdateWhileNoDrag` его клеток), а список складом не является.
         let Some(obj) = self.hover else { return };
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
@@ -2080,6 +2081,9 @@ impl Inventory {
             if let (Some((_, true)), true, Some(script)) = (&hit, mode, drive.script.as_ref()) {
                 if let Some(s) = self.shop.as_mut() {
                     s.toggle_mode(ui, game, &script.shared.borrow().world);
+                    // `OnModeBtnClicked`: режим пишется в профиль (`PP_WARELIST_MODE`).
+                    let mut sh = script.shared.borrow_mut();
+                    (sh.help.ware_full, sh.help.dirty) = (s.full, true);
                 }
             }
         }

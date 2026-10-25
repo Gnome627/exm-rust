@@ -2743,6 +2743,18 @@ mod tests {
         assert!(hit > ground + 8.0, "башня проходима: {hit} над землёй {ground}");
     }
 
+    /// Сектор бокового орудия смотрит наружу (`ComplexPhysicObj::GetGunHorizontalStopAngles`, `Gun::_GetOffsetAngles`):
+    /// правое гнездо кабины Урала (`CABIN_BIG_GUN_1`, x > 0) — серединой вправо, а не через кабину.
+    #[test]
+    fn side_gun_sector_faces_outward() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Ural01").expect("Урал");
+        let g = spec.guns.iter().find(|g| g.slot.eq_ignore_ascii_case("CABIN_BIG_GUN_1")).expect("правое орудие");
+        let (_, r, t) = g.mount.to_scale_rotation_translation();
+        let fwd = r * Vec3::Z;
+        assert!(t.x > 0.5 && fwd.x > 0.3, "гнездо в {t:?} смотрит на курс {:.0}°", fwd.x.atan2(fwd.z).to_degrees());
+    }
+
     /// Ломаемые объекты садятся на землю при постановке (`BreakableObject::SetPositionSelf`): на `r3m1` пальма, записанная
     /// в сцене на 25 м выше рельефа, встаёт на рельеф, а коробки завода — на постройки, не под них.
     #[test]

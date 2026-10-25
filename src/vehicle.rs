@@ -439,7 +439,11 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             (Some(lp), Some(pm)) => pm.load_point_limits(lp),
             _ => ([-std::f32::consts::TAU; 3], [std::f32::consts::TAU; 3]),
         };
-        let (left, right) = (-max[1], -min[1]);
+        // У оригинала упоры `L = −MaxRot.y`, `R = −MinRot.y` и середина `(L + R) / 2` — в его знаке угла; желаемый угол
+        // `atan2(x, z) + середина` (`_GetOffsetAngles`) сравнивается с `[L − середина, R − середина]`, то есть курс цели в
+        // осях машины лежит в `[MinRot.y, MaxRot.y]`, а гнездо смотрит в его середину. Раньше здесь середина была
+        // `(L + R) / 2` в нашем знаке курса — сектор боковых орудий отражался (правое орудие Урала смотрело через кабину).
+        let (left, right) = (min[1], max[1]);
         let middle = (left + right) * 0.5;
         mount = Mat4::from_translation(mount.w_axis.truncate()) * Mat4::from_rotation_y(middle);
         left_stop = (left - middle).clamp(-3.1425927, 0.0);
