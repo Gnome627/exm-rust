@@ -2895,7 +2895,9 @@ impl Drive {
         self.town_ride = None;
         self.in_town = Some(t);
         self.town_entered = true;
-        self.near_town = None;
+        // Машина остаётся в локации въезда (`Location` не видит её выхода, пока она в городе): после выезда подсказка
+        // «Нажмите гудок…» не повторяется — она только на новый вход в локацию (`Town::_OnObjectEntersLocation`).
+        self.near_town = Some(t);
         let body = self.player.car.body();
         let place = self.physics.car_transform(&self.player.car);
         self.physics.place_car(body, place.w_axis.truncate(), None);
