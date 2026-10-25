@@ -221,7 +221,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var color = mix(tex.rgb, cube.rgb, reflection) * light;
     if (material.shade.x > 0.5) {
         let r_dot_v = max(dot(reflect(-g.sun.xyz, n), to_view), 0.0);
-        color = color + vec3<f32>(pow(r_dot_v * lum * specular, 4.0) * 4.0);
+        color = color + pow(r_dot_v * lum * specular, 4.0) * g.specular.rgb * 4.0;
     }
     color = color * ambient;
     // Окно с моделью интерфейса: непрозрачная поверх прозрачного фона текстуры.
