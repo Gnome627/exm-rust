@@ -9126,6 +9126,68 @@ impl Drive {
         self.outfit_parts.clear();
     }
 
+    /// Игрок пересел в машину боя `others[k]` (`Player::AddChild` существующей машины): юниты меняются местами — новая
+    /// машина становится первой, прежняя занимает её место среди чужих со своим телом и стоит, где стояла. Ссылки боя на
+    /// машины (`Who`) перенумеровываются, реестр узнаёт новые места (`Kind::Vehicle`).
+    fn swap_player(&mut self, k: usize, shared: &std::rc::Rc<std::cell::RefCell<Shared>>) {
+        std::mem::swap(&mut self.player, &mut self.others[k]);
+        self.entities.swap(0, k + 1);
+        let swap = |w: &mut Who| {
+            *w = match *w {
+                Who::Player => Who::Other(k),
+                Who::Other(i) if i == k => Who::Player,
+                o => o,
+            }
+        };
+        for w in [&mut self.seen, &mut self.info, &mut self.locked].into_iter().chain(self.met_prev.iter_mut()).flatten() {
+            swap(w);
+        }
+        for t in &mut self.turrets {
+            t.enemy.as_mut().map(swap);
+        }
+        for p in &mut self.projectiles {
+            swap(&mut p.shot.who);
+            if let Flight::Rocket { target: Some(t), .. } = &mut p.flight {
+                swap(t);
+            }
+        }
+        for w in &mut self.waves {
+            w.attacker.as_mut().map(swap);
+        }
+        self.deaths.iter_mut().for_each(swap);
+        for (a, b) in &mut self.under_fire {
+            swap(a);
+            swap(b);
+        }
+        if let Some(r) = self.radio_near.get_mut(k) {
+            *r = false;
+        }
+        let (new, old) = (self.entities[0], self.entities[k + 1]);
+        {
+            let mut sh = shared.borrow_mut();
+            if let Some(e) = new.and_then(|v| sh.world.get_mut(v)) {
+                e.kind = Kind::Vehicle(Some(0));
+            }
+            if let Some(e) = old.and_then(|v| sh.world.get_mut(v)) {
+                e.kind = Kind::Vehicle(Some(k + 1));
+            }
+            // `SetMoveStatus(MOVE_IDLE)`: своя дорога у новой машины игрока кончается.
+            if let Some(v) = new {
+                sh.world.parts_changed.remove(&v);
+            }
+        }
+        if let Some(v) = new {
+            self.ext_paths.remove(&v);
+            self.throttles.remove(&v);
+        }
+        println!("игрок пересел в машину боя: {}", self.player.prototype);
+        // Чужие машины частей в реестре не имеют — у новой машины игрока они заводятся по собранной машине.
+        let bare = new.is_some_and(|v| shared.borrow().world.parts_of(v).is_empty());
+        if bare {
+            self.register_player_parts();
+        }
+    }
+
     fn register_player_parts(&mut self) {
         let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
         let mut sh = script.shared.borrow_mut();
@@ -9191,6 +9253,14 @@ impl Drive {
     fn rebuild_player(&mut self, game: &Game, renderer: &mut Renderer) {
         let (Some(script), Some(&Some(old))) = (self.script.as_ref(), self.entities.first()) else { return };
         let shared = script.shared.clone();
+        // Игрок сел в машину, которая уже ездит в бою (`g_Player:AddChild` брошенного Scout на r3m2): у оригинала это та
+        // же машина с тем же телом (`Player::AddChild` лишь меняет `m_vehicleObjId`), прежняя остаётся стоять на своём
+        // месте. Юниты меняются местами, а не собираются заново.
+        let taken = shared.borrow().world.player_vehicle().filter(|&v| v != old).and_then(|v| self.entities.iter().skip(1).position(|e| *e == Some(v)));
+        if let Some(k) = taken {
+            self.swap_player(k, &shared);
+            return;
+        }
         let (v, parts) = {
             let mut sh = shared.borrow_mut();
             let v = sh.world.player_vehicle().unwrap_or(old);
