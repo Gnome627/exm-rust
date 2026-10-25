@@ -1114,6 +1114,11 @@ impl Unit {
 
     /// Передать рендеру положения частей и колёс.
     fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32) {
+        // Части машины — одна группа для теней её фар (`Renderer::set_dynamic_group`).
+        let group = self.car.body().into_raw_parts().0;
+        for h in self.parts.iter().chain(&self.wheels).filter_map(|p| p.handle) {
+            renderer.set_dynamic_group(h, group);
+        }
         let hidden = Mat4::from_scale(Vec3::ZERO);
         if let Some(skin) = self.skin_pending.take() {
             // `Vehicle::SetSkin`: номер объекта, частям и колёсам — если их модель его носит (`HasPartSkin`).

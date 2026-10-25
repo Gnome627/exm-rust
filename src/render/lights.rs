@@ -41,10 +41,10 @@ const TILES_Y: usize = LAYERS.div_ceil(TILES_X);
 /// Конец затухания света с расстоянием от камеры (`FadeEnd` шейдеров): `(g_projectorsFarDist − 0,5) · 128` при
 /// `g_projectorsFarDist = 3` (`config.cfg`, `ProjectorsServer::RenderItem`); начало — 0,7 конца.
 pub const FADE_END: f32 = 320.0;
-/// Ближняя плоскость карт теней: ближе к фонарю и к фаре ничего тени не бросает — колпак фонаря и капот своей машины не
-/// закрывают свет.
+/// Ближняя плоскость карт теней. Своя машина фару не закрывает не по расстоянию, а по принадлежности (`Source::group`):
+/// прежние 2,5 м у фары гасили тень всего, что ближе (папоротник перед бампером терял тень, когда к нему подъезжали).
 const POINT_NEAR: f32 = 0.3;
-const SPOT_NEAR: f32 = 2.5;
+const SPOT_NEAR: f32 = 0.1;
 /// Сторона слоя массива текстур прожекторов.
 const PROJECTOR_TEXTURE: u32 = 128;
 /// Экземпляров статики в картах теней за кадр.
@@ -80,12 +80,14 @@ pub enum Desc {
     Projector(usize),
 }
 
-/// Источник кадра: номер узла (для постоянного места тени), матрица узла, описание.
+/// Источник кадра: номер узла (для постоянного места тени), матрица узла, описание; у фары — машина, на которой она
+/// стоит (части этой машины в её тень не идут).
 #[derive(Clone, Copy)]
 pub struct Source {
     pub key: u64,
     pub at: Mat4,
     pub desc: Desc,
+    pub group: Option<u32>,
 }
 
 /// Источник для шейдера (`globals.wgsl`, `Light`).
@@ -163,6 +165,8 @@ pub struct View {
     planes: Option<[Vec4; 4]>,
     /// Слои и матрицы «мир → карта».
     faces: Vec<(usize, Mat4)>,
+    /// Машина фары: её части тени не отбрасывают.
+    group: Option<u32>,
 }
 
 pub struct LightPass {
@@ -506,7 +510,7 @@ impl LightPass {
                         if self.slots[slot].is_some_and(|sl| sl.built == ALL_FACES) {
                             l.info[0] = base as f32;
                         }
-                        views.push(View { pos, radius: d.radius, slot: Some(slot), planes: None, faces: list });
+                        views.push(View { pos, radius: d.radius, slot: Some(slot), planes: None, faces: list, group: None });
                     }
                 }
                 Desc::Projector(i) => {
@@ -524,7 +528,7 @@ impl LightPass {
                         spots += 1;
                         faces[layer] = vp.to_cols_array();
                         l.info[0] = layer as f32;
-                        views.push(View { pos, radius: d.radius, slot: None, planes: Some(side_planes(vp)), faces: vec![(layer, vp)] });
+                        views.push(View { pos, radius: d.radius, slot: None, planes: Some(side_planes(vp)), faces: vec![(layer, vp)], group: s.group });
                     }
                 }
             }
@@ -598,7 +602,7 @@ impl LightPass {
     /// статика и подвижные в её конусе каждый кадр. Сначала проход кэша, потом проход кадра. Трава отбрасывает тень
     /// вместе со статикой — вырезом по альфе своей текстуры (`shadow.wgsl`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], views: &[View], eye: Vec3) {
+    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], groups: &HashMap<usize, u32>, views: &[View], eye: Vec3) {
         let moved = std::mem::take(&mut self.moved);
         let mut matrices: Vec<[f32; 16]> = Vec::new();
         let mut ops = Vec::new();
@@ -609,6 +613,7 @@ impl LightPass {
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| m.casts_shadow && m.instance_count == 1)
+                .filter(|(i, _)| v.group.is_none() || groups.get(i) != v.group.as_ref())
                 .filter(|(_, m)| m.chunks.first().is_some_and(|c| c.center.distance(v.pos) <= c.radius + v.radius && v.planes.is_none_or(|ps| touches(c, &ps))))
                 .map(|(i, _)| i)
                 .collect();
