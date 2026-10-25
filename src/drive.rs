@@ -2970,7 +2970,29 @@ impl Drive {
         let rot = (dir.length() > 0.1).then(|| glam::Quat::from_rotation_y(dir.x.atan2(dir.y)));
         let body = self.player.car.body();
         // `SetGamePositionOnGround(pos, true, false)`: земля для машины — со слоями города (въезд в туннель Минина).
-        self.physics.place_car(body, Vec3::new(first.x, self.vehicle_ground(level, first.x, first.y) + 1.2, first.y), rot);
+        let at = Vec3::new(first.x, self.vehicle_ground(level, first.x, first.y) + 1.2, first.y);
+        self.clear_spot_for_player(at, level);
+        self.physics.place_car(body, at, rot);
+    }
+
+    /// Машины, стоящие там, куда встаёт машина игрока (начало пути выезда, конец пути при пропуске катсцены), отходят
+    /// на ближайшее свободное место (`GetValidPosition`). У оригинала луч опоры идёт мимо подвижных тел
+    /// (`dontCollideWithDynamic`), и машина игрока встаёт внутрь бота, а ODE их мягко расталкивает; rapier так не умеет —
+    /// игрок застревал в машине, перегородившей выезд. Явное правило вместо расталкивания.
+    fn clear_spot_for_player(&mut self, at: Vec3, level: &Level) {
+        let player_r = self.player.radius;
+        let blocking: Vec<usize> = (0..self.others.len())
+            .filter(|&i| !self.others[i].gone && self.physics.car_transform(&self.others[i].car).w_axis.truncate().distance(at) < player_r + self.others[i].radius)
+            .collect();
+        for i in blocking {
+            let place = self.physics.car_transform(&self.others[i].car);
+            let (_, rot, pos) = place.to_scale_rotation_translation();
+            let mut taken: Vec<(Vec3, f32)> = vec![(at, player_r)];
+            taken.extend((0..self.others.len()).filter(|&j| j != i && !self.others[j].gone).map(|j| (self.physics.car_transform(&self.others[j].car).w_axis.truncate(), self.others[j].radius)));
+            let Some(free) = self.valid_position(pos, self.others[i].radius, &taken) else { continue };
+            let ground = self.vehicle_ground(level, free.x, free.z);
+            self.physics.place_car(self.others[i].car.body(), Vec3::new(free.x, ground + 1.2, free.z), Some(rot));
+        }
     }
 
     /// Земля под машиной (`GetGroundPos(pos, true, forVehicle = true)`): рельеф, дороги, постройки, город — по слоям.
@@ -2999,7 +3021,11 @@ impl Drive {
         };
         let rot = path.points.len().checked_sub(2).map(|i| path.points[i]).map(|prev| end - prev).filter(|d| d.length() > 0.01).map(|d| glam::Quat::from_rotation_y(d.x.atan2(d.z)));
         if let Some(body) = self.unit(who).map(|u| u.car.body()) {
-            self.physics.place_car(body, Vec3::new(end.x, self.vehicle_ground(level, end.x, end.z) + 1.2, end.z), rot);
+            let at = Vec3::new(end.x, self.vehicle_ground(level, end.x, end.z) + 1.2, end.z);
+            if who == Who::Player {
+                self.clear_spot_for_player(at, level);
+            }
+            self.physics.place_car(body, at, rot);
         }
         self.path_done(id, seq);
     }

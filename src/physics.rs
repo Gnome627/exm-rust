@@ -1356,7 +1356,10 @@ impl Physics {
     /// Рельеф ODE оригинала — объём: всё, что ниже высоты в точке, касается его на глубину `h − y` и выталкивается
     /// вверх. Heightfield rapier — только поверхность: форма, целиком ушедшая под неё, его не касается, а ушедшая
     /// серединой — толкается вниз. Если середина любой формы машины (корпус, колёса) ниже рельефа, машина целиком
-    /// поднимается на глубину самой низкой своей точки, движение вниз гасится.
+    /// поднимается на глубину самой низкой своей точки, движение вниз гасится. Высота — той же поверхности, что у
+    /// heightfield rapier (`Terrain::surface`: треугольники с той же диагональю), а не билинейная: на скрученной ячейке
+    /// крутого склона билинейная выше поверхности на полметра, колесо, стоящее на земле, считалось закопанным, и машину
+    /// подбрасывало толчками.
     fn unbury(&mut self, chassis: RigidBodyHandle) {
         let bodies: Vec<RigidBodyHandle> = std::iter::once(chassis).chain(self.wheel_bodies(chassis)).collect();
         let mut buried = false;
@@ -1370,7 +1373,7 @@ impl Physics {
                 let Some(co) = self.colliders.get(c) else { continue };
                 let pos = co.position();
                 let center = pos.translation.vector;
-                buried |= center.y < self.ground.height(center.x, center.z);
+                buried |= center.y < self.ground.surface(center.x, center.z);
                 let points: Vec<Point3<f32>> = match co.shape().as_cuboid() {
                     Some(cube) => {
                         let h = cube.half_extents;
@@ -1382,7 +1385,7 @@ impl Physics {
                     }
                 };
                 for p in points {
-                    depth = depth.max(self.ground.height(p.x, p.z) - p.y);
+                    depth = depth.max(self.ground.surface(p.x, p.z) - p.y);
                 }
             }
         }
