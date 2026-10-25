@@ -513,6 +513,8 @@ pub struct Renderer {
     placement_last: HashMap<usize, Mat4>,
     /// Источники света (`lights.rs`): фонари, фары, их карты теней.
     pub lights: lights::LightPass,
+    /// Машина каждой подвижной (`set_dynamic_group`): части своей машины в тень её фар не идут.
+    dynamic_group: HashMap<usize, u32>,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -1497,6 +1499,7 @@ impl Renderer {
             placement_dynamic: HashMap::new(),
             placement_last: HashMap::new(),
             lights: light_pass,
+            dynamic_group: HashMap::new(),
             device,
             queue,
         };
@@ -2074,7 +2077,7 @@ impl Renderer {
     fn light_sources(&mut self) -> Vec<lights::Source> {
         let mut out: Vec<lights::Source> = Vec::new();
         for (&key, (at, descs)) in &self.lights.world {
-            out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc }));
+            out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc, group: None }));
         }
         let mut found = Vec::new();
         for (h, e) in self.dynamic_effects.iter().enumerate() {
@@ -2090,9 +2093,17 @@ impl Renderer {
         }
         for (h, key, lp, descs) in found {
             let at = self.lp_matrix(h, &lp);
-            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc }));
+            let group = self.dynamic_group.get(&h).copied();
+            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc, group }));
         }
         out
+    }
+
+    /// Подвижная — часть машины `group` (номер её тела): своя машина не закрывает свет своих фар.
+    pub fn set_dynamic_group(&mut self, handle: usize, group: u32) {
+        if self.dynamic_group.get(&handle) != Some(&group) {
+            self.dynamic_group.insert(handle, group);
+        }
     }
 
     /// Узел `start_node` переехал (`SetOriginAbs`).
@@ -2502,6 +2513,7 @@ impl Renderer {
             self.effect_events.clear();
         }
         self.dynamic[handle].instance_count = 0;
+        self.dynamic_group.remove(&handle);
         self.dynamic_free.entry(key.clone()).or_default().push(handle);
     }
 
@@ -2951,7 +2963,7 @@ impl Renderer {
             }
         }
         if !light_views.is_empty() {
-            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &light_views, camera.pos);
+            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
         }
         lap(2, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
