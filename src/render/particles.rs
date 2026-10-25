@@ -3,7 +3,7 @@
 //! цвет на текстуру, туманом к чёрному) и `ps_dust.fx` (ещё и освещение солнцем сверху и окружением); варианты без
 //! тумана — `ps_nofog_*`.
 
-use super::{DEPTH_FORMAT, SAMPLES};
+use super::DEPTH_FORMAT;
 use crate::formats::dds;
 use crate::particles::{Blend, Frame, Vertex};
 use std::collections::HashMap;
@@ -39,7 +39,7 @@ fn blend_state(b: Blend) -> wgpu::BlendState {
 }
 
 impl ParticlePass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout) -> ParticlePass {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> ParticlePass {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("particles"),
             entries: &[
@@ -55,11 +55,23 @@ impl ParticlePass {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let pipelines = Self::pipelines(device, format, globals_layout, &layout, samples);
+        let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
+        let white = Self::bind(device, &layout, &sampler, &white_view);
+        ParticlePass { pipelines, layout, sampler, white, textures: HashMap::new(), buffer: None, draws: Vec::new() }
+    }
+
+    /// Конвейеры под другое число выборок сцены (опция «Сглаживание»); кэш текстур остаётся.
+    pub fn set_samples(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) {
+        self.pipelines = Self::pipelines(device, format, globals_layout, &self.layout, samples);
+    }
+
+    fn pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, samples: u32) -> Vec<[wgpu::RenderPipeline; 2]> {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
             source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("globals.wgsl"), include_str!("particles.wgsl")).into()),
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particles"), bind_group_layouts: &[globals_layout, &layout], push_constant_ranges: &[] });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particles"), bind_group_layouts: &[globals_layout, layout], push_constant_ranges: &[] });
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -84,15 +96,12 @@ impl ParticlePass {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                 multiview: None,
                 cache: None,
             })
         };
-        let pipelines = BLENDS.iter().map(|&b| [make(b, true), make(b, false)]).collect();
-        let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
-        let white = Self::bind(device, &layout, &sampler, &white_view);
-        ParticlePass { pipelines, layout, sampler, white, textures: HashMap::new(), buffer: None, draws: Vec::new() }
+        BLENDS.iter().map(|&b| [make(b, true), make(b, false)]).collect()
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {

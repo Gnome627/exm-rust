@@ -1,5 +1,10 @@
 // Модели .gam в позе покоя, с инстансингом. Тем же шейдером рисуются дороги и трава:
 // их геометрия красится лайтмапом ландшафта, а не солнцем.
+
+// Alpha-to-coverage (опция «Сглаживание» с MSAA): альфа-тест отдаёт не «есть/нет», а долю выборок точки — край
+// листвы и сеток сглаживается, как край треугольника. Ставит конвейер (`PipelineSpec::coverage`).
+override A2C: bool = false;
+
 struct Material {
     diffuse: vec4<f32>,
     // x — альфа-тест, y — без освещения (деревья), z — умножать на цвет вершины,
@@ -154,8 +159,22 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         let d = distance(in.world, g.camera.xyz) / material.extra.x;
         threshold = mix(0.39, 1.01, smoothstep(0.7, 1.0, d));
     }
-    if (material.flags.x > 0.5 && tex.a < threshold) {
-        discard;
+    // Покрытие: альфа за порогом, растянутая на ширину своего перепада в одну точку экрана, — половина на пороге, так
+    // что без MSAA (отсечение по половине) силуэт тот же, что у теста оригинала. С MSAA доля идёт в маску выборок.
+    let cover = clamp((tex.a - threshold) / max(fwidth(tex.a), 1e-4) + 0.5, 0.0, 1.0);
+    if (material.flags.x > 0.5) {
+        if (A2C && g.weather.w < 0.5) {
+            if (cover <= 0.0) {
+                discard;
+            }
+        } else if (tex.a < threshold) {
+            discard;
+        }
+    }
+    // Альфа выхода у непрозрачного конвейера — только покрытие: у материала без альфа-теста точка закрыта целиком.
+    var out_a = tex.a;
+    if (A2C) {
+        out_a = select(1.0, cover, material.flags.x > 0.5 && g.weather.w < 0.5);
     }
     // Точка выборки тени отодвинута по нормали, чтобы поверхность не затеняла саму себя. У полотна дороги и травы тень
     // лежит на самой поверхности — и считается один раз (раньше — дважды, 18 выборок карты теней на пиксель).
@@ -245,5 +264,5 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (g.lights.x > 0.5) {
         ls = light_sum(in.world, n);
     }
-    return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), tex.a);
+    return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
 }
