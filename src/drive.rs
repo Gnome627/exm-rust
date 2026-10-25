@@ -2912,7 +2912,15 @@ impl Drive {
         let town = self.towns[t].clone();
         if let Some(script) = self.script.as_ref() {
             let mut sh = script.shared.borrow_mut();
-            sh.weather.push(None);
+            // `OnLeaveTown`: время суток пересчитывается, и если за время в городе оно сменилось — сообщение
+            // `66563` с номером 10 + время суток (`fm_sunrise`, `fm_day`, `fm_sunset`, `fm_night`).
+            if let Some(w) = self.weather.as_mut() {
+                if w.update_day_time(sh.world.time.list()) {
+                    let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
+                    println!("сообщение: {text}");
+                    sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
+                }
+            }
             // `TruxxUiManager::OnLeaveTown`: цены города, какими игрок их оставил (`ObjectInfo::SavePrices`).
             let prices = town.shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default();
             let map = sh.world.level_name.clone();
