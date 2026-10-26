@@ -150,25 +150,54 @@ pub struct Outfit {
     pub key: u32,
     pub proto: String,
     pub parts: Vec<(String, String)>,
+    /// Изменённые свойства частей по гнёздам (аффиксы: урон, темп, дальность орудий, мощность кабины…) — номер
+    /// свойства и значение (`affix::Props`).
+    pub props: Vec<(String, Vec<(u8, f32)>)>,
 }
 
 impl Outfit {
-    /// Свёртка FNV-1a прототипа и частей (части — по порядку гнёзд).
-    pub fn hash(proto: &str, parts: &[(String, String)]) -> u32 {
+    /// Свёртка FNV-1a прототипа, частей (по порядку гнёзд) и их изменённых свойств.
+    pub fn hash(proto: &str, parts: &[(String, String)], props: &[(String, Vec<(u8, f32)>)]) -> u32 {
         let mut h: u32 = 0x811C_9DC5;
-        let mut eat = |s: &str| {
-            for b in s.bytes().chain(std::iter::once(0)) {
+        let mut eat = |b: &[u8]| {
+            for &b in b.iter().chain(std::iter::once(&0)) {
                 h ^= b as u32;
                 h = h.wrapping_mul(0x0100_0193);
             }
         };
-        eat(proto);
+        eat(proto.as_bytes());
         for (slot, part) in parts {
-            eat(slot);
-            eat(part);
+            eat(slot.as_bytes());
+            eat(part.as_bytes());
+        }
+        for (slot, values) in props {
+            eat(slot.as_bytes());
+            for (id, v) in values {
+                eat(&[*id]);
+                eat(&v.to_le_bytes());
+            }
         }
         h
     }
+}
+
+/// Износ машины игрока (`MULTYPLAYER-TODO.md`): у призрака — те же разбитые меши, дым разрушенных групп и прочность
+/// частей, что у владельца. Идёт при перемене (не чаще `WEAR_EVERY` шагов) и повтором.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Wear {
+    pub id: NetId,
+    pub key: u32,
+    pub parts: Vec<WearPart>,
+}
+
+/// Износ одной части: гнездо, прочность, вариант каждой группы мешей (`breakage::Groups::variants`), дым разрушенных
+/// групп (группа, эффект, место в осях части).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct WearPart {
+    pub slot: String,
+    pub durability: f32,
+    pub variants: Vec<u8>,
+    pub jaded: Vec<(u8, String, [f32; 3])>,
 }
 
 /// Урон по чужой машине: считает тот, кто стрелял, а применяет владелец машины (`Drive::hurt_unit`). Идёт с повторами,
@@ -188,6 +217,9 @@ pub struct Damage {
     /// Вид урона (`PIERCING`…) и чем (снаряд, волна).
     pub kind: u8,
     pub agent: u8,
+    /// Куда попало — в осях машины-жертвы (точка, направление, нормаль): у владельца разбивается тот же меш
+    /// (`VehiclePart::BreakModel`). Таран и вода — без точки.
+    pub hit: Option<[f32; 9]>,
 }
 
 /// Катсцена хоста: камера и что на панели. Пока она идёт, у гостей та же камера и та же панель, а машина стоит.
@@ -289,6 +321,7 @@ pub enum Message {
     Outfit(Outfit),
     Damage(Damage),
     Cine(Cine),
+    Wear(Wear),
     /// Гость: пришлите снимок мира (повторяется, пока нет `SnapInfo`). Номер просьбы: новый — собрать мир заново
     /// (возрождение), тот же — `SnapInfo` потерялся.
     SnapReq { nonce: u32 },
@@ -350,6 +383,11 @@ const T_PLACE: u8 = 23;
 const T_OPS: u8 = 24;
 const T_OPS_ACK: u8 = 25;
 const T_BROKE: u8 = 26;
+const T_WEAR: u8 = 27;
+
+/// Свойств одной части в `Outfit`, групп мешей и дымов в `Wear` — не больше стольких.
+const MAX_PROPS: usize = 40;
+const MAX_GROUPS: usize = 64;
 
 const OP_SPAWN: u8 = 1;
 const OP_MOVE: u8 = 2;
@@ -675,6 +713,36 @@ impl Message {
                     o.str(slot);
                     o.str(part);
                 }
+                o.u8(f.props.len().min(MAX_PARTS) as u8);
+                for (slot, values) in f.props.iter().take(MAX_PARTS) {
+                    o.str(slot);
+                    o.u8(values.len().min(MAX_PROPS) as u8);
+                    for (id, v) in values.iter().take(MAX_PROPS) {
+                        o.u8(*id);
+                        o.f32(*v);
+                    }
+                }
+                o.0
+            }
+            Message::Wear(w) => {
+                let mut o = Out::new(T_WEAR);
+                o.id(w.id);
+                o.u32(w.key);
+                o.u8(w.parts.len().min(MAX_PARTS) as u8);
+                for p in w.parts.iter().take(MAX_PARTS) {
+                    o.str(&p.slot);
+                    o.f32(p.durability);
+                    o.u8(p.variants.len().min(MAX_GROUPS) as u8);
+                    for &v in p.variants.iter().take(MAX_GROUPS) {
+                        o.u8(v);
+                    }
+                    o.u8(p.jaded.len().min(MAX_GROUPS) as u8);
+                    for (g, name, at) in p.jaded.iter().take(MAX_GROUPS) {
+                        o.u8(*g);
+                        o.str(name);
+                        o.f32s(at);
+                    }
+                }
                 o.0
             }
             Message::Damage(d) => {
@@ -688,6 +756,10 @@ impl Message {
                 o.f32(d.raw);
                 o.u8(d.kind);
                 o.u8(d.agent);
+                o.u8(d.hit.is_some() as u8);
+                if let Some(h) = &d.hit {
+                    o.f32s(h);
+                }
                 o.0
             }
             Message::Cine(c) => {
@@ -902,7 +974,55 @@ impl Message {
                     let slot = i.str()?;
                     parts.push((slot, i.str()?));
                 }
-                Message::Outfit(Outfit { id, key, proto, parts })
+                let n = i.u8()? as usize;
+                if n > MAX_PARTS {
+                    return None;
+                }
+                let mut props = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let slot = i.str()?;
+                    let m = i.u8()? as usize;
+                    if m > MAX_PROPS {
+                        return None;
+                    }
+                    let mut values = Vec::with_capacity(m);
+                    for _ in 0..m {
+                        let id = i.u8()?;
+                        values.push((id, i.f32()?));
+                    }
+                    props.push((slot, values));
+                }
+                Message::Outfit(Outfit { id, key, proto, parts, props })
+            }
+            T_WEAR => {
+                let id = i.id()?;
+                let key = i.u32()?;
+                let n = i.u8()? as usize;
+                if n > MAX_PARTS {
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let slot = i.str()?;
+                    let durability = i.f32()?;
+                    let m = i.u8()? as usize;
+                    if m > MAX_GROUPS {
+                        return None;
+                    }
+                    let variants = i.take(m)?.to_vec();
+                    let m = i.u8()? as usize;
+                    if m > MAX_GROUPS {
+                        return None;
+                    }
+                    let mut jaded = Vec::with_capacity(m);
+                    for _ in 0..m {
+                        let g = i.u8()?;
+                        let name = i.str()?;
+                        jaded.push((g, name, i.f32s()?));
+                    }
+                    parts.push(WearPart { slot, durability, variants, jaded });
+                }
+                Message::Wear(Wear { id, key, parts })
             }
             T_DAMAGE => {
                 let from = i.id()?;
@@ -913,7 +1033,9 @@ impl Message {
                 let part = i.u16()?;
                 let raw = i.f32()?;
                 let kind = i.u8()?;
-                Message::Damage(Damage { from, to, key, by, seq, part, raw, kind, agent: i.u8()? })
+                let agent = i.u8()?;
+                let hit = if i.flag()? { Some(i.f32s()?) } else { None };
+                Message::Damage(Damage { from, to, key, by, seq, part, raw, kind, agent, hit })
             }
             T_CINE => {
                 let active = i.flag()?;
@@ -1047,6 +1169,8 @@ pub enum Event {
     Pose(Pose),
     /// Снаряжение чужой машины.
     Outfit(Outfit),
+    /// Износ чужой машины.
+    Wear(Wear),
     /// Урон по своей машине (`key`) от чужого выстрела — применить.
     Damage(Damage),
     /// Клиент: катсцена хоста.
@@ -1352,6 +1476,13 @@ impl Session {
         let mut f = outfit.clone();
         f.id = self.id;
         self.broadcast(&Message::Outfit(f));
+    }
+
+    /// Послать износ своей машины (так же, как снаряжение).
+    pub fn send_wear(&mut self, wear: &Wear) {
+        let mut w = wear.clone();
+        w.id = self.id;
+        self.broadcast(&Message::Wear(w));
     }
 
     /// Катсцена хоста — всем клиентам (клиент не шлёт).
@@ -1800,6 +1931,21 @@ impl Session {
                 }
                 events.push(Event::Outfit(f));
             }
+            Message::Wear(mut w) => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                w.id = self.peers[i].info.id;
+                if w.key != 0 {
+                    return;
+                }
+                let data = Message::Wear(w.clone()).encode();
+                for peer in &self.peers {
+                    if let Some(a) = peer.addr.filter(|&a| a != from) {
+                        self.send_raw(a, &data);
+                    }
+                }
+                events.push(Event::Wear(w));
+            }
             Message::Damage(mut d) => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
@@ -1985,6 +2131,11 @@ impl Session {
             Message::Outfit(f) => {
                 if self.state == State::Connected && f.id != self.id && self.peers.iter().any(|p| p.info.id == f.id) {
                     events.push(Event::Outfit(f));
+                }
+            }
+            Message::Wear(w) => {
+                if self.state == State::Connected && w.id != self.id && self.peers.iter().any(|p| p.info.id == w.id) {
+                    events.push(Event::Wear(w));
                 }
             }
             Message::Damage(d) => {
@@ -2181,9 +2332,10 @@ mod tests {
             Message::Left(info(3, "Новый", "NEW3")),
             Message::Ping,
             Message::Bye,
-            Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())] }),
-            Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![] }),
-            Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0 }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])] }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![], props: vec![] }),
+            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])] }] }),
+            Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]) }),
             Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
@@ -2479,7 +2631,7 @@ mod tests {
         pump(&mut [&mut host, &mut a, &mut b], 100);
 
         // Снаряжение Анны видят хост и Борис; машины ИИ (ключ не 0) от клиента хост не пересылает.
-        let f = Outfit { id: id("XXXX"), key: 0, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())] };
+        let f = Outfit { id: id("XXXX"), key: 0, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 50.0)])] };
         a.send_outfit(&f);
         a.send_outfit(&Outfit { key: 5, ..f.clone() });
         a.send_pose(&Pose { key: 5, ..pose("ANNA", 3) });
@@ -2491,8 +2643,8 @@ mod tests {
         }
 
         // Урон Анны по Борису — через хоста, один раз, хотя уходит с повторами; от кого — подставлено хостом.
-        a.send_damage(&Damage { from: id("BORS"), to: id("BORS"), key: 0, by: 0, seq: 0, part: 2, raw: 30.0, kind: 1, agent: 0 });
-        a.send_damage(&Damage { from: id("XXXX"), to: id("HOST"), key: 7, by: 0, seq: 0, part: 0, raw: 5.0, kind: 0, agent: 1 });
+        a.send_damage(&Damage { from: id("BORS"), to: id("BORS"), key: 0, by: 0, seq: 0, part: 2, raw: 30.0, kind: 1, agent: 0, hit: None });
+        a.send_damage(&Damage { from: id("XXXX"), to: id("HOST"), key: 7, by: 0, seq: 0, part: 0, raw: 5.0, kind: 0, agent: 1, hit: None });
         let ev = pump(&mut [&mut host, &mut a, &mut b], 400);
         let got = |e: &[Event]| e.iter().filter_map(|e| if let Event::Damage(d) = e { Some(d.clone()) } else { None }).collect::<Vec<_>>();
         let to_b = got(&ev[2]);

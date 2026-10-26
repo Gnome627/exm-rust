@@ -462,6 +462,8 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         // `EXM_DEBUG_NET=1`: каждая принятая поза.
         net::Event::Pose(p) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: поза {} шаг {} {} ({:.1} {:.1} {:.1})", p.id, p.step, p.proto, p.pos[0], p.pos[1], p.pos[2]),
         net::Event::Pose(_) => {}
+        net::Event::Wear(w) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.1} с: износ {}:{} — {:?}", w.id, w.key, w.parts.iter().map(|p| (p.slot.as_str(), p.durability, p.variants.iter().filter(|&&v| v > 0).count(), p.jaded.len())).collect::<Vec<_>>()),
+        net::Event::Wear(_) => {}
         net::Event::Outfit(o) => println!("сеть {now:.1} с: снаряжение {}:{} — {}, частей {}", o.id, o.key, o.proto, o.parts.len()),
         net::Event::Damage(d) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: урон от {}:{} по {} часть {} — {:.1}", d.from, d.by, d.key, d.part, d.raw),
         net::Event::Damage(_) => {}
@@ -500,6 +502,9 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
     let debug = std::env::var("EXM_DEBUG_NET").is_ok();
     for o in &out.outfits {
         net.session.send_outfit(o);
+    }
+    for w in &out.wears {
+        net.session.send_wear(w);
     }
     for pose in &out.poses {
         if debug && pose.key == 0 && net.steps % 60 == 0 {

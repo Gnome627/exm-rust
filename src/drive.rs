@@ -2532,7 +2532,7 @@ impl Drive {
                 return 0.0;
             }
         }
-        if !self.net_hurt(victim, part, raw, kind, attacker, agent) {
+        if !self.net_hurt(victim, part, raw, kind, attacker, agent, hit) {
             return 0.0;
         }
         // Машина скриптов без урона (`Vehicle::InflictDamage`: при `m_bGodMode` — сразу выход) и бессмертная
@@ -10655,43 +10655,50 @@ fn refit_basket(world: &mut world::World, id: i32, refit: &[(String, String)]) {
 /// управление, расход. Меняются только изменённые свойства (аффиксы): прочие уже посчитаны по
 /// прототипу при сборке.
 fn apply_part_props(game: &Game, spec: &mut vehicle::VehicleSpec, w: &world::World, parts: &std::collections::BTreeMap<String, i32>) {
+    apply_part_values(game, spec, |slot, id| parts.get(slot).and_then(|obj| w.props.get(obj)).and_then(|p| p.values.get(&id)).copied());
+}
+
+/// Свойства частей, которые меняют числа машины (`apply_part_values`): их шлёт сеть призраку (`net::Outfit::props`).
+pub(crate) const PART_PROPS: [u8; 10] = [crate::affix::DAMAGE, crate::affix::FIRING_RATE, crate::affix::FIRING_RANGE, crate::affix::ACCURACY, crate::affix::CHARGE_SIZE, crate::affix::RECHARGING_TIME, crate::affix::MAX_TORQUE, crate::affix::CONTROL, crate::affix::FUEL_CONSUMPTION, crate::affix::MAX_SPEED];
+
+/// `apply_part_props` по значениям: `changed(гнездо, свойство)` — изменённое свойство части в этом гнезде.
+fn apply_part_values(game: &Game, spec: &mut vehicle::VehicleSpec, changed: impl Fn(&str, u8) -> Option<f32>) {
     use crate::affix::{ACCURACY, CHARGE_SIZE, CONTROL, DAMAGE, FIRING_RANGE, FIRING_RATE, FUEL_CONSUMPTION, MAX_SPEED, MAX_TORQUE, RECHARGING_TIME};
-    let changed = |obj: i32, id: u8| w.props.get(&obj).and_then(|p| p.values.get(&id)).copied();
     for g in &mut spec.guns {
-        let Some(&obj) = parts.get(&g.slot) else { continue };
-        if let Some(v) = changed(obj, DAMAGE) {
+        let slot = g.slot.clone();
+        if let Some(v) = changed(&slot, DAMAGE) {
             g.damage = v / if g.kind == GunKind::Bullet { g.pellets.max(1) as f32 } else { 1.0 };
         }
-        if let Some(v) = changed(obj, FIRING_RATE) {
+        if let Some(v) = changed(&slot, FIRING_RATE) {
             g.firing_rate = v.max(0.01);
         }
-        if let Some(v) = changed(obj, FIRING_RANGE) {
+        if let Some(v) = changed(&slot, FIRING_RANGE) {
             g.firing_range = v;
         }
-        if let (Some(v), GunKind::Bullet) = (changed(obj, ACCURACY), g.kind) {
+        if let (Some(v), GunKind::Bullet) = (changed(&slot, ACCURACY), g.kind) {
             let max = game.death.max_grouping_angle;
             g.grouping_angle = (max - max * v * 0.009_999_999_8).clamp(0.0, max);
         }
-        if let Some(v) = changed(obj, CHARGE_SIZE) {
+        if let Some(v) = changed(&slot, CHARGE_SIZE) {
             g.charge_size = (v as u32).max(1);
         }
-        if let Some(v) = changed(obj, RECHARGING_TIME) {
+        if let Some(v) = changed(&slot, RECHARGING_TIME) {
             g.recharging_time = v;
         }
     }
-    let cabin = spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| parts.get(&p.slot)).copied();
-    if let Some(obj) = cabin {
-        if let Some(v) = changed(obj, MAX_TORQUE) {
+    let cabin = spec.parts.iter().find(|p| p.role == Role::Cabin).map(|p| p.slot.clone());
+    if let Some(slot) = cabin {
+        if let Some(v) = changed(&slot, MAX_TORQUE) {
             spec.engine.max_torque = v;
         }
-        if let Some(v) = changed(obj, CONTROL) {
+        if let Some(v) = changed(&slot, CONTROL) {
             spec.engine.control = v.clamp(0.0, 100.0);
         }
-        if let Some(v) = changed(obj, FUEL_CONSUMPTION) {
+        if let Some(v) = changed(&slot, FUEL_CONSUMPTION) {
             spec.engine.fuel_consumption = v;
         }
         // Свойство — в м/с, как `GetMaxSpeed`; у машины предел — в км/ч.
-        if let Some(v) = changed(obj, MAX_SPEED) {
+        if let Some(v) = changed(&slot, MAX_SPEED) {
             spec.max_speed = v / 0.277_777_8;
         }
     }
