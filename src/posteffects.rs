@@ -204,10 +204,25 @@ pub struct PostEffects {
     models: Vec<Model>,
     sequences: HashMap<String, Sequence>,
     effects: Vec<Effect>,
+    /// Удары, которые держат переменную (по номеру), и её значение до первого из них (`base`). №33 (пользователь
+    /// 26.10.2026): у оригинала удары делят с меню и катсценами один флаг сохранения на переменную, а данные ударов
+    /// кривые — `DamageBlast` сохраняет блум и не возвращает, `DamagePiercing` возвращает блум, которого не сохранял.
+    /// Удар без обидчика поверх пробития оставлял двоение (`MotionBlurAlpha`) навсегда. Явное правило: удар — область;
+    /// первая его модель, тронувшая переменную, запоминает базу (если её не держит другой удар), а кончился, погашен или
+    /// перезапущен — всё, что он трогал и больше никто не держит, возвращается к базе. `Save`/`Restore` внутри удара флаг
+    /// оригинала не трогают; постоянный эффект (меню, катсцена) на переменной удара сперва гасит удар.
+    scopes: Vec<Vec<String>>,
+    base: Vec<f32>,
     unreg: Vec<u64>,
     next_id: u64,
     /// Часы кадра, мс.
     now: u32,
+}
+
+/// Последовательность удара (`DamageWatch`: `DamageStatic`, `DamageBlast`, `DamagePiercing`…) — временная: всё, что она
+/// трогает, после неё возвращается (`PostEffects::scopes`).
+fn transient(name: &str) -> bool {
+    name.starts_with("Damage")
 }
 
 fn var_index(name: &str) -> Option<usize> {
@@ -324,7 +339,8 @@ impl PostEffects {
 
     fn from_parts(pristine: (Vec<Model>, HashMap<String, Sequence>)) -> PostEffects {
         let (models, sequences) = pristine.clone();
-        PostEffects { pristine, vars: initial_vars(), models, sequences, effects: Vec::new(), unreg: Vec::new(), next_id: 0, now: 0 }
+        let n = VARS.len() + 1;
+        PostEffects { pristine, vars: initial_vars(), models, sequences, effects: Vec::new(), scopes: vec![Vec::new(); n], base: vec![0.0; n], unreg: Vec::new(), next_id: 0, now: 0 }
     }
 
     #[cfg(test)]
@@ -338,6 +354,7 @@ impl PostEffects {
         (self.models, self.sequences) = self.pristine.clone();
         self.vars = initial_vars();
         self.effects.clear();
+        self.scopes.iter_mut().for_each(Vec::clear);
         self.unreg.clear();
     }
 
@@ -388,6 +405,7 @@ impl PostEffects {
         if number >= seq.list.len() {
             if !seq.looped {
                 seq.in_use = false;
+                self.release(name);
                 return false;
             }
             number = 0;
@@ -410,9 +428,47 @@ impl PostEffects {
                 unit.params[slot - 1] = param;
             }
         }
+        let touched: Vec<usize> = self.models[mi].units.iter().filter_map(|u| u.var).collect();
+        let scoped = transient(name);
+        if scoped {
+            for &vi in &touched {
+                if !self.scopes[vi].iter().any(|n| n == name) {
+                    if self.scopes[vi].is_empty() {
+                        self.base[vi] = self.vars[vi][VALUE];
+                    }
+                    self.scopes[vi].push(name.to_string());
+                }
+            }
+        } else {
+            // Постоянный эффект на переменной удара: удар гаснет и возвращает её, иначе `Save` взял бы ударное значение.
+            let mut hits: Vec<String> = touched.iter().flat_map(|&vi| self.scopes[vi].clone()).collect();
+            hits.dedup();
+            for h in hits {
+                if !self.kill(&h) {
+                    self.release(&h);
+                }
+            }
+        }
         for ui in 0..self.models[mi].units.len() {
             let unit = self.models[mi].units[ui].clone();
             let Some(vi) = unit.var else { continue };
+            if scoped {
+                // Удар: `Restore` — к базе, если переменную не держит другой удар (тогда юнит не трогает её вовсе).
+                let mine = self.scopes[vi].len() == 1;
+                let var = &mut self.vars[vi];
+                if unit.action == Action::Restore {
+                    if mine {
+                        var[VALUE] = self.base[vi];
+                    }
+                } else if unit.init != -1.0 {
+                    var[VALUE] = unit.init;
+                }
+                if let Some(ci) = unit.cond {
+                    let limit = limit_of(var, self.models[mi].conds[ci].limit);
+                    self.models[mi].conds[ci].increase = var[VALUE] < limit;
+                }
+                continue;
+            }
             let var = &mut self.vars[vi];
             // Решение пользователя 26.10.2026: вернуть нечего — переменная не трогается. У оригинала юнит `Restore` без
             // сохранённого ставил `InitVal`, а потом «сохранённое» — ноль после `Reload`: выезд из города (`UpdateDayTime`
@@ -445,13 +501,26 @@ impl PostEffects {
 
     /// `PostEffectManager::KillEffect`: первая запущенная модель последовательности уходит (в конце кадра).
     fn kill(&mut self, name: &str) -> bool {
-        let Some(e) = self.effects.iter().find(|e| e.name == name) else { return false };
+        // Отработавшая в этом кадре модель ещё в списке (уйдёт в конце кадра) — гасится живая, следующая за ней.
+        let Some(e) = self.effects.iter().find(|e| e.name == name && !self.unreg.contains(&e.id)) else { return false };
         let id = e.id;
         if let Some(s) = self.sequences.get_mut(name) {
             s.in_use = false;
         }
         self.unreg.push(id);
+        self.release(name);
         true
+    }
+
+    /// Удар кончился (погашен, перезапущен, отработал): кого он держал один — к базе (`scopes`).
+    fn release(&mut self, name: &str) {
+        for vi in 0..self.scopes.len() {
+            let had = self.scopes[vi].len();
+            self.scopes[vi].retain(|n| n != name);
+            if self.scopes[vi].len() < had && self.scopes[vi].is_empty() {
+                self.vars[vi][VALUE] = self.base[vi];
+            }
+        }
     }
 
     /// `PostEffect::DoFrame`: ход (`ApplyDynamic`), условия выхода (`CheckExit`), конец — следующая модель.
@@ -506,7 +575,11 @@ impl PostEffects {
         self.now = now;
         let mut i = 0;
         while i < self.effects.len() {
-            self.do_frame(i);
+            // Погашенная (`KillEffect`, перезапуск) хода не делает: у оригинала она шла до конца кадра и, дойдя до выхода,
+            // запускала следующую модель — гашение «прорастало» дальше, а удар после перезапуска снимал область нового.
+            if !self.unreg.contains(&self.effects[i].id) {
+                self.do_frame(i);
+            }
             i += 1;
         }
         for id in std::mem::take(&mut self.unreg) {
@@ -770,6 +843,63 @@ mod tests {
             w.frame(std::iter::empty(), &mut asks);
         }
         assert_eq!(asks, vec![Ask::Add("DamageIntegrated".into(), 53.0)]);
+    }
+
+    /// №33: удары всех видов вперемешку — с перекрытием, перезапуском с середины, разной силой, поверх затемнения меню —
+    /// после затишья все переменные возвращаются к началу, ничего не идёт и никто ничего не держит. Раньше один флаг
+    /// сохранения на переменную: удар без обидчика поверх пробития оставлял двоение навсегда.
+    #[test]
+    fn overlapping_damage_always_settles() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        if !root.join("data/PostEffects.xml").exists() {
+            return;
+        }
+        const SEQS: [&str; 6] = ["DamageStatic", "DamageWater", "DamageIntegrated", "DamagePiercing", "DamageBlast", "DamageEnergy"];
+        let mut p = PostEffects::load(&root);
+        let mut clean = PostEffects::load(&root);
+        let mut seed = 12345u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut t = 0u32;
+        for round in 0..400 {
+            let menu = rnd(5) == 0;
+            for _ in 0..1 + rnd(6) {
+                if menu && rnd(3) == 0 {
+                    for a in fade_in() {
+                        p.ask(&a);
+                    }
+                }
+                let name = SEQS[rnd(SEQS.len() as u64) as usize];
+                p.ask(&Ask::Add(name.into(), 1.0 + rnd(400) as f32));
+                for _ in 0..rnd(90) {
+                    t += 16;
+                    p.frame(t, true);
+                }
+            }
+            if menu {
+                for a in fade_out() {
+                    p.ask(&a);
+                }
+            }
+            for _ in 0..1500 {
+                t += 16;
+                p.frame(t, true);
+            }
+            assert!(p.running().is_empty(), "круг {round}: идут {:?}", p.running());
+            // Видно то же, что без всяких эффектов. Переменные — исходные, кроме хвостов меню оригинала, которых не
+            // видно: `OldFilmOff` гасит плёнку (`Film` 0), а её силу и сдвиг не трогает.
+            t += 16;
+            assert_eq!(p.frame(t, true), clean.frame(t, true), "круг {round}: кадр не вернулся");
+            for (i, v) in p.vars.iter().enumerate() {
+                let want = VARS.get(i).map_or(1.0, |x| x.1);
+                if ![FILM_INTENSITY, FILM_SPEED, FILM_SHIFT, FILM_FRAME_VIS].contains(&i) {
+                    assert!((v[VALUE] - want).abs() < 1e-4, "круг {round}: {} = {}, а не {want}", VARS.get(i).map_or("FilmFrameVis", |x| x.0), v[VALUE]);
+                }
+            }
+            assert!(p.scopes.iter().all(Vec::is_empty), "круг {round}: удары держат {:?}", p.scopes);
+        }
     }
 
     /// Файл игры читается целиком: все последовательности находят свои модели.
