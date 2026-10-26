@@ -772,7 +772,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                             for ev in imp.take_events() {
                                 let menu_open = menu.open() || !menu.in_game;
+                                let guest = net.as_ref().is_some_and(|n| !n.session.is_host());
                                 match handle_impulse(ev, &mut imp, game, &level, &mut drive, &mut hud, menu_open) {
+                                    ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad if guest => println!("t={now:.1} с: сохраняет только хост"),
                                     ImpulseAsk::QuickSave => {
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
                                         slot_save(game, &root, profile.as_deref(), &drive, &mut renderer, &camera, None);
@@ -904,6 +906,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     if let Some(n) = net.as_mut() {
                         menu.set_net_players(game, n.roster());
                     }
+                    menu.net_guest = net.as_ref().is_some_and(|n| !n.session.is_host());
                     // Просьбы меню: новая игра, выход, настройки.
                     menu.frame(game, physics::STEP);
                     for act in menu.take_acts() {
@@ -974,7 +977,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
                     let auto = drive.script.as_ref().and_then(|sc| sc.shared.borrow_mut().autosave.take());
-                    if let Some(name) = auto {
+                    // У гостя сетевой игры автосохранения скриптов нет: сохраняет только хост.
+                    if let Some(name) = auto.filter(|_| net.as_ref().is_none_or(|n| n.session.is_host())) {
                         let root = game.root.clone();
                         slot_save(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, Some(&name));
                     }
@@ -1601,6 +1605,8 @@ impl App {
             // сбрасывается, мышь — окну (`GUI_BeginModalDlg`).
             let opened = !was_open && (hud.inventory_open() || hud.help_open());
             match ask {
+                // Сохраняет и загружает в сетевой игре только хост.
+                ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad if self.net.as_ref().is_some_and(|n| !n.session.is_host()) => {}
                 ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
                     if matches!(ask, ImpulseAsk::QuickSave) {
@@ -1782,11 +1788,14 @@ impl App {
         let Some(menu) = self.menu.as_mut() else { return };
         let roster = self.net.as_mut().map(|n| n.roster()).unwrap_or_default();
         menu.set_net_players(&self.game, roster);
+        menu.net_guest = self.net.as_ref().is_some_and(|n| !n.session.is_host());
         let acts = menu.take_acts();
         // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
         let profile = menu.profile.clone();
         if let Some(st) = self.state.as_mut() {
             let auto = st.drive.as_ref().and_then(|d| d.script.as_ref()).and_then(|sc| sc.shared.borrow_mut().autosave.take());
+            // У гостя сетевой игры автосохранения скриптов нет: сохраняет только хост.
+            let auto = auto.filter(|_| self.net.as_ref().is_none_or(|n| n.session.is_host()));
             if let (Some(name), Some(d)) = (auto, st.drive.as_ref()) {
                 slot_save(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, Some(&name));
             }

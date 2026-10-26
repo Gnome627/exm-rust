@@ -519,6 +519,9 @@ pub struct Menu {
     pub has_screenshot: bool,
     /// Скрипты разрешают сохраняться (`IsSaveAllowed`): иначе «Сохранить» выключено.
     pub save_allowed: bool,
+    /// Сетевая игра, и мы не хост: сохранять и загружать может только хост (`MULTYPLAYER-TODO.md`, «Сохранения»,
+    /// решение пользователя 26.10.2026) — «Сохранить» и «Загрузить» выключены.
+    pub net_guest: bool,
     /// Окна снимка окон сохранения и загрузки.
     shots: [Option<usize>; 2],
     /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
@@ -663,6 +666,7 @@ impl Menu {
             place: (String::new(), 0),
             has_screenshot: false,
             save_allowed: true,
+            net_guest: false,
             shots: [None; 2],
             profiles_wnd: None,
             new_profile_wnd: None,
@@ -920,9 +924,13 @@ impl Menu {
             return;
         }
         // «Сохранить» выключено, пока скрипты не разрешают (`IsSaveAllowed`, `SetMenuLevel`).
-        let allowed = self.save_allowed;
-        if let Some(save) = self.tree.at_mut(&path).children.iter_mut().find(|c| c.name == "SaveGame") {
-            save.disabled = !allowed;
+        let (allowed, guest) = (self.save_allowed, self.net_guest);
+        for c in self.tree.at_mut(&path).children.iter_mut() {
+            match c.name {
+                "SaveGame" => c.disabled = !allowed || guest,
+                "Load Game" | "Load Last Game" => c.disabled = guest,
+                _ => {}
+            }
         }
         // У гибели «Загрузить» видны, только если есть сохранения; «Начать сначала» — всегда.
         if level == "DeathMenu" {
