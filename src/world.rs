@@ -973,7 +973,7 @@ impl World {
 
     /// Свойства объекта из его узла (имена свойств класса, `Durability` — прочность) и аффиксы
     /// (`AffixesWasApplied`, `Prefix`, `Suffix`) — как записаны, без случайностей.
-    fn load_props(&mut self, obj: &xml::Element, id: i32) {
+    pub(crate) fn load_props(&mut self, obj: &xml::Element, id: i32) {
         let class = self.entities[id as usize].class.clone();
         let proto = self.entities[id as usize].prototype.clone();
         let (mut cur, mut max) = (None, None);
@@ -1905,7 +1905,7 @@ impl World {
     }
 
     /// Предмет теперь лежит на складе `owner` (уже положен туда).
-    fn claim(&mut self, owner: i32, obj: i32) {
+    pub(crate) fn claim(&mut self, owner: i32, obj: i32) {
         if let Some(e) = self.get_mut(obj) {
             e.holder = Some(owner);
         }

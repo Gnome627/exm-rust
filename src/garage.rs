@@ -122,7 +122,7 @@ fn clear_slot(world: &mut World, vehicle: i32, slot: &str) -> Option<i32> {
 }
 
 /// Снять предмет с гнезда, если он там стоит (`GiveUpItem` гнезда при переносе).
-fn take_from_slot(world: &mut World, obj: i32) {
+pub(crate) fn take_from_slot(world: &mut World, obj: i32) {
     // Гаджет — из своего гнезда кабины.
     if let Some((v, g)) = world.gadgets.iter().find_map(|(&v, m)| m.iter().find(|(_, &o)| o == obj).map(|(&s, _)| (v, s))) {
         crate::gadgets::remove(world, v, g);

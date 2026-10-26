@@ -13,7 +13,7 @@
 //! Ломаемые объекты расстановки (заборы, столбы, деревья) ломают все: сломавший гость шлёт хосту `Broke`, хост ломает у
 //! себя и, как любое своё, рассылает всем действием `Placement`. Повтор того, что уже сломано, ничего не делает.
 //!
-//! Машины сюда не идут — они призраки (`ghosts.rs`); ящики пока у каждого свои.
+//! Машины сюда не идут — они призраки (`ghosts.rs`); ящики — итогом сюжета (`netchest`), здесь только их места.
 
 use super::{BreakEvent, Drive};
 use crate::net;
@@ -21,6 +21,21 @@ use crate::world::{Command, Entity, Kind};
 use glam::{Quat, Vec3};
 
 impl Drive {
+    /// Гость: ящики хоста, разошедшиеся со своими, — на место хоста (`netchest::State::moves`). Срок жизни ящиков
+    /// у гостя не идёт: ящик убирает хост. `true` — мы гость.
+    pub(super) fn net_chest_moves(&mut self) -> bool {
+        if !self.net.as_ref().is_some_and(|n| !n.host) {
+            return false;
+        }
+        let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return true };
+        for (id, pos) in std::mem::take(&mut shared.borrow_mut().net_chest.moves) {
+            if let Some(c) = self.chests.iter().find(|c| c.entity == id && !c.gone) {
+                self.physics.set_body_state(c.body, pos, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO);
+            }
+        }
+        true
+    }
+
     /// Хост сетевой игры (действия собираются только у него).
     fn ops_host(&self) -> bool {
         self.net.as_ref().is_some_and(|n| n.host)

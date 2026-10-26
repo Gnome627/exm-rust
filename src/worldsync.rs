@@ -13,7 +13,8 @@
 //! - игровое время (сутки и сроки квестов у всех одни) — оно идёт само, поэтому в свёртку перемен не входит и
 //!   поправляется заодно с другими переменами или раз в `RESYNC`.
 //!
-//! - прилавки и товары зданий карты (`Counters`, `netshop`): торговля общая.
+//! - прилавки и товары зданий карты (`Counters`, `netshop`): торговля общая;
+//! - ящики карты с содержимым (`Chests`, `netchest`): ящик на всех один.
 //!
 //! Личное не идёт: деньги, машина, груз, поручения барменов (`dynquests`), свои метки, энциклопедия. Туман карты общий
 //! по-другому — его открывают позы машин всех игроков у каждого (`Drive::net_fog`).
@@ -66,6 +67,7 @@ pub fn collect(game: &crate::game::Game, script: &Script) -> Element {
     ruined.sort_unstable();
     doc.add(Element::new("Ruined")).set("Names", ruined.join(" "));
     doc.children.push(crate::netshop::counters_node(game, &sh.world, sh.net_shop.trade_obj.as_ref()));
+    doc.children.push(crate::netchest::chests_node(&sh.world, &sh.net_chest));
     doc
 }
 
@@ -152,6 +154,13 @@ pub fn apply(game: &crate::game::Game, script: &Script, doc: &Element, now: f64)
             let n = crate::netshop::apply(game, &mut sh.world, &mut sh.net_shop, c, now);
             if n > 0 {
                 out.push(format!("прилавков {n}"));
+            }
+        }
+        if let Some(c) = doc.child("Chests") {
+            let me = sh.net_shop.me.clone();
+            let n = crate::netchest::apply(&mut sh.world, &mut sh.net_chest, c, &me, now);
+            if n > 0 {
+                out.push(format!("ящиков и предметов в них {n}"));
             }
         }
         let num = |a: &str| doc.attr(a).and_then(|v| v.trim().parse::<i64>().ok());

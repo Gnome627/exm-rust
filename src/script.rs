@@ -183,6 +183,8 @@ pub struct Shared {
     pub help: HelpState,
     /// Сеть в торговле (`netshop`): замки кабин, кузовов и машин мастерской и вид прилавков хоста.
     pub net_shop: crate::netshop::State,
+    /// Сеть в ящиках (`netchest`): ящики хоста у гостя и вклады гостей у хоста.
+    pub net_chest: crate::netchest::State,
 }
 
 /// Справка профиля (`PP_AUTOHELP_ENABLED`, `PP_HELP_ID_*`) и просьбы `HelpManager:ShowHelp` (строка справки, можно ли
@@ -2576,6 +2578,7 @@ impl Script {
             autosave: None,
             help: HelpState::default(),
             net_shop: Default::default(),
+            net_chest: Default::default(),
             save_allowed: true,
             messages: Vec::new(),
             talk: Talk::default(),

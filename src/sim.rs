@@ -203,6 +203,15 @@ impl Net {
         if host {
             for (id, data) in std::mem::take(&mut self.trades) {
                 match miniz_oxide::inflate::decompress_to_vec_with_limit(&data, 1 << 20).ok().and_then(|raw| String::from_utf8(raw).ok()).and_then(|t| crate::formats::xml::parse(&t).ok()) {
+                    // Ящики (`netchest`): взятого уже нет — отказ в таблице замков.
+                    Some(doc) if doc.name == "ChestTrade" => {
+                        let (log, refused) = crate::netchest::apply_trade(&mut sh.world, &mut sh.net_chest, id.as_str(), &doc);
+                        println!("сеть {now:.1} с: ящики {id}: {log}");
+                        for k in refused {
+                            sh.net_shop.refuse(id.as_str(), k, now);
+                        }
+                        continue;
+                    }
                     Some(doc) => println!("сеть {now:.1} с: сделка {id}: {}", crate::netshop::apply_trade(game, &mut sh.world, &doc)),
                     None => println!("сеть {now:.1} с: сделка {id} не разобрана"),
                 }
@@ -244,9 +253,18 @@ impl Net {
             if std::env::var("EXM_DEBUG_NET").is_ok() || locks.len() != st.locks.len() {
                 println!("сеть {now:.1} с: замки хоста {:?}", locks.iter().map(|(id, k)| format!("{id} {}:{}:{},{} {}", k.building, k.counter, k.x, k.y, k.proto)).collect::<Vec<_>>());
             }
-            let refused = refused.into_iter().map(|(id, k)| (id.as_str().to_string(), k)).collect();
+            let refused: Vec<(String, crate::netshop::Key)> = refused.into_iter().map(|(id, k)| (id.as_str().to_string(), k)).collect();
+            // Ящики: взятое нами хост уже отдал другому — предмет пропадает.
+            for (_, k) in refused.iter().filter(|(id, k)| *id == st.me && k.counter == crate::netchest::CHESTS) {
+                if crate::netchest::refused(&mut sh.world, &mut sh.net_chest, k.x) {
+                    println!("сеть {now:.1} с: ящик {}: {} уже забрал другой игрок", k.building, k.proto);
+                    sh.messages.push(crate::script::Message { important: false, by_id: false, text: "Этот предмет уже забрал другой игрок.".into(), params: Vec::new() });
+                }
+            }
+            let st = &mut sh.net_shop;
             st.set_locks(locks.into_iter().map(|(id, key)| crate::netshop::Lock { id: id.as_str().to_string(), nick: nick_of(id), key }).collect(), refused);
         }
+        let st = &mut sh.net_shop;
         if st.dirty {
             st.dirty = false;
             self.session.send_busy(st.asked.clone());
@@ -255,6 +273,11 @@ impl Net {
             let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
             let sent = self.session.send_trade(&data);
             println!("сеть {now:.1} с: своя сделка ({} байт){}", data.len(), if sent { "" } else { " — не послана" });
+        }
+        if let Some(doc) = crate::netchest::diff(&sh.world, &mut sh.net_chest, now) {
+            let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
+            let sent = self.session.send_trade(&data);
+            println!("сеть {now:.1} с: свои ящики ({} байт){}", data.len(), if sent { "" } else { " — не послано" });
         }
     }
 

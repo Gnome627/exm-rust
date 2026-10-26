@@ -142,7 +142,7 @@ impl State {
 
     /// Хост: отказ игроку `id` — предмета уже нет; повторяется в таблице `REFUSED` секунд.
     pub fn refuse(&mut self, id: &str, key: Key, now: f64) {
-        self.refused.retain(|(i, _, until)| i != id && *until > now);
+        self.refused.retain(|(i, k, until)| !(i == id && *k == key) && *until > now);
         self.refused.push((id.to_string(), key, now + REFUSED));
         self.dirty = true;
     }
@@ -228,7 +228,7 @@ pub fn obj_of(world: &World, key: &Key) -> Option<i32> {
 
 /// Узел предмета прилавка — как его читает `World::load_counter_item`: клетка, прототип, свойства (аффиксы,
 /// прочность), у машины — части по гнёздам. Без номера объекта: у каждого мира свои.
-fn item_node(world: &World, obj: i32, counter: Counter, origin: (i32, i32)) -> Option<Element> {
+pub(crate) fn item_node(world: &World, obj: i32, counter: Counter, origin: (i32, i32)) -> Option<Element> {
     let e = world.get(obj)?;
     let mut props = Element::new("Item");
     crate::save::write_props(world, obj, &mut props);

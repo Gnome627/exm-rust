@@ -6515,12 +6515,13 @@ impl Drive {
     /// исчезает, когда его не видно (клетка вне кадра), — как в оригинале, где ящик в кадре не
     /// пропадает. Ящик, убранный из реестра (скриптом или опустевший), уходит из мира.
     fn update_chests(&mut self, level: &Level) {
+        let guest = self.net_chest_moves();
         let shared = self.script.as_ref().map(|s| s.shared.clone());
         for i in 0..self.chests.len() {
             if self.chests[i].gone {
                 continue;
             }
-            if let Some(life) = self.chests[i].life.as_mut() {
+            if let Some(life) = self.chests[i].life.as_mut().filter(|_| !guest) {
                 *life -= physics::STEP;
             }
             let at = self.physics.body_transform(self.chests[i].body).w_axis.truncate();

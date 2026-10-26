@@ -14,6 +14,7 @@ mod sim;
 mod net;
 mod netsave;
 mod worldsync;
+mod netchest;
 mod netshop;
 mod formats;
 mod game;
