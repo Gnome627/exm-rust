@@ -150,8 +150,6 @@ pub struct Shared {
     pub conditional_closing: Vec<(String, String)>,
     /// `Location::m_timeOut`: сколько ещё до следующего `GE_OBJECT_IN_LOCATION` локации (по номеру объекта), с.
     pub location_timeouts: HashMap<i32, f32>,
-    /// Постэффект, заданный консолью (`g_postEffect`).
-    pub post_effect: Option<String>,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
     /// `PlayVideo(файл)`: ролик окну.
@@ -1848,8 +1846,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             sh.world.commands.push(Command::LeaveTown(truthy(&quick)));
             Ok(())
         }),
-        // `g_Console:executeCommand("\\имя значение")`: переменные консоли, которые трогают скрипты, — пружина
-        // камеры катсцены (`cinematic_spring_coeff`) и постэффект (`g_postEffect`).
+        // `g_Console:executeCommand("\\имя значение")`: переменная консоли, которую трогают скрипты, — пружина камеры
+        // катсцены (`cinematic_spring_coeff`); прочее, и постэффекты катсцен r2m1 (`g_postEffect cinematic01`), — консоли.
         (Handle::Global(g), "executeCommand") if g == "console" => f!(move |lua, (_, cmd): (Value, mlua::String)| {
             let cmd = text(&cmd.as_bytes());
             let line = cmd.trim_start_matches(['\\', '/']);
@@ -1862,7 +1860,6 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         sh.cine.spring = v;
                     }
                 }
-                "g_posteffect" => sh.post_effect = Some(value.to_string()),
                 // Прочее — консоли игры (её команды и переменные `config.cfg`).
                 _ => sh.console.commands.push(cmd.clone()),
             }
@@ -2560,7 +2557,6 @@ impl Script {
             terrain: None,
             conditional_closing: Default::default(),
             location_timeouts: Default::default(),
-            post_effect: None,
             time_scale: 1.0,
             video: None,
             effects: Vec::new(),

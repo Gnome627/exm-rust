@@ -1,21 +1,21 @@
-//! Постэффект «старая плёнка» (`PostEffectManager`, модель `OldFilm` из `posteffects.xml`): им оригинал
-//! покрывает картинку под меню игры (`OnChangeGameMenuMode`: `BWFadeIn` + `Shift`) и катсцены CR. Кадр
-//! сцены сводится не в цель, а в свою текстуру, и полноэкранный проход рисует её в цель, как
-//! `post_film_ps11`: сепия (`dp3` яркости с 0,3/0,59/0,11 × цвет сепии, `lrp` с долей сепии) × рамка
-//! (`Fr169.dds` — её грузит exe Community Remaster; `Frame.dds` оригинала с чёрными полями по 10% высоты он не берёт)
-//! × царапины (`Scrach_dsdt.shader`: кадры `scrach%%.dds` по 15 в секунду) × мерцание
-//! (треугольная волна 0,875…1 от `FilmIntensity`), а сверху и снизу — чёрные полосы кадра высотой
-//! `letterboxH` (25 из 768 высоты интерфейса). Смещение кадра по `Shift.bmp` (`texbem`) не повторено:
-//! в меню игры смещение ноль (последовательность `Shift` пустая).
+//! Постэффект «старая плёнка» (`PostEffectManager::Render`, переменная `Film`; числа — из `posteffects::Frame`): им
+//! оригинал покрывает картинку под меню игры и в городе (`BWFadeIn`) и в конце гибели (`Dead`). Кадр после прохода
+//! `post.rs` ложится в свою текстуру, и полноэкранный проход рисует её в цель, как `post_film_vs11`/`post_film_ps11`:
+//! сепия (`dp3` яркости с 0,3/0,59/0,11 × цвет сепии, `lrp` с долей сепии) × рамка (`Fr169.dds` — её грузит exe
+//! Community Remaster; `Frame.dds` оригинала с чёрными полями по 10% высоты он не берёт; доля рамки `FilmFrameVis`
+//! увеличивает её середину) × царапины (`Scrach_dsdt.shader`: кадры `scrach%%.dds` по 15 в секунду) × мерцание
+//! (треугольная волна 0,875…1 от `FilmIntensity`), а сверху и снизу — чёрные полосы кадра высотой `letterboxH`
+//! (25 из 768 высоты интерфейса), нарисованные в кадр до плёнки.
+//!
+//! Прокат кадра (`texbem` по `Shift.bmp` 4×4: верхняя половина 0, нижняя — зелёный 255, матрица (1, 0, 0, −1)):
+//! кадр берётся на `v + frac(FilmShift)`, а где эта сумма за 1, `texbem` отнимает 1 — кадр уезжает вверх, и снизу
+//! выходит его же верх (`Dead`: «соскок» плёнки). Полосы кадра едут вместе с ним.
 
 use crate::formats::dds;
+use crate::posteffects::Film;
 use std::path::Path;
 use std::time::Instant;
 
-/// Числа модели `OldFilm`: цвет и доля сепии, сила мерцания.
-const SEPIA_COLOR: [f32; 3] = [0.8, 0.87, 0.78];
-const SEPIA_INTENSITY: f32 = 0.8;
-const FILM_INTENSITY: f32 = 3.0;
 /// Высота полосы кадра в долях высоты (`letterboxH` 25 из 768).
 const LETTERBOX: f32 = 25.0 / 768.0;
 /// Кадров царапин в секунду (`FPS` в описании анимированной текстуры).
@@ -24,7 +24,7 @@ const SCRATCH_FPS: f32 = 15.0;
 const SHADER: &str = r#"
 struct Params {
     sepia: vec4<f32>,
-    // x — мерцание, y — полоса кадра (доля высоты).
+    // x — мерцание, y — полоса кадра (доля высоты), z — `frac(FilmShift)`, w — доля рамки.
     misc: vec4<f32>,
 };
 
@@ -51,14 +51,16 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    var c = textureSample(scene, clamp_sampler, in.uv).rgb;
+    // Прокат: `texbem` отнимает 1 там, где `v + frac(сдвига)` за 1.
+    let v = fract(in.uv.y + params.misc.z);
+    var c = textureSample(scene, clamp_sampler, vec2<f32>(in.uv.x, v)).rgb;
     // Полосы кадра рисуются в сцену до плёнки.
-    if (in.uv.y < params.misc.y || in.uv.y > 1.0 - params.misc.y) {
+    if (v < params.misc.y || v > 1.0 - params.misc.y) {
         c = vec3<f32>(0.0);
     }
     let lum = dot(c, vec3<f32>(0.3, 0.59, 0.11));
     var r = mix(c, lum * params.sepia.rgb, params.sepia.a);
-    r = r * textureSample(frame, clamp_sampler, in.uv).rgb;
+    r = r * textureSample(frame, clamp_sampler, in.uv * params.misc.w + (1.0 - params.misc.w) * 0.5).rgb;
     r = r * textureSample(scratch, wrap_sampler, in.uv).rgb;
     return vec4<f32>(r * params.misc.x, 1.0);
 }
@@ -73,7 +75,7 @@ pub struct FilmPass {
     scratches: Vec<wgpu::TextureView>,
     params: wgpu::Buffer,
     format: wgpu::TextureFormat,
-    /// Кадр сцены, сведённый из многовыборочного буфера.
+    /// Кадр после прохода постэффектов (`post.rs`).
     pub scene: wgpu::TextureView,
     started: Instant,
 }
@@ -155,11 +157,11 @@ impl FilmPass {
         self.scene = scene_texture(device, self.format, width, height);
     }
 
-    /// Нарисовать плёнку из кадра сцены в `target`.
-    pub fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    /// Нарисовать плёнку из кадра `scene` в `target`: плёнка `film`, цвет и доля сепии `sepia`.
+    pub fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, film: &Film, sepia: ([f32; 3], f32)) {
         let t = self.started.elapsed().as_secs_f32();
-        let flicker = ((t * FILM_INTENSITY).rem_euclid(1.0) * 0.25 - 0.125).abs() + 0.875;
-        let p = [SEPIA_COLOR[0], SEPIA_COLOR[1], SEPIA_COLOR[2], SEPIA_INTENSITY, flicker, LETTERBOX, 0.0, 0.0];
+        let (c, a) = sepia;
+        let p = [c[0], c[1], c[2], a, film.flicker, LETTERBOX, film.shift.rem_euclid(1.0), film.frame];
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&p));
         let scratch = &self.scratches[(t * SCRATCH_FPS) as usize % self.scratches.len()];
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {

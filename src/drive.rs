@@ -1911,6 +1911,8 @@ pub struct Drive {
     /// Удары по игроку с прошлого кадра интерфейса; их забирает интерфейс.
     pub player_hits: Vec<PlayerHit>,
     player_hits_total: u64,
+    /// Просьбы боя к постэффектам (`posteffects.rs`) по порядку вызовов оригинала: погода, город, гибель; их забирает кадр.
+    pub post_asks: Vec<crate::posteffects::Ask>,
     /// Скрипты игры и триггеры карты; объект реестра у игрока (0) и у чужих машин (`i + 1`).
     pub script: Option<Script>,
     entities: Vec<Option<i32>>,
@@ -2325,6 +2327,7 @@ impl Drive {
             dead_call: None,
             player_hits: Vec::new(),
             player_hits_total: 0,
+            post_asks: Vec::new(),
             script: None,
             entities: Vec::new(),
             deaths: Vec::new(),
@@ -2670,6 +2673,8 @@ impl Drive {
             Who::Player => {
                 self.game_over = true;
                 self.dead_call = Some(chassis.w_axis.truncate());
+                // `Vehicle::_SetDeadStatus` машины игрока: постэффекты урона гаснут, идёт `Dead`.
+                self.post_asks.extend(crate::posteffects::dead());
                 println!("машина игрока уничтожена");
             }
             _ => self.destroyed[1] += 1,
@@ -2915,6 +2920,8 @@ impl Drive {
         self.town_ride = None;
         self.in_town = Some(t);
         self.town_entered = true;
+        // `TruxxUiManager::OnEnterTown`: плёнка на всё время в городе.
+        self.post_asks.extend(crate::posteffects::fade_in());
         // Машина остаётся в локации въезда (`Location` не видит её выхода, пока она в городе): после выезда подсказка
         // «Нажмите гудок…» не повторяется — она только на новый вход в локацию (`Town::_OnObjectEntersLocation`).
         self.near_town = Some(t);
@@ -2935,7 +2942,9 @@ impl Drive {
             // `OnLeaveTown`: время суток пересчитывается, и если за время в городе оно сменилось — сообщение
             // `66563` с номером 10 + время суток (`fm_sunrise`, `fm_day`, `fm_sunset`, `fm_night`).
             if let Some(w) = self.weather.as_mut() {
-                if w.update_day_time(sh.world.time.list()) {
+                let changed = w.update_day_time(sh.world.time.list());
+                self.post_asks.extend(w.post_asks());
+                if changed {
                     let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
                     println!("сообщение: {text}");
                     sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
@@ -2946,6 +2955,10 @@ impl Drive {
             let map = sh.world.level_name.clone();
             sh.levels.save_prices(&map, &town.name, prices);
         }
+        // Конец `OnLeaveTown`: плёнка гаснет — уже после перезагрузки постэффектов погодой выше. Странность оригинала:
+        // `Reload` обнулил сохранённую `BWFadeIn` сепию погоды, и `BWFadeOut` возвращает 0 — тонировка погоды пропадает
+        // до следующего `UpdateWeather` (блум остаётся).
+        self.post_asks.extend(crate::posteffects::fade_out());
         // `SendVehicleOff`: счётчик въезда — 0, путь выезда — путь игрока (по его концу ворота закроются).
         self.towns[t].entering = 0;
         if town.exit.vehicle.is_empty() {
@@ -4563,6 +4576,7 @@ impl Drive {
                         w.set_calm();
                     }
                     w.update_day_time(sh.world.time.list());
+                    self.post_asks.extend(w.post_asks());
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
                 // Машины сцены (`ComplexPhysicObjPrototypeInfo::CreateObject` → `SetRandomSkin`, потом свойства
@@ -5890,6 +5904,7 @@ impl Drive {
             }
             let before = w.day_time;
             w.update_day_time(sh.world.time.list());
+            self.post_asks.extend(w.post_asks());
             if w.stale || before != w.day_time {
                 println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
             }
