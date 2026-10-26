@@ -41,6 +41,8 @@ pub struct Settings {
     /// пароль, идентификатор) — своё, у оригинала нет (`EXM_COOP_MODE`, `EXM_COOP_0`…`4` в `settings.xml` профиля).
     pub coop_mode: usize,
     pub coop: [String; 5],
+    /// Аватар сетевой игры (`модель:скин:облик`, `EXM_COOP_AVATAR`).
+    pub coop_avatar: String,
 }
 
 /// Папка записи движка.
@@ -145,6 +147,7 @@ impl Settings {
             ware_full: false,
             coop_mode: 0,
             coop: Default::default(),
+            coop_avatar: String::new(),
         };
         if let Some(doc) = load_own(&dir(&game.root).join("config.xml")) {
             for (k, v) in &doc.attrs {
@@ -164,7 +167,7 @@ impl Settings {
         (self.difficulty, self.mouse_sensitivity, self.flip_x, self.flip_y, self.replies, self.autohelp) = (1, 0.5, false, false, 1.0, false);
         self.help_shown.clear();
         self.ware_full = false;
-        (self.coop_mode, self.coop) = (0, Default::default());
+        (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(game, profile)) {
             self.apply_param(&id, &v);
         }
@@ -196,6 +199,7 @@ impl Settings {
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
+            "EXM_COOP_AVATAR" => self.coop_avatar = v.to_string(),
             _ if id.starts_with("EXM_COOP_") => {
                 if let Some(slot) = id["EXM_COOP_".len()..].parse::<usize>().ok().and_then(|i| self.coop.get_mut(i)) {
                     *slot = v.to_string();
@@ -259,7 +263,7 @@ impl Settings {
         let d = own_dir(root, profile);
         std::fs::create_dir_all(&d)?;
         let mut shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
-        shown += &format!("\n\tEXM_COOP_MODE=\"{}\"", self.coop_mode);
+        shown += &format!("\n\tEXM_COOP_MODE=\"{}\"\n\tEXM_COOP_AVATAR=\"{}\"", self.coop_mode, self.coop_avatar.replace('"', ""));
         for (i, v) in self.coop.iter().enumerate() {
             // Ник и пароль набирает игрок — экранировать.
             let v = v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");

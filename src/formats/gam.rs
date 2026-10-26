@@ -377,6 +377,11 @@ impl Model {
         (min.x <= max.x).then_some((min.into(), max.into()))
     }
 
+    /// Сколько у модели конфигураций мешей (обликов): произведение вариантов групп, без групп — одна.
+    pub fn cfg_count(&self) -> usize {
+        self.groups.iter().map(|g| g.variants.len().max(1)).product::<usize>().max(1)
+    }
+
     pub fn default_visible(&self) -> Vec<bool> {
         self.visible_cfg(0)
     }

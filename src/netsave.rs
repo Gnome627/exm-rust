@@ -15,8 +15,10 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"EXNS";
-/// Машина гостя при первом входе (`MULTYPLAYER-TODO.md`, «Появление игроков»).
+/// Машина и деньги гостя при первом входе (`MULTYPLAYER-TODO.md`, «Появление игроков»; 100 монет — решение пользователя
+/// 26.10.2026).
 pub const GUEST_CAR: &str = "Bug01";
+pub const GUEST_MONEY: i64 = 100;
 
 pub fn dir(root: &Path) -> PathBuf {
     root.join("exm_net")
@@ -118,7 +120,7 @@ fn player_of(doc: &Element) -> Option<&Element> {
 }
 
 /// Личное — в снимок хоста: машина хоста в нём заменяется машиной гостя. `own` — свой прошлый сейв в мире этого хоста
-/// (машина с частями, грузом и состоянием, деньги); нет — `GUEST_CAR` с частями по умолчанию, деньги — как в снимке.
+/// (машина с частями, грузом и состоянием, деньги); нет — `GUEST_CAR` с частями по умолчанию и `GUEST_MONEY`.
 /// Номер, имя, группировка и место машины остаются хоста: на них ссылаются скрипты мира, а место гость сменит сам
 /// (`join_near_host`).
 pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
@@ -148,6 +150,8 @@ pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
             car.attrs.retain(|(k, _)| k != "Prototype" && k != "SkinNumber");
             car.set("Prototype", GUEST_CAR);
             car.children.retain(|c| c.name != "Parts" && c.name != "Repository");
+            player.attrs.retain(|(k, _)| k != "Money");
+            player.set("Money", GUEST_MONEY);
         }
     }
     xml::save(&doc, &path)
@@ -160,15 +164,15 @@ pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
 pub struct Session {
     pub password: String,
     pub host_id: String,
-    /// Идентификатор и ник.
-    pub players: Vec<(String, String)>,
+    /// Идентификатор, ник и аватар.
+    pub players: Vec<(String, String, String)>,
 }
 
 impl Session {
     pub fn load(root: &Path) -> Option<Session> {
         let bytes = std::fs::read(host_dir(root).join("session.xml")).ok()?;
         let doc = xml::parse(&String::from_utf8_lossy(&bytes)).ok()?;
-        let players = doc.children_named("Player").filter_map(|p| Some((p.attr("Id")?.to_string(), p.attr("Nick").unwrap_or("").to_string()))).collect();
+        let players = doc.children_named("Player").filter_map(|p| Some((p.attr("Id")?.to_string(), p.attr("Nick").unwrap_or("").to_string(), p.attr("Avatar").unwrap_or("").to_string()))).collect();
         Some(Session { password: doc.attr("Password").unwrap_or("").to_string(), host_id: doc.attr("HostId").unwrap_or("").to_string(), players })
     }
 
@@ -176,8 +180,8 @@ impl Session {
     pub fn save(&self, root: &Path) -> Result<()> {
         let esc = |v: &str| v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
         let mut text = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Session Password=\"{}\" HostId=\"{}\">\n", esc(&self.password), esc(&self.host_id));
-        for (id, nick) in &self.players {
-            text += &format!("\t<Player Id=\"{}\" Nick=\"{}\" />\n", esc(id), esc(nick));
+        for (id, nick, avatar) in &self.players {
+            text += &format!("\t<Player Id=\"{}\" Nick=\"{}\" Avatar=\"{}\" />\n", esc(id), esc(nick), esc(avatar));
         }
         text += "</Session>\n";
         let d = host_dir(root);
@@ -186,11 +190,11 @@ impl Session {
         Ok(())
     }
 
-    /// Запомнить игрока (новый — в конец, известный — с новым ником).
-    pub fn remember(&mut self, id: &str, nick: &str) {
+    /// Запомнить игрока (новый — в конец, известный — с новым ником и аватаром).
+    pub fn remember(&mut self, id: &str, nick: &str, avatar: &str) {
         match self.players.iter_mut().find(|p| p.0 == id) {
-            Some(p) => p.1 = nick.to_string(),
-            None => self.players.push((id.to_string(), nick.to_string())),
+            Some(p) => (p.1, p.2) = (nick.to_string(), avatar.to_string()),
+            None => self.players.push((id.to_string(), nick.to_string(), avatar.to_string())),
         }
     }
 }
@@ -253,6 +257,7 @@ mod tests {
         let car = player_of(&doc).unwrap().child("Object").unwrap();
         assert_eq!((car.attr("Prototype"), car.attr("ObjectId"), car.attr("Name"), car.attr("SkinNumber")), (Some(GUEST_CAR), Some("4377"), Some("MyCar"), None));
         assert!(car.child("Parts").is_none() && car.child("Repository").is_none() && car.child("Runtime").is_some());
+        assert_eq!(player_of(&doc).unwrap().attr("Money"), Some("100"));
         // Повторный: своя машина и деньги из своего сейва.
         let mine = SCENE.replace("Money=\"439\"", "Money=\"5000\"").replace("ObjectId=\"4377\"", "ObjectId=\"99\"").replace("Kamaz", "Ural").replace("beer", "vodka");
         std::fs::write(own.join("maps/currentmap.xml"), mine).unwrap();
@@ -270,9 +275,9 @@ mod tests {
     fn session_file_roundtrip() {
         let root = tmp("sess");
         let mut s = Session { password: "па\"роль".into(), host_id: "HOST".into(), players: vec![] };
-        s.remember("HOST", "Хост");
-        s.remember("GST1", "Гость");
-        s.remember("GST1", "Гость 2");
+        s.remember("HOST", "Хост", "r1_man:0:3");
+        s.remember("GST1", "Гость", "");
+        s.remember("GST1", "Гость 2", "mask_lisa:1:0");
         s.save(&root).unwrap();
         assert_eq!(Session::load(&root), Some(s));
         let _ = std::fs::remove_dir_all(&root);

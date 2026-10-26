@@ -38,8 +38,8 @@ pub struct Net {
     left: bool,
     /// Гость: принятый снимок мира.
     snapshot: Option<Vec<u8>>,
-    /// Все игроки, которых сессия видела (идентификатор и ник): у хоста, продолжившего игру, — и из `session.xml`.
-    pub known: Vec<(String, String)>,
+    /// Все игроки, которых сессия видела (идентификатор, ник, аватар): у хоста, продолжившего игру, — и из `session.xml`.
+    pub known: Vec<(String, String, String)>,
 }
 
 impl Net {
@@ -101,20 +101,20 @@ impl Net {
         println!("сеть: ожидание {:.1} с, подключено: {}", started.elapsed().as_secs_f32(), if self.session.connected() { "да" } else { "нет" });
     }
 
-    /// Список игроков для меню паузы (`MULTYPLAYER-TODO.md`, «Меню паузы»): ник, идентификатор, на связи ли — все, кого
-    /// сессия видела, сначала хост.
-    pub fn roster(&mut self) -> Vec<(String, String, bool)> {
+    /// Список игроков для меню паузы (`MULTYPLAYER-TODO.md`, «Меню паузы»): ник, идентификатор, на связи ли, аватар — все,
+    /// кого сессия видела, сначала хост.
+    pub fn roster(&mut self) -> Vec<(String, String, bool, String)> {
         let mut now: Vec<&net::PlayerInfo> = self.session.players().collect();
         now.sort_by_key(|p| p.slot);
         for p in &now {
             let id = p.id.as_str().to_string();
             match self.known.iter_mut().find(|k| k.0 == id) {
-                Some(k) => k.1 = p.nick.clone(),
-                None => self.known.push((id, p.nick.clone())),
+                Some(k) => (k.1, k.2) = (p.nick.clone(), p.avatar.clone()),
+                None => self.known.push((id, p.nick.clone(), p.avatar.clone())),
             }
         }
         let host = now.iter().find(|p| p.slot == 0).map(|p| p.id.as_str().to_string());
-        let mut list: Vec<(String, String, bool)> = self.known.iter().map(|(id, nick)| (nick.clone(), id.clone(), now.iter().any(|p| p.id.as_str() == id))).collect();
+        let mut list: Vec<(String, String, bool, String)> = self.known.iter().map(|(id, nick, avatar)| (nick.clone(), id.clone(), now.iter().any(|p| p.id.as_str() == id), avatar.clone())).collect();
         list.sort_by_key(|p| Some(&p.1) != host.as_ref());
         list
     }

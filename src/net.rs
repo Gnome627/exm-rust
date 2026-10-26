@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -97,6 +97,8 @@ pub struct PlayerInfo {
     pub slot: u8,
     pub nick: String,
     pub id: NetId,
+    /// Аватар (`модель:скин:облик`, `ui::menu::avatar::Avatar`); пусто — не выбран.
+    pub avatar: String,
 }
 
 /// Поза машины: владелец считает её сам и шлёт потоком, у остальных она — удалённая машина. Машина игрока — ключ 0,
@@ -196,7 +198,7 @@ pub struct Cine {
 /// Сообщение протокола.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
-    Hello { version: u16, password: String, nick: String, id: NetId },
+    Hello { version: u16, password: String, nick: String, id: NetId, avatar: String },
     Welcome { slot: u8, map: String, players: Vec<PlayerInfo> },
     Reject { text: String },
     Pose(Pose),
@@ -294,6 +296,7 @@ impl Out {
         self.u8(p.slot);
         self.id(p.id);
         self.str(&p.nick);
+        self.str(&p.avatar);
     }
 }
 
@@ -351,19 +354,21 @@ impl<'a> In<'a> {
     fn player(&mut self) -> Option<PlayerInfo> {
         let slot = self.u8()?;
         let id = self.id()?;
-        Some(PlayerInfo { slot, id, nick: self.str()? })
+        let nick = self.str()?;
+        Some(PlayerInfo { slot, id, nick, avatar: self.str()? })
     }
 }
 
 impl Message {
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Message::Hello { version, password, nick, id } => {
+            Message::Hello { version, password, nick, id, avatar } => {
                 let mut o = Out::new(T_HELLO);
                 o.u16(*version);
                 o.id(*id);
                 o.str(password);
                 o.str(nick);
+                o.str(avatar);
                 o.0
             }
             Message::Welcome { slot, map, players } => {
@@ -488,7 +493,8 @@ impl Message {
                 let version = i.u16()?;
                 let id = i.id()?;
                 let password = i.str()?;
-                Message::Hello { version, password, nick: i.str()?, id }
+                let nick = i.str()?;
+                Message::Hello { version, password, nick, id, avatar: i.str()? }
             }
             T_WELCOME => {
                 let slot = i.u8()?;
@@ -650,6 +656,8 @@ pub struct Session {
     password: String,
     nick: String,
     id: NetId,
+    /// Свой аватар (идёт в `Hello` и в списке игроков).
+    avatar: String,
     map: String,
     slot: u8,
     state: State,
@@ -691,6 +699,7 @@ impl Session {
             password: password.to_string(),
             nick,
             id,
+            avatar: String::new(),
             map: String::new(),
             slot: 0,
             state: if host { State::Connected } else { State::Connecting },
@@ -721,13 +730,18 @@ impl Session {
         }
         let socket = UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("порт {port} занят"))?;
         let mut s = Session::new(socket, true, password, nick, id)?;
-        let me = PlayerInfo { slot: 0, nick: s.nick.clone(), id };
+        let me = PlayerInfo { slot: 0, nick: s.nick.clone(), id, avatar: String::new() };
         s.peers.push(Peer { info: me, addr: None, heard: Instant::now() });
         Ok(s)
     }
 
     /// Клиент хоста `адрес:порт`; первый `Hello` уходит сразу, дальше его повторяет `poll`.
     pub fn join(addr: &str, password: &str, nick: &str, id: NetId) -> Result<Session> {
+        Session::join_as(addr, password, nick, id, "")
+    }
+
+    /// `join` со своим аватаром в первом же `Hello`.
+    pub fn join_as(addr: &str, password: &str, nick: &str, id: NetId, avatar: &str) -> Result<Session> {
         let host_addr = addr
             .to_socket_addrs()
             .with_context(|| format!("адрес {addr}: ждётся ip:порт"))?
@@ -735,6 +749,7 @@ impl Session {
             .with_context(|| format!("адрес {addr} не найден"))?;
         let socket = UdpSocket::bind(("0.0.0.0", 0)).context("сокет клиента")?;
         let mut s = Session::new(socket, false, password, nick, id)?;
+        s.avatar = clip(avatar, 64).to_string();
         s.host_addr = Some(host_addr);
         s.send_hello();
         Ok(s)
@@ -749,6 +764,17 @@ impl Session {
     pub fn id(&self) -> NetId {
         self.id
     }
+    /// Свой аватар: у хоста — в его строке списка игроков, у клиента — в следующем `Hello` (ставить до подключения:
+    /// `join_as`).
+    pub fn set_avatar(&mut self, avatar: &str) {
+        self.avatar = clip(avatar, 64).to_string();
+        if self.host {
+            if let Some(me) = self.peers.iter_mut().find(|p| p.addr.is_none()) {
+                me.info.avatar = self.avatar.clone();
+            }
+        }
+    }
+
     /// Пароль сессии (сетевое сохранение хоста хранит его).
     pub fn password(&self) -> &str {
         &self.password
@@ -803,7 +829,7 @@ impl Session {
 
     fn send_hello(&mut self) {
         if let Some(to) = self.host_addr {
-            self.send(to, &Message::Hello { version: VERSION, password: self.password.clone(), nick: self.nick.clone(), id: self.id });
+            self.send(to, &Message::Hello { version: VERSION, password: self.password.clone(), nick: self.nick.clone(), id: self.id, avatar: self.avatar.clone() });
         }
         self.last_hello = Instant::now();
     }
@@ -982,7 +1008,7 @@ impl Session {
 
     fn host_handle(&mut self, msg: Message, from: SocketAddr, now: Instant, events: &mut Vec<Event>) {
         match msg {
-            Message::Hello { version, password, nick, id } => {
+            Message::Hello { version, password, nick, id, avatar } => {
                 if let Some(i) = self.peer_by_addr(from) {
                     // Повтор `Hello` (Welcome потерялся): тот же игрок получает его снова.
                     if self.peers[i].info.id == id {
@@ -1007,7 +1033,7 @@ impl Session {
                     return;
                 }
                 let slot = (1..MAX_PLAYERS as u8).find(|s| self.peers.iter().all(|p| p.info.slot != *s)).unwrap_or(1);
-                let info = PlayerInfo { slot, nick: clean_nick(&nick), id };
+                let info = PlayerInfo { slot, nick: clean_nick(&nick), id, avatar: clip(&avatar, 64).to_string() };
                 self.peers.push(Peer { info: info.clone(), addr: Some(from), heard: now });
                 self.forget_steps(id);
                 self.send_welcome(from, slot);
@@ -1304,7 +1330,7 @@ mod tests {
     }
 
     fn info(slot: u8, nick: &str, i: &str) -> PlayerInfo {
-        PlayerInfo { slot, nick: nick.into(), id: id(i) }
+        PlayerInfo { slot, nick: nick.into(), id: id(i), avatar: String::new() }
     }
 
     /// Гонит опрос всех сессий, пока не пройдёт `rounds` кругов; события — по сессиям.
@@ -1329,7 +1355,7 @@ mod tests {
     #[test]
     fn every_message_roundtrips() {
         let messages = vec![
-            Message::Hello { version: VERSION, password: "пароль".into(), nick: "Ник Нейм".into(), id: id("AB12") },
+            Message::Hello { version: VERSION, password: "пароль".into(), nick: "Ник Нейм".into(), id: id("AB12"), avatar: "r1_man:2:17".into() },
             Message::Welcome { slot: 2, map: "r1m2".into(), players: vec![info(0, "Хост", "HOST"), info(2, "Гость", "GST1")] },
             Message::Welcome { slot: 1, map: String::new(), players: vec![] },
             Message::Reject { text: "неверный пароль".into() },
@@ -1337,6 +1363,7 @@ mod tests {
             Message::Pose(Pose { alive: false, proto: String::new(), ..pose("0000", u32::MAX) }),
             Message::Pose(Pose { key: 17, belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), ..pose("AI01", 9) }),
             Message::Joined(info(3, "Новый", "NEW3")),
+            Message::Joined(PlayerInfo { avatar: "mask_lisa:0:0".into(), ..info(4, "С аватаром", "AV04") }),
             Message::Left(info(3, "Новый", "NEW3")),
             Message::Ping,
             Message::Bye,
@@ -1370,7 +1397,7 @@ mod tests {
         assert_eq!(Message::decode(b"HTTP/1.1 200"), None);
         assert_eq!(Message::decode(&[b'E', b'X', 99]), None);
         // Строчный идентификатор и NaN в позе.
-        let mut hello = Message::Hello { version: 1, password: "p".into(), nick: "n".into(), id: id("AB12") }.encode();
+        let mut hello = Message::Hello { version: 1, password: "p".into(), nick: "n".into(), id: id("AB12"), avatar: String::new() }.encode();
         hello[5] = b'a';
         assert_eq!(Message::decode(&hello), None);
         let mut bad = Message::Pose(pose("AB12", 1)).encode();
@@ -1481,9 +1508,9 @@ mod tests {
             let (n, _) = raw.recv_from(&mut b).unwrap();
             Message::decode(&b[..n]).unwrap()
         };
-        let old = ask(Message::Hello { version: 99, password: "secret".into(), nick: "Старый".into(), id: id("OLD1") }, &mut host);
+        let old = ask(Message::Hello { version: 99, password: "secret".into(), nick: "Старый".into(), id: id("OLD1"), avatar: String::new() }, &mut host);
         assert_eq!(old, Message::Reject { text: format!("версия протокола 99 не подходит, нужна {VERSION}") });
-        let twin = ask(Message::Hello { version: VERSION, password: "secret".into(), nick: "Двойник".into(), id: id("HOST") }, &mut host);
+        let twin = ask(Message::Hello { version: VERSION, password: "secret".into(), nick: "Двойник".into(), id: id("HOST"), avatar: String::new() }, &mut host);
         assert_eq!(twin, Message::Reject { text: "идентификатор HOST уже занят".into() });
         assert_eq!(host.players().count(), 1);
     }

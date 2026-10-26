@@ -130,6 +130,7 @@ exm [карта] [параметры]
   --nick <имя>          ник в сети (по умолчанию «Игрок»)
   --net-id <XXXX>       свой сетевой идентификатор, 4 символа A-Z0-9 (иначе случайный)
   --net-wait <сек>      в --shot: до начала прогона ждать подключения (хост — первого игрока, клиент — ответа хоста)
+  --avatar <м:с:о>      аватар в сетевой игре: модель, скин, облик (r1_man:0:12)
   --skip-intro          катсцены первой секунды карты (вступление r1m1) кончаются сразу; с --car машина
                         через секунду встаёт в точку снова (конец вступления ставит её на старт)
 
@@ -199,10 +200,11 @@ struct Args {
     nick: Option<String>,
     net_id: Option<String>,
     net_wait: f32,
+    avatar: String,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None, host: None, join: None, password: None, nick: None, net_id: None, net_wait: 0.0 };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None, host: None, join: None, password: None, nick: None, net_id: None, net_wait: 0.0, avatar: String::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -284,6 +286,7 @@ fn parse_args() -> Result<Args> {
             "--password" => args.password = Some(value("--password")?),
             "--nick" => args.nick = Some(value("--nick")?),
             "--net-id" => args.net_id = Some(value("--net-id")?),
+            "--avatar" => args.avatar = value("--avatar")?,
             "--net-wait" => args.net_wait = value("--net-wait")?.parse().context("--net-wait ждёт секунды")?,
             "--fog" => {
                 let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
@@ -330,10 +333,11 @@ fn open_net(args: &Args) -> Result<Option<sim::Net>> {
     let session = if let Some(port) = args.host {
         let mut s = net::Session::host(port, &password, &nick, id)?;
         s.set_map(&args.map);
+        s.set_avatar(&args.avatar);
         println!("сеть: хост на порту {}, игрок {} ({id}), карта {}", s.local_port(), s.nick(), args.map);
         s
     } else if let Some(addr) = &args.join {
-        let s = net::Session::join(addr, &password, &nick, id)?;
+        let s = net::Session::join_as(addr, &password, &nick, id, &args.avatar)?;
         println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
         s
     } else {
@@ -351,6 +355,7 @@ fn open_coop(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::
         let map = first_level(game);
         let mut s = net::Session::host(c.port, &c.password, &c.nick, id).map_err(|e| format!("Не удалось создать игру: {e:#}."))?;
         s.set_map(&map);
+        s.set_avatar(&c.avatar);
         println!("сеть: хост на порту {}, игрок {} ({id}), карта {map}", s.local_port(), s.nick());
         return Ok((sim::Net::new(s), map));
     }
@@ -392,7 +397,7 @@ fn open_host(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::
 fn open_join(c: &ui::menu::CoopStart) -> std::result::Result<sim::Join, String> {
     let id = net::NetId::parse(&c.id).ok_or_else(|| format!("Идентификатор {}: нужны 4 символа A-Z0-9.", c.id))?;
     let addr = format!("{}:{}", c.addr, c.port);
-    let s = net::Session::join(&addr, &c.password, &c.nick, id).map_err(|e| format!("Не удалось подключиться: {e:#}."))?;
+    let s = net::Session::join_as(&addr, &c.password, &c.nick, id, &c.avatar).map_err(|e| format!("Не удалось подключиться: {e:#}."))?;
     println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
     Ok(sim::Join::new(sim::Net::new(s)))
 }
@@ -429,7 +434,7 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
         s.password = net.session.password().to_string();
         s.host_id = net.session.id().as_str().to_string();
         for p in net.session.players() {
-            s.remember(p.id.as_str(), &p.nick);
+            s.remember(p.id.as_str(), &p.nick, &p.avatar);
         }
         s.save(root)?;
     }
