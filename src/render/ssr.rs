@@ -2,11 +2,13 @@
 //! их нет: блестящее отражает только кубическую карту материала (`lerp(color, Cubemap, Reflection)` шаблона CR).
 //!
 //! После прохода сцены сведённый кадр и его глубина пишутся в историю ([`FORMAT`]: rgb — цвет до яркости и плёнки,
-//! a — глубина вдоль взгляда в метрах, небо — [`SKY_DEPTH`]). В следующем кадре шейдеры моделей и воды
-//! (`ssr_trace` в `globals.wgsl`) ведут луч отражения по этой истории с камерой, которой она снята
-//! (`Globals::prev_*`): точка луча проецируется её матрицей, так что сдвиг камеры за кадр картинку не ломает, а подвижное
-//! отражается с отставанием на кадр. Мимо истории (за край экрана, в небо, за спину камеры) — кубическая карта.
-//! Дрожания лучей нет (шаги одни и те же каждый кадр), поэтому копить кадры (TAA) отражениям не нужно.
+//! a — глубина вдоль взгляда в метрах, небо — [`SKY_DEPTH`]), а за ней — её пирамида ([`MAX_LEVELS`] уровней: клетка 2×2
+//! прошлого уровня, rgb — среднее, a — ближайшая глубина). В следующем кадре шейдеры моделей и воды (`ssr_trace` в
+//! `globals.wgsl`) ведут луч отражения по экрану истории с камерой, которой она снята (`Globals::prev_*`), клетками
+//! пирамиды (Hi-Z): клетку, где всё дальше луча, проходят целиком, у точки — сверяют. Так луч не перескакивает тонкое
+//! (листва, столбы) и не теряет поверхность, видную вскользь (потолок тоннеля над водой). Сдвиг камеры за кадр картинку
+//! не ломает, подвижное отражается с отставанием на кадр. Мимо истории (за край экрана, за спину камеры) — кубическая
+//! карта; луч, ушедший в небо кадра, берёт само небо кадра. Дрожания лучей нет, копить кадры (TAA) не нужно.
 //!
 //! История — в половину разрешения кадра (проход в полном стоил на 2K ~1 мс видеокарты); без SSR — текстура 1×1,
 //! память под кадр не держится.
@@ -15,6 +17,8 @@
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Глубина неба в истории: дальше любого луча, а `f16` её ещё держит.
 pub const SKY_DEPTH: f32 = 60000.0;
+/// Уровней пирамиды истории: клетка верхнего — 128×128 точек истории, лучу хватает.
+pub const MAX_LEVELS: u32 = 8;
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -49,6 +53,37 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Уровень пирамиды из прошлого: клетка 2×2 (у нечётной стороны последняя клетка берёт и лишний ряд), rgb — среднее,
+/// a — ближайшая глубина.
+const DOWN_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dst = vec2<i32>(pos.xy);
+    let size = vec2<i32>(textureDimensions(src));
+    let last = max(size / 2, vec2<i32>(1)) - 1;
+    let lo = dst * 2;
+    let hi = min(select(lo + 1, size - 1, dst == last), size - 1);
+    var color = vec3<f32>(0.0);
+    var near = 1.0e9;
+    for (var y = lo.y; y <= hi.y; y = y + 1) {
+        for (var x = lo.x; x <= hi.x; x = x + 1) {
+            let t = textureLoad(src, vec2<i32>(x, y), 0);
+            color = color + t.rgb;
+            near = min(near, t.a);
+        }
+    }
+    return vec4<f32>(color / f32((hi.x - lo.x + 1) * (hi.y - lo.y + 1)), near);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -58,8 +93,14 @@ struct Params {
 }
 
 pub struct SsrPass {
-    /// История для группы 0 кадра (`globals.wgsl`, binding 5).
+    /// История для группы 0 кадра (`globals.wgsl`, binding 5) — со всеми уровнями пирамиды.
     pub history: wgpu::TextureView,
+    /// Уровни истории по одному: цель прохода и источник следующего уровня.
+    levels: Vec<wgpu::TextureView>,
+    /// Группы прохода пирамиды: `down_binds[i]` читает `levels[i]` для `levels[i + 1]`.
+    down_binds: Vec<wgpu::BindGroup>,
+    down_pipeline: wgpu::RenderPipeline,
+    down_layout: wgpu::BindGroupLayout,
     size: (u32, u32),
     /// В истории есть кадр того же размера: без него лучи не идут.
     pub valid: bool,
@@ -68,19 +109,36 @@ pub struct SsrPass {
     params: wgpu::Buffer,
 }
 
-fn history_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("ssr history"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+/// История с пирамидой: весь вид (для шейдеров кадра) и уровни по одному.
+fn history_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> (wgpu::TextureView, Vec<wgpu::TextureView>) {
+    let count = (32 - width.max(height).leading_zeros()).min(MAX_LEVELS);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ssr history"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let levels = (0..count)
+        .map(|level| texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: level, mip_level_count: Some(1), ..Default::default() }))
+        .collect();
+    (texture.create_view(&Default::default()), levels)
+}
+
+fn down_binds(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, levels: &[wgpu::TextureView]) -> Vec<wgpu::BindGroup> {
+    levels[..levels.len() - 1]
+        .iter()
+        .map(|src| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssr pyramid"),
+                layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) }],
+            })
         })
-        .create_view(&Default::default())
+        .collect()
 }
 
 impl SsrPass {
@@ -148,7 +206,39 @@ impl SsrPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        SsrPass { history: history_texture(device, (1, 1)), size: (1, 1), valid: false, pipeline, layout, params }
+        let down_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssr pyramid"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let down_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ssr pyramid"), source: wgpu::ShaderSource::Wgsl(DOWN_SHADER.into()) });
+        let down_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ssr pyramid"), bind_group_layouts: &[&down_layout], push_constant_ranges: &[] });
+        let down_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssr pyramid"),
+            layout: Some(&down_pl),
+            vertex: wgpu::VertexState { module: &down_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &down_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let (history, levels) = history_texture(device, (1, 1));
+        SsrPass { history, levels, down_binds: Vec::new(), down_pipeline, down_layout, size: (1, 1), valid: false, pipeline, layout, params }
     }
 
     /// История для кадра размером `frame` (в половину его) или 1×1 (`None` — без SSR). `true` — текстура новая: группу 0
@@ -159,7 +249,8 @@ impl SsrPass {
             return false;
         }
         self.size = size;
-        self.history = history_texture(device, size);
+        (self.history, self.levels) = history_texture(device, size);
+        self.down_binds = down_binds(device, &self.down_layout, &self.levels);
         self.valid = false;
         true
     }
@@ -191,7 +282,7 @@ impl SsrPass {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ssr history"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.history,
+                view: &self.levels[0],
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
             })],
@@ -203,6 +294,22 @@ impl SsrPass {
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
+        for (bind, dst) in self.down_binds.iter().zip(&self.levels[1..]) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssr pyramid"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.down_pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
         self.valid = true;
     }
 }
