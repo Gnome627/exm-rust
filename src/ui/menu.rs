@@ -400,6 +400,32 @@ struct Options {
     video: Option<(u32, u32)>,
 }
 
+/// Режим новой игры в окне «Новая игра»: строки списка `cbGameMode`.
+const GAME_MODES: [&str; 3] = ["Одиночная игра", "Кооператив: создать", "Кооператив: присоединиться"];
+
+/// Поля кооператива окна «Новая игра» (`MULTYPLAYER-TODO.md`, «Сессия и подключение»): подпись, значение по умолчанию и
+/// в каких режимах поле включено (бит на строку `GAME_MODES`).
+const COOP_FIELDS: [(&str, &str, u8); 5] = [
+    ("Ник", "", 0b110),
+    ("Адрес хоста (IP)", "", 0b100),
+    ("Порт", "27500", 0b110),
+    ("Пароль", "", 0b110),
+    ("Идентификатор", "", 0b100),
+];
+
+/// Окно «Новая игра» движка (решение пользователя 26.10.2026): оригинальное `RequestDifficultyWnd` шире, с «Отменой»
+/// (у оригинала открытое окно не закрыть ничем, кроме «Выбрать») и выбором режима; ниже — поля кооператива, выключенные
+/// в одиночной игре. Достраивается кодом (`build_new_game`) из образцов других окон игры.
+struct NewGameForm {
+    mode: Option<usize>,
+    /// Поля ввода по `COOP_FIELDS` и подписи: подпись, чьё включение она повторяет, обычный цвет, цвет выключенной.
+    fields: [Option<usize>; 5],
+    labels: Vec<(usize, Option<usize>, u32, u32)>,
+    /// Флажок «впервые» у идентификатора (`MULTYPLAYER-TODO.md`: новый игрок получает id сам) и его подпись.
+    first: Option<usize>,
+    start: Option<usize>,
+}
+
 /// `WS_EDIT_QUICK_ERASE_ON_ACTIVATION`: при активации поле выделяет текст, первая буква его заменяет.
 const WS_EDIT_QUICK_ERASE: u32 = 0x20_0000;
 
@@ -473,6 +499,9 @@ pub struct Menu {
     pub profile: Option<String>,
     /// Время меню (секунды настоящего времени, `GetCurTimeUnscaled`), его двигает `frame`.
     clock: f32,
+    new_game: Option<NewGameForm>,
+    /// Поле ввода, в которое идут буквы, когда в окне их несколько (щелчок, Tab).
+    edit_focus: Option<usize>,
 }
 
 /// Пустое окно класса `class` (`Wnd::Create`).
@@ -602,6 +631,8 @@ impl Menu {
             new_profile_wnds: [None; 2],
             profile: crate::settings::current_profile(game),
             clock: 0.0,
+            new_game: None,
+            edit_focus: None,
         };
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
@@ -619,6 +650,12 @@ impl Menu {
         menu.profile_label();
         // `RequestDifficultyWnd::GameDataSetup`: список уровней.
         menu.difficulty = difficulty.and_then(|d| Some((d, menu.ui.find(d, "cbDifficultyLevels")?)));
+        if let Some((d, _)) = menu.difficulty {
+            let edit = new_profile_wnd.and_then(|w| menu.ui.find(w, "editName"));
+            let check = pages[2].and_then(|p| menu.ui.find(p, "checkMouseFlipY"));
+            let label = pages[3].and_then(|p| menu.ui.find(p, "lblGameDifficulty"));
+            menu.build_new_game(game, d, edit, check, label);
+        }
         // Настройки: вкладки и раскладка клавиш внутри «Управления» (`ControlOptionsWnd::GameDataSetup`).
         if let Some(o) = options {
             let tabs = TABS.map(|(name, _)| menu.ui.find(o, name));
@@ -1655,7 +1692,8 @@ impl Menu {
                     }
                 }
             }
-            Kind::Edit(_) | Kind::Button => {}
+            Kind::Edit(_) => self.edit_focus = Some(id),
+            Kind::Button => {}
         }
     }
 
@@ -1704,6 +1742,7 @@ impl Menu {
             "checkMouseFlipY" => self.settings.flip_y = on,
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
+            "checkCoopFirst" => return self.update_new_game(),
             _ => return,
         }
         self.acts.push(Act::Settings);
@@ -1716,6 +1755,7 @@ impl Menu {
                 self.settings.difficulty = i;
                 self.acts.push(Act::Settings);
             }
+            "cbGameMode" => self.update_new_game(),
             "cbResolution" => {
                 let mut modes = self.modes.clone();
                 if !modes.contains(&(self.settings.width, self.settings.height)) {
@@ -1747,6 +1787,7 @@ impl Menu {
         match self.top() {
             Some(Top::Main) => self.main_click(game, &name),
             Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(true),
+            Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(false),
             Some(Top::Game) => self.game_click(game, id, item_id),
             Some(Top::Options) => self.options_click(game, &name),
             Some(t @ (Top::Save | Top::Load)) => match name.as_str() {
@@ -2061,7 +2102,14 @@ impl Menu {
     /// Поле ввода верхнего окна.
     fn top_edit(&self) -> Option<usize> {
         let top = self.top().and_then(|t| self.wnd_of(t))?;
-        self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).find(|&i| self.attached_under(i, top))
+        let usable = |i: usize| self.attached_under(i, top) && self.ui.wnds[i].style & WS_DISABLE == 0;
+        if let Some(f) = self.edit_focus.filter(|&f| usable(f)) {
+            return Some(f);
+        }
+        // Без фокуса — верхнее поле окна (у окон оригинала оно одно).
+        let mut edits: Vec<usize> = self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).filter(|&i| usable(i)).collect();
+        edits.sort_by(|&a, &b| self.ui.screen_rect(a).y.total_cmp(&self.ui.screen_rect(b).y));
+        edits.first().copied()
     }
 
     /// Текст поля без перевода курсора.
@@ -2306,6 +2354,178 @@ impl Menu {
         }
     }
 
+    /// Окно «Новая игра» (`NewGameForm`): рамка оригинала раздвигается вокруг той же середины, сложность и режим —
+    /// строками «подпись — список», ниже поля кооператива, внизу «Начать» и «Отмена». Образцы: поле — `editName` окна
+    /// нового профиля, флажок — `checkMouseFlipY` «Управления», подпись — `lblGameDifficulty` вкладки «Игра».
+    fn build_new_game(&mut self, game: &Game, d: usize, edit: Option<usize>, check: Option<usize>, label: Option<usize>) {
+        let find = |m: &Menu, n: &str| m.ui.find(d, n);
+        let (Some(frame), Some(cb), Some(btn)) = (find(self, "wndMainFrame"), find(self, "cbDifficultyLevels"), find(self, "btnChose")) else { return };
+        const W: f32 = 680.0;
+        const ROW: f32 = 58.0;
+        const FIELD_W: f32 = 334.0;
+        let rows = 2 + COOP_FIELDS.len();
+        let h = 120.0 + rows as f32 * ROW + 74.0 + 31.0;
+        let f = self.ui.wnds[frame].bounds;
+        let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
+        let (x0, y0) = ((cx - W * 0.5).round(), (cy - h * 0.5).round());
+        let (left, inner) = (x0 + 50.0, W - 100.0);
+        let field_x = left + inner - FIELD_W;
+        let row_y = |i: usize| y0 + 120.0 + i as f32 * ROW;
+        self.ui.wnds[frame].bounds = Rect::new(x0, y0, W, h);
+        if let Some(l) = find(self, "lbl") {
+            self.ui.wnds[l].bounds = Rect::new(left, y0 + 32.0, inner, 70.0);
+            self.ui.wnds[l].caption = "Новая игра".into();
+        }
+        let sep_y = row_y(rows) + 6.0;
+        for (name, y) in [("wndSeparator1", y0 + 102.0), ("wndSeparator2", sep_y)] {
+            if let Some(s) = find(self, name) {
+                self.ui.wnds[s].bounds = Rect::new(left, y, inner, 3.0);
+            }
+        }
+        // Подписи строк — по образцу, прижаты вправо к своему полю.
+        let mut labels = Vec::new();
+        let mut add_label = |m: &mut Menu, text: &str, r: Rect, format: i32, of: Option<usize>| -> Option<usize> {
+            let mut w = m.ui.wnds[label?].clone();
+            w.children.clear();
+            (w.name, w.caption, w.bounds, w.format) = (String::new(), text.into(), r, format);
+            let disabled = w.attr("textColorDisabled").and_then(|c| u32::from_str_radix(c.trim(), 16).ok()).unwrap_or(0xFF7F_7F7F);
+            let color = w.text_color;
+            let id = m.ui.add(w, d);
+            labels.push((id, of, color, disabled));
+            Some(id)
+        };
+        // У списка подпись выбранного — верхние `selTextFixedHeight` (36) окна, у поля — всё окно.
+        let label_rect = |y: f32| Rect::new(left, y, field_x - left - 16.0, 51.0);
+        let combo_label = |y: f32| Rect::new(left, y, field_x - left - 16.0, 36.0);
+        let difficulty = self.ui.string("GameDifficulty");
+        add_label(self, &difficulty, combo_label(row_y(0)), text::TF_RIGHT, None);
+        self.ui.wnds[cb].bounds = Rect::new(field_x, row_y(0), FIELD_W, 51.0);
+        add_label(self, "Режим игры", combo_label(row_y(1)), text::TF_RIGHT, None);
+        let mut mode = self.ui.wnds[cb].clone();
+        (mode.name, mode.bounds, mode.children) = ("cbGameMode".into(), Rect::new(field_x, row_y(1), FIELD_W, 51.0), Vec::new());
+        let mode = self.ui.add(mode, d);
+        self.register(game, mode);
+        self.set_combo(Some(mode), GAME_MODES.iter().map(|s| s.to_string()).collect(), 0);
+        // Поля кооператива; у идентификатора поле короче, справа — флажок «впервые».
+        let mut fields = [None; 5];
+        let mut first = None;
+        for (i, (text, default, _)) in COOP_FIELDS.iter().enumerate() {
+            let y = row_y(2 + i);
+            let Some(e) = edit else { continue };
+            let mut w = self.ui.wnds[e].clone();
+            let is_id = i == COOP_FIELDS.len() - 1;
+            (w.name, w.children) = (format!("editCoop{i}"), Vec::new());
+            w.bounds = Rect::new(field_x, y, if is_id { 120.0 } else { FIELD_W }, 51.0);
+            w.style &= !WS_EDIT_QUICK_ERASE;
+            let id = self.ui.add(w, d);
+            self.register(game, id);
+            let value = if i == 0 { self.profile.clone().unwrap_or_default() } else { default.to_string() };
+            self.set_edit(Some(id), value);
+            fields[i] = Some(id);
+            add_label(self, text, label_rect(y), text::TF_RIGHT, Some(id));
+            if let (true, Some(c)) = (is_id, check) {
+                let mut w = self.ui.wnds[c].clone();
+                (w.name, w.children) = ("checkCoopFirst".into(), Vec::new());
+                w.bounds = Rect::new(field_x + 136.0, y + 9.5, 32.0, 32.0);
+                w.attrs.insert("isChecked".into(), "1".into());
+                let id = self.ui.add(w, d);
+                self.register(game, id);
+                first = Some(id);
+                add_label(self, "впервые", Rect::new(field_x + 176.0, y, FIELD_W - 176.0, 51.0), text::TF_LEFT, Some(id));
+            }
+        }
+        // «Начать» (бывшее «Выбрать») и «Отмена» рядом под второй чертой; рамки-тиснения — по образцу у «Выбрать».
+        let btn_y = sep_y + 15.0;
+        let emboss = find(self, "emboss_btnChose");
+        let bw = self.ui.wnds[btn].bounds.w;
+        let mut cancel = self.ui.wnds[btn].clone();
+        (cancel.name, cancel.caption, cancel.tip, cancel.children) = ("btnCancel".into(), self.ui.string("Cancel"), String::new(), Vec::new());
+        let cancel = self.ui.add(cancel, d);
+        self.register(game, cancel);
+        if let Some(wd) = self.widgets.get_mut(&btn) {
+            wd.caption = "Начать".into();
+        }
+        self.ui.wnds[btn].tip.clear();
+        for (b, x) in [(btn, cx - 10.0 - bw), (cancel, cx + 10.0)] {
+            self.ui.wnds[b].bounds = Rect::new(x, btn_y, bw, 45.0);
+        }
+        if let Some(e) = emboss {
+            let mut copy = self.ui.wnds[e].clone();
+            copy.children.clear();
+            copy.bounds.x = cx + 10.0 - 2.0;
+            copy.bounds.y = btn_y - 3.0;
+            self.ui.wnds[e].bounds.x = cx - 10.0 - bw - 2.0;
+            self.ui.wnds[e].bounds.y = btn_y - 3.0;
+            self.ui.add(copy, d);
+        }
+        // Первый ребёнок — сверху: новые окна встали в конец, под рамку; рамку — снова вниз.
+        self.ui.wnds[d].children.retain(|&c| c != frame);
+        self.ui.wnds[d].children.push(frame);
+        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn) });
+        self.update_new_game();
+    }
+
+    /// Режим окна «Новая игра» (`cbGameMode`), 0 — одиночная.
+    fn new_game_mode(&self) -> usize {
+        match self.new_game.as_ref().and_then(|f| f.mode).and_then(|m| self.widgets.get(&m)) {
+            Some(Widget { kind: Kind::Combo(c), .. }) => c.sel,
+            _ => 0,
+        }
+    }
+
+    /// Поля кооператива — по режиму: в одиночной игре выключены все, у хоста нет адреса и идентификатора, у
+    /// присоединяющегося идентификатор выключен, пока стоит «впервые». «Начать» в кооперативе пока выключена: запуск
+    /// сети из меню — следующим шагом (`TASKS.md`, M5).
+    fn update_new_game(&mut self) {
+        let mode = self.new_game_mode();
+        let Some(f) = self.new_game.as_ref() else { return };
+        let first = f.first.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
+        let mut on: Vec<(usize, bool)> = Vec::new();
+        for (i, (_, _, modes)) in COOP_FIELDS.iter().enumerate() {
+            let mut enabled = modes & (1 << mode) != 0;
+            if i == COOP_FIELDS.len() - 1 && first {
+                enabled = false;
+            }
+            on.extend(f.fields[i].map(|id| (id, enabled)));
+        }
+        on.extend(f.first.map(|c| (c, mode == 2)));
+        on.extend(f.start.map(|b| (b, mode == 0)));
+        let labels = f.labels.clone();
+        for (id, enabled) in on {
+            if enabled {
+                self.ui.wnds[id].style &= !WS_DISABLE;
+            } else {
+                self.ui.wnds[id].style |= WS_DISABLE;
+            }
+        }
+        // Подпись гаснет вместе со своим полем.
+        for (lbl, of, color, disabled) in labels {
+            let enabled = of.map_or(true, |w| self.ui.wnds[w].style & WS_DISABLE == 0);
+            self.ui.wnds[lbl].text_color = if enabled { color } else { disabled };
+        }
+        if self.edit_focus.is_some_and(|e| self.ui.wnds[e].style & WS_DISABLE != 0) {
+            self.edit_focus = None;
+        }
+    }
+
+    /// Tab в окне с несколькими полями: фокус на следующее включённое поле (Shift — на предыдущее).
+    fn next_edit(&mut self, back: bool) {
+        let Some(top) = self.top().and_then(|t| self.wnd_of(t)) else { return };
+        let mut edits: Vec<usize> = self.widgets.iter().filter(|(_, w)| matches!(w.kind, Kind::Edit(_))).map(|(&i, _)| i).filter(|&i| self.attached_under(i, top) && self.ui.wnds[i].style & WS_DISABLE == 0).collect();
+        edits.sort_by(|&a, &b| self.ui.screen_rect(a).y.total_cmp(&self.ui.screen_rect(b).y));
+        if edits.is_empty() {
+            return;
+        }
+        let at = self.top_edit().and_then(|e| edits.iter().position(|&x| x == e));
+        let n = edits.len();
+        let i = match at {
+            Some(i) if back => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None => 0,
+        };
+        self.edit_focus = Some(edits[i]);
+    }
+
     /// `GameMenuWnd::OnWndNotify`.
     fn game_click(&mut self, game: &Game, wnd: usize, id: u32) {
         let death = self.tree.at(&self.cur).name == "DeathMenu";
@@ -2493,7 +2713,10 @@ impl Menu {
             KeyCode::Home | KeyCode::End | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Delete if self.top_edit().is_some() => {
                 self.edit_key(code);
             }
+            KeyCode::Tab if self.top() == Some(Top::Difficulty) => self.next_edit(self.mods[1]),
             KeyCode::Enter | KeyCode::NumpadEnter => match self.top() {
+                // «Начать» выключена (кооператив) — Enter тоже не начинает.
+                Some(Top::Difficulty) if self.new_game.as_ref().and_then(|f| f.start).is_some_and(|b| self.ui.wnds[b].style & WS_DISABLE != 0) => {}
                 Some(Top::Difficulty) => self.close_difficulty(true),
                 Some(Top::Profiles) => self.chose_profile(game),
                 Some(Top::NewProfile) => self.create_profile(game),
@@ -2756,6 +2979,7 @@ impl Menu {
                 self.ui.paint_pane(&w.pane, w.pane_flags, &full, self.ui.resolve(w.color), original, clipped, out);
                 let mut e = w.clone();
                 e.caption = t.clone();
+                e.text_color = text_color;
                 e.format = text::TF_LEFT;
                 e.style |= 0x800;
                 e.client_edges = [8.0, 0.0, 8.0, 0.0];
@@ -2766,7 +2990,8 @@ impl Menu {
                     self.ui.imaged(original, clipped, &Rect::new(8.0, y, tw, line_h), self.ui.resolve(1), None, [0.0, 0.0, 1.0, 1.0], out);
                 }
                 self.ui.draw_wnd_text(&e, original, clipped, out);
-                if (self.started.elapsed().as_millis() % 1000) > 500 {
+                // Курсор — только у поля, куда идут буквы (в окне «Новая игра» их несколько).
+                if (self.started.elapsed().as_millis() % 1000) > 500 && self.top_edit() == Some(id) {
                     let len = t.chars().count();
                     let at = self.edit_cursor.get(&id).copied().unwrap_or(len).min(len);
                     let prefix: String = t.chars().take(at).collect();
@@ -2844,6 +3069,43 @@ mod tests {
         click(&mut m, &game, w);
         assert_eq!(m.settings.difficulty, last);
         assert_eq!(m.take_acts(), vec![Act::Settings, Act::NewGame]);
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Окно «Новая игра» движка: «Отмена» закрывает без новой игры; поля кооператива — по режиму.
+    #[test]
+    fn new_game_cancel_and_coop_fields() {
+        let (game, mut m) = menu();
+        m.open_main(&game);
+        let w = find(&m, Top::Main, "itemNewGame");
+        click(&mut m, &game, w);
+        let disabled = |m: &Menu, name: &str| m.ui.wnds[find(m, Top::Difficulty, name)].style & WS_DISABLE != 0;
+        // Одиночная: поля выключены, «Начать» включена.
+        assert!(disabled(&m, "editCoop0") && disabled(&m, "editCoop1") && !disabled(&m, "btnChose"));
+        let mode = find(&m, Top::Difficulty, "cbGameMode");
+        for (sel, nick, ip, id, start) in [(1, false, true, true, true), (2, false, false, true, true), (0, true, true, true, false)] {
+            m.set_combo(Some(mode), GAME_MODES.iter().map(|s| s.to_string()).collect(), sel);
+            m.on_combo(mode, sel);
+            assert_eq!((disabled(&m, "editCoop0"), disabled(&m, "editCoop1"), disabled(&m, "editCoop4"), disabled(&m, "btnChose")), (nick, ip, id, start), "режим {sel}");
+        }
+        // «Присоединиться» без «впервые» — идентификатор включён; Tab идёт по включённым полям сверху вниз.
+        m.set_combo(Some(mode), GAME_MODES.iter().map(|s| s.to_string()).collect(), 2);
+        m.on_combo(mode, 2);
+        let first = find(&m, Top::Difficulty, "checkCoopFirst");
+        click(&mut m, &game, first);
+        assert!(!disabled(&m, "editCoop4"));
+        assert_eq!(m.top_edit(), Some(find(&m, Top::Difficulty, "editCoop0")));
+        m.next_edit(false);
+        m.text("10.0.0.5");
+        assert_eq!(m.edit_text(Some(find(&m, Top::Difficulty, "editCoop1"))), "10.0.0.5");
+        // Enter в кооперативе не начинает; «Отмена» закрывает без новой игры.
+        m.take_acts();
+        m.key(&game, KeyCode::Enter, true);
+        assert_eq!(m.top(), Some(Top::Difficulty));
+        let cancel = find(&m, Top::Difficulty, "btnCancel");
+        click(&mut m, &game, cancel);
+        assert_eq!(m.top(), Some(Top::Main));
+        assert!(!m.take_acts().contains(&Act::NewGame));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
