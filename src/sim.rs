@@ -33,11 +33,18 @@ pub struct Net {
     queued: Vec<net::Event>,
     /// Прогон `--shot`: когда пошёл шаг 0 (шаги привязаны к настоящему времени, иначе позы не успевают).
     paced: Option<Instant>,
+    /// Хост: кто ждёт снимок мира (собирает игра — `take_wanted`), и ушёл ли кто-то (сетевое автосохранение).
+    wanted: Vec<net::NetId>,
+    left: bool,
+    /// Гость: принятый снимок мира.
+    snapshot: Option<Vec<u8>>,
+    /// Все игроки, которых сессия видела (идентификатор и ник): у хоста, продолжившего игру, — и из `session.xml`.
+    pub known: Vec<(String, String)>,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, known: Vec::new() }
     }
 
     /// Часы сессии, секунды.
@@ -50,7 +57,15 @@ impl Net {
         let now = self.now();
         for event in self.session.poll() {
             log_event(&event, map, now);
-            self.queued.push(event);
+            // Снимок мира — дело игры, а не боя.
+            match event {
+                net::Event::SnapshotWanted(id) => self.wanted.push(id),
+                net::Event::Snapshot(b) => self.snapshot = Some(b),
+                e => {
+                    self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
+                    self.queued.push(e);
+                }
+            }
         }
     }
 
@@ -86,6 +101,34 @@ impl Net {
         println!("сеть: ожидание {:.1} с, подключено: {}", started.elapsed().as_secs_f32(), if self.session.connected() { "да" } else { "нет" });
     }
 
+    /// Список игроков для меню паузы (`MULTYPLAYER-TODO.md`, «Меню паузы»): ник, идентификатор, на связи ли — все, кого
+    /// сессия видела, сначала хост.
+    pub fn roster(&mut self) -> Vec<(String, String, bool)> {
+        let mut now: Vec<&net::PlayerInfo> = self.session.players().collect();
+        now.sort_by_key(|p| p.slot);
+        for p in &now {
+            let id = p.id.as_str().to_string();
+            match self.known.iter_mut().find(|k| k.0 == id) {
+                Some(k) => k.1 = p.nick.clone(),
+                None => self.known.push((id, p.nick.clone())),
+            }
+        }
+        let host = now.iter().find(|p| p.slot == 0).map(|p| p.id.as_str().to_string());
+        let mut list: Vec<(String, String, bool)> = self.known.iter().map(|(id, nick)| (nick.clone(), id.clone(), now.iter().any(|p| p.id.as_str() == id))).collect();
+        list.sort_by_key(|p| Some(&p.1) != host.as_ref());
+        list
+    }
+
+    /// Хост: игроки, ждущие снимок мира (`Session::offer_snapshot`).
+    pub fn take_wanted(&mut self) -> Vec<net::NetId> {
+        std::mem::take(&mut self.wanted)
+    }
+
+    /// Хост: кто-то ушёл с прошлого вызова (сетевое автосохранение).
+    pub fn take_left(&mut self) -> bool {
+        std::mem::take(&mut self.left)
+    }
+
     /// Текст отказа хоста, если он уже пришёл (окно меню показывает его игроку).
     pub fn rejected(&self) -> Option<String> {
         self.queued.iter().find_map(|e| if let net::Event::Rejected(t) = e { Some(t.clone()) } else { None })
@@ -114,6 +157,66 @@ impl Net {
     }
 }
 
+/// Гость подключается из окна «Новая игра», не останавливая окно: ждёт `Welcome`, просит снимок мира хоста и принимает его
+/// (`tick` — каждый кадр меню). Готово — `JoinStep::Done` со снимком (сжатый сейв хоста, `netsave::unpack`).
+pub struct Join {
+    pub net: Net,
+    /// С какого времени ждём: ответа хоста (`Welcome`) или, после просьбы снимка, — очередного куска.
+    since: Instant,
+    asked: bool,
+    got: usize,
+}
+
+pub enum JoinStep {
+    Wait(String),
+    Done(Vec<u8>),
+    Failed(String),
+}
+
+/// Сколько ждать ответа хоста и сколько — очередного куска снимка.
+const JOIN_WAIT: Duration = Duration::from_secs(5);
+const SNAP_STALL: Duration = Duration::from_secs(15);
+
+impl Join {
+    pub fn new(net: Net) -> Join {
+        Join { net, since: Instant::now(), asked: false, got: 0 }
+    }
+
+    pub fn tick(&mut self) -> JoinStep {
+        self.net.poll("");
+        if let Some(b) = self.net.snapshot.take() {
+            return JoinStep::Done(b);
+        }
+        let waited = self.since.elapsed();
+        match self.net.session.state() {
+            net::State::Rejected => JoinStep::Failed(format!("Хост отказал: {}", self.net.rejected().unwrap_or_default())),
+            net::State::Closed => JoinStep::Failed("Связь с хостом потеряна.".into()),
+            net::State::Connecting if waited > JOIN_WAIT => JoinStep::Failed("Хост не отвечает.".into()),
+            net::State::Connecting => JoinStep::Wait("Подключение к хосту…".into()),
+            net::State::Connected => {
+                if !self.asked {
+                    self.asked = true;
+                    self.since = Instant::now();
+                    self.net.session.request_snapshot();
+                }
+                match self.net.session.snapshot_progress() {
+                    Some((got, total)) => {
+                        if got != self.got {
+                            (self.got, self.since) = (got, Instant::now());
+                        }
+                        if self.since.elapsed() > SNAP_STALL {
+                            return JoinStep::Failed("Хост перестал присылать мир.".into());
+                        }
+                        JoinStep::Wait(format!("Загрузка мира хоста: {}%", got * 100 / total.max(1)))
+                    }
+                    None if waited > SNAP_STALL => JoinStep::Failed("Хост не прислал мир.".into()),
+                    None => JoinStep::Wait("Хост сохраняет мир…".into()),
+                }
+            }
+        }
+    }
+}
+
 /// Событие сети — в лог.
 fn log_event(event: &net::Event, map: &str, now: f64) {
     let who = |p: &net::PlayerInfo| format!("{} ({}, слот {})", p.nick, p.id, p.slot);
@@ -134,6 +237,8 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Outfit(o) => println!("сеть {now:.1} с: снаряжение {}:{} — {}, частей {}", o.id, o.key, o.proto, o.parts.len()),
         net::Event::Damage(d) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: урон от {}:{} по {} часть {} — {:.1}", d.from, d.by, d.key, d.part, d.raw),
         net::Event::Damage(_) => {}
+        net::Event::SnapshotWanted(id) => println!("сеть {now:.1} с: {id} просит снимок мира"),
+        net::Event::Snapshot(b) => println!("сеть {now:.1} с: снимок мира принят, {} байт", b.len()),
         net::Event::Cine(c) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: катсцена хоста {}, камера {}", c.active, c.zoom > 0.0),
         net::Event::Cine(_) => {}
     }

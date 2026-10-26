@@ -46,6 +46,8 @@ pub enum Act {
     /// «Начать» в окне «Новая игра» в кооперативе: открыть сессию и начать игру (хост — с первой карты, гость — на карте
     /// хоста). Не вышло — `coop_failed`.
     Coop(CoopStart),
+    /// Гость отменил подключение (кнопка окна хода подключения).
+    CoopCancel,
 }
 
 /// Кооператив из окна «Новая игра»: поля проверены (`check_coop`).
@@ -58,6 +60,8 @@ pub struct CoopStart {
     pub port: u16,
     pub password: String,
     pub id: String,
+    /// Хост: продолжить сетевое сохранение (`exm_net/host`), пароль — из него.
+    pub resume: bool,
 }
 
 /// Строка списка сейвов (`SaveButton`): сейв или «новый сейв» (первая строка окна сохранения).
@@ -388,6 +392,8 @@ enum Ask {
     Overwrite { folder: String, name: String },
     /// «Выбранная игра будет удалена. Продолжить?» (`SaveGameDeleteWarning`).
     DeleteSave(crate::save::SaveInfo),
+    /// Ход подключения к сетевой игре: кнопка — отменить.
+    CoopWait,
 }
 
 /// Куда шли, когда спросили о раскладке.
@@ -439,6 +445,8 @@ struct NewGameForm {
     /// Флажок «впервые» у идентификатора (`MULTYPLAYER-TODO.md`: новый игрок получает id сам) и его подпись.
     first: Option<usize>,
     start: Option<usize>,
+    /// Флажок хоста «продолжить» сетевое сохранение.
+    resume: Option<usize>,
 }
 
 /// `WS_EDIT_QUICK_ERASE_ON_ACTIVATION`: при активации поле выделяет текст, первая буква его заменяет.
@@ -517,6 +525,10 @@ pub struct Menu {
     new_game: Option<NewGameForm>,
     /// Поле ввода, в которое идут буквы, когда в окне их несколько (щелчок, Tab).
     edit_focus: Option<usize>,
+    /// Последний показанный ход подключения гостя.
+    coop_status: Option<String>,
+    /// Сетевая игра: игроки для меню паузы — ник, идентификатор, на связи ли (`set_net_players`).
+    net_players: Vec<(String, String, bool)>,
 }
 
 /// Пустое окно класса `class` (`Wnd::Create`).
@@ -648,6 +660,8 @@ impl Menu {
             clock: 0.0,
             new_game: None,
             edit_focus: None,
+            coop_status: None,
+            net_players: Vec::new(),
         };
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
@@ -870,6 +884,7 @@ impl Menu {
 
     /// Новая игра началась: окна меню закрыты.
     pub fn start_game(&mut self) {
+        self.coop_status = None;
         self.in_game = true;
         self.close_all();
     }
@@ -1044,6 +1059,26 @@ impl Menu {
             // Между двумя соседними не пустыми пунктами — 16.
             let gap = if item.ctrl != Ctrl::Blank && items.get(j + 1).is_some_and(|n| n.ctrl != Ctrl::Blank) { 16.0 } else { 0.0 };
             y += gap + h;
+        }
+        // Сетевая игра: под пунктами корня — игроки (`MULTYPLAYER-TODO.md`, «Меню паузы»: ник, идентификатор, статус);
+        // отключённые — серым. Аватаров пока нет.
+        if !self.net_players.is_empty() && self.cur == self.min && self.tree.at(&self.cur).name != "DeathMenu" {
+            y += 16.0;
+            let line_h = self.ui.panes.get("PaneLineMenu").and_then(|p| p.frame[0]).map_or(3.0, |f| self.ui.frames[f].bar_width);
+            let id = self.ui.add(blank("LineWnd", Rect::new(frame_w, y, width - frame_w * 2.0, line_h), WS_IS_VISIBLE, "PaneLineMenu"), gm);
+            self.ui.move_first(gm, id);
+            y += line_h + 12.0;
+            let rows: Vec<String> = std::iter::once("Игроки".to_string())
+                .chain(self.net_players.iter().map(|(nick, id, on)| if *on { format!("{nick} ({id}) — в игре") } else { format!("@ff8f8f8f{nick} ({id}) — отключён") }))
+                .collect();
+            for row in rows {
+                let (tw, th) = self.ui.measure(&row, 0, 0, 0.0);
+                let mut l = blank("Wnd", Rect::new((base_w - tw) * 0.5 + base_x, y, tw + 2.0, th), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0xC00, "defaultWnd");
+                l.caption = row;
+                let id = self.ui.add(l, gm);
+                self.ui.move_first(gm, id);
+                y += th + 6.0;
+            }
         }
         // «Назад» — кроме уровня гибели и нижнего уровня.
         if self.tree.at(&self.cur).name != "DeathMenu" && self.cur != self.min {
@@ -1481,6 +1516,7 @@ impl Menu {
         m.close(&mut self.ui);
         match ask {
             Ask::Info => {}
+            Ask::CoopWait => self.acts.push(Act::CoopCancel),
             Ask::Quit if r == 1 => self.acts.push(Act::Quit),
             Ask::QuitToMain if r == 1 => {
                 self.close_all();
@@ -1760,7 +1796,7 @@ impl Menu {
             "checkMouseFlipY" => self.settings.flip_y = on,
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
-            "checkCoopFirst" => return self.update_new_game(),
+            "checkCoopFirst" | "checkCoopResume" => return self.update_new_game(),
             _ => return,
         }
         self.acts.push(Act::Settings);
@@ -2423,7 +2459,7 @@ impl Menu {
     fn check_coop(&mut self) -> Result<CoopStart, String> {
         let host = self.new_game_mode() == 1;
         let Some(f) = self.new_game.as_ref() else { return Err("Нет окна «Новая игра»".into()) };
-        let (fields, first_box) = (f.fields, f.first);
+        let (fields, first_box, resume_box) = (f.fields, f.first, f.resume);
         let text = |m: &Menu, i: usize| m.edit_text(fields[i]).trim().to_string();
         let nick = crate::net::clean_nick(&text(self, 0));
         if nick.is_empty() {
@@ -2437,8 +2473,9 @@ impl Menu {
             Ok(p) if p > 0 => p,
             _ => return Err("Порт — число от 1 до 65535.".into()),
         };
+        let resume = host && resume_box.is_some_and(|c| self.ui.wnds[c].style & WS_DISABLE == 0 && matches!(self.widgets.get(&c).map(|w| &w.kind), Some(Kind::Check(true))));
         let password = text(self, 3);
-        if password.is_empty() {
+        if password.is_empty() && !resume {
             return Err(if host { "Задайте пароль сессии: без него хост не создаётся." } else { "Введите пароль сессии." }.into());
         }
         let first = first_box.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
@@ -2459,11 +2496,38 @@ impl Menu {
         if let Some(Widget { kind: Kind::Check(c), .. }) = first_box.and_then(|c| self.widgets.get_mut(&c)) {
             *c = false;
         }
-        Ok(CoopStart { host, nick, addr, port, password, id })
+        Ok(CoopStart { host, nick, addr, port, password, id, resume })
+    }
+
+    /// Ход подключения гостя («Подключение к хосту…», «Загрузка мира хоста: 45%»): окно сообщения с кнопкой — отменить.
+    pub fn coop_progress(&mut self, game: &Game, text: &str) {
+        self.coop_status = Some(text.to_string());
+        let text = format!("{text}\n(ОК — отменить)");
+        match self.msgbox.as_ref() {
+            Some((m, Ask::CoopWait)) => m.set_text(&mut self.ui, &text),
+            _ => self.ask(game, &text, MB_OK, Ask::CoopWait),
+        }
+    }
+
+    /// Игроки сетевой игры для меню паузы; изменился список, а меню открыто — разложить заново.
+    pub fn set_net_players(&mut self, game: &Game, list: Vec<(String, String, bool)>) {
+        if list == self.net_players {
+            return;
+        }
+        self.net_players = list;
+        if self.top() == Some(Top::Game) {
+            self.layout_game_menu(game);
+        }
+    }
+
+    /// Последний показанный ход подключения.
+    pub fn coop_status(&self) -> Option<&str> {
+        self.coop_status.as_deref()
     }
 
     /// Сессия не открылась (порт занят, хост отказал или молчит): снова главное меню и окно «Новая игра» с текстом.
     pub fn coop_failed(&mut self, game: &Game, text: &str) {
+        self.coop_status = None;
         self.open_main(game);
         self.show(game, Top::Difficulty);
         self.ask(game, text, MB_OK, Ask::Info);
@@ -2478,7 +2542,8 @@ impl Menu {
         const W: f32 = 680.0;
         const ROW: f32 = 58.0;
         const FIELD_W: f32 = 334.0;
-        let rows = 2 + COOP_FIELDS.len();
+        // Строки: сложность, режим, поля кооператива, сетевое сохранение хоста.
+        let rows = 2 + COOP_FIELDS.len() + 1;
         let h = 120.0 + rows as f32 * ROW + 74.0 + 31.0;
         let f = self.ui.wnds[frame].bounds;
         let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
@@ -2549,6 +2614,20 @@ impl Menu {
                 add_label(self, "впервые", Rect::new(field_x + 176.0, y, FIELD_W - 176.0, 51.0), text::TF_LEFT, Some(id));
             }
         }
+        // Сетевое сохранение хоста: флажок «продолжить» (`exm_net/host`).
+        let mut resume = None;
+        if let Some(c) = check {
+            let y = row_y(2 + COOP_FIELDS.len());
+            let mut w = self.ui.wnds[c].clone();
+            (w.name, w.children) = ("checkCoopResume".into(), Vec::new());
+            w.bounds = Rect::new(field_x, y + 9.5, 32.0, 32.0);
+            w.attrs.insert("isChecked".into(), "0".into());
+            let id = self.ui.add(w, d);
+            self.register(game, id);
+            resume = Some(id);
+            add_label(self, "Сетевое сохранение", label_rect(y), text::TF_RIGHT, Some(id));
+            add_label(self, "продолжить", Rect::new(field_x + 40.0, y, FIELD_W - 40.0, 51.0), text::TF_LEFT, Some(id));
+        }
         // «Начать» (бывшее «Выбрать») и «Отмена» рядом под второй чертой; рамки-тиснения — по образцу у «Выбрать».
         let btn_y = sep_y + 15.0;
         let emboss = find(self, "emboss_btnChose");
@@ -2576,7 +2655,7 @@ impl Menu {
         // Первый ребёнок — сверху: новые окна встали в конец, под рамку; рамку — снова вниз.
         self.ui.wnds[d].children.retain(|&c| c != frame);
         self.ui.wnds[d].children.push(frame);
-        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn) });
+        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn), resume });
         self.update_new_game();
     }
 
@@ -2603,6 +2682,13 @@ impl Menu {
             on.extend(f.fields[i].map(|id| (id, enabled)));
         }
         on.extend(f.first.map(|c| (c, mode == 2)));
+        let saved = crate::netsave::has_save(&crate::netsave::host_dir(&self.root_dir));
+        on.extend(f.resume.map(|c| (c, mode == 1 && saved)));
+        // Продолжая сохранение, пароль берётся из него (`MULTYPLAYER-TODO.md`: менять — только руками в файле).
+        let resuming = mode == 1 && saved && f.resume.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
+        if resuming {
+            on.extend(f.fields[3].map(|p| (p, false)));
+        }
         let labels = f.labels.clone();
         for (id, enabled) in on {
             if enabled {
