@@ -408,10 +408,11 @@ fn host_id(net: &sim::Net) -> Option<String> {
 }
 
 /// Снимок мира хоста — в `exm_net/joined`, машина и деньги — свои (`netsave::personalize`). Папка сейва для загрузки.
-fn guest_world(game: &Game, net: &sim::Net, blob: &[u8]) -> std::result::Result<std::path::PathBuf, String> {
+fn guest_world(game: &Game, net: &sim::Net, blob: &[u8], fresh: bool) -> std::result::Result<std::path::PathBuf, String> {
     let dir = netsave::joined_dir(&game.root);
     netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
-    let own = host_id(net).map(|h| netsave::guest_dir(&game.root, &h));
+    // Возрождение — без своего прошлого: ресурсы потеряны.
+    let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h));
     netsave::personalize(&dir, own.as_deref()).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
     println!("сеть: мир хоста принят ({} байт), своя машина — {}", blob.len(), if own.as_deref().is_some_and(netsave::has_save) { "из прошлого входа" } else { netsave::GUEST_CAR });
     Ok(dir)
@@ -890,7 +891,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                             sim::JoinStep::Done(blob) => {
                                 let j = join.take().unwrap();
-                                match guest_world(game, &j.net, &blob) {
+                                match guest_world(game, &j.net, &blob, j.fresh) {
                                     Ok(dir) => {
                                         (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
                                         hud = ui::hud::Hud::new(game, &level.name);
@@ -938,6 +939,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 }
                             }
                             ui::menu::Act::CoopCancel => join = None,
+                            ui::menu::Act::Respawn => {
+                                if let Some(n) = net.take().filter(|n| !n.session.is_host()) {
+                                    join = Some(sim::Join::respawn(n));
+                                }
+                            }
                             ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin | ui::menu::Act::QuitToMainMenu => {
                                 if act != ui::menu::Act::StartFromBegin {
                                     close_net(&mut net);
@@ -1771,7 +1777,7 @@ impl App {
                 }
                 sim::JoinStep::Done(blob) => {
                     let j = self.join.take().unwrap();
-                    match guest_world(&self.game, &j.net, &blob) {
+                    match guest_world(&self.game, &j.net, &blob, j.fresh) {
                         Ok(dir) => {
                             menu.start_game();
                             self.net = Some(j.net);
@@ -1867,6 +1873,11 @@ impl App {
                     }
                 }
                 ui::menu::Act::CoopCancel => self.join = None,
+                ui::menu::Act::Respawn => {
+                    if let Some(n) = self.net.take().filter(|n| !n.session.is_host()) {
+                        self.join = Some(sim::Join::respawn(n));
+                    }
+                }
                 ui::menu::Act::QuitToMainMenu => {
                     self.net_leave();
                     if let Some(m) = self.menu.as_mut() {

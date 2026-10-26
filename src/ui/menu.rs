@@ -50,6 +50,8 @@ pub enum Act {
     Coop(CoopStart),
     /// Гость отменил подключение (кнопка окна хода подключения).
     CoopCancel,
+    /// Гость возрождается после гибели (`MULTYPLAYER-TODO.md`, «Респавн»): мир хоста заново, Bug01 и 100 монет.
+    Respawn,
 }
 
 /// Кооператив из окна «Новая игра»: поля проверены (`check_coop`).
@@ -332,6 +334,9 @@ impl MenuItem {
     }
 }
 
+/// Пункт меню гибели гостя сетевой игры.
+const RESPAWN: &str = "Возродиться";
+
 /// Дерево меню в игре (`CreateGameMenuWnd`).
 fn game_menu_tree() -> MenuItem {
     let mut root = MenuItem::new("main", 101, Ctrl::Button);
@@ -351,6 +356,10 @@ fn game_menu_tree() -> MenuItem {
     for (name, id) in [("Load Last Game", 105), ("Load Game", 104), ("Start Game From Begin", 110), ("Quit to Main Menu", 106), ("Quit to Windows", 107)] {
         death.children.push(MenuItem::new(name, id, Ctrl::Button));
     }
+    // Сетевая игра, гость: «Возродиться» (своё, у оригинала нет; подпись — сама строка, строки в данных игры нет).
+    let mut respawn = MenuItem::new(RESPAWN, 111, Ctrl::Button);
+    respawn.visible = false;
+    death.children.insert(3, respawn);
     root.children.push(death);
     root
 }
@@ -400,6 +409,8 @@ enum Ask {
     DeleteSave(crate::save::SaveInfo),
     /// Ход подключения к сетевой игре: кнопка — отменить.
     CoopWait,
+    /// «Возродиться? Все ресурсы будут потеряны».
+    Respawn,
 }
 
 /// Куда шли, когда спросили о раскладке.
@@ -936,10 +947,13 @@ impl Menu {
         if level == "DeathMenu" {
             let has_saves = self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
             let death = self.tree.at_mut(&path);
+            // Гость сетевой игры: загрузок и «Начать сначала» нет — «Возродиться» и выход (`MULTYPLAYER-TODO.md`, «Респавн»).
+            let guest = self.net_guest;
             for c in &mut death.children {
                 match c.name {
-                    "Load Game" | "Load Last Game" => c.visible = has_saves,
-                    "Start Game From Begin" => c.visible = true,
+                    "Load Game" | "Load Last Game" => c.visible = has_saves && !guest,
+                    "Start Game From Begin" => c.visible = !guest,
+                    RESPAWN => c.visible = guest,
                     _ => {}
                 }
             }
@@ -1034,7 +1048,11 @@ impl Menu {
                 continue;
             }
             let (mut x0, mut w, mut h) = (base_x, base_w, GAME_MENU_ITEM_H);
-            let caption = if item.name.is_empty() { String::new() } else { self.ui.string(item.name) };
+            let caption = match item.name {
+                "" => String::new(),
+                RESPAWN => RESPAWN.to_string(),
+                n => self.ui.string(n),
+            };
             match item.ctrl {
                 Ctrl::Blank => h = 24.0,
                 Ctrl::Label => {
@@ -1550,6 +1568,7 @@ impl Menu {
         match ask {
             Ask::Info => {}
             Ask::CoopWait => self.acts.push(Act::CoopCancel),
+            Ask::Respawn if r == 1 => self.acts.push(Act::Respawn),
             Ask::Quit if r == 1 => self.acts.push(Act::Quit),
             Ask::QuitToMain if r == 1 => {
                 self.close_all();
@@ -2539,7 +2558,8 @@ impl Menu {
     /// Ход подключения гостя («Подключение к хосту…», «Загрузка мира хоста: 45%»): окно сообщения с кнопкой — отменить.
     pub fn coop_progress(&mut self, game: &Game, text: &str) {
         self.coop_status = Some(text.to_string());
-        let text = format!("{text}\n(ОК — отменить)");
+        // Окно сообщения переносит само, `\n` не понимает.
+        let text = format!("{text} (ОК — отменить)");
         match self.msgbox.as_ref() {
             Some((m, Ask::CoopWait)) => m.set_text(&mut self.ui, &text),
             _ => self.ask(game, &text, MB_OK, Ask::CoopWait),
@@ -2825,6 +2845,10 @@ impl Menu {
             110 => {
                 self.close_all();
                 self.acts.push(Act::StartFromBegin);
+            }
+            111 => {
+                let text = "Возродиться рядом с хостом? Все ресурсы будут потеряны: машина, груз и деньги. Новая машина — Bug01 и 100 монет.";
+                self.ask(game, text, 2, Ask::Respawn);
             }
             _ => {
                 // Подменю по номеру пункта.

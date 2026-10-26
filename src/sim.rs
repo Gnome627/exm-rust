@@ -161,6 +161,8 @@ impl Net {
 /// (`tick` — каждый кадр меню). Готово — `JoinStep::Done` со снимком (сжатый сейв хоста, `netsave::unpack`).
 pub struct Join {
     pub net: Net,
+    /// Возрождение: мир без своего прошлого (`netsave::personalize` без своего сейва — Bug01 и 100 монет).
+    pub fresh: bool,
     /// С какого времени ждём: ответа хоста (`Welcome`) или, после просьбы снимка, — очередного куска.
     since: Instant,
     asked: bool,
@@ -179,7 +181,12 @@ const SNAP_STALL: Duration = Duration::from_secs(15);
 
 impl Join {
     pub fn new(net: Net) -> Join {
-        Join { net, since: Instant::now(), asked: false, got: 0 }
+        Join { net, fresh: false, since: Instant::now(), asked: false, got: 0 }
+    }
+
+    /// Возрождение гостя (`MULTYPLAYER-TODO.md`, «Респавн»): сессия уже есть, мир хоста — заново, как при первом входе.
+    pub fn respawn(net: Net) -> Join {
+        Join { fresh: true, ..Join::new(net) }
     }
 
     pub fn tick(&mut self) -> JoinStep {

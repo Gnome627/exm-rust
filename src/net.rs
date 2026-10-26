@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -209,8 +209,9 @@ pub enum Message {
     Outfit(Outfit),
     Damage(Damage),
     Cine(Cine),
-    /// Гость: пришлите снимок мира (повторяется, пока нет `SnapInfo`).
-    SnapReq,
+    /// Гость: пришлите снимок мира (повторяется, пока нет `SnapInfo`). Номер просьбы: новый — собрать мир заново
+    /// (возрождение), тот же — `SnapInfo` потерялся.
+    SnapReq { nonce: u32 },
     /// Хост: снимок готов, столько байт.
     SnapInfo { size: u32 },
     /// Гость: пришлите кусок номер `index`.
@@ -460,7 +461,11 @@ impl Message {
             }
             Message::Ping => Out::new(T_PING).0,
             Message::Bye => Out::new(T_BYE).0,
-            Message::SnapReq => Out::new(T_SNAP_REQ).0,
+            Message::SnapReq { nonce } => {
+                let mut o = Out::new(T_SNAP_REQ);
+                o.u32(*nonce);
+                o.0
+            }
             Message::SnapInfo { size } => {
                 let mut o = Out::new(T_SNAP_INFO);
                 o.u32(*size);
@@ -572,7 +577,7 @@ impl Message {
             T_LEFT => Message::Left(i.player()?),
             T_PING => Message::Ping,
             T_BYE => Message::Bye,
-            T_SNAP_REQ => Message::SnapReq,
+            T_SNAP_REQ => Message::SnapReq { nonce: i.u32()? },
             T_SNAP_INFO => Message::SnapInfo { size: i.u32()? },
             T_SNAP_GET => Message::SnapGet { index: i.u32()? },
             T_SNAP_CHUNK => {
@@ -677,12 +682,13 @@ pub struct Session {
     seen_damage: std::collections::VecDeque<(NetId, u32)>,
     timeout: Duration,
     buf: Vec<u8>,
-    /// Хост: готовые снимки мира по игроку и кого ждут (собирает игра).
-    offers: HashMap<NetId, Vec<u8>>,
-    wanted: std::collections::HashSet<NetId>,
+    /// Хост: готовые снимки мира по игроку (номер просьбы и байты) и кто ждёт (с номером просьбы; собирает игра).
+    offers: HashMap<NetId, (u32, Vec<u8>)>,
+    wanted: HashMap<NetId, u32>,
     /// Гость: когда просили снимок (`None` — не просили или уже принят) и что принято.
     snap_req: Option<Instant>,
     snap_in: Option<SnapIn>,
+    snap_nonce: u32,
     /// Проверки: хост «теряет» первую отдачу этих кусков.
     #[cfg(test)]
     snap_lose: std::collections::HashSet<u32>,
@@ -718,6 +724,7 @@ impl Session {
             wanted: Default::default(),
             snap_req: None,
             snap_in: None,
+            snap_nonce: 0,
             #[cfg(test)]
             snap_lose: Default::default(),
         })
@@ -889,8 +896,9 @@ impl Session {
         }
         self.snap_in = None;
         self.snap_req = Some(Instant::now());
+        self.snap_nonce = self.snap_nonce.wrapping_add(1);
         if let Some(a) = self.host_addr {
-            self.send(a, &Message::SnapReq);
+            self.send(a, &Message::SnapReq { nonce: self.snap_nonce });
         }
     }
 
@@ -902,10 +910,10 @@ impl Session {
 
     /// Хост: снимок для игрока `id` собран — гость начнёт тянуть куски.
     pub fn offer_snapshot(&mut self, id: NetId, data: Vec<u8>) {
-        self.wanted.remove(&id);
+        let nonce = self.wanted.remove(&id).unwrap_or(0);
         let Some(to) = self.peers.iter().find(|p| p.info.id == id).and_then(|p| p.addr) else { return };
         self.send(to, &Message::SnapInfo { size: data.len() as u32 });
-        self.offers.insert(id, data);
+        self.offers.insert(id, (nonce, data));
     }
 
     /// Хост — всем клиентам, клиент — хосту.
@@ -1098,21 +1106,26 @@ impl Session {
                     self.drop_peer(i, now, events);
                 }
             }
-            Message::SnapReq => {
+            Message::SnapReq { nonce } => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
                 let id = self.peers[i].info.id;
-                if let Some(data) = self.offers.get(&id) {
+                match self.offers.get(&id) {
                     // `SnapInfo` потерялся.
-                    self.send(from, &Message::SnapInfo { size: data.len() as u32 });
-                } else if self.wanted.insert(id) {
-                    events.push(Event::SnapshotWanted(id));
+                    Some((n, data)) if *n == nonce => self.send(from, &Message::SnapInfo { size: data.len() as u32 }),
+                    // Новая просьба (вход, возрождение) — мир собирается заново.
+                    _ if self.wanted.get(&id) != Some(&nonce) => {
+                        self.offers.remove(&id);
+                        self.wanted.insert(id, nonce);
+                        events.push(Event::SnapshotWanted(id));
+                    }
+                    _ => {}
                 }
             }
             Message::SnapGet { index } => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
-                let Some(data) = self.offers.get(&self.peers[i].info.id) else { return };
+                let Some((_, data)) = self.offers.get(&self.peers[i].info.id) else { return };
                 let at = index as usize * SNAP_CHUNK;
                 #[cfg(test)]
                 if self.snap_lose.remove(&index) {
@@ -1251,7 +1264,7 @@ impl Session {
                     self.snap_timers(now);
                 }
             }
-            Message::Ping | Message::Hello { .. } | Message::SnapReq | Message::SnapGet { .. } => {}
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } => {}
         }
     }
 
@@ -1262,7 +1275,7 @@ impl Session {
         let Some(s) = self.snap_in.as_mut() else {
             if self.snap_req.is_some_and(|t| now.saturating_duration_since(t) >= SNAP_REQ_RETRY) {
                 self.snap_req = Some(now);
-                self.send(to, &Message::SnapReq);
+                self.send(to, &Message::SnapReq { nonce: self.snap_nonce });
             }
             return;
         };
@@ -1372,7 +1385,7 @@ mod tests {
             Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0 }),
             Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into() }),
             Message::Cine(Cine::default()),
-            Message::SnapReq,
+            Message::SnapReq { nonce: 3 },
             Message::SnapInfo { size: 1_234_567 },
             Message::SnapGet { index: 99 },
             Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
@@ -1481,6 +1494,10 @@ mod tests {
         assert_eq!(got.as_deref(), Some(&data[..]));
         assert!(host.snap_lose.is_empty(), "все потери переспрошены");
         assert!(client.snapshot_progress().is_none());
+        // Возрождение: новая просьба — хост собирает мир заново, а не отдаёт прежний.
+        client.request_snapshot();
+        let ev = pump(&mut [&mut host, &mut client], 20);
+        assert_eq!(ev[0].iter().filter(|e| matches!(e, Event::SnapshotWanted(_))).count(), 1, "{:?}", ev[0]);
     }
 
     #[test]
