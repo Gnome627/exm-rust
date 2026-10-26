@@ -232,6 +232,8 @@ pub struct Snapshot<'a> {
     /// Платформы-боссы (`Boss02`): погибла ли и узлы, которые у объекта пишет бой (`Runtime` — дописывается, прочие —
     /// заменяют одноимённые).
     pub boss_nodes: HashMap<i32, (bool, Vec<Element>)>,
+    /// Ход машин боя (`PhysicObj`/`Vehicle::SaveRuntimeValues`): скорости, колёса, передача, обороты; прототипы колёс.
+    pub motions: HashMap<i32, (crate::physics::SavedMotion, Vec<String>)>,
     /// Машины с включёнными фарами (`Headlights` в `Runtime`).
     pub headlights: std::collections::HashSet<i32>,
     /// Сколько секунд ещё лежат ящики с временем жизни (`Chest::SaveRuntimeValues`: `ChestLifeTime`).
@@ -461,13 +463,48 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             .set("AngularVelocity", format!("{:.3}", f.angular_velocity))
             .set("NumPathPoint", f.point);
     }
-    // Колёса машины ИИ (`Wheels`): на месте ли каждое.
-    if let Some(u) = s.unit_parts.get(&id).filter(|u| !u.wheels.is_empty()) {
+    // Ход машины (`PhysicObj::SaveRuntimeValues`: скорости — только больше порога, квадрат 0,01; `Vehicle`:
+    // `CurrentGear`, `EngineRPM` — всегда).
+    let motion = s.motions.get(&id);
+    let fast = |v: Vec3| v.length_squared() > 0.01;
+    if let Some((m, _)) = motion {
+        let rt = n.child_or_add("Runtime");
+        if fast(m.lin) {
+            rt.set("LinearVelocity", fmt_vec(m.lin));
+        }
+        if fast(m.ang) {
+            rt.set("AngularVelocity", fmt_vec(m.ang));
+        }
+        if let Some(g) = m.gear {
+            rt.set("CurrentGear", g);
+        }
+        if let Some(r) = m.rpm {
+            rt.set("EngineRPM", format!("{r:.3}"));
+        }
+    }
+    // Колёса (`Vehicle::SaveRuntimeValues` → `Wheels`): на месте ли каждое, у стоящего — узел `Wheel` (`SaveToXML`:
+    // прототип, место, поворот, скорости в `Runtime`).
+    let present = s.unit_parts.get(&id).filter(|u| !u.wheels.is_empty()).map(|u| u.wheels.clone()).or_else(|| motion.map(|(m, _)| m.wheels.iter().map(Option::is_some).collect()));
+    if let Some(present) = present.filter(|p| !p.is_empty()) {
         let rt = n.child_or_add("Runtime");
         rt.children.retain(|c| c.name != "Wheels");
         let ws = rt.add(Element::new("Wheels"));
-        for (i, &on) in u.wheels.iter().enumerate() {
-            ws.add(Element::new("WheelInfo")).set("Id", i).set("present", on as i32);
+        for (i, &on) in present.iter().enumerate() {
+            let info = ws.add(Element::new("WheelInfo"));
+            info.set("Id", i).set("present", on as i32);
+            let Some(((pos, rot, lin, ang), proto)) = motion.filter(|_| on).and_then(|(m, protos)| Some((m.wheels.get(i).copied().flatten()?, protos.get(i)))) else { continue };
+            let wheel = info.add(Element::new("Wheel"));
+            if let Some(p) = proto.filter(|p| !p.is_empty()) {
+                wheel.set("Prototype", p);
+            }
+            wheel.set("Pos", fmt_vec(pos)).set("Rot", fmt_quat(rot));
+            let wrt = wheel.add(Element::new("Runtime"));
+            if fast(lin) {
+                wrt.set("LinearVelocity", fmt_vec(lin));
+            }
+            if fast(ang) {
+                wrt.set("AngularVelocity", fmt_vec(ang));
+            }
         }
     }
     // Фары (`Vehicle::SaveRuntimeValues`: `Headlights`, только включённые).

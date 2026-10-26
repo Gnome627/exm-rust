@@ -1130,7 +1130,9 @@ impl Menu {
                     if let Some(l) = self.page_child(0, lbl) {
                         self.ui.wnds[l].caption = c.label.into();
                     }
-                    self.set_combo(self.page_child(0, cb), c.values.iter().map(|v| v.to_string()).collect(), (c.get)(&s.graphics));
+                    let shown = c.shown();
+                    let at = shown.iter().position(|&v| v == (c.get)(&s.graphics)).unwrap_or(0);
+                    self.set_combo(self.page_child(0, cb), shown.iter().map(|&v| c.values[v].to_string()).collect(), at);
                 }
                 for name in ["sliderFarDistance", "btnFarDistancePrev", "btnFarDistanceNext", "lblFarDistance"] {
                     if let Some(w) = self.page_child(0, name) {
@@ -1726,7 +1728,9 @@ impl Menu {
             name => {
                 // Опция графики движка — сразу.
                 if let Some(c) = GFX_SLOTS.iter().position(|s| s.0 == name).and_then(|slot| crate::graphics::CHOICES.get(slot)) {
-                    (c.set)(&mut self.settings.graphics, i);
+                    // Строка списка — номер среди показанных значений, а не среди всех.
+                    let Some(&v) = c.shown().get(i) else { return };
+                    (c.set)(&mut self.settings.graphics, v);
                     self.acts.push(Act::Settings);
                 }
             }
@@ -2908,7 +2912,7 @@ mod tests {
             if let Some(c) = crate::graphics::CHOICES.get(i) {
                 assert_eq!(m.ui.wnds[m.page_child(0, lbl).unwrap()].caption, c.label);
                 let Kind::Combo(combo) = &m.widgets[&m.page_child(0, cb).unwrap()].kind else { panic!("{cb} не список") };
-                assert_eq!(combo.items.len(), c.values.len());
+                assert_eq!(combo.items.len(), c.shown().len());
             }
         }
         assert!(!visible(&m, "sliderFarDistance"));
@@ -2919,7 +2923,16 @@ mod tests {
         let cb = m.page_child(0, "cbWaterQuality").unwrap();
         m.on_combo(cb, 0);
         assert!(!m.settings.graphics.sun);
-        assert_eq!(m.take_acts(), vec![Act::Settings, Act::Settings]);
+        let cb = m.page_child(0, "cbGrass").unwrap();
+        m.on_combo(cb, 2);
+        assert_eq!(m.settings.graphics.reflections, crate::graphics::Reflections::Ssr);
+        // Сглаживание: без устройства показаны «Выкл» и «MSAA 4x» — вторая строка списка — это 4 выборки.
+        let cb = m.page_child(0, "cbFiltration").unwrap();
+        m.on_combo(cb, 0);
+        assert_eq!(m.settings.graphics.antialiasing, 1);
+        m.on_combo(cb, 1);
+        assert_eq!(m.settings.graphics.antialiasing, 4);
+        assert_eq!(m.take_acts(), vec![Act::Settings; 5]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

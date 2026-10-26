@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.29";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.44";
 
 mod camera;
 mod cinematic;
@@ -26,6 +26,7 @@ mod pilot;
 mod render;
 mod repository;
 mod roads;
+mod smoke;
 mod affix;
 mod anim;
 mod ai;
@@ -62,6 +63,7 @@ mod video;
 mod ragdoll;
 mod loading;
 mod perf;
+mod posteffects;
 
 /// Кадр (в прогоне — шаг с синхронизацией) дольше этого — фриз: о нём отдельная строка с разбивкой. В прогоне порог
 /// задаёт `EXM_LONG_MS` (и любая загрузка с диска тогда печатается).
@@ -446,7 +448,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
+    let mut app = App { net, inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -464,6 +466,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     }
     renderer.graphics = settings.graphics;
     println!("ресурсы загружены за {:.2} с", started.elapsed().as_secs_f32());
+    println!("сглаживание: выборок {} (видеокарта умеет {:?})", settings.graphics.samples(), graphics::supported_samples());
     print_info(&level, Some(&renderer));
 
     let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
@@ -498,6 +501,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     menu.start_game();
                 }
                 let mut death_shown = false;
+                let mut post_watch = PostWatch::default();
                 let mut quit = false;
                 if let Some(dir) = &args.load {
                     (level, drive) = load_game(game, &mut renderer, dir, args.fog)?;
@@ -680,8 +684,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             break;
                         }
                         for l in lines {
-                            if let Some(act) = console_run(&mut console, &l, None, Some(&mut drive)) {
-                                println!("консоль: {act:?} — в прогоне не делается");
+                            match console_run(&mut console, &l, None, Some(&mut drive)) {
+                                Some(ConsoleAct::Post(cmd)) => post_console(&mut console, &mut renderer, (now * 1000.0) as u32, cmd),
+                                Some(act) => println!("консоль: {act:?} — в прогоне не делается"),
+                                None => {}
                             }
                             console_script_io(&mut console, Some(&drive));
                         }
@@ -831,6 +837,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     renderer.remember_camera(&step_camera);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &level, &mut renderer);
+                    // Постэффекты идут каждый шаг (кадр рисуется только в конце), часы — время прогона.
+                    renderer.graphics = menu.settings.graphics;
+                    post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, (now * 1000.0) as u32);
                     // Анимации моделей и частицы идут временем игры и в паузе стоят. Панель города модальная
                     // (`ShowWindow(IW_DLG_MOTHER_PANEL, …, pause)` → `Pause()`, масштаб времени 0): в городе стоят
                     // и они; идут только под катсценой города.
@@ -968,8 +977,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 ui.overlay(mouse, args.size.0 as f32, &mut renderer.ui.sprites);
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
-                renderer.film_on = menu.film() || drive.in_town.is_some();
                 renderer.graphics = menu.settings.graphics;
+                post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, ((steps + 1) as f32 * physics::STEP * 1000.0) as u32);
                 // `EXM_BENCH=сек`: ещё столько секунд кадров как в окне на 144 Гц — шаги мира по накопленному времени,
                 // синхронизация, анимации, интерфейс, подготовка отрисовки и ожидание видеокарты; итог — среднее,
                 // 95-й процентиль и худший кадр по частям. Им меряется работа кадра без синхронизации с монитором.
@@ -989,7 +998,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let mut phys_mark = drive.physics.prof;
                     let mut render_mark = renderer.prof;
                     let _ = perf::take();
-                    for _ in 0..(bench / dt) as usize {
+                    let bench_clock = (steps + 1) as f32 * physics::STEP;
+                    for k in 0..(bench / dt) as usize {
                         let mut f = [0.0f64; 6];
                         let mut t = Instant::now();
                         let mut lap = |slot: usize, f: &mut [f64; 6]| {
@@ -1010,6 +1020,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         camera.look_at(target_at);
                         hud.update(&drive, game, &level);
                         renderer.ui.sprites = hud.sprites();
+                        post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
                         lap(3, &mut f);
                         renderer.render(&view, &camera);
                         lap(4, &mut f);
@@ -1077,6 +1088,19 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
         }
     } else {
         show_standing(game, &level, &mut renderer, true);
+    }
+    // Отражениям SSR нужен прошлый кадр (`render/ssr.rs`): снимок — второй кадр с той же камеры.
+    if renderer.graphics.reflections == graphics::Reflections::Ssr {
+        renderer.render(&target.create_view(&Default::default()), &camera);
+    }
+    // Тени фонарей («Улучшенные» источники света) набирают кэш граней за несколько кадров (`render/lights.rs`).
+    if renderer.graphics.lights == graphics::Lights::Improved {
+        for _ in 0..40 {
+            renderer.render(&target.create_view(&Default::default()), &camera);
+            if !renderer.lights.building() {
+                break;
+            }
+        }
     }
     renderer.render(&target.create_view(&Default::default()), &camera);
     // EXM_PROFILE: сколько стоит кадр отрисовки — подготовка на процессоре и кадр целиком с
@@ -1218,6 +1242,7 @@ struct App {
     focused: bool,
     /// Запуск — время в `exm_perf.log`.
     started: Instant,
+    post_watch: PostWatch,
     /// Идущий ролик (`m_playingVideo`): проигрыватель, поток звука, что делать по концу.
     video: Option<Playing>,
     /// Ролики запуска (`video00…video03` при `autoPlayVideo`): следующий номер (`videoNum`).
@@ -1445,6 +1470,12 @@ impl App {
             println!("консоль: {act:?}");
             match act {
                 ConsoleAct::Quit => event_loop.exit(),
+                ConsoleAct::Post(cmd) => {
+                    let now = self.started.elapsed().as_millis() as u32;
+                    if let Some(st) = self.state.as_mut() {
+                        post_console(&mut self.console, &mut st.renderer, now, cmd);
+                    }
+                }
                 // `LoadMapFromConsole`: карта заново, скрипты заново.
                 ConsoleAct::Map(name) => {
                     if !self.game.root.join("data/maps").join(&name).is_dir() {
@@ -2383,12 +2414,11 @@ impl App {
                         }
                         // Консоль — поверх всего (`Application::Render`: после интерфейса).
                         self.console.sprites(1920.0, 1080.0, self.started.elapsed().as_millis() as u64, &mut state.renderer.ui.sprites);
-                        // Плёнка: под меню игры и в городе (`OnEnterTown`: `BWFadeIn` + `Shift`, `OnLeaveTown` — гаснет).
-                        let in_town = state.drive.as_ref().is_some_and(|d| d.in_town.is_some());
-                        state.renderer.film_on = self.menu.as_ref().is_some_and(|m| m.film()) || in_town;
                         if let Some(m) = self.menu.as_ref() {
                             state.renderer.graphics = m.settings.graphics;
                         }
+                        let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
+                        post_frame(&mut state.renderer, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         state.renderer.render(&view, &state.camera);
                         let draw = drawing.elapsed().as_secs_f64();
                         self.meter.2 += draw;
@@ -2816,7 +2846,7 @@ fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
     let sh = script.shared.borrow();
     let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
     println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new(), path: None })
+    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new(), path: None, motion: None })
 }
 
 /// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
@@ -2854,7 +2884,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if level.player.is_none() {
         if let Some(p) = carry.passed.as_ref() {
             let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
-            level.player = car.map(|e| level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new(), path: None });
+            level.player = car.map(|e| level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new(), path: None, motion: None });
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;
@@ -2979,7 +3009,7 @@ fn digit(code: KeyCode) -> Option<usize> {
 
 /// Команды консоли, которые есть в движке: свои консоли (`ConsoleImp::conCommands`) и игры (`Application`,
 /// `CMiracle3d`: выход, карта, переезд, сейвы, постэффект).
-const CONSOLE_COMMANDS: [&str; 14] = ["conClear", "conDump", "conCVarList", "conCmdList", "conDebug", "conExec", "conScript", "quit", "exit", "map", "nextmap", "load", "save", "g_postEffect"];
+const CONSOLE_COMMANDS: [&str; 17] = ["conClear", "conDump", "conCVarList", "conCmdList", "conDebug", "conExec", "conScript", "quit", "exit", "map", "nextmap", "load", "save", "g_postEffectReload", "g_postEffect", "g_postEffectSetParam", "g_postEffectKill"];
 
 /// Консоль игры: команды, переменные — строки `config.cfg` (имена как в файле, по порядку `strcmp`, как
 /// `RegisterCVar`), их значения при запуске, доля экрана `consoleScreenSize`.
@@ -3009,6 +3039,67 @@ enum ConsoleAct {
     NextMap(String),
     Load(String),
     Save(String),
+    /// Команды постэффектов (`g_postEffect…`, `CMiracle3d::HandleConsoleCommand` 4128–4131): их исполняет рендер.
+    Post(PostCmd),
+}
+
+#[derive(Debug)]
+enum PostCmd {
+    Ask(posteffects::Ask),
+    /// `g_postEffectSetParam имя` без значения — показать.
+    Get(String),
+}
+
+/// Что постэффекты помнят между кадрами: окно урона (`IgrokaMochatWnd`) и было ли меню игры с плёнкой.
+#[derive(Default)]
+struct PostWatch {
+    damage: posteffects::DamageWatch,
+    menu_film: bool,
+}
+
+/// Постэффекты кадра: просьбы боя (погода, город, гибель — в порядке вызовов), окна урона и меню игры
+/// (`OnChangeGameMenuMode`: `BWFadeIn`/`BWFadeOut`, после гибели — нет) — менеджеру, потом ход моделей к часам `now`, мс.
+fn post_frame(renderer: &mut Renderer, drive: Option<&mut Drive>, menu_film: bool, watch: &mut PostWatch, now: u32) {
+    let mut asks = Vec::new();
+    let mut dead = false;
+    if let Some(d) = drive {
+        dead = d.game_over;
+        asks.append(&mut d.post_asks);
+        watch.damage.frame(d.player_hits.iter().map(|h| (h.seq, h.kind, h.damage, h.from.is_some())), &mut asks);
+    }
+    if menu_film != watch.menu_film {
+        watch.menu_film = menu_film;
+        if !dead {
+            asks.extend(if menu_film { posteffects::fade_in() } else { posteffects::fade_out() });
+        }
+    }
+    // `EXM_DEBUG_POST=1`: каждая просьба с ответом и что идёт после неё.
+    let debug = std::env::var_os("EXM_DEBUG_POST").is_some() && !asks.is_empty();
+    let shown = debug.then(|| format!("{asks:?}"));
+    let done = renderer.post_ask(now, asks);
+    renderer.post_tick(now);
+    if let Some(s) = shown {
+        println!("постэффекты {:.2} с: {s} → {done:?}, идут {:?}", now as f32 / 1000.0, renderer.post.running());
+    }
+}
+
+/// Команда постэффектов консоли — рендеру, ответ — в консоль словами оригинала.
+fn post_console(c: &mut console::Console, renderer: &mut Renderer, now: u32, cmd: PostCmd) {
+    match cmd {
+        PostCmd::Get(name) => match renderer.post.get(&name) {
+            Some(v) => c.print(&format!("{name} = {v}\n")),
+            None => c.print(&format!("Param {name} not exist\n")),
+        },
+        PostCmd::Ask(ask) => {
+            let done = renderer.post_ask(now, [ask.clone()]).first().copied().unwrap_or(false);
+            match ask {
+                posteffects::Ask::Add(name, _) if !done => c.print(&format!("there is no effect with name '{name}'\n")),
+                posteffects::Ask::Kill(name) if !done => c.print(&format!("there is no effect with name '{name}' or effect not running\n")),
+                posteffects::Ask::Set(name, v) => c.print(&if done { format!("{name} set to {v}\n") } else { format!("Param {name} not exist\n") }),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Просьбы скриптов к консоли (`g_Console`): вывод, строки как набранные, команды, открыть, очистить, размер.
@@ -3137,10 +3228,20 @@ fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, dr
             Some(f) => return Some(ConsoleAct::Save(f.to_string())),
             None => c.print("Usage: /save <file_name>\n"),
         },
-        "g_postEffect" => match (tokens.get(1), script) {
-            (Some(e), Some(script)) => script.shared.borrow_mut().post_effect = Some(e.to_string()),
-            (None, _) => c.print("input name of effect\n"),
-            _ => {}
+        "g_postEffectReload" => return Some(ConsoleAct::Post(PostCmd::Ask(posteffects::Ask::Reload))),
+        "g_postEffect" => match tokens.get(1) {
+            Some(e) => return Some(ConsoleAct::Post(PostCmd::Ask(posteffects::Ask::Add(e.to_string(), tokens.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0))))),
+            None => c.print("input name of effect\n"),
+        },
+        "g_postEffectSetParam" => match (tokens.get(1), tokens.get(2), tokens.len()) {
+            (None, ..) => c.print("input name of param\n"),
+            (Some(n), None, _) => return Some(ConsoleAct::Post(PostCmd::Get(n.to_string()))),
+            (Some(n), Some(v), 3) => return Some(ConsoleAct::Post(PostCmd::Ask(posteffects::Ask::Set(n.to_string(), v.parse().unwrap_or(0.0))))),
+            _ => c.print("too many parameters\n"),
+        },
+        "g_postEffectKill" => match tokens.get(1) {
+            Some(e) => return Some(ConsoleAct::Post(PostCmd::Ask(posteffects::Ask::Kill(e.to_string())))),
+            None => c.print("input name of effect\n"),
         },
         _ => {
             let Some(cvar) = c.cvars.iter().find(|v| v.as_str() == name).cloned() else {

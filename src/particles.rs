@@ -1432,6 +1432,23 @@ impl Particles {
         out
     }
 
+    /// Номер системы `id` (загружается при первой просьбе) — для своих билбордов (`billboards`).
+    pub fn system_index(&mut self, game: &Game, id: &str) -> Option<usize> {
+        self.system(game, id)
+    }
+
+    /// Билборды к камере текстурой, смешиванием и светом системы `sys` — клубы дымовой завесы (`smoke.rs`): середина,
+    /// половина стороны, цвет D3DCOLOR. Рисуются в данном порядке (дальние — раньше).
+    pub fn billboards(&self, sys: usize, items: &[(Vec3, f32, u32)], right: Vec3, up: Vec3, out: &mut Frame) {
+        let Some(s) = self.systems.get(sys) else { return };
+        let q = [-up - right, -up + right, right + up, up - right];
+        let mut v = Vec::with_capacity(items.len() * 6);
+        for &(o, size, clr) in items {
+            Self::quad(&mut v, q.map(|c| o + c * size), [clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], s.shader as f32);
+        }
+        Self::push(out, s, true, &v);
+    }
+
     fn push(out: &mut Frame, sys: &System, depth: bool, verts: &[Vertex]) {
         if verts.is_empty() {
             return;

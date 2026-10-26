@@ -1126,6 +1126,11 @@ impl Unit {
 
     /// Передать рендеру положения частей и колёс.
     fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32) {
+        // Части машины — одна группа для теней её фар (`Renderer::set_dynamic_group`).
+        let group = self.car.body().into_raw_parts().0;
+        for h in self.parts.iter().chain(&self.wheels).filter_map(|p| p.handle) {
+            renderer.set_dynamic_group(h, group);
+        }
         let hidden = Mat4::from_scale(Vec3::ZERO);
         if let Some(skin) = self.skin_pending.take() {
             // `Vehicle::SetSkin`: номер объекта, частям и колёсам — если их модель его носит (`HasPartSkin`).
@@ -1277,6 +1282,12 @@ impl Unit {
 fn debug_ai() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("EXM_DEBUG_AI").is_ok_and(|v| v != "0"))
+}
+
+/// `EXM_DEBUG_SMOKE=1`: выпуск облаков завесы и раз в секунду — их радиус и кто в дыму.
+fn debug_smoke() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("EXM_DEBUG_SMOKE").is_ok_and(|v| v != "0"))
 }
 
 /// Взгляд роли на мир (`combat::View`): машины — из боя и физики, остальное — из реестра.
@@ -1879,6 +1890,9 @@ pub struct Drive {
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
+    /// Фонари `LightObj` по объекту реестра (`Renderer::add_lamp`) и снятые до кадра.
+    placed_lamps: HashMap<i32, u64>,
+    lamps_out: Vec<u64>,
     node_moves: Vec<(u64, Mat4)>,
     splash_free: Vec<u64>,
     /// Следы колёс (`WheelTraceMgr`) и номер шага для них (`m_lastFramestamp`: пропущенный шаг обрывает след).
@@ -1894,6 +1908,10 @@ pub struct Drive {
     tracers: Vec<(Vec3, Vec3, f32, Option<physics::RigidBodyHandle>)>,
     /// Трассеры пуль — эффекты `TracerEffect` (`BulletLauncher::_LaunchShells`, `Bullet::Update`, `SpecifyTracer`).
     tracer_fx: Vec<TracerFx>,
+    /// Облака дымовой завесы (`smoke.rs`) и кто в них сейчас: машины ИИ по номерам `others`, турели по номерам `turrets`.
+    smoke: Vec<crate::smoke::Cloud>,
+    smoked: Vec<bool>,
+    smoked_turrets: Vec<bool>,
     seed: u32,
     pub shots: u32,
     pub hits: u32,
@@ -1917,6 +1935,8 @@ pub struct Drive {
     /// Удары по игроку с прошлого кадра интерфейса; их забирает интерфейс.
     pub player_hits: Vec<PlayerHit>,
     player_hits_total: u64,
+    /// Просьбы боя к постэффектам (`posteffects.rs`) по порядку вызовов оригинала: погода, город, гибель; их забирает кадр.
+    pub post_asks: Vec<crate::posteffects::Ask>,
     /// Скрипты игры и триггеры карты; объект реестра у игрока (0) и у чужих машин (`i + 1`).
     pub script: Option<Script>,
     entities: Vec<Option<i32>>,
@@ -2092,6 +2112,10 @@ impl Drive {
         player.set_headlights(start.headlights);
         player.load_anims(&start.anims);
         player.load_groups(game, renderer, &start.groups);
+        // Ход из сейва (`LoadRuntimeValues`): машина едет дальше, как ехала.
+        if let Some(m) = start.motion.as_ref().filter(|_| place.is_none()) {
+            physics.set_saved_motion(&mut player.car, m);
+        }
         let mut others = Vec::new();
         for other in &level.vehicles {
             // Части из сцены (сейв: что выдал генератор), здоровье — из сейва.
@@ -2107,6 +2131,9 @@ impl Drive {
                     }
                     unit.load_anims(&other.anims);
                     unit.load_groups(game, renderer, &other.groups);
+                    if let Some(m) = &other.motion {
+                        physics.set_saved_motion(&mut unit.car, m);
+                    }
                     others.push(unit);
                 }
                 Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
@@ -2299,8 +2326,13 @@ impl Drive {
             input: crate::sim::PlayerInput::default(),
             tracers: Vec::new(),
             tracer_fx: Vec::new(),
+            smoke: Vec::new(),
+            smoked: Vec::new(),
+            smoked_turrets: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
+            placed_lamps: HashMap::new(),
+            lamps_out: Vec::new(),
             node_moves: Vec::new(),
             splash_free: Vec::new(),
             traces: Default::default(),
@@ -2323,6 +2355,7 @@ impl Drive {
             dead_call: None,
             player_hits: Vec::new(),
             player_hits_total: 0,
+            post_asks: Vec::new(),
             script: None,
             entities: Vec::new(),
             deaths: Vec::new(),
@@ -2676,6 +2709,8 @@ impl Drive {
             Who::Player => {
                 self.game_over = true;
                 self.dead_call = Some(chassis.w_axis.truncate());
+                // `Vehicle::_SetDeadStatus` машины игрока: постэффекты урона гаснут, идёт `Dead`.
+                self.post_asks.extend(crate::posteffects::dead());
                 println!("машина игрока уничтожена");
             }
             _ => self.destroyed[1] += 1,
@@ -2921,6 +2956,8 @@ impl Drive {
         self.town_ride = None;
         self.in_town = Some(t);
         self.town_entered = true;
+        // `TruxxUiManager::OnEnterTown`: плёнка на всё время в городе.
+        self.post_asks.extend(crate::posteffects::fade_in());
         // Машина остаётся в локации въезда (`Location` не видит её выхода, пока она в городе): после выезда подсказка
         // «Нажмите гудок…» не повторяется — она только на новый вход в локацию (`Town::_OnObjectEntersLocation`).
         self.near_town = Some(t);
@@ -2941,7 +2978,9 @@ impl Drive {
             // `OnLeaveTown`: время суток пересчитывается, и если за время в городе оно сменилось — сообщение
             // `66563` с номером 10 + время суток (`fm_sunrise`, `fm_day`, `fm_sunset`, `fm_night`).
             if let Some(w) = self.weather.as_mut() {
-                if w.update_day_time(sh.world.time.list()) {
+                let changed = w.update_day_time(sh.world.time.list());
+                self.post_asks.extend(w.post_asks());
+                if changed {
                     let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
                     println!("сообщение: {text}");
                     sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
@@ -2952,6 +2991,9 @@ impl Drive {
             let map = sh.world.level_name.clone();
             sh.levels.save_prices(&map, &town.name, prices);
         }
+        // Конец `OnLeaveTown`: плёнка гаснет — уже после перезагрузки постэффектов погодой выше; возвращать после `Reload`
+        // нечего, и тонировка остаётся погодной (у оригинала пропадала — `posteffects::PostEffects::start`).
+        self.post_asks.extend(crate::posteffects::fade_out());
         // `SendVehicleOff`: счётчик въезда — 0, путь выезда — путь игрока (по его концу ворота закроются).
         self.towns[t].entering = 0;
         if town.exit.vehicle.is_empty() {
@@ -3219,6 +3261,9 @@ impl Drive {
         // Брызги колёс: отпущенные доигрывают, новые рождаются, живые едут за точкой касания.
         for key in std::mem::take(&mut self.splash_free) {
             renderer.free_node(key);
+        }
+        for key in std::mem::take(&mut self.lamps_out) {
+            renderer.remove_lamp(key);
         }
         for (key, m) in std::mem::take(&mut self.node_moves) {
             renderer.move_node(key, m);
@@ -4056,9 +4101,90 @@ impl Drive {
                         }
                     }
                 }
+                GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from),
                 GunKind::Idle => {}
             }
         }
+    }
+
+    /// Выстрел дымовой завесы (`LocationPusher::_LaunchShells`): локация — позади машины, в `LookRadius + полдлины + 4`
+    /// от её середины, и смотрит туда же, где эффект выпуска (`CreateEffectNode`); у турели — у орудия. Само облако —
+    /// своё (`smoke.rs`, решение пользователя 26.10.2026).
+    fn launch_smoke(&mut self, game: &Game, level: &Level, who: Who, shell: &str, muzzle: Vec3) {
+        let look = game.prototype_f32(shell, "LookRadius").unwrap_or(10.0);
+        let place = match self.unit(who) {
+            Some(u) => {
+                let m = self.physics.car_transform(&u.car);
+                let dir = m.z_axis.truncate().normalize_or(Vec3::Z);
+                let at = m.w_axis.truncate() - dir * (look + u.size.z * 0.5 + 4.0);
+                Mat4::from_rotation_translation(Quat::from_mat4(&m), at)
+            }
+            None => Mat4::from_translation(muzzle),
+        };
+        let at = place.w_axis.truncate();
+        if let Some(effect) = game.prototype_attr(shell, "Effect").map(str::trim).filter(|e| !e.is_empty()) {
+            self.effects.push((effect.to_string(), place));
+        }
+        let activate = game.prototype_f32(shell, "ActivateTime").unwrap_or(0.0);
+        let ttl = game.prototype_f32(shell, "TTL").unwrap_or(10.0);
+        let ground = |x: f32, z: f32| level.terrain.height(x, z);
+        let center = Vec3::new(at.x, ground(at.x, at.z), at.z);
+        if self.smoke.iter_mut().any(|c| c.renew(center, ttl)) {
+            if debug_smoke() {
+                println!("  завеса: выпуск у {:.0} {:.0} — облако рядом продлено на {ttl} с", center.x, center.z);
+            }
+            return;
+        }
+        if debug_smoke() {
+            println!("  завеса: облако у {:.0} {:.0} {:.0}, включится через {activate} с, проживёт {ttl} с", center.x, center.y, center.z);
+        }
+        let seed = &mut self.seed;
+        self.smoke.push(crate::smoke::Cloud::new(center, look, activate, ttl, ground, &mut || uniform(seed)));
+    }
+
+    /// Облака завесы за шаг и кто в них (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): машины ИИ (не игрок, как
+    /// `!bIsControlledByPlayer`) и турели — их в облаке оригинал не трогал, по просьбе пользователя слепнут и они.
+    fn step_smoke(&mut self) {
+        for c in &mut self.smoke {
+            c.update(physics::STEP);
+        }
+        self.smoke.retain(|c| c.alive());
+        let covered = |p: Vec3, size: f32| self.smoke.iter().any(|c| c.covers(p, size));
+        self.smoked = self.others.iter().map(|u| !u.dead && !u.gone && covered(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius)).collect();
+        self.smoked_turrets = self.turrets.iter().map(|t| covered(t.world.w_axis.truncate(), 0.0)).collect();
+        if debug_smoke() && !self.smoke.is_empty() && self.clock.fract() < physics::STEP as f64 {
+            let radii: Vec<String> = self.smoke.iter().map(|c| format!("{:.0}", c.radius())).collect();
+            let inside: Vec<String> = (0..self.others.len()).filter(|&i| self.smoked[i]).map(|i| {
+                let u = &self.others[i];
+                format!("№{i} {:.0} км/ч", self.physics.car_velocity(&u.car).length() * 3.6)
+            }).collect();
+            println!("  завеса {:.0} с: облаков {} (радиусы {}), в дыму: {}, турелей {}", self.clock, self.smoke.len(), radii.join(", "), if inside.is_empty() { "никого".to_string() } else { inside.join(", ") }, self.smoked_turrets.iter().filter(|s| **s).count());
+        }
+    }
+
+    /// Машина ИИ в облаке не видит дороги (`_DriveBySteeringForce` не зовётся): руль замирает, а газ — по просьбе
+    /// пользователя — становится тормозом, пока машина не поползёт не быстрее `smoke::CRAWL`.
+    fn smoke_blind_drivers(&mut self) {
+        for i in 0..self.others.len() {
+            if !self.smoked.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let u = &self.others[i];
+            let m = self.physics.car_transform(&u.car);
+            let ahead = self.physics.car_velocity(&u.car).dot(m.z_axis.truncate());
+            let steer = u.car.pilot.map_or(0.0, |p| p.steer);
+            let throttle = if ahead.abs() > crate::smoke::CRAWL { -ahead.signum() } else { 0.0 };
+            self.others[i].car.pilot = Some(physics::Input { throttle, steer, handbrake: false, auto_brake: true });
+        }
+    }
+
+    /// Клубы завесы — рендеру, каждый кадр.
+    fn sync_smoke(&self, game: &Game, renderer: &mut Renderer) {
+        let mut puffs = Vec::new();
+        for c in &self.smoke {
+            c.puffs(&mut puffs);
+        }
+        renderer.set_smoke(game, puffs);
     }
 
     /// Орудие достаёт точку и смотрит на неё (`Gun::PointIsReachable`, `isLookAtPoint`): точка в
@@ -4376,6 +4502,10 @@ impl Drive {
         // Узлы `SgNodeObj` сейва (`ModelFile`: пожар Глухоя) — тоже: без этого огонь пропадал после загрузки.
         let dummies: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "DummyObject" | "SgNodeObj") && e.model.is_some()).map(|e| e.id).collect();
         w.created.extend(dummies);
+        // Фонари сцены (`LightObj`, дети столбов: `LightObject2` → свет `LS_LIGHT_TEST2`) — тем же путём; горят по погоде
+        // (`Renderer::set_lamps`).
+        let lamps: Vec<i32> = w.entities.iter().filter(|e| e.alive && e.class == "LightObj").map(|e| e.id).collect();
+        w.created.extend(lamps);
         // Пешеходы сцены (`PhysicUnit` с путями `PathsNames`) — тем же путём, что у `CreateHuman`: модель ходит, пули их
         // находят, гибель делает куклу.
         let walkers: Vec<i32> = w.walkers.keys().copied().filter(|&id| w.get(id).is_some_and(|e| e.alive)).collect();
@@ -4575,6 +4705,7 @@ impl Drive {
                         w.set_calm();
                     }
                     w.update_day_time(sh.world.time.list());
+                    self.post_asks.extend(w.post_asks());
                     println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
                 }
                 // Машины сцены (`ComplexPhysicObjPrototypeInfo::CreateObject` → `SetRandomSkin`, потом свойства
@@ -4750,6 +4881,15 @@ impl Drive {
                 .chain(self.pending_unit_parts(game, &sh.world))
                 .collect(),
             ais: &sh.ais,
+            motions: std::iter::once(Who::Player)
+                .chain((0..self.others.len()).map(Who::Other))
+                .filter_map(|who| {
+                    let u = self.unit(who).filter(|u| !u.gone && !u.is_boss())?;
+                    let id = self.entity_of(who)?;
+                    let protos = u.wheels.iter().map(|w| w.prototype.clone()).collect();
+                    Some((id, (self.physics.saved_motion(&u.car), protos)))
+                })
+                .collect(),
             chest_life: self.chests.iter().filter(|c| !c.gone).filter_map(|c| Some((c.entity, c.life?))).collect(),
             headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
             part_anims: anims,
@@ -5186,6 +5326,9 @@ impl Drive {
                     if let Some(key) = self.placed_nodes.remove(&id) {
                         self.splash_free.push(key);
                     }
+                    if let Some(key) = self.placed_lamps.remove(&id) {
+                        self.lamps_out.push(key);
+                    }
                 }
                 Command::ExternalPath(id, path) => {
                     if let Some(who) = self.who_of(id).filter(|w| matches!(w, Who::Player | Who::Other(_))) {
@@ -5358,7 +5501,8 @@ impl Drive {
         for i in 0..self.others.len() {
             let Some(id) = self.entity_of(Who::Other(i)) else { continue };
             let Some(team) = sh.team_of(id).filter(|_| !self.others[i].dead) else { continue };
-            if sh.fighters.get(&id).is_some_and(|f| f.attacking) {
+            // В дыму завесы (`smoke.rs`) машина врагов не замечает.
+            if sh.fighters.get(&id).is_some_and(|f| f.attacking) || self.smoked.get(i).copied().unwrap_or(false) {
                 continue;
             }
             let unit = &mut self.others[i];
@@ -5528,6 +5672,11 @@ impl Drive {
             // орудия не наводятся и не стреляют.
             let distracted = |id: i32| self.script.as_ref().is_some_and(|s| s.shared.borrow().world.distractable.contains(&id));
             if self.entity_of(Who::Other(i)).is_some_and(|id| self.ext_paths.contains_key(&id) && !distracted(id)) {
+                (aim, enable) = (None, false);
+            }
+            // В дыму завесы не стреляет (`FireFromWeaponsIfPossible`: `GetInSmokeScreenMode` — `enable = false`) и, по
+            // решению пользователя 26.10.2026, не видит цель — орудия не наводятся.
+            if self.smoked.get(i).copied().unwrap_or(false) {
                 (aim, enable) = (None, false);
             }
             self.work_guns(game, level, Who::Other(i), chassis, aim, enable, gate);
@@ -5899,6 +6048,7 @@ impl Drive {
             }
             let before = w.day_time;
             w.update_day_time(sh.world.time.list());
+            self.post_asks.extend(w.post_asks());
             if w.stale || before != w.day_time {
                 println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
             }
@@ -5927,6 +6077,7 @@ impl Drive {
             ambient: w.color(weather::AMBIENT),
             diffuse: w.color(weather::DIFFUSE),
             plant: w.color(weather::PLANT),
+            specular: w.color(weather::SPECULAR),
             sun: w.sun_dir(),
             shadows,
             shadow_transparency,
@@ -5935,6 +6086,13 @@ impl Drive {
             stars: w.day_time == weather::NIGHT,
             inclement: w.kind().inclement.is_some(),
         });
+        // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
+        // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
+        let night = w.day_time == weather::NIGHT;
+        renderer.set_lamps(game, !shadows);
+        for u in self.others.iter_mut().filter(|u| !u.dead) {
+            u.set_headlights(night);
+        }
     }
 
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
@@ -6016,6 +6174,14 @@ impl Drive {
                     let model = e.and_then(|e| e.model.clone()).or_else(|| game.prototype_model(&proto).map(str::to_ascii_lowercase));
                     (model, e.map_or(1.0, |e| e.scale), e.map_or(0, |e| e.skin.max(0) as usize))
                 };
+                // Фонарь (`LightObj`: узел со светом `LS_*` или эффектом `ET_LS_*`) — горит, пока погода гасит тени.
+                if game.prototype_attr(&proto, "Class") == Some("LightObj") {
+                    if let Some(m) = model.as_ref() {
+                        let key = renderer.add_lamp(game, m, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                        self.placed_lamps.insert(id, key);
+                    }
+                    continue;
+                }
                 // Узел — эффект (`SgNodeObject::SetSgNode` с именем из `effects.xml`): постоянный узел частиц и звука на месте.
                 if let Some(effect) = model.as_ref().filter(|m| game.model_file(m).is_none()).map(|m| m.to_ascii_uppercase()).filter(|m| renderer.has_effect(m)) {
                     let key = renderer.start_node(game, &effect, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
@@ -6115,6 +6281,7 @@ impl Drive {
         for s in &mut self.splinters {
             s.2 -= physics::STEP;
         }
+        self.step_smoke();
         self.notice_enemies();
         self.update_fight();
         self.radio_subscribe();
@@ -6210,6 +6377,10 @@ impl Drive {
                 // Сеть: у гостя турели молчат — по нему стреляют турели хоста.
                 self.turrets[i].enemy = found.filter(|_| self.net.as_ref().is_none_or(|n| n.host));
             }
+            // Турель в дыму завесы (`smoke.rs`, решение пользователя 26.10.2026) цель теряет.
+            if self.smoked_turrets.get(i).copied().unwrap_or(false) {
+                self.turrets[i].enemy = None;
+            }
             let (world, range, enemy) = (self.turrets[i].world, self.turrets[i].gun.spec.firing_range, self.turrets[i].enemy.filter(|&w| self.alive(w)));
             let mut clear = false;
             let mut seen_at = Vec3::ZERO;
@@ -6264,6 +6435,7 @@ impl Drive {
             sub = now;
         };
         self.run_scripts(game, level, physics::STEP);
+        self.smoke_blind_drivers();
         part(0, &mut self.ai_prof);
         self.met_targets();
         self.town_cinematic_events(level);
@@ -6473,6 +6645,7 @@ impl Drive {
             renderer.release_dynamic(h);
         }
         self.sync_weather(game, level, renderer);
+        self.sync_smoke(game, renderer);
         lap(2, &mut self.sync_prof);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`).
         let hidden = Mat4::from_scale(Vec3::ZERO);
@@ -8734,6 +8907,25 @@ impl Drive {
             self.effects.push((e, center));
         }
         self.break_ropes(game, level, renderer, ev.placement, !ev.removed);
+        let owner = self.script.as_ref().and_then(|s| s.shared.borrow().world.find(&p.object));
+        if let Some(owner) = owner.filter(|_| !p.object.is_empty()) {
+            self.stifle_lights(renderer, owner);
+        }
+    }
+
+    /// `BreakableObject::_StifleChildLights`: фонари сорванного или снесённого столба гаснут насовсем (`Remove`).
+    fn stifle_lights(&mut self, renderer: &mut Renderer, owner: i32) {
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let children = sh.world.get(owner).map(|e| e.children.clone()).unwrap_or_default();
+        for c in children {
+            if sh.world.get(c).is_some_and(|e| e.alive && e.class == "LightObj") {
+                sh.world.remove(c);
+                if let Some(key) = self.placed_lamps.remove(&c) {
+                    renderer.remove_lamp(key);
+                }
+            }
+        }
     }
 
     /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта (`CreateNewObject`: его твёрдая модель — не ломаемое
@@ -8773,6 +8965,7 @@ impl Drive {
         if let Some(blast) = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())).filter(|_| destroyed) {
             self.waves.push(Wave { at: pos, blast, attacker: None, gun: None });
         }
+        self.stifle_lights(renderer, id);
     }
 
     /// Команда дронов босса и сколько в ней живых машин (`m_droneTeam->GetNumVehicles`).

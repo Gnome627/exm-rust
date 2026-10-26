@@ -130,7 +130,7 @@ impl Settings {
             music: num("mus_Volume", 100.0) as i32,
             effects: num("snd_3dVolume", 100.0) as i32,
             speech: num("snd_2dVolume", 100.0) as i32,
-            graphics: crate::graphics::Graphics { brightness: num("gammaGamma", 0.5).clamp(0.0, 1.0), ..Default::default() },
+            graphics: crate::graphics::Graphics { brightness: num("gammaGamma", 0.5).clamp(0.0, 1.0), bloom: num("g_postEffectBloom", 2.0).clamp(0.0, 2.0) as u32, ..Default::default() },
             difficulty: 1,
             mouse_sensitivity: 0.5,
             flip_x: false,

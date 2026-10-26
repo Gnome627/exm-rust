@@ -1,6 +1,6 @@
 //! Опции графики движка: то, что окно видео (`VideoOptionsWnd`) действительно меняет в картинке. Опций оригинала
-//! (качество графики, воды, травы, теней, фильтрация, свечение, сглаживание, дальность) здесь нет: движок их не
-//! делает, и окно их не показывает.
+//! (качество графики, воды, травы, теней, фильтрация, свечение, дальность) здесь нет: движок их не делает, и окно их
+//! не показывает. Сглаживание — своё: MSAA с выбором числа выборок.
 //!
 //! Опция — строка таблицы [`CHOICES`]: подпись, имена значений, ключ записи в `exm_profile/config.xml`, чтение и
 //! запись поля. Окно видео строит строки по таблице, настройки пишут и читают по ней же, рендер берёт готовую
@@ -18,18 +18,66 @@ pub enum Lighting {
     Enhanced,
 }
 
+/// Отражения на блестящих моделях (машины, стёкла, металл) и на воде.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reflections {
+    /// Как у оригинала: кубическая карта материала (`texCUBE` шаблона CR, `lerp(color, Cubemap, Reflection)`);
+    /// вода — цвет неба погоды.
+    Cubemap,
+    /// Лёгкое: вместо неподвижной кубической карты — небо и земля погоды (цвет неба, туман у горизонта, лайтмап
+    /// снизу). Меняется с временем суток — ночью машина не отражает дневное небо; выборок не больше, чем у кубической.
+    Sky,
+    /// Отражения в экранном пространстве (screen space reflections): луч отражения идёт по глубине прошлого кадра
+    /// и берёт его цвет. Мимо экрана, в небо и за спину камеры — кубическая карта, как у оригинала.
+    Ssr,
+}
+
+/// Источники света: фонари на столбах (`LightObj`, включаются, когда погода гасит тени) и фары машин (прожектор
+/// `SgProjectorNode` на `LP_PROJECTOR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lights {
+    /// Как у оригинала (`LightsServer`, `ProjectorsServer`, шейдеры `lslight.fx`, `objectlight.fx`, `objectprojector.fx`):
+    /// освещённое светлеет до двух раз (смешивание `DESTCOLOR, ONE`: кадр × (1 + свет)), сквозь препятствия, без теней.
+    Original,
+    /// Свет ложится на цвет поверхности (текстура × свет) с затуханием по расстоянию, а предметы на его пути отбрасывают
+    /// тень: у фонаря — кубическая карта теней на шесть граней, у фары — карта по её конусу.
+    Improved,
+}
+
+/// Значения опции «Сглаживание» по порядку: выборок на точку (1 — выкл). У оригинала — `r_multiSamplesNum` до 8.
+pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
+
+/// Числа выборок, которые видеокарта умеет для всех целей сцены (цвет кадра и глубина). Пока устройства нет (тесты,
+/// меню до окна) — гарантированные WebGPU 1 и 4.
+static SUPPORTED_SAMPLES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+/// Записать умения видеокарты (`render::create_device`); повторная запись (второе устройство) не меняет первую.
+pub fn set_supported_samples(counts: Vec<u32>) {
+    let _ = SUPPORTED_SAMPLES.set(counts);
+}
+
+pub fn supported_samples() -> &'static [u32] {
+    SUPPORTED_SAMPLES.get().map_or(&[1, 4], |v| v.as_slice())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
     pub lighting: Lighting,
+    pub reflections: Reflections,
+    pub lights: Lights,
+    /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок; рисует рендер [`Graphics::samples`].
+    pub antialiasing: u32,
     /// Солнце на небе: диск и ореол, за облаками тускнеет.
     pub sun: bool,
+    /// Блум постэффектов (`g_postEffectBloom` оригинала): 0 — нет, 1 — размытие в четверть экрана, 2 — в половину.
+    pub bloom: u32,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
     pub brightness: f32,
 }
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, sun: true, brightness: 0.5 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5 }
     }
 }
 
@@ -41,6 +89,19 @@ pub struct Choice {
     pub values: &'static [&'static str],
     pub get: fn(&Graphics) -> usize,
     pub set: fn(&mut Graphics, usize),
+    /// Значение доступно на этом компьютере (MSAA 8× умеет не всякая видеокарта); недоступные окно не показывает.
+    pub allowed: fn(usize) -> bool,
+}
+
+impl Choice {
+    /// Номера значений, которые показывает окно, по порядку.
+    pub fn shown(&self) -> Vec<usize> {
+        (0..self.values.len()).filter(|&i| (self.allowed)(i)).collect()
+    }
+}
+
+fn always(_: usize) -> bool {
+    true
 }
 
 pub const CHOICES: &[Choice] = &[
@@ -50,14 +111,52 @@ pub const CHOICES: &[Choice] = &[
         values: &["Оригинальное", "Ground Ambient"],
         get: |g| (g.lighting == Lighting::Enhanced) as usize,
         set: |g, i| g.lighting = if i == 1 { Lighting::Enhanced } else { Lighting::Original },
+        allowed: always,
     },
-    Choice { key: "exm_sun", label: "Солнце", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1 },
+    Choice { key: "exm_sun", label: "Солнце", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
+    Choice {
+        key: "exm_reflections",
+        label: "Отражения",
+        values: &["Cubemap", "Небо", "SSR"],
+        get: |g| g.reflections as usize,
+        set: |g, i| {
+            g.reflections = match i {
+                1 => Reflections::Sky,
+                2 => Reflections::Ssr,
+                _ => Reflections::Cubemap,
+            }
+        },
+        allowed: always,
+    },
+    Choice {
+        key: "exm_lights",
+        label: "Источники света",
+        values: &["Оригинальные", "Улучшенные"],
+        get: |g| (g.lights == Lights::Improved) as usize,
+        set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
+        allowed: always,
+    },
+    Choice {
+        key: "exm_antialiasing",
+        label: "Сглаживание",
+        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x"],
+        get: |g| SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2),
+        set: |g, i| g.antialiasing = SAMPLE_COUNTS[i.min(SAMPLE_COUNTS.len() - 1)],
+        allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
+    },
+    Choice { key: "exm_bloom", label: "Блум", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
 ];
 
 impl Graphics {
     /// Показатель степени яркости: `цвет^(1/гамма)`; середина ползунка — 1, края — 0,6 и 1,6.
     pub fn gamma(&self) -> f32 {
         1.6f32.powf((self.brightness.clamp(0.0, 1.0) - 0.5) * 2.0)
+    }
+
+    /// Выборок на точку, которые рисует рендер: выбранное, а не умеет видеокарта (настройки с другого компьютера) —
+    /// ближайшее меньшее из того, что умеет.
+    pub fn samples(&self) -> u32 {
+        supported_samples().iter().copied().filter(|&n| n <= self.antialiasing).max().unwrap_or(1)
     }
 
     /// Одна запись настроек; `false` — ключ не графики.
@@ -104,8 +203,8 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        g.apply_str("lighting=1,sun=0,brightness=0.7");
-        assert_eq!((g.lighting, g.sun), (Lighting::Enhanced, false));
+        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0");
+        assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1));
         assert!((g.brightness - 0.7).abs() < 1e-6);
         let mut back = Graphics::default();
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {
@@ -114,5 +213,15 @@ mod tests {
         }
         assert_eq!(back, g);
         assert!((Graphics::default().gamma() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn samples_fall_back_to_supported() {
+        // Без устройства видеокарта «умеет» 1 и 4: 8× и 2× из чужих настроек рисуются ближайшим меньшим.
+        let at = |n| Graphics { antialiasing: n, ..Default::default() }.samples();
+        assert_eq!((at(1), at(2), at(4), at(8)), (1, 1, 4, 4));
+        let aa = CHOICES.iter().find(|c| c.key == "exm_antialiasing").unwrap();
+        assert_eq!(aa.shown(), [0, 2]);
+        assert_eq!((aa.get)(&Graphics::default()), 2);
     }
 }

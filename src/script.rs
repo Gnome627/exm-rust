@@ -150,8 +150,6 @@ pub struct Shared {
     pub conditional_closing: Vec<(String, String)>,
     /// `Location::m_timeOut`: сколько ещё до следующего `GE_OBJECT_IN_LOCATION` локации (по номеру объекта), с.
     pub location_timeouts: HashMap<i32, f32>,
-    /// Постэффект, заданный консолью (`g_postEffect`).
-    pub post_effect: Option<String>,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
     /// `PlayVideo(файл)`: ролик окну.
@@ -353,6 +351,13 @@ impl Shared {
     pub fn team_vehicles(&self, team: i32) -> Vec<i32> {
         let Some(t) = self.world.get(team) else { return Vec::new() };
         t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(Some(_))))).collect()
+    }
+
+    /// Состав команды для скриптов (`Team::m_vehicles`): живые машины-дети, и те, что созданы на этом шаге и ещё не
+    /// встали в бой, — `TeamCreate` и сразу `GetVehicle(i)` в одном скрипте.
+    pub fn team_members(&self, team: i32) -> Vec<i32> {
+        let Some(t) = self.world.get(team) else { return Vec::new() };
+        t.children.iter().copied().filter(|&c| self.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect()
     }
 
     /// Команда машины: родитель, если он команда.
@@ -1130,6 +1135,13 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     sh.world.commands.push(Command::Kill(id));
                     Ok(())
                 }),
+                // Машины команды (`Team::GetVehicle(index)`: `m_vehicles[index]` или nil, `Team::GetNumVehicles`). Без этого
+                // `rbteam:GetVehicle(i)` катсцены святилища r3m1 доставался игроку: роботов не переносило, груз шёл ему.
+                "GetVehicle" if is_team(&class) => f!(move |lua, (_, n): (Value, Option<i64>)| {
+                    let v = shared(lua).borrow().team_members(id).get(n.unwrap_or(0).max(0) as usize).copied();
+                    object(lua, v)
+                }),
+                "GetNumVehicles" if is_team(&class) => f!(move |lua, _: Value| Ok(shared(lua).borrow().team_members(id).len() as i64)),
                 // Игрок.
                 "GetVehicle" => f!(move |lua, _: Value| {
                     let v = shared(lua).borrow().world.player_vehicle();
@@ -1834,8 +1846,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             sh.world.commands.push(Command::LeaveTown(truthy(&quick)));
             Ok(())
         }),
-        // `g_Console:executeCommand("\\имя значение")`: переменные консоли, которые трогают скрипты, — пружина
-        // камеры катсцены (`cinematic_spring_coeff`) и постэффект (`g_postEffect`).
+        // `g_Console:executeCommand("\\имя значение")`: переменная консоли, которую трогают скрипты, — пружина камеры
+        // катсцены (`cinematic_spring_coeff`); прочее, и постэффекты катсцен r2m1 (`g_postEffect cinematic01`), — консоли.
         (Handle::Global(g), "executeCommand") if g == "console" => f!(move |lua, (_, cmd): (Value, mlua::String)| {
             let cmd = text(&cmd.as_bytes());
             let line = cmd.trim_start_matches(['\\', '/']);
@@ -1848,7 +1860,6 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         sh.cine.spring = v;
                     }
                 }
-                "g_posteffect" => sh.post_effect = Some(value.to_string()),
                 // Прочее — консоли игры (её команды и переменные `config.cfg`).
                 _ => sh.console.commands.push(cmd.clone()),
             }
@@ -2546,7 +2557,6 @@ impl Script {
             terrain: None,
             conditional_closing: Default::default(),
             location_timeouts: Default::default(),
-            post_effect: None,
             time_scale: 1.0,
             video: None,
             effects: Vec::new(),
@@ -3872,6 +3882,7 @@ mod tests {
                 arm_loads: HashMap::new(),
                 boss_nodes: HashMap::new(),
                 headlights: std::collections::HashSet::new(),
+                motions: HashMap::new(),
                 chest_life: HashMap::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),
@@ -3902,6 +3913,20 @@ mod tests {
         assert!(matches!(sh.world.get(upper).unwrap().kind, Kind::Trigger(_)));
         assert!(!matches!(sh.world.get(lower).unwrap().kind, Kind::Trigger(_)));
         assert!(sh.world.find("botanik").is_none());
+    }
+
+    /// `Team:GetVehicle(i)` — машина команды по номеру, за концом — nil, `GetNumVehicles` — их число; сразу после
+    /// `TeamCreate`, в том же скрипте (катсцена святилища r3m1 переносит так роботов).
+    #[test]
+    fn team_get_vehicle_is_team_member() {
+        let (_game, script) = r1m1();
+        script.exec("local t = TeamCreate(\"TestTeam\",1002,CVector(3080,300,1460),{\"Sml301\",\"Sml301\"},nil,1) \
+            __n = t:GetNumVehicles() __v0 = t:GetVehicle(0):GetName() __v1 = t:GetVehicle(1):GetName() __v2 = t:GetVehicle(2)");
+        let g = script.lua.globals();
+        assert_eq!(g.get::<i32>("__n").unwrap(), 2);
+        assert_eq!(g.get::<String>("__v0").unwrap(), "TestTeam_vehicle_0");
+        assert_eq!(g.get::<String>("__v1").unwrap(), "TestTeam_vehicle_1");
+        assert!(g.get::<Value>("__v2").unwrap().is_nil());
     }
 
     /// Окно сообщения в триггере (`SpawnMessageBox` → `MsgManager:ShowMsgBox`): сопрограмма уступает,

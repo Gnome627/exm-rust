@@ -333,6 +333,12 @@ impl Weather {
         &self.kinds[self.current]
     }
 
+    /// Постэффекты погоды на время суток (`m_PostEffectName[m_curDayTime]`): `UpdateDayTime` перезагружает постэффекты и
+    /// запускает эту последовательность — при каждом вызове, сменилось время суток или нет.
+    pub fn post_asks(&self) -> [crate::posteffects::Ask; 2] {
+        crate::posteffects::weather(&self.kind().post_effects[self.day_time])
+    }
+
     /// Первая погода карты без ненастья и грозы (у r1m1 — `r1m1_clear01`), если она есть. Своё правило движка для
     /// новой игры: у оригинала погода карты при загрузке случайная, и вступление r1m1 иногда шло под гром.
     pub fn set_calm(&mut self) {
