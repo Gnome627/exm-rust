@@ -261,6 +261,17 @@ struct TabButton {
 
 /// Предмет в руке (`DragSlot`): откуда (склад или гнездо машины `from`), сам предмет и иконка;
 /// едет ли уже за курсором.
+/// Сеть (`netshop`): покупка гостя, ждущая замка от хоста.
+#[derive(Clone)]
+enum PendingBuy {
+    /// Кабина, кузов или машина мастерской — открыть сделку.
+    Garage(i32),
+    /// Предмет прилавка орудий — в машину (на клетку или на первое свободное место).
+    Counter(i32, i32, Option<(i32, i32)>),
+    /// Штука товара магазина.
+    Ware(String),
+}
+
 #[derive(Clone)]
 struct Held {
     from: i32,
@@ -369,9 +380,9 @@ pub struct Inventory {
     chars: Option<super::vehicle::VehicleView>,
     trade: Option<crate::garage::Trade>,
     /// Сеть (`netshop`): предмет сделки — его держит этот игрок, пока сделка открыта; гость ждёт замка от хоста
-    /// (объект, ключ, когда просил).
+    /// (покупка, ключ, когда просил).
     trade_key: Option<crate::netshop::Key>,
-    pending_buy: Option<(i32, crate::netshop::Key, std::time::Instant)>,
+    pending_buy: Option<(PendingBuy, crate::netshop::Key, std::time::Instant)>,
     /// Машина мастерской в сделке (`IW_WND_WORKSHOP_INVENTORY`): окно, кабина, кузов и его сетка.
     ws_inv: Option<usize>,
     ws_cabin: Option<usize>,
@@ -2213,7 +2224,7 @@ impl Inventory {
                                 return;
                             }
                             Ok(()) if !sh.net_shop.host => {
-                                self.pending_buy = Some((obj, key, std::time::Instant::now()));
+                                self.pending_buy = Some((PendingBuy::Garage(obj), key, std::time::Instant::now()));
                                 return;
                             }
                             Ok(()) => Some(key),
@@ -2297,14 +2308,26 @@ impl Inventory {
         if let Some(g) = self.garage.as_mut() {
             g.net = true;
         }
-        if let Some((obj, key, asked)) = self.pending_buy.clone() {
-            let (granted, denied) = {
+        if let Some((buy, key, asked)) = self.pending_buy.clone() {
+            let (granted, denied, sold) = {
                 let st = &script.shared.borrow().net_shop;
-                (st.mine() == Some(&key), st.denied.clone())
+                (st.mine() == Some(&key), st.denied.clone(), st.sold)
             };
             if granted {
                 self.pending_buy = None;
-                self.garage_action(ui, drive, game, super::garage::Action::Buy(obj));
+                match buy {
+                    PendingBuy::Garage(obj) => self.garage_action(ui, drive, game, super::garage::Action::Buy(obj)),
+                    PendingBuy::Counter(obj, vehicle, origin) => self.buy_from_counter(ui, drive, game, obj, vehicle, origin),
+                    PendingBuy::Ware(proto) => self.buy(ui, drive, game, &proto),
+                }
+                // Покупка не состоялась (ушёл из магазина, место заняли) — замок не нужен.
+                if crate::netshop::quick(&key) && script.shared.borrow().net_shop.mine() == Some(&key) {
+                    let _ = script.shared.borrow_mut().net_shop.lock(None);
+                }
+            } else if sold {
+                self.pending_buy = None;
+                script.shared.borrow_mut().net_shop.sold = false;
+                self.message = Some(if key.counter == crate::netshop::WARES { "Этот товар уже раскупили." } else { "Этот предмет уже купил другой игрок." }.into());
             } else if let Some(nick) = denied {
                 self.pending_buy = None;
                 script.shared.borrow_mut().net_shop.denied = None;
@@ -2422,7 +2445,17 @@ impl Inventory {
     fn buy_from_counter(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) {
         let (Some(script), Some(b), Some(c)) = (drive.script.as_ref(), self.shop_building, self.counter_owner) else { return };
         let who = script.shared.borrow().world.host();
+        let key = crate::netshop::key_of(&script.shared.borrow().world, obj);
+        if let Some(key) = key.as_ref() {
+            let check = crate::shop::can_buy_from_counter(game, &script.shared.borrow().world, who, b, c, obj, vehicle, origin).map(|_| ());
+            if !self.net_quick(ui, drive, game, check, PendingBuy::Counter(obj, vehicle, origin), key) {
+                return;
+            }
+        }
         let done = crate::shop::buy_from_counter(game, &mut script.shared.borrow_mut().world, who, b, c, obj, vehicle, origin);
+        if let Some(key) = key.as_ref() {
+            self.net_quick_done(drive, key, done.is_ok());
+        }
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
@@ -2430,6 +2463,57 @@ impl Inventory {
         }
         self.refresh(ui, drive, game);
         self.update_bunches(ui, drive, game);
+    }
+
+    /// Сеть (`netshop`): покупка с прилавка орудий или штуки товара — «кто первый, тот и купил». `true` — покупать
+    /// сейчас: одиночная игра, хост (кроме предмета, который держит гость) или хост уже дал гостю замок; иначе гость
+    /// просит замок и покупка ждёт ответа (`net_trade`). Отказ проверок `check` — сразу сообщением, без просьбы.
+    fn net_quick(&mut self, ui: &Ui, drive: &Drive, game: &Game, check: Result<(), crate::shop::Refusal>, buy: PendingBuy, key: &crate::netshop::Key) -> bool {
+        let Some(script) = drive.script.as_ref() else { return true };
+        let mut sh = script.shared.borrow_mut();
+        let sh = &mut *sh;
+        let st = &mut sh.net_shop;
+        if !st.on || st.mine() == Some(key) {
+            return true;
+        }
+        // Товар держат по штуке: хост покупает, если штук больше, чем держат гости; гостю отвечает хост.
+        let held = if key.counter == crate::netshop::WARES {
+            let stock = if st.host { sh.world.shops.get(&key.building).map_or(0, |s| s.amount(game, &key.proto)) } else { u32::MAX };
+            st.held_by(key).filter(|_| stock <= st.reserved(key))
+        } else {
+            st.held_by(key)
+        };
+        if let Some(nick) = held {
+            self.message = Some(format!("Сейчас этим занят игрок {nick}."));
+            return false;
+        }
+        if st.host {
+            return true;
+        }
+        if let Err(why) = check {
+            if !why.is_empty() {
+                self.message = Some(ui.string(why));
+            }
+            return false;
+        }
+        if self.pending_buy.is_none() && st.lock(Some(key.clone())).is_ok() {
+            self.pending_buy = Some((buy, key.clone(), std::time::Instant::now()));
+        }
+        false
+    }
+
+    /// Сеть: покупка по замку гостя сделана — замок снимет хост, приняв сделку; не вышло — отпустить его.
+    fn net_quick_done(&mut self, drive: &Drive, key: &crate::netshop::Key, done: bool) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let st = &mut sh.net_shop;
+        if st.on && !st.host && st.mine() == Some(key) {
+            if done {
+                st.forget_quick();
+            } else {
+                let _ = st.lock(None);
+            }
+        }
     }
 
     /// Продать орудие или гаджет из кузова на прилавок; места на прилавке нет — «NotEnoughSpace».
@@ -2493,7 +2577,13 @@ impl Inventory {
     fn buy(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, proto: &str) {
         let (Some(script), Some(b), Some(v)) = (drive.script.as_ref(), self.shop_building, self.vehicle) else { return };
         let who = script.shared.borrow().world.host();
+        let key = crate::netshop::ware_key(b, proto);
+        let check = crate::shop::can_sell_to_player(game, &script.shared.borrow().world, who, b, proto, v);
+        if !self.net_quick(ui, drive, game, check, PendingBuy::Ware(proto.to_string()), &key) {
+            return;
+        }
         let done = crate::shop::sell_to_player(game, &mut script.shared.borrow_mut().world, who, b, proto, v);
+        self.net_quick_done(drive, &key, done.is_ok());
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));

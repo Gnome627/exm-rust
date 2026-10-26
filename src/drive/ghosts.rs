@@ -261,7 +261,7 @@ impl Drive {
             net::Event::PassWait(p) => self.net_pass_event(p),
             net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
-            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
+            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(..) => {}
             net::Event::Outfit(o) => {
                 let i = self.ghost_at(o.id, o.key);
                 self.ghosts[i].outfit = Some(o);

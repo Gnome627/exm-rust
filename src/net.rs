@@ -269,8 +269,8 @@ pub enum Message {
     Trade { seq: u32, data: Vec<u8> },
     /// Гость: держать предмет мастерской (сделка открыта) или отпустить (`None`).
     BusyReq { key: Option<crate::netshop::Key> },
-    /// Хост: все замки — кто какой предмет держит.
-    BusyList { locks: Vec<(NetId, crate::netshop::Key)> },
+    /// Хост: все замки — кто какой предмет держит, и отказы «предмета уже нет» (кому, на что).
+    BusyList { locks: Vec<(NetId, crate::netshop::Key)>, refused: Vec<(NetId, crate::netshop::Key)> },
     /// Хост: ожидание у выезда (повторяется, пока идёт).
     PassWait(PassWait),
     /// Хост: гостям встать на эти места.
@@ -603,13 +603,15 @@ impl Message {
                 }
                 o.0
             }
-            Message::BusyList { locks } => {
+            Message::BusyList { locks, refused } => {
                 let mut o = Out::new(T_BUSY_LIST);
-                let locks = &locks[..locks.len().min(MAX_PLAYERS)];
-                o.u8(locks.len() as u8);
-                for (id, k) in locks {
-                    o.id(*id);
-                    o.key(k);
+                for list in [locks, refused] {
+                    let list = &list[..list.len().min(MAX_PLAYERS)];
+                    o.u8(list.len() as u8);
+                    for (id, k) in list {
+                        o.id(*id);
+                        o.key(k);
+                    }
                 }
                 o.0
             }
@@ -770,16 +772,19 @@ impl Message {
             }
             T_BUSY_REQ => Message::BusyReq { key: if i.flag()? { Some(i.key()?) } else { None } },
             T_BUSY_LIST => {
-                let n = i.u8()? as usize;
-                if n > MAX_PLAYERS {
-                    return None;
+                let mut lists = [Vec::new(), Vec::new()];
+                for list in &mut lists {
+                    let n = i.u8()? as usize;
+                    if n > MAX_PLAYERS {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        let id = i.id()?;
+                        list.push((id, i.key()?));
+                    }
                 }
-                let mut locks = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let id = i.id()?;
-                    locks.push((id, i.key()?));
-                }
-                Message::BusyList { locks }
+                let [locks, refused] = lists;
+                Message::BusyList { locks, refused }
             }
             T_PASS_WAIT => {
                 let map = i.str()?;
@@ -848,8 +853,8 @@ pub enum Event {
     Trade(NetId, Vec<u8>),
     /// Хост: гость просит замок предмета мастерской или отпускает свой.
     BusyReq(NetId, Option<crate::netshop::Key>),
-    /// Клиент: таблица замков хоста.
-    BusyList(Vec<(NetId, crate::netshop::Key)>),
+    /// Клиент: таблица замков хоста и отказы.
+    BusyList(Vec<(NetId, crate::netshop::Key)>, Vec<(NetId, crate::netshop::Key)>),
     /// Клиент: хост ждёт у выезда, отменил ожидание или едет.
     PassWait(PassWait),
     /// Клиент: безопасная расстановка хоста (повторы уже отсечены).
@@ -1257,9 +1262,9 @@ impl Session {
     }
 
     /// Хост: таблица замков — всем клиентам.
-    pub fn send_busy_list(&mut self, locks: Vec<(NetId, crate::netshop::Key)>) {
+    pub fn send_busy_list(&mut self, locks: Vec<(NetId, crate::netshop::Key)>, refused: Vec<(NetId, crate::netshop::Key)>) {
         if self.host {
-            self.broadcast(&Message::BusyList { locks });
+            self.broadcast(&Message::BusyList { locks, refused });
         }
     }
 
@@ -1714,7 +1719,7 @@ impl Session {
                     self.world_chunk(rev, index, total, data, from, events);
                 }
             }
-            Message::BusyList { locks } => events.push(Event::BusyList(locks)),
+            Message::BusyList { locks, refused } => events.push(Event::BusyList(locks, refused)),
             Message::Place(p) => {
                 if self.state == State::Connected && p.seq != self.place_seq {
                     self.place_seq = p.seq;
@@ -1853,8 +1858,8 @@ mod tests {
             Message::Trade { seq: 9, data: vec![7; 300] },
             Message::BusyReq { key: None },
             Message::BusyReq { key: Some(crate::netshop::Key { building: 4321, counter: 2, x: -1, y: 7, proto: "Кабина".into() }) },
-            Message::BusyList { locks: vec![(id("AB12"), crate::netshop::Key { building: 1, counter: 1, x: 0, y: 0, proto: "Cabin01".into() })] },
-            Message::BusyList { locks: vec![] },
+            Message::BusyList { locks: vec![(id("AB12"), crate::netshop::Key { building: 1, counter: 1, x: 0, y: 0, proto: "Cabin01".into() })], refused: vec![(id("CD34"), crate::netshop::ware_key(9, "Ware"))] },
+            Message::BusyList { locks: vec![], refused: vec![] },
             Message::PassWait(PassWait { map: "r1m2".into(), pos: [1.0, 2.0, 3.0], radius: 40.0, ready: vec![id("AB12")], go: false }),
             Message::PassWait(PassWait::default()),
             Message::Place(Place { seq: 7, spots: vec![(id("AB12"), [1.0, 2.0, 3.0], 90.0), (id("CD34"), [4.0, 5.0, 6.0], -45.0)] }),

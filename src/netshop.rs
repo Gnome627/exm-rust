@@ -11,6 +11,11 @@
 //! Замки: открывая сделку за кабину, кузов или машину мастерской, игрок держит её (`State::mine`); у остальных строка
 //! подсвечена с ником и сделка не открывается. Хост ведёт таблицу замков и рассылает её; гость просит замок
 //! (`BusyReq`) и открывает сделку, когда хост его дал.
+//!
+//! Прилавок орудий и товары магазина — «кто первый, тот и купил» (решение пользователя 26.10.2026): покупку гостя
+//! подтверждает хост. Гость просит замок на предмет (товар — ключ `ware_key`), хост даёт его, только если предмет у него
+//! ещё есть (`available`), иначе отказывает (`refused` таблицы: «уже купили»); получив замок, гость покупает у себя, и
+//! замок снимает его сделка (`release_quick` у хоста). Хост покупает сразу, но не то, что держит гость.
 
 use crate::formats::xml::Element;
 use crate::game::Game;
@@ -20,6 +25,12 @@ use std::collections::{BTreeMap, HashMap};
 /// Сколько гость не принимает прилавки здания от хоста после своей сделки (с): хост ещё не применил разницу, и старый
 /// вид вернул бы проданное на прилавок.
 pub const HOLD: f64 = 2.0;
+
+/// Сколько секунд хост повторяет в таблице замков отказ «предмета уже нет» (таблица идёт без подтверждения).
+const REFUSED: f64 = 3.0;
+
+/// «Прилавок» товаров магазина в ключе (`ware_key`): товар узнаётся по зданию и прототипу.
+pub const WARES: u8 = u8::MAX;
 
 /// Предмет прилавка: здание, прилавок (номер в `Counter::ALL`), клетка, прототип.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -59,9 +70,13 @@ pub struct State {
     pub nick: String,
     /// Все замки (у хоста — его таблица, у гостя — присланная хостом).
     pub locks: Vec<Lock>,
-    /// Гость: замок, о котором просили (ответа нет), и ник того, кто держит, если отказали.
+    /// Гость: замок, о котором просили (ответа нет), и ник того, кто держит, если отказали; отказали, потому что
+    /// предмета у хоста уже нет.
     pub asked: Option<Key>,
     pub denied: Option<String>,
+    pub sold: bool,
+    /// Хост: отказы «предмета уже нет» (игрок, предмет) и до какого времени повторять их в таблице.
+    pub refused: Vec<(String, Key, f64)>,
     /// Здание, где мы в сделке (прилавки его хост не заменяет).
     pub trading: Option<i32>,
     /// Хост: предмет своей сделки и его место на прилавке. Сделка снимает его с прилавка, а гостям он должен остаться
@@ -80,6 +95,11 @@ impl State {
         self.locks.iter().find(|l| &l.key == key && l.id != self.me).map(|l| l.nick.as_str())
     }
 
+    /// Сколько штук товара держат другие (замок на товар — одна штука, держать его могут несколько игроков сразу).
+    pub fn reserved(&self, key: &Key) -> u32 {
+        self.locks.iter().filter(|l| &l.key == key && l.id != self.me).count() as u32
+    }
+
     /// Свой замок.
     pub fn mine(&self) -> Option<&Key> {
         self.locks.iter().find(|l| l.id == self.me).map(|l| &l.key)
@@ -88,7 +108,7 @@ impl State {
     /// Взять замок (`Some`) или отпустить (`None`). Хост решает сам: занято — ник держащего; гость — просит хоста
     /// (ответ — в `locks`, отказ — в `denied`).
     pub fn lock(&mut self, key: Option<Key>) -> Result<(), String> {
-        if let Some(k) = &key {
+        if let Some(k) = key.as_ref().filter(|k| k.counter != WARES) {
             if let Some(nick) = self.held_by(k) {
                 return Err(nick.to_string());
             }
@@ -99,14 +119,37 @@ impl State {
         } else {
             self.asked = key;
             self.denied = None;
+            self.sold = false;
         }
         self.dirty = true;
         Ok(())
     }
 
+    /// Гость: покупка по замку сделана — замок забывается молча: хост снимет его сам, приняв сделку (`release_quick`),
+    /// иначе он мог бы отпустить предмет раньше, чем узнал, что тот куплен.
+    pub fn forget_quick(&mut self) {
+        let me = self.me.clone();
+        self.locks.retain(|l| l.id != me);
+        self.asked = None;
+    }
+
+    /// Хост: сделка игрока `id` пришла — его замок на предмет прилавка орудий или товар снят.
+    pub fn release_quick(&mut self, id: &str) {
+        if self.locks.iter().any(|l| l.id == id && quick(&l.key)) {
+            self.set_lock(id, "", None);
+        }
+    }
+
+    /// Хост: отказ игроку `id` — предмета уже нет; повторяется в таблице `REFUSED` секунд.
+    pub fn refuse(&mut self, id: &str, key: Key, now: f64) {
+        self.refused.retain(|(i, _, until)| i != id && *until > now);
+        self.refused.push((id.to_string(), key, now + REFUSED));
+        self.dirty = true;
+    }
+
     /// Хост: замок игрока `id` — взять (если свободен) или отпустить. `false` — занят другим.
     pub fn set_lock(&mut self, id: &str, nick: &str, key: Option<Key>) -> bool {
-        if let Some(k) = &key {
+        if let Some(k) = key.as_ref().filter(|k| k.counter != WARES) {
             if self.locks.iter().any(|l| &l.key == k && l.id != id) {
                 return false;
             }
@@ -121,10 +164,13 @@ impl State {
         true
     }
 
-    /// Гость: хост прислал таблицу замков — наша просьба исполнена или отклонена.
-    pub fn set_locks(&mut self, locks: Vec<Lock>) {
+    /// Гость: хост прислал таблицу замков и отказов — наша просьба исполнена или отклонена.
+    pub fn set_locks(&mut self, locks: Vec<Lock>, refused: Vec<(String, Key)>) {
         if let Some(k) = self.asked.clone() {
-            if let Some(l) = locks.iter().find(|l| l.key == k) {
+            if refused.iter().any(|(id, rk)| *id == self.me && *rk == k) {
+                self.sold = true;
+                self.asked = None;
+            } else if let Some(l) = locks.iter().find(|l| l.key == k) {
                 if l.id == self.me {
                     self.asked = None;
                 } else {
@@ -151,6 +197,26 @@ pub fn key_of(world: &World, obj: i32) -> Option<Key> {
         found = Some(Key { building, counter: counter_index(counter), x: it.origin.0, y: it.origin.1, proto });
     }
     found
+}
+
+/// Ключ товара магазина (замок на покупку одной штуки).
+pub fn ware_key(building: i32, proto: &str) -> Key {
+    Key { building, counter: WARES, x: -1, y: -1, proto: proto.to_string() }
+}
+
+/// Замок на покупку с прилавка орудий или товара — его снимает сделка, а не конец окна сделки.
+pub fn quick(key: &Key) -> bool {
+    key.counter == WARES || Counter::ALL.get(key.counter as usize) == Some(&Counter::GunsAndGadgets)
+}
+
+/// Хост: есть ли ещё предмет ключа — на прилавке, а товар — штука сверх тех, что держат другие (`state` — без игрока
+/// `id`).
+pub fn available(game: &Game, world: &World, state: &State, id: &str, key: &Key) -> bool {
+    if key.counter == WARES {
+        let others = state.locks.iter().filter(|l| &l.key == key && l.id != id).count() as u32;
+        return world.shops.get(&key.building).is_some_and(|s| s.amount(game, &key.proto) > others);
+    }
+    obj_of(world, key).is_some()
 }
 
 /// Объект прилавка по ключу.
@@ -441,16 +507,56 @@ mod tests {
         assert_eq!(host.mine(), Some(&key));
         assert!(!host.set_lock("GST1", "Гость", Some(key.clone())), "занято хостом");
         let mut guest = State { on: true, me: "GST1".into(), ..Default::default() };
-        guest.set_locks(host.locks.clone());
+        guest.set_locks(host.locks.clone(), vec![]);
         assert_eq!(guest.held_by(&key), Some("Хост"));
         assert_eq!(guest.lock(Some(key.clone())), Err("Хост".into()));
         assert!(host.lock(None).is_ok());
-        guest.set_locks(host.locks.clone());
+        guest.set_locks(host.locks.clone(), vec![]);
         assert!(guest.lock(Some(key.clone())).is_ok());
         assert_eq!(guest.asked.as_ref(), Some(&key));
         assert!(host.set_lock("GST1", "Гость", Some(key.clone())));
-        guest.set_locks(host.locks.clone());
+        guest.set_locks(host.locks.clone(), vec![]);
         assert_eq!(guest.mine(), Some(&key), "хост дал замок");
         assert_eq!(host.held_by(&key), Some("Гость"));
+    }
+
+    /// «Кто первый, тот и купил»: хост купил предмет прилавка орудий — просьба гостя на него получает отказ «уже
+    /// куплено»; товар держат по штуке — двум гостям хватает двух штук, третьему нет, сделка гостя снимает замок.
+    #[test]
+    fn first_buyer_wins() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let mut world = world(&game, 1);
+        let shop = world.counters.keys().filter(|(_, c)| *c == Counter::GunsAndGadgets).map(|&(b, _)| b).min().expect("магазин");
+        let cid = world.counters[&(shop, Counter::GunsAndGadgets)];
+        let obj = world.repos[&cid].items[0].obj;
+        let key = key_of(&world, obj).expect("ключ");
+        let mut host = State { on: true, host: true, me: "HOST".into(), nick: "Хост".into(), ..Default::default() };
+        assert!(quick(&key) && available(&game, &world, &host, "GST1", &key));
+        // Хост купил первым.
+        world.remove(obj);
+        assert!(!available(&game, &world, &host, "GST1", &key), "предмета больше нет");
+        let mut guest = State { on: true, me: "GST1".into(), ..Default::default() };
+        assert!(guest.lock(Some(key.clone())).is_ok());
+        host.refuse("GST1", key.clone(), 0.0);
+        guest.set_locks(host.locks.clone(), host.refused.iter().map(|r| (r.0.clone(), r.1.clone())).collect());
+        assert!(guest.sold && guest.asked.is_none() && guest.mine().is_none(), "отказ: уже куплено");
+        // Товар: две штуки — двое гостей держат по одной, третьему не хватает, хосту тоже.
+        let ware = ware_key(shop, &world.shops.get(&shop).and_then(|s| s.articles.values().find(|a| a.amount > 0)).expect("товар").proto.clone());
+        let id = game.prototype_id(&ware.proto).expect("прототип");
+        world.shops.get_mut(&shop).unwrap().articles.get_mut(&id).unwrap().amount = 2;
+        assert!(quick(&ware));
+        for g in ["GST1", "GST2"] {
+            assert!(available(&game, &world, &host, g, &ware), "{g}: штука есть");
+            assert!(host.set_lock(g, g, Some(ware.clone())));
+        }
+        assert!(!available(&game, &world, &host, "GST3", &ware), "две штуки держат двое");
+        assert_eq!(host.reserved(&ware), 2, "хосту не хватает");
+        guest.set_locks(host.locks.clone(), vec![]);
+        assert_eq!(guest.mine(), Some(&ware));
+        guest.forget_quick();
+        assert!(guest.mine().is_none() && guest.asked.is_none(), "гость забыл замок молча");
+        host.release_quick("GST1");
+        assert_eq!(host.reserved(&ware), 1, "сделка GST1 пришла — её штука свободна");
     }
 }

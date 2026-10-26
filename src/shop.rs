@@ -596,6 +596,23 @@ pub fn fits_gun_counter(world: &World, obj: i32) -> bool {
 /// кузова): цена — `GetBuyPriceByObjId`; денег не хватает — «NotEnoughGold». Место в кузове —
 /// клетка `origin` или первое свободное.
 pub fn buy_from_counter(game: &Game, world: &mut World, who: i32, building: i32, counter: i32, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) -> Result<(), Refusal> {
+    let price = can_buy_from_counter(game, world, who, building, counter, obj, vehicle, origin)?;
+    world.spend(who, price as i64);
+    match origin {
+        Some(o) => {
+            world.move_item(counter, obj, vehicle, o);
+        }
+        None => {
+            world.repo_take(counter, obj);
+            world.repo_add_object(vehicle, obj);
+        }
+    }
+    Ok(())
+}
+
+/// Проверки `buy_from_counter` без покупки: цена, если купить можно (сеть: гость спрашивает хоста только о том, что
+/// купил бы).
+pub fn can_buy_from_counter(game: &Game, world: &World, who: i32, building: i32, counter: i32, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) -> Result<i32, Refusal> {
     let Some(item) = world.repos.get(&counter).and_then(|r| r.items.iter().find(|it| it.obj == obj)).copied() else { return Err("") };
     let fits = world.repos.get(&vehicle).is_some_and(|r| match origin {
         Some(o) => r.fits(item.size, o, None),
@@ -614,17 +631,7 @@ pub fn buy_from_counter(game: &Game, world: &mut World, who: i32, building: i32,
     if (price as i64) > world.money_of(who) {
         return Err("NotEnoughGold");
     }
-    world.spend(who, price as i64);
-    match origin {
-        Some(o) => {
-            world.move_item(counter, obj, vehicle, o);
-        }
-        None => {
-            world.repo_take(counter, obj);
-            world.repo_add_object(vehicle, obj);
-        }
-    }
-    Ok(())
+    Ok(price)
 }
 
 /// Игрок продаёт предмет кузова на прилавок (`GiveUpItem` кузова к прилавку, `AddItem`
@@ -725,6 +732,31 @@ pub fn sell_to_player(game: &Game, world: &mut World, who: i32, shop: i32, proto
     // `Workshop::SellArticle`: торговля игрока — в статистику.
     let level = world.level_name.clone();
     world.stats.add_int(crate::stats::WARES, &level, 1);
+    Ok(())
+}
+
+/// Проверки `sell_to_player` без покупки (сеть: гость спрашивает хоста только о том, что купил бы); место в кузове —
+/// по размеру прототипа.
+pub fn can_sell_to_player(game: &Game, world: &World, who: i32, shop: i32, proto: &str, vehicle: i32) -> Result<(), Refusal> {
+    let price = town_sells_for(game, world, shop, proto);
+    if price == NOT_SELLED {
+        return Err("WareNotSelledByTown");
+    }
+    if price < 0 {
+        return Err("");
+    }
+    if world.shops.get(&shop).map_or(0, |s| s.amount(game, proto)) == 0 {
+        return Err("NoWare");
+    }
+    if world.get(who).is_none() {
+        return Err("");
+    }
+    if price as i64 > world.money_of(who) {
+        return Err("NotEnoughGold");
+    }
+    if !world.repos.get(&vehicle).is_some_and(|r| r.can_place(world.items.size_of(proto), 1)) {
+        return Err("NotEnoughSpace");
+    }
     Ok(())
 }
 

@@ -53,7 +53,7 @@ pub struct Net {
     busy_reqs: Vec<(net::NetId, Option<crate::netshop::Key>)>,
     gone: Vec<net::NetId>,
     busy_sent: f64,
-    busy_list: Option<Vec<(net::NetId, crate::netshop::Key)>>,
+    busy_list: Option<(Vec<(net::NetId, crate::netshop::Key)>, Vec<(net::NetId, crate::netshop::Key)>)>,
     /// Переезд вместе (`drive/netpass.rs`): хост разослал ожидание у выезда (гостям надо сказать об отмене), когда слал
     /// последний раз и до какого времени повторять отмену.
     pass_on: bool,
@@ -87,7 +87,7 @@ impl Net {
                 net::Event::World(b) => self.world = Some(b),
                 net::Event::Trade(id, b) => self.trades.push((id, b)),
                 net::Event::BusyReq(id, key) => self.busy_reqs.push((id, key)),
-                net::Event::BusyList(locks) => self.busy_list = Some(locks),
+                net::Event::BusyList(locks, refused) => self.busy_list = Some((locks, refused)),
                 net::Event::WorldReset(_) => self.reset = true,
                 e => {
                     self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
@@ -184,14 +184,24 @@ impl Net {
                     Some(doc) => println!("сеть {now:.1} с: сделка {id}: {}", crate::netshop::apply_trade(game, &mut sh.world, &doc)),
                     None => println!("сеть {now:.1} с: сделка {id} не разобрана"),
                 }
+                // Покупка по замку дошла — замок больше не нужен.
+                sh.net_shop.release_quick(id.as_str());
             }
-            let st = &mut sh.net_shop;
             for (id, key) in std::mem::take(&mut self.busy_reqs) {
+                // «Кто первый, тот и купил»: предмета прилавка орудий или товара у хоста уже нет — отказ.
+                if let Some(k) = key.as_ref().filter(|k| crate::netshop::quick(k) && !crate::netshop::available(game, &sh.world, &sh.net_shop, id.as_str(), k)) {
+                    println!("сеть {now:.1} с: {id} просит {}:{}:{},{} {} — уже куплено", k.building, k.counter, k.x, k.y, k.proto);
+                    sh.net_shop.refuse(id.as_str(), k.clone(), now);
+                    continue;
+                }
+                let st = &mut sh.net_shop;
                 let ok = st.set_lock(id.as_str(), &nick_of(id), key.clone());
                 println!("сеть {now:.1} с: {id} {} {}", if key.is_some() { "просит" } else { "отпускает" }, if ok { "— да" } else { "— занято" });
                 // Отказ — тоже повод разослать таблицу: гость увидит, кто держит.
                 st.dirty = true;
             }
+            let st = &mut sh.net_shop;
+            st.refused.retain(|r| r.2 > now);
             for id in std::mem::take(&mut self.gone) {
                 st.set_lock(id.as_str(), "", None);
             }
@@ -202,16 +212,18 @@ impl Net {
                 st.dirty = false;
                 self.busy_sent = now;
                 let locks = st.locks.iter().filter_map(|l| Some((net::NetId::parse(&l.id)?, l.key.clone()))).collect();
-                self.session.send_busy_list(locks);
+                let refused = st.refused.iter().filter_map(|r| Some((net::NetId::parse(&r.0)?, r.1.clone()))).collect();
+                self.session.send_busy_list(locks, refused);
             }
             return;
         }
         self.gone.clear();
-        if let Some(locks) = self.busy_list.take() {
+        if let Some((locks, refused)) = self.busy_list.take() {
             if std::env::var("EXM_DEBUG_NET").is_ok() || locks.len() != st.locks.len() {
                 println!("сеть {now:.1} с: замки хоста {:?}", locks.iter().map(|(id, k)| format!("{id} {}:{}:{},{} {}", k.building, k.counter, k.x, k.y, k.proto)).collect::<Vec<_>>());
             }
-            st.set_locks(locks.into_iter().map(|(id, key)| crate::netshop::Lock { id: id.as_str().to_string(), nick: nick_of(id), key }).collect());
+            let refused = refused.into_iter().map(|(id, k)| (id.as_str().to_string(), k)).collect();
+            st.set_locks(locks.into_iter().map(|(id, key)| crate::netshop::Lock { id: id.as_str().to_string(), nick: nick_of(id), key }).collect(), refused);
         }
         if st.dirty {
             st.dirty = false;
@@ -439,7 +451,7 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::World(b) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: итог сюжета принят, {} байт", b.len()),
         net::Event::World(_) => {}
         net::Event::Trade(id, b) => println!("сеть {now:.1} с: сделка {id}, {} байт", b.len()),
-        net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
+        net::Event::BusyReq(..) | net::Event::BusyList(..) => {}
         net::Event::PassWait(p) if p.map.is_empty() => println!("сеть {now:.1} с: хост отменил переезд"),
         net::Event::PassWait(p) if std::env::var("EXM_DEBUG_NET").is_ok() || p.go => println!("сеть {now:.2} с: хост у выезда на {}, в сборе {}, едем {}", p.map, p.ready.len(), p.go),
         net::Event::PassWait(_) => {}
