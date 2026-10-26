@@ -61,6 +61,7 @@ impl Net {
         let now = self.now();
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
         role.now = now;
+        role.host_id = self.session.players().find(|p| p.slot == 0).map(|p| p.id);
         for event in std::mem::take(&mut self.queued) {
             drive.net_event(event, now, map);
         }
@@ -83,6 +84,11 @@ impl Net {
         }
         self.poll(map);
         println!("сеть: ожидание {:.1} с, подключено: {}", started.elapsed().as_secs_f32(), if self.session.connected() { "да" } else { "нет" });
+    }
+
+    /// Текст отказа хоста, если он уже пришёл (окно меню показывает его игроку).
+    pub fn rejected(&self) -> Option<String> {
+        self.queued.iter().find_map(|e| if let net::Event::Rejected(t) = e { Some(t.clone()) } else { None })
     }
 
     /// Прогон `--shot`: шаг `i` — не раньше `i × STEP` настоящего времени от шага 0.
@@ -114,7 +120,7 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
     match event {
         net::Event::Connected { slot, map: theirs, players } => {
             println!("сеть {now:.1} с: хост принял, слот {slot}, карта хоста {theirs}, игроков {}", players.len());
-            if theirs != map {
+            if !map.is_empty() && theirs != map {
                 println!("сеть {now:.1} с: карта хоста {theirs}, а у нас {map} — машины других игроков показываться не будут");
             }
         }

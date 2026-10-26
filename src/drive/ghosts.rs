@@ -71,11 +71,14 @@ pub struct NetRole {
     sent_outfit: HashMap<u32, (u32, u32)>,
     /// Где своя машина была на прошлом шаге (скачок — `PASS`).
     own: Option<Vec3>,
+    /// Гость: идентификатор хоста (слот 0 списка игроков сессии, ставит `sim::Net::frame`) и встал ли уже рядом с ним на этой карте.
+    pub host_id: Option<net::NetId>,
+    near_host: bool,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false }
     }
 }
 
@@ -448,6 +451,7 @@ impl Drive {
             self.hurt_unit(game, level, victim, part, d.raw, d.kind as usize, attacker, agent_of(d.agent), true, None);
             self.net.as_mut().unwrap().applying = false;
         }
+        self.join_near_host(level);
         // Своя машина прыгнула (телепорт скрипта, `--car`, старт после вступления) — призраки рядом становятся проходимы.
         let own = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
         let role = self.net.as_mut().unwrap();
@@ -522,6 +526,33 @@ impl Drive {
 
     /// В `sync`: призракам без юнита и со сменившимся снаряжением — собрать машину, ожившим — пересобрать, замолчавшим
     /// — спрятать, ушедшим — освободить место.
+    /// Гость появляется недалеко от хоста (`MULTYPLAYER-TODO.md`, «Появление игроков»): по первой позе машины хоста на
+    /// этой карте своя машина один раз переставляется в 10–15 м от неё — справа, слева, сзади или спереди, где земля не
+    /// дальше 3 м по высоте от хоста (не в обрыв и не на скалу). Скачок своей машины сам делает призрак хоста проходимым,
+    /// пока не разъедутся. В городе, в катсцене и мёртвым — ждёт.
+    fn join_near_host(&mut self, level: &Level) {
+        let Some(role) = self.net.as_ref() else { return };
+        // Свои стартовые скрипты (конец вступления, `--skip-intro`) в первые секунды карты ставят машину на старт — после
+        // них, иначе перенос затирается.
+        if role.host || role.near_host || self.player.dead || self.in_town.is_some() || self.cinematic_mode() || self.clock < 2.0 {
+            return;
+        }
+        let Some(host) = role.host_id else { return };
+        let Some(p) = self.ghosts.iter().find(|g| g.id == host && g.key == 0 && !g.gone).and_then(|g| g.last()).filter(|p| p.alive) else { return };
+        let (at, rot) = place_of(p);
+        let (right, fwd) = (rot * Vec3::X, rot * Vec3::Z);
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
+        let spot = [flat(right) * 10.0, flat(right) * -10.0, flat(fwd) * -15.0, flat(fwd) * 15.0]
+            .into_iter()
+            .map(|o| at + o)
+            .find(|q| (level.terrain.height(q.x, q.z) - at.y).abs() < 3.0)
+            .unwrap_or(at + flat(right) * 10.0);
+        let yaw = fwd.x.atan2(fwd.z).to_degrees();
+        println!("сеть: встаю рядом с хостом — ({:.1} {:.1}), хост в ({:.1} {:.1})", spot.x, spot.z, at.x, at.z);
+        self.place_player(level, [spot.x, spot.z, yaw]);
+        self.net.as_mut().unwrap().near_host = true;
+    }
+
     pub(super) fn sync_ghosts(&mut self, game: &Game, renderer: &mut Renderer) {
         let Some(role) = self.net.as_ref() else { return };
         let (now, host) = (role.now, role.host);

@@ -37,6 +37,10 @@ pub struct Settings {
     pub help_shown: std::collections::BTreeSet<String>,
     /// `PP_WARELIST_MODE`: 0 — список товаров магазина показывает все товары (`MODE_FULL`), 1 — только продаваемые.
     pub ware_full: bool,
+    /// Окно «Новая игра» движка: режим (0 — одиночная) и поля кооператива по `ui::menu::COOP_FIELDS` (ник, IP, порт,
+    /// пароль, идентификатор) — своё, у оригинала нет (`EXM_COOP_MODE`, `EXM_COOP_0`…`4` в `settings.xml` профиля).
+    pub coop_mode: usize,
+    pub coop: [String; 5],
 }
 
 /// Папка записи движка.
@@ -139,8 +143,10 @@ impl Settings {
             autohelp: false,
             help_shown: Default::default(),
             ware_full: false,
+            coop_mode: 0,
+            coop: Default::default(),
         };
-        if let Ok(doc) = xml::load(&dir(&game.root).join("config.xml")) {
+        if let Some(doc) = load_own(&dir(&game.root).join("config.xml")) {
             for (k, v) in &doc.attrs {
                 s.apply_param(k, v);
             }
@@ -158,10 +164,11 @@ impl Settings {
         (self.difficulty, self.mouse_sensitivity, self.flip_x, self.flip_y, self.replies, self.autohelp) = (1, 0.5, false, false, 1.0, false);
         self.help_shown.clear();
         self.ware_full = false;
+        (self.coop_mode, self.coop) = (0, Default::default());
         for (id, v) in profile_params(&profile_file(game, profile)) {
             self.apply_param(&id, &v);
         }
-        if let Ok(doc) = xml::load(&own_dir(root, profile).join("settings.xml")) {
+        if let Some(doc) = load_own(&own_dir(root, profile).join("settings.xml")) {
             for (k, v) in &doc.attrs {
                 self.apply_param(k, v);
             }
@@ -188,6 +195,12 @@ impl Settings {
             "PP_NUM_RADIO_REPLIES_COEFF" => self.replies = f.unwrap_or(self.replies),
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
+            "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
+            _ if id.starts_with("EXM_COOP_") => {
+                if let Some(slot) = id["EXM_COOP_".len()..].parse::<usize>().ok().and_then(|i| self.coop.get_mut(i)) {
+                    *slot = v.to_string();
+                }
+            }
             _ => {
                 if self.graphics.apply_param(id, v) {
                     return;
@@ -245,7 +258,13 @@ impl Settings {
     pub fn save_profile(&self, root: &Path, profile: &str) -> std::io::Result<()> {
         let d = own_dir(root, profile);
         std::fs::create_dir_all(&d)?;
-        let shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
+        let mut shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
+        shown += &format!("\n\tEXM_COOP_MODE=\"{}\"", self.coop_mode);
+        for (i, v) in self.coop.iter().enumerate() {
+            // Ник и пароль набирает игрок — экранировать.
+            let v = v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+            shown += &format!("\n\tEXM_COOP_{i}=\"{v}\"");
+        }
         let text = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<profile\n\tPP_DIFFICULTY_LEVEL=\"{}\"\n\tPP_MOUSE_SENSITIVITY=\"{:.2}\"\n\tPP_MOUSE_XAXIS_FLIP=\"{}\"\n\tPP_MOUSE_YAXIS_FLIP=\"{}\"\n\tPP_NUM_RADIO_REPLIES_COEFF=\"{:.2}\"\n\tPP_AUTOHELP_ENABLED=\"{}\"\n\tPP_WARELIST_MODE=\"{}\"{shown} />\n",
             self.difficulty,
@@ -258,6 +277,13 @@ impl Settings {
         );
         std::fs::write(d.join("settings.xml"), text)
     }
+}
+
+/// Свой файл движка (`config.xml`, `settings.xml`): пишется в UTF-8, а `xml::load` читает cp1251, как файлы игры —
+/// ник кооператива по-русски выходил кракозябрами.
+fn load_own(path: &Path) -> Option<xml::Element> {
+    let bytes = std::fs::read(path).ok()?;
+    xml::parse(&String::from_utf8_lossy(&bytes)).ok()
 }
 
 /// Раскладка клавиш профиля, которую записал движок, если она есть.
@@ -291,10 +317,13 @@ mod tests {
         assert_eq!(s.graphics.lighting, crate::graphics::Lighting::Enhanced);
         // Запись и чтение — во временной папке, не в корне игры.
         let tmp = std::env::temp_dir().join(format!("exm_settings_test_{}", std::process::id()));
+        // Поля кооператива: кириллица и кавычки в нике и пароле переживают запись (файл — UTF-8).
+        s.coop_mode = 2;
+        s.coop = ["Игрок \"2\"".into(), "10.0.0.5".into(), "27500".into(), "п<&>".into(), "AB12".into()];
         s.save(&tmp, Some("Тест")).expect("запись");
         let mut back = Settings::load(&game);
         for file in [dir(&tmp).join("config.xml"), own_dir(&tmp, "Тест").join("settings.xml")] {
-            let doc = xml::load(&file).expect("чтение");
+            let doc = load_own(&file).expect("чтение");
             for (k, v) in &doc.attrs {
                 back.apply_param(k, v);
             }

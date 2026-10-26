@@ -140,7 +140,7 @@ exm [карта] [параметры]
 скорость. Esc в езде — меню игры (продолжить, настройки, выход), в окнах — закрывает их, в катсцене —
 пропускает её; пробел — следующее сообщение катсцены.
 В прогоне меню: --press сек IM_MODE_GAME_MENU (или KEY_ESCAPE) — меню игры, --mouse сек x y down|up — щелчки
-по нему; без карты прогон начинается в главном меню.";
+по нему, --press сек 'TEXT:строка' — набрать в поле ввода меню; без карты прогон начинается в главном меню.";
 
 struct Args {
     map: String,
@@ -339,6 +339,41 @@ fn open_net(args: &Args) -> Result<Option<sim::Net>> {
         return Ok(None);
     };
     Ok(Some(sim::Net::new(session)))
+}
+
+/// Кооператив из окна «Новая игра» (`Act::Coop`): хост открывает порт и начинает с первой карты; гость стучится к хосту
+/// и ждёт `Welcome` до 5 с (окно на это время стоит), играет на карте хоста. Ошибка — текст для окна меню. Прежнюю
+/// сессию вызывающий закрывает до этого (`close_net`): иначе порт хоста занят ею же.
+fn open_coop(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::Net, String), String> {
+    let id = net::NetId::parse(&c.id).ok_or_else(|| format!("Идентификатор {}: нужны 4 символа A-Z0-9.", c.id))?;
+    if c.host {
+        let map = first_level(game);
+        let mut s = net::Session::host(c.port, &c.password, &c.nick, id).map_err(|e| format!("Не удалось создать игру: {e:#}."))?;
+        s.set_map(&map);
+        println!("сеть: хост на порту {}, игрок {} ({id}), карта {map}", s.local_port(), s.nick());
+        return Ok((sim::Net::new(s), map));
+    }
+    let addr = format!("{}:{}", c.addr, c.port);
+    let s = net::Session::join(&addr, &c.password, &c.nick, id).map_err(|e| format!("Не удалось подключиться: {e:#}."))?;
+    println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
+    let mut n = sim::Net::new(s);
+    n.wait("", 5.0);
+    match n.session.state() {
+        net::State::Connected => {
+            let map = Some(n.session.map().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| first_level(game));
+            Ok((n, map))
+        }
+        net::State::Rejected => Err(format!("Хост отказал: {}", n.rejected().unwrap_or_default())),
+        _ => Err(format!("Хост {addr} не отвечает.")),
+    }
+}
+
+/// Закрыть сетевую сессию (`Bye` — у других игрок уходит сразу, без тайм-аута): выход в главное меню, новая игра.
+fn close_net(net: &mut Option<sim::Net>) {
+    if let Some(mut n) = net.take() {
+        n.session.bye();
+        println!("сеть: сессия закрыта");
+    }
 }
 
 /// Показать машины сцены без физики, там, где они записаны: для кадра без езды и для карт без
@@ -595,6 +630,13 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         // Клавиша `KEY_…`: сначала окну, которое её ждёт (меню, справка, окно сообщения, панель), иначе —
                         // как с клавиатуры: нажатие и отпускание по раскладке. Имя импульса — `RaiseOneTimeImpulse`.
                         let mut keys: Vec<(i32, bool)> = Vec::new();
+                        // `TEXT:строка` — набрать в поле ввода открытого меню (окно «Новая игра», профиль, сейв).
+                        if let Some(t) = name.strip_prefix("TEXT:") {
+                            if menu.open() {
+                                menu.text(t);
+                            }
+                            continue;
+                        }
                         if name.starts_with("KEY_") {
                             if !hud.msgbox_open() && menu.open() && matches!(name.as_str(), "KEY_ESCAPE" | "KEY_ENTER") {
                                 menu.key(game, if name == "KEY_ENTER" { KeyCode::Enter } else { KeyCode::Escape }, true);
@@ -730,7 +772,27 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     for act in menu.take_acts() {
                         println!("t={now:.1} с: меню: {act:?}");
                         match act {
+                            ui::menu::Act::Coop(c) => {
+                                close_net(&mut net);
+                                match open_coop(game, &c) {
+                                    Ok((n, map)) => {
+                                        net = Some(n);
+                                        (level, drive) = start_level(game, &mut renderer, &map, args.fog)?;
+                                        hud = ui::hud::Hud::new(game, &level.name);
+                                        death_shown = false;
+                                        menu.start_game();
+                                        print_difficulty(game);
+                                    }
+                                    Err(e) => {
+                                        println!("t={now:.1} с: кооператив: {e}");
+                                        menu.coop_failed(game, &e);
+                                    }
+                                }
+                            }
                             ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin | ui::menu::Act::QuitToMainMenu => {
+                                if act != ui::menu::Act::StartFromBegin {
+                                    close_net(&mut net);
+                                }
                                 let to_main = act == ui::menu::Act::QuitToMainMenu;
                                 let name = if to_main { main_menu_level(game) } else { first_level(game) };
                                 (level, drive) = start_level(game, &mut renderer, &name, args.fog)?;
@@ -933,6 +995,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 if let Some(net) = &net {
                     net.report(&drive);
                 }
+                close_net(&mut net);
                 print_difficulty(game);
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
@@ -1565,6 +1628,10 @@ impl App {
             println!("меню: {act:?}");
             match act {
                 ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin => {
+                    // «Начать сначала» в меню гибели сессию не рвёт: игроки остаются вместе.
+                    if act == ui::menu::Act::NewGame {
+                        close_net(&mut self.net);
+                    }
                     if let Some(m) = self.menu.as_mut() {
                         m.start_game();
                     }
@@ -1572,7 +1639,28 @@ impl App {
                         s.restart = Some(first_level(&self.game));
                     }
                 }
+                ui::menu::Act::Coop(c) => {
+                    close_net(&mut self.net);
+                    match open_coop(&self.game, &c) {
+                        Ok((n, map)) => {
+                            self.net = Some(n);
+                            if let Some(m) = self.menu.as_mut() {
+                                m.start_game();
+                            }
+                            if let Some(s) = self.state.as_mut() {
+                                s.restart = Some(map);
+                            }
+                        }
+                        Err(e) => {
+                            println!("кооператив: {e}");
+                            if let Some(m) = self.menu.as_mut() {
+                                m.coop_failed(&self.game, &e);
+                            }
+                        }
+                    }
+                }
                 ui::menu::Act::QuitToMainMenu => {
+                    close_net(&mut self.net);
                     if let Some(m) = self.menu.as_mut() {
                         m.open_main(&self.game);
                     }
@@ -1898,11 +1986,15 @@ impl App {
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
             // Окно снаряжения ставит игру на паузу, окно сообщения триггера — тоже, и катсцену с ней.
             // Меню игры держит всё, как окно сообщения триггера (`SetGameMenuMode`, модальное окно).
-            let waits = drive.modal() || self.menu.as_ref().is_some_and(|m| m.pauses());
-            // Справка — модальное окно: в одиночной игре мир стоит (в сетевой паузы не будет).
-            let modal = state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open()) || waits;
+            // В сетевой игре меню, снаряжение, справка и пауза мир не держат (`MULTYPLAYER-TODO.md`, «Меню паузы»): иначе
+            // у остальных замирают противники и машина этого игрока. Ввод под ними и так нулевой. Окно триггера (ход
+            // сюжета) держит по-прежнему.
+            let net_live = self.net.is_some();
+            let waits = drive.modal() || (!net_live && self.menu.as_ref().is_some_and(|m| m.pauses()));
+            // Справка — модальное окно: в одиночной игре мир стоит.
+            let modal = waits || (!net_live && state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open()));
             // Пауза (`IM_PAUSE` → `CServer::SetPause`): мир не идёт, как под модальным окном.
-            if modal || drive.paused {
+            if modal || (drive.paused && !net_live) {
                 state.pending = 0.0;
             }
             // Первый кадр карты, на который не пришлось шага мира: скрипты — с нулевым временем до отрисовки.
@@ -1919,7 +2011,7 @@ impl App {
             }
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
             // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
-            if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused {
+            if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused && !net_live {
                 drive.paused_tick(&self.game, &self.level);
             }
             // Кадр рисует тела между последними двумя шагами: на доле накопленного времени. Катсцена после шага
@@ -1985,6 +2077,11 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        close_net(&mut self.net);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_none() {
             match self.init(event_loop) {

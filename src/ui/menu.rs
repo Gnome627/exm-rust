@@ -43,6 +43,21 @@ pub enum Act {
     Save { folder: String, name: String },
     /// Загрузить игру из папки сейва (`LoadWnd::OnLoad`, «Загрузить последнюю»).
     Load(PathBuf),
+    /// «Начать» в окне «Новая игра» в кооперативе: открыть сессию и начать игру (хост — с первой карты, гость — на карте
+    /// хоста). Не вышло — `coop_failed`.
+    Coop(CoopStart),
+}
+
+/// Кооператив из окна «Новая игра»: поля проверены (`check_coop`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoopStart {
+    pub host: bool,
+    pub nick: String,
+    /// Гость: адрес хоста без порта.
+    pub addr: String,
+    pub port: u16,
+    pub password: String,
+    pub id: String,
 }
 
 /// Строка списка сейвов (`SaveButton`): сейв или «новый сейв» (первая строка окна сохранения).
@@ -899,7 +914,10 @@ impl Menu {
     fn on_show(&mut self, game: &Game, top: Top) {
         match top {
             Top::Game => self.layout_game_menu(game),
-            Top::Difficulty => self.fill_difficulty(),
+            Top::Difficulty => {
+                self.fill_difficulty();
+                self.fill_new_game();
+            }
             Top::Options => {
                 let last = self.options.as_ref().map_or(0, |o| o.last);
                 self.set_tab(Some(last));
@@ -1786,8 +1804,8 @@ impl Menu {
         let item_id = self.widgets[&id].id;
         match self.top() {
             Some(Top::Main) => self.main_click(game, &name),
-            Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(true),
-            Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(false),
+            Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(game, true),
+            Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(game, false),
             Some(Top::Game) => self.game_click(game, id, item_id),
             Some(Top::Options) => self.options_click(game, &name),
             Some(t @ (Top::Save | Top::Load)) => match name.as_str() {
@@ -2337,21 +2355,118 @@ impl Menu {
     }
 
     /// Окно сложности закрылось (`CloseModal`): уровень применяется при любом закрытии
-    /// (`OnBeforeRemoveFromWndStation` → `ApplyDifficultyLevel`), а новая игра — только по «Выбрать».
-    fn close_difficulty(&mut self, chose: bool) {
+    /// (`OnBeforeRemoveFromWndStation` → `ApplyDifficultyLevel`), а новая игра — только по «Выбрать». В кооперативе
+    /// сперва проверяются поля: с ошибкой окно остаётся открытым. Режим и поля запоминаются в профиле при любом закрытии.
+    fn close_difficulty(&mut self, game: &Game, chose: bool) {
+        let coop = match (chose, self.new_game_mode()) {
+            (true, m) if m != 0 => match self.check_coop() {
+                Ok(c) => Some(c),
+                Err(e) => return self.ask(game, &e, MB_OK, Ask::Info),
+            },
+            _ => None,
+        };
         if let Some((_, cb)) = self.difficulty {
             if let Some(Widget { kind: Kind::Combo(c), .. }) = self.widgets.get(&cb) {
                 if !c.items.is_empty() {
                     self.settings.difficulty = c.sel;
                     self.acts.push(Act::Settings);
-                    self.save_settings();
                 }
             }
         }
+        self.store_new_game();
+        self.save_settings();
         self.hide(Top::Difficulty);
-        if chose {
-            self.acts.push(Act::NewGame);
+        match coop {
+            Some(c) => self.acts.push(Act::Coop(c)),
+            None if chose => self.acts.push(Act::NewGame),
+            None => {}
         }
+    }
+
+    /// Окно «Новая игра» по профилю (`Settings::coop_mode`, `coop`): режим, поля; ник по умолчанию — имя профиля,
+    /// порт — 27500; «впервые» стоит, пока идентификатора нет.
+    fn fill_new_game(&mut self) {
+        let Some(f) = self.new_game.as_ref() else { return };
+        let (mode, fields, first) = (f.mode, f.fields, f.first);
+        let saved = self.settings.coop.clone();
+        let sel = self.settings.coop_mode.min(GAME_MODES.len() - 1);
+        self.set_combo(mode, GAME_MODES.iter().map(|s| s.to_string()).collect(), sel);
+        for (i, (_, default, _)) in COOP_FIELDS.iter().enumerate() {
+            let value = match (saved[i].trim(), i) {
+                ("", 0) => self.profile.clone().unwrap_or_default(),
+                ("", _) => default.to_string(),
+                (v, _) => v.to_string(),
+            };
+            self.set_edit(fields[i], value);
+        }
+        if let Some(Widget { kind: Kind::Check(c), .. }) = first.and_then(|c| self.widgets.get_mut(&c)) {
+            *c = saved[4].trim().is_empty();
+        }
+        self.edit_focus = None;
+        self.update_new_game();
+    }
+
+    /// Режим и поля окна «Новая игра» — в настройки профиля (записывает вызывающий).
+    fn store_new_game(&mut self) {
+        let Some(f) = self.new_game.as_ref() else { return };
+        let fields = f.fields;
+        self.settings.coop_mode = self.new_game_mode();
+        for (i, id) in fields.iter().enumerate() {
+            if id.is_some() {
+                self.settings.coop[i] = self.edit_text(*id).trim().to_string();
+            }
+        }
+    }
+
+    /// Поля кооператива — в `CoopStart` или текст ошибки. Присоединяющийся «впервые» получает идентификатор здесь: он
+    /// встаёт в поле, флажок снимается, и в профиль он уйдёт вместе с полями (`MULTYPLAYER-TODO.md`: ~4 символа).
+    fn check_coop(&mut self) -> Result<CoopStart, String> {
+        let host = self.new_game_mode() == 1;
+        let Some(f) = self.new_game.as_ref() else { return Err("Нет окна «Новая игра»".into()) };
+        let (fields, first_box) = (f.fields, f.first);
+        let text = |m: &Menu, i: usize| m.edit_text(fields[i]).trim().to_string();
+        let nick = crate::net::clean_nick(&text(self, 0));
+        if nick.is_empty() {
+            return Err("Введите ник.".into());
+        }
+        let addr = text(self, 1);
+        if !host && addr.is_empty() {
+            return Err("Введите адрес хоста (IP).".into());
+        }
+        let port = match text(self, 2).parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => return Err("Порт — число от 1 до 65535.".into()),
+        };
+        let password = text(self, 3);
+        if password.is_empty() {
+            return Err(if host { "Задайте пароль сессии: без него хост не создаётся." } else { "Введите пароль сессии." }.into());
+        }
+        let first = first_box.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
+        let mut id = text(self, 4).to_ascii_uppercase();
+        // Хост — тоже со своим постоянным идентификатором: поле у него выключено, берётся сохранённый или новый.
+        if first || id.is_empty() {
+            if !host && !first {
+                return Err("Введите свой идентификатор или поставьте «впервые».".into());
+            }
+            if first || crate::net::NetId::parse(&id).is_none() {
+                id = crate::net::NetId::random().as_str().to_string();
+            }
+        }
+        if crate::net::NetId::parse(&id).is_none() {
+            return Err("Идентификатор — ровно 4 символа: латинские буквы и цифры.".into());
+        }
+        self.set_edit(fields[4], id.clone());
+        if let Some(Widget { kind: Kind::Check(c), .. }) = first_box.and_then(|c| self.widgets.get_mut(&c)) {
+            *c = false;
+        }
+        Ok(CoopStart { host, nick, addr, port, password, id })
+    }
+
+    /// Сессия не открылась (порт занят, хост отказал или молчит): снова главное меню и окно «Новая игра» с текстом.
+    pub fn coop_failed(&mut self, game: &Game, text: &str) {
+        self.open_main(game);
+        self.show(game, Top::Difficulty);
+        self.ask(game, text, MB_OK, Ask::Info);
     }
 
     /// Окно «Новая игра» (`NewGameForm`): рамка оригинала раздвигается вокруг той же середины, сложность и режим —
@@ -2474,8 +2589,7 @@ impl Menu {
     }
 
     /// Поля кооператива — по режиму: в одиночной игре выключены все, у хоста нет адреса и идентификатора, у
-    /// присоединяющегося идентификатор выключен, пока стоит «впервые». «Начать» в кооперативе пока выключена: запуск
-    /// сети из меню — следующим шагом (`TASKS.md`, M5).
+    /// присоединяющегося идентификатор выключен, пока стоит «впервые».
     fn update_new_game(&mut self) {
         let mode = self.new_game_mode();
         let Some(f) = self.new_game.as_ref() else { return };
@@ -2489,7 +2603,6 @@ impl Menu {
             on.extend(f.fields[i].map(|id| (id, enabled)));
         }
         on.extend(f.first.map(|c| (c, mode == 2)));
-        on.extend(f.start.map(|b| (b, mode == 0)));
         let labels = f.labels.clone();
         for (id, enabled) in on {
             if enabled {
@@ -2715,9 +2828,7 @@ impl Menu {
             }
             KeyCode::Tab if self.top() == Some(Top::Difficulty) => self.next_edit(self.mods[1]),
             KeyCode::Enter | KeyCode::NumpadEnter => match self.top() {
-                // «Начать» выключена (кооператив) — Enter тоже не начинает.
-                Some(Top::Difficulty) if self.new_game.as_ref().and_then(|f| f.start).is_some_and(|b| self.ui.wnds[b].style & WS_DISABLE != 0) => {}
-                Some(Top::Difficulty) => self.close_difficulty(true),
+                Some(Top::Difficulty) => self.close_difficulty(game, true),
                 Some(Top::Profiles) => self.chose_profile(game),
                 Some(Top::NewProfile) => self.create_profile(game),
                 Some(Top::Save) => self.ls_save(game),
@@ -2742,7 +2853,7 @@ impl Menu {
         }
         match self.top() {
             Some(Top::Main) => self.quit_to_windows(game),
-            Some(Top::Difficulty) => self.close_difficulty(false),
+            Some(Top::Difficulty) => self.close_difficulty(game, false),
             Some(Top::Game) => {
                 self.game_back();
                 if std::mem::take(&mut self.relayout) {
@@ -3072,21 +3183,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
-    /// Окно «Новая игра» движка: «Отмена» закрывает без новой игры; поля кооператива — по режиму.
+    /// Окно «Новая игра» движка: «Отмена» закрывает без новой игры; поля кооператива — по режиму; «Начать» в
+    /// кооперативе проверяет поля и отдаёт `Act::Coop`, «впервые» выдаёт идентификатор.
     #[test]
     fn new_game_cancel_and_coop_fields() {
         let (game, mut m) = menu();
+        // Поля — с чистого профиля, не с того, что записал игрок.
+        (m.settings.coop_mode, m.settings.coop) = (0, Default::default());
         m.open_main(&game);
         let w = find(&m, Top::Main, "itemNewGame");
         click(&mut m, &game, w);
         let disabled = |m: &Menu, name: &str| m.ui.wnds[find(m, Top::Difficulty, name)].style & WS_DISABLE != 0;
-        // Одиночная: поля выключены, «Начать» включена.
+        // Одиночная: поля выключены.
         assert!(disabled(&m, "editCoop0") && disabled(&m, "editCoop1") && !disabled(&m, "btnChose"));
         let mode = find(&m, Top::Difficulty, "cbGameMode");
-        for (sel, nick, ip, id, start) in [(1, false, true, true, true), (2, false, false, true, true), (0, true, true, true, false)] {
+        for (sel, nick, ip, id) in [(1, false, true, true), (2, false, false, true), (0, true, true, true)] {
             m.set_combo(Some(mode), GAME_MODES.iter().map(|s| s.to_string()).collect(), sel);
             m.on_combo(mode, sel);
-            assert_eq!((disabled(&m, "editCoop0"), disabled(&m, "editCoop1"), disabled(&m, "editCoop4"), disabled(&m, "btnChose")), (nick, ip, id, start), "режим {sel}");
+            assert_eq!((disabled(&m, "editCoop0"), disabled(&m, "editCoop1"), disabled(&m, "editCoop4"), disabled(&m, "btnChose")), (nick, ip, id, false), "режим {sel}");
         }
         // «Присоединиться» без «впервые» — идентификатор включён; Tab идёт по включённым полям сверху вниз.
         m.set_combo(Some(mode), GAME_MODES.iter().map(|s| s.to_string()).collect(), 2);
@@ -3094,18 +3208,37 @@ mod tests {
         let first = find(&m, Top::Difficulty, "checkCoopFirst");
         click(&mut m, &game, first);
         assert!(!disabled(&m, "editCoop4"));
-        assert_eq!(m.top_edit(), Some(find(&m, Top::Difficulty, "editCoop0")));
+        let edit = |m: &Menu, i: usize| find(m, Top::Difficulty, &format!("editCoop{i}"));
+        m.put_edit(edit(&m, 0), "Гость".into());
+        assert_eq!(m.top_edit(), Some(edit(&m, 0)));
         m.next_edit(false);
         m.text("10.0.0.5");
-        assert_eq!(m.edit_text(Some(find(&m, Top::Difficulty, "editCoop1"))), "10.0.0.5");
-        // Enter в кооперативе не начинает; «Отмена» закрывает без новой игры.
+        assert_eq!(m.edit_text(Some(edit(&m, 1))), "10.0.0.5");
+        // Пароля нет — Enter не начинает, окно остаётся с сообщением.
         m.take_acts();
         m.key(&game, KeyCode::Enter, true);
         assert_eq!(m.top(), Some(Top::Difficulty));
+        assert!(m.msgbox.is_some());
+        m.msgbox = None;
+        // Пароль есть, «впервые» снова стоит — идентификатор выдан и встал в поле; «Начать» — `Act::Coop`.
+        m.put_edit(edit(&m, 3), "секрет".into());
+        click(&mut m, &game, first);
+        let start = find(&m, Top::Difficulty, "btnChose");
+        click(&mut m, &game, start);
+        let coop = m.take_acts().into_iter().find_map(|a| if let Act::Coop(c) = a { Some(c) } else { None }).expect("Act::Coop");
+        assert_eq!((coop.host, coop.nick.as_str(), coop.addr.as_str(), coop.port, coop.password.as_str()), (false, "Гость", "10.0.0.5", 27500, "секрет"));
+        assert!(crate::net::NetId::parse(&coop.id).is_some(), "{}", coop.id);
+        assert_eq!((m.settings.coop_mode, m.settings.coop[4].as_str()), (2, coop.id.as_str()));
+        // Снова окно: поля из профиля, «впервые» снят (идентификатор уже есть); «Отмена» закрывает без новой игры.
+        m.open_main(&game);
+        let w = find(&m, Top::Main, "itemNewGame");
+        click(&mut m, &game, w);
+        assert_eq!(m.edit_text(Some(edit(&m, 1))), "10.0.0.5");
+        assert!(!disabled(&m, "editCoop4"));
         let cancel = find(&m, Top::Difficulty, "btnCancel");
         click(&mut m, &game, cancel);
         assert_eq!(m.top(), Some(Top::Main));
-        assert!(!m.take_acts().contains(&Act::NewGame));
+        assert!(!m.take_acts().iter().any(|a| matches!(a, Act::NewGame | Act::Coop(_))));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
