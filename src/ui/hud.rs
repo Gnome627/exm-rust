@@ -1315,6 +1315,11 @@ impl Hud {
         if let Some(s) = drive.script.as_ref() {
             s.pump_journal();
         }
+        // Катсцена закрывает модальные окна (`CloseAllModalWithCancelRet`) прямо в `CinematicFade`, до того как
+        // триггеры получат её события, — поэтому раньше разговора из скрипта: Esc на затемнении входа даёт в одном
+        // шаге и вход, и пропуск, и `StartConversation` из `GE_SKIP_CINEMATIC` иначе закрывался бы тут же, оставляя
+        // интерфейс в разговоре без окна (issue #10, Лиса на r1m1).
+        self.close_modals(drive);
         let open_before = self.panel_was_open;
         if let Some(inv) = self.inventory.as_mut() {
             if let Some(yes) = inv.answered.take() {
@@ -1325,8 +1330,7 @@ impl Hud {
             inv.update_info(&self.ui, drive, game);
         }
         self.show_message(game);
-        // Катсцена: панель и затемнение; интерфейс игры она прячет (`InterfaceManager::Show(false)`)
-        // и закрывает модальные окна (`CloseAllModalWithCancelRet`).
+        // Катсцена: панель и затемнение; интерфейс игры она прячет (`InterfaceManager::Show(false)`).
         let cine = drive.cinema_view();
         if let Some(c) = self.cinema.as_mut() {
             let fade_before = c.fade.is_some();
@@ -1339,7 +1343,6 @@ impl Hud {
             self.fade_under_panel = true;
         }
         self.panel_was_open = self.inventory_open();
-        self.close_modals(drive);
         // В городе и в катсцене главного окна нет (`ShowWindow(155, false)`); спрятанный игроком интерфейс уезжает и
         // приезжает анимацией (`toggle_interface`).
         let town_mode = drive.in_town.is_some() || cine.gui_hidden;
