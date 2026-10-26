@@ -29,6 +29,7 @@ mod ghosts;
 mod netpass;
 mod netplace;
 mod netops;
+mod netturrets;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -1624,6 +1625,8 @@ struct Turret {
     target: usize,
     gun: Gun,
     world: Mat4,
+    /// Куда целилась на последнем шаге (гостям — `netturrets.rs`).
+    aim: Vec3,
     /// Все расстановки этой турели: свои пули сквозь них проходят.
     own: Vec<usize>,
     belong: i32,
@@ -2166,6 +2169,7 @@ impl Drive {
                     target,
                     gun: Gun::new(g, *base, *barrel),
                     world: Mat4::from_rotation_translation(t.rot, t.pos),
+                    aim: Vec3::ZERO,
                     own: level.placements.iter().enumerate().filter(|(_, p)| p.owner == Some(target)).map(|(i, _)| i).collect(),
                     belong: t.belong,
                     look_radius: t.look_radius,
@@ -2593,7 +2597,7 @@ impl Drive {
             self.player_hits.push(PlayerHit { seq, ms: self.clock_ms(), from, kind, damage: lost });
         }
         // Урон от игрока портит отношение группировки жертвы к нему (`Chassis::_OnHealth…`).
-        if attacker == Some(Who::Player) && victim != Who::Player && victim_belong != self.player.belong && lost > 0.0 {
+        if self.credited(attacker) && victim != Who::Player && victim_belong != self.player.belong && lost > 0.0 {
             let victim_id = self.entity_of(victim);
             self.lose_reputation(victim_belong, share, victim_id);
         }
@@ -2652,6 +2656,10 @@ impl Drive {
                 sh.world.dynamic.kills.push(belong);
             }
         }
+        if std::env::var("EXM_DEBUG_NET").is_ok() && self.net.is_some() {
+            println!("сеть: гибель {victim:?}, убийца {killer:?}");
+        }
+        self.net_credit(victim, killer);
         if let Some(script) = self.script.as_ref() {
             let mut sh = script.shared.borrow_mut();
             // Погибшая машина теряет роль и выходит из боя (`~VehicleRole` → `ATTACK_IDLE`): иначе её
@@ -3668,13 +3676,16 @@ impl Drive {
 
     /// Урон турели (`StaticAutoGun::InflictDamage`): весь идёт в здоровье.
     fn hurt_turret(&mut self, level: &Level, target: usize, raw: f32, attacker: Option<Who>, friends: bool) {
+        if self.net_turret_hurt(target, raw, attacker) {
+            return;
+        }
         if let (false, Some(a)) = (friends, attacker) {
             if self.relations.borrow().value(self.belong(a, level), level.targets[target].belong) >= 3.0 {
                 return;
             }
         }
         let belong = level.targets[target].belong;
-        if attacker == Some(Who::Player) && belong != self.player.belong && self.target_health[target] > 0.0 {
+        if self.credited(attacker) && belong != self.player.belong && self.target_health[target] > 0.0 {
             let lost = raw.min(self.target_health[target]);
             let victim_id = self.turret_ids.get(target).copied().flatten();
             self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0), victim_id);
@@ -3683,12 +3694,7 @@ impl Drive {
         if *health > 0.0 {
             *health -= raw;
             if *health <= 0.0 {
-                // `StaticAutoGun::_OnDeath`: `ET_PS_AUTOGUN_EXP`.
-                if let Some(at) = self.turrets.iter().find(|t| t.target == target).map(|t| t.world.w_axis.truncate()) {
-                    self.effect("ET_PS_AUTOGUN_EXP", at);
-                }
-                self.kills.push(Kill::Turret(target));
-                self.deaths.push(Who::Turret(target));
+                self.turret_down(target);
             }
         }
     }
@@ -6437,7 +6443,12 @@ impl Drive {
                 // Точка достижима: в пределах дальности, и на пути ничего, кроме самой цели.
                 clear = muzzle.distance(seen_at) <= range && self.line_clear(Who::Turret(target), &[w], muzzle, seen_at);
             }
+            // Сеть: у гостя турель целится и стреляет, как у хоста (`netturrets.rs`) — вхолостую.
+            if let Some((aim, firing)) = self.net_turret(target) {
+                (seen_at, clear) = (aim, firing);
+            }
             self.turrets[i].firing = clear;
+            self.turrets[i].aim = seen_at;
             self.work_guns(game, level, Who::Turret(target), world, clear.then_some(seen_at), clear, None);
         }
 

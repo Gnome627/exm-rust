@@ -506,6 +506,11 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::PassWait(p) if std::env::var("EXM_DEBUG_NET").is_ok() || p.go => println!("сеть {now:.2} с: хост у выезда на {}, в сборе {}, едем {}", p.map, p.ready.len(), p.go),
         net::Event::PassWait(_) => {}
         net::Event::Place(p) => println!("сеть {now:.1} с: расстановка хоста №{}, мест {}", p.seq, p.spots.len()),
+        net::Event::Turrets(list) => {
+            if std::env::var("EXM_DEBUG_NET").is_ok() {
+                println!("сеть {now:.1} с: турели хоста {:?}", list.iter().map(|t| (t.target, t.firing, t.health as i32)).collect::<Vec<_>>());
+            }
+        }
     }
 }
 
@@ -548,6 +553,7 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
     if !out.place.is_empty() {
         net.session.send_place(out.place);
     }
+    net.session.send_turrets(out.turrets);
     for d in &out.damages {
         if debug {
             println!("сеть {:.2} с: свой урон по {}:{} часть {} — {:.1}", net.now(), d.to, d.key, d.part, d.raw);

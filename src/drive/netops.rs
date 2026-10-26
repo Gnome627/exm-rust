@@ -223,6 +223,8 @@ impl Drive {
                     }
                 }
                 net::Op::Effect { name, pos, life } => script.borrow_mut().effects.push((name, Vec3::from_array(pos), life)),
+                net::Op::Turret { target } => self.net_turret_destroyed(target),
+                net::Op::Credit { to, belong } => self.net_take_credit(to, belong),
             }
         }
     }

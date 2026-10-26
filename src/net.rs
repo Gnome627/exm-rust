@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -222,6 +222,23 @@ pub struct Damage {
     pub hit: Option<[f32; 9]>,
 }
 
+/// Ключ урона по турели (`Damage::key`): этот бит и номер турели карты (`Level::targets`). Турели живут у хоста — урон
+/// гостя по ним идёт ему.
+pub const TURRET_KEY: u32 = 1 << 30;
+
+/// Турелей в `Turrets` не больше стольких (рядом с гостями их единицы).
+pub const MAX_TURRETS: usize = 64;
+
+/// Турель хоста для гостей (`drive/ghosts.rs`): номер карты, куда целится, стреляет ли, здоровье. Гость стреляет своей
+/// копией туда же — вхолостую: по нему бьют пули хоста.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurretState {
+    pub target: u16,
+    pub aim: [f32; 3],
+    pub firing: bool,
+    pub health: f32,
+}
+
 /// Катсцена хоста: камера и что на панели. Пока она идёт, у гостей та же камера и та же панель, а машина стоит.
 /// Сообщение панели — номером строки (`msg`, -1 — нет; у всех одна сборка и одни строки карты): гость берёт по нему
 /// текст, портрет говорящего и голос; `text` — запасной, если строки у гостя нет. Прокрутка — номер и сколько едет.
@@ -285,6 +302,10 @@ pub enum Op {
     WalkPath { id: i32, name: String, set: bool },
     /// Эффект скрипта (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): имя, место, сколько живёт.
     Effect { name: String, pos: [f32; 3], life: Option<f32> },
+    /// Турель карты разрушена (номер в `Level::targets`).
+    Turret { target: u32 },
+    /// Игрок `to` убил машину группировки `belong` — его охотам (`DynamicQuestManager::ConsiderPlayerKill`) и статистике.
+    Credit { to: NetId, belong: i32 },
 }
 
 /// Объект, который скрипт хоста поставил в мир (пустышка, узел, фонарь, ломаемый объект, человек катсцены).
@@ -358,6 +379,8 @@ pub enum Message {
     OpsAck { upto: u32 },
     /// Гость: сорвал или убрал ломаемый объект расстановки — хост сменит его у себя и разошлёт всем.
     Broke { index: u32, removed: bool },
+    /// Хост: турели рядом с гостями — куда целятся, стреляют ли, здоровье (без повторов: идут потоком).
+    Turrets(Vec<TurretState>),
 }
 
 const T_HELLO: u8 = 1;
@@ -387,6 +410,7 @@ const T_OPS: u8 = 24;
 const T_OPS_ACK: u8 = 25;
 const T_BROKE: u8 = 26;
 const T_WEAR: u8 = 27;
+const T_TURRETS: u8 = 28;
 
 /// Свойств одной части в `Outfit`, групп мешей и дымов в `Wear` — не больше стольких.
 const MAX_PROPS: usize = 40;
@@ -403,6 +427,8 @@ const OP_MUSIC: u8 = 8;
 const OP_EFFECT: u8 = 9;
 const OP_WALK_PATH: u8 = 10;
 const OP_FADING: u8 = 11;
+const OP_TURRET: u8 = 12;
+const OP_CREDIT: u8 = 13;
 
 /// Пакет действий скриптов — не больше стольких байт (и действий), чтобы пройти без дробления.
 const OPS_BYTES: usize = 1100;
@@ -554,6 +580,15 @@ impl Out {
                 self.f32s(pos);
                 self.f32(life.unwrap_or(-1.0));
             }
+            Op::Turret { target } => {
+                self.u8(OP_TURRET);
+                self.u32(*target);
+            }
+            Op::Credit { to, belong } => {
+                self.u8(OP_CREDIT);
+                self.id(*to);
+                self.i32(*belong);
+            }
         }
     }
     fn player(&mut self, p: &PlayerInfo) {
@@ -668,6 +703,8 @@ impl<'a> In<'a> {
                 let (name, pos, life) = (self.str()?, self.f32s()?, self.f32()?);
                 Op::Effect { name, pos, life: (life >= 0.0).then_some(life) }
             }
+            OP_TURRET => Op::Turret { target: self.u32()? },
+            OP_CREDIT => Op::Credit { to: self.id()?, belong: self.i32()? },
             _ => return None,
         })
     }
@@ -938,6 +975,17 @@ impl Message {
                 o.u8(*removed as u8);
                 o.0
             }
+            Message::Turrets(list) => {
+                let mut o = Out::new(T_TURRETS);
+                o.u8(list.len().min(MAX_TURRETS) as u8);
+                for t in list.iter().take(MAX_TURRETS) {
+                    o.u16(t.target);
+                    o.f32s(&t.aim);
+                    o.u8(t.firing as u8);
+                    o.f32(t.health);
+                }
+                o.0
+            }
         }
     }
 
@@ -1174,6 +1222,17 @@ impl Message {
             }
             T_OPS_ACK => Message::OpsAck { upto: i.u32()? },
             T_BROKE => Message::Broke { index: i.u32()?, removed: i.flag()? },
+            T_TURRETS => {
+                let n = i.u8()? as usize;
+                if n > MAX_TURRETS {
+                    return None;
+                }
+                let mut list = Vec::with_capacity(n);
+                for _ in 0..n {
+                    list.push(TurretState { target: i.u16()?, aim: i.f32s()?, firing: i.flag()?, health: i.f32()? });
+                }
+                Message::Turrets(list)
+            }
             _ => return None,
         };
         (i.p == b.len()).then_some(msg)
@@ -1227,6 +1286,8 @@ pub enum Event {
     Broke(NetId, u32, bool),
     /// Клиент: безопасная расстановка хоста (повторы уже отсечены).
     Place(Place),
+    /// Клиент: турели хоста рядом.
+    Turrets(Vec<TurretState>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1511,6 +1572,13 @@ impl Session {
         let mut w = wear.clone();
         w.id = self.id;
         self.broadcast(&Message::Wear(w));
+    }
+
+    /// Турели хоста — всем клиентам (клиент не шлёт).
+    pub fn send_turrets(&mut self, list: Vec<TurretState>) {
+        if self.host && !list.is_empty() {
+            self.broadcast(&Message::Turrets(list));
+        }
     }
 
     /// Катсцена хоста — всем клиентам (клиент не шлёт).
@@ -2069,7 +2137,7 @@ impl Session {
                 events.push(Event::BusyReq(self.peers[i].info.id, key));
             }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } | Message::Turrets(_) => {}
         }
     }
 
@@ -2174,6 +2242,11 @@ impl Session {
             Message::Cine(c) => {
                 if self.state == State::Connected {
                     events.push(Event::Cine(c));
+                }
+            }
+            Message::Turrets(list) => {
+                if self.state == State::Connected {
+                    events.push(Event::Turrets(list));
                 }
             }
             Message::Bye => {
@@ -2391,6 +2464,8 @@ mod tests {
             },
             Message::OpsAck { upto: 19 },
             Message::Broke { index: 4321, removed: true },
+            Message::Turrets(vec![TurretState { target: 7, aim: [1.0, 2.0, 3.0], firing: true, health: 250.5 }]),
+            Message::Ops { map: "r1m1".into(), first: 9, ops: vec![Op::Turret { target: 12 }, Op::Credit { to: id("AB12"), belong: 1002 }] },
             Message::SnapGet { index: 99 },
             Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
             Message::SnapChunk { index: 0, data: vec![] },

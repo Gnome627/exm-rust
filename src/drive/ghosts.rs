@@ -41,9 +41,9 @@ const STALE: f64 = 2.0;
 const FORGET: f64 = 30.0;
 /// Позы своей машины — каждый второй шаг (30 в секунду), машин ИИ хоста — каждый четвёртый.
 pub const SEND_EVERY: u32 = 2;
-const AI_EVERY: u32 = 4;
+pub(super) const AI_EVERY: u32 = 4;
 /// Машины ИИ хоста дальше этого (м) от всех других игроков не шлются.
-const AI_RANGE: f32 = 450.0;
+pub(super) const AI_RANGE: f32 = 450.0;
 /// Остов машины ИИ шлётся ещё столько секунд после гибели (чтобы гибель дошла).
 const AI_DEAD_SEND: f32 = 3.0;
 /// Снаряжение повторяется раз в столько шагов (пакет мог потеряться).
@@ -69,7 +69,7 @@ pub struct NetRole {
     /// Урон по своим машинам от чужих — применить в начале шага.
     inbox: Vec<net::Damage>,
     /// Идёт применение пришедшего урона: `net_hurt` пропускает.
-    applying: bool,
+    pub(super) applying: bool,
     /// Катсцена хоста и когда пришла.
     cine: Option<(net::Cine, f64)>,
     /// Места в `others`, освобождённые ушедшими призраками.
@@ -110,11 +110,13 @@ pub struct NetRole {
     pub remote_breaks: std::collections::HashSet<(usize, bool)>,
     pub op_ids: HashMap<i32, i32>,
     pub op_base: i32,
+    /// Гость: турели хоста рядом (`netturrets.rs`) — что прислано и когда.
+    pub turrets: HashMap<usize, (net::TurretState, f64)>,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0 }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
     }
 }
 
@@ -129,6 +131,8 @@ pub struct NetOut {
     pub wears: Vec<net::Wear>,
     /// Хост: безопасная расстановка гостей.
     pub place: Vec<(net::NetId, [f32; 3], f32)>,
+    /// Хост: турели рядом с гостями (`netturrets.rs`).
+    pub turrets: Vec<net::TurretState>,
 }
 
 pub struct Ghost {
@@ -341,6 +345,7 @@ impl Drive {
                     n.inbox.push(d);
                 }
             }
+            net::Event::Turrets(list) => self.net_turrets_in(list),
             net::Event::Cine(c) => {
                 if let Some(n) = self.net.as_mut().filter(|n| !n.host) {
                     n.cine = Some((c, now));
@@ -530,6 +535,7 @@ impl Drive {
         }
         out.damages = std::mem::take(&mut self.net.as_mut().unwrap().outbox);
         out.place = std::mem::take(&mut self.net.as_mut().unwrap().place_out);
+        out.turrets = self.net_turrets_out(step);
         out
     }
 
@@ -723,6 +729,11 @@ impl Drive {
         role.now = now;
         let host = role.host;
         for d in std::mem::take(&mut role.inbox) {
+            // Урон гостя по турели (`netturrets.rs`).
+            if host && d.key & net::TURRET_KEY != 0 {
+                self.net_turret_damage(level, &d);
+                continue;
+            }
             let victim = match d.key {
                 0 => Who::Player,
                 k if host && (k as usize) <= self.others.len() && !self.others[k as usize - 1].remote => Who::Other(k as usize - 1),
