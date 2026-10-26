@@ -13,6 +13,8 @@
 //! - игровое время (сутки и сроки квестов у всех одни) — оно идёт само, поэтому в свёртку перемен не входит и
 //!   поправляется заодно с другими переменами или раз в `RESYNC`.
 //!
+//! - прилавки и товары зданий карты (`Counters`, `netshop`): торговля общая.
+//!
 //! Личное не идёт: деньги, машина, груз, поручения барменов (`dynquests`), свои метки, энциклопедия. Туман карты общий
 //! по-другому — его открывают позы машин всех игроков у каждого (`Drive::net_fog`).
 
@@ -24,7 +26,7 @@ pub const EVERY: f64 = 1.0;
 pub const RESYNC: f64 = 30.0;
 
 /// Итог сюжета хоста.
-pub fn collect(script: &Script) -> Element {
+pub fn collect(game: &crate::game::Game, script: &Script) -> Element {
     let mut doc = Element::new("WorldSync");
     let q = &script.quests;
     let quests: Vec<(String, crate::quests::State)> = q.quests.list.iter().enumerate().map(|(i, x)| (x.name.clone(), q.state(i as i32).unwrap_or_default())).collect();
@@ -63,6 +65,7 @@ pub fn collect(script: &Script) -> Element {
     let mut ruined: Vec<&str> = sh.world.ruined.iter().filter_map(|&id| sh.world.get(id)).map(|e| e.name.as_str()).filter(|n| !n.is_empty()).collect();
     ruined.sort_unstable();
     doc.add(Element::new("Ruined")).set("Names", ruined.join(" "));
+    doc.children.push(crate::netshop::counters_node(game, &sh.world, sh.net_shop.trade_obj.as_ref()));
     doc
 }
 
@@ -87,7 +90,7 @@ pub fn unpack(data: &[u8]) -> Option<Element> {
 }
 
 /// Гость: итог сюжета хоста — поверх своего мира. Строка для лога: что сменилось.
-pub fn apply(script: &Script, doc: &Element) -> String {
+pub fn apply(game: &crate::game::Game, script: &Script, doc: &Element, now: f64) -> String {
     let mut out = Vec::new();
     if let Some(q) = doc.child("QuestManager") {
         let mut q = q.clone();
@@ -143,6 +146,12 @@ pub fn apply(script: &Script, doc: &Element) -> String {
             if ruined != sh.world.ruined {
                 sh.world.ruined = ruined;
                 out.push("разрушенные города".into());
+            }
+        }
+        if let Some(c) = doc.child("Counters") {
+            let n = crate::netshop::apply(game, &mut sh.world, &mut sh.net_shop, c, now);
+            if n > 0 {
+                out.push(format!("прилавков {n}"));
             }
         }
         let num = |a: &str| doc.attr(a).and_then(|v| v.trim().parse::<i64>().ok());

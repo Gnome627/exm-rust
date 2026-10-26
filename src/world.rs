@@ -1020,44 +1020,7 @@ impl World {
             let Some(n) = node.child(counter.node()) else { continue };
             let id = self.new_counter(building, counter);
             for item in n.children_named("Item") {
-                let Some(proto) = item.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { continue };
-                let obj = if counter == Counter::Vehicles {
-                    // Части — `<Part id Prototype>` сцены карты или узлы-гнёзда сейва (`<CABIN present Prototype>`).
-                    let over: Vec<(String, String)> = item.child("Parts").map_or(Vec::new(), |ps| {
-                        ps.children
-                            .iter()
-                            .filter_map(|p| {
-                                let slot = if p.name.eq_ignore_ascii_case("Part") { p.attr("id")? } else { p.name.as_str() };
-                                Some((slot.to_string(), p.attr("Prototype")?.to_string()))
-                            })
-                            .collect()
-                    });
-                    self.own_id(item);
-                    self.part_ids = item
-                        .child("Parts")
-                        .map_or(HashMap::new(), |ps| ps.children.iter().filter_map(|p| Some((p.name.to_ascii_uppercase(), p.attr("ObjectId")?.trim().parse().ok()?))).collect());
-                    let v = crate::garage::create_vehicle(game, self, proto, &over);
-                    self.part_ids.clear();
-                    v
-                } else {
-                    self.own_id(item);
-                    let obj = self.create(proto);
-                    // Предмет из сейва: прочность и аффиксы (`Obj::LoadFromXML`).
-                    if obj >= 0 {
-                        self.load_props(item, obj);
-                    }
-                    obj
-                };
-                let Some(it) = self.repo_item(obj) else { continue };
-                let at = (item.attr_f32("PosX").map_or(-1, |v| v as i32), item.attr_f32("PosY").map_or(-1, |v| v as i32));
-                let repo = self.repos.get_mut(&id).unwrap();
-                let placed = (at.0 != -1 && at.1 != -1 && repo.put_at(crate::repository::Item { origin: at, ..it })) || repo.put(it, 0);
-                if placed {
-                    self.claim(id, obj);
-                } else {
-                    eprintln!("прилавок {}: {proto} не влез", counter.node());
-                    self.remove(obj);
-                }
+                self.load_counter_item(game, counter, id, item);
             }
             if counter == Counter::GunsAndGadgets {
                 self.repos.get_mut(&id).unwrap().set_sorted(true);
@@ -1072,6 +1035,84 @@ impl World {
         if shop && !self.counters.contains_key(&(building, Counter::GunsAndGadgets)) {
             let id = self.new_counter(building, Counter::GunsAndGadgets);
             self.repos.get_mut(&id).unwrap().set_sorted(true);
+        }
+    }
+
+    /// Предмет прилавка из узла `Item` (сцена карты, сейв, прилавки хоста по сети — `netshop`): объект с частями или
+    /// свойствами — на свою клетку, а занята — на первую свободную; не влез — пропадает.
+    fn load_counter_item(&mut self, game: &Game, counter: Counter, id: i32, item: &xml::Element) {
+        let Some(proto) = item.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { return };
+        let obj = if counter == Counter::Vehicles {
+            // Части — `<Part id Prototype>` сцены карты или узлы-гнёзда сейва (`<CABIN present Prototype>`).
+            let over: Vec<(String, String)> = item.child("Parts").map_or(Vec::new(), |ps| {
+                ps.children
+                    .iter()
+                    .filter_map(|p| {
+                        let slot = if p.name.eq_ignore_ascii_case("Part") { p.attr("id")? } else { p.name.as_str() };
+                        Some((slot.to_string(), p.attr("Prototype")?.to_string()))
+                    })
+                    .collect()
+            });
+            self.own_id(item);
+            self.part_ids = item
+                .child("Parts")
+                .map_or(HashMap::new(), |ps| ps.children.iter().filter_map(|p| Some((p.name.to_ascii_uppercase(), p.attr("ObjectId")?.trim().parse().ok()?))).collect());
+            let v = crate::garage::create_vehicle(game, self, proto, &over);
+            self.part_ids.clear();
+            v
+        } else {
+            self.own_id(item);
+            let obj = self.create(proto);
+            // Предмет из сейва: прочность и аффиксы (`Obj::LoadFromXML`).
+            if obj >= 0 {
+                self.load_props(item, obj);
+            }
+            obj
+        };
+        let Some(it) = self.repo_item(obj) else { return };
+        let at = (item.attr_f32("PosX").map_or(-1, |v| v as i32), item.attr_f32("PosY").map_or(-1, |v| v as i32));
+        let repo = self.repos.get_mut(&id).unwrap();
+        let placed = (at.0 != -1 && at.1 != -1 && repo.put_at(crate::repository::Item { origin: at, ..it })) || repo.put(it, 0);
+        if placed {
+            self.claim(id, obj);
+        } else {
+            eprintln!("прилавок {}: {proto} не влез", counter.node());
+            self.remove(obj);
+        }
+    }
+
+    /// Сеть, гость (`netshop`): прилавки здания — как у хоста: прежние предметы уходят, узлы хоста встают на их места.
+    pub fn replace_counters(&mut self, game: &Game, building: i32, node: &xml::Element) {
+        for counter in Counter::ALL {
+            let Some(n) = node.child(counter.node()) else { continue };
+            let id = match self.counters.get(&(building, counter)) {
+                Some(&id) => id,
+                None => {
+                    let id = self.new_counter(building, counter);
+                    if counter == Counter::GunsAndGadgets {
+                        self.repos.get_mut(&id).unwrap().set_sorted(true);
+                    }
+                    id
+                }
+            };
+            let old: Vec<i32> = self.repos.get(&id).map(|r| r.items.iter().map(|it| it.obj).collect()).unwrap_or_default();
+            for o in old {
+                self.remove(o);
+            }
+            for item in n.children_named("Item") {
+                self.load_counter_item(game, counter, id, item);
+            }
+        }
+    }
+
+    /// Сеть, хост (`netshop::apply_trade`): предметы узла — на прилавки здания поверх того, что там лежит (гость продал).
+    pub fn add_counter_items(&mut self, game: &Game, building: i32, node: &xml::Element) {
+        for counter in Counter::ALL {
+            let Some(n) = node.child(counter.node()) else { continue };
+            let Some(&id) = self.counters.get(&(building, counter)) else { continue };
+            for item in n.children_named("Item") {
+                self.load_counter_item(game, counter, id, item);
+            }
         }
     }
 

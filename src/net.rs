@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -45,6 +45,9 @@ const SNAP_REQ_RETRY: Duration = Duration::from_millis(1000);
 /// Итог сюжета хоста (`worldsync`): кусков не больше стольких, повтор неподтверждённого — так часто.
 pub const WORLD_MAX_CHUNKS: usize = 256;
 const WORLD_RETRY: Duration = Duration::from_millis(500);
+/// Сделка гостя (`netshop::diff`, сжатый XML) не больше стольких байт; сколько номеров чужих сделок помнить.
+pub const TRADE_MAX: usize = 1400;
+const SEEN_TRADES: usize = 256;
 
 /// Идентификатор игрока: 4 символа `[A-Z0-9]` (`--net-id XXXX` или случайный).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -240,6 +243,12 @@ pub enum Message {
     World { rev: u32, index: u16, total: u16, data: Vec<u8> },
     /// Гость: ревизия итога принята целиком.
     WorldAck { rev: u32 },
+    /// Гость: своя сделка на общих прилавках (`netshop::diff`) — хост применит; номер отсекает повторы.
+    Trade { seq: u32, data: Vec<u8> },
+    /// Гость: держать предмет мастерской (сделка открыта) или отпустить (`None`).
+    BusyReq { key: Option<crate::netshop::Key> },
+    /// Хост: все замки — кто какой предмет держит.
+    BusyList { locks: Vec<(NetId, crate::netshop::Key)> },
 }
 
 const T_HELLO: u8 = 1;
@@ -260,6 +269,9 @@ const T_SNAP_CHUNK: u8 = 15;
 const T_WORLD_RESET: u8 = 16;
 const T_WORLD: u8 = 17;
 const T_WORLD_ACK: u8 = 18;
+const T_TRADE: u8 = 19;
+const T_BUSY_REQ: u8 = 20;
+const T_BUSY_LIST: u8 = 21;
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -317,6 +329,13 @@ impl Out {
         let s = clip(s, max);
         self.u16(s.len() as u16);
         self.0.extend_from_slice(s.as_bytes());
+    }
+    fn key(&mut self, k: &crate::netshop::Key) {
+        self.u32(k.building as u32);
+        self.u8(k.counter);
+        self.u16(k.x as i16 as u16);
+        self.u16(k.y as i16 as u16);
+        self.str(&k.proto);
     }
     fn player(&mut self, p: &PlayerInfo) {
         self.u8(p.slot);
@@ -376,6 +395,13 @@ impl<'a> In<'a> {
     fn id(&mut self) -> Option<NetId> {
         let b = self.take(4)?;
         b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).then(|| NetId([b[0], b[1], b[2], b[3]]))
+    }
+    fn key(&mut self) -> Option<crate::netshop::Key> {
+        let building = self.u32()? as i32;
+        let counter = self.u8()?;
+        let x = self.u16()? as i16 as i32;
+        let y = self.u16()? as i16 as i32;
+        Some(crate::netshop::Key { building, counter, x, y, proto: self.str()? })
     }
     fn player(&mut self) -> Option<PlayerInfo> {
         let slot = self.u8()?;
@@ -533,6 +559,32 @@ impl Message {
                 o.u32(*rev);
                 o.0
             }
+            Message::Trade { seq, data } => {
+                let mut o = Out::new(T_TRADE);
+                o.u32(*seq);
+                let data = &data[..data.len().min(TRADE_MAX)];
+                o.u16(data.len() as u16);
+                o.0.extend_from_slice(data);
+                o.0
+            }
+            Message::BusyReq { key } => {
+                let mut o = Out::new(T_BUSY_REQ);
+                o.u8(key.is_some() as u8);
+                if let Some(k) = key {
+                    o.key(k);
+                }
+                o.0
+            }
+            Message::BusyList { locks } => {
+                let mut o = Out::new(T_BUSY_LIST);
+                let locks = &locks[..locks.len().min(MAX_PLAYERS)];
+                o.u8(locks.len() as u8);
+                for (id, k) in locks {
+                    o.id(*id);
+                    o.key(k);
+                }
+                o.0
+            }
         }
     }
 
@@ -655,6 +707,27 @@ impl Message {
                 Message::World { rev, index, total, data: i.take(n)?.to_vec() }
             }
             T_WORLD_ACK => Message::WorldAck { rev: i.u32()? },
+            T_TRADE => {
+                let seq = i.u32()?;
+                let n = i.u16()? as usize;
+                if n > TRADE_MAX {
+                    return None;
+                }
+                Message::Trade { seq, data: i.take(n)?.to_vec() }
+            }
+            T_BUSY_REQ => Message::BusyReq { key: if i.flag()? { Some(i.key()?) } else { None } },
+            T_BUSY_LIST => {
+                let n = i.u8()? as usize;
+                if n > MAX_PLAYERS {
+                    return None;
+                }
+                let mut locks = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = i.id()?;
+                    locks.push((id, i.key()?));
+                }
+                Message::BusyList { locks }
+            }
             _ => return None,
         };
         (i.p == b.len()).then_some(msg)
@@ -690,6 +763,12 @@ pub enum Event {
     WorldReset(String),
     /// Клиент: итог сюжета хоста (`worldsync::unpack`) — наложить на свой мир.
     World(Vec<u8>),
+    /// Хост: сделка гостя на общих прилавках (`netshop::apply_trade`).
+    Trade(NetId, Vec<u8>),
+    /// Хост: гость просит замок предмета мастерской или отпускает свой.
+    BusyReq(NetId, Option<crate::netshop::Key>),
+    /// Клиент: таблица замков хоста.
+    BusyList(Vec<(NetId, crate::netshop::Key)>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -769,6 +848,9 @@ pub struct Session {
     /// Гость: собираемая ревизия итога (куски) и последняя принятая целиком.
     world_in: Option<(u32, Vec<Option<Vec<u8>>>)>,
     world_rev: u32,
+    /// Гость: номер своей сделки; хост: номера принятых сделок (повторы отсекаются).
+    trade_seq: u32,
+    seen_trades: std::collections::VecDeque<(NetId, u32)>,
     /// Проверки: хост «теряет» первую отдачу этих кусков (снимка и итога сюжета).
     #[cfg(test)]
     snap_lose: std::collections::HashSet<u32>,
@@ -813,6 +895,8 @@ impl Session {
             world_sent: now,
             world_in: None,
             world_rev: 0,
+            trade_seq: 0,
+            seen_trades: Default::default(),
             #[cfg(test)]
             snap_lose: Default::default(),
             #[cfg(test)]
@@ -1063,6 +1147,31 @@ impl Session {
         }
     }
 
+    /// Гость: своя сделка на общих прилавках — хосту с повторами (`netshop::diff`, сжатая). Больше `TRADE_MAX` — `false`.
+    pub fn send_trade(&mut self, data: &[u8]) -> bool {
+        let Some(to) = self.host_addr.filter(|_| !self.host && self.state == State::Connected) else { return false };
+        if data.len() > TRADE_MAX {
+            return false;
+        }
+        self.trade_seq = self.trade_seq.wrapping_add(1);
+        self.send_repeated(to, &Message::Trade { seq: self.trade_seq, data: data.to_vec() }, Instant::now());
+        true
+    }
+
+    /// Гость: держать предмет мастерской (`Some`) или отпустить — хосту с повторами.
+    pub fn send_busy(&mut self, key: Option<crate::netshop::Key>) {
+        if let Some(to) = self.host_addr.filter(|_| !self.host && self.state == State::Connected) {
+            self.send_repeated(to, &Message::BusyReq { key }, Instant::now());
+        }
+    }
+
+    /// Хост: таблица замков — всем клиентам.
+    pub fn send_busy_list(&mut self, locks: Vec<(NetId, crate::netshop::Key)>) {
+        if self.host {
+            self.broadcast(&Message::BusyList { locks });
+        }
+    }
+
     /// Хост: мир сменился (загрузка, начало сначала) — всем с повторами; прежние снимки больше не годятся.
     pub fn world_reset(&mut self) {
         if !self.host {
@@ -1305,8 +1414,26 @@ impl Session {
                 self.peers[i].heard = now;
                 self.world_acked.insert(self.peers[i].info.id, rev);
             }
+            Message::Trade { seq, data } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                let id = self.peers[i].info.id;
+                if self.seen_trades.contains(&(id, seq)) {
+                    return;
+                }
+                self.seen_trades.push_back((id, seq));
+                while self.seen_trades.len() > SEEN_TRADES {
+                    self.seen_trades.pop_front();
+                }
+                events.push(Event::Trade(id, data));
+            }
+            Message::BusyReq { key } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                events.push(Event::BusyReq(self.peers[i].info.id, key));
+            }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } => {}
         }
     }
 
@@ -1449,7 +1576,8 @@ impl Session {
                     self.world_chunk(rev, index, total, data, from, events);
                 }
             }
-            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } => {}
+            Message::BusyList { locks } => events.push(Event::BusyList(locks)),
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } => {}
         }
     }
 
@@ -1578,6 +1706,11 @@ mod tests {
             Message::SnapChunk { index: 0, data: vec![] },
             Message::World { rev: 5, index: 2, total: 3, data: vec![1, 2, 3] },
             Message::WorldAck { rev: u32::MAX },
+            Message::Trade { seq: 9, data: vec![7; 300] },
+            Message::BusyReq { key: None },
+            Message::BusyReq { key: Some(crate::netshop::Key { building: 4321, counter: 2, x: -1, y: 7, proto: "Кабина".into() }) },
+            Message::BusyList { locks: vec![(id("AB12"), crate::netshop::Key { building: 1, counter: 1, x: 0, y: 0, proto: "Cabin01".into() })] },
+            Message::BusyList { locks: vec![] },
         ];
         for m in messages {
             let bytes = m.encode();

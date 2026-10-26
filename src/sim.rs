@@ -47,11 +47,18 @@ pub struct Net {
     world_hash: Option<u64>,
     world_sent: f64,
     world: Option<Vec<u8>>,
+    /// Общие прилавки (`netshop`): у хоста — сделки гостей, просьбы замков, ушедшие (их замки — прочь), когда слали
+    /// таблицу замков; у гостя — присланная таблица и посланная своя просьба.
+    trades: Vec<(net::NetId, Vec<u8>)>,
+    busy_reqs: Vec<(net::NetId, Option<crate::netshop::Key>)>,
+    gone: Vec<net::NetId>,
+    busy_sent: f64,
+    busy_list: Option<Vec<(net::NetId, crate::netshop::Key)>>,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None }
     }
 
     /// Часы сессии, секунды.
@@ -73,9 +80,15 @@ impl Net {
                     self.snapshot = Some(b);
                 }
                 net::Event::World(b) => self.world = Some(b),
+                net::Event::Trade(id, b) => self.trades.push((id, b)),
+                net::Event::BusyReq(id, key) => self.busy_reqs.push((id, key)),
+                net::Event::BusyList(locks) => self.busy_list = Some(locks),
                 net::Event::WorldReset(_) => self.reset = true,
                 e => {
                     self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
+                    if let net::Event::Left(p) = &e {
+                        self.gone.push(p.id);
+                    }
                     self.queued.push(e);
                 }
             }
@@ -84,7 +97,7 @@ impl Net {
 
     /// Каждый кадр окна и каждый шаг прогона, и в паузе: принять пакеты (на них держится связь — `Ping`, тайм-ауты) и
     /// отдать события бою.
-    pub fn frame(&mut self, drive: &mut Drive, map: &str) {
+    pub fn frame(&mut self, drive: &mut Drive, map: &str, game: &Game) {
         self.poll(map);
         let now = self.now();
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
@@ -98,17 +111,78 @@ impl Net {
                 g.nick = p.nick.clone();
             }
         }
-        self.world_frame(drive, now);
+        self.world_frame(drive, now, game);
+        self.shop_frame(drive, now, game);
+    }
+
+    /// Общие прилавки (`netshop`): хост применяет сделки гостей и ведёт замки (таблица — всем при перемене и раз в
+    /// секунду); гость шлёт свои сделки и просьбы замков, принимает таблицу.
+    fn shop_frame(&mut self, drive: &Drive, now: f64, game: &Game) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let host = self.session.is_host();
+        let nicks: Vec<(net::NetId, String)> = self.session.players().map(|p| (p.id, p.nick.clone())).collect();
+        let nick_of = |id: net::NetId| nicks.iter().find(|n| n.0 == id).map_or(id.as_str().to_string(), |n| n.1.clone());
+        let mut sh = script.shared.borrow_mut();
+        let sh = &mut *sh;
+        let st = &mut sh.net_shop;
+        st.on = true;
+        st.host = host;
+        st.me = self.session.id().as_str().to_string();
+        st.nick = self.session.nick().to_string();
+        if host {
+            for (id, data) in std::mem::take(&mut self.trades) {
+                match miniz_oxide::inflate::decompress_to_vec_with_limit(&data, 1 << 20).ok().and_then(|raw| String::from_utf8(raw).ok()).and_then(|t| crate::formats::xml::parse(&t).ok()) {
+                    Some(doc) => println!("сеть {now:.1} с: сделка {id}: {}", crate::netshop::apply_trade(game, &mut sh.world, &doc)),
+                    None => println!("сеть {now:.1} с: сделка {id} не разобрана"),
+                }
+            }
+            let st = &mut sh.net_shop;
+            for (id, key) in std::mem::take(&mut self.busy_reqs) {
+                let ok = st.set_lock(id.as_str(), &nick_of(id), key.clone());
+                println!("сеть {now:.1} с: {id} {} {}", if key.is_some() { "просит" } else { "отпускает" }, if ok { "— да" } else { "— занято" });
+                // Отказ — тоже повод разослать таблицу: гость увидит, кто держит.
+                st.dirty = true;
+            }
+            for id in std::mem::take(&mut self.gone) {
+                st.set_lock(id.as_str(), "", None);
+            }
+            if st.dirty || now - self.busy_sent >= 1.0 {
+                if st.dirty {
+                    println!("сеть {now:.1} с: замки {:?}", st.locks.iter().map(|l| format!("{} {}:{}:{},{} {}", l.nick, l.key.building, l.key.counter, l.key.x, l.key.y, l.key.proto)).collect::<Vec<_>>());
+                }
+                st.dirty = false;
+                self.busy_sent = now;
+                let locks = st.locks.iter().filter_map(|l| Some((net::NetId::parse(&l.id)?, l.key.clone()))).collect();
+                self.session.send_busy_list(locks);
+            }
+            return;
+        }
+        self.gone.clear();
+        if let Some(locks) = self.busy_list.take() {
+            if std::env::var("EXM_DEBUG_NET").is_ok() || locks.len() != st.locks.len() {
+                println!("сеть {now:.1} с: замки хоста {:?}", locks.iter().map(|(id, k)| format!("{id} {}:{}:{},{} {}", k.building, k.counter, k.x, k.y, k.proto)).collect::<Vec<_>>());
+            }
+            st.set_locks(locks.into_iter().map(|(id, key)| crate::netshop::Lock { id: id.as_str().to_string(), nick: nick_of(id), key }).collect());
+        }
+        if st.dirty {
+            st.dirty = false;
+            self.session.send_busy(st.asked.clone());
+        }
+        if let Some(doc) = crate::netshop::diff(game, &sh.world, &mut sh.net_shop, now) {
+            let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
+            let sent = self.session.send_trade(&data);
+            println!("сеть {now:.1} с: своя сделка ({} байт){}", data.len(), if sent { "" } else { " — не послана" });
+        }
     }
 
     /// Итог сюжета (`worldsync`): хост раз в `EVERY` собирает его и шлёт, если сменился (или раз в `RESYNC` — поправить
     /// игровое время); гость накладывает принятый на свой мир.
-    fn world_frame(&mut self, drive: &Drive, now: f64) {
+    fn world_frame(&mut self, drive: &Drive, now: f64, game: &Game) {
         let Some(script) = drive.script.as_ref() else { return };
         if !self.session.is_host() {
             if let Some(b) = self.world.take() {
                 match crate::worldsync::unpack(&b) {
-                    Some(doc) => println!("сеть {now:.1} с: итог сюжета хоста ({} байт): {}", b.len(), crate::worldsync::apply(script, &doc)),
+                    Some(doc) => println!("сеть {now:.1} с: итог сюжета хоста ({} байт): {}", b.len(), crate::worldsync::apply(game, script, &doc, now)),
                     None => println!("сеть {now:.1} с: итог сюжета хоста не разобран ({} байт)", b.len()),
                 }
             }
@@ -118,7 +192,7 @@ impl Net {
             return;
         }
         self.world_at = now;
-        let doc = crate::worldsync::collect(script);
+        let doc = crate::worldsync::collect(game, script);
         let h = crate::worldsync::hash(&doc);
         if self.world_hash == Some(h) && now - self.world_sent < crate::worldsync::RESYNC {
             return;
@@ -127,6 +201,10 @@ impl Net {
         let data = crate::worldsync::pack(&doc, time);
         if self.world_hash != Some(h) {
             println!("сеть {now:.1} с: итог сюжета сменился, {} байт", data.len());
+            // `EXM_DEBUG_WORLDSYNC=папка`: каждый сменившийся итог — файлом (что именно меняется).
+            if let Ok(dir) = std::env::var("EXM_DEBUG_WORLDSYNC") {
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("worldsync_{:06.1}.xml", now)), crate::formats::xml::write(&doc));
+            }
         }
         self.world_hash = Some(h);
         self.world_sent = now;
@@ -308,6 +386,8 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Cine(_) => {}
         net::Event::World(b) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: итог сюжета принят, {} байт", b.len()),
         net::Event::World(_) => {}
+        net::Event::Trade(id, b) => println!("сеть {now:.1} с: сделка {id}, {} байт", b.len()),
+        net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
     }
 }
 

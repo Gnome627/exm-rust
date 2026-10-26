@@ -238,7 +238,7 @@ impl Drive {
             }
             net::Event::Rejected(text) => self.net_message(format!("Хост отказал: {text}")),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
-            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) => {}
+            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
             net::Event::Outfit(o) => {
                 let i = self.ghost_at(o.id, o.key);
                 self.ghosts[i].outfit = Some(o);

@@ -824,7 +824,7 @@ fn repo_items(w: &World, r: &crate::repository::Repository, s: &Snapshot) -> Vec
 
 /// Свойства, отличные от прототипа (`GetPropertySaveStatus` / `GetPropertyDefaultById`), прочность части
 /// и наложенные аффиксы (`AffixesWasApplied`, `Prefix`, `Suffix`).
-fn write_props(w: &World, id: i32, n: &mut Element) {
+pub fn write_props(w: &World, id: i32, n: &mut Element) {
     let e = &w.entities[id as usize];
     if let (Some((cur, max)), Some((def, _))) = (e.health, crate::affix::default(w, &e.prototype, crate::affix::DURABILITY)) {
         if !matches!(e.kind, Kind::Vehicle(_)) {

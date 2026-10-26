@@ -368,6 +368,10 @@ pub struct Inventory {
     /// Окно машины игрока справа (`IW_WND_CHARACTERISTICS_RIGHT`, `OnCharacteristics`).
     chars: Option<super::vehicle::VehicleView>,
     trade: Option<crate::garage::Trade>,
+    /// Сеть (`netshop`): предмет сделки — его держит этот игрок, пока сделка открыта; гость ждёт замка от хоста
+    /// (объект, ключ, когда просил).
+    trade_key: Option<crate::netshop::Key>,
+    pending_buy: Option<(i32, crate::netshop::Key, std::time::Instant)>,
     /// Машина мастерской в сделке (`IW_WND_WORKSHOP_INVENTORY`): окно, кабина, кузов и его сетка.
     ws_inv: Option<usize>,
     ws_cabin: Option<usize>,
@@ -542,7 +546,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
+        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, trade_key: None, pending_buy: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
         // Панели встают по местам только через `ShowPanels`: из заготовки все уходят.
         for w in inv.panel_windows() {
             ui.detach(w);
@@ -1295,6 +1299,7 @@ impl Inventory {
 
     /// Снимки складов под окна.
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        self.net_trade(ui, drive, game);
         // Скины, поставленные окнами мастерской (`Vehicle::SetSkin`).
         if let (Some(g), Some(script)) = (self.garage.as_mut(), drive.script.as_ref()) {
             for (v, skin) in g.skin_changes.drain(..) {
@@ -2197,8 +2202,32 @@ impl Inventory {
             Action::RechargeAll => crate::garage::max_recharge(game, &mut script.shared.borrow_mut().world, who, v),
             Action::Service(s, obj, units) => crate::garage::buy_service(game, &mut script.shared.borrow_mut().world, who, b, v, s, obj, units),
             Action::Buy(obj) => {
+                // Сеть: сделку за кабину, кузов или машину ведёт один игрок (`netshop`, решение пользователя 26.10.2026).
+                let key = {
+                    let mut sh = script.shared.borrow_mut();
+                    let sh = &mut *sh;
+                    match crate::netshop::key_of(&sh.world, obj).filter(|_| sh.net_shop.on) {
+                        Some(key) if sh.net_shop.mine() != Some(&key) => match sh.net_shop.lock(Some(key.clone())) {
+                            Err(nick) => {
+                                self.message = Some(format!("Сейчас этим занят игрок {nick}."));
+                                return;
+                            }
+                            Ok(()) if !sh.net_shop.host => {
+                                self.pending_buy = Some((obj, key, std::time::Instant::now()));
+                                return;
+                            }
+                            Ok(()) => Some(key),
+                        },
+                        key => key,
+                    }
+                };
                 let t = crate::garage::start_trade(game, &mut script.shared.borrow_mut().world, b, obj, v);
                 if t.is_some() {
+                    let mut sh = script.shared.borrow_mut();
+                    sh.net_shop.trading = Some(b);
+                    sh.net_shop.trade_obj = key.clone().map(|k| (k, obj));
+                    drop(sh);
+                    self.trade_key = key;
                     if let Some(g) = self.garage.as_mut() {
                         g.close_list(ui);
                     }
@@ -2255,6 +2284,53 @@ impl Inventory {
             }
         }
         self.refresh(ui, drive, game);
+    }
+
+    /// Сеть (`netshop`): замок предмета сделки. Гостю хост дал замок — сделка открывается, отказал — сообщение; сделка
+    /// кончилась (купил, отменил, ушёл из города) — замок отпускается. Занятые другими кабины, кузова и машины прилавка —
+    /// окну мастерской.
+    fn net_trade(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
+        let Some(script) = drive.script.as_ref() else { return };
+        if !script.shared.borrow().net_shop.on {
+            return;
+        }
+        if let Some((obj, key, asked)) = self.pending_buy.clone() {
+            let (granted, denied) = {
+                let st = &script.shared.borrow().net_shop;
+                (st.mine() == Some(&key), st.denied.clone())
+            };
+            if granted {
+                self.pending_buy = None;
+                self.garage_action(ui, drive, game, super::garage::Action::Buy(obj));
+            } else if let Some(nick) = denied {
+                self.pending_buy = None;
+                script.shared.borrow_mut().net_shop.denied = None;
+                self.message = Some(format!("Сейчас этим занят игрок {nick}."));
+            } else if asked.elapsed().as_secs_f32() > 3.0 {
+                self.pending_buy = None;
+                let _ = script.shared.borrow_mut().net_shop.lock(None);
+                self.message = Some("Хост не ответил — попробуйте ещё раз.".into());
+            }
+        }
+        if self.trade.is_none() && self.trade_key.is_some() {
+            self.trade_key = None;
+            let mut sh = script.shared.borrow_mut();
+            sh.net_shop.trading = None;
+            sh.net_shop.trade_obj = None;
+            let _ = sh.net_shop.lock(None);
+        }
+        if let (Some(g), Some(b)) = (self.garage.as_mut(), self.workshop_building) {
+            let sh = script.shared.borrow();
+            g.busy.clear();
+            for c in [crate::world::Counter::CabinsAndBaskets, crate::world::Counter::Vehicles] {
+                let Some(cid) = sh.world.counters.get(&(b, c)) else { continue };
+                for it in sh.world.repos.get(cid).map(|r| r.items.as_slice()).unwrap_or_default() {
+                    if let Some(nick) = crate::netshop::key_of(&sh.world, it.obj).and_then(|k| sh.net_shop.held_by(&k).map(str::to_string)) {
+                        g.busy.insert(it.obj, nick);
+                    }
+                }
+            }
+        }
     }
 
     /// Ответ на вопрос окна: «Да» (1) — покупка.

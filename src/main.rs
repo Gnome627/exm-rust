@@ -14,6 +14,7 @@ mod sim;
 mod net;
 mod netsave;
 mod worldsync;
+mod netshop;
 mod formats;
 mod game;
 mod graphics;
@@ -1033,7 +1034,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let paused = (held && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if let Some(net) = &mut net {
-                        net.frame(&mut drive, &level.name);
+                        net.frame(&mut drive, &level.name, game);
                         net_chores(game, &drive, &mut renderer, &camera, net, &mut net_autosave);
                     }
                     if !held && !modal {
@@ -2253,7 +2254,7 @@ impl App {
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
             drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt }, false);
             if let Some(net) = &mut self.net {
-                net.frame(drive, &self.level.name);
+                net.frame(drive, &self.level.name, &self.game);
                 net_chores(&self.game, drive, &mut state.renderer, &state.camera, net, &mut self.net_autosave);
             }
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);

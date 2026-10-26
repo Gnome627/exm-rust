@@ -6478,8 +6478,9 @@ impl Drive {
         self.chest_hint(game);
         self.update_towns();
         self.update_gates();
-        // Товары городов пополняются и расходуются (`Workshop::Update`).
-        if let Some(script) = self.script.as_ref() {
+        // Товары городов пополняются и расходуются (`Workshop::Update`). Гость сети товары не ведёт — они хоста
+        // (`netshop`): иначе их ход у гостя выглядел бы его сделками.
+        if let Some(script) = self.script.as_ref().filter(|_| !self.net_guest()) {
             for shop in script.shared.borrow_mut().world.shops.values_mut() {
                 for a in shop.articles.values_mut() {
                     a.update(physics::STEP);

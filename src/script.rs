@@ -178,6 +178,8 @@ pub struct Shared {
     pub passage: Option<Passage>,
     /// Справка (`HelpManager`): автосправка и показанные экраны профиля, просьбы скриптов показать справку.
     pub help: HelpState,
+    /// Сеть в торговле (`netshop`): замки кабин, кузовов и машин мастерской и вид прилавков хоста.
+    pub net_shop: crate::netshop::State,
 }
 
 /// Справка профиля (`PP_AUTOHELP_ENABLED`, `PP_HELP_ID_*`) и просьбы `HelpManager:ShowHelp` (строка справки, можно ли
@@ -2566,6 +2568,7 @@ impl Script {
             radar: RadarSettings::default(),
             autosave: None,
             help: HelpState::default(),
+            net_shop: Default::default(),
             save_allowed: true,
             messages: Vec::new(),
             talk: Talk::default(),
