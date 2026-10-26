@@ -250,6 +250,8 @@ pub struct Snapshot<'a> {
     pub zones: Vec<(String, (f32, f32, bool))>,
     /// Погода и время суток.
     pub weather: Option<(String, usize)>,
+    /// Кто внутри локаций (`Location::m_idsWasInside`): локация, объект.
+    pub inside: std::collections::HashSet<(i32, i32)>,
 }
 
 fn fmt_vec(v: Vec3) -> String {
@@ -371,6 +373,17 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         Kind::Location => {
             if w.inactive.contains(&id) {
                 n.set("Active", 0);
+            }
+            // `Location::SaveRuntimeValues`: кто внутри — `InsideId`. Без них после загрузки стоящие в локации машины
+            // въезжали в неё заново (r3m2: Урал в гараже будил `trExcahgeVeh`, и игрока переносило к гаражу).
+            let mut ids: Vec<i32> = s.inside.iter().filter(|&&(l, _)| l == id).map(|&(_, o)| o).collect();
+            if !ids.is_empty() {
+                ids.sort_unstable();
+                let rt = n.child_or_add("Runtime");
+                rt.children.retain(|c| c.name != "InsideId");
+                for o in ids {
+                    rt.add(Element::new("InsideId")).set("Id", o);
+                }
             }
         }
         Kind::Trigger(_) => {
