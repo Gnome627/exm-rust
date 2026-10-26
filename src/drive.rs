@@ -28,6 +28,7 @@ use std::f32::consts::{PI, TAU};
 mod ghosts;
 mod netpass;
 mod netplace;
+mod netops;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -3297,6 +3298,7 @@ impl Drive {
         for (name, at, ttl) in &scripted {
             renderer.spawn_effect(game, name, Mat4::from_translation(*at), *ttl);
         }
+        self.net_op_effects(&scripted);
         if self.collect_effects {
             self.script_effects.extend(scripted);
         }
@@ -5222,6 +5224,7 @@ impl Drive {
         let (wait, now): (Vec<_>, Vec<_>) = commands.drain(..).partition(|c| !matches!(c, Command::Kill(_)) && (self.spawn.contains(&c.target()) || new_player == Some(c.target())));
         self.deferred = wait;
         for command in now {
+            self.net_op_command(&command);
             match command {
                 // Выезд сразу (`Hide(true)` → `SendVehicleOff`); панель закроется своим кадром, и её просьба выехать
                 // уже ничего не сделает — игрок не в городе.
@@ -6193,6 +6196,7 @@ impl Drive {
             // Пустышка или узел с моделью (`DummyObject`, `SgNodeObject`) и ломаемый объект из
             // скрипта: модель встаёт в мир неподвижной и твёрдой.
             if kind != Kind::Vehicle(None) {
+                self.net_op_spawn(id);
                 let (model, scale, skin) = {
                     let sh = shared.borrow();
                     let e = sh.world.get(id);
@@ -8892,6 +8896,7 @@ impl Drive {
             self.breaks.push(BreakEvent { placement, removed: false, cause: None, removing: None });
         }
         for ev in std::mem::take(&mut self.breaks) {
+            self.net_op_placement(ev.placement, ev.removed);
             self.set_breakable_state(game, level, renderer, ev);
         }
         for (id, destroyed) in std::mem::take(&mut self.scripted_breaks) {

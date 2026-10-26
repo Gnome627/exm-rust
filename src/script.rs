@@ -135,6 +135,9 @@ pub struct Shared {
     pub weather: Vec<Option<usize>>,
     /// Просьбы скриптов к музыке: `Some(имя)` — `PlayCustomMusic`, `None` — `StopPlayingCustomMusic`.
     pub music: Vec<Option<String>>,
+    /// Хост сетевой игры: действия скриптов, которых не видно в командах боя (музыка, пути пешеходов), — гостям
+    /// (`drive/netops.rs`).
+    pub net_ops: Vec<crate::net::Op>,
     /// `PauseRadio` / `ResumeRadio`: радио молчит.
     pub radio_paused: bool,
     /// `ShowDeathMenu`: меню гибели (`UM_SHOWGAMEMENU` с `DEATH_LEVEL_NAME`), окна сообщений — закрыть отменой.
@@ -1575,6 +1578,9 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         let props = w.walker_props.get(&proto).copied().unwrap_or_default();
                         let walker = w.walkers.entry(id).or_insert_with(|| crate::walkers::Walker::new(props));
                         let ok = if set { walker.set_path(&name, &path) } else { walker.add_path(&name, &path) };
+                        if ok && sh.net_shop.on && sh.net_shop.host {
+                            sh.net_ops.push(crate::net::Op::WalkPath { id, name: name.clone(), set });
+                        }
                         if !ok {
                             println!("Error: path '{name}' не {} пешеходу {id}", if set { "задан" } else { "добавлен" });
                         }
@@ -2555,6 +2561,7 @@ impl Script {
             forced_fire: HashMap::new(),
             weather: Vec::new(),
             music: Vec::new(),
+            net_ops: Vec::new(),
             radio_paused: false,
             death_menu: false,
             boss_indicator: -1,
@@ -3131,7 +3138,13 @@ impl Script {
             "PlayCustomMusic",
             lua.create_function(|lua, name: Value| {
                 if let Value::String(n) = name {
-                    shared(lua).borrow_mut().music.push(Some(n.to_string_lossy().to_string()));
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let name = n.to_string_lossy().to_string();
+                    if sh.net_shop.on && sh.net_shop.host {
+                        sh.net_ops.push(crate::net::Op::Music(Some(name.clone())));
+                    }
+                    sh.music.push(Some(name));
                 }
                 Ok(())
             })?,
@@ -3168,7 +3181,12 @@ impl Script {
             })?)?;
         }
         g.set("StopPlayingCustomMusic", lua.create_function(|lua, _: Variadic<Value>| {
-            shared(lua).borrow_mut().music.push(None);
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            if sh.net_shop.on && sh.net_shop.host {
+                sh.net_ops.push(crate::net::Op::Music(None));
+            }
+            sh.music.push(None);
             Ok(())
         })?)?;
         g.set("ShowDeathMenu", lua.create_function(|lua, _: Variadic<Value>| {

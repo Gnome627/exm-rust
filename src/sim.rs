@@ -59,11 +59,15 @@ pub struct Net {
     pass_on: bool,
     pass_sent: f64,
     pass_cancel: f64,
+    /// Действия скриптов хоста (`drive/netops.rs`): у гостя — принятые, ещё не сделанные (карта, действия); у хоста —
+    /// поломки ломаемых объектов от гостей.
+    ops: Vec<(String, Vec<net::Op>)>,
+    broke: Vec<(u32, bool)>,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0 }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new() }
     }
 
     /// Часы сессии, секунды.
@@ -89,6 +93,10 @@ impl Net {
                 net::Event::BusyReq(id, key) => self.busy_reqs.push((id, key)),
                 net::Event::BusyList(locks, refused) => self.busy_list = Some((locks, refused)),
                 net::Event::WorldReset(_) => self.reset = true,
+                net::Event::Ops(map, ops) => self.ops.push((map, ops)),
+                // Снимок несёт всё принятое до него.
+                net::Event::OpsBase => self.ops.clear(),
+                net::Event::Broke(_, index, removed) => self.broke.push((index, removed)),
                 e => {
                     self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
                     if let net::Event::Left(p) = &e {
@@ -105,7 +113,12 @@ impl Net {
     pub fn frame(&mut self, drive: &mut Drive, map: &str, game: &Game) {
         self.poll(map);
         let now = self.now();
+        let fresh = drive.net.is_none();
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
+        // Объекты мира из снимка хоста — с номерами хоста (`netops`).
+        if fresh {
+            role.op_base = drive.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.len() as i32);
+        }
         role.now = now;
         role.host_id = self.session.players().find(|p| p.slot == 0).map(|p| p.id);
         role.slot = self.session.slot();
@@ -116,6 +129,15 @@ impl Net {
             if let Some(p) = self.session.players().find(|p| p.id == g.id) {
                 g.nick = p.nick.clone();
             }
+        }
+        // Действия скриптов хоста — когда мир хоста уже загружен (не посреди снимка или смены мира).
+        if !(self.session.snapshot_progress().is_some() || self.snapshot.is_some() || self.reset) {
+            for (map, ops) in std::mem::take(&mut self.ops) {
+                drive.net_apply_ops(&map, ops);
+            }
+        }
+        for (index, removed) in std::mem::take(&mut self.broke) {
+            drive.net_break_placement(index as usize, removed);
         }
         self.world_frame(drive, now, game);
         self.shop_frame(drive, now, game);
@@ -452,6 +474,9 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::World(_) => {}
         net::Event::Trade(id, b) => println!("сеть {now:.1} с: сделка {id}, {} байт", b.len()),
         net::Event::BusyReq(..) | net::Event::BusyList(..) => {}
+        net::Event::Ops(m, ops) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: действий хоста {} ({m})", ops.len()),
+        net::Event::Ops(..) | net::Event::OpsBase => {}
+        net::Event::Broke(id, i, r) => println!("сеть {now:.1} с: {id} {} ломаемый {i}", if *r { "убрал" } else { "сорвал" }),
         net::Event::PassWait(p) if p.map.is_empty() => println!("сеть {now:.1} с: хост отменил переезд"),
         net::Event::PassWait(p) if std::env::var("EXM_DEBUG_NET").is_ok() || p.go => println!("сеть {now:.2} с: хост у выезда на {}, в сборе {}, едем {}", p.map, p.ready.len(), p.go),
         net::Event::PassWait(_) => {}
@@ -484,6 +509,13 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
     }
     if let Some(c) = &out.cine {
         net.session.send_cine(c);
+    }
+    let (ops, broke) = drive.net_take_ops();
+    if !ops.is_empty() {
+        net.session.send_ops(&level.name, ops);
+    }
+    for (index, removed) in broke {
+        net.session.send_broke(index, removed);
     }
     if !out.place.is_empty() {
         net.session.send_place(out.place);

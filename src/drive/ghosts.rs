@@ -98,11 +98,19 @@ pub struct NetRole {
     pub place_due: Option<bool>,
     pub place_out: Vec<(net::NetId, [f32; 3], f32)>,
     pub place_in: Option<(Vec3, f32, f64)>,
+    /// Действия скриптов (`netops.rs`): у хоста — собранные за шаг; у гостя — свои поломки ломаемых объектов хосту,
+    /// пришедшие по сети (обратно не идут), номера объектов хоста -> свои и сколько объектов было в снимке (их номера
+    /// общие).
+    pub ops_out: Vec<net::Op>,
+    pub broke_out: Vec<(u32, bool)>,
+    pub remote_breaks: std::collections::HashSet<(usize, bool)>,
+    pub op_ids: HashMap<i32, i32>,
+    pub op_base: i32,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0 }
     }
 }
 
@@ -261,7 +269,7 @@ impl Drive {
             net::Event::PassWait(p) => self.net_pass_event(p),
             net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
-            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(..) => {}
+            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(..) | net::Event::Ops(..) | net::Event::OpsBase | net::Event::Broke(..) => {}
             net::Event::Outfit(o) => {
                 let i = self.ghost_at(o.id, o.key);
                 self.ghosts[i].outfit = Some(o);

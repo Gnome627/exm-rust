@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -228,6 +228,45 @@ pub struct Place {
     pub spots: Vec<(NetId, [f32; 3], f32)>,
 }
 
+/// Хост: действие скриптов над миром (`drive/netops.rs`) — гость повторяет его у себя: постройки и люди скриптов, их
+/// перемещения и анимации, снос и поломка, ломаемые объекты расстановки, музыка и эффекты скриптов. Номера объектов —
+/// хоста. Идут потоком по порядку, с подтверждением (`Ops`, `OpsAck`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Spawn(Spawn),
+    Move { id: i32, pos: [f32; 3], rot: [f32; 4] },
+    Kill { id: i32 },
+    /// `SetNodeAction`: действие анимации и начать ли его заново.
+    Anim { id: i32, action: u16, restart: bool },
+    /// `SetNextForAnimation`: после действия `action` — `next` (или ничего).
+    Next { id: i32, action: u16, next: Option<u16> },
+    /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта.
+    Break { id: i32, destroyed: bool },
+    /// Ломаемый объект расстановки сорван или убран (номер расстановки карты).
+    Placement { index: u32, removed: bool },
+    /// `PlayCustomMusic` (`None` — `StopPlayingCustomMusic`).
+    Music(Option<String>),
+    /// Путь пешеходу (`SetWalkPathByName` — заменить, иначе `AddWalkPathByName` — добавить): дальше он идёт сам.
+    WalkPath { id: i32, name: String, set: bool },
+    /// Эффект скрипта (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): имя, место, сколько живёт.
+    Effect { name: String, pos: [f32; 3], life: Option<f32> },
+}
+
+/// Объект, который скрипт хоста поставил в мир (пустышка, узел, фонарь, ломаемый объект, человек катсцены).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Spawn {
+    pub id: i32,
+    pub parent: i32,
+    pub proto: String,
+    pub name: String,
+    pub model: String,
+    pub skin: u8,
+    pub scale: f32,
+    pub belong: i32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+}
+
 impl Default for Cine {
     fn default() -> Cine {
         Cine { active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
@@ -238,7 +277,9 @@ impl Default for Cine {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Hello { version: u16, password: String, nick: String, id: NetId, avatar: String },
-    Welcome { slot: u8, map: String, players: Vec<PlayerInfo> },
+    /// Хост принял: слот, карта, игроки и номер действий скриптов, с которого гостю пойдут следующие (вход без снимка —
+    /// прогон `--join`; снимок потом задаёт свой).
+    Welcome { slot: u8, map: String, players: Vec<PlayerInfo>, ops: u32 },
     Reject { text: String },
     Pose(Pose),
     Joined(PlayerInfo),
@@ -251,8 +292,8 @@ pub enum Message {
     /// Гость: пришлите снимок мира (повторяется, пока нет `SnapInfo`). Номер просьбы: новый — собрать мир заново
     /// (возрождение), тот же — `SnapInfo` потерялся.
     SnapReq { nonce: u32 },
-    /// Хост: снимок готов, столько байт.
-    SnapInfo { size: u32 },
+    /// Хост: снимок готов, столько байт; последний номер действий скриптов, который он уже несёт.
+    SnapInfo { size: u32, ops: u32 },
     /// Гость: пришлите кусок номер `index`.
     SnapGet { index: u32 },
     /// Хост: кусок снимка.
@@ -275,6 +316,12 @@ pub enum Message {
     PassWait(PassWait),
     /// Хост: гостям встать на эти места.
     Place(Place),
+    /// Хост: действия скриптов с номера `first` подряд (на карте `map`); повторяются, пока гость не подтвердит.
+    Ops { map: String, first: u32, ops: Vec<Op> },
+    /// Гость: действия по номер `upto` включительно приняты.
+    OpsAck { upto: u32 },
+    /// Гость: сорвал или убрал ломаемый объект расстановки — хост сменит его у себя и разошлёт всем.
+    Broke { index: u32, removed: bool },
 }
 
 const T_HELLO: u8 = 1;
@@ -300,6 +347,27 @@ const T_BUSY_REQ: u8 = 20;
 const T_BUSY_LIST: u8 = 21;
 const T_PASS_WAIT: u8 = 22;
 const T_PLACE: u8 = 23;
+const T_OPS: u8 = 24;
+const T_OPS_ACK: u8 = 25;
+const T_BROKE: u8 = 26;
+
+const OP_SPAWN: u8 = 1;
+const OP_MOVE: u8 = 2;
+const OP_KILL: u8 = 3;
+const OP_ANIM: u8 = 4;
+const OP_NEXT: u8 = 5;
+const OP_BREAK: u8 = 6;
+const OP_PLACEMENT: u8 = 7;
+const OP_MUSIC: u8 = 8;
+const OP_EFFECT: u8 = 9;
+const OP_WALK_PATH: u8 = 10;
+
+/// Пакет действий скриптов — не больше стольких байт (и действий), чтобы пройти без дробления.
+const OPS_BYTES: usize = 1100;
+const OPS_PER_PACKET: usize = 255;
+/// Сколько неподтверждённых действий хост помнит; как часто повторяет их.
+const OPS_KEEP: usize = 8192;
+const OPS_RETRY: Duration = Duration::from_millis(250);
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -364,6 +432,77 @@ impl Out {
         self.u16(k.x as i16 as u16);
         self.u16(k.y as i16 as u16);
         self.str(&k.proto);
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn op(&mut self, op: &Op) {
+        match op {
+            Op::Spawn(s) => {
+                self.u8(OP_SPAWN);
+                self.i32(s.id);
+                self.i32(s.parent);
+                self.str(&s.proto);
+                self.str(&s.name);
+                self.str(&s.model);
+                self.u8(s.skin);
+                self.f32(s.scale);
+                self.i32(s.belong);
+                self.f32s(&s.pos);
+                self.f32s(&s.rot);
+            }
+            Op::Move { id, pos, rot } => {
+                self.u8(OP_MOVE);
+                self.i32(*id);
+                self.f32s(pos);
+                self.f32s(rot);
+            }
+            Op::Kill { id } => {
+                self.u8(OP_KILL);
+                self.i32(*id);
+            }
+            Op::Anim { id, action, restart } => {
+                self.u8(OP_ANIM);
+                self.i32(*id);
+                self.u16(*action);
+                self.u8(*restart as u8);
+            }
+            Op::Next { id, action, next } => {
+                self.u8(OP_NEXT);
+                self.i32(*id);
+                self.u16(*action);
+                self.u16(next.map_or(u16::MAX, |n| n.min(u16::MAX - 1)));
+            }
+            Op::Break { id, destroyed } => {
+                self.u8(OP_BREAK);
+                self.i32(*id);
+                self.u8(*destroyed as u8);
+            }
+            Op::Placement { index, removed } => {
+                self.u8(OP_PLACEMENT);
+                self.u32(*index);
+                self.u8(*removed as u8);
+            }
+            Op::Music(name) => {
+                self.u8(OP_MUSIC);
+                self.u8(name.is_some() as u8);
+                if let Some(n) = name {
+                    self.str(n);
+                }
+            }
+            Op::WalkPath { id, name, set } => {
+                self.u8(OP_WALK_PATH);
+                self.i32(*id);
+                self.str(name);
+                self.u8(*set as u8);
+            }
+            Op::Effect { name, pos, life } => {
+                self.u8(OP_EFFECT);
+                self.str(name);
+                self.f32s(pos);
+                self.f32(life.unwrap_or(-1.0));
+            }
+        }
     }
     fn player(&mut self, p: &PlayerInfo) {
         self.u8(p.slot);
@@ -431,6 +570,41 @@ impl<'a> In<'a> {
         let y = self.u16()? as i16 as i32;
         Some(crate::netshop::Key { building, counter, x, y, proto: self.str()? })
     }
+    fn i32(&mut self) -> Option<i32> {
+        self.take(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn op(&mut self) -> Option<Op> {
+        Some(match self.u8()? {
+            OP_SPAWN => Op::Spawn(Spawn {
+                id: self.i32()?,
+                parent: self.i32()?,
+                proto: self.str()?,
+                name: self.str()?,
+                model: self.str()?,
+                skin: self.u8()?,
+                scale: self.f32()?,
+                belong: self.i32()?,
+                pos: self.f32s()?,
+                rot: self.f32s()?,
+            }),
+            OP_MOVE => Op::Move { id: self.i32()?, pos: self.f32s()?, rot: self.f32s()? },
+            OP_KILL => Op::Kill { id: self.i32()? },
+            OP_ANIM => Op::Anim { id: self.i32()?, action: self.u16()?, restart: self.flag()? },
+            OP_NEXT => {
+                let (id, action, next) = (self.i32()?, self.u16()?, self.u16()?);
+                Op::Next { id, action, next: (next != u16::MAX).then_some(next) }
+            }
+            OP_BREAK => Op::Break { id: self.i32()?, destroyed: self.flag()? },
+            OP_PLACEMENT => Op::Placement { index: self.u32()?, removed: self.flag()? },
+            OP_MUSIC => Op::Music(if self.flag()? { Some(self.str()?) } else { None }),
+            OP_WALK_PATH => Op::WalkPath { id: self.i32()?, name: self.str()?, set: self.flag()? },
+            OP_EFFECT => {
+                let (name, pos, life) = (self.str()?, self.f32s()?, self.f32()?);
+                Op::Effect { name, pos, life: (life >= 0.0).then_some(life) }
+            }
+            _ => return None,
+        })
+    }
     fn player(&mut self) -> Option<PlayerInfo> {
         let slot = self.u8()?;
         let id = self.id()?;
@@ -451,7 +625,7 @@ impl Message {
                 o.str(avatar);
                 o.0
             }
-            Message::Welcome { slot, map, players } => {
+            Message::Welcome { slot, map, players, ops } => {
                 let mut o = Out::new(T_WELCOME);
                 o.u8(*slot);
                 o.str(map);
@@ -459,6 +633,7 @@ impl Message {
                 for p in players.iter().take(MAX_PLAYERS) {
                     o.player(p);
                 }
+                o.u32(*ops);
                 o.0
             }
             Message::Reject { text } => {
@@ -548,9 +723,10 @@ impl Message {
                 o.u32(*nonce);
                 o.0
             }
-            Message::SnapInfo { size } => {
+            Message::SnapInfo { size, ops } => {
                 let mut o = Out::new(T_SNAP_INFO);
                 o.u32(*size);
+                o.u32(*ops);
                 o.0
             }
             Message::WorldReset { epoch, map } => {
@@ -640,6 +816,28 @@ impl Message {
                 }
                 o.0
             }
+            Message::Ops { map, first, ops } => {
+                let mut o = Out::new(T_OPS);
+                o.str(map);
+                o.u32(*first);
+                let ops = &ops[..ops.len().min(OPS_PER_PACKET)];
+                o.u8(ops.len() as u8);
+                for op in ops {
+                    o.op(op);
+                }
+                o.0
+            }
+            Message::OpsAck { upto } => {
+                let mut o = Out::new(T_OPS_ACK);
+                o.u32(*upto);
+                o.0
+            }
+            Message::Broke { index, removed } => {
+                let mut o = Out::new(T_BROKE);
+                o.u32(*index);
+                o.u8(*removed as u8);
+                o.0
+            }
         }
     }
 
@@ -668,7 +866,7 @@ impl Message {
                 for _ in 0..n {
                     players.push(i.player()?);
                 }
-                Message::Welcome { slot, map, players }
+                Message::Welcome { slot, map, players, ops: i.u32()? }
             }
             T_REJECT => Message::Reject { text: i.str()? },
             T_POSE => {
@@ -737,7 +935,7 @@ impl Message {
             T_PING => Message::Ping,
             T_BYE => Message::Bye,
             T_SNAP_REQ => Message::SnapReq { nonce: i.u32()? },
-            T_SNAP_INFO => Message::SnapInfo { size: i.u32()? },
+            T_SNAP_INFO => Message::SnapInfo { size: i.u32()?, ops: i.u32()? },
             T_SNAP_GET => Message::SnapGet { index: i.u32()? },
             T_WORLD_RESET => {
                 let epoch = i.u32()?;
@@ -814,6 +1012,18 @@ impl Message {
                 }
                 Message::Place(Place { seq, spots })
             }
+            T_OPS => {
+                let map = i.str()?;
+                let first = i.u32()?;
+                let n = i.u8()? as usize;
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ops.push(i.op()?);
+                }
+                Message::Ops { map, first, ops }
+            }
+            T_OPS_ACK => Message::OpsAck { upto: i.u32()? },
+            T_BROKE => Message::Broke { index: i.u32()?, removed: i.flag()? },
             _ => return None,
         };
         (i.p == b.len()).then_some(msg)
@@ -857,6 +1067,12 @@ pub enum Event {
     BusyList(Vec<(NetId, crate::netshop::Key)>, Vec<(NetId, crate::netshop::Key)>),
     /// Клиент: хост ждёт у выезда, отменил ожидание или едет.
     PassWait(PassWait),
+    /// Клиент: действия скриптов хоста по порядку (на карте), повторы отсечены.
+    Ops(String, Vec<Op>),
+    /// Клиент: снимок мира несёт все действия, принятые до сих пор, — принятые, но не сделанные, не делать.
+    OpsBase,
+    /// Хост: гость сорвал или убрал ломаемый объект расстановки.
+    Broke(NetId, u32, bool),
     /// Клиент: безопасная расстановка хоста (повторы уже отсечены).
     Place(Place),
 }
@@ -923,7 +1139,7 @@ pub struct Session {
     timeout: Duration,
     buf: Vec<u8>,
     /// Хост: готовые снимки мира по игроку (номер просьбы и байты) и кто ждёт (с номером просьбы; собирает игра).
-    offers: HashMap<NetId, (u32, Vec<u8>)>,
+    offers: HashMap<NetId, (u32, Vec<u8>, u32)>,
     wanted: HashMap<NetId, u32>,
     /// Гость: когда просили снимок (`None` — не просили или уже принят) и что принято.
     snap_req: Option<Instant>,
@@ -945,6 +1161,14 @@ pub struct Session {
     seen_trades: std::collections::VecDeque<(NetId, u32)>,
     /// Номер расстановки: у хоста — последний посланный, у гостя — последний принятый.
     place_seq: u32,
+    /// Хост: действия скриптов — последний номер, неподтверждённые (номер, карта, действие), подтверждённый каждым
+    /// игроком номер (есть у тех, кому отдан снимок) и до какого номера и когда слали.
+    ops_seq: u32,
+    ops_log: std::collections::VecDeque<(u32, String, Op)>,
+    ops_acked: HashMap<NetId, u32>,
+    ops_sent: HashMap<NetId, (u32, Instant)>,
+    /// Гость: какой номер действия ждём (`None` — снимка ещё не было).
+    ops_next: Option<u32>,
     /// Проверки: хост «теряет» первую отдачу этих кусков (снимка и итога сюжета).
     #[cfg(test)]
     snap_lose: std::collections::HashSet<u32>,
@@ -993,6 +1217,11 @@ impl Session {
             trade_seq: 0,
             seen_trades: Default::default(),
             place_seq: 0,
+            ops_seq: 0,
+            ops_log: Default::default(),
+            ops_acked: HashMap::new(),
+            ops_sent: HashMap::new(),
+            ops_next: None,
             #[cfg(test)]
             snap_lose: Default::default(),
             #[cfg(test)]
@@ -1186,8 +1415,89 @@ impl Session {
         if let Some((rev, _)) = &self.world_out {
             self.world_acked.insert(id, *rev);
         }
-        self.send(to, &Message::SnapInfo { size: data.len() as u32 });
-        self.offers.insert(id, (nonce, data));
+        // И все действия скриптов до сих пор: гостю — следующие.
+        self.ops_acked.insert(id, self.ops_seq);
+        self.ops_sent.remove(&id);
+        self.send(to, &Message::SnapInfo { size: data.len() as u32, ops: self.ops_seq });
+        self.offers.insert(id, (nonce, data, self.ops_seq));
+    }
+
+    /// Хост: действия скриптов на карте `map` — в поток (уходят в этом же опросе тем, кому отдан снимок).
+    pub fn send_ops(&mut self, map: &str, ops: Vec<Op>) {
+        if !self.host {
+            return;
+        }
+        for op in ops {
+            self.ops_seq = self.ops_seq.wrapping_add(1);
+            self.ops_log.push_back((self.ops_seq, map.to_string(), op));
+        }
+        while self.ops_log.len() > OPS_KEEP {
+            self.ops_log.pop_front();
+        }
+    }
+
+    /// Гость: сорвал или убрал ломаемый объект расстановки — хосту с повторами.
+    pub fn send_broke(&mut self, index: u32, removed: bool) {
+        if let (false, Some(to)) = (self.host, self.host_addr) {
+            self.send_repeated(to, &Message::Broke { index, removed }, Instant::now());
+        }
+    }
+
+    /// Хост: новые действия — сразу, неподтверждённые — снова раз в `OPS_RETRY`; пакетами подряд идущих номеров одной
+    /// карты. Забытые (гость отстал больше `OPS_KEEP`) пропускаются.
+    fn ops_push(&mut self, now: Instant) {
+        let oldest = self.ops_log.front().map_or(self.ops_seq.wrapping_add(1), |o| o.0);
+        let targets: Vec<(NetId, SocketAddr, u32)> = self.peers.iter().filter_map(|p| Some((p.info.id, p.addr?, *self.ops_acked.get(&p.info.id)?))).collect();
+        for (id, addr, acked) in targets {
+            if acked == self.ops_seq {
+                continue;
+            }
+            let (sent, at) = self.ops_sent.get(&id).copied().unwrap_or((acked, now - OPS_RETRY));
+            let from = if now.saturating_duration_since(at) >= OPS_RETRY { acked } else if sent != self.ops_seq { sent } else { continue };
+            let start = from.wrapping_add(1).wrapping_sub(oldest) as usize;
+            if acked.wrapping_add(1).wrapping_sub(oldest) as usize > self.ops_log.len() {
+                println!("сеть: {id} отстал от действий скриптов — пропущены {}…{}", acked.wrapping_add(1), oldest.wrapping_sub(1));
+                self.ops_acked.insert(id, oldest.wrapping_sub(1));
+                continue;
+            }
+            let mut i = start.min(self.ops_log.len());
+            let mut packets = 0;
+            while i < self.ops_log.len() && packets < 32 {
+                let (first, map) = (self.ops_log[i].0, self.ops_log[i].1.clone());
+                let mut ops = Vec::new();
+                let mut bytes = 0;
+                while i < self.ops_log.len() && self.ops_log[i].1 == map && ops.len() < OPS_PER_PACKET {
+                    let mut o = Out(Vec::new());
+                    o.op(&self.ops_log[i].2);
+                    if !ops.is_empty() && bytes + o.0.len() > OPS_BYTES {
+                        break;
+                    }
+                    bytes += o.0.len();
+                    ops.push(self.ops_log[i].2.clone());
+                    i += 1;
+                }
+                self.send(addr, &Message::Ops { map, first, ops });
+                packets += 1;
+            }
+            let upto = self.ops_log.get(i.wrapping_sub(1)).map_or(self.ops_seq, |o| o.0);
+            self.ops_sent.insert(id, (upto, if from == acked { now } else { at }));
+        }
+    }
+
+    /// Гость: действия с номера `first` — по порядку; пропуск — ждать повтора; принятое — подтвердить.
+    fn ops_in(&mut self, map: String, first: u32, ops: Vec<Op>, from: SocketAddr, events: &mut Vec<Event>) {
+        let Some(next) = self.ops_next else { return };
+        let skip = next.wrapping_sub(first) as usize;
+        if skip <= ops.len() && next.wrapping_sub(first) < u32::MAX / 2 {
+            let fresh: Vec<Op> = ops.into_iter().skip(skip).collect();
+            if !fresh.is_empty() {
+                self.ops_next = Some(next.wrapping_add(fresh.len() as u32));
+                events.push(Event::Ops(map, fresh));
+            }
+        }
+        if let Some(n) = self.ops_next {
+            self.send(from, &Message::OpsAck { upto: n.wrapping_sub(1) });
+        }
     }
 
     /// Хост: итог сюжета (`worldsync::pack`) — новой ревизией всем клиентам; дальше куски повторяются тем, кто её не
@@ -1449,6 +1759,9 @@ impl Session {
                 self.peers.push(Peer { info: info.clone(), addr: Some(from), heard: now });
                 self.forget_steps(id);
                 self.world_acked.remove(&id);
+                // Действия скриптов — с этого мига (снимок, если будет, задаст свой номер).
+                self.ops_acked.insert(id, self.ops_seq);
+                self.ops_sent.remove(&id);
                 self.send_welcome(from, slot);
                 let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).filter(|&a| a != from).collect();
                 for a in others {
@@ -1517,7 +1830,7 @@ impl Session {
                 let id = self.peers[i].info.id;
                 match self.offers.get(&id) {
                     // `SnapInfo` потерялся.
-                    Some((n, data)) if *n == nonce => self.send(from, &Message::SnapInfo { size: data.len() as u32 }),
+                    Some((n, data, ops)) if *n == nonce => self.send(from, &Message::SnapInfo { size: data.len() as u32, ops: *ops }),
                     // Новая просьба (вход, возрождение) — мир собирается заново.
                     _ if self.wanted.get(&id) != Some(&nonce) => {
                         self.offers.remove(&id);
@@ -1530,7 +1843,7 @@ impl Session {
             Message::SnapGet { index } => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
-                let Some((_, data)) = self.offers.get(&self.peers[i].info.id) else { return };
+                let Some((_, data, _)) = self.offers.get(&self.peers[i].info.id) else { return };
                 let at = index as usize * SNAP_CHUNK;
                 #[cfg(test)]
                 if self.snap_lose.remove(&index) {
@@ -1545,6 +1858,23 @@ impl Session {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
                 self.world_acked.insert(self.peers[i].info.id, rev);
+            }
+            Message::OpsAck { upto } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                let id = self.peers[i].info.id;
+                // Подтверждение старше прежнего (пришло позже) не откатывает.
+                let seq = self.ops_seq;
+                if let Some(a) = self.ops_acked.get_mut(&id) {
+                    if upto.wrapping_sub(*a) < u32::MAX / 2 && seq.wrapping_sub(upto) < u32::MAX / 2 {
+                        *a = upto;
+                    }
+                }
+            }
+            Message::Broke { index, removed } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                events.push(Event::Broke(self.peers[i].info.id, index, removed));
             }
             Message::Trade { seq, data } => {
                 let Some(i) = self.peer_by_addr(from) else { return };
@@ -1565,13 +1895,14 @@ impl Session {
                 events.push(Event::BusyReq(self.peers[i].info.id, key));
             }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } => {}
         }
     }
 
     fn send_welcome(&self, to: SocketAddr, slot: u8) {
-        let players = self.peers.iter().map(|p| p.info.clone()).collect();
-        self.send(to, &Message::Welcome { slot, map: self.map.clone(), players });
+        let players: Vec<PlayerInfo> = self.peers.iter().map(|p| p.info.clone()).collect();
+        let ops = players.iter().find(|p| p.slot == slot).and_then(|p| self.ops_acked.get(&p.id)).copied().unwrap_or(self.ops_seq);
+        self.send(to, &Message::Welcome { slot, map: self.map.clone(), players, ops });
     }
 
     /// Убрать игрока у хоста: `Left` остальным (с повторами) и в события.
@@ -1581,6 +1912,8 @@ impl Session {
         self.offers.remove(&peer.info.id);
         self.wanted.remove(&peer.info.id);
         self.world_acked.remove(&peer.info.id);
+        self.ops_acked.remove(&peer.info.id);
+        self.ops_sent.remove(&peer.info.id);
         let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
         for a in others {
             self.send_repeated(a, &Message::Left(peer.info.clone()), now);
@@ -1596,6 +1929,7 @@ impl Session {
         if self.world_out.is_some() && now.saturating_duration_since(self.world_sent) >= WORLD_RETRY {
             self.world_push(now);
         }
+        self.ops_push(now);
         if now.saturating_duration_since(self.last_ping) >= KEEPALIVE {
             self.last_ping = now;
             for peer in &self.peers {
@@ -1612,11 +1946,12 @@ impl Session {
         }
         self.host_heard = now;
         match msg {
-            Message::Welcome { slot, map, players } => {
+            Message::Welcome { slot, map, players, ops } => {
                 if self.state != State::Connecting {
                     return;
                 }
                 self.state = State::Connected;
+                self.ops_next = Some(ops.wrapping_add(1));
                 self.slot = slot;
                 self.map = map.clone();
                 self.peers = players.iter().map(|p| Peer { info: p.clone(), addr: None, heard: now }).collect();
@@ -1668,11 +2003,14 @@ impl Session {
                     events.push(Event::Disconnected("хост закрыл игру".to_string()));
                 }
             }
-            Message::SnapInfo { size } => {
+            Message::SnapInfo { size, ops } => {
                 let size = size as usize;
                 if self.snap_req.is_none() || self.snap_in.is_some() || size == 0 || size > SNAP_MAX {
                     return;
                 }
+                // Снимок несёт действия скриптов по номер `ops`: принятые до него не делать, ждать следующих.
+                self.ops_next = Some(ops.wrapping_add(1));
+                events.push(Event::OpsBase);
                 let n = size.div_ceil(SNAP_CHUNK);
                 self.snap_in = Some(SnapIn { data: vec![0; size], have: vec![false; n], asked: vec![None; n], got: 0 });
                 self.snap_timers(now);
@@ -1726,7 +2064,8 @@ impl Session {
                     events.push(Event::Place(p));
                 }
             }
-            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } => {}
+            Message::Ops { map, first, ops } => self.ops_in(map, first, ops, from, events),
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } | Message::OpsAck { .. } | Message::Broke { .. } => {}
         }
     }
 
@@ -1831,8 +2170,8 @@ mod tests {
     fn every_message_roundtrips() {
         let messages = vec![
             Message::Hello { version: VERSION, password: "пароль".into(), nick: "Ник Нейм".into(), id: id("AB12"), avatar: "r1_man:2:17".into() },
-            Message::Welcome { slot: 2, map: "r1m2".into(), players: vec![info(0, "Хост", "HOST"), info(2, "Гость", "GST1")] },
-            Message::Welcome { slot: 1, map: String::new(), players: vec![] },
+            Message::Welcome { slot: 2, map: "r1m2".into(), players: vec![info(0, "Хост", "HOST"), info(2, "Гость", "GST1")], ops: 17 },
+            Message::Welcome { slot: 1, map: String::new(), players: vec![], ops: 0 },
             Message::Reject { text: "неверный пароль".into() },
             Message::Pose(pose("ZZ99", 123_456)),
             Message::Pose(Pose { alive: false, proto: String::new(), ..pose("0000", u32::MAX) }),
@@ -1849,7 +2188,28 @@ mod tests {
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
             Message::WorldReset { epoch: 7, map: "r1m2".into() },
-            Message::SnapInfo { size: 1_234_567 },
+            Message::SnapInfo { size: 1_234_567, ops: 42 },
+            Message::Ops {
+                map: "r1m1".into(),
+                first: 7,
+                ops: vec![
+                    Op::Spawn(Spawn { id: 5000, parent: -1, proto: "Лиса".into(), name: "LisaCine".into(), model: "r1_lisa".into(), skin: 2, scale: 1.5, belong: 1100, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0] }),
+                    Op::Move { id: 5000, pos: [4.0, 5.0, 6.0], rot: [0.0, 1.0, 0.0, 0.0] },
+                    Op::Kill { id: 12 },
+                    Op::Anim { id: 5000, action: 3, restart: true },
+                    Op::Next { id: 5000, action: 3, next: Some(1) },
+                    Op::Next { id: 5000, action: 3, next: None },
+                    Op::Break { id: 77, destroyed: true },
+                    Op::Placement { index: 1234, removed: false },
+                    Op::Music(Some("Battle1".into())),
+                    Op::Music(None),
+                    Op::WalkPath { id: 5000, name: "path_lisa".into(), set: true },
+                    Op::Effect { name: "ET_PS_HARD_EXPLOSION".into(), pos: [1.0, 2.0, 3.0], life: Some(2.5) },
+                    Op::Effect { name: "ET_PS_FIRE".into(), pos: [1.0, 2.0, 3.0], life: None },
+                ],
+            },
+            Message::OpsAck { upto: 19 },
+            Message::Broke { index: 4321, removed: true },
             Message::SnapGet { index: 99 },
             Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
             Message::SnapChunk { index: 0, data: vec![] },
@@ -1971,6 +2331,45 @@ mod tests {
         client.request_snapshot();
         let ev = pump(&mut [&mut host, &mut client], 20);
         assert_eq!(ev[0].iter().filter(|e| matches!(e, Event::SnapshotWanted(_))).count(), 1, "{:?}", ev[0]);
+    }
+
+    #[test]
+    fn ops_stream_in_order_after_snapshot() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 50);
+        // Вход без снимка (`--join`): действия — с мига входа.
+        host.send_ops("r1m1", vec![Op::Kill { id: 1 }, Op::Kill { id: 2 }]);
+        let ev = pump(&mut [&mut host, &mut client], 10);
+        assert!(ev[1].contains(&Event::Ops("r1m1".into(), vec![Op::Kill { id: 1 }, Op::Kill { id: 2 }])), "после входа — сразу");
+        client.request_snapshot();
+        let ev = pump(&mut [&mut host, &mut client], 10);
+        assert!(ev[0].contains(&Event::SnapshotWanted(id("GST1"))));
+        host.offer_snapshot(id("GST1"), vec![1, 2, 3]);
+        let ev = pump(&mut [&mut host, &mut client], 10);
+        assert!(ev[1].contains(&Event::OpsBase) && ev[1].iter().any(|e| matches!(e, Event::Snapshot(_))));
+        // Пропуск (пакет с номера 5 раньше 3–4) не событие; дальше всё по порядку, ровно по разу.
+        let from = client.host_addr.unwrap();
+        let mut early = Vec::new();
+        client.ops_in("r1m1".into(), 5, vec![Op::Kill { id: 5 }], from, &mut early);
+        assert!(early.is_empty(), "пропуск ждёт повтора");
+        host.send_ops("r1m1", vec![Op::Kill { id: 3 }, Op::Kill { id: 4 }]);
+        host.send_ops("r1m1", vec![Op::Music(Some("m".into()))]);
+        let start = Instant::now();
+        let mut got = Vec::new();
+        for k in 1..6u64 {
+            let t = start + Duration::from_millis(k * 300);
+            for _ in 0..5 {
+                host.poll_at(t);
+                for e in client.poll_at(t) {
+                    if let Event::Ops(map, ops) = e {
+                        assert_eq!(map, "r1m1");
+                        got.extend(ops);
+                    }
+                }
+            }
+        }
+        assert_eq!(got, vec![Op::Kill { id: 3 }, Op::Kill { id: 4 }, Op::Music(Some("m".into()))], "по порядку и без повторов");
+        assert_eq!(host.ops_acked.get(&id("GST1")), Some(&5), "гость подтвердил всё");
     }
 
     #[test]
