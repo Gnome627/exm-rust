@@ -10,6 +10,7 @@ pub mod lights;
 mod ssr;
 mod particles;
 mod post;
+mod rt;
 pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
@@ -514,6 +515,8 @@ pub struct Renderer {
     seen: Vec<bool>,
     /// Лайтмап карты — привязки общих данных окон с моделями строятся с ним.
     lightmap_view: wgpu::TextureView,
+    /// Трассировка (`rt.rs`), если устройство её умеет.
+    rt: Option<rt::Rt>,
     /// Окна с моделями на ближайший кадр (`ModelWnd::OnPaint`).
     previews: HashMap<PathBuf, Preview>,
     /// Расстановки, получившие своё действие анимации (турели): их экземпляр спрятан в статике и рисуется
@@ -525,6 +528,36 @@ pub struct Renderer {
     pub lights: lights::LightPass,
     /// Машина каждой подвижной (`set_dynamic_group`): части своей машины в тень её фар не идут.
     dynamic_group: HashMap<usize, u32>,
+}
+
+/// Устройство на выбранном бэкенде (`Graphics::backend`, опция «Рендер»): `window` — если рисуем в окно. Выбранный
+/// бэкенд не дал адаптера или устройства (нет драйвера, нет сжатых текстур у OpenGL) — берётся любой, как «Авто».
+pub fn connect(
+    backends: wgpu::Backends,
+    window: Option<std::sync::Arc<winit::window::Window>>,
+) -> Result<(wgpu::Instance, Option<wgpu::Surface<'static>>, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let open = |backends: wgpu::Backends| -> Result<_> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
+        let surface = match &window {
+            Some(w) => Some(instance.create_surface(w.clone())?),
+            None => None,
+        };
+        let (adapter, device, queue) = pollster::block_on(create_device(&instance, surface.as_ref()))?;
+        Ok((instance, surface, adapter, device, queue))
+    };
+    if backends == wgpu::Backends::all() {
+        return open(backends);
+    }
+    match open(backends) {
+        Ok(r) => {
+            eprintln!("рендер: {:?} ({})", r.2.get_info().backend, r.2.get_info().name);
+            Ok(r)
+        }
+        Err(e) => {
+            eprintln!("рендер {backends:?} не запустился ({e:#}) — беру любой");
+            open(wgpu::Backends::all())
+        }
+    }
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -543,9 +576,11 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
                 label: Some("exm"),
                 // Метки времени — только для замера видеокарты (`gputime.rs`), если адаптер их умеет. MSAA 2× и 8× —
                 // умения конкретной видеокарты: без `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` wgpu даёт только 1 и 4.
+                // Трассировка (`rt.rs`) — если адаптер умеет (в wgpu 24 — только Vulkan).
                 required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
                     | gputime::GpuTimer::features(&adapter)
-                    | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
+                    | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                    | (adapter.features() & rt::FEATURES),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: Default::default(),
             },
@@ -553,6 +588,7 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
         )
         .await?;
     crate::graphics::set_supported_samples(sample_counts(&adapter, &device));
+    crate::graphics::set_rt_supported(rt::supported(&device));
     Ok((adapter, device, queue))
 }
 
@@ -635,24 +671,27 @@ fn globals_bind_group(
     shadow_sampler: &wgpu::Sampler,
     history: &wgpu::TextureView,
     lights: &lights::LightPass,
+    rt: Option<&rt::Rt>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("globals"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lightmap) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(device, wgpu::AddressMode::ClampToEdge, 1)) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_array) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(history) },
-            l6,
-            l7,
-            l8,
-            l9,
-        ],
-    })
+    let lightmap_sampler = sampler(device, wgpu::AddressMode::ClampToEdge, 1);
+    let mut entries = vec![
+        wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lightmap) },
+        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&lightmap_sampler) },
+        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_array) },
+        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(history) },
+        l6,
+        l7,
+        l8,
+        l9,
+    ];
+    // Верхние структуры и шары трассировки (`rt.rs`), если устройство её умеет.
+    if let Some(rt) = rt {
+        entries.extend(rt.bind_entries());
+    }
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }
 
 fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> wgpu::Sampler {
@@ -736,7 +775,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
     let options = wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(spec.label),
-        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("globals.wgsl"), spec.source).into()),
+        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}\n{}", include_str!("globals.wgsl"), rt::shader(device), spec.source).into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(spec.label),
@@ -1043,26 +1082,27 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let float = wgpu::TextureSampleType::Float { filterable: true };
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[
-                uniform_entry(0),
-                texture_entry(1, wgpu::TextureViewDimension::D2, float),
-                sampler_entry(2),
-                texture_entry(3, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Depth),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                texture_entry(5, wgpu::TextureViewDimension::D2, float),
-                lights::layout_entries()[0],
-                lights::layout_entries()[1],
-                lights::layout_entries()[2],
-                lights::layout_entries()[3],
-            ],
-        });
+        let mut globals_entries = vec![
+            uniform_entry(0),
+            texture_entry(1, wgpu::TextureViewDimension::D2, float),
+            sampler_entry(2),
+            texture_entry(3, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Depth),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            texture_entry(5, wgpu::TextureViewDimension::D2, float),
+            lights::layout_entries()[0],
+            lights::layout_entries()[1],
+            lights::layout_entries()[2],
+            lights::layout_entries()[3],
+        ];
+        // Трассировка (`rt.rs`) — 10, 11 и 12, если устройство её умеет.
+        globals_entries.extend(rt::layout_entries(&device));
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("globals"), entries: &globals_entries });
+        let mut rt = rt::supported(&device).then(|| rt::Rt::new(&device));
 
         // Карта теней: массив глубин, по слою на каскад.
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1144,7 +1184,6 @@ impl Renderer {
         let samples = crate::graphics::Graphics::default().samples();
         let ssr = ssr::SsrPass::new(&device, samples);
         let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&level.dir), &cascade_layout);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history, &light_pass);
 
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1303,11 +1342,14 @@ impl Renderer {
             match loaded {
                 Ok(((meshes, materials), radius, model)) => {
                     let bounds = [Vec3::from(model.bbox_min), Vec3::from(model.bbox_max)];
-                    let anim = Animated::new(std::sync::Arc::new(model), &meshes).map(Box::new);
                     stats.models += 1;
                     stats.instances += instances.len();
                     let (order, chunks) = chunk_instances(instances, radius);
                     let sorted: Vec<[f32; 16]> = order.iter().map(|&i| instances[i]).collect();
+                    if let Some(rt) = &mut rt {
+                        rt.add_static(&device, &model, meshes.iter().map(|m| (m.source, materials[m.material].two_sided)), !shadowless.contains(id.0), &sorted);
+                    }
+                    let anim = Animated::new(std::sync::Arc::new(model), &meshes).map(Box::new);
                     let mut slot = vec![0u32; order.len()];
                     for (new, &old) in order.iter().enumerate() {
                         slot[old] = new as u32;
@@ -1400,6 +1442,10 @@ impl Renderer {
         });
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
+        if let Some(rt) = &mut rt {
+            rt.finish(&device, &queue);
+        }
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, &lightmap, &shadow_array, &shadow_sampler, &ssr.history, &light_pass, rt.as_ref());
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
         let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
         let mut renderer = Self {
@@ -1515,6 +1561,7 @@ impl Renderer {
             last_camera: None,
             seen: Vec::new(),
             lightmap_view: lightmap,
+            rt,
             previews: HashMap::new(),
             placement_dynamic: HashMap::new(),
             placement_last: HashMap::new(),
@@ -1578,9 +1625,9 @@ impl Renderer {
         self.rebuild_globals_bind();
     }
 
-    /// Группа 0 кадра заново: сменился лайтмап или текстура истории SSR.
+    /// Группа 0 кадра заново: сменился лайтмап, текстура истории SSR или пересоздались структуры трассировки.
     fn rebuild_globals_bind(&mut self) {
-        self.globals_bind = globals_bind_group(&self.device, &self.globals_layout, &self.globals_buffer, &self.lightmap_view, &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights);
+        self.globals_bind = globals_bind_group(&self.device, &self.globals_layout, &self.globals_buffer, &self.lightmap_view, &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, self.rt.as_ref());
     }
 
     /// Привязка текстуры купола неба (облака или звёзды), повторяющейся по краям.
@@ -1765,23 +1812,7 @@ impl Renderer {
             // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
             g.options[2] = 0.0;
             g.prev_camera[3] = 0.0;
-            let [l6, l7, l8, l9] = self.lights.entries();
-            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("model wnd globals"),
-                layout: &self.globals_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.previews[&v.key].globals.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.lightmap_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ssr.history) },
-                    l6,
-                    l7,
-                    l8,
-                    l9,
-                ],
-            });
+            let bind = globals_bind_group(&self.device, &self.globals_layout, &self.previews[&v.key].globals, &self.lightmap_view, &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, self.rt.as_ref());
             let p = self.previews.get_mut(&v.key).expect("окно с моделью заведено выше");
             self.queue.write_buffer(&p.globals, 0, bytemuck::bytes_of(&g));
             p.bind = Some(bind);
@@ -2555,6 +2586,9 @@ impl Renderer {
                 let old = std::mem::replace(c, transform.to_cols_array());
                 self.lights.moved(&old, c, radius);
             }
+            if let Some(rt) = &mut self.rt {
+                rt.move_static(*model, *instance as usize, &transform);
+            }
         }
     }
 
@@ -2866,6 +2900,28 @@ impl Renderer {
         result
     }
 
+    /// Сцена трассировки на кадр (`rt.rs`): показанные подвижные модели (нижняя структура модели заводится при первом
+    /// показе) и сдвинутая статика.
+    fn build_rt(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(rt) = self.rt.as_mut() else { return };
+        let mut list = Vec::new();
+        for (h, model) in self.dynamic.iter().enumerate() {
+            if model.instance_count == 0 {
+                continue;
+            }
+            let key = &self.dynamic_keys[h].0;
+            let Some((meshes, materials, _, gam)) = self.dynamic_cache.get(key) else { continue };
+            let bottom = rt.dynamic_bottom(&self.device, key, gam, meshes.iter().map(|m| (m.source, materials[m.material].two_sided)));
+            if let Some(b) = bottom {
+                list.push((b, self.dynamic_world[h], model.casts_shadow));
+            }
+        }
+        rt.build(&self.device, &self.queue, encoder, &list, self.eye);
+        if std::mem::take(&mut rt.rebind) {
+            self.rebuild_globals_bind();
+        }
+    }
+
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
         let mut clock = std::time::Instant::now();
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
@@ -2977,7 +3033,8 @@ impl Renderer {
             }
             None => self.globals.prev_camera[3] = 0.0,
         }
-        self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, self.graphics.reflections as u8 as f32, 0.0];
+        let traced = self.graphics.rt && self.rt.is_some();
+        self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, self.graphics.reflections as u8 as f32, traced as u8 as f32];
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let improved = self.graphics.lights == crate::graphics::Lights::Improved;
@@ -2999,6 +3056,9 @@ impl Renderer {
         if let Some(t) = self.gpu_timer.as_mut() {
             t.begin_frame();
             t.mark(&mut encoder, "начало");
+        }
+        if traced {
+            self.build_rt(&mut encoder);
         }
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
@@ -3029,6 +3089,10 @@ impl Renderer {
                 }
                 pass.set_vertex_buffer(1, model.instances.slice(..));
                 for mesh in &model.meshes {
+                    // При трассировке тень непрозрачных — лучом (`rt.rs`), в каскад — только листва.
+                    if traced && !model.materials[mesh.material].two_sided {
+                        continue;
+                    }
                     pass.set_bind_group(1, &model.materials[mesh.material].bind_group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);

@@ -594,8 +594,11 @@ fn main() -> Result<()> {
 fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings, mut net: Option<sim::Net>) -> Result<()> {
     let (width, height) = args.size;
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
+    let mut gfx = settings.graphics;
+    if let Some(g) = &args.gfx {
+        gfx.apply_str(g);
+    }
+    let (_, _, _, device, queue) = render::connect(gfx.backend.backends(), None)?;
     let started = Instant::now();
     let mut renderer = Renderer::new(device, queue, format, width, height, game, &level, args.fog)?;
     if let Some(g) = &args.gfx {
@@ -1529,9 +1532,10 @@ impl App {
         self.menu = Some(menu);
         // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`).
         self.next_intro_video();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = instance.create_surface(window.clone())?;
-        let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
+        // Бэкенд — из настроек (опция «Рендер»), меняется со следующего запуска.
+        let backends = self.menu.as_ref().map_or(wgpu::Backends::all(), |m| m.settings.graphics.backend.backends());
+        let (_, surface, adapter, device, queue) = render::connect(backends, Some(window.clone()))?;
+        let surface = surface.expect("поверхность окна");
         let caps = surface.get_capabilities(&adapter);
         // Цвет считается в гамма-пространстве, поэтому нужна поверхность без sRGB-преобразования.
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);

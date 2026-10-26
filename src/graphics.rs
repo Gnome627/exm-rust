@@ -56,8 +56,43 @@ pub fn set_supported_samples(counts: Vec<u32>) {
     let _ = SUPPORTED_SAMPLES.set(counts);
 }
 
+/// Умеет ли видеокарта трассировку (`render::create_device`); пока устройства нет — нет.
+static RT_SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn set_rt_supported(yes: bool) {
+    let _ = RT_SUPPORTED.set(yes);
+}
+
+pub fn rt_supported() -> bool {
+    RT_SUPPORTED.get().copied().unwrap_or(false)
+}
+
 pub fn supported_samples() -> &'static [u32] {
     SUPPORTED_SAMPLES.get().map_or(&[1, 4], |v| v.as_slice())
+}
+
+/// Бэкенд wgpu (опция «Рендер»). Устройство заводится один раз при запуске, поэтому смена — со следующего запуска;
+/// не запустившийся бэкенд заменяется любым (`render::connect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// Выбирает wgpu: на Windows обычно DirectX 12, на Linux — Vulkan.
+    Auto,
+    Vulkan,
+    Dx12,
+    OpenGl,
+}
+
+impl Backend {
+    const ALL: [Backend; 4] = [Backend::Auto, Backend::Vulkan, Backend::Dx12, Backend::OpenGl];
+
+    pub fn backends(self) -> wgpu::Backends {
+        match self {
+            Backend::Auto => wgpu::Backends::all(),
+            Backend::Vulkan => wgpu::Backends::VULKAN,
+            Backend::Dx12 => wgpu::Backends::DX12,
+            Backend::OpenGl => wgpu::Backends::GL,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,11 +108,15 @@ pub struct Graphics {
     pub bloom: u32,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
     pub brightness: f32,
+    /// Бэкенд wgpu, со следующего запуска.
+    pub backend: Backend,
+    /// Трассировка теней и затенения лучами (`render/rt.rs`), если видеокарта умеет.
+    pub rt: bool,
 }
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, backend: Backend::Auto, rt: false }
     }
 }
 
@@ -145,6 +184,15 @@ pub const CHOICES: &[Choice] = &[
         allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
     },
     Choice { key: "exm_bloom", label: "Блум", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
+    Choice {
+        key: "exm_backend",
+        label: "Рендер (после перезапуска)",
+        values: &["Авто", "Vulkan", "DirectX 12", "OpenGL"],
+        get: |g| Backend::ALL.iter().position(|b| *b == g.backend).unwrap_or(0),
+        set: |g, i| g.backend = Backend::ALL[i.min(3)],
+        allowed: always,
+    },
+    Choice { key: "exm_rt", label: "Трассировка", values: &["Выкл", "Вкл"], get: |g| g.rt as usize, set: |g, i| g.rt = i == 1, allowed: |i| i == 0 || rt_supported() },
 ];
 
 impl Graphics {
@@ -203,8 +251,8 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0");
-        assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1));
+        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,backend=1");
+        assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing, g.backend), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1, Backend::Vulkan));
         assert!((g.brightness - 0.7).abs() < 1e-6);
         let mut back = Graphics::default();
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {

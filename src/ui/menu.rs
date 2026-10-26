@@ -154,7 +154,7 @@ const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-const GFX_SLOTS: [(&str, &str, &str); 7] = [
+const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -162,6 +162,8 @@ const GFX_SLOTS: [(&str, &str, &str); 7] = [
     ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
+    // Строки в разметке нет (размер текстур оригинала закомментирован) — её копирует `Menu::new` со строки сглаживания.
+    ("cbRayTracing", "lblRayTracing", "emboss_cbRayTracing"),
 ];
 const TABS: [(&str, &str); 4] =[("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
 
@@ -622,6 +624,23 @@ impl Menu {
         let difficulty = load(&mut ui, "RequestDifficultyWnd");
         let options = load(&mut ui, "OptionsWnd");
         let pages = TABS.map(|(_, class)| load(&mut ui, class));
+        // Строк списков в окне видео меньше, чем опций движка: недостающие — копии последней строки (сглаживание),
+        // на место их ставит `update_page`.
+        if let Some(p) = pages[0] {
+            for &(cb, lbl, emboss) in GFX_SLOTS.iter() {
+                if ui.find(p, cb).is_some() {
+                    continue;
+                }
+                for (from, to) in [("cbAntialiasing", cb), ("emboss_cbAntialiasing", emboss), ("lblAntialiasing", lbl)] {
+                    if let Some(src) = ui.find(p, from) {
+                        let mut w = ui.wnds[src].clone();
+                        w.name = to.to_string();
+                        w.children = Vec::new();
+                        ui.add(w, p);
+                    }
+                }
+            }
+        }
         let bind = load(&mut ui, "BindKeysWnd");
         let save = load(&mut ui, "SaveWnd");
         let credits_wnd = load(&mut ui, "CreditsWnd");

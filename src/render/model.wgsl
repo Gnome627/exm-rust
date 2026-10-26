@@ -182,13 +182,24 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.flags.w > 0.5) {
         shadow_at = in.world;
     }
-    let visibility = sun_visibility(shadow_at);
+    // Трассировка (`rt_on.wgsl`): тень лучом, каскады при ней — только от листвы, итог — меньшее; затенение окружением.
+    // Листва и трава с альфа-тестом тени лучом не ловят: тени на них — от каскадов (лучи на каждый слой перекрытия
+    // листвы — самое дорогое в кадре).
+    var visibility = sun_visibility(shadow_at);
+    if (material.flags.x < 0.5) {
+        visibility = min(visibility, rt_sun(shadow_at, vn));
+    }
+    // Листве и траве с альфа-тестом AO не нужно: лучи на каждый слой перекрытия — самое дорогое в кадре.
+    var ao = 1.0;
+    if (material.flags.x < 0.5) {
+        ao = rt_ao(in.world, vn, in.clip.xy, material.flags.w < 0.5);
+    }
     var light = shade(visibility);
     var lum = 0.0;
     if (material.flags.w > 0.5) {
         // Тень лежит на самом полотне. Земля под ним перед этим перерисована подложкой
         // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
-        light = ground * light;
+        light = ground * light * ao;
     } else if (material.flags.y < 0.5) {
         lum = max(dot(n, g.sun.xyz), 0.0) * visibility;
         var ambient_light = g.ambient.rgb;
@@ -202,7 +213,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
             ambient_light = ambient_light * mix(vec3<f32>(1.0), t, 0.7);
             sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.3);
         }
-        light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
+        light = clamp(ambient_light * ao + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
         // Деревья и кусты без освещения: текстура × цвет растений погоды (`tree_nolights.fx`: `LIGHT_PLANT`), ночью
         // темнеют вместе с миром; в окне модели интерфейса погоды нет.

@@ -64,8 +64,9 @@ fn ground_with_lights(color: vec3<f32>, tile: vec3<f32>, world: vec3<f32>, lit: 
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
     let tile = tile_color(in.world);
-    let color = tile * ground_light(in.world) * shade(sun_visibility(in.world));
+    let color = tile * ground_light(in.world) * shade(min(sun_visibility(in.world), rt_sun(in.world, up))) * rt_ao(in.world, up, in.clip.xy, false);
     return vec4<f32>(ground_with_lights(color, tile, in.world, in.world), 1.0);
 }
 
@@ -156,7 +157,8 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
             under = in.world + ray * min(in.lift / max(-ray.y, 0.02), 12.0);
         }
     }
+    let up = vec3<f32>(0.0, 1.0, 0.0);
     let tile = tile_color(under);
-    let color = tile * ground_light(under) * shade(sun_visibility(in.world));
+    let color = tile * ground_light(under) * shade(min(sun_visibility(in.world), rt_sun(in.world, up))) * rt_ao(in.world, up, in.clip.xy, false);
     return vec4<f32>(ground_with_lights(color, tile, under, in.world), 1.0);
 }
