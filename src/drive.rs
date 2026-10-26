@@ -9907,7 +9907,11 @@ impl Drive {
             (owned, sh.cine.cam, std::mem::take(&mut sh.camera_behind), to)
         };
         let (forward, up) = crate::cinematic::view_dirs(cam.rot);
-        if owned {
+        // Гость сетевой игры погиб, облёт остова кончился (решение пользователя 26.10.2026): камера остаётся там, где он
+        // кончился. У оригинала меню гибели держит мир, а в сети мир идёт, и камера «за машиной» вокруг перевёрнутого
+        // остова смотрела в небо, пока гость ждёт «Возродиться».
+        let guest_dead = self.game_over && self.net.as_ref().is_some_and(|n| !n.host);
+        if owned || guest_dead {
             self.cine_owned = true;
             self.camera_up = up;
             self.camera_zoom = cam.zoom;

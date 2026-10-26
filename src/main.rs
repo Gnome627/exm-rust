@@ -3422,6 +3422,8 @@ enum PostCmd {
 struct PostWatch {
     damage: posteffects::DamageWatch,
     menu_film: bool,
+    /// Экран гибели (`Dead`) уже запущен, игрок всё ещё мёртв.
+    dead_screen: bool,
 }
 
 /// Постэффекты кадра: просьбы боя (погода, город, гибель — в порядке вызовов), окна урона и меню игры
@@ -3429,10 +3431,29 @@ struct PostWatch {
 fn post_frame(renderer: &mut Renderer, drive: Option<&mut Drive>, menu_film: bool, watch: &mut PostWatch, now: u32) {
     let mut asks = Vec::new();
     let mut dead = false;
+    let mut guest = false;
     if let Some(d) = drive {
         dead = d.game_over;
+        guest = d.net.as_ref().is_some_and(|n| !n.host);
         asks.append(&mut d.post_asks);
         watch.damage.frame(d.player_hits.iter().map(|h| (h.seq, h.kind, h.damage, h.from.is_some())), &mut asks);
+    }
+    // Экран гибели держится, пока игрок мёртв: в одиночной игре меню гибели останавливает мир и новых просьб нет, а в
+    // сетевой мир идёт, и погода по времени суток (`Reload` и своя последовательность) ложилась поверх `Dead` — кадр
+    // выбеливался, съехавшая плёнка уезжала дальше (26.10.2026).
+    if !dead {
+        watch.dead_screen = false;
+    } else if watch.dead_screen {
+        asks.clear();
+    } else if asks.iter().any(|a| matches!(a, posteffects::Ask::Add(n, _) if n == "Dead")) {
+        watch.dead_screen = true;
+    }
+    // Гость сетевой игры (решение пользователя 26.10.2026): у оригинала `Dead` в конце «соскакивает» плёнкой
+    // (`FilmShift` до 22,5) и замирает со съехавшим на полкадра изображением и чёрной полосой поперёк — у гостя он ждёт
+    // в меню гибели минимум 45 с. Начался прокат — последовательность стоп, сдвиг 0: остаётся сепия старой плёнки.
+    if guest && watch.dead_screen && renderer.post.get("FilmShift").is_some_and(|s| s != 0.0) {
+        asks.push(posteffects::Ask::Kill("Dead".into()));
+        asks.push(posteffects::Ask::Set("FilmShift".into(), 0.0));
     }
     if menu_film != watch.menu_film {
         watch.menu_film = menu_film;
