@@ -65,6 +65,8 @@ pub enum GunKind {
     Plasma,
     /// Молния (`ThunderboltLauncher`): бьёт сразу по врагам в радиусе.
     Thunderbolt,
+    /// Дымовая завеса (`LocationPusher` со снарядом `SmokeScreenLocation`): ставит облако позади машины (`smoke.rs`).
+    Smoke,
     /// Остальное (мины, масло, ускоритель) — наводится, но пока не стреляет.
     Idle,
 }
@@ -72,6 +74,8 @@ pub enum GunKind {
 /// Снаряд орудия (`BulletPrototype`).
 #[derive(Clone)]
 pub struct Shell {
+    /// Прототип снаряда (у дымовой завесы — её локация с `TTL`, `ActivateTime`, `Effect`).
+    pub prototype: String,
     pub model: Option<String>,
     /// Наибольшая скорость, разгон, время полёта, наименьший радиус разворота.
     pub velocity: f32,
@@ -422,6 +426,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         "Mortar" | "MortarVolleyLauncher" => Some(GunKind::Mortar),
         "PlasmaBunchLauncher" => Some(GunKind::Plasma),
         "ThunderboltLauncher" => Some(GunKind::Thunderbolt),
+        "LocationPusher" if game.prototype_attr(proto, "BulletPrototype").and_then(|s| game.prototype_attr(s, "Class")) == Some("SmokeScreenLocation") => Some(GunKind::Smoke),
         _ if barrel_model.is_some() => Some(GunKind::Idle),
         _ => None,
     }
@@ -569,6 +574,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             recoil: number("RecoilForce").unwrap_or(0.0),
             blast: game.prototype_attr(proto, "BlastWavePrototype").and_then(|b| game.blast(b)),
             shell: Shell {
+                prototype: shell_proto.to_string(),
                 model: game.prototype_model(shell_proto).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
                 velocity: shell_number("Velocity").unwrap_or(0.0),
                 acceleration: shell_number("Acceleration").unwrap_or(0.0),

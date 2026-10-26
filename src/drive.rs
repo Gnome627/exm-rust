@@ -1272,6 +1272,12 @@ fn debug_ai() -> bool {
     *ON.get_or_init(|| std::env::var("EXM_DEBUG_AI").is_ok_and(|v| v != "0"))
 }
 
+/// `EXM_DEBUG_SMOKE=1`: выпуск облаков завесы и раз в секунду — их радиус и кто в дыму.
+fn debug_smoke() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("EXM_DEBUG_SMOKE").is_ok_and(|v| v != "0"))
+}
+
 /// Взгляд роли на мир (`combat::View`): машины — из боя и физики, остальное — из реестра.
 struct SceneView<'a> {
     drive: &'a Drive,
@@ -1888,6 +1894,10 @@ pub struct Drive {
     tracers: Vec<(Vec3, Vec3, f32, Option<physics::RigidBodyHandle>)>,
     /// Трассеры пуль — эффекты `TracerEffect` (`BulletLauncher::_LaunchShells`, `Bullet::Update`, `SpecifyTracer`).
     tracer_fx: Vec<TracerFx>,
+    /// Облака дымовой завесы (`smoke.rs`) и кто в них сейчас: машины ИИ по номерам `others`, турели по номерам `turrets`.
+    smoke: Vec<crate::smoke::Cloud>,
+    smoked: Vec<bool>,
+    smoked_turrets: Vec<bool>,
     seed: u32,
     pub shots: u32,
     pub hits: u32,
@@ -2301,6 +2311,9 @@ impl Drive {
             fire_groups: [false; crate::weapongroups::GROUPS],
             tracers: Vec::new(),
             tracer_fx: Vec::new(),
+            smoke: Vec::new(),
+            smoked: Vec::new(),
+            smoked_turrets: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
             placed_lamps: HashMap::new(),
@@ -4052,9 +4065,90 @@ impl Drive {
                         }
                     }
                 }
+                GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from),
                 GunKind::Idle => {}
             }
         }
+    }
+
+    /// Выстрел дымовой завесы (`LocationPusher::_LaunchShells`): локация — позади машины, в `LookRadius + полдлины + 4`
+    /// от её середины, и смотрит туда же, где эффект выпуска (`CreateEffectNode`); у турели — у орудия. Само облако —
+    /// своё (`smoke.rs`, решение пользователя 26.10.2026).
+    fn launch_smoke(&mut self, game: &Game, level: &Level, who: Who, shell: &str, muzzle: Vec3) {
+        let look = game.prototype_f32(shell, "LookRadius").unwrap_or(10.0);
+        let place = match self.unit(who) {
+            Some(u) => {
+                let m = self.physics.car_transform(&u.car);
+                let dir = m.z_axis.truncate().normalize_or(Vec3::Z);
+                let at = m.w_axis.truncate() - dir * (look + u.size.z * 0.5 + 4.0);
+                Mat4::from_rotation_translation(Quat::from_mat4(&m), at)
+            }
+            None => Mat4::from_translation(muzzle),
+        };
+        let at = place.w_axis.truncate();
+        if let Some(effect) = game.prototype_attr(shell, "Effect").map(str::trim).filter(|e| !e.is_empty()) {
+            self.effects.push((effect.to_string(), place));
+        }
+        let activate = game.prototype_f32(shell, "ActivateTime").unwrap_or(0.0);
+        let ttl = game.prototype_f32(shell, "TTL").unwrap_or(10.0);
+        let ground = |x: f32, z: f32| level.terrain.height(x, z);
+        let center = Vec3::new(at.x, ground(at.x, at.z), at.z);
+        if self.smoke.iter_mut().any(|c| c.renew(center, ttl)) {
+            if debug_smoke() {
+                println!("  завеса: выпуск у {:.0} {:.0} — облако рядом продлено на {ttl} с", center.x, center.z);
+            }
+            return;
+        }
+        if debug_smoke() {
+            println!("  завеса: облако у {:.0} {:.0} {:.0}, включится через {activate} с, проживёт {ttl} с", center.x, center.y, center.z);
+        }
+        let seed = &mut self.seed;
+        self.smoke.push(crate::smoke::Cloud::new(center, look, activate, ttl, ground, &mut || uniform(seed)));
+    }
+
+    /// Облака завесы за шаг и кто в них (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): машины ИИ (не игрок, как
+    /// `!bIsControlledByPlayer`) и турели — их в облаке оригинал не трогал, по просьбе пользователя слепнут и они.
+    fn step_smoke(&mut self) {
+        for c in &mut self.smoke {
+            c.update(physics::STEP);
+        }
+        self.smoke.retain(|c| c.alive());
+        let covered = |p: Vec3, size: f32| self.smoke.iter().any(|c| c.covers(p, size));
+        self.smoked = self.others.iter().map(|u| !u.dead && !u.gone && covered(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius)).collect();
+        self.smoked_turrets = self.turrets.iter().map(|t| covered(t.world.w_axis.truncate(), 0.0)).collect();
+        if debug_smoke() && !self.smoke.is_empty() && self.clock.fract() < physics::STEP as f64 {
+            let radii: Vec<String> = self.smoke.iter().map(|c| format!("{:.0}", c.radius())).collect();
+            let inside: Vec<String> = (0..self.others.len()).filter(|&i| self.smoked[i]).map(|i| {
+                let u = &self.others[i];
+                format!("№{i} {:.0} км/ч", self.physics.car_velocity(&u.car).length() * 3.6)
+            }).collect();
+            println!("  завеса {:.0} с: облаков {} (радиусы {}), в дыму: {}, турелей {}", self.clock, self.smoke.len(), radii.join(", "), if inside.is_empty() { "никого".to_string() } else { inside.join(", ") }, self.smoked_turrets.iter().filter(|s| **s).count());
+        }
+    }
+
+    /// Машина ИИ в облаке не видит дороги (`_DriveBySteeringForce` не зовётся): руль замирает, а газ — по просьбе
+    /// пользователя — становится тормозом, пока машина не поползёт не быстрее `smoke::CRAWL`.
+    fn smoke_blind_drivers(&mut self) {
+        for i in 0..self.others.len() {
+            if !self.smoked.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let u = &self.others[i];
+            let m = self.physics.car_transform(&u.car);
+            let ahead = self.physics.car_velocity(&u.car).dot(m.z_axis.truncate());
+            let steer = u.car.pilot.map_or(0.0, |p| p.steer);
+            let throttle = if ahead.abs() > crate::smoke::CRAWL { -ahead.signum() } else { 0.0 };
+            self.others[i].car.pilot = Some(physics::Input { throttle, steer, handbrake: false, auto_brake: true });
+        }
+    }
+
+    /// Клубы завесы — рендеру, каждый кадр.
+    fn sync_smoke(&self, game: &Game, renderer: &mut Renderer) {
+        let mut puffs = Vec::new();
+        for c in &self.smoke {
+            c.puffs(&mut puffs);
+        }
+        renderer.set_smoke(game, puffs);
     }
 
     /// Орудие достаёт точку и смотрит на неё (`Gun::PointIsReachable`, `isLookAtPoint`): точка в
@@ -5368,7 +5462,8 @@ impl Drive {
         for i in 0..self.others.len() {
             let Some(id) = self.entity_of(Who::Other(i)) else { continue };
             let Some(team) = sh.team_of(id).filter(|_| !self.others[i].dead) else { continue };
-            if sh.fighters.get(&id).is_some_and(|f| f.attacking) {
+            // В дыму завесы (`smoke.rs`) машина врагов не замечает.
+            if sh.fighters.get(&id).is_some_and(|f| f.attacking) || self.smoked.get(i).copied().unwrap_or(false) {
                 continue;
             }
             let unit = &mut self.others[i];
@@ -5532,6 +5627,11 @@ impl Drive {
             // орудия не наводятся и не стреляют.
             let distracted = |id: i32| self.script.as_ref().is_some_and(|s| s.shared.borrow().world.distractable.contains(&id));
             if self.entity_of(Who::Other(i)).is_some_and(|id| self.ext_paths.contains_key(&id) && !distracted(id)) {
+                (aim, enable) = (None, false);
+            }
+            // В дыму завесы не стреляет (`FireFromWeaponsIfPossible`: `GetInSmokeScreenMode` — `enable = false`) и, по
+            // решению пользователя 26.10.2026, не видит цель — орудия не наводятся.
+            if self.smoked.get(i).copied().unwrap_or(false) {
                 (aim, enable) = (None, false);
             }
             self.work_guns(game, level, Who::Other(i), chassis, aim, enable, gate);
@@ -6136,6 +6236,7 @@ impl Drive {
         for s in &mut self.splinters {
             s.2 -= physics::STEP;
         }
+        self.step_smoke();
         self.notice_enemies();
         self.update_fight();
         self.radio_subscribe();
@@ -6229,6 +6330,10 @@ impl Drive {
                 });
                 self.turrets[i].enemy = found;
             }
+            // Турель в дыму завесы (`smoke.rs`, решение пользователя 26.10.2026) цель теряет.
+            if self.smoked_turrets.get(i).copied().unwrap_or(false) {
+                self.turrets[i].enemy = None;
+            }
             let (world, range, enemy) = (self.turrets[i].world, self.turrets[i].gun.spec.firing_range, self.turrets[i].enemy.filter(|&w| self.alive(w)));
             let mut clear = false;
             let mut seen_at = Vec3::ZERO;
@@ -6283,6 +6388,7 @@ impl Drive {
             sub = now;
         };
         self.run_scripts(game, level, physics::STEP);
+        self.smoke_blind_drivers();
         part(0, &mut self.ai_prof);
         self.met_targets();
         self.town_cinematic_events(level);
@@ -6492,6 +6598,7 @@ impl Drive {
             renderer.release_dynamic(h);
         }
         self.sync_weather(game, level, renderer);
+        self.sync_smoke(game, renderer);
         lap(2, &mut self.sync_prof);
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`).
         let hidden = Mat4::from_scale(Vec3::ZERO);
