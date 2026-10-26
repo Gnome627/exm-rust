@@ -132,6 +132,11 @@ const ITEM_HAND_VELOCITY: f32 = 0.174_532_94;
 const COMPLEX_HAND_VELOCITY: f32 = 0.017_453_292;
 
 impl ModelWnd {
+    /// Цвет, с которым выводится текстура модели (`m_curClr`): приглушить портрет.
+    pub fn set_color(&mut self, color: u32) {
+        self.color = color;
+    }
+
     fn new(wnd: usize, framing: Framing, hand_velocity: f32, full: bool, color: u32) -> ModelWnd {
         ModelWnd {
             wnd,

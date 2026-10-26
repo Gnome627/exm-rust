@@ -469,6 +469,11 @@ impl Drive {
         true
     }
 
+    /// Сеть, мы — гость.
+    pub fn net_guest(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| !n.host)
+    }
+
     /// Катсцена своя или хоста (у гостя): клавиши, меню и стрельба — как в катсцене.
     pub fn in_cinematic(&self) -> bool {
         self.cinematic_mode() || self.net_cine_on()

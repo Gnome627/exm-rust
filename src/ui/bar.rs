@@ -27,7 +27,15 @@ struct NpcButton {
     portrait: super::model::ModelWnd,
     /// Подпись кнопки имени: рисует её сам бар поверх панели состояния.
     caption: String,
+    /// Сеть, гость: говорить с ним может только хост (кнопка выключена, под ней — пометка).
+    waits_hero: bool,
 }
+
+/// Пометка под именем человека, с которым гостю говорить нельзя (`MULTYPLAYER-TODO.md`, «NPC и квесты»).
+pub const WAITS_HERO: &str = "Персонаж ожидает Героя";
+/// Такой человек приглушён: портрет темнее, имя и пометка серые.
+const MUTED_PORTRAIT: u32 = 0xFF60_6060;
+const MUTED_TEXT: u32 = 0xFF80_8080;
 
 /// Заготовки кнопки человека (`NpcButton::m_pattern`): места детей — от левого верха кнопки.
 struct Pattern {
@@ -97,7 +105,8 @@ impl BarView {
         self.buttons.iter().map(|b| b.npc).collect()
     }
 
-    pub fn setup(&mut self, ui: &mut Ui, script: &crate::script::Script, replies: &crate::dialogs::Replies, bar: i32) {
+    /// `host_only` — сеть, гость: с людьми, кроме бармена, говорит только хост — их кнопки выключены и подписаны.
+    pub fn setup(&mut self, ui: &mut Ui, script: &crate::script::Script, replies: &crate::dialogs::Replies, bar: i32, host_only: bool) {
         self.bar = Some(bar);
         for b in self.buttons.drain(..) {
             ui.detach(b.wnd);
@@ -135,9 +144,24 @@ impl BarView {
             ui.wnds[name].style |= WS_NOFRAME;
             ui.wnds[name].caption.clear();
             let caption = full_name(ui, &script.shared.borrow().world, npc);
-            self.buttons.push(NpcButton { npc, wnd, name, portrait, caption });
+            let waits_hero = host_only && !script.shared.borrow().world.npcs.get(&npc).is_some_and(|n| n.barman);
+            if waits_hero {
+                ui.wnds[name].style |= WS_DISABLE;
+                // Пометка — строкой под кнопкой имени, тем же шрифтом, по середине.
+                let mut note = ui.wnds[name].clone();
+                note.class = "Wnd".into();
+                note.style = (note.style | WS_NOFRAME) & !WS_DISABLE;
+                note.caption = WAITS_HERO.into();
+                note.format = text::TF_CENTER;
+                note.bounds.y += note.bounds.h + 2.0;
+                note.client_edges = [0.0; 4];
+                note.text_color = MUTED_TEXT;
+                ui.add(note, wnd);
+                portrait.set_color(MUTED_PORTRAIT);
+            }
+            self.buttons.push(NpcButton { npc, wnd, name, portrait, caption, waits_hero });
         }
-        let names: Vec<&str> = self.buttons.iter().map(|b| b.caption.as_str()).collect();
+        let names: Vec<String> = self.buttons.iter().map(|b| if b.waits_hero { format!("{} ({WAITS_HERO})", b.caption) } else { b.caption.clone() }).collect();
         println!("бар: люди {names:?}");
     }
 
@@ -187,6 +211,9 @@ impl BarView {
         ui.paint_pane_state(&w.pane, w.pane_flags, state, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), ui.resolve(w.color), original, clipped, out);
         let mut with_text = w.clone();
         with_text.caption = self.buttons[i].caption.clone();
+        if self.buttons[i].waits_hero {
+            with_text.text_color = MUTED_TEXT;
+        }
         ui.draw_wnd_text(&with_text, original, clipped, out);
     }
 }

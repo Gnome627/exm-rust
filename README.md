@@ -1357,6 +1357,11 @@ KEY_ESCAPE --mouse 2.2 960 388 down --mouse 2.25 960 388 up` — окно сох
   'GetPlayerVehicle():SetPosition(CVector(1227,301,2900))' --lua-at 7 'AddCinematicMessage(1111, 0.1)'` (ролик Лисы),
   гость через 3 с — `--join 127.0.0.1:27511 --password p --drive 9 --press 6.5 IM_CINEMATIC_SKIP`, `EXM_DEBUG_NET=1`
   печатает смену реплики хоста.
+- Люди (26.10.2026): гость говорит только с барменами (`Drive::net_guest`, `Inventory::begin_talk`), остальные в его
+  баре приглушены и подписаны «Персонаж ожидает Героя» (`BarView::setup`, `host_only`). Проверка: хост `r1m1
+  --skip-intro --car 1212 2970 90 --lua 'TDeactivate("loc_lisa")' --drive 30 --throttle 0 --host 27511 --password p
+  --net-wait 20`, гость через 3 с — `--join 127.0.0.1:27511 --password p --press 4 IM_CAR_HORN --mouse 14 1440 50 down
+  --mouse 14.1 1440 50 up --drive 15` (бар Южного; щелчок по второму — `1714 456` — ничего не делает).
 
 **Фундамент в одиночном коде.** Шаг мира одним местом — `sim::step`/`sim::advance` (окно, `--shot`, стенд), до шага
 призраки встают на позы, после — уходит своя. Ввод игрока одной структурой — `sim::PlayerInput` (`Drive::input`).

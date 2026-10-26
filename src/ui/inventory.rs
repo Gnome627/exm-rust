@@ -1447,7 +1447,7 @@ impl Inventory {
             let now = ui.wnds[v.wnd].parent.is_some();
             if now && !v.on_screen {
                 if let Some(b) = v.bar {
-                    v.setup(ui, script, &self.replies, b);
+                    v.setup(ui, script, &self.replies, b, drive.net_guest());
                     // `NpcList`: каждый человек бара — `UM_BELONG_MET`, у оригинала с номером человека вместо группировки.
                     let npcs: Vec<i32> = v.npcs();
                     script.shared.borrow_mut().world.met_clans.extend(npcs);
@@ -1559,6 +1559,12 @@ impl Inventory {
 
     fn begin_talk(&mut self, ui: &mut Ui, drive: &Drive, npc: i32) {
         let Some(script) = drive.script.as_ref() else { return };
+        // Сеть: гость говорит только с барменами (`MULTYPLAYER-TODO.md`, «NPC и квесты»), с остальными — хост; разговор в
+        // поле и `TalkWithNpcDlg:Show` из реплики сюда же — не начинаются.
+        if drive.net_guest() && !script.shared.borrow().world.npcs.get(&npc).is_some_and(|n| n.barman) {
+            println!("сеть: с {} говорит только хост", script.shared.borrow().world.get(npc).map_or("?", |e| e.name.as_str()));
+            return;
+        }
         if let Some(t) = self.talk.as_mut() {
             t.clear(ui);
         }
