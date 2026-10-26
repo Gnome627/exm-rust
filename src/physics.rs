@@ -1189,6 +1189,22 @@ impl Physics {
         }
     }
 
+    /// Закрепить машину на месте (корпус и колёса — кинематические, без скоростей) или отпустить. Сеть: игрок в городе
+    /// стоит у ворот, пока мир идёт, — его не сдвинуть (`MULTYPLAYER-TODO.md`, «Синхронизация мира»).
+    pub fn pin_car(&mut self, car: &Car, pinned: bool) {
+        let kind = if pinned { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Dynamic };
+        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+            if let Some(b) = self.bodies.get_mut(b) {
+                if b.body_type() != kind {
+                    b.set_linvel(Vector3::zeros(), true);
+                    b.set_angvel(Vector3::zeros(), true);
+                    b.set_body_type(kind, true);
+                }
+            }
+        }
+        self.static_version += 1;
+    }
+
     /// Вернуть спрятанную машину в мир (`PhysicObj::SetVisible` → `EnablePhysics`).
     pub fn enable_car(&mut self, car: &Car) {
         for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {

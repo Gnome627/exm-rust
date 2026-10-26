@@ -2519,6 +2519,11 @@ impl Drive {
         if victim == Who::Player && (self.god || self.town_ride.as_ref().is_some_and(|r| r.entering)) {
             return 0.0;
         }
+        // Сеть: пока игрок в городе, мир идёт, а его машина у ворот неуязвима (`MULTYPLAYER-TODO.md`, «Синхронизация
+        // мира»; в одиночной игре город держит мир, и урона нет сам собой).
+        if victim == Who::Player && self.in_town.is_some() && self.net.is_some() {
+            return 0.0;
+        }
         if let (false, Some(a)) = (friends, attacker) {
             if self.relations.borrow().value(self.belong(a, level), self.belong(victim, level)) >= 3.0 {
                 return 0.0;
@@ -2903,7 +2908,9 @@ impl Drive {
     /// того она едет туда, где стоит), камера — катсцена города.
     fn send_in(&mut self, t: usize, level: &Level) {
         let town = self.towns[t].clone();
-        if town.entry.vehicle.is_empty() {
+        // Сеть: камер и путей въезда нет — везде как в деревне (решение пользователя 26.10.2026, `MULTYPLAYER-TODO.md`,
+        // «Синхронизация мира»): мир идёт, и катсцена одного игрока не должна уводить его машину по пути у других.
+        if town.entry.vehicle.is_empty() || self.net.is_some() {
             // `SendVehicleIn` без пути: ворота открываются, счётчик въезда — 1.
             self.open_gate(t);
             self.towns[t].entering = 1;
@@ -2964,6 +2971,10 @@ impl Drive {
         let body = self.player.car.body();
         let place = self.physics.car_transform(&self.player.car);
         self.physics.place_car(body, place.w_axis.truncate(), None);
+        // Сеть: мир идёт и в городе, а машина игрока стоит у ворот — её не сдвинуть (и урона по ней нет — `hurt_unit`).
+        if self.net.is_some() {
+            self.physics.pin_car(&self.player.car, true);
+        }
         println!("в городе {}", self.towns[t].name);
     }
 
@@ -2996,7 +3007,11 @@ impl Drive {
         self.post_asks.extend(crate::posteffects::fade_out());
         // `SendVehicleOff`: счётчик въезда — 0, путь выезда — путь игрока (по его концу ворота закроются).
         self.towns[t].entering = 0;
-        if town.exit.vehicle.is_empty() {
+        if self.net.is_some() {
+            self.physics.pin_car(&self.player.car, false);
+        }
+        // Сеть — выезд, как из деревни: машина там же, где въехала (`send_in`).
+        if town.exit.vehicle.is_empty() || self.net.is_some() {
             return;
         }
         self.put_on_path(&town.exit.vehicle, level);

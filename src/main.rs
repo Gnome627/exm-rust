@@ -1026,16 +1026,19 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // сообщения триггера держит всё (`DoModal` с паузой).
                     // Меню игры ставит на паузу всё (`SetGameMenuMode`, модальное окно).
                     // Справка — модальное окно, как окно сообщения.
-                    let modal = drive.modal() || menu.pauses() || drive.paused || hud.help_open();
-                    let paused = (hud.inventory_open() && drive.in_town.is_none()) || modal;
+                    // В сети — как в окне (`net_live` в `App::update`): меню, пауза, справка, снаряжение и город мир не держат.
+                    let net_live = net.is_some();
+                    let modal = drive.modal() || (!net_live && (menu.pauses() || drive.paused || hud.help_open()));
+                    let held = hud.inventory_open() && !net_live;
+                    let paused = (held && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
                     if let Some(net) = &mut net {
                         net.frame(&mut drive, &level.name);
                         net_chores(game, &drive, &mut renderer, &camera, net, &mut net_autosave);
                     }
-                    if !hud.inventory_open() && !modal {
+                    if !held && !modal {
                         sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
-                    } else if hud.inventory_open() && !modal {
+                    } else if held && !modal {
                         drive.paused_tick(game, &level);
                     }
                     drive.cinematic_frame(if modal { 0.0 } else { physics::STEP }, true);
