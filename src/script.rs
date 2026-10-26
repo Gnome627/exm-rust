@@ -2447,6 +2447,9 @@ pub struct Script {
     saved_maps: HashMap<String, crate::formats::xml::Element>,
     /// Команды спутников, уехавшие с игроком: их ход и ИИ (у оригинала команда переезжает объектом целиком).
     passing_teams: Vec<(i32, Option<TeamState>, Option<Ai>)>,
+    /// Сеть, гость: сюжет общий и идёт у хоста (`MULTYPLAYER-TODO.md`, «Сюжет и катсцены») — триггеры карты не
+    /// срабатывают. Города, торговля, реплики и квесты бармена — не триггеры карты, они идут.
+    pub muted: bool,
 }
 
 
@@ -2586,7 +2589,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new() };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new(), muted: false };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -3730,7 +3733,9 @@ impl Script {
                 }
             }
         }
-        self.run_triggers(due);
+        if !self.muted {
+            self.run_triggers(due);
+        }
     }
 
     /// Вызвать функции сработавших триггеров по порядку. Каждая идёт сопрограммой: уступила (ждёт

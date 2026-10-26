@@ -2891,7 +2891,7 @@ impl Drive {
     /// Гудок (`IM_CAR_HORN` → `Town::_OnPlayerVehicleHorn`): машина в локации въезда, город её
     /// пускает — въезд (`SendVehicleIn`).
     pub fn horn(&mut self, level: &Level) {
-        if self.town_nearby() && !self.player.dead && !self.cinematic_mode() {
+        if self.town_nearby() && !self.player.dead && !self.in_cinematic() {
             if let Some(t) = self.near_town {
                 self.send_in(t, level);
             }
@@ -3598,6 +3598,10 @@ impl Drive {
 
     /// `IM_CINEMATIC_SKIP` (Esc в катсцене) и `IM_CINEMATIC_SKIP_MSG` (пробел — следующее сообщение).
     pub fn skip_cinematic(&mut self, message: bool) {
+        // Сеть: катсцену хоста пропускает только хост.
+        if self.net_cine_skip_asked() {
+            return;
+        }
         let Some(script) = self.script.as_ref() else { return };
         let mut sh = script.shared.borrow_mut();
         if sh.cine.mode != crate::cinematic::Mode::Cinematic {
@@ -5065,6 +5069,7 @@ impl Drive {
             script.player_dead(at);
         }
         deaths.append(&mut self.dead_names);
+        script.muted = self.net.as_ref().is_some_and(|n| !n.host);
         script.update(dt, &deaths, &mut self.inside);
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
         {
@@ -6812,7 +6817,7 @@ impl Drive {
     /// от нейтрала до своего — `ColorFriend`). Только живые и не убранные машины и турели (`ComplexPhysicObj`, флаги 8 и 2),
     /// все их части и колёса (`Vehicle::_PutContour`); в катсцене интерфейса игры нет — и обводок.
     fn contours(&self, game: &Game, level: &Level) -> Vec<(Vec<render::ContourNode>, u32, f32)> {
-        if self.cinematic_mode() || self.player.dead {
+        if self.in_cinematic() || self.player.dead {
             return Vec::new();
         }
         let nodes = |who: Who| -> Vec<render::ContourNode> {

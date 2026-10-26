@@ -728,7 +728,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.input.firing = args.fire && now >= args.fire_from;
                     // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
                     drive.input.fire_groups = [drive.input.firing; crate::weapongroups::GROUPS];
-                    let mode = if !menu.in_game { 2 } else { usize::from(drive.cinematic_mode()) };
+                    let mode = if !menu.in_game { 2 } else { usize::from(drive.in_cinematic()) };
                     for (_, name) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {name}");
                         // Клавиша `KEY_…`: сначала окну, которое её ждёт (меню, справка, окно сообщения, панель), иначе —
@@ -1574,7 +1574,7 @@ impl App {
         if self.menu.as_ref().is_some_and(|m| !m.in_game) {
             return 2;
         }
-        usize::from(self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.cinematic_mode()))
+        usize::from(self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.in_cinematic()))
     }
 
     /// Модальное окно на экране (`GUI_IsModalEqualWndRunning`): меню, окно сообщения, панель снаряжения и города.
@@ -2187,7 +2187,7 @@ impl App {
             // импульсам раскладки, как `View32`: газ важнее тормоза, влево важнее вправо.
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             // Опрос импульсов езды (`CMiracle3d`, каждый кадр): гудок, переворот, фары, «выбраться», пауза.
-            let mode = usize::from(drive.cinematic_mode());
+            let mode = usize::from(drive.in_cinematic());
             // Начало катсцены отпускает все импульсы, нажатые клавиши помнятся (`CinematicInit`:
             // `ResetAllImpulses(false)`): иначе отпускание клавиши в катсцене (в её раскладке газа нет) терялось, и после
             // неё машина ехала и стреляла сама.
@@ -2222,7 +2222,7 @@ impl App {
                 drive.input.fire_groups[g] = self.imp.state(name) || all;
             }
             let fire = drive.input.fire_groups.iter().any(|&f| f);
-            drive.input.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
+            drive.input.firing = fire && !state.free && !drive.in_cinematic() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let mut held = |name: &str| self.imp.state(name) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
@@ -2765,7 +2765,7 @@ impl App {
                         // Катсцена прячет курсор (`CinemaPanel`, `CinemaFadePanel`: `SetCursorShow(false)`), если поверх
                         // неё не открыто окно или меню.
                         let menu_shown = self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game);
-                        let hidden = hidden || state.drive.as_ref().is_some_and(|d| d.cinematic_mode()) && !window_open && !menu_shown;
+                        let hidden = hidden || state.drive.as_ref().is_some_and(|d| d.in_cinematic()) && !window_open && !menu_shown;
                         let menu_ui = self.menu.as_mut().filter(|m| m.open() || !m.in_game).map(|m| &mut m.ui);
                         let ui = match menu_ui {
                             Some(u) => Some(u),
@@ -3131,7 +3131,7 @@ fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Gam
     let panel = hud.inventory_open();
     let modal = menu_open || msgbox || panel;
     let mut ask = ImpulseAsk::None;
-    if !(drive.cinematic_mode() && !modal) {
+    if !(drive.in_cinematic() && !modal) {
         if ev.state {
             // Верхнее модальное окно — панель (не окно сообщения и не меню поверх неё).
             let to_panel = !modal || (panel && !msgbox && !menu_open);

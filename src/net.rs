@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -182,8 +182,10 @@ pub struct Damage {
     pub agent: u8,
 }
 
-/// Катсцена хоста: камера и что на панели. Пока она идёт, у гостей та же камера и тот же текст, а машина стоит.
-#[derive(Clone, Debug, PartialEq, Default)]
+/// Катсцена хоста: камера и что на панели. Пока она идёт, у гостей та же камера и та же панель, а машина стоит.
+/// Сообщение панели — номером строки (`msg`, -1 — нет; у всех одна сборка и одни строки карты): гость берёт по нему
+/// текст, портрет говорящего и голос; `text` — запасной, если строки у гостя нет. Прокрутка — номер и сколько едет.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cine {
     pub active: bool,
     pub pos: [f32; 3],
@@ -193,6 +195,15 @@ pub struct Cine {
     pub gui_hidden: bool,
     pub fade: Option<u8>,
     pub text: String,
+    pub msg: i32,
+    pub scroll_msg: i32,
+    pub scroll_time: f32,
+}
+
+impl Default for Cine {
+    fn default() -> Cine {
+        Cine { active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
+    }
 }
 
 /// Сообщение протокола.
@@ -451,6 +462,9 @@ impl Message {
                 o.u8(c.fade.is_some() as u8);
                 o.u8(c.fade.unwrap_or(0));
                 o.text(&c.text, 1000);
+                o.u32(c.msg as u32);
+                o.u32(c.scroll_msg as u32);
+                o.f32(c.scroll_time);
                 o.0
             }
             Message::Joined(p) => {
@@ -581,7 +595,10 @@ impl Message {
                 let has_fade = i.flag()?;
                 let fade = i.u8()?;
                 let text = i.text()?;
-                Message::Cine(Cine { active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text })
+                let msg = i.u32()? as i32;
+                let scroll_msg = i.u32()? as i32;
+                let scroll_time = i.f32()?;
+                Message::Cine(Cine { active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text, msg, scroll_msg, scroll_time })
             }
             T_JOINED => Message::Joined(i.player()?),
             T_LEFT => Message::Left(i.player()?),
@@ -1425,7 +1442,7 @@ mod tests {
             Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())] }),
             Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![] }),
             Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0 }),
-            Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into() }),
+            Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
             Message::WorldReset { epoch: 7, map: "r1m2".into() },

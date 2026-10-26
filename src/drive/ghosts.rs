@@ -9,8 +9,10 @@
 //! призраку уходит владельцу (`net::Damage`, `net_hurt`), урон от снарядов призрака по своей машине не идёт — его
 //! пришлёт владелец призрака. Гибель — по позе (`alive`), тем же эффектом и разлётом, что у своих машин.
 //!
-//! Катсцены идут у хоста: гость свои заканчивает сразу (кроме въезда в город), а камеру, панель и затемнение берёт из
-//! `net::Cine` хоста и стоит, пока она идёт.
+//! Катсцены идут у хоста: гость свои заканчивает сразу (кроме въезда в город), а камеру, панель, затемнение, портрет и
+//! голос сообщения берёт из `net::Cine` хоста и стоит, пока она идёт; пропустить её может только хост. Машины не-хостов
+//! на время катсцены хоста спрятаны у всех (`MULTYPLAYER-TODO.md`, «Сюжет и катсцены»): в кадре только то, что ставит
+//! сюжет, и машина хоста на пути скрипта не упрётся в невидимую чужую.
 
 use super::{Agent, Drive, Unit, Who, WRECK_LIFE};
 use crate::game::Game;
@@ -48,6 +50,8 @@ const AI_DEAD_SEND: f32 = 3.0;
 const OUTFIT_EVERY: u32 = 120;
 /// Катсцена хоста старше этого (с) — кончилась (связь пропала).
 const CINE_FRESH: f64 = 1.0;
+/// Сколько секунд у гостя в панели катсцены висит «пропустить может только хост» после Esc или пробела.
+const SKIP_HINT: f64 = 3.0;
 /// Ключ стрелка «не машина» (турель, взрыв без стрелка).
 const NOBODY: u32 = u32::MAX;
 
@@ -74,11 +78,17 @@ pub struct NetRole {
     /// Гость: идентификатор хоста (слот 0 списка игроков сессии, ставит `sim::Net::frame`) и встал ли уже рядом с ним на этой карте.
     pub host_id: Option<net::NetId>,
     near_host: bool,
+    /// Машины не-хостов спрятаны катсценой хоста.
+    cine_hide: bool,
+    /// Гость: сообщение панели хоста, чей голос уже запрошен (-1 — нет).
+    voice_msg: i32,
+    /// Гость: когда жал пропуск катсцены хоста.
+    skip_asked: Option<f64>,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None }
     }
 }
 
@@ -109,6 +119,8 @@ pub struct Ghost {
     offset: Option<f64>,
     /// Тело уже стоит на позе (иначе первая поза — телепортом).
     placed: bool,
+    /// Спрятан катсценой хоста (`cine_hide_cars`), а не молчанием.
+    cine_hid: bool,
     /// Проходим: возник внутри своей машины (общий старт, телепорт скрипта) — коллайдеры выключены, пока не разъедутся;
     /// иначе две машины в одном месте разлетаются с ударом насмерть.
     pass: bool,
@@ -122,7 +134,7 @@ pub struct Ghost {
 
 impl Ghost {
     fn new(id: net::NetId, key: u32) -> Ghost {
-        Ghost { id, key, nick: String::new(), slot: None, built: None, outfit: None, poses: VecDeque::new(), offset: None, placed: false, pass: false, heard: 0.0, gone: false, entity: None }
+        Ghost { id, key, nick: String::new(), slot: None, built: None, outfit: None, poses: VecDeque::new(), offset: None, placed: false, cine_hid: false, pass: false, heard: 0.0, gone: false, entity: None }
     }
 
     pub fn last(&self) -> Option<&net::Pose> {
@@ -357,6 +369,7 @@ impl Drive {
                 if step % if active { 2 } else { 30 } == 0 {
                     let v = sh.cine.view();
                     let cam = sh.cine.cam;
+                    let p = &sh.cine.panel;
                     out.cine = Some(net::Cine {
                         active,
                         pos: cam.pos.to_array(),
@@ -366,6 +379,9 @@ impl Drive {
                         gui_hidden: v.gui_hidden,
                         fade: v.fade,
                         text: v.text.or_else(|| v.scroll_msg.map(|m| m.text)).unwrap_or_default(),
+                        msg: p.showing.filter(|_| !p.scroll).unwrap_or(-1),
+                        scroll_msg: p.scroll_msg.filter(|_| p.scroll).unwrap_or(-1),
+                        scroll_time: p.scroll_time,
                     });
                 }
             }
@@ -420,13 +436,111 @@ impl Drive {
         (c.zoom > 0.0 && q.is_finite() && q.length_squared() > 1e-6).then(|| (Vec3::from_array(c.pos), q.normalize(), c.zoom))
     }
 
-    /// Панель катсцены хоста для интерфейса гостя.
+    /// Панель катсцены хоста для интерфейса гостя: сообщение и прокрутка — из своих строк карты по номерам хоста (портрет
+    /// говорящего), нет такой строки — текст хоста. Жал пропуск — подсказка, что пропускает хост.
     pub(super) fn net_cine_view(&self) -> Option<crate::cinematic::View> {
         if !self.net_cine_on() {
             return None;
         }
-        let (c, _) = self.net.as_ref()?.cine.as_ref()?;
-        Some(crate::cinematic::View { panel: c.panel, text: (!c.text.is_empty()).then(|| c.text.clone()), fade: c.fade, gui_hidden: c.gui_hidden, ..Default::default() })
+        let role = self.net.as_ref()?;
+        let (c, _) = role.cine.as_ref()?;
+        let sh = self.script.as_ref().map(|s| s.shared.borrow());
+        let msg = |id: i32| sh.as_ref().and_then(|sh| sh.cine.panel.msgs.get(&id).cloned()).filter(|_| id != -1);
+        let message = msg(c.msg).map(|m| (c.msg, m));
+        let scroll_msg = msg(c.scroll_msg);
+        let mut text = message.as_ref().map(|m| m.1.text.clone()).or_else(|| (scroll_msg.is_none() && !c.text.is_empty()).then(|| c.text.clone()));
+        if role.skip_asked.is_some_and(|at| role.now - at < SKIP_HINT) && scroll_msg.is_none() {
+            let hint = "Пропустить катсцену может только хост";
+            text = Some(match text {
+                Some(t) if !t.is_empty() => format!("{t}\n\n({hint})"),
+                _ => hint.to_string(),
+            });
+        }
+        Some(crate::cinematic::View { panel: c.panel, scroll: scroll_msg.is_some(), text, message, scroll_msg, scroll_time: c.scroll_time, fade: c.fade, gui_hidden: c.gui_hidden })
+    }
+
+    /// Гость нажал пропуск в катсцене хоста: пропускает только хост — подсказка в панели.
+    pub(super) fn net_cine_skip_asked(&mut self) -> bool {
+        if !self.net_cine_on() {
+            return false;
+        }
+        let n = self.net.as_mut().unwrap();
+        n.skip_asked = Some(n.now);
+        true
+    }
+
+    /// Катсцена своя или хоста (у гостя): клавиши, меню и стрельба — как в катсцене.
+    pub fn in_cinematic(&self) -> bool {
+        self.cinematic_mode() || self.net_cine_on()
+    }
+
+    /// Гость: голос сообщения хоста — своему окну (`Panel::voice_events`), когда сообщение сменилось; кончилось — стихнуть.
+    fn net_cine_voice(&mut self) {
+        let on = self.net_cine_on();
+        let Some(role) = self.net.as_mut().filter(|n| !n.host) else { return };
+        let msg = if on { role.cine.as_ref().map_or(-1, |c| c.0.msg) } else { -1 };
+        if msg == role.voice_msg {
+            return;
+        }
+        let was = std::mem::replace(&mut role.voice_msg, msg);
+        if std::env::var("EXM_DEBUG_NET").is_ok() {
+            println!("сеть {:.2} с: реплика хоста {msg}", role.now);
+        }
+        let Some(script) = self.script.as_ref() else { return };
+        let mut sh = script.shared.borrow_mut();
+        let p = &mut sh.cine.panel;
+        if !p.collect_voice {
+            return;
+        }
+        let sound = p.msgs.get(&msg).map(|m| m.sound.trim().to_string()).filter(|s| !s.is_empty());
+        if was != -1 {
+            p.voice_events.push(None);
+        }
+        if let Some(sound) = sound {
+            p.voice_events.push(Some(sound));
+        }
+    }
+
+    /// Катсцена хоста прячет машины не-хостов (у хоста — призраки игроков, у гостя — своя машина и призраки других
+    /// гостей; машина хоста остаётся): не видны и не сталкиваются. Кончилась — возвращаются; призраки встают на свежую
+    /// позу скачком, своя машина считается прыгнувшей — кто оказался внутри другой, проходим, пока не разъедутся.
+    /// Въезд хоста в город и облёт его остова — не сюжет: не прячут.
+    fn cine_hide_cars(&mut self) {
+        let Some(role) = self.net.as_ref() else { return };
+        let (host, host_id, was) = (role.host, role.host_id, role.cine_hide);
+        let want = if host { self.cinematic_mode() && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over } else { self.net_cine_on() };
+        for g in self.ghosts.iter_mut().filter(|g| g.key == 0 && !g.gone && (host || Some(g.id) != host_id)) {
+            let Some(slot) = g.slot else { continue };
+            let u = &mut self.others[slot];
+            if want && !g.cine_hid && !u.dead {
+                g.cine_hid = true;
+                if !u.hidden {
+                    u.hidden = true;
+                    self.physics.disable_car(&u.car);
+                }
+            } else if !want && g.cine_hid {
+                g.cine_hid = false;
+                if u.hidden && !u.dead {
+                    u.hidden = false;
+                    self.physics.enable_car(&u.car);
+                    g.placed = false;
+                }
+            }
+        }
+        if want == was {
+            return;
+        }
+        self.net.as_mut().unwrap().cine_hide = want;
+        if !host && !self.player.dead {
+            self.player.hidden = want;
+            if want {
+                self.physics.disable_car(&self.player.car);
+            } else {
+                self.physics.enable_car(&self.player.car);
+                self.net.as_mut().unwrap().own = None;
+            }
+        }
+        println!("сеть: катсцена хоста — машины игроков {}", if want { "спрятаны" } else { "снова видны" });
     }
 
     /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, и облёта
@@ -454,6 +568,8 @@ impl Drive {
             self.net.as_mut().unwrap().applying = false;
         }
         self.join_near_host(level);
+        self.cine_hide_cars();
+        self.net_cine_voice();
         // Своя машина прыгнула (телепорт скрипта, `--car`, старт после вступления) — призраки рядом становятся проходимы.
         let own = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
         let role = self.net.as_mut().unwrap();
@@ -573,7 +689,7 @@ impl Drive {
                     self.physics.disable_car(&self.others[slot].car);
                     continue;
                 }
-                if stale <= STALE && u.hidden && !u.dead {
+                if stale <= STALE && u.hidden && !u.dead && !self.ghosts[gi].cine_hid {
                     self.others[slot].hidden = false;
                     self.physics.enable_car(&self.others[slot].car);
                     self.ghosts[gi].placed = false;
@@ -653,6 +769,8 @@ impl Drive {
             }
         }
         self.ghosts.retain(|g| !g.gone || g.slot.is_some());
+        // Собранный посреди катсцены хоста — сразу спрятан.
+        self.cine_hide_cars();
     }
 
     /// Освободить место призрака: юнит спрятан (модели и тело уйдут, когда место займёт другой), объект реестра убран.
