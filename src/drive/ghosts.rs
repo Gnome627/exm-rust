@@ -582,22 +582,6 @@ impl Drive {
         !(!host && matches!(attacker, Some(Who::Other(_) | Who::Turret(_))))
     }
 
-    /// Сеть: ники над машинами других игроков (`Hud::nameplates`) — ник и точка над крышей.
-    pub fn net_nameplates(&self) -> Vec<(String, Vec3)> {
-        self.ghosts
-            .iter()
-            .filter(|g| g.key == 0 && !g.gone)
-            .filter_map(|g| {
-                let u = &self.others[g.slot?];
-                if u.hidden || u.gone || u.dead {
-                    return None;
-                }
-                let at = self.physics.car_transform(&u.car).w_axis.truncate() + Vec3::Y * (u.size.y + 1.0);
-                Some((if g.nick.is_empty() { g.id.as_str().to_string() } else { g.nick.clone() }, at))
-            })
-            .collect()
-    }
-
     /// Окну сведений о цели (`info_status`): у призрака имя и прототип — от владельца, если своих в реестре нет; машина
     /// другого игрока — с его ником.
     pub(super) fn ghost_title(&self, who: Who, name: String, prototype: String) -> (String, String, Option<String>) {

@@ -2176,11 +2176,6 @@ impl Renderer {
         self.size.0
     }
 
-    /// Высота кадра в точках.
-    pub fn height(&self) -> u32 {
-        self.size.1
-    }
-
     /// `RemoveNode` прикреплённого эффекта: пропадает сразу.
     pub fn detach_effect(&mut self, handle: usize, key: u64) {
         if let Some(v) = self.attached.get_mut(&handle) {
