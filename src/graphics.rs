@@ -69,13 +69,15 @@ pub struct Graphics {
     pub antialiasing: u32,
     /// Солнце на небе: диск и ореол, за облаками тускнеет.
     pub sun: bool,
+    /// Блум постэффектов (`g_postEffectBloom` оригинала): 0 — нет, 1 — размытие в четверть экрана, 2 — в половину.
+    pub bloom: u32,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
     pub brightness: f32,
 }
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, brightness: 0.5 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5 }
     }
 }
 
@@ -142,6 +144,7 @@ pub const CHOICES: &[Choice] = &[
         set: |g, i| g.antialiasing = SAMPLE_COUNTS[i.min(SAMPLE_COUNTS.len() - 1)],
         allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
     },
+    Choice { key: "exm_bloom", label: "Блум", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
 ];
 
 impl Graphics {

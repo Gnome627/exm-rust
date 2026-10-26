@@ -9,6 +9,7 @@ mod grade;
 pub mod lights;
 mod ssr;
 mod particles;
+mod post;
 pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
@@ -485,9 +486,12 @@ pub struct Renderer {
     attached: HashMap<usize, Vec<(u64, Mat4)>>,
     /// Место камеры последнего кадра: к нему бой ведёт лучи свечений (`Particles::trace_glows`).
     pub eye: Vec3,
-    /// Плёнка под меню игры (`OldFilm`) и включена ли она.
+    /// Постэффекты (`posteffects.rs`): переменные и модели — `post`, их снимок кадра — `post_frame` (`post_tick`),
+    /// рисуют `post_pass` (размытие движения, блум, лист, сепия) и плёнка `film`.
+    pub post: crate::posteffects::PostEffects,
+    post_frame: crate::posteffects::Frame,
+    post_pass: post::PostPass,
     film: film::FilmPass,
-    pub film_on: bool,
     /// Опции графики (`graphics.rs`): окно ставит их каждый кадр из настроек. Яркость — проход `grade`.
     pub graphics: crate::graphics::Graphics,
     grade: grade::GradePass,
@@ -1492,8 +1496,10 @@ impl Renderer {
             particle_models: HashMap::new(),
             eye: Vec3::ZERO,
             attached: HashMap::new(),
+            post: crate::posteffects::PostEffects::load(&game.root),
+            post_frame: Default::default(),
+            post_pass: post::PostPass::new(&device, format, width, height),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
-            film_on: false,
             graphics: Default::default(),
             grade: grade::GradePass::new(&device, format, width, height),
             ssr,
@@ -2653,6 +2659,18 @@ impl Renderer {
 
     /// Рендер другой карты на том же устройстве, той же цели и размере (переезд, `/nextmap`): ресурсы
     /// прежней карты уходят вместе с прежним рендером.
+    /// Просьбы к постэффектам по порядку (часы `now` — для запуска моделей); ответ — удалась ли каждая.
+    pub fn post_ask(&mut self, now: u32, asks: impl IntoIterator<Item = crate::posteffects::Ask>) -> Vec<bool> {
+        self.post.set_clock(now);
+        asks.into_iter().map(|a| self.post.ask(&a)).collect()
+    }
+
+    /// Ход постэффектов к часам `now` (`PostEffectManager::Render` до рисования): снимок для следующего кадра. В окне —
+    /// раз в кадр, в прогоне — раз в шаг (кадр рисуется только в конце).
+    pub fn post_tick(&mut self, now: u32) {
+        self.post_frame = self.post.frame(now, self.graphics.bloom != 0);
+    }
+
     pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
         let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)?;
         r.collect_effects = self.collect_effects;
@@ -2674,9 +2692,10 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let (sprites, film) = (std::mem::take(&mut self.ui.sprites), std::mem::replace(&mut self.film_on, false));
+        // Снимок — без плёнки меню (`MakeCurGameScreenshot` — до меню), постэффекты погоды остаются.
+        let (sprites, film) = (std::mem::take(&mut self.ui.sprites), self.post_frame.film.take());
         self.render(&target.create_view(&Default::default()), camera);
-        (self.ui.sprites, self.film_on) = (sprites, film);
+        (self.ui.sprites, self.post_frame.film) = (sprites, film);
         let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("capture"), size: (row * height) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -2726,6 +2745,7 @@ impl Renderer {
             self.depth = attachment(&self.device, DEPTH_FORMAT, width, height, self.samples);
             self.color = (self.samples > 1).then(|| attachment(&self.device, self.format, width, height, self.samples));
             self.film.resize(&self.device, width, height);
+            self.post_pass.resize(&self.device, width, height);
             self.grade.resize(&self.device, width, height);
             self.contour.resize(&self.device, width, height);
         }
@@ -2938,7 +2958,10 @@ impl Renderer {
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
         // туда же и при середине: из этой текстуры кадр берёт история.
         let gamma = self.graphics.gamma();
-        let grade_on = (gamma - 1.0).abs() > 0.005 || (ssr_on && !self.film_on);
+        // Постэффекты: сцена сводится в текстуру прохода `post`, плёнка — после него в свою.
+        let post_frame = self.post_frame;
+        let post_on = post_frame.any();
+        let grade_on = (gamma - 1.0).abs() > 0.005 || (ssr_on && !post_on);
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -3019,10 +3042,10 @@ impl Renderer {
             self.draw_contours(&mut pass, None);
         }
         {
-            // Под плёнкой кадр сводится в её текстуру, а в цель его рисует она. Без MSAA сводить нечего — сцена рисуется
-            // туда сразу.
-            let out = if self.film_on {
-                &self.film.scene
+            // С постэффектами кадр сводится в текстуру их прохода, а в цель его рисует он. Без MSAA сводить нечего —
+            // сцена рисуется туда сразу.
+            let out = if post_on {
+                &self.post_pass.scene
             } else if grade_on {
                 &self.grade.scene
             } else {
@@ -3185,7 +3208,7 @@ impl Renderer {
         if ssr_on {
             // Сведённый кадр до плёнки и яркости — в историю следующего кадра.
             let vp = camera.view_proj(aspect);
-            let scene = if self.film_on { &self.film.scene } else { &self.grade.scene };
+            let scene = if post_on { &self.post_pass.scene } else { &self.grade.scene };
             self.ssr.draw(&self.device, &self.queue, &mut encoder, scene, &self.depth, vp.inverse(), camera.pos, camera.forward());
             self.ssr_camera = Some((vp, camera.pos, camera.forward()));
             if let Some(t) = self.gpu_timer.as_mut() {
@@ -3195,8 +3218,21 @@ impl Renderer {
             self.ssr_camera = None;
         }
         lap(4, &mut self.prof);
-        if self.film_on {
-            self.film.draw(&self.device, &self.queue, &mut encoder, if grade_on { &self.grade.scene } else { target });
+        if post_on {
+            let out = if post_frame.film.is_some() {
+                &self.film.scene
+            } else if grade_on {
+                &self.grade.scene
+            } else {
+                target
+            };
+            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, self.graphics.bloom);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "постэффекты");
+            }
+        }
+        if let Some(film) = &post_frame.film {
+            self.film.draw(&self.device, &self.queue, &mut encoder, if grade_on { &self.grade.scene } else { target }, film, post_frame.sepia_film);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "плёнка");
             }
