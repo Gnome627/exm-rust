@@ -3080,7 +3080,7 @@ impl Script {
                 name,
                 lua.create_function(move |lua, args: Variadic<Value>| {
                     let Some(Value::String(first)) = args.first() else { return Ok(()) };
-                    let params = args
+                    let params: Vec<MsgParam> = args
                         .iter()
                         .skip(1)
                         .filter_map(|a| match a {
@@ -3092,7 +3092,18 @@ impl Script {
                         })
                         .collect();
                     let text = text(&first.as_bytes());
-                    shared(lua).borrow_mut().messages.push(Message { important, by_id, text, params });
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    // Хост сетевой игры: сообщение сюжета видят и гости (`drive/netops.rs`).
+                    if sh.net_shop.on && sh.net_shop.host {
+                        let params = params.iter().filter_map(|p| match p {
+                            MsgParam::Num(n) => Some((true, n.to_string())),
+                            MsgParam::Str(s) => Some((false, s.clone())),
+                            _ => None,
+                        });
+                        sh.net_ops.push(crate::net::Op::Fading { important, by_id, text: text.clone(), params: params.collect() });
+                    }
+                    sh.messages.push(Message { important, by_id, text, params });
                     Ok(())
                 })?,
             )?;

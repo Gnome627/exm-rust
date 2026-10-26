@@ -1,7 +1,7 @@
 //! Действия скриптов хоста у гостей (`MULTYPLAYER-TODO.md`, «Синхронизация мира»). Снимок при входе даёт гостю мир
 //! хоста на тот миг, а итог сюжета (`worldsync`) — квесты, триггеры и журнал. Но скрипты хоста ещё и меняют мир: ставят
 //! постройки, ворота и людей катсцен (`CreateNewObject`, `CreateNewDummyObject`), двигают и анимируют их, убирают
-//! объекты, ломают ломаемые, включают свою музыку и эффекты. У гостя триггеры молчат, и без этого модуля его мир
+//! объекты, ломают ломаемые, включают свою музыку и эффекты, пишут сообщения сюжета на панель. У гостя триггеры молчат, и без этого модуля его мир
 //! расходился с хостовым: ворота закрыты, в катсцене пусто, снесённое стоит.
 //!
 //! Хост собирает такие действия (`net::Op`) по ходу шага — там же, где их делает бой: объект скрипта встал в мир
@@ -189,6 +189,10 @@ impl Drive {
                 }
                 net::Op::Placement { index, removed } => self.net_break_placement(index as usize, removed),
                 net::Op::Music(m) => script.borrow_mut().music.push(m),
+                net::Op::Fading { important, by_id, text, params } => {
+                    let params = params.into_iter().map(|(num, p)| if num { crate::script::MsgParam::Num(p.parse().unwrap_or(0)) } else { crate::script::MsgParam::Str(p) }).collect();
+                    script.borrow_mut().messages.push(crate::script::Message { important, by_id, text, params });
+                }
                 net::Op::WalkPath { id, name, set } => {
                     let Some(own) = self.op_id(id) else { continue };
                     let mut sh = script.borrow_mut();

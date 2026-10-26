@@ -278,6 +278,9 @@ pub enum Op {
     Placement { index: u32, removed: bool },
     /// `PlayCustomMusic` (`None` — `StopPlayingCustomMusic`).
     Music(Option<String>),
+    /// Сообщение панели из скрипта (`AddFadingMsg…`, `AddImportantFadingMsg…`): «Вы получили новое задание», сюжетные
+    /// подсказки. Параметры — числа (`true`) или строки.
+    Fading { important: bool, by_id: bool, text: String, params: Vec<(bool, String)> },
     /// Путь пешеходу (`SetWalkPathByName` — заменить, иначе `AddWalkPathByName` — добавить): дальше он идёт сам.
     WalkPath { id: i32, name: String, set: bool },
     /// Эффект скрипта (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): имя, место, сколько живёт.
@@ -399,6 +402,7 @@ const OP_PLACEMENT: u8 = 7;
 const OP_MUSIC: u8 = 8;
 const OP_EFFECT: u8 = 9;
 const OP_WALK_PATH: u8 = 10;
+const OP_FADING: u8 = 11;
 
 /// Пакет действий скриптов — не больше стольких байт (и действий), чтобы пройти без дробления.
 const OPS_BYTES: usize = 1100;
@@ -528,6 +532,16 @@ impl Out {
                     self.str(n);
                 }
             }
+            Op::Fading { important, by_id, text, params } => {
+                self.u8(OP_FADING);
+                self.u8(*important as u8 | (*by_id as u8) << 1);
+                self.text(text, 1024);
+                self.u8(params.len().min(16) as u8);
+                for (num, p) in params.iter().take(16) {
+                    self.u8(*num as u8);
+                    self.str(p);
+                }
+            }
             Op::WalkPath { id, name, set } => {
                 self.u8(OP_WALK_PATH);
                 self.i32(*id);
@@ -635,6 +649,20 @@ impl<'a> In<'a> {
             OP_BREAK => Op::Break { id: self.i32()?, destroyed: self.flag()? },
             OP_PLACEMENT => Op::Placement { index: self.u32()?, removed: self.flag()? },
             OP_MUSIC => Op::Music(if self.flag()? { Some(self.str()?) } else { None }),
+            OP_FADING => {
+                let flags = self.u8()?;
+                let text = self.text()?;
+                let n = self.u8()? as usize;
+                if n > 16 {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let num = self.flag()?;
+                    params.push((num, self.str()?));
+                }
+                Op::Fading { important: flags & 1 != 0, by_id: flags & 2 != 0, text, params }
+            }
             OP_WALK_PATH => Op::WalkPath { id: self.i32()?, name: self.str()?, set: self.flag()? },
             OP_EFFECT => {
                 let (name, pos, life) = (self.str()?, self.f32s()?, self.f32()?);
@@ -2356,6 +2384,7 @@ mod tests {
                     Op::Music(Some("Battle1".into())),
                     Op::Music(None),
                     Op::WalkPath { id: 5000, name: "path_lisa".into(), set: true },
+                    Op::Fading { important: true, by_id: true, text: "fm_take_quest".into(), params: vec![(true, "250".into()), (false, "Южный".into())] },
                     Op::Effect { name: "ET_PS_HARD_EXPLOSION".into(), pos: [1.0, 2.0, 3.0], life: Some(2.5) },
                     Op::Effect { name: "ET_PS_FIRE".into(), pos: [1.0, 2.0, 3.0], life: None },
                 ],
