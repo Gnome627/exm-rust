@@ -4695,6 +4695,8 @@ impl Drive {
                     started.elapsed().as_secs_f32()
                 );
                 drop(sh);
+                // Кто был в локациях по сейву (`Location::LoadRuntimeValues`, `InsideId`).
+                self.inside.extend(std::mem::take(&mut script.shared.borrow_mut().world.saved_inside));
                 // Погода (`WeatherManager::ReadFromXmlFile` + `UpdateDayTime` при загрузке мира):
                 // случайная из погод карты, время суток — по игровому времени (у новой игры 0 — ночь).
                 let detail = level.dir.join(level.keys.get("WEATHERDETAIL").filter(|v| !v.is_empty()).map_or("weatherdetail.xml", String::as_str));
@@ -4840,6 +4842,7 @@ impl Drive {
             camera,
             rope_links: self.rope_links.clone(),
             zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
+            inside: self.inside.clone(),
             // Машины ИИ: части в реестре не живут — берутся из боя.
             arms: self.arms.iter().filter(|a| !a.dead && !a.dying && a.platform.is_none()).map(|a| (a.id, (a.logic.load.unwrap_or(-1), a.logic.state as i32, a.logic.cur_attack.map_or(-1, |c| c as i32), a.logic.exploded, a.logic.cur_exploded, a.action, a.elapsed))).collect(),
             arm_loads: self.arm_loads.iter().filter(|l| !l.gone).map(|l| (l.id, (l.mode as i32, l.health))).collect(),

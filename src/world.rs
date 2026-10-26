@@ -428,6 +428,8 @@ pub struct World {
     /// Триггеры из сцены сейва по имени (`Trigger::LoadFromXML`): ход и переменные; их берут триггеры
     /// карты, когда скрипты загружены.
     pub saved_triggers: HashMap<String, crate::save::TriggerState>,
+    /// Кто внутри локаций по сцене сейва (`InsideId`): локация, объект. Забирает бой (`Drive::inside`).
+    pub saved_inside: Vec<(i32, i32)>,
     /// Номер, который получит следующий `add` (`ObjectId` сейва, `AddWithOwnObjId`), если место свободно.
     want_id: Option<i32>,
     /// ИИ объектов из сейва (`<AI>`): кладётся поверх, когда скрипты заведут ИИ (`Script::apply_save`).
@@ -751,6 +753,12 @@ impl World {
                     self.rope_links.insert(name, ropes);
                 }
             }
+            // `Location::LoadRuntimeValues`: кто был внутри (`InsideId`) — им заново не въезжать.
+            if kind == Kind::Location {
+                if let Some(rt) = obj.child("Runtime") {
+                    self.saved_inside.extend(rt.children_named("InsideId").filter_map(|i| i.attr("Id")?.trim().parse().ok()).map(|o| (id, o)));
+                }
+            }
             if kind == Kind::Chest {
                 if let Some(l) = obj.child("Runtime").and_then(|r| r.attr_f32("ChestLifeTime")) {
                     self.chest_life.insert(id, l);
@@ -843,6 +851,14 @@ impl World {
                 self.npcs.insert(id, npc);
             }
             self.collect(game, obj, Some(id));
+            // Машина игрока из сцены или сейва входит через `Player::AddChild`: безымянная получает имя
+            // `PlayerVehicle_<игрок>_<n>` по счётчику, уже прочитанному из `Runtime`. Без имени скрипты её не находят
+            // (r3m2: `GetName` прежней машины → `GarVehName`, обратно со Scout'а не пересесть).
+            if kind == Kind::Player {
+                if let Some(v) = self.player_vehicle_of(id) {
+                    self.name_player_vehicle_of(id, v);
+                }
+            }
             // Прицеп машины (`Vehicle::LoadFromXML`: узел `Trailer` — объект целиком).
             if let Some(t) = obj.child("Trailer") {
                 let mut wrap = xml::Element::new("Trailer");
@@ -2109,6 +2125,49 @@ mod tests {
         assert_eq!(world.players, [guest]);
         world.put_passed(passed);
         assert_eq!(world.players, [host, guest]);
+    }
+
+    /// Безымянная машина игрока из сейва получает имя при загрузке (`Player::AddChild` после `LoadRuntimeValues`):
+    /// `PlayerVehicle_<игрок>_<счётчик сейва>`, счётчик +1; названная остаётся при своём. Сейвы до 0.0.0.47 с купленной
+    /// машиной без имени ломали обратную пересадку со Scout'а на r3m2 (№35).
+    #[test]
+    fn unnamed_player_vehicle_named_on_load() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = crate::game::Game::open(root).expect("игра");
+        let dir = std::env::temp_dir().join(format!("exm_test_unnamed_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = |name: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="windows-1251"?><DynamicScene><Object ObjectId="7" Name="Player1" Belong="1100" Prototype="player"><Runtime NumVehicleWithoutName="3" /><Object ObjectId="8" {name} Belong="1100" Prototype="UralForSale" Pos="0 0 0" /></Object></DynamicScene>"#
+            )
+        };
+        std::fs::write(dir.join("dynamicscene.xml"), scene("")).unwrap();
+        let world = super::World::load(&game, &dir, "test", 4096.0);
+        let v = world.player_vehicle().expect("машина игрока");
+        let player = world.player.unwrap();
+        assert_eq!(world.get(v).unwrap().name, format!("PlayerVehicle_{player}_3"));
+        assert_eq!(world.vehicles_without_name, 4);
+        std::fs::write(dir.join("dynamicscene.xml"), scene(r#"Name="MyCar""#)).unwrap();
+        let world = super::World::load(&game, &dir, "test", 4096.0);
+        assert_eq!(world.get(world.player_vehicle().unwrap()).unwrap().name, "MyCar");
+        assert_eq!(world.vehicles_without_name, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Кто внутри локации — из `InsideId` сейва (`Location::LoadRuntimeValues`): бою, чтобы стоящие внутри не въезжали
+    /// заново (r3m2, №35).
+    #[test]
+    fn location_inside_ids_loaded() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = crate::game::Game::open(root).expect("игра");
+        let dir = std::env::temp_dir().join(format!("exm_test_inside_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = r#"<?xml version="1.0" encoding="windows-1251"?><DynamicScene><Object ObjectId="5" Name="Garage_loc" Belong="1100" Prototype="genericLocation" Pos="0 0 0" Radius="20"><Runtime><InsideId Id="9" /><InsideId Id="12" /></Runtime></Object></DynamicScene>"#;
+        std::fs::write(dir.join("dynamicscene.xml"), scene).unwrap();
+        let world = super::World::load(&game, &dir, "test", 4096.0);
+        let loc = world.find("Garage_loc").expect("локация");
+        assert_eq!(world.saved_inside, [(loc, 9), (loc, 12)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Строки модификаторов из скриптов игры (`Modifier::ReadFromStr`, `Apply`).
