@@ -36,15 +36,16 @@ pub struct Net {
     /// Хост: кто ждёт снимок мира (собирает игра — `take_wanted`), и ушёл ли кто-то (сетевое автосохранение).
     wanted: Vec<net::NetId>,
     left: bool,
-    /// Гость: принятый снимок мира.
+    /// Гость: принятый снимок мира; хост сменил мир (`WorldReset`).
     snapshot: Option<Vec<u8>>,
+    reset: bool,
     /// Все игроки, которых сессия видела (идентификатор, ник, аватар): у хоста, продолжившего игру, — и из `session.xml`.
     pub known: Vec<(String, String, String)>,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, known: Vec::new() }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new() }
     }
 
     /// Часы сессии, секунды.
@@ -61,6 +62,7 @@ impl Net {
             match event {
                 net::Event::SnapshotWanted(id) => self.wanted.push(id),
                 net::Event::Snapshot(b) => self.snapshot = Some(b),
+                net::Event::WorldReset(_) => self.reset = true,
                 e => {
                     self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
                     self.queued.push(e);
@@ -124,6 +126,11 @@ impl Net {
         std::mem::take(&mut self.wanted)
     }
 
+    /// Гость: хост сменил мир с прошлого вызова — взять снимок заново (`Join::reload`).
+    pub fn take_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset)
+    }
+
     /// Хост: кто-то ушёл с прошлого вызова (сетевое автосохранение).
     pub fn take_left(&mut self) -> bool {
         std::mem::take(&mut self.left)
@@ -182,6 +189,12 @@ const SNAP_STALL: Duration = Duration::from_secs(15);
 impl Join {
     pub fn new(net: Net) -> Join {
         Join { net, fresh: false, since: Instant::now(), asked: false, got: 0 }
+    }
+
+    /// Хост сменил мир (загрузил сейв, начал сначала после гибели): сессия есть, мир хоста — заново, своё — из своего
+    /// сетевого сохранения (его пишут перед этим).
+    pub fn reload(net: Net) -> Join {
+        Join::new(net)
     }
 
     /// Возрождение гостя (`MULTYPLAYER-TODO.md`, «Респавн»): сессия уже есть, мир хоста — заново, как при первом входе.
@@ -246,6 +259,7 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Damage(_) => {}
         net::Event::SnapshotWanted(id) => println!("сеть {now:.1} с: {id} просит снимок мира"),
         net::Event::Snapshot(b) => println!("сеть {now:.1} с: снимок мира принят, {} байт", b.len()),
+        net::Event::WorldReset(m) => println!("сеть {now:.1} с: хост сменил мир, карта {m}"),
         net::Event::Cine(c) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: катсцена хоста {}, камера {}", c.active, c.zoom > 0.0),
         net::Event::Cine(_) => {}
     }

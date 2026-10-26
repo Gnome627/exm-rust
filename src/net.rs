@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -218,6 +218,9 @@ pub enum Message {
     SnapGet { index: u32 },
     /// Хост: кусок снимка.
     SnapChunk { index: u32, data: Vec<u8> },
+    /// Хост: мир сменился (загрузил сейв, начал сначала после гибели) — на такой карте; гости берут снимок заново.
+    /// Номер сброса отсекает повторы (хост шлёт трижды).
+    WorldReset { epoch: u32, map: String },
 }
 
 const T_HELLO: u8 = 1;
@@ -235,6 +238,7 @@ const T_SNAP_REQ: u8 = 12;
 const T_SNAP_INFO: u8 = 13;
 const T_SNAP_GET: u8 = 14;
 const T_SNAP_CHUNK: u8 = 15;
+const T_WORLD_RESET: u8 = 16;
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -471,6 +475,12 @@ impl Message {
                 o.u32(*size);
                 o.0
             }
+            Message::WorldReset { epoch, map } => {
+                let mut o = Out::new(T_WORLD_RESET);
+                o.u32(*epoch);
+                o.str(map);
+                o.0
+            }
             Message::SnapGet { index } => {
                 let mut o = Out::new(T_SNAP_GET);
                 o.u32(*index);
@@ -580,6 +590,10 @@ impl Message {
             T_SNAP_REQ => Message::SnapReq { nonce: i.u32()? },
             T_SNAP_INFO => Message::SnapInfo { size: i.u32()? },
             T_SNAP_GET => Message::SnapGet { index: i.u32()? },
+            T_WORLD_RESET => {
+                let epoch = i.u32()?;
+                Message::WorldReset { epoch, map: i.str()? }
+            }
             T_SNAP_CHUNK => {
                 let index = i.u32()?;
                 let n = i.u16()? as usize;
@@ -619,6 +633,8 @@ pub enum Event {
     SnapshotWanted(NetId),
     /// Клиент: снимок мира принят целиком.
     Snapshot(Vec<u8>),
+    /// Клиент: хост сменил мир (на этой карте) — взять снимок заново.
+    WorldReset(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -689,6 +705,8 @@ pub struct Session {
     snap_req: Option<Instant>,
     snap_in: Option<SnapIn>,
     snap_nonce: u32,
+    /// Номер сброса мира: у хоста — последний посланный, у гостя — последний принятый.
+    epoch: u32,
     /// Проверки: хост «теряет» первую отдачу этих кусков.
     #[cfg(test)]
     snap_lose: std::collections::HashSet<u32>,
@@ -725,6 +743,7 @@ impl Session {
             snap_req: None,
             snap_in: None,
             snap_nonce: 0,
+            epoch: 0,
             #[cfg(test)]
             snap_lose: Default::default(),
         })
@@ -914,6 +933,22 @@ impl Session {
         let Some(to) = self.peers.iter().find(|p| p.info.id == id).and_then(|p| p.addr) else { return };
         self.send(to, &Message::SnapInfo { size: data.len() as u32 });
         self.offers.insert(id, (nonce, data));
+    }
+
+    /// Хост: мир сменился (загрузка, начало сначала) — всем с повторами; прежние снимки больше не годятся.
+    pub fn world_reset(&mut self) {
+        if !self.host {
+            return;
+        }
+        self.offers.clear();
+        self.wanted.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        let msg = Message::WorldReset { epoch: self.epoch, map: self.map.clone() };
+        let now = Instant::now();
+        let to: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
+        for a in to {
+            self.send_repeated(a, &msg, now);
+        }
     }
 
     /// Хост — всем клиентам, клиент — хосту.
@@ -1137,7 +1172,7 @@ impl Session {
                 }
             }
             // Ответы хоста хосту не нужны, катсцену шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } => {}
         }
     }
 
@@ -1264,6 +1299,13 @@ impl Session {
                     self.snap_timers(now);
                 }
             }
+            Message::WorldReset { epoch, map } => {
+                if self.state == State::Connected && epoch != self.epoch {
+                    self.epoch = epoch;
+                    self.map = map.clone();
+                    events.push(Event::WorldReset(map));
+                }
+            }
             Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } => {}
         }
     }
@@ -1386,6 +1428,7 @@ mod tests {
             Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into() }),
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
+            Message::WorldReset { epoch: 7, map: "r1m2".into() },
             Message::SnapInfo { size: 1_234_567 },
             Message::SnapGet { index: 99 },
             Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },

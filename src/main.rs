@@ -908,6 +908,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         menu.set_net_players(game, n.roster());
                     }
                     menu.net_guest = net.as_ref().is_some_and(|n| !n.session.is_host());
+                    menu.net_host = net.as_ref().is_some_and(|n| n.session.is_host());
+                    if net.as_mut().is_some_and(|n| n.take_reset()) {
+                        if let Some(n) = net.as_ref() {
+                            if let Err(e) = net_save(game, &drive, &mut renderer, &camera, n) {
+                                eprintln!("сеть: не сохранено: {e:#}");
+                            }
+                        }
+                        join = net.take().map(sim::Join::reload);
+                    }
                     // Просьбы меню: новая игра, выход, настройки.
                     menu.frame(game, physics::STEP);
                     for act in menu.take_acts() {
@@ -957,6 +966,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                     menu.open_main(game);
                                 } else {
                                     menu.start_game();
+                                    announce_world(&mut net, &level.name);
                                 }
                                 print_difficulty(game);
                             }
@@ -973,6 +983,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 hud = ui::hud::Hud::new(game, &level.name);
                                 death_shown = false;
                                 menu.start_game();
+                                announce_world(&mut net, &level.name);
                             }
                             _ => {}
                         }
@@ -1795,6 +1806,18 @@ impl App {
         let roster = self.net.as_mut().map(|n| n.roster()).unwrap_or_default();
         menu.set_net_players(&self.game, roster);
         menu.net_guest = self.net.as_ref().is_some_and(|n| !n.session.is_host());
+        menu.net_host = self.net.as_ref().is_some_and(|n| n.session.is_host());
+        // Гость: хост сменил мир — своё в сетевое сохранение, мир хоста — заново (`Join::reload`).
+        if self.net.as_mut().is_some_and(|n| n.take_reset()) {
+            if let (Some(n), Some(st)) = (self.net.as_ref(), self.state.as_mut()) {
+                if let Some(d) = st.drive.as_ref() {
+                    if let Err(e) = net_save(&self.game, d, &mut st.renderer, &st.camera, n) {
+                        eprintln!("сеть: не сохранено: {e:#}");
+                    }
+                }
+            }
+            self.join = self.net.take().map(sim::Join::reload);
+        }
         let acts = menu.take_acts();
         // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
         let profile = menu.profile.clone();
@@ -2296,6 +2319,16 @@ impl App {
     }
 }
 
+/// Хост собрал новый мир (загрузил сейв, начал сначала): гостям — `WorldReset`, они возьмут снимок заново. Своё начало
+/// сетевой игры (гостей ещё нет) — то же, без последствий.
+fn announce_world(net: &mut Option<sim::Net>, map: &str) {
+    if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) {
+        n.session.set_map(map);
+        n.session.world_reset();
+        println!("сеть: мир сменился, карта {map}");
+    }
+}
+
 impl App {
     /// Уйти из сетевой игры: сохраниться (хост — мир, гость — своё) и `Bye`. Выход в главное меню, новая игра, закрытие.
     fn net_leave(&mut self) {
@@ -2663,6 +2696,7 @@ impl App {
                             state.drive = Some(drive);
                             state.free = false;
                             self.death_shown = false;
+                            announce_world(&mut self.net, &self.level.name);
                         }
                         Err(e) => eprintln!("загрузка сейва: {e:#}"),
                     }
@@ -2681,6 +2715,7 @@ impl App {
                             state.drive = Some(drive);
                             state.free = false;
                             self.death_shown = false;
+                            announce_world(&mut self.net, &self.level.name);
                         }
                         Err(e) => eprintln!("загрузка карты: {e:#}"),
                     }

@@ -334,8 +334,10 @@ impl MenuItem {
     }
 }
 
-/// Пункт меню гибели гостя сетевой игры.
+/// Пункт меню гибели гостя сетевой игры и сколько секунд он неактивен с открытия меню гибели (решение пользователя
+/// 26.10.2026: 45 с).
 const RESPAWN: &str = "Возродиться";
+const RESPAWN_WAIT: f32 = 45.0;
 
 /// Дерево меню в игре (`CreateGameMenuWnd`).
 fn game_menu_tree() -> MenuItem {
@@ -533,6 +535,11 @@ pub struct Menu {
     /// Сетевая игра, и мы не хост: сохранять и загружать может только хост (`MULTYPLAYER-TODO.md`, «Сохранения»,
     /// решение пользователя 26.10.2026) — «Сохранить» и «Загрузить» выключены.
     pub net_guest: bool,
+    /// Сетевая игра, мы хост: «Загрузить последнюю» берёт и сетевое сохранение (`exm_net/host`), если оно свежее.
+    pub net_host: bool,
+    /// Гость: когда (время меню) можно возродиться (`RESPAWN_WAIT` с открытия меню гибели) и какой остаток показан.
+    respawn_at: Option<f32>,
+    respawn_shown: i32,
     /// Окна снимка окон сохранения и загрузки.
     shots: [Option<usize>; 2],
     /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
@@ -678,6 +685,9 @@ impl Menu {
             has_screenshot: false,
             save_allowed: true,
             net_guest: false,
+            net_host: false,
+            respawn_at: None,
+            respawn_shown: -1,
             shots: [None; 2],
             profiles_wnd: None,
             new_profile_wnd: None,
@@ -945,7 +955,10 @@ impl Menu {
         }
         // У гибели «Загрузить» видны, только если есть сохранения; «Начать сначала» — всегда.
         if level == "DeathMenu" {
-            let has_saves = self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
+            let net_save = self.net_host && crate::netsave::has_save(&crate::netsave::host_dir(&self.root_dir));
+            let has_saves = net_save || self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
+            self.respawn_at = self.net_guest.then_some(self.clock + RESPAWN_WAIT);
+            self.respawn_shown = -1;
             let death = self.tree.at_mut(&path);
             // Гость сетевой игры: загрузок и «Начать сначала» нет — «Возродиться» и выход (`MULTYPLAYER-TODO.md`, «Респавн»).
             let guest = self.net_guest;
@@ -953,7 +966,10 @@ impl Menu {
                 match c.name {
                     "Load Game" | "Load Last Game" => c.visible = has_saves && !guest,
                     "Start Game From Begin" => c.visible = !guest,
-                    RESPAWN => c.visible = guest,
+                    RESPAWN => {
+                        c.visible = guest;
+                        c.disabled = guest;
+                    }
                     _ => {}
                 }
             }
@@ -1050,7 +1066,10 @@ impl Menu {
             let (mut x0, mut w, mut h) = (base_x, base_w, GAME_MENU_ITEM_H);
             let caption = match item.name {
                 "" => String::new(),
-                RESPAWN => RESPAWN.to_string(),
+                RESPAWN => match self.respawn_at {
+                    Some(t) => format!("{RESPAWN} (через {} с)", (t - self.clock).ceil().max(1.0) as i32),
+                    None => RESPAWN.to_string(),
+                },
                 n => self.ui.string(n),
             };
             match item.ctrl {
@@ -2816,9 +2835,17 @@ impl Menu {
             }
             // «Загрузить последнюю» (`LastLoad`): последний записанный сейв любого вида.
             105 => {
-                if let Some(si) = self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p), "")) {
+                let last = self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p), "")).map(|si| si.dir);
+                // Хост сетевой игры: сетевое сохранение (вход и уход игроков, раз в 5 минут) часто свежее сейвов профиля.
+                let net = Some(crate::netsave::host_dir(&self.root_dir)).filter(|d| self.net_host && crate::netsave::has_save(d));
+                let when = |d: &std::path::PathBuf| std::fs::metadata(d.join("maps").join("currentmap.xml")).and_then(|m| m.modified()).ok();
+                let pick = match (last, net) {
+                    (Some(a), Some(b)) => Some(if when(&b) > when(&a) { b } else { a }),
+                    (a, b) => a.or(b),
+                };
+                if let Some(dir) = pick {
                     self.close_all();
-                    self.acts.push(Act::Load(si.dir));
+                    self.acts.push(Act::Load(dir));
                 }
             }
             106 if !death => {
@@ -3054,6 +3081,29 @@ impl Menu {
             self.credits_frame();
         }
         self.avatar_frame();
+        self.respawn_frame(game);
+    }
+
+    /// Обратный отсчёт «Возродиться (через N с)»: раз в секунду меню гибели раскладывается заново, по истечении пункт
+    /// включается.
+    fn respawn_frame(&mut self, game: &Game) {
+        let Some(t) = self.respawn_at else { return };
+        let left = (t - self.clock).ceil() as i32;
+        if left == self.respawn_shown {
+            return;
+        }
+        self.respawn_shown = left;
+        if left <= 0 {
+            self.respawn_at = None;
+            if let Some(path) = self.tree.path_to("DeathMenu") {
+                if let Some(r) = self.tree.at_mut(&path).children.iter_mut().find(|c| c.name == RESPAWN) {
+                    r.disabled = false;
+                }
+            }
+        }
+        if self.top() == Some(Top::Game) && self.tree.at(&self.cur).name == "DeathMenu" {
+            self.layout_game_menu(game);
+        }
     }
 
     /// `CreditsWnd::OnNewFrame`: кончился перерыв — страница, кончилась страница — перерыв перед
