@@ -508,7 +508,7 @@ impl QuestLogView {
         if let Some(b) = self.filter_btn {
             let tip = if self.complete_filter == FILTER_ACTIVE { "ShowAllQuests" } else { "ShowNoncompletedQuests" };
             let tip = ui.string(tip);
-            ui.wnds[b].attrs.insert("tip".into(), tip);
+            ui.wnds[b].tip = tip;
         }
     }
 

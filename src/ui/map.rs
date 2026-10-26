@@ -1350,7 +1350,9 @@ impl GlobalMapView {
                 let id = ui.clone_under(p, "ImageWnd", self.wnd);
                 ui.detach(p);
                 ui.wnds[id].image = l.image1.clone();
-                ui.wnds[id].attrs.insert("tip".into(), l.full_name.clone());
+                // `SetUpForLevel`: подсказка — полное имя карты (`PROP_WND_TOOLTIP`). Подсказку показывает поле `tip`, а не
+                // атрибут узла: копия образца берёт `tip` образца (пустой), и названия регионов не всплывали (issue #12).
+                ui.wnds[id].tip = l.full_name.clone();
                 self.icons.push(LevelIcon { wnd: id, level: l.name.clone(), state: LevelState::Invisible });
             }
         }
