@@ -257,6 +257,51 @@ impl QuestStates {
     /// по времени взятия, затем выдача от квестов без предшественников.
     pub fn load(&self, env: &dyn Env, doc: Option<&xml::Element>) {
         let n = self.quests.list.len();
+        let states = self.parse(doc);
+        *self.states.borrow_mut() = states;
+        // `PostLoad` по времени взятия (устойчивая сортировка).
+        let mut order: Vec<usize> = (0..n).collect();
+        {
+            let st = self.states.borrow();
+            order.sort_by_key(|&i| st[i].take_time);
+            let mut j = self.journal.borrow_mut();
+            for i in order {
+                if st[i].taken {
+                    j.push((i as i32, true));
+                }
+                if st[i].status != Status::NotComplete {
+                    j.push((i as i32, false));
+                }
+            }
+        }
+        let roots: Vec<i32> = (0..n as i32).filter(|&i| self.quest(i).preceding.is_empty()).collect();
+        self.update_can_be_given(env, roots);
+    }
+
+    /// Сеть, гость (`worldsync`): состояния квестов хоста целиком — без обработчиков и выдачи (их итог уже посчитал
+    /// хост, и награды его). Журналу — события того, что сменилось (взят, решён), по времени взятия, как в
+    /// `PostLoad`. Сколько квестов сменилось.
+    pub fn replace(&self, doc: &xml::Element) -> usize {
+        let new = self.parse(Some(doc));
+        let old = std::mem::replace(&mut *self.states.borrow_mut(), new.clone());
+        let mut order: Vec<usize> = (0..new.len()).filter(|&i| old[i].taken != new[i].taken || old[i].status != new[i].status || old[i].can_be_given != new[i].can_be_given).collect();
+        let changed = order.len();
+        order.sort_by_key(|&i| new[i].take_time);
+        let mut j = self.journal.borrow_mut();
+        for i in order {
+            if new[i].taken && !old[i].taken {
+                j.push((i as i32, true));
+            }
+            if new[i].status != old[i].status && new[i].status != Status::NotComplete {
+                j.push((i as i32, false));
+            }
+        }
+        changed
+    }
+
+    /// Записи `QuestStateManager::LoadFromXml` поверх пустых состояний.
+    fn parse(&self, doc: Option<&xml::Element>) -> Vec<State> {
+        let n = self.quests.list.len();
         let mut states = vec![State::default(); n];
         let mut seen = BTreeSet::new();
         if let Some(root) = doc.and_then(|d| if d.name == "quests" { Some(d) } else { d.child("quests") }) {
@@ -285,24 +330,7 @@ impl QuestStates {
                 };
             }
         }
-        *self.states.borrow_mut() = states;
-        // `PostLoad` по времени взятия (устойчивая сортировка).
-        let mut order: Vec<usize> = (0..n).collect();
-        {
-            let st = self.states.borrow();
-            order.sort_by_key(|&i| st[i].take_time);
-            let mut j = self.journal.borrow_mut();
-            for i in order {
-                if st[i].taken {
-                    j.push((i as i32, true));
-                }
-                if st[i].status != Status::NotComplete {
-                    j.push((i as i32, false));
-                }
-            }
-        }
-        let roots: Vec<i32> = (0..n as i32).filter(|&i| self.quest(i).preceding.is_empty()).collect();
-        self.update_can_be_given(env, roots);
+        states
     }
 
     /// `_UpdateCanBeGiven`: очередь квестов, за каждым — его последователи.

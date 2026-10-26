@@ -13,6 +13,7 @@ mod drive;
 mod sim;
 mod net;
 mod netsave;
+mod worldsync;
 mod formats;
 mod game;
 mod graphics;

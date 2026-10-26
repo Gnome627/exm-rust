@@ -41,11 +41,17 @@ pub struct Net {
     reset: bool,
     /// Все игроки, которых сессия видела (идентификатор, ник, аватар): у хоста, продолжившего игру, — и из `session.xml`.
     pub known: Vec<(String, String, String)>,
+    /// Итог сюжета (`worldsync`): у хоста — когда собирали, свёртка и когда слали последний; у гостя — принятый, ещё
+    /// не наложенный.
+    world_at: f64,
+    world_hash: Option<u64>,
+    world_sent: f64,
+    world: Option<Vec<u8>>,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new() }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None }
     }
 
     /// Часы сессии, секунды.
@@ -61,7 +67,12 @@ impl Net {
             // Снимок мира — дело игры, а не боя.
             match event {
                 net::Event::SnapshotWanted(id) => self.wanted.push(id),
-                net::Event::Snapshot(b) => self.snapshot = Some(b),
+                net::Event::Snapshot(b) => {
+                    // Итог сюжета, принятый до снимка, старше его.
+                    self.world = None;
+                    self.snapshot = Some(b);
+                }
+                net::Event::World(b) => self.world = Some(b),
                 net::Event::WorldReset(_) => self.reset = true,
                 e => {
                     self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
@@ -87,6 +98,39 @@ impl Net {
                 g.nick = p.nick.clone();
             }
         }
+        self.world_frame(drive, now);
+    }
+
+    /// Итог сюжета (`worldsync`): хост раз в `EVERY` собирает его и шлёт, если сменился (или раз в `RESYNC` — поправить
+    /// игровое время); гость накладывает принятый на свой мир.
+    fn world_frame(&mut self, drive: &Drive, now: f64) {
+        let Some(script) = drive.script.as_ref() else { return };
+        if !self.session.is_host() {
+            if let Some(b) = self.world.take() {
+                match crate::worldsync::unpack(&b) {
+                    Some(doc) => println!("сеть {now:.1} с: итог сюжета хоста ({} байт): {}", b.len(), crate::worldsync::apply(script, &doc)),
+                    None => println!("сеть {now:.1} с: итог сюжета хоста не разобран ({} байт)", b.len()),
+                }
+            }
+            return;
+        }
+        if !self.session.connected() || now - self.world_at < crate::worldsync::EVERY {
+            return;
+        }
+        self.world_at = now;
+        let doc = crate::worldsync::collect(script);
+        let h = crate::worldsync::hash(&doc);
+        if self.world_hash == Some(h) && now - self.world_sent < crate::worldsync::RESYNC {
+            return;
+        }
+        let time = { let t = &script.shared.borrow().world.time; (t.ms, t.ms0) };
+        let data = crate::worldsync::pack(&doc, time);
+        if self.world_hash != Some(h) {
+            println!("сеть {now:.1} с: итог сюжета сменился, {} байт", data.len());
+        }
+        self.world_hash = Some(h);
+        self.world_sent = now;
+        self.session.send_world(&data);
     }
 
     /// `--net-wait`: до начала прогона ждать подключения (хост — первого игрока, клиент — `Welcome` или отказа).
@@ -262,6 +306,8 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::WorldReset(m) => println!("сеть {now:.1} с: хост сменил мир, карта {m}"),
         net::Event::Cine(c) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: катсцена хоста {}, камера {}", c.active, c.zoom > 0.0),
         net::Event::Cine(_) => {}
+        net::Event::World(b) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: итог сюжета принят, {} байт", b.len()),
+        net::Event::World(_) => {}
     }
 }
 

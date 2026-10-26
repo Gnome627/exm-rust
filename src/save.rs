@@ -171,6 +171,86 @@ pub fn trigger_state(obj: &Element) -> TriggerState {
     TriggerState { id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()), state: obj.attr("State").unwrap_or("").to_string(), count: obj.attr("Count").and_then(|c| c.trim().parse().ok()).unwrap_or(0), vars, obj_ids }
 }
 
+/// Ход и переменные триггера в его узел (`Trigger::_SaveTriggerRuntimesToXML`) — обратное `trigger_state`.
+pub fn write_trigger(t: &TriggerState, n: &mut Element) {
+    n.set("State", &t.state).set("Count", t.count);
+    if !t.obj_ids.is_empty() {
+        n.set("ObjectIDs", t.obj_ids.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" "));
+    }
+    for (name, v) in &t.vars {
+        let var = n.add(Element::new("Variable"));
+        var.set("name", name);
+        match v {
+            Var::Float(f) => var.set("GAIParam_Type", "AIPARAM_FLOAT").set("GAIParam_Value", format!("{f:.3}")),
+            Var::Str(t) => var.set("GAIParam_Type", "AIPARAM_STRING").set("GAIParam_Value", t),
+            Var::Vector(p) => var.set("GAIParam_Type", "AIPARAM_VECTOR").set("GAIParam_Value", fmt_vec(*p)),
+        };
+    }
+}
+
+/// Состояния квестов (`QuestStateManager::SaveToXml`): узел `QuestManager` с `quest` по порядку `quests.xml`.
+pub fn quests_node(quests: &[(String, crate::quests::State)]) -> Element {
+    let mut qm = Element::new("QuestManager");
+    for (qname, st) in quests {
+        let q = qm.add(Element::new("quest"));
+        q.set("Name", qname).set("CanBeGiven", st.can_be_given as i32).set("IsTaken", st.taken as i32);
+        if st.taken {
+            q.set("TakeTime", st.take_time);
+        }
+        q.set(
+            "CompleteStatus",
+            match st.status {
+                crate::quests::Status::NotComplete => "not_complete",
+                crate::quests::Status::Complete => "complete",
+                crate::quests::Status::Failed => "failed",
+            },
+        );
+    }
+    qm
+}
+
+/// Части журнала в узле `GUI`, которые не зависят от игрока: изменённые цели квестов (`QuestInfoManager`), история
+/// (`History`) и книги (`BooksWnd`) — в порядке `GUI_Save`, между ними у сейва стоит `TownDlg` (его вставляет `gui_node`).
+pub fn journal_nodes(j: &crate::journal::Journal) -> (Element, Element, Element) {
+    let mut qi = Element::new("QuestInfoManager");
+    for info in j.infos.map.values().filter(|i| i.modified) {
+        let q = qi.add(Element::new("QuestInfo"));
+        q.set("questName", &info.name);
+        for lt in &info.levels {
+            let m = q.add(Element::new("Map"));
+            m.set("name", &lt.level);
+            match &lt.target {
+                crate::journal::Target::Point(p) => {
+                    m.set("coordinate", fmt_vec(*p));
+                }
+                crate::journal::Target::Object(o) => {
+                    m.set("targetObjName", o);
+                }
+                crate::journal::Target::None => {}
+            }
+        }
+    }
+    let mut h = Element::new("History");
+    h.set("VScrollPos", "0.000");
+    let rs = h.add(Element::new("Records"));
+    for (text, t) in &j.history {
+        let r = rs.add(Element::new("Record"));
+        r.set("TextId", text);
+        let mut gt = crate::world::GameTime::default();
+        if let [hh, mm, dd, mo, yy] = t.as_slice() {
+            gt.set(*hh, *mm, *dd, *mo, *yy);
+        }
+        r.children.push(time_node("Time", gt.ms, 0));
+    }
+    let mut b = Element::new("BooksWnd");
+    b.set("CurBook", "");
+    let bs = b.add(Element::new("Books"));
+    for (name, text) in &j.books {
+        bs.add(Element::new("Book")).set("NameId", name).set("TextId", text);
+    }
+    (qi, h, b)
+}
+
 /// Машина ИИ в бою: её части (гнездо, прототип), здоровье, остов (с гибели прошло, вид урона, слетело
 /// частей) и исчезла ли она совсем (взрыв разметал её — объекта больше нет).
 pub struct UnitState {
@@ -388,19 +468,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         }
         Kind::Trigger(_) => {
             if let Some(t) = s.triggers.get(&id) {
-                n.set("State", &t.state).set("Count", t.count);
-                if !t.obj_ids.is_empty() {
-                    n.set("ObjectIDs", t.obj_ids.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" "));
-                }
-                for (name, v) in &t.vars {
-                    let var = n.add(Element::new("Variable"));
-                    var.set("name", name);
-                    match v {
-                        Var::Float(f) => var.set("GAIParam_Type", "AIPARAM_FLOAT").set("GAIParam_Value", format!("{f:.3}")),
-                        Var::Str(t) => var.set("GAIParam_Type", "AIPARAM_STRING").set("GAIParam_Value", t),
-                        Var::Vector(p) => var.set("GAIParam_Type", "AIPARAM_VECTOR").set("GAIParam_Value", fmt_vec(*p)),
-                    };
-                }
+                write_trigger(t, &mut n);
             }
         }
         _ => {}
@@ -859,6 +927,15 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
 }
 
 /// Интерфейс (`GUI_Save`): то, что в нём держит движок.
+/// Условные выезды городов (`TownDlg::GameDataSave`): город и карта.
+pub fn town_dlg_node(closing: &[(String, String)]) -> Element {
+    let mut td = Element::new("TownDlg");
+    for (town, level) in closing {
+        td.add(Element::new("ConditionalClosingInfo")).set("TownName", town).set("LevelName", level);
+    }
+    td
+}
+
 fn gui_node(s: &Snapshot) -> Element {
     let mut g = Element::new("GUI");
     g.set("isHidden", 0);
@@ -903,47 +980,12 @@ fn gui_node(s: &Snapshot) -> Element {
     for p in j.points.values() {
         np.add(Element::new("NavPoint")).set("NavPointType", p.kind.name()).set("ObjectType", "OT_POINT").set("ObjectId", p.quest.unwrap_or(-1)).set("LevelName", &p.level).set("Coordinate", fmt_vec(p.point));
     }
-    let qi = g.add(Element::new("QuestInfoManager"));
-    for info in j.infos.map.values().filter(|i| i.modified) {
-        let q = qi.add(Element::new("QuestInfo"));
-        q.set("questName", &info.name);
-        for lt in &info.levels {
-            let m = q.add(Element::new("Map"));
-            m.set("name", &lt.level);
-            match &lt.target {
-                crate::journal::Target::Point(p) => {
-                    m.set("coordinate", fmt_vec(*p));
-                }
-                crate::journal::Target::Object(o) => {
-                    m.set("targetObjName", o);
-                }
-                crate::journal::Target::None => {}
-            }
-        }
-    }
+    let (qi, h, b) = journal_nodes(j);
+    g.children.push(qi);
     // Условные выезды городов (`TownDlg::GameDataSave`): после описаний квестов, как у оригинала.
-    let td = g.add(Element::new("TownDlg"));
-    for (town, level) in s.conditional_closing {
-        td.add(Element::new("ConditionalClosingInfo")).set("TownName", town).set("LevelName", level);
-    }
-    let h = g.add(Element::new("History"));
-    h.set("VScrollPos", "0.000");
-    let rs = h.add(Element::new("Records"));
-    for (text, t) in &j.history {
-        let r = rs.add(Element::new("Record"));
-        r.set("TextId", text);
-        let mut gt = crate::world::GameTime::default();
-        if let [hh, mm, dd, mo, yy] = t.as_slice() {
-            gt.set(*hh, *mm, *dd, *mo, *yy);
-        }
-        r.children.push(time_node("Time", gt.ms, 0));
-    }
-    let b = g.add(Element::new("BooksWnd"));
-    b.set("CurBook", "");
-    let bs = b.add(Element::new("Books"));
-    for (name, text) in &j.books {
-        bs.add(Element::new("Book")).set("NameId", name).set("TextId", text);
-    }
+    g.children.push(town_dlg_node(s.conditional_closing));
+    g.children.push(h);
+    g.children.push(b);
     g.children.push(j.enc.save_xml(&j.clans));
     let (radius, allow) = s.radar;
     g.add(Element::new("Radar"))
@@ -978,22 +1020,7 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
     g.set("MapName", s.map);
     g.children.push(gui_node(s));
     g.children.push(scene_node(s.world, s, last_id));
-    let qm = g.add(Element::new("QuestManager"));
-    for (qname, st) in &s.quests {
-        let q = qm.add(Element::new("quest"));
-        q.set("Name", qname).set("CanBeGiven", st.can_be_given as i32).set("IsTaken", st.taken as i32);
-        if st.taken {
-            q.set("TakeTime", st.take_time);
-        }
-        q.set(
-            "CompleteStatus",
-            match st.status {
-                crate::quests::Status::NotComplete => "not_complete",
-                crate::quests::Status::Complete => "complete",
-                crate::quests::Status::Failed => "failed",
-            },
-        );
-    }
+    g.children.push(quests_node(&s.quests));
     let app = g.add(Element::new("Application"));
     app.set("CurGameMode", 0).set("Paused", 0);
     // Рыск оригинала растёт против часовой (у движка — по часовой, 0 — на север): знак обратный.

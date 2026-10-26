@@ -238,7 +238,7 @@ impl Drive {
             }
             net::Event::Rejected(text) => self.net_message(format!("Хост отказал: {text}")),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
-            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) => {}
+            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) => {}
             net::Event::Outfit(o) => {
                 let i = self.ghost_at(o.id, o.key);
                 self.ghosts[i].outfit = Some(o);
@@ -548,6 +548,19 @@ impl Drive {
         println!("сеть: катсцена хоста — машины игроков {}", if want { "спрятаны" } else { "снова видны" });
     }
 
+    /// Общий туман карты (`MULTYPLAYER-TODO.md`, «Синхронизация мира»): клетка видимости открывается и под машинами
+    /// других игроков — каждый у себя по их позам (`UpdateVisibilityMaps` оригинала знает одного игрока; своя машина —
+    /// в `Script::update`). Что открыто до входа — у гостя из снимка мира хоста, у хоста — его же.
+    fn net_fog(&mut self) {
+        let cars: Vec<Vec3> = self.ghosts.iter().filter(|g| g.key == 0 && g.shown()).filter_map(|g| g.slot).filter(|&s| !self.others[s].dead && !self.others[s].hidden).map(|s| self.physics.car_transform(&self.others[s].car).w_axis.truncate()).collect();
+        let Some(script) = &self.script else { return };
+        let mut sh = script.shared.borrow_mut();
+        let sh = &mut *sh;
+        for p in cars {
+            sh.levels.update_grid(&sh.world.level_name, Some(p));
+        }
+    }
+
     /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, и облёта
     /// своего остова после гибели.
     pub(super) fn net_skip_own_cine(&self) -> bool {
@@ -575,6 +588,7 @@ impl Drive {
         self.join_near_host(level);
         self.cine_hide_cars();
         self.net_cine_voice();
+        self.net_fog();
         // Своя машина прыгнула (телепорт скрипта, `--car`, старт после вступления) — призраки рядом становятся проходимы.
         let own = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
         let role = self.net.as_mut().unwrap();

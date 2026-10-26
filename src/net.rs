@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -42,6 +42,9 @@ pub const SNAP_MAX: usize = 64 << 20;
 const SNAP_WINDOW: usize = 64;
 const SNAP_RETRY: Duration = Duration::from_millis(250);
 const SNAP_REQ_RETRY: Duration = Duration::from_millis(1000);
+/// Итог сюжета хоста (`worldsync`): кусков не больше стольких, повтор неподтверждённого — так часто.
+pub const WORLD_MAX_CHUNKS: usize = 256;
+const WORLD_RETRY: Duration = Duration::from_millis(500);
 
 /// Идентификатор игрока: 4 символа `[A-Z0-9]` (`--net-id XXXX` или случайный).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -232,6 +235,11 @@ pub enum Message {
     /// Хост: мир сменился (загрузил сейв, начал сначала после гибели) — на такой карте; гости берут снимок заново.
     /// Номер сброса отсекает повторы (хост шлёт трижды).
     WorldReset { epoch: u32, map: String },
+    /// Хост: кусок итога сюжета ревизии `rev` (`worldsync`, сжатый XML) — `index` из `total`. Повторяется, пока гость
+    /// не подтвердит ревизию.
+    World { rev: u32, index: u16, total: u16, data: Vec<u8> },
+    /// Гость: ревизия итога принята целиком.
+    WorldAck { rev: u32 },
 }
 
 const T_HELLO: u8 = 1;
@@ -250,6 +258,8 @@ const T_SNAP_INFO: u8 = 13;
 const T_SNAP_GET: u8 = 14;
 const T_SNAP_CHUNK: u8 = 15;
 const T_WORLD_RESET: u8 = 16;
+const T_WORLD: u8 = 17;
+const T_WORLD_ACK: u8 = 18;
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -508,6 +518,21 @@ impl Message {
                 o.0.extend_from_slice(data);
                 o.0
             }
+            Message::World { rev, index, total, data } => {
+                let mut o = Out::new(T_WORLD);
+                o.u32(*rev);
+                o.u16(*index);
+                o.u16(*total);
+                let data = &data[..data.len().min(SNAP_CHUNK)];
+                o.u16(data.len() as u16);
+                o.0.extend_from_slice(data);
+                o.0
+            }
+            Message::WorldAck { rev } => {
+                let mut o = Out::new(T_WORLD_ACK);
+                o.u32(*rev);
+                o.0
+            }
         }
     }
 
@@ -619,6 +644,17 @@ impl Message {
                 }
                 Message::SnapChunk { index, data: i.take(n)?.to_vec() }
             }
+            T_WORLD => {
+                let rev = i.u32()?;
+                let index = i.u16()?;
+                let total = i.u16()?;
+                let n = i.u16()? as usize;
+                if n > SNAP_CHUNK || total == 0 || index >= total || total as usize > WORLD_MAX_CHUNKS {
+                    return None;
+                }
+                Message::World { rev, index, total, data: i.take(n)?.to_vec() }
+            }
+            T_WORLD_ACK => Message::WorldAck { rev: i.u32()? },
             _ => return None,
         };
         (i.p == b.len()).then_some(msg)
@@ -652,6 +688,8 @@ pub enum Event {
     Snapshot(Vec<u8>),
     /// Клиент: хост сменил мир (на этой карте) — взять снимок заново.
     WorldReset(String),
+    /// Клиент: итог сюжета хоста (`worldsync::unpack`) — наложить на свой мир.
+    World(Vec<u8>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -724,9 +762,18 @@ pub struct Session {
     snap_nonce: u32,
     /// Номер сброса мира: у хоста — последний посланный, у гостя — последний принятый.
     epoch: u32,
-    /// Проверки: хост «теряет» первую отдачу этих кусков.
+    /// Хост: итог сюжета — ревизия и куски, подтверждённая каждым ревизия, когда повторяли.
+    world_out: Option<(u32, Vec<Vec<u8>>)>,
+    world_acked: HashMap<NetId, u32>,
+    world_sent: Instant,
+    /// Гость: собираемая ревизия итога (куски) и последняя принятая целиком.
+    world_in: Option<(u32, Vec<Option<Vec<u8>>>)>,
+    world_rev: u32,
+    /// Проверки: хост «теряет» первую отдачу этих кусков (снимка и итога сюжета).
     #[cfg(test)]
     snap_lose: std::collections::HashSet<u32>,
+    #[cfg(test)]
+    world_lose: std::collections::HashSet<u16>,
 }
 
 impl Session {
@@ -761,8 +808,15 @@ impl Session {
             snap_in: None,
             snap_nonce: 0,
             epoch: 0,
+            world_out: None,
+            world_acked: HashMap::new(),
+            world_sent: now,
+            world_in: None,
+            world_rev: 0,
             #[cfg(test)]
             snap_lose: Default::default(),
+            #[cfg(test)]
+            world_lose: Default::default(),
         })
     }
 
@@ -948,8 +1002,65 @@ impl Session {
     pub fn offer_snapshot(&mut self, id: NetId, data: Vec<u8>) {
         let nonce = self.wanted.remove(&id).unwrap_or(0);
         let Some(to) = self.peers.iter().find(|p| p.info.id == id).and_then(|p| p.addr) else { return };
+        // Снимок собран позже последнего итога сюжета и уже несёт его: старый итог гостю не нужен.
+        if let Some((rev, _)) = &self.world_out {
+            self.world_acked.insert(id, *rev);
+        }
         self.send(to, &Message::SnapInfo { size: data.len() as u32 });
         self.offers.insert(id, (nonce, data));
+    }
+
+    /// Хост: итог сюжета (`worldsync::pack`) — новой ревизией всем клиентам; дальше куски повторяются тем, кто её не
+    /// подтвердил (`host_timers`), и сразу — тем, кто вошёл позже. Слишком большой итог не шлётся.
+    pub fn send_world(&mut self, data: &[u8]) {
+        if !self.host || data.is_empty() {
+            return;
+        }
+        let chunks: Vec<Vec<u8>> = data.chunks(SNAP_CHUNK).map(<[u8]>::to_vec).collect();
+        if chunks.len() > WORLD_MAX_CHUNKS {
+            println!("сеть: итог сюжета {} байт — больше предела, не послан", data.len());
+            return;
+        }
+        let rev = self.world_out.as_ref().map_or(1, |w| w.0.wrapping_add(1));
+        self.world_out = Some((rev, chunks));
+        self.world_push(Instant::now());
+    }
+
+    /// Хост: куски итога всем, кто не подтвердил его ревизию.
+    fn world_push(&mut self, now: Instant) {
+        self.world_sent = now;
+        let Some((rev, chunks)) = &self.world_out else { return };
+        let to: Vec<SocketAddr> = self.peers.iter().filter(|p| self.world_acked.get(&p.info.id) != Some(rev)).filter_map(|p| p.addr).collect();
+        for addr in to {
+            for (i, c) in chunks.iter().enumerate() {
+                #[cfg(test)]
+                if self.world_lose.remove(&(i as u16)) {
+                    continue;
+                }
+                self.send(addr, &Message::World { rev: *rev, index: i as u16, total: chunks.len() as u16, data: c.clone() });
+            }
+        }
+    }
+
+    /// Гость: кусок итога; собран целиком — событие и подтверждение. Старая ревизия — только подтверждение (прежнее
+    /// потерялось).
+    fn world_chunk(&mut self, rev: u32, index: u16, total: u16, data: Vec<u8>, from: SocketAddr, events: &mut Vec<Event>) {
+        if rev <= self.world_rev && self.world_rev.wrapping_sub(rev) < u32::MAX / 2 {
+            self.send(from, &Message::WorldAck { rev });
+            return;
+        }
+        if self.world_in.as_ref().is_none_or(|w| w.0 != rev || w.1.len() != total as usize) {
+            self.world_in = Some((rev, vec![None; total as usize]));
+        }
+        let Some((_, parts)) = self.world_in.as_mut() else { return };
+        parts[index as usize] = Some(data);
+        if parts.iter().all(Option::is_some) {
+            let bytes: Vec<u8> = parts.drain(..).flatten().flatten().collect();
+            self.world_in = None;
+            self.world_rev = rev;
+            self.send(from, &Message::WorldAck { rev });
+            events.push(Event::World(bytes));
+        }
     }
 
     /// Хост: мир сменился (загрузка, начало сначала) — всем с повторами; прежние снимки больше не годятся.
@@ -1096,6 +1207,7 @@ impl Session {
                 let info = PlayerInfo { slot, nick: clean_nick(&nick), id, avatar: clip(&avatar, 64).to_string() };
                 self.peers.push(Peer { info: info.clone(), addr: Some(from), heard: now });
                 self.forget_steps(id);
+                self.world_acked.remove(&id);
                 self.send_welcome(from, slot);
                 let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).filter(|&a| a != from).collect();
                 for a in others {
@@ -1188,8 +1300,13 @@ impl Session {
                     self.send(from, &Message::SnapChunk { index, data: chunk });
                 }
             }
-            // Ответы хоста хосту не нужны, катсцену шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } => {}
+            Message::WorldAck { rev } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                self.world_acked.insert(self.peers[i].info.id, rev);
+            }
+            // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } => {}
         }
     }
 
@@ -1204,6 +1321,7 @@ impl Session {
         self.forget_steps(peer.info.id);
         self.offers.remove(&peer.info.id);
         self.wanted.remove(&peer.info.id);
+        self.world_acked.remove(&peer.info.id);
         let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
         for a in others {
             self.send_repeated(a, &Message::Left(peer.info.clone()), now);
@@ -1215,6 +1333,9 @@ impl Session {
         let timeout = self.timeout;
         while let Some(i) = self.peers.iter().position(|p| p.addr.is_some() && now.saturating_duration_since(p.heard) > timeout) {
             self.drop_peer(i, now, events);
+        }
+        if self.world_out.is_some() && now.saturating_duration_since(self.world_sent) >= WORLD_RETRY {
+            self.world_push(now);
         }
         if now.saturating_duration_since(self.last_ping) >= KEEPALIVE {
             self.last_ping = now;
@@ -1323,7 +1444,12 @@ impl Session {
                     events.push(Event::WorldReset(map));
                 }
             }
-            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } => {}
+            Message::World { rev, index, total, data } => {
+                if self.state == State::Connected {
+                    self.world_chunk(rev, index, total, data, from, events);
+                }
+            }
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } => {}
         }
     }
 
@@ -1450,6 +1576,8 @@ mod tests {
             Message::SnapGet { index: 99 },
             Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
             Message::SnapChunk { index: 0, data: vec![] },
+            Message::World { rev: 5, index: 2, total: 3, data: vec![1, 2, 3] },
+            Message::WorldAck { rev: u32::MAX },
         ];
         for m in messages {
             let bytes = m.encode();
@@ -1558,6 +1686,35 @@ mod tests {
         client.request_snapshot();
         let ev = pump(&mut [&mut host, &mut client], 20);
         assert_eq!(ev[0].iter().filter(|e| matches!(e, Event::SnapshotWanted(_))).count(), 1, "{:?}", ev[0]);
+    }
+
+    #[test]
+    fn world_sync_survives_loss_and_skips_old() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 50);
+        let data: Vec<u8> = (0..SNAP_CHUNK * 3 + 10).map(|i| (i * 7 % 253) as u8).collect();
+        host.world_lose = [0, 2].into_iter().collect();
+        host.send_world(&data);
+        let start = Instant::now();
+        let mut got = Vec::new();
+        for k in 1..10u64 {
+            let t = start + Duration::from_millis(k * 300);
+            for _ in 0..20 {
+                host.poll_at(t);
+                got.extend(client.poll_at(t).into_iter().filter_map(|e| if let Event::World(b) = e { Some(b) } else { None }));
+            }
+        }
+        assert_eq!(got, vec![data.clone()], "одна ревизия, целиком, после переспроса потерянного");
+        assert_eq!(host.world_acked.get(&id("GST1")), Some(&1), "гость подтвердил");
+        // Новая ревизия доходит; подтверждённая больше не повторяется.
+        host.send_world(&[9; 5]);
+        let ev = pump(&mut [&mut host, &mut client], 20);
+        assert_eq!(ev[1].iter().filter(|e| matches!(e, Event::World(b) if b == &[9; 5])).count(), 1);
+        // Опоздавший кусок старой ревизии — не событие.
+        let mut events = Vec::new();
+        let from = client.host_addr.unwrap();
+        client.world_chunk(1, 0, 1, vec![1], from, &mut events);
+        assert!(events.is_empty());
     }
 
     #[test]
