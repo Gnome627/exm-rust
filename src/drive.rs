@@ -9613,8 +9613,10 @@ fn store_parts(unit: &Unit, w: &mut world::World, vehicle: i32) {
         let Some(&obj) = parts.get(&g.spec.slot) else { continue };
         let full = g.shells == g.spec.charge_size && g.pool == g.spec.pool;
         let shells = (!full).then(|| (g.pool.unwrap_or(0), g.shells));
-        if shells.is_some() || w.props.contains_key(&obj) {
-            w.props.entry(obj).or_default().shells = shells;
+        if shells.is_some() || g.charging.is_some() || w.props.contains_key(&obj) {
+            let p = w.props.entry(obj).or_default();
+            p.shells = shells;
+            p.charging = g.charging;
         }
     }
 }
@@ -9701,12 +9703,16 @@ impl Drive {
             }
         }
         for g in &mut unit.guns {
-            if let Some((pool, shells)) = parts.get(&g.spec.slot).and_then(|o| w.props.get(o)).and_then(|p| p.shells) {
+            let props = parts.get(&g.spec.slot).and_then(|o| w.props.get(o));
+            if let Some((pool, shells)) = props.and_then(|p| p.shells) {
                 g.shells = shells.min(g.spec.charge_size);
                 if g.pool.is_some() {
                     g.pool = Some(pool);
                 }
             }
+            // Перезарядка, застигнутая сейвом или пересборкой, идёт дальше (`Gun::LoadRuntimeValues`: `ChargeState`,
+            // `CurrentReChargingTime`); без неё пустая обойма не стреляла до ручной перезарядки (issue #19).
+            g.charging = props.and_then(|p| p.charging).filter(|_| g.spec.with_charging);
         }
         // Повреждения мешей — с той же части в том же гнезде; выросшая прочность (ремонт) лечит каждую группу на
         // прирост (`_OnDurabilityValueAfterChange`).

@@ -666,6 +666,8 @@ pub fn repair(world: &mut World, obj: i32) {
     }
     if let Some(p) = world.props.get_mut(&obj) {
         p.shells = None;
+        // `SetChargeState(csReady)`.
+        p.charging = None;
     }
 }
 

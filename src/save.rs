@@ -767,6 +767,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             if let Some((pool, charge)) = w.props.get(&p).and_then(|pr| pr.shells) {
                 rt.set("ShellsInCurrentCharge", charge).set("ShellsInPool", pool);
             }
+            // `Gun::SaveRuntimeValues`: `ChargeState` (1 — `csInCharging`) и `CurrentReChargingTime`.
+            if let Some(t) = w.props.get(&p).and_then(|pr| pr.charging) {
+                rt.set("ChargeState", 1).set("CurrentReChargingTime", format!("{t:.3}"));
+            }
             ps.children.push(pn);
         }
     }

@@ -120,6 +120,8 @@ pub struct Props {
     pub applied: bool,
     /// Патроны орудия: запас и обойма (`m_ShellsInPool`, `m_ShellsInCharge`).
     pub shells: Option<(u32, u32)>,
+    /// Идёт перезарядка и сколько уже (`m_ChargeState == csInCharging`, `m_CurrentReChargingTime`).
+    pub charging: Option<f32>,
 }
 
 /// Значение свойства по прототипу (посчитанное при загрузке).

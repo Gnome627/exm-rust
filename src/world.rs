@@ -918,6 +918,9 @@ impl World {
                 if let (Some(charge), Some(pool)) = (num("ShellsInCurrentCharge"), num("ShellsInPool")) {
                     self.props.entry(part).or_default().shells = Some((pool as u32, charge as u32));
                 }
+                if num("ChargeState") == Some(1.0) {
+                    self.props.entry(part).or_default().charging = Some(num("CurrentReChargingTime").unwrap_or(0.0));
+                }
             }
             // Гнездо, которого в `Parts` нет вовсе, — часть прототипа (`ComplexPhysicObj::LoadFromXML`); с
             // `present="0"` — пусто. Полный сейв пишет все гнёзда, по нему недостающее не заводится.
