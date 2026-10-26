@@ -27,6 +27,7 @@ use std::f32::consts::{PI, TAU};
 
 mod ghosts;
 mod netpass;
+mod netplace;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).

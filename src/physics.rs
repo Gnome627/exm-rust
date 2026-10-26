@@ -1383,6 +1383,25 @@ impl Physics {
         hits
     }
 
+    /// Занято ли место под машину (сеть, безопасная расстановка — `drive/netplace.rs`): коробка `half` с поворотом `rot`
+    /// задевает постройки, обстановку, ломаемые объекты, невидимые стены или другие машины. Рельеф и дороги не в счёт
+    /// (на них машина и стоит), как и тела машин `except` с их колёсами и прицепами.
+    pub fn car_box_blocked(&self, center: Vec3, half: Vec3, rot: Quat, except: &[RigidBodyHandle]) -> bool {
+        let at = iso(center, rot);
+        let shape = Cuboid::new(Vector3::new(half.x, half.y, half.z));
+        let skip = |h: ColliderHandle, c: &Collider| {
+            self.terrain == Some(h) || self.roads.contains(&h) || c.parent().is_some_and(|b| except.contains(&self.spaces.get(&b).copied().unwrap_or(b)) || except.contains(&b))
+        };
+        let wanted = |h: ColliderHandle, c: &Collider| !skip(h, c);
+        let mut blocked = false;
+        self.q_intersections_with_shape(&at, &shape, QueryFilter::default().predicate(&wanted), |collider| {
+            // Убранный ломаемый объект (сбит и исчез) места не занимает.
+            blocked = self.breakable_colliders.get(&collider).is_none_or(|&i| !self.breakables[i].removed);
+            !blocked
+        });
+        blocked
+    }
+
     /// Порог ломаемого объекта (`CriticalHitEnergy`), если он ещё стоит в мире.
     pub fn breakable_threshold(&self, placement: usize) -> Option<f32> {
         self.breakables.iter().find(|b| b.placement == placement && !b.removed).map(|b| b.critical_energy)

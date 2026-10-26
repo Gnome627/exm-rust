@@ -91,11 +91,18 @@ pub struct NetRole {
     pub pass_pinned: bool,
     pub pass_fade: f32,
     pub pass_hint: f64,
+    /// Безопасная расстановка (`netplace.rs`): свой слот в сессии (ставит `sim::Net::frame`); у хоста — пора
+    /// расставить гостей (`Some(true)` — и далёких, `Some(false)` — только вплотную) и места к отправке; у гостя —
+    /// присланное место, курс и когда пришло.
+    pub slot: u8,
+    pub place_due: Option<bool>,
+    pub place_out: Vec<(net::NetId, [f32; 3], f32)>,
+    pub place_in: Option<(Vec3, f32, f64)>,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None }
     }
 }
 
@@ -106,6 +113,8 @@ pub struct NetOut {
     pub outfits: Vec<net::Outfit>,
     pub cine: Option<net::Cine>,
     pub damages: Vec<net::Damage>,
+    /// Хост: безопасная расстановка гостей.
+    pub place: Vec<(net::NetId, [f32; 3], f32)>,
 }
 
 pub struct Ghost {
@@ -150,6 +159,11 @@ impl Ghost {
 
     pub fn shown(&self) -> bool {
         self.slot.is_some() && !self.gone
+    }
+
+    /// Место в `Drive::others`, если юнит собран.
+    pub(super) fn slot(&self) -> Option<usize> {
+        self.slot
     }
 }
 
@@ -245,6 +259,7 @@ impl Drive {
             }
             net::Event::Rejected(text) => self.net_message(format!("Хост отказал: {text}")),
             net::Event::PassWait(p) => self.net_pass_event(p),
+            net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
             net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
             net::Event::Outfit(o) => {
@@ -395,6 +410,7 @@ impl Drive {
             }
         }
         out.damages = std::mem::take(&mut self.net.as_mut().unwrap().outbox);
+        out.place = std::mem::take(&mut self.net.as_mut().unwrap().place_out);
         out
     }
 
@@ -594,10 +610,21 @@ impl Drive {
             self.net.as_mut().unwrap().applying = false;
         }
         self.join_near_host(level);
+        let cine_was = self.net.as_ref().unwrap().cine_hide;
         self.cine_hide_cars();
         self.net_cine_voice();
         self.net_fog();
         // Своя машина прыгнула (телепорт скрипта, `--car`, старт после вступления) — призраки рядом становятся проходимы.
+        let own = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        // Безопасная расстановка (`netplace.rs`): у хоста — после скачка своей машины и конца сюжетной катсцены, у
+        // гостя — присланное место.
+        let cine_end = cine_was && !self.net.as_ref().unwrap().cine_hide;
+        let jump = match (own, self.net.as_ref().unwrap().own) {
+            (Some(p), Some(q)) => p.distance(q),
+            _ => 0.0,
+        };
+        self.net_place_host(level, jump, cine_end);
+        self.net_place_guest(level);
         let own = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
         let role = self.net.as_mut().unwrap();
         let own_jump = own.is_some_and(|p| role.own.is_none_or(|q| q.distance(p) > JUMP));
@@ -672,9 +699,9 @@ impl Drive {
     /// В `sync`: призракам без юнита и со сменившимся снаряжением — собрать машину, ожившим — пересобрать, замолчавшим
     /// — спрятать, ушедшим — освободить место.
     /// Гость появляется недалеко от хоста (`MULTYPLAYER-TODO.md`, «Появление игроков»): по первой позе машины хоста на
-    /// этой карте своя машина один раз переставляется в 10–15 м от неё — справа, слева, сзади или спереди, где земля не
-    /// дальше 3 м по высоте от хоста (не в обрыв и не на скалу). Скачок своей машины сам делает призрак хоста проходимым,
-    /// пока не разъедутся. В городе, в катсцене и мёртвым — ждёт.
+    /// этой карте своя машина один раз переставляется на свободное место в 10–40 м от неё (`netplace.rs`: земля не
+    /// дальше 3 м по высоте, без воды, крутого склона, построек и чужих машин). Скачок своей машины сам делает призрак
+    /// хоста проходимым, пока не разъедутся. В городе, в катсцене и мёртвым — ждёт.
     fn join_near_host(&mut self, level: &Level) {
         let Some(role) = self.net.as_ref() else { return };
         // Свои стартовые скрипты (конец вступления, `--skip-intro`) в первые секунды карты ставят машину на старт — после
@@ -685,16 +712,12 @@ impl Drive {
         let Some(host) = role.host_id else { return };
         let Some(p) = self.ghosts.iter().find(|g| g.id == host && g.key == 0 && !g.gone).and_then(|g| g.last()).filter(|p| p.alive) else { return };
         let (at, rot) = place_of(p);
-        let (right, fwd) = (rot * Vec3::X, rot * Vec3::Z);
-        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
-        let spot = [flat(right) * 10.0, flat(right) * -10.0, flat(fwd) * -15.0, flat(fwd) * 15.0]
-            .into_iter()
-            .map(|o| at + o)
-            .find(|q| (level.terrain.height(q.x, q.z) - at.y).abs() < 3.0)
-            .unwrap_or(at + flat(right) * 10.0);
-        let yaw = fwd.x.atan2(fwd.z).to_degrees();
+        // Свободное место у хоста (`netplace.rs`): с учётом других машин, построек, воды и склона; со стороны своего слота.
+        let own = [self.player.car.body()];
+        let m = super::netplace::Mover { size: self.player.size, radius: self.player.radius, except: &own };
+        let (spot, yaw) = self.safe_spots(level, at, rot, &[m], self.net_turn())[0];
         println!("сеть: встаю рядом с хостом — ({:.1} {:.1}), хост в ({:.1} {:.1})", spot.x, spot.z, at.x, at.z);
-        self.place_player(level, [spot.x, spot.z, yaw]);
+        self.put_player_at(level, spot, yaw);
         self.net.as_mut().unwrap().near_host = true;
     }
 

@@ -108,6 +108,7 @@ impl Net {
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
         role.now = now;
         role.host_id = self.session.players().find(|p| p.slot == 0).map(|p| p.id);
+        role.slot = self.session.slot();
         for event in std::mem::take(&mut self.queued) {
             drive.net_event(event, now, map);
         }
@@ -442,6 +443,7 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::PassWait(p) if p.map.is_empty() => println!("сеть {now:.1} с: хост отменил переезд"),
         net::Event::PassWait(p) if std::env::var("EXM_DEBUG_NET").is_ok() || p.go => println!("сеть {now:.2} с: хост у выезда на {}, в сборе {}, едем {}", p.map, p.ready.len(), p.go),
         net::Event::PassWait(_) => {}
+        net::Event::Place(p) => println!("сеть {now:.1} с: расстановка хоста №{}, мест {}", p.seq, p.spots.len()),
     }
 }
 
@@ -470,6 +472,9 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
     }
     if let Some(c) = &out.cine {
         net.session.send_cine(c);
+    }
+    if !out.place.is_empty() {
+        net.session.send_place(out.place);
     }
     for d in &out.damages {
         if debug {

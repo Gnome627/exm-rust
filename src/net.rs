@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -220,6 +220,14 @@ pub struct PassWait {
     pub go: bool,
 }
 
+/// Хост: безопасная расстановка (`drive/netplace.rs`) — после сюжетной катсцены или телепорта хоста скриптом кому из
+/// гостей куда встать: место на земле и курс в градусах. Номер отсекает повторы (хост шлёт трижды).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Place {
+    pub seq: u32,
+    pub spots: Vec<(NetId, [f32; 3], f32)>,
+}
+
 impl Default for Cine {
     fn default() -> Cine {
         Cine { active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
@@ -265,6 +273,8 @@ pub enum Message {
     BusyList { locks: Vec<(NetId, crate::netshop::Key)> },
     /// Хост: ожидание у выезда (повторяется, пока идёт).
     PassWait(PassWait),
+    /// Хост: гостям встать на эти места.
+    Place(Place),
 }
 
 const T_HELLO: u8 = 1;
@@ -289,6 +299,7 @@ const T_TRADE: u8 = 19;
 const T_BUSY_REQ: u8 = 20;
 const T_BUSY_LIST: u8 = 21;
 const T_PASS_WAIT: u8 = 22;
+const T_PLACE: u8 = 23;
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -615,6 +626,18 @@ impl Message {
                 o.u8(p.go as u8);
                 o.0
             }
+            Message::Place(p) => {
+                let mut o = Out::new(T_PLACE);
+                o.u32(p.seq);
+                let spots = &p.spots[..p.spots.len().min(MAX_PLAYERS)];
+                o.u8(spots.len() as u8);
+                for (id, pos, yaw) in spots {
+                    o.id(*id);
+                    o.f32s(pos);
+                    o.f32(*yaw);
+                }
+                o.0
+            }
         }
     }
 
@@ -772,6 +795,20 @@ impl Message {
                 }
                 Message::PassWait(PassWait { map, pos, radius, ready, go: i.flag()? })
             }
+            T_PLACE => {
+                let seq = i.u32()?;
+                let n = i.u8()? as usize;
+                if n > MAX_PLAYERS {
+                    return None;
+                }
+                let mut spots = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = i.id()?;
+                    let pos = i.f32s()?;
+                    spots.push((id, pos, i.f32()?));
+                }
+                Message::Place(Place { seq, spots })
+            }
             _ => return None,
         };
         (i.p == b.len()).then_some(msg)
@@ -815,6 +852,8 @@ pub enum Event {
     BusyList(Vec<(NetId, crate::netshop::Key)>),
     /// Клиент: хост ждёт у выезда, отменил ожидание или едет.
     PassWait(PassWait),
+    /// Клиент: безопасная расстановка хоста (повторы уже отсечены).
+    Place(Place),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -899,6 +938,8 @@ pub struct Session {
     /// Гость: номер своей сделки; хост: номера принятых сделок (повторы отсекаются).
     trade_seq: u32,
     seen_trades: std::collections::VecDeque<(NetId, u32)>,
+    /// Номер расстановки: у хоста — последний посланный, у гостя — последний принятый.
+    place_seq: u32,
     /// Проверки: хост «теряет» первую отдачу этих кусков (снимка и итога сюжета).
     #[cfg(test)]
     snap_lose: std::collections::HashSet<u32>,
@@ -946,6 +987,7 @@ impl Session {
             grace: None,
             trade_seq: 0,
             seen_trades: Default::default(),
+            place_seq: 0,
             #[cfg(test)]
             snap_lose: Default::default(),
             #[cfg(test)]
@@ -1251,6 +1293,20 @@ impl Session {
         self.broadcast(&Message::PassWait(p.clone()));
     }
 
+    /// Хост: безопасная расстановка — всем клиентам с повторами (каждый берёт своё место).
+    pub fn send_place(&mut self, spots: Vec<(NetId, [f32; 3], f32)>) {
+        if !self.host || spots.is_empty() {
+            return;
+        }
+        self.place_seq = self.place_seq.wrapping_add(1);
+        let msg = Message::Place(Place { seq: self.place_seq, spots });
+        let now = Instant::now();
+        let to: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
+        for a in to {
+            self.send_repeated(a, &msg, now);
+        }
+    }
+
     /// Сколько тишины собеседника считать разрывом сейчас.
     fn timeout_at(&self, now: Instant) -> Duration {
         match self.grace {
@@ -1504,7 +1560,7 @@ impl Session {
                 events.push(Event::BusyReq(self.peers[i].info.id, key));
             }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) => {}
         }
     }
 
@@ -1659,6 +1715,12 @@ impl Session {
                 }
             }
             Message::BusyList { locks } => events.push(Event::BusyList(locks)),
+            Message::Place(p) => {
+                if self.state == State::Connected && p.seq != self.place_seq {
+                    self.place_seq = p.seq;
+                    events.push(Event::Place(p));
+                }
+            }
             Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } => {}
         }
     }
@@ -1795,6 +1857,7 @@ mod tests {
             Message::BusyList { locks: vec![] },
             Message::PassWait(PassWait { map: "r1m2".into(), pos: [1.0, 2.0, 3.0], radius: 40.0, ready: vec![id("AB12")], go: false }),
             Message::PassWait(PassWait::default()),
+            Message::Place(Place { seq: 7, spots: vec![(id("AB12"), [1.0, 2.0, 3.0], 90.0), (id("CD34"), [4.0, 5.0, 6.0], -45.0)] }),
         ];
         for m in messages {
             let bytes = m.encode();
@@ -2110,6 +2173,26 @@ mod tests {
         assert_eq!(client.state(), State::Connected);
         let gone = Instant::now() + LOAD_GRACE + Duration::from_secs(1);
         assert_eq!((host.timeout_at(gone), client.timeout_at(gone)), (TIMEOUT, TIMEOUT));
+    }
+
+    /// Безопасная расстановка: доходит один раз, хоть хост и повторяет её; следующая — снова доходит.
+    #[test]
+    fn place_arrives_once_despite_repeats() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 100);
+        let me = client.id();
+        host.send_place(vec![(me, [10.0, 50.0, 20.0], 90.0)]);
+        let mut got = pump(&mut [&mut host, &mut client], 20).swap_remove(1);
+        for later in [300, 500] {
+            host.poll_at(Instant::now() + Duration::from_millis(later));
+            got.extend(pump(&mut [&mut host, &mut client], 20).swap_remove(1));
+        }
+        let places: Vec<&Place> = got.iter().filter_map(|e| if let Event::Place(p) = e { Some(p) } else { None }).collect();
+        assert_eq!(places.len(), 1, "{got:?}");
+        assert_eq!(places[0].spots, vec![(me, [10.0, 50.0, 20.0], 90.0)]);
+        host.send_place(vec![(me, [1.0, 2.0, 3.0], 0.0)]);
+        let ev = pump(&mut [&mut host, &mut client], 20);
+        assert!(ev[1].iter().any(|e| matches!(e, Event::Place(p) if p.spots[0].1 == [1.0, 2.0, 3.0])), "{:?}", ev[1]);
     }
 
     #[test]
