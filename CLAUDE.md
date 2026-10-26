@@ -699,3 +699,7 @@ engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --car 3
 - Прототипы читаются только из файлов, до которых доходит `gameobjects.xml` по `<Folder File>` (`PrototypeManager::_LoadFromFolder`), а не из всех xml папки: у Steam-копии пользователя в `gameobjects/` лежат остатки Upgrade 2.0 без моделей, и банды зон выходили без орудий (генератор брал `blume01`). Баг «только у пользователя» — сперва прогнать свой exe из корня его копии (`cd` туда, `--load` его сейва).
 - Колесо — не часть машины для `Car::part_of`: попадание в его коллайдер разбирает `Drive::owner_of` через
   `Physics::wheel_owner` (урон по шасси). Волна бьёт часть один раз, сколько бы коробок части она ни задела.
+- Гаджеты и спецоружие — разные вещи (пользователь 26.10.2026: «не путай гаджеты и special weapon»). Гаджеты —
+  `gadgets.rs` (`ai::Gadget`, слоты гаджетов машины, модификаторы). Спецоружие — орудия ресурса `SPECIAL_WEAPON` в гнезде
+  `BASKET_SPECIAL_WEAPON` (`LocationPusher`, `MinePusher`, `TurboAccelerationPusher`): стреляют через `work_guns` и группы
+  оружия, вид — `GunKind` (`vehicle.rs`). Дымовая завеса — так (`GunKind::Smoke`, `smoke.rs`).

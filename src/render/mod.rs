@@ -473,6 +473,9 @@ pub struct Renderer {
     tracers: Vec<(Vec3, Vec3)>,
     /// Следы колёс кадра (`set_wheel_traces`).
     wheel_traces: crate::particles::Frame,
+    /// Клубы дымовой завесы кадра (`set_smoke`) и система, чьими текстурой и светом они рисуются.
+    smoke: Vec<(Vec3, f32, u32)>,
+    smoke_system: Option<usize>,
     pub stats: Stats,
     /// Интерфейс поверх кадра.
     pub ui: ui::UiPass,
@@ -1479,6 +1482,8 @@ impl Renderer {
             tracer_buffer,
             tracers: Vec::new(),
             wheel_traces: Default::default(),
+            smoke: Vec::new(),
+            smoke_system: None,
             water,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -2556,6 +2561,15 @@ impl Renderer {
     /// Трассеры выстрелов на ближайший кадр: отрезки от дула до точки попадания.
     /// Следы колёс (`WheelTraceMgr::Render`): полосы сечений с текстурой почвы — треугольниками в кадр частиц, со
     /// смешиванием по альфе и альфа-тестом, глубина проверяется, но не пишется.
+    /// Клубы дымовой завесы (`smoke.rs`): середина, половина стороны, цвет D3DCOLOR. Рисуются текстурой, смешиванием и
+    /// светом системы `smoke::PUFF_SYSTEM`.
+    pub fn set_smoke(&mut self, game: &Game, puffs: Vec<(Vec3, f32, u32)>) {
+        if !puffs.is_empty() && self.smoke_system.is_none() {
+            self.smoke_system = self.particles.system_index(game, crate::smoke::PUFF_SYSTEM);
+        }
+        self.smoke = puffs;
+    }
+
     pub fn set_wheel_traces<'a>(&mut self, strips: impl Iterator<Item = (Option<PathBuf>, &'a [crate::traces::Section])>) {
         let f = &mut self.wheel_traces;
         f.vertices.clear();
@@ -2881,6 +2895,23 @@ impl Renderer {
             let mut vertices = self.wheel_traces.vertices.clone();
             vertices.append(&mut pframe.vertices);
             pframe.vertices = vertices;
+        }
+        // Клубы завесы — после частиц, от дальних к ближним (смешивание по альфе). Клуб у самой камеры — ровный слой на
+        // весь экран, пелену и так дают дальние: он гаснет к расстоянию в половину своего размера и не рисуется.
+        if let (Some(sys), false) = (self.smoke_system, self.smoke.is_empty()) {
+            let mut puffs: Vec<(Vec3, f32, u32, f32)> = self
+                .smoke
+                .iter()
+                .filter_map(|&(p, size, clr)| {
+                    let d = p.distance(camera.pos);
+                    let near = ((d - size * 0.5) / (size * 0.5)).clamp(0.0, 1.0);
+                    let a = ((clr >> 24) as f32 * near) as u32;
+                    (a > 2).then_some((p, size, (clr & 0x00ff_ffff) | a << 24, d))
+                })
+                .collect();
+            puffs.sort_by(|a, b| b.3.total_cmp(&a.3));
+            let items: Vec<(Vec3, f32, u32)> = puffs.into_iter().map(|(p, s, c, _)| (p, s, c)).collect();
+            self.particles.billboards(sys, &items, right, fwd.cross(right).normalize_or(Vec3::Y), &mut pframe);
         }
         self.particle_pass.prepare(&self.device, &self.queue, &pframe);
         // Полоса трассера шириной в несколько сантиметров, развёрнутая к камере.
