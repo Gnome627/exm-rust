@@ -1,0 +1,1723 @@
+//! Сеть: транспорт и сессия мультиплеера (этап N1). Хост — играющий игрок (listen-server), без выделенного сервера:
+//! `Session::host` принимает рукопожатия, ведёт список игроков и пересылает позы каждого игрока остальным;
+//! `Session::join` стучится к хосту и шлёт свои позы. Сокет — `std::net::UdpSocket` без блокировки, опрос — `Session::poll`
+//! в главном потоке на каждом шаге (потоки не нужны: `Rc`/`RefCell` и `mlua` не `Send`). Формат — свой, бинарный,
+//! little-endian: `"EX"`, тип сообщения, тело. UDP ненадёжен: позы идут потоком (потерянная заменяется следующей),
+//! `Joined`/`Left` хост повторяет три раза (клиент отсекает повторы), `Hello` клиент повторяет, пока нет `Welcome`.
+//! К самой игре модуль пока не подключён — `main.rs` только заводит сессию по аргументам и печатает события (этап N2
+//! повесит на них призраков), поэтому часть API до тех пор не читается (`allow(dead_code)`).
+#![allow(dead_code)]
+
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant};
+
+/// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
+pub const VERSION: u16 = 6;
+/// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
+pub const MAX_PLAYERS: usize = 8;
+/// Сколько молчания считать разрывом.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// Как часто клиент повторяет `Hello`, пока нет `Welcome`.
+const HELLO_RETRY: Duration = Duration::from_millis(500);
+/// Как часто шлётся `Ping`, если собеседник живёт без поз.
+const KEEPALIVE: Duration = Duration::from_millis(1000);
+/// Повторы `Joined`/`Left` после первой отправки.
+const RESENDS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(400)];
+/// Длина ника в символах.
+pub const NICK_CHARS: usize = 24;
+const MAGIC: [u8; 2] = *b"EX";
+/// Больше стольких пакетов за один опрос не читать (чтобы шквал не съел шаг).
+const MAX_READ: usize = 4096;
+/// Сколько номеров чужого урона помнить (повторы `Damage` отсекаются по ним).
+const SEEN_DAMAGE: usize = 512;
+/// Частей в `Outfit` не больше стольких (пакет не должен расти без края).
+pub const MAX_PARTS: usize = 32;
+/// Снимок мира для подключения (сжатый сейв хоста) идёт кусками такого размера.
+pub const SNAP_CHUNK: usize = 1024;
+/// Снимок больше этого не принимается (чужой пакет не должен занять всю память).
+pub const SNAP_MAX: usize = 64 << 20;
+/// Сколько кусков гость просит, не дождавшись их, когда переспрашивает пропавший и как часто повторяет `SnapReq`.
+const SNAP_WINDOW: usize = 64;
+const SNAP_RETRY: Duration = Duration::from_millis(250);
+const SNAP_REQ_RETRY: Duration = Duration::from_millis(1000);
+
+/// Идентификатор игрока: 4 символа `[A-Z0-9]` (`--net-id XXXX` или случайный).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct NetId([u8; 4]);
+
+impl NetId {
+    /// Разбор `--net-id`: ровно 4 символа `A-Z`/`0-9` (строчные поднимаются).
+    pub fn parse(s: &str) -> Option<NetId> {
+        let up = s.to_ascii_uppercase();
+        let b = up.as_bytes();
+        (b.len() == 4 && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then(|| NetId([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Случайный идентификатор без крейтов: время, номер процесса и счётчик вызовов через splitmix64.
+    pub fn random() -> NetId {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let mut z = nanos ^ ((std::process::id() as u64) << 32) ^ CALLS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        const ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut id = [0u8; 4];
+        for c in &mut id {
+            *c = ALPHABET[(z % 36) as usize];
+            z /= 36;
+        }
+        NetId(id)
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("????")
+    }
+}
+
+impl std::fmt::Display for NetId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for NetId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NetId({})", self.as_str())
+    }
+}
+
+/// Игрок сессии: слот (хост — 0), ник, идентификатор.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerInfo {
+    pub slot: u8,
+    pub nick: String,
+    pub id: NetId,
+    /// Аватар (`модель:скин:облик`, `ui::menu::avatar::Avatar`); пусто — не выбран.
+    pub avatar: String,
+}
+
+/// Поза машины: владелец считает её сам и шлёт потоком, у остальных она — удалённая машина. Машина игрока — ключ 0,
+/// машины ИИ хоста — номер в его `Drive::others` + 1.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Pose {
+    pub id: NetId,
+    pub key: u32,
+    /// Номер шага владельца: по нему отбрасываются опоздавшие пакеты.
+    pub step: u32,
+    /// Прототип машины (по нему у приёмника строится модель призрака).
+    pub proto: String,
+    /// Карта владельца: на другой карте призрак не показывается.
+    pub map: String,
+    pub pos: [f32; 3],
+    /// Поворот кватернионом `x y z w`.
+    pub rot: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang: [f32; 3],
+    pub health: f32,
+    pub alive: bool,
+    /// Группировка машины (цвет на радаре, кто кому враг).
+    pub belong: i32,
+    /// Поворот руля, радианы (колёса призрака поворачивают так же).
+    pub steer: f32,
+    /// Вид последнего урона (`Unit::last_damage`): по нему призрак гибнет так же — взрывом, огнём.
+    pub damage: u8,
+    /// Какие орудия жмут спуск: бит по орудию в порядке гнёзд (`Drive::gun_order`).
+    pub fire: u16,
+    /// Свёртка снаряжения (`Outfit::hash`): сменилась — призрак ждёт `Outfit` и пересобирается.
+    pub outfit: u32,
+    /// Куда смотрят орудия.
+    pub aim: Option<[f32; 3]>,
+}
+
+/// Снаряжение машины: прототип и части по гнёздам — у приёмника машина собирается так же (`vehicle::build_with`), с
+/// теми же орудиями в том же порядке.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Outfit {
+    pub id: NetId,
+    pub key: u32,
+    pub proto: String,
+    pub parts: Vec<(String, String)>,
+}
+
+impl Outfit {
+    /// Свёртка FNV-1a прототипа и частей (части — по порядку гнёзд).
+    pub fn hash(proto: &str, parts: &[(String, String)]) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        let mut eat = |s: &str| {
+            for b in s.bytes().chain(std::iter::once(0)) {
+                h ^= b as u32;
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        };
+        eat(proto);
+        for (slot, part) in parts {
+            eat(slot);
+            eat(part);
+        }
+        h
+    }
+}
+
+/// Урон по чужой машине: считает тот, кто стрелял, а применяет владелец машины (`Drive::hurt_unit`). Идёт с повторами,
+/// приёмник отсекает повторы по `(from, seq)`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Damage {
+    /// Кто бил (подставляет хост по адресу).
+    pub from: NetId,
+    /// Чья машина и какая (ключ позы).
+    pub to: NetId,
+    pub key: u32,
+    /// Чья машина била (ключ позы стрелка у `from`).
+    pub by: u32,
+    pub seq: u32,
+    pub part: u16,
+    pub raw: f32,
+    /// Вид урона (`PIERCING`…) и чем (снаряд, волна).
+    pub kind: u8,
+    pub agent: u8,
+}
+
+/// Катсцена хоста: камера и что на панели. Пока она идёт, у гостей та же камера и тот же текст, а машина стоит.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Cine {
+    pub active: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub zoom: f32,
+    pub panel: bool,
+    pub gui_hidden: bool,
+    pub fade: Option<u8>,
+    pub text: String,
+}
+
+/// Сообщение протокола.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Message {
+    Hello { version: u16, password: String, nick: String, id: NetId, avatar: String },
+    Welcome { slot: u8, map: String, players: Vec<PlayerInfo> },
+    Reject { text: String },
+    Pose(Pose),
+    Joined(PlayerInfo),
+    Left(PlayerInfo),
+    Ping,
+    Bye,
+    Outfit(Outfit),
+    Damage(Damage),
+    Cine(Cine),
+    /// Гость: пришлите снимок мира (повторяется, пока нет `SnapInfo`). Номер просьбы: новый — собрать мир заново
+    /// (возрождение), тот же — `SnapInfo` потерялся.
+    SnapReq { nonce: u32 },
+    /// Хост: снимок готов, столько байт.
+    SnapInfo { size: u32 },
+    /// Гость: пришлите кусок номер `index`.
+    SnapGet { index: u32 },
+    /// Хост: кусок снимка.
+    SnapChunk { index: u32, data: Vec<u8> },
+    /// Хост: мир сменился (загрузил сейв, начал сначала после гибели) — на такой карте; гости берут снимок заново.
+    /// Номер сброса отсекает повторы (хост шлёт трижды).
+    WorldReset { epoch: u32, map: String },
+}
+
+const T_HELLO: u8 = 1;
+const T_WELCOME: u8 = 2;
+const T_REJECT: u8 = 3;
+const T_POSE: u8 = 4;
+const T_JOINED: u8 = 5;
+const T_LEFT: u8 = 6;
+const T_PING: u8 = 7;
+const T_BYE: u8 = 8;
+const T_OUTFIT: u8 = 9;
+const T_DAMAGE: u8 = 10;
+const T_CINE: u8 = 11;
+const T_SNAP_REQ: u8 = 12;
+const T_SNAP_INFO: u8 = 13;
+const T_SNAP_GET: u8 = 14;
+const T_SNAP_CHUNK: u8 = 15;
+const T_WORLD_RESET: u8 = 16;
+
+/// Строку — не длиннее `max` байт, по границе символа.
+fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut n = max;
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// Ник для показа: без управляющих символов, не длиннее `NICK_CHARS`, не пустой.
+pub fn clean_nick(s: &str) -> String {
+    let nick: String = s.chars().filter(|c| !c.is_control()).take(NICK_CHARS).collect();
+    let nick = nick.trim().to_string();
+    if nick.is_empty() { "Игрок".to_string() } else { nick }
+}
+
+struct Out(Vec<u8>);
+
+impl Out {
+    fn new(kind: u8) -> Out {
+        Out(vec![MAGIC[0], MAGIC[1], kind])
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32s(&mut self, v: &[f32]) {
+        for &x in v {
+            self.f32(x);
+        }
+    }
+    /// Строка: байт длины (до 255) и UTF-8.
+    fn str(&mut self, s: &str) {
+        let s = clip(s, 255);
+        self.u8(s.len() as u8);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn id(&mut self, id: NetId) {
+        self.0.extend_from_slice(&id.0);
+    }
+    /// Длинная строка: два байта длины (до `max`).
+    fn text(&mut self, s: &str, max: usize) {
+        let s = clip(s, max);
+        self.u16(s.len() as u16);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn player(&mut self, p: &PlayerInfo) {
+        self.u8(p.slot);
+        self.id(p.id);
+        self.str(&p.nick);
+        self.str(&p.avatar);
+    }
+}
+
+struct In<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.p..self.p.checked_add(n)?)?;
+        self.p += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    /// Число с плавающей точкой: `NaN` и бесконечность в физику не пускаем.
+    fn f32(&mut self) -> Option<f32> {
+        let v = f32::from_le_bytes(self.take(4)?.try_into().ok()?);
+        v.is_finite().then_some(v)
+    }
+    fn f32s<const N: usize>(&mut self) -> Option<[f32; N]> {
+        let mut a = [0.0; N];
+        for x in &mut a {
+            *x = self.f32()?;
+        }
+        Some(a)
+    }
+    fn str(&mut self) -> Option<String> {
+        let n = self.u8()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+    fn text(&mut self) -> Option<String> {
+        let n = self.u16()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+    fn flag(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn id(&mut self) -> Option<NetId> {
+        let b = self.take(4)?;
+        b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).then(|| NetId([b[0], b[1], b[2], b[3]]))
+    }
+    fn player(&mut self) -> Option<PlayerInfo> {
+        let slot = self.u8()?;
+        let id = self.id()?;
+        let nick = self.str()?;
+        Some(PlayerInfo { slot, id, nick, avatar: self.str()? })
+    }
+}
+
+impl Message {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Message::Hello { version, password, nick, id, avatar } => {
+                let mut o = Out::new(T_HELLO);
+                o.u16(*version);
+                o.id(*id);
+                o.str(password);
+                o.str(nick);
+                o.str(avatar);
+                o.0
+            }
+            Message::Welcome { slot, map, players } => {
+                let mut o = Out::new(T_WELCOME);
+                o.u8(*slot);
+                o.str(map);
+                o.u8(players.len().min(MAX_PLAYERS) as u8);
+                for p in players.iter().take(MAX_PLAYERS) {
+                    o.player(p);
+                }
+                o.0
+            }
+            Message::Reject { text } => {
+                let mut o = Out::new(T_REJECT);
+                o.str(text);
+                o.0
+            }
+            Message::Pose(p) => {
+                let mut o = Out::new(T_POSE);
+                o.id(p.id);
+                o.u32(p.key);
+                o.u32(p.step);
+                o.str(&p.proto);
+                o.str(&p.map);
+                o.f32s(&p.pos);
+                o.f32s(&p.rot);
+                o.f32s(&p.vel);
+                o.f32s(&p.ang);
+                o.f32(p.health);
+                o.u8(p.alive as u8);
+                o.u32(p.belong as u32);
+                o.f32(p.steer);
+                o.u8(p.damage);
+                o.u16(p.fire);
+                o.u32(p.outfit);
+                o.u8(p.aim.is_some() as u8);
+                if let Some(a) = &p.aim {
+                    o.f32s(a);
+                }
+                o.0
+            }
+            Message::Outfit(f) => {
+                let mut o = Out::new(T_OUTFIT);
+                o.id(f.id);
+                o.u32(f.key);
+                o.str(&f.proto);
+                o.u8(f.parts.len().min(MAX_PARTS) as u8);
+                for (slot, part) in f.parts.iter().take(MAX_PARTS) {
+                    o.str(slot);
+                    o.str(part);
+                }
+                o.0
+            }
+            Message::Damage(d) => {
+                let mut o = Out::new(T_DAMAGE);
+                o.id(d.from);
+                o.id(d.to);
+                o.u32(d.key);
+                o.u32(d.by);
+                o.u32(d.seq);
+                o.u16(d.part);
+                o.f32(d.raw);
+                o.u8(d.kind);
+                o.u8(d.agent);
+                o.0
+            }
+            Message::Cine(c) => {
+                let mut o = Out::new(T_CINE);
+                o.u8(c.active as u8);
+                o.f32s(&c.pos);
+                o.f32s(&c.rot);
+                o.f32(c.zoom);
+                o.u8(c.panel as u8);
+                o.u8(c.gui_hidden as u8);
+                o.u8(c.fade.is_some() as u8);
+                o.u8(c.fade.unwrap_or(0));
+                o.text(&c.text, 1000);
+                o.0
+            }
+            Message::Joined(p) => {
+                let mut o = Out::new(T_JOINED);
+                o.player(p);
+                o.0
+            }
+            Message::Left(p) => {
+                let mut o = Out::new(T_LEFT);
+                o.player(p);
+                o.0
+            }
+            Message::Ping => Out::new(T_PING).0,
+            Message::Bye => Out::new(T_BYE).0,
+            Message::SnapReq { nonce } => {
+                let mut o = Out::new(T_SNAP_REQ);
+                o.u32(*nonce);
+                o.0
+            }
+            Message::SnapInfo { size } => {
+                let mut o = Out::new(T_SNAP_INFO);
+                o.u32(*size);
+                o.0
+            }
+            Message::WorldReset { epoch, map } => {
+                let mut o = Out::new(T_WORLD_RESET);
+                o.u32(*epoch);
+                o.str(map);
+                o.0
+            }
+            Message::SnapGet { index } => {
+                let mut o = Out::new(T_SNAP_GET);
+                o.u32(*index);
+                o.0
+            }
+            Message::SnapChunk { index, data } => {
+                let mut o = Out::new(T_SNAP_CHUNK);
+                o.u32(*index);
+                let data = &data[..data.len().min(SNAP_CHUNK)];
+                o.u16(data.len() as u16);
+                o.0.extend_from_slice(data);
+                o.0
+            }
+        }
+    }
+
+    /// Разбор пакета; чужой, обрезанный или с лишним хвостом — `None`.
+    pub fn decode(b: &[u8]) -> Option<Message> {
+        if b.len() < 3 || b[..2] != MAGIC {
+            return None;
+        }
+        let mut i = In { b, p: 3 };
+        let msg = match b[2] {
+            T_HELLO => {
+                let version = i.u16()?;
+                let id = i.id()?;
+                let password = i.str()?;
+                let nick = i.str()?;
+                Message::Hello { version, password, nick, id, avatar: i.str()? }
+            }
+            T_WELCOME => {
+                let slot = i.u8()?;
+                let map = i.str()?;
+                let n = i.u8()? as usize;
+                if n > MAX_PLAYERS {
+                    return None;
+                }
+                let mut players = Vec::with_capacity(n);
+                for _ in 0..n {
+                    players.push(i.player()?);
+                }
+                Message::Welcome { slot, map, players }
+            }
+            T_REJECT => Message::Reject { text: i.str()? },
+            T_POSE => {
+                let id = i.id()?;
+                let key = i.u32()?;
+                let step = i.u32()?;
+                let proto = i.str()?;
+                let map = i.str()?;
+                let pos = i.f32s()?;
+                let rot = i.f32s()?;
+                let vel = i.f32s()?;
+                let ang = i.f32s()?;
+                let health = i.f32()?;
+                let alive = i.flag()?;
+                let belong = i.u32()? as i32;
+                let steer = i.f32()?;
+                let damage = i.u8()?;
+                let fire = i.u16()?;
+                let outfit = i.u32()?;
+                let aim = if i.flag()? { Some(i.f32s()?) } else { None };
+                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, alive, belong, steer, damage, fire, outfit, aim })
+            }
+            T_OUTFIT => {
+                let id = i.id()?;
+                let key = i.u32()?;
+                let proto = i.str()?;
+                let n = i.u8()? as usize;
+                if n > MAX_PARTS {
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let slot = i.str()?;
+                    parts.push((slot, i.str()?));
+                }
+                Message::Outfit(Outfit { id, key, proto, parts })
+            }
+            T_DAMAGE => {
+                let from = i.id()?;
+                let to = i.id()?;
+                let key = i.u32()?;
+                let by = i.u32()?;
+                let seq = i.u32()?;
+                let part = i.u16()?;
+                let raw = i.f32()?;
+                let kind = i.u8()?;
+                Message::Damage(Damage { from, to, key, by, seq, part, raw, kind, agent: i.u8()? })
+            }
+            T_CINE => {
+                let active = i.flag()?;
+                let pos = i.f32s()?;
+                let rot = i.f32s()?;
+                let zoom = i.f32()?;
+                let panel = i.flag()?;
+                let gui_hidden = i.flag()?;
+                let has_fade = i.flag()?;
+                let fade = i.u8()?;
+                let text = i.text()?;
+                Message::Cine(Cine { active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text })
+            }
+            T_JOINED => Message::Joined(i.player()?),
+            T_LEFT => Message::Left(i.player()?),
+            T_PING => Message::Ping,
+            T_BYE => Message::Bye,
+            T_SNAP_REQ => Message::SnapReq { nonce: i.u32()? },
+            T_SNAP_INFO => Message::SnapInfo { size: i.u32()? },
+            T_SNAP_GET => Message::SnapGet { index: i.u32()? },
+            T_WORLD_RESET => {
+                let epoch = i.u32()?;
+                Message::WorldReset { epoch, map: i.str()? }
+            }
+            T_SNAP_CHUNK => {
+                let index = i.u32()?;
+                let n = i.u16()? as usize;
+                if n > SNAP_CHUNK {
+                    return None;
+                }
+                Message::SnapChunk { index, data: i.take(n)?.to_vec() }
+            }
+            _ => return None,
+        };
+        (i.p == b.len()).then_some(msg)
+    }
+}
+
+/// Что сессия сообщает игре на очередном `poll`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Клиент: хост принял (`Welcome`) — свой слот, карта хоста, все игроки (в том числе мы).
+    Connected { slot: u8, map: String, players: Vec<PlayerInfo> },
+    /// Присоединился игрок (у хоста — клиент, у клиента — другой клиент).
+    Joined(PlayerInfo),
+    /// Игрок ушёл: `Bye` или тайм-аут.
+    Left(PlayerInfo),
+    /// Клиент: хост отказал (текст отказа).
+    Rejected(String),
+    /// Клиент: хоста больше нет (его `Bye` или тайм-аут).
+    Disconnected(String),
+    /// Поза чужого игрока (id — владелец, подставлен хостом, подделать нельзя).
+    Pose(Pose),
+    /// Снаряжение чужой машины.
+    Outfit(Outfit),
+    /// Урон по своей машине (`key`) от чужого выстрела — применить.
+    Damage(Damage),
+    /// Клиент: катсцена хоста.
+    Cine(Cine),
+    /// Хост: игрок просит снимок мира — собрать (`offer_snapshot`).
+    SnapshotWanted(NetId),
+    /// Клиент: снимок мира принят целиком.
+    Snapshot(Vec<u8>),
+    /// Клиент: хост сменил мир (на этой карте) — взять снимок заново.
+    WorldReset(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    /// Клиент шлёт `Hello`, ответа нет.
+    Connecting,
+    /// Рукопожатие прошло (хост — всегда).
+    Connected,
+    /// Хост отказал.
+    Rejected,
+    /// Закрыто: `bye`, `Bye` хоста или тайм-аут.
+    Closed,
+}
+
+/// Участник у хоста (адрес и когда о нём слышали) или игрок в списке клиента (адреса нет).
+struct Peer {
+    info: PlayerInfo,
+    addr: Option<SocketAddr>,
+    heard: Instant,
+}
+
+/// Гость: принимаемый снимок — байты, какие куски есть, когда какой просили.
+struct SnapIn {
+    data: Vec<u8>,
+    have: Vec<bool>,
+    asked: Vec<Option<Instant>>,
+    got: usize,
+}
+
+/// Повтор пакета в `due`.
+struct Resend {
+    due: Instant,
+    to: SocketAddr,
+    data: Vec<u8>,
+}
+
+pub struct Session {
+    socket: UdpSocket,
+    host: bool,
+    password: String,
+    nick: String,
+    id: NetId,
+    /// Свой аватар (идёт в `Hello` и в списке игроков).
+    avatar: String,
+    map: String,
+    slot: u8,
+    state: State,
+    /// Все игроки, включая себя (у хоста — слот 0 без адреса).
+    peers: Vec<Peer>,
+    /// Клиент: куда слать.
+    host_addr: Option<SocketAddr>,
+    /// Клиент: когда в последний раз слышали хост.
+    host_heard: Instant,
+    last_hello: Instant,
+    last_ping: Instant,
+    resend: Vec<Resend>,
+    /// Последний номер шага по машинам (игрок, ключ): опоздавшие позы отбрасываются.
+    steps: HashMap<(NetId, u32), u32>,
+    /// Свой счётчик урона и номера уже принятого чужого (повторы отсекаются).
+    damage_seq: u32,
+    seen_damage: std::collections::VecDeque<(NetId, u32)>,
+    timeout: Duration,
+    buf: Vec<u8>,
+    /// Хост: готовые снимки мира по игроку (номер просьбы и байты) и кто ждёт (с номером просьбы; собирает игра).
+    offers: HashMap<NetId, (u32, Vec<u8>)>,
+    wanted: HashMap<NetId, u32>,
+    /// Гость: когда просили снимок (`None` — не просили или уже принят) и что принято.
+    snap_req: Option<Instant>,
+    snap_in: Option<SnapIn>,
+    snap_nonce: u32,
+    /// Номер сброса мира: у хоста — последний посланный, у гостя — последний принятый.
+    epoch: u32,
+    /// Проверки: хост «теряет» первую отдачу этих кусков.
+    #[cfg(test)]
+    snap_lose: std::collections::HashSet<u32>,
+}
+
+impl Session {
+    fn new(socket: UdpSocket, host: bool, password: &str, nick: &str, id: NetId) -> Result<Session> {
+        socket.set_nonblocking(true).context("сокет без блокировки")?;
+        let now = Instant::now();
+        let nick = clean_nick(nick);
+        Ok(Session {
+            socket,
+            host,
+            password: password.to_string(),
+            nick,
+            id,
+            avatar: String::new(),
+            map: String::new(),
+            slot: 0,
+            state: if host { State::Connected } else { State::Connecting },
+            peers: Vec::new(),
+            host_addr: None,
+            host_heard: now,
+            last_hello: now,
+            last_ping: now,
+            resend: Vec::new(),
+            steps: HashMap::new(),
+            damage_seq: 0,
+            seen_damage: std::collections::VecDeque::new(),
+            timeout: TIMEOUT,
+            buf: vec![0; 8192],
+            offers: HashMap::new(),
+            wanted: Default::default(),
+            snap_req: None,
+            snap_in: None,
+            snap_nonce: 0,
+            epoch: 0,
+            #[cfg(test)]
+            snap_lose: Default::default(),
+        })
+    }
+
+    /// Хост на UDP-порту (0 — любой свободный, см. `local_port`). Пароль обязателен.
+    pub fn host(port: u16, password: &str, nick: &str, id: NetId) -> Result<Session> {
+        if password.is_empty() {
+            bail!("у хоста должен быть пароль");
+        }
+        let socket = UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("порт {port} занят"))?;
+        let mut s = Session::new(socket, true, password, nick, id)?;
+        let me = PlayerInfo { slot: 0, nick: s.nick.clone(), id, avatar: String::new() };
+        s.peers.push(Peer { info: me, addr: None, heard: Instant::now() });
+        Ok(s)
+    }
+
+    /// Клиент хоста `адрес:порт`; первый `Hello` уходит сразу, дальше его повторяет `poll`.
+    pub fn join(addr: &str, password: &str, nick: &str, id: NetId) -> Result<Session> {
+        Session::join_as(addr, password, nick, id, "")
+    }
+
+    /// `join` со своим аватаром в первом же `Hello`.
+    pub fn join_as(addr: &str, password: &str, nick: &str, id: NetId, avatar: &str) -> Result<Session> {
+        let host_addr = addr
+            .to_socket_addrs()
+            .with_context(|| format!("адрес {addr}: ждётся ip:порт"))?
+            .find(SocketAddr::is_ipv4)
+            .with_context(|| format!("адрес {addr} не найден"))?;
+        let socket = UdpSocket::bind(("0.0.0.0", 0)).context("сокет клиента")?;
+        let mut s = Session::new(socket, false, password, nick, id)?;
+        s.avatar = clip(avatar, 64).to_string();
+        s.host_addr = Some(host_addr);
+        s.send_hello();
+        Ok(s)
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.host
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn id(&self) -> NetId {
+        self.id
+    }
+    /// Свой аватар: у хоста — в его строке списка игроков, у клиента — в следующем `Hello` (ставить до подключения:
+    /// `join_as`).
+    pub fn set_avatar(&mut self, avatar: &str) {
+        self.avatar = clip(avatar, 64).to_string();
+        if self.host {
+            if let Some(me) = self.peers.iter_mut().find(|p| p.addr.is_none()) {
+                me.info.avatar = self.avatar.clone();
+            }
+        }
+    }
+
+    /// Пароль сессии (сетевое сохранение хоста хранит его).
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+    pub fn nick(&self) -> &str {
+        &self.nick
+    }
+    pub fn slot(&self) -> u8 {
+        self.slot
+    }
+    /// Карта сессии: у хоста — заданная `set_map`, у клиента — из `Welcome`.
+    pub fn map(&self) -> &str {
+        &self.map
+    }
+    /// Хост называет карту, которую отдаёт в `Welcome`.
+    pub fn set_map(&mut self, map: &str) {
+        self.map = map.to_string();
+    }
+    pub fn local_port(&self) -> u16 {
+        self.socket.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+    /// Игроки сессии, включая себя (у клиента — после `Welcome`).
+    pub fn players(&self) -> impl Iterator<Item = &PlayerInfo> {
+        self.peers.iter().map(|p| &p.info)
+    }
+    /// Есть ли с кем играть: у хоста — хоть один клиент, у клиента — рукопожатие прошло.
+    pub fn connected(&self) -> bool {
+        if self.host { self.peers.len() > 1 } else { self.state == State::Connected }
+    }
+    /// Другая выдержка тайм-аута (для проверок).
+    pub fn set_timeout(&mut self, t: Duration) {
+        self.timeout = t;
+    }
+
+    fn send_raw(&self, to: SocketAddr, data: &[u8]) {
+        // Ошибка отправки (хоста ещё нет, сеть моргнула) — как потеря пакета.
+        let _ = self.socket.send_to(data, to);
+    }
+
+    fn send(&self, to: SocketAddr, msg: &Message) {
+        self.send_raw(to, &msg.encode());
+    }
+
+    /// Отправка с двумя повторами (`Joined`, `Left`).
+    fn send_repeated(&mut self, to: SocketAddr, msg: &Message, now: Instant) {
+        let data = msg.encode();
+        self.send_raw(to, &data);
+        for d in RESENDS {
+            self.resend.push(Resend { due: now + d, to, data: data.clone() });
+        }
+    }
+
+    fn send_hello(&mut self) {
+        if let Some(to) = self.host_addr {
+            self.send(to, &Message::Hello { version: VERSION, password: self.password.clone(), nick: self.nick.clone(), id: self.id, avatar: self.avatar.clone() });
+        }
+        self.last_hello = Instant::now();
+    }
+
+    /// Послать свою позу: хост — всем клиентам, клиент — хосту (после `Welcome`). Идентификатор ставится свой.
+    pub fn send_pose(&mut self, pose: &Pose) {
+        let mut p = pose.clone();
+        p.id = self.id;
+        self.broadcast(&Message::Pose(p));
+    }
+
+    /// Послать снаряжение своей машины (так же, как позу).
+    pub fn send_outfit(&mut self, outfit: &Outfit) {
+        let mut f = outfit.clone();
+        f.id = self.id;
+        self.broadcast(&Message::Outfit(f));
+    }
+
+    /// Катсцена хоста — всем клиентам (клиент не шлёт).
+    pub fn send_cine(&mut self, cine: &Cine) {
+        if self.host {
+            self.broadcast(&Message::Cine(cine.clone()));
+        }
+    }
+
+    /// Урон по машине игрока `d.to`: с повторами, клиент — через хоста. Номер ставится свой.
+    pub fn send_damage(&mut self, d: &Damage) {
+        if self.state != State::Connected || d.to == self.id {
+            return;
+        }
+        self.damage_seq = self.damage_seq.wrapping_add(1);
+        let mut d = d.clone();
+        d.from = self.id;
+        d.seq = self.damage_seq;
+        let to = if self.host { self.peers.iter().find(|p| p.info.id == d.to).and_then(|p| p.addr) } else { self.host_addr };
+        if let Some(to) = to {
+            self.send_repeated(to, &Message::Damage(d), Instant::now());
+        }
+    }
+
+    /// Урон ещё не принимали? (повторы — нет)
+    fn new_damage(&mut self, d: &Damage) -> bool {
+        if self.seen_damage.contains(&(d.from, d.seq)) {
+            return false;
+        }
+        self.seen_damage.push_back((d.from, d.seq));
+        while self.seen_damage.len() > SEEN_DAMAGE {
+            self.seen_damage.pop_front();
+        }
+        true
+    }
+
+    /// Гость: попросить снимок мира хоста (после `Welcome`); придёт `Event::Snapshot`.
+    pub fn request_snapshot(&mut self) {
+        if self.host || self.state != State::Connected {
+            return;
+        }
+        self.snap_in = None;
+        self.snap_req = Some(Instant::now());
+        self.snap_nonce = self.snap_nonce.wrapping_add(1);
+        if let Some(a) = self.host_addr {
+            self.send(a, &Message::SnapReq { nonce: self.snap_nonce });
+        }
+    }
+
+    /// Гость: принято байт снимка из скольких (`None` — снимок не идёт).
+    pub fn snapshot_progress(&self) -> Option<(usize, usize)> {
+        let s = self.snap_in.as_ref()?;
+        Some(((s.got * SNAP_CHUNK).min(s.data.len()), s.data.len()))
+    }
+
+    /// Хост: снимок для игрока `id` собран — гость начнёт тянуть куски.
+    pub fn offer_snapshot(&mut self, id: NetId, data: Vec<u8>) {
+        let nonce = self.wanted.remove(&id).unwrap_or(0);
+        let Some(to) = self.peers.iter().find(|p| p.info.id == id).and_then(|p| p.addr) else { return };
+        self.send(to, &Message::SnapInfo { size: data.len() as u32 });
+        self.offers.insert(id, (nonce, data));
+    }
+
+    /// Хост: мир сменился (загрузка, начало сначала) — всем с повторами; прежние снимки больше не годятся.
+    pub fn world_reset(&mut self) {
+        if !self.host {
+            return;
+        }
+        self.offers.clear();
+        self.wanted.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        let msg = Message::WorldReset { epoch: self.epoch, map: self.map.clone() };
+        let now = Instant::now();
+        let to: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
+        for a in to {
+            self.send_repeated(a, &msg, now);
+        }
+    }
+
+    /// Хост — всем клиентам, клиент — хосту.
+    fn broadcast(&mut self, msg: &Message) {
+        if self.state != State::Connected {
+            return;
+        }
+        let data = msg.encode();
+        if self.host {
+            for peer in &self.peers {
+                if let Some(a) = peer.addr {
+                    self.send_raw(a, &data);
+                }
+            }
+        } else if let Some(a) = self.host_addr {
+            self.send_raw(a, &data);
+        }
+    }
+
+    /// Выйти: `Bye` хоста всем клиентам, клиента — хосту. Повторный вызов ничего не делает; зовётся и из `Drop`.
+    pub fn bye(&mut self) {
+        if self.state == State::Closed {
+            return;
+        }
+        let was = self.state;
+        self.state = State::Closed;
+        if was == State::Rejected {
+            return;
+        }
+        let data = Message::Bye.encode();
+        let targets: Vec<SocketAddr> = if self.host { self.peers.iter().filter_map(|p| p.addr).collect() } else { self.host_addr.into_iter().collect() };
+        for a in targets {
+            // Дважды: ответа нет, а потеря — ожидание тайм-аута.
+            self.send_raw(a, &data);
+            self.send_raw(a, &data);
+        }
+    }
+
+    /// Принять всё, что пришло, и сделать то, что пора по времени (повторы, `Ping`, тайм-ауты). Зовётся каждый шаг.
+    pub fn poll(&mut self) -> Vec<Event> {
+        self.poll_at(Instant::now())
+    }
+
+    /// `poll` с заданным «сейчас» (проверки тайм-аутов без ожидания).
+    pub fn poll_at(&mut self, now: Instant) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self.state == State::Closed {
+            return events;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        for _ in 0..MAX_READ {
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    if let Some(msg) = Message::decode(&buf[..n]) {
+                        if self.host {
+                            self.host_handle(msg, from, now, &mut events);
+                        } else {
+                            self.client_handle(msg, from, now, &mut events);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // Windows сообщает об ICMP «порт закрыт» ошибкой чтения — это не пакет и не повод падать.
+                Err(_) => continue,
+            }
+        }
+        self.buf = buf;
+        if self.host {
+            self.host_timers(now, &mut events);
+        } else {
+            self.client_timers(now, &mut events);
+        }
+        let (due, later): (Vec<Resend>, Vec<Resend>) = std::mem::take(&mut self.resend).into_iter().partition(|r| r.due <= now);
+        self.resend = later;
+        for r in due {
+            self.send_raw(r.to, &r.data);
+        }
+        events
+    }
+
+    fn peer_by_addr(&self, addr: SocketAddr) -> Option<usize> {
+        self.peers.iter().position(|p| p.addr == Some(addr))
+    }
+
+    /// Новая поза свежее прежней? (сравнение с переходом через край `u32`)
+    fn fresh(&mut self, pose: &Pose) -> bool {
+        match self.steps.get(&(pose.id, pose.key)) {
+            Some(&last) if (pose.step.wrapping_sub(last) as i32) <= 0 => false,
+            _ => {
+                self.steps.insert((pose.id, pose.key), pose.step);
+                true
+            }
+        }
+    }
+
+    /// Забыть шаги поз игрока (зашёл заново, ушёл).
+    fn forget_steps(&mut self, id: NetId) {
+        self.steps.retain(|k, _| k.0 != id);
+    }
+
+    fn host_handle(&mut self, msg: Message, from: SocketAddr, now: Instant, events: &mut Vec<Event>) {
+        match msg {
+            Message::Hello { version, password, nick, id, avatar } => {
+                if let Some(i) = self.peer_by_addr(from) {
+                    // Повтор `Hello` (Welcome потерялся): тот же игрок получает его снова.
+                    if self.peers[i].info.id == id {
+                        self.peers[i].heard = now;
+                        self.send_welcome(from, self.peers[i].info.slot);
+                    }
+                    return;
+                }
+                let reject = if version != VERSION {
+                    Some(format!("версия протокола {version} не подходит, нужна {VERSION}"))
+                } else if password != self.password {
+                    Some("неверный пароль".to_string())
+                } else if self.peers.iter().any(|p| p.info.id == id) {
+                    Some(format!("идентификатор {id} уже занят"))
+                } else if self.peers.len() >= MAX_PLAYERS {
+                    Some("сервер полон".to_string())
+                } else {
+                    None
+                };
+                if let Some(text) = reject {
+                    self.send(from, &Message::Reject { text });
+                    return;
+                }
+                let slot = (1..MAX_PLAYERS as u8).find(|s| self.peers.iter().all(|p| p.info.slot != *s)).unwrap_or(1);
+                let info = PlayerInfo { slot, nick: clean_nick(&nick), id, avatar: clip(&avatar, 64).to_string() };
+                self.peers.push(Peer { info: info.clone(), addr: Some(from), heard: now });
+                self.forget_steps(id);
+                self.send_welcome(from, slot);
+                let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).filter(|&a| a != from).collect();
+                for a in others {
+                    self.send_repeated(a, &Message::Joined(info.clone()), now);
+                }
+                events.push(Event::Joined(info));
+            }
+            Message::Pose(mut pose) => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                // Владелец — тот, с чьего адреса пришло, а не то, что написано в пакете; у клиента машина одна — своя.
+                pose.id = self.peers[i].info.id;
+                if pose.key != 0 || !self.fresh(&pose) {
+                    return;
+                }
+                let data = Message::Pose(pose.clone()).encode();
+                for peer in &self.peers {
+                    if let Some(a) = peer.addr.filter(|&a| a != from) {
+                        self.send_raw(a, &data);
+                    }
+                }
+                events.push(Event::Pose(pose));
+            }
+            Message::Outfit(mut f) => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                f.id = self.peers[i].info.id;
+                if f.key != 0 {
+                    return;
+                }
+                let data = Message::Outfit(f.clone()).encode();
+                for peer in &self.peers {
+                    if let Some(a) = peer.addr.filter(|&a| a != from) {
+                        self.send_raw(a, &data);
+                    }
+                }
+                events.push(Event::Outfit(f));
+            }
+            Message::Damage(mut d) => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                d.from = self.peers[i].info.id;
+                if !self.new_damage(&d) {
+                    return;
+                }
+                if d.to == self.id {
+                    events.push(Event::Damage(d));
+                } else if let Some(to) = self.peers.iter().find(|p| p.info.id == d.to).and_then(|p| p.addr) {
+                    // Чужой урон другому клиенту — дальше, с теми же повторами (номер — стрелка).
+                    self.send_repeated(to, &Message::Damage(d), now);
+                }
+            }
+            Message::Ping => {
+                if let Some(i) = self.peer_by_addr(from) {
+                    self.peers[i].heard = now;
+                }
+            }
+            Message::Bye => {
+                if let Some(i) = self.peer_by_addr(from) {
+                    self.drop_peer(i, now, events);
+                }
+            }
+            Message::SnapReq { nonce } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                let id = self.peers[i].info.id;
+                match self.offers.get(&id) {
+                    // `SnapInfo` потерялся.
+                    Some((n, data)) if *n == nonce => self.send(from, &Message::SnapInfo { size: data.len() as u32 }),
+                    // Новая просьба (вход, возрождение) — мир собирается заново.
+                    _ if self.wanted.get(&id) != Some(&nonce) => {
+                        self.offers.remove(&id);
+                        self.wanted.insert(id, nonce);
+                        events.push(Event::SnapshotWanted(id));
+                    }
+                    _ => {}
+                }
+            }
+            Message::SnapGet { index } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                let Some((_, data)) = self.offers.get(&self.peers[i].info.id) else { return };
+                let at = index as usize * SNAP_CHUNK;
+                #[cfg(test)]
+                if self.snap_lose.remove(&index) {
+                    return;
+                }
+                if at < data.len() {
+                    let chunk = data[at..(at + SNAP_CHUNK).min(data.len())].to_vec();
+                    self.send(from, &Message::SnapChunk { index, data: chunk });
+                }
+            }
+            // Ответы хоста хосту не нужны, катсцену шлёт только хост.
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } => {}
+        }
+    }
+
+    fn send_welcome(&self, to: SocketAddr, slot: u8) {
+        let players = self.peers.iter().map(|p| p.info.clone()).collect();
+        self.send(to, &Message::Welcome { slot, map: self.map.clone(), players });
+    }
+
+    /// Убрать игрока у хоста: `Left` остальным (с повторами) и в события.
+    fn drop_peer(&mut self, i: usize, now: Instant, events: &mut Vec<Event>) {
+        let peer = self.peers.remove(i);
+        self.forget_steps(peer.info.id);
+        self.offers.remove(&peer.info.id);
+        self.wanted.remove(&peer.info.id);
+        let others: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
+        for a in others {
+            self.send_repeated(a, &Message::Left(peer.info.clone()), now);
+        }
+        events.push(Event::Left(peer.info));
+    }
+
+    fn host_timers(&mut self, now: Instant, events: &mut Vec<Event>) {
+        let timeout = self.timeout;
+        while let Some(i) = self.peers.iter().position(|p| p.addr.is_some() && now.saturating_duration_since(p.heard) > timeout) {
+            self.drop_peer(i, now, events);
+        }
+        if now.saturating_duration_since(self.last_ping) >= KEEPALIVE {
+            self.last_ping = now;
+            for peer in &self.peers {
+                if let Some(a) = peer.addr {
+                    self.send(a, &Message::Ping);
+                }
+            }
+        }
+    }
+
+    fn client_handle(&mut self, msg: Message, from: SocketAddr, now: Instant, events: &mut Vec<Event>) {
+        if Some(from) != self.host_addr {
+            return;
+        }
+        self.host_heard = now;
+        match msg {
+            Message::Welcome { slot, map, players } => {
+                if self.state != State::Connecting {
+                    return;
+                }
+                self.state = State::Connected;
+                self.slot = slot;
+                self.map = map.clone();
+                self.peers = players.iter().map(|p| Peer { info: p.clone(), addr: None, heard: now }).collect();
+                events.push(Event::Connected { slot, map, players });
+            }
+            Message::Reject { text } => {
+                if self.state == State::Connecting {
+                    self.state = State::Rejected;
+                    events.push(Event::Rejected(text));
+                }
+            }
+            Message::Joined(info) => {
+                if self.state == State::Connected && info.id != self.id && self.peers.iter().all(|p| p.info.id != info.id) {
+                    self.forget_steps(info.id);
+                    self.peers.push(Peer { info: info.clone(), addr: None, heard: now });
+                    events.push(Event::Joined(info));
+                }
+            }
+            Message::Left(info) => {
+                if let Some(i) = self.peers.iter().position(|p| p.info.id == info.id).filter(|_| info.id != self.id) {
+                    let peer = self.peers.remove(i);
+                    self.forget_steps(peer.info.id);
+                    events.push(Event::Left(peer.info));
+                }
+            }
+            Message::Pose(pose) => {
+                if self.state == State::Connected && pose.id != self.id && self.peers.iter().any(|p| p.info.id == pose.id) && self.fresh(&pose) {
+                    events.push(Event::Pose(pose));
+                }
+            }
+            Message::Outfit(f) => {
+                if self.state == State::Connected && f.id != self.id && self.peers.iter().any(|p| p.info.id == f.id) {
+                    events.push(Event::Outfit(f));
+                }
+            }
+            Message::Damage(d) => {
+                if self.state == State::Connected && d.to == self.id && self.new_damage(&d) {
+                    events.push(Event::Damage(d));
+                }
+            }
+            Message::Cine(c) => {
+                if self.state == State::Connected {
+                    events.push(Event::Cine(c));
+                }
+            }
+            Message::Bye => {
+                if self.state == State::Connected || self.state == State::Connecting {
+                    self.state = State::Closed;
+                    events.push(Event::Disconnected("хост закрыл игру".to_string()));
+                }
+            }
+            Message::SnapInfo { size } => {
+                let size = size as usize;
+                if self.snap_req.is_none() || self.snap_in.is_some() || size == 0 || size > SNAP_MAX {
+                    return;
+                }
+                let n = size.div_ceil(SNAP_CHUNK);
+                self.snap_in = Some(SnapIn { data: vec![0; size], have: vec![false; n], asked: vec![None; n], got: 0 });
+                self.snap_timers(now);
+            }
+            Message::SnapChunk { index, data } => {
+                let Some(s) = self.snap_in.as_mut() else { return };
+                let i = index as usize;
+                let at = i * SNAP_CHUNK;
+                let want = s.data.len().saturating_sub(at).min(SNAP_CHUNK);
+                if i >= s.have.len() || s.have[i] || data.len() != want {
+                    return;
+                }
+                s.data[at..at + want].copy_from_slice(&data);
+                s.have[i] = true;
+                s.got += 1;
+                if s.got == s.have.len() {
+                    let s = self.snap_in.take().unwrap();
+                    self.snap_req = None;
+                    events.push(Event::Snapshot(s.data));
+                } else {
+                    self.snap_timers(now);
+                }
+            }
+            Message::WorldReset { epoch, map } => {
+                if self.state == State::Connected && epoch != self.epoch {
+                    self.epoch = epoch;
+                    self.map = map.clone();
+                    events.push(Event::WorldReset(map));
+                }
+            }
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } => {}
+        }
+    }
+
+    /// Гость: просить недостающие куски снимка — не больше `SNAP_WINDOW` без ответа, пропавшие снова через `SNAP_RETRY`;
+    /// пока нет `SnapInfo` — повторять `SnapReq`.
+    fn snap_timers(&mut self, now: Instant) {
+        let Some(to) = self.host_addr else { return };
+        let Some(s) = self.snap_in.as_mut() else {
+            if self.snap_req.is_some_and(|t| now.saturating_duration_since(t) >= SNAP_REQ_RETRY) {
+                self.snap_req = Some(now);
+                self.send(to, &Message::SnapReq { nonce: self.snap_nonce });
+            }
+            return;
+        };
+        let waiting = (0..s.have.len()).filter(|&i| !s.have[i] && s.asked[i].is_some_and(|t| now.saturating_duration_since(t) < SNAP_RETRY)).count();
+        let mut room = SNAP_WINDOW.saturating_sub(waiting);
+        let mut ask = Vec::new();
+        for i in 0..s.have.len() {
+            if room == 0 {
+                break;
+            }
+            if !s.have[i] && s.asked[i].is_none_or(|t| now.saturating_duration_since(t) >= SNAP_RETRY) {
+                s.asked[i] = Some(now);
+                ask.push(i as u32);
+                room -= 1;
+            }
+        }
+        for index in ask {
+            self.send(to, &Message::SnapGet { index });
+        }
+    }
+
+    fn client_timers(&mut self, now: Instant, events: &mut Vec<Event>) {
+        match self.state {
+            State::Connecting => {
+                if now.saturating_duration_since(self.last_hello) >= HELLO_RETRY {
+                    self.send_hello();
+                    self.last_hello = now;
+                }
+            }
+            State::Connected => {
+                if now.saturating_duration_since(self.host_heard) > self.timeout {
+                    self.state = State::Closed;
+                    events.push(Event::Disconnected("хост не отвечает".to_string()));
+                    return;
+                }
+                if now.saturating_duration_since(self.last_ping) >= KEEPALIVE {
+                    self.last_ping = now;
+                    if let Some(a) = self.host_addr {
+                        self.send(a, &Message::Ping);
+                    }
+                }
+                self.snap_timers(now);
+            }
+            State::Rejected | State::Closed => {}
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.bye();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(s: &str) -> NetId {
+        NetId::parse(s).unwrap()
+    }
+
+    fn pose(owner: &str, step: u32) -> Pose {
+        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true, ..Default::default() }
+    }
+
+    fn info(slot: u8, nick: &str, i: &str) -> PlayerInfo {
+        PlayerInfo { slot, nick: nick.into(), id: id(i), avatar: String::new() }
+    }
+
+    /// Гонит опрос всех сессий, пока не пройдёт `rounds` кругов; события — по сессиям.
+    fn pump(sessions: &mut [&mut Session], rounds: usize) -> Vec<Vec<Event>> {
+        let mut all = vec![Vec::new(); sessions.len()];
+        for _ in 0..rounds {
+            for (s, out) in sessions.iter_mut().zip(all.iter_mut()) {
+                out.extend(s.poll());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        all
+    }
+
+    fn pair(password: &str) -> (Session, Session) {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        host.set_map("r1m1");
+        let client = Session::join(&format!("127.0.0.1:{}", host.local_port()), password, "Гость", id("GST1")).unwrap();
+        (host, client)
+    }
+
+    #[test]
+    fn every_message_roundtrips() {
+        let messages = vec![
+            Message::Hello { version: VERSION, password: "пароль".into(), nick: "Ник Нейм".into(), id: id("AB12"), avatar: "r1_man:2:17".into() },
+            Message::Welcome { slot: 2, map: "r1m2".into(), players: vec![info(0, "Хост", "HOST"), info(2, "Гость", "GST1")] },
+            Message::Welcome { slot: 1, map: String::new(), players: vec![] },
+            Message::Reject { text: "неверный пароль".into() },
+            Message::Pose(pose("ZZ99", 123_456)),
+            Message::Pose(Pose { alive: false, proto: String::new(), ..pose("0000", u32::MAX) }),
+            Message::Pose(Pose { key: 17, belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), ..pose("AI01", 9) }),
+            Message::Joined(info(3, "Новый", "NEW3")),
+            Message::Joined(PlayerInfo { avatar: "mask_lisa:0:0".into(), ..info(4, "С аватаром", "AV04") }),
+            Message::Left(info(3, "Новый", "NEW3")),
+            Message::Ping,
+            Message::Bye,
+            Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())] }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![] }),
+            Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0 }),
+            Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into() }),
+            Message::Cine(Cine::default()),
+            Message::SnapReq { nonce: 3 },
+            Message::WorldReset { epoch: 7, map: "r1m2".into() },
+            Message::SnapInfo { size: 1_234_567 },
+            Message::SnapGet { index: 99 },
+            Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
+            Message::SnapChunk { index: 0, data: vec![] },
+        ];
+        for m in messages {
+            let bytes = m.encode();
+            assert_eq!(Message::decode(&bytes), Some(m.clone()), "{m:?}");
+            // Любой обрезанный и любой удлинённый пакет — не сообщение.
+            for n in 0..bytes.len() {
+                assert_eq!(Message::decode(&bytes[..n]), None, "обрезан до {n}: {m:?}");
+            }
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(Message::decode(&longer), None, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn garbage_is_not_a_message() {
+        assert_eq!(Message::decode(b""), None);
+        assert_eq!(Message::decode(b"HTTP/1.1 200"), None);
+        assert_eq!(Message::decode(&[b'E', b'X', 99]), None);
+        // Строчный идентификатор и NaN в позе.
+        let mut hello = Message::Hello { version: 1, password: "p".into(), nick: "n".into(), id: id("AB12"), avatar: String::new() }.encode();
+        hello[5] = b'a';
+        assert_eq!(Message::decode(&hello), None);
+        let mut bad = Message::Pose(pose("AB12", 1)).encode();
+        let health = 87.5f32.to_le_bytes();
+        let at = bad.windows(4).position(|w| w == health).expect("здоровье в позе");
+        bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(Message::decode(&bad), None);
+    }
+
+    #[test]
+    fn long_strings_are_clipped_on_char_boundary() {
+        let nick = "я".repeat(300);
+        let m = Message::Reject { text: nick };
+        let Some(Message::Reject { text }) = Message::decode(&m.encode()) else { panic!("не разобралось") };
+        assert_eq!(text.len(), 254);
+        assert_eq!(clean_nick(&"x".repeat(100)).chars().count(), NICK_CHARS);
+        assert_eq!(clean_nick("  \n "), "Игрок");
+    }
+
+    #[test]
+    fn ids_are_valid() {
+        assert_eq!(NetId::parse("ab12"), Some(id("AB12")));
+        assert_eq!(NetId::parse("ABC"), None);
+        assert_eq!(NetId::parse("ABCDE"), None);
+        assert_eq!(NetId::parse("AB-1"), None);
+        let a = NetId::random();
+        let b = NetId::random();
+        assert_ne!(a, b);
+        assert!(NetId::parse(a.as_str()) == Some(a));
+    }
+
+    #[test]
+    fn host_needs_a_password() {
+        assert!(Session::host(0, "", "Хост", id("HOST")).is_err());
+    }
+
+    #[test]
+    fn handshake() {
+        let (mut host, mut client) = pair("secret");
+        let ev = pump(&mut [&mut host, &mut client], 100);
+        let (h, c) = (&ev[0], &ev[1]);
+        assert!(h.contains(&Event::Joined(info(1, "Гость", "GST1"))), "{h:?}");
+        let want = vec![info(0, "Хост", "HOST"), info(1, "Гость", "GST1")];
+        assert!(c.contains(&Event::Connected { slot: 1, map: "r1m1".into(), players: want.clone() }), "{c:?}");
+        assert_eq!(client.state(), State::Connected);
+        assert_eq!(client.slot(), 1);
+        assert_eq!(client.map(), "r1m1");
+        assert!(host.connected() && client.connected());
+        assert_eq!(client.players().cloned().collect::<Vec<_>>(), want);
+        assert_eq!(host.players().cloned().collect::<Vec<_>>(), want);
+        // Повторные Hello (потерялся Welcome) не заводят второго игрока.
+        client.send_hello();
+        pump(&mut [&mut host, &mut client], 20);
+        assert_eq!(host.players().count(), 2);
+    }
+
+    /// Снимок мира: гость просит, хост собирает (событие) и отдаёт, гость тянет куски окном и переспрашивает пропавшие —
+    /// хост «теряет» каждый пятый кусок при первой отдаче.
+    #[test]
+    fn snapshot_transfer_survives_loss() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 50);
+        client.request_snapshot();
+        let ev = pump(&mut [&mut host, &mut client], 20);
+        let wanted: Vec<_> = ev[0].iter().filter(|e| matches!(e, Event::SnapshotWanted(_))).cloned().collect();
+        assert_eq!(wanted, vec![Event::SnapshotWanted(id("GST1"))]);
+        let data: Vec<u8> = (0..SNAP_CHUNK * 37 + 123).map(|i| (i * 31 % 251) as u8).collect();
+        host.snap_lose = (0..38).step_by(5).collect();
+        host.offer_snapshot(id("GST1"), data.clone());
+        let mut got = None;
+        for _ in 0..400 {
+            for e in pump(&mut [&mut host, &mut client], 1).remove(1) {
+                if let Event::Snapshot(b) = e {
+                    got = Some(b);
+                }
+            }
+            if got.is_some() {
+                break;
+            }
+        }
+        assert_eq!(got.as_deref(), Some(&data[..]));
+        assert!(host.snap_lose.is_empty(), "все потери переспрошены");
+        assert!(client.snapshot_progress().is_none());
+        // Возрождение: новая просьба — хост собирает мир заново, а не отдаёт прежний.
+        client.request_snapshot();
+        let ev = pump(&mut [&mut host, &mut client], 20);
+        assert_eq!(ev[0].iter().filter(|e| matches!(e, Event::SnapshotWanted(_))).count(), 1, "{:?}", ev[0]);
+    }
+
+    #[test]
+    fn wrong_password_is_rejected() {
+        let (mut host, mut client) = pair("не тот");
+        let ev = pump(&mut [&mut host, &mut client], 100);
+        assert_eq!(ev[1], vec![Event::Rejected("неверный пароль".into())]);
+        assert!(ev[0].is_empty());
+        assert_eq!(client.state(), State::Rejected);
+        assert_eq!(host.players().count(), 1);
+        assert!(!host.connected());
+    }
+
+    #[test]
+    fn wrong_version_and_taken_id_are_rejected() {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let to = format!("127.0.0.1:{}", host.local_port());
+        let ask = |m: Message, host: &mut Session| {
+            raw.send_to(&m.encode(), &to).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            host.poll();
+            let mut b = [0u8; 2048];
+            let (n, _) = raw.recv_from(&mut b).unwrap();
+            Message::decode(&b[..n]).unwrap()
+        };
+        let old = ask(Message::Hello { version: 99, password: "secret".into(), nick: "Старый".into(), id: id("OLD1"), avatar: String::new() }, &mut host);
+        assert_eq!(old, Message::Reject { text: format!("версия протокола 99 не подходит, нужна {VERSION}") });
+        let twin = ask(Message::Hello { version: VERSION, password: "secret".into(), nick: "Двойник".into(), id: id("HOST"), avatar: String::new() }, &mut host);
+        assert_eq!(twin, Message::Reject { text: "идентификатор HOST уже занят".into() });
+        assert_eq!(host.players().count(), 1);
+    }
+
+    #[test]
+    fn pose_goes_through_host_to_third_player() {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        host.set_map("r1m1");
+        let addr = format!("127.0.0.1:{}", host.local_port());
+        let mut a = Session::join(&addr, "secret", "Анна", id("ANNA")).unwrap();
+        let mut b = Session::join(&addr, "secret", "Борис", id("BORS")).unwrap();
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 100);
+        // Второй клиент узнаёт о первом из Welcome, первый о втором — из Joined.
+        let joined_b = Event::Joined(info(2, "Борис", "BORS"));
+        let joined_a = Event::Joined(info(1, "Анна", "ANNA"));
+        assert!(ev[1].contains(&joined_b) && ev[2].iter().any(|e| matches!(e, Event::Connected { players, .. } if players.contains(&info(1, "Анна", "ANNA")))), "{ev:?}");
+        assert!(ev[0].contains(&joined_a) && ev[0].contains(&joined_b));
+        assert_eq!(b.players().count(), 3);
+
+        // Анна шлёт позу (с чужим id в пакете — хост поправит), её видят хост и Борис, но не она сама.
+        a.send_pose(&pose("HOST", 7));
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
+        let want = Pose { id: id("ANNA"), ..pose("ANNA", 7) };
+        assert!(ev[0].contains(&Event::Pose(want.clone())), "{:?}", ev[0]);
+        assert!(ev[2].contains(&Event::Pose(want.clone())), "{:?}", ev[2]);
+        assert!(!ev[1].iter().any(|e| matches!(e, Event::Pose(_))));
+
+        // Поза хоста — обоим клиентам; опоздавшая (меньший шаг) и повторная отбрасываются.
+        host.send_pose(&pose("XXXX", 1));
+        a.send_pose(&pose("ANNA", 7));
+        a.send_pose(&pose("ANNA", 6));
+        a.send_pose(&pose("ANNA", 8));
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
+        let from_host = Event::Pose(Pose { id: id("HOST"), ..pose("HOST", 1) });
+        assert!(ev[1].contains(&from_host) && ev[2].contains(&from_host));
+        let steps = |e: &[Event]| e.iter().filter_map(|e| if let Event::Pose(p) = e { Some((p.id, p.step)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(steps(&ev[2]), vec![(id("HOST"), 1), (id("ANNA"), 8)]);
+        assert_eq!(steps(&ev[0]), vec![(id("ANNA"), 8)]);
+    }
+
+    #[test]
+    fn outfit_and_damage_go_through_host() {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        host.set_map("r1m1");
+        let addr = format!("127.0.0.1:{}", host.local_port());
+        let mut a = Session::join(&addr, "secret", "Анна", id("ANNA")).unwrap();
+        let mut b = Session::join(&addr, "secret", "Борис", id("BORS")).unwrap();
+        pump(&mut [&mut host, &mut a, &mut b], 100);
+
+        // Снаряжение Анны видят хост и Борис; машины ИИ (ключ не 0) от клиента хост не пересылает.
+        let f = Outfit { id: id("XXXX"), key: 0, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())] };
+        a.send_outfit(&f);
+        a.send_outfit(&Outfit { key: 5, ..f.clone() });
+        a.send_pose(&Pose { key: 5, ..pose("ANNA", 3) });
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
+        let want = Event::Outfit(Outfit { id: id("ANNA"), ..f.clone() });
+        for e in [&ev[0], &ev[2]] {
+            assert_eq!(e.iter().filter(|e| matches!(e, Event::Outfit(_))).collect::<Vec<_>>(), vec![&want], "{e:?}");
+            assert!(!e.iter().any(|e| matches!(e, Event::Pose(_))));
+        }
+
+        // Урон Анны по Борису — через хоста, один раз, хотя уходит с повторами; от кого — подставлено хостом.
+        a.send_damage(&Damage { from: id("BORS"), to: id("BORS"), key: 0, by: 0, seq: 0, part: 2, raw: 30.0, kind: 1, agent: 0 });
+        a.send_damage(&Damage { from: id("XXXX"), to: id("HOST"), key: 7, by: 0, seq: 0, part: 0, raw: 5.0, kind: 0, agent: 1 });
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 400);
+        let got = |e: &[Event]| e.iter().filter_map(|e| if let Event::Damage(d) = e { Some(d.clone()) } else { None }).collect::<Vec<_>>();
+        let to_b = got(&ev[2]);
+        assert_eq!(to_b.len(), 1, "{to_b:?}");
+        assert_eq!((to_b[0].from, to_b[0].raw, to_b[0].part), (id("ANNA"), 30.0, 2));
+        let to_host = got(&ev[0]);
+        assert_eq!(to_host.len(), 1, "{to_host:?}");
+        assert_eq!((to_host[0].from, to_host[0].key), (id("ANNA"), 7));
+        assert!(got(&ev[1]).is_empty());
+
+        // Катсцену шлёт только хост.
+        a.send_cine(&Cine { active: true, ..Default::default() });
+        host.send_cine(&Cine { active: true, text: "т".into(), ..Default::default() });
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
+        for e in [&ev[1], &ev[2]] {
+            assert_eq!(e.iter().filter(|e| matches!(e, Event::Cine(c) if c.active && c.text == "т")).count(), 1, "{e:?}");
+        }
+        assert!(!ev[0].iter().any(|e| matches!(e, Event::Cine(_))));
+    }
+
+    #[test]
+    fn client_bye_and_drop_tell_everyone() {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        let addr = format!("127.0.0.1:{}", host.local_port());
+        let mut a = Session::join(&addr, "secret", "Анна", id("ANNA")).unwrap();
+        let mut b = Session::join(&addr, "secret", "Борис", id("BORS")).unwrap();
+        pump(&mut [&mut host, &mut a, &mut b], 100);
+        a.bye();
+        let ev = pump(&mut [&mut host, &mut b], 60);
+        let left = Event::Left(info(1, "Анна", "ANNA"));
+        // Left идёт трижды, а событие — одно.
+        assert_eq!(ev[0].iter().filter(|e| **e == left).count(), 1);
+        assert_eq!(ev[1].iter().filter(|e| **e == left).count(), 1);
+        assert_eq!(host.players().count(), 2);
+        assert_eq!(b.players().count(), 2);
+        // Слот освобождается: новый клиент садится на 1.
+        let mut c = Session::join(&addr, "secret", "Вера", id("VERA")).unwrap();
+        let ev = pump(&mut [&mut host, &mut b, &mut c], 100);
+        assert!(ev[0].contains(&Event::Joined(info(1, "Вера", "VERA"))), "{:?}", ev[0]);
+        drop(c);
+        let ev = pump(&mut [&mut host, &mut b], 60);
+        assert!(ev[0].contains(&Event::Left(info(1, "Вера", "VERA"))));
+    }
+
+    #[test]
+    fn host_bye_disconnects_clients() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 100);
+        host.bye();
+        let ev = pump(&mut [&mut client], 30);
+        assert_eq!(ev[0], vec![Event::Disconnected("хост закрыл игру".into())]);
+        assert_eq!(client.state(), State::Closed);
+    }
+
+    #[test]
+    fn silence_times_out() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 100);
+        let later = Instant::now() + TIMEOUT + Duration::from_secs(1);
+        // Хост перестал слышать клиента.
+        let ev = host.poll_at(later);
+        assert_eq!(ev, vec![Event::Left(info(1, "Гость", "GST1"))]);
+        assert_eq!(host.players().count(), 1);
+        // Клиент перестал слышать хост.
+        let ev = client.poll_at(later);
+        assert_eq!(ev, vec![Event::Disconnected("хост не отвечает".into())]);
+        assert_eq!(client.state(), State::Closed);
+        assert!(client.poll_at(later).is_empty());
+    }
+
+    #[test]
+    fn pings_keep_the_link_alive() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 100);
+        // Шесть «секунд» шагами по секунде: Ping ходят, никто не отваливается.
+        let mut t = Instant::now();
+        for _ in 0..6 {
+            t += Duration::from_secs(1);
+            let (h, c) = (host.poll_at(t), client.poll_at(t));
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(h.is_empty() && c.is_empty(), "{h:?} {c:?}");
+        }
+        assert_eq!(host.players().count(), 2);
+        assert_eq!(client.state(), State::Connected);
+    }
+}

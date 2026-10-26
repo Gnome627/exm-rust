@@ -19,6 +19,8 @@ pub struct MsgBox {
     /// Нажатая кнопка (ждёт отпускания над собой).
     pressed: Option<usize>,
     flags: u32,
+    /// Окно текста (`wndMsg`), если текст есть: `set_text` меняет его на месте.
+    msg: Option<usize>,
 }
 
 impl MsgBox {
@@ -188,7 +190,8 @@ impl MsgBox {
             }
         }
         ui.wnds[wnd].bounds = Rect::new(0.0, 0.0, ui.width, ui.height);
-        Some(MsgBox { wnd, buttons, pressed: None, flags })
+        let msg = w_msg.filter(|&m| attached(ui, Some(m)));
+        Some(MsgBox { wnd, buttons, pressed: None, flags, msg })
     }
 
     /// Мышь (координаты интерфейса): нажатие и отпускание над кнопкой — ответ (`CloseModal` с номером
@@ -221,6 +224,13 @@ impl MsgBox {
             1 => 1,
             2 => 2,
             _ => 3,
+        }
+    }
+
+    /// Сменить текст открытого окна (ход подключения к сетевой игре); раскладка остаётся от первого текста.
+    pub fn set_text(&self, ui: &mut Ui, msg: &str) {
+        if let Some(m) = self.msg {
+            ui.wnds[m].caption = msg.to_string();
         }
     }
 

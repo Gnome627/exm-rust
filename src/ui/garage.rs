@@ -650,7 +650,7 @@ impl GarageView {
         use crate::garage as g;
         let service = self.services[i].service;
         let row = &mut self.services[i].rows[k];
-        let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+        let money = world.money_of(world.host()) as i32;
         let units = row.notch;
         let max = g::service_max_units(game, world, service, row.obj);
         let unit_price = g::service_unit_price(game, world, building, vehicle, service, row.obj);
@@ -937,9 +937,9 @@ impl GarageView {
     pub fn update(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, st: Option<&crate::drive::PlayerStatus>, now: u64) {
         use crate::garage as g;
         let services = [
-            (g::units_to_refuel(world, vehicle), g::possible_refuel(world, vehicle)),
-            (g::units_to_repair(world, vehicle), g::possible_repair(game, world, building, vehicle)),
-            (g::units_to_recharge(game, world, vehicle), g::possible_recharge(game, world, vehicle)),
+            (g::units_to_refuel(world, vehicle), g::possible_refuel(world, world.host(), vehicle)),
+            (g::units_to_repair(world, vehicle), g::possible_repair(game, world, world.host(), building, vehicle)),
+            (g::units_to_recharge(game, world, vehicle), g::possible_recharge(game, world, world.host(), vehicle)),
         ];
         for (k, (needed, (possible, price))) in services.iter().enumerate() {
             if let Some(w) = self.prices[k] {

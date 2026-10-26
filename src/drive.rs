@@ -25,6 +25,9 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
+mod ghosts;
+pub use ghosts::{Ghost, NetRole};
+
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
 const FIGHT_CLEAR: u8 = 0;
 const FIGHT_ALARM: u8 = 1;
@@ -530,6 +533,12 @@ pub struct Unit {
     /// Тарелка, её станция или дрон (`Boss04`, `Boss04Station`, `Boss04Drone`); у дрона `boss_aim` — бьёт ли он по
     /// игроку.
     ufo: Option<Box<UfoRole>>,
+    /// Машина другого игрока или ИИ хоста по сети (`ghosts.rs`): её ведут позы владельца, ИИ и урон её не трогают.
+    remote: bool,
+    /// Сеть: спуск орудий по маске владельца (бит на орудие).
+    net_fire: Option<u16>,
+    /// Куда навели орудия на этом шаге (для позы).
+    aimed: Option<Vec3>,
 }
 
 /// Роль в бою с тарелкой пришельцев.
@@ -722,6 +731,9 @@ impl Unit {
             gunner: Gunner::default(),
             boss: None,
             ufo: None,
+            remote: false,
+            net_fire: None,
+            aimed: None,
             boss_anim: None,
             boss_aim: false,
         }
@@ -1769,6 +1781,10 @@ pub struct Drive {
     pub player: Unit,
     /// Чужие машины из сцены: стоят на тормозе, их можно толкать и расстрелять.
     pub others: Vec<Unit>,
+    /// Машины других игроков по сети (`ghosts.rs`): в бою их нет.
+    pub ghosts: Vec<Ghost>,
+    /// Сетевая игра (`--host`/`--join`): роль, урон, катсцена хоста; без сети — `None`.
+    pub net: Option<NetRole>,
     turrets: Vec<Turret>,
     arms: Vec<Arm>,
     platforms: Vec<Platform>,
@@ -1865,10 +1881,8 @@ pub struct Drive {
     info_timer: f32,
     seen_for: f32,
     pub locked: Option<Who>,
-    /// Гашетка нажата.
-    pub firing: bool,
-    /// Нажаты ли импульсы групп оружия (`IM_CAR_FIRE_0`…`4` или `IM_CAR_FIRE_ALL`).
-    pub fire_groups: [bool; crate::weapongroups::GROUPS],
+    /// Ввод игрока: педали, гашетка и группы оружия (пишут окно и прогон, читает шаг мира).
+    pub input: crate::sim::PlayerInput,
     /// Трассеры: от дула до попадания и сколько им ещё светиться.
     /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
     /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
@@ -2189,6 +2203,8 @@ impl Drive {
             physics,
             player,
             others,
+            ghosts: Vec::new(),
+            net: None,
             turrets,
             arms: Vec::new(),
             platforms: Vec::new(),
@@ -2307,8 +2323,7 @@ impl Drive {
             info_timer: 0.0,
             seen_for: 0.0,
             locked: None,
-            firing: false,
-            fire_groups: [false; crate::weapongroups::GROUPS],
+            input: crate::sim::PlayerInput::default(),
             tracers: Vec::new(),
             tracer_fx: Vec::new(),
             smoke: Vec::new(),
@@ -2442,8 +2457,13 @@ impl Drive {
     fn sync_frozen(&mut self) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let sh = shared.borrow();
+        // Сеть: у гостя противники — хоста (`ghosts.rs`), свои машины ИИ спрятаны.
+        let guest = self.net.as_ref().is_some_and(|n| !n.host);
         for i in 0..self.others.len() {
-            let frozen = self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
+            if self.others[i].remote {
+                continue;
+            }
+            let frozen = guest || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
             let u = &mut self.others[i];
             if u.hidden == frozen || u.dead {
                 continue;
@@ -2503,6 +2523,9 @@ impl Drive {
             if self.relations.borrow().value(self.belong(a, level), self.belong(victim, level)) >= 3.0 {
                 return 0.0;
             }
+        }
+        if !self.net_hurt(victim, part, raw, kind, attacker, agent) {
+            return 0.0;
         }
         // Машина скриптов без урона (`Vehicle::InflictDamage`: при `m_bGodMode` — сразу выход) и бессмертная
         // (здоровье до нуля, но не гибнет — `_EvaluateToDead` не зовётся).
@@ -3437,6 +3460,10 @@ impl Drive {
     /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
     /// что держала машина, иначе — клавиши.
     fn player_input(&mut self, keys: physics::Input) -> physics::Input {
+        // Сеть: катсцена хоста — гость стоит.
+        if self.net_cine_on() {
+            return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true, auto_brake: false };
+        }
         let cinematic = self.cinematic_mode();
         if !cinematic {
             self.held = keys;
@@ -3522,6 +3549,9 @@ impl Drive {
 
     /// Катсцена для интерфейса: панель, затемнение, спрятан ли интерфейс игры.
     pub fn cinema_view(&self) -> crate::cinematic::View {
+        if let Some(v) = self.net_cine_view() {
+            return v;
+        }
         self.script.as_ref().map(|s| s.shared.borrow().cine.view()).unwrap_or_default()
     }
 
@@ -3551,7 +3581,8 @@ impl Drive {
             script.cinematic(dt);
         }
         // Проверочный `--skip-intro`: катсцены первой секунды карты (вступление) кончаются сразу.
-        if self.skip_intro.is_some() && self.clock < 1.0 {
+        // Сеть: у гостя свои катсцены кончаются сразу — показывается катсцена хоста.
+        if (self.skip_intro.is_some() && self.clock < 1.0) || (self.net_skip_own_cine() && self.cinematic_mode()) {
             script.shared.borrow_mut().cine.finish_now();
         }
     }
@@ -3901,10 +3932,15 @@ impl Drive {
         // Орудия игрока стреляют группами (`WeaponGroupManager::KeepFire`): орудие вне групп молчит.
         let groups = (who == Who::Player).then(|| self.script.as_ref().map(|s| s.shared.borrow().world.weapon_groups.clone()).unwrap_or_default());
         let all_firing = firing;
+        let net_fire = self.unit(who).and_then(|u| u.net_fire);
+        if let Some(u) = self.unit_mut(who) {
+            u.aimed = aim;
+        }
         for index in 0..count {
-            let firing = match &groups {
-                Some(g) => all_firing && g.group_of(&self.gun(who, index).spec.slot).is_some_and(|i| self.fire_groups[i]),
-                None => all_firing,
+            let firing = match (&groups, net_fire) {
+                (_, Some(mask)) => index < 16 && mask & (1 << index) != 0,
+                (Some(g), None) => all_firing && g.group_of(&self.gun(who, index).spec.slot).is_some_and(|i| self.input.fire_groups[i]),
+                (None, None) => all_firing,
             };
             // Прочность орудия на нуле — оно молчит (`IsDurabilityEnoughForFiring`).
             let durable = self.unit(who).is_none_or(|u| {
@@ -5411,7 +5447,10 @@ impl Drive {
             let mut sh = script.shared.borrow_mut();
             sh.world.raise("GE_RELATION_CHANGED", player);
             match victim_id {
-                Some(v) => crate::dynquests::relation_turned(&mut sh, v),
+                Some(v) => {
+                    let who = sh.world.host();
+                    crate::dynquests::relation_turned(&mut sh, v, who);
+                }
                 None => sh.world.dynamic.relation_changes.push(victim),
             }
         }
@@ -5541,8 +5580,10 @@ impl Drive {
         // недавно, с разбросом. Решения — под замком скриптов, выстрелы — после: попадание может
         // убить машину, а гибель (`kill_unit`) сама берёт скрипты.
         let mut shots = Vec::new();
+        // Сеть: спрятанные машины ИИ гостя (`sync_frozen`) молчат целиком — и по ролям, и по команде скрипта катсцены.
+        let guest = self.net.as_ref().is_some_and(|n| !n.host);
         for i in 0..self.others.len() {
-            if self.others[i].dead {
+            if self.others[i].dead || (guest && self.others[i].hidden) {
                 // Орудия остова живут дальше (`Gun::Update` → `_UpdateNodeFiringAction`): спуска нет, и узел уходит в
                 // покой — пламя и петля звука выстрела гаснут. Раньше остов «стрелял» вечно.
                 for g in &mut self.others[i].guns {
@@ -5550,6 +5591,10 @@ impl Drive {
                     g.step();
                     g.update_node_action();
                 }
+                continue;
+            }
+            // Машину по сети ведёт владелец: орудия — в `move_ghosts`.
+            if self.others[i].remote {
                 continue;
             }
             let chassis = self.physics.car_transform(&self.others[i].car);
@@ -6226,7 +6271,7 @@ impl Drive {
         self.spawn = waiting;
     }
 
-    pub fn step(&mut self, input: physics::Input, game: &Game, level: &Level) {
+    pub fn step(&mut self, game: &Game, level: &Level) {
         self.sync_frozen();
         self.apply_speeds();
         self.step_bosses(level);
@@ -6262,9 +6307,9 @@ impl Drive {
             self.physics.force_car_at(self.player.car.body(), lift, Vec3::ZERO);
         }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
-        let input = self.player_input(input);
+        let input = self.player_input(self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
-        self.physics.step(&mut self.player.car, input, &mut parked);
+        self.physics.step(&mut [(&mut self.player.car, input)], &mut parked);
         self.wheel_splashes(game);
         lap(1, &mut self.prof);
         self.tracers.retain_mut(|t| {
@@ -6295,9 +6340,10 @@ impl Drive {
         let drives = self.entity_of(Who::Player).is_none_or(|id| !self.ext_paths.contains_key(&id) && !self.custom.contains(&id));
         // Наводит прицел только режим игры (`bIsMousePointing`: `GS_GAME`): в катсцене (`Fly`, `FlyAround`, `FlyLinked`)
         // камера летает сама, а орудия держат прежний угол к корпусу.
+        let drives = drives && !self.net_cine_on();
         let pointing = drives && !self.cinematic_mode();
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.firing && alive && drives, None);
+        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.input.firing && alive && drives, None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;
@@ -6328,7 +6374,8 @@ impl Drive {
                         !u.dead && !u.gone && self.physics.car_transform(&u.car).w_axis.truncate().distance(at) < look + u.radius && self.tolerance(u.belong, belong) <= game::ENEMY
                     })
                 });
-                self.turrets[i].enemy = found;
+                // Сеть: у гостя турели молчат — по нему стреляют турели хоста.
+                self.turrets[i].enemy = found.filter(|_| self.net.as_ref().is_none_or(|n| n.host));
             }
             // Турель в дыму завесы (`smoke.rs`, решение пользователя 26.10.2026) цель теряет.
             if self.smoked_turrets.get(i).copied().unwrap_or(false) {
@@ -6635,6 +6682,7 @@ impl Drive {
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand);
         }
+        self.sync_ghosts(game, renderer);
         for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
             self.effects.append(&mut u.part_effects);
         }
@@ -6802,6 +6850,8 @@ impl Drive {
             // Остов на радаре не виден: гибель (`Obj::_SetDeadStatus`) шлёт интерфейсу «объект
             // уничтожен» (66542), и он вычёркивает машину из набора, по которому рисует радар.
             .filter(|(_, u)| !u.gone && !u.dead && !u.is_boss())
+            // Сеть: спрятанных (свои машины ИИ гостя, замолчавшие призраки) на радаре нет.
+            .filter(|(_, u)| !(u.hidden && self.net.is_some()))
             .map(|(i, u)| RadarObject { pos: self.physics.car_transform(&u.car).w_axis.truncate(), tolerance: self.tolerance(u.belong, self.player.belong), turret: false, targeted: aimed(Who::Other(i)) })
             .collect();
         out.extend(self.turrets.iter().filter(|t| self.target_health.get(t.target).is_some_and(|h| *h > 0.0)).map(|t| RadarObject {
@@ -9254,6 +9304,7 @@ impl Drive {
 
     pub fn take_carry(&mut self, game: &Game, renderer: &Renderer) -> Option<Carry> {
         let passage = self.script.as_ref()?.shared.borrow_mut().passage.take()?;
+        self.forget_remote();
         let mut script = self.script.take()?;
         self.god = false;
         let passed = script.leave_map(&passage.map);
@@ -9841,6 +9892,13 @@ impl Drive {
     /// одна), и скрипты могут развернуть её за машину (`SetCameraBehindPlayerVehicle`) или к объекту
     /// (`SetCameraDirectionToObj`).
     fn cinematic_camera(&mut self) -> Option<(Vec3, Vec3)> {
+        if let Some((pos, rot, zoom)) = self.net_cine_cam() {
+            let (forward, up) = crate::cinematic::view_dirs(rot);
+            self.cine_owned = true;
+            self.camera_up = up;
+            self.camera_zoom = zoom;
+            return Some(self.camera_at(pos, forward));
+        }
         let script = self.script.as_ref()?;
         let (owned, cam, behind, to) = {
             let mut sh = script.shared.borrow_mut();
@@ -9849,7 +9907,11 @@ impl Drive {
             (owned, sh.cine.cam, std::mem::take(&mut sh.camera_behind), to)
         };
         let (forward, up) = crate::cinematic::view_dirs(cam.rot);
-        if owned {
+        // Гость сетевой игры погиб, облёт остова кончился (решение пользователя 26.10.2026): камера остаётся там, где он
+        // кончился. У оригинала меню гибели держит мир, а в сети мир идёт, и камера «за машиной» вокруг перевёрнутого
+        // остова смотрела в небо, пока гость ждёт «Возродиться».
+        let guest_dead = self.game_over && self.net.as_ref().is_some_and(|n| !n.host);
+        if owned || guest_dead {
             self.cine_owned = true;
             self.camera_up = up;
             self.camera_zoom = cam.zoom;

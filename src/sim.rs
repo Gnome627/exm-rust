@@ -1,0 +1,316 @@
+//! Шаг мира одним местом. Окно (`App::update`), прогон `--shot` и стенд `EXM_BENCH` ведут мир через `step` и `advance`,
+//! а не зовут `Drive::step` каждый по-своему: до шага и после него здесь стоят точки сети — до шага призраки других
+//! игроков встают на позы (`Drive::move_ghosts`), после шага уходит своя поза. Без сети порядок вызовов и числа те же,
+//! что были до сети.
+
+use crate::drive::{Drive, NetRole};
+use crate::game::Game;
+use crate::level::Level;
+use crate::net;
+use crate::physics;
+use crate::weapongroups::GROUPS;
+use std::time::{Duration, Instant};
+
+/// Ввод игрока одной структурой: что он нажимает на этом шаге. Пишут `App::update` (раскладка клавиш и мыши) и режим
+/// `--shot` (аргументы), читает шаг мира; по сети этот же набор будет ходить между машинами.
+#[derive(Clone, Copy, Default)]
+pub struct PlayerInput {
+    /// Педали, руль и ручник (`Vehicle::Update` игрока).
+    pub pedals: physics::Input,
+    /// Нажаты ли импульсы групп оружия (`IM_CAR_FIRE_0`…`4` или `IM_CAR_FIRE_ALL`).
+    pub fire_groups: [bool; GROUPS],
+    /// Гашетка нажата.
+    pub firing: bool,
+}
+
+/// Сетевая сессия игры (`--host`/`--join`) и её часы: живёт весь запуск, карта за картой.
+pub struct Net {
+    pub session: net::Session,
+    started: Instant,
+    /// Шагов мира с начала сессии: номер шага в позе (по нему приёмник выстраивает позы во времени).
+    steps: u32,
+    /// События, принятые, пока боя ещё нет (`--net-wait`): отдаются бою первым кадром.
+    queued: Vec<net::Event>,
+    /// Прогон `--shot`: когда пошёл шаг 0 (шаги привязаны к настоящему времени, иначе позы не успевают).
+    paced: Option<Instant>,
+    /// Хост: кто ждёт снимок мира (собирает игра — `take_wanted`), и ушёл ли кто-то (сетевое автосохранение).
+    wanted: Vec<net::NetId>,
+    left: bool,
+    /// Гость: принятый снимок мира; хост сменил мир (`WorldReset`).
+    snapshot: Option<Vec<u8>>,
+    reset: bool,
+    /// Все игроки, которых сессия видела (идентификатор, ник, аватар): у хоста, продолжившего игру, — и из `session.xml`.
+    pub known: Vec<(String, String, String)>,
+}
+
+impl Net {
+    pub fn new(session: net::Session) -> Net {
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new() }
+    }
+
+    /// Часы сессии, секунды.
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// Принять пакеты и напечатать события в лог; в бой они идут из `frame`.
+    fn poll(&mut self, map: &str) {
+        let now = self.now();
+        for event in self.session.poll() {
+            log_event(&event, map, now);
+            // Снимок мира — дело игры, а не боя.
+            match event {
+                net::Event::SnapshotWanted(id) => self.wanted.push(id),
+                net::Event::Snapshot(b) => self.snapshot = Some(b),
+                net::Event::WorldReset(_) => self.reset = true,
+                e => {
+                    self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
+                    self.queued.push(e);
+                }
+            }
+        }
+    }
+
+    /// Каждый кадр окна и каждый шаг прогона, и в паузе: принять пакеты (на них держится связь — `Ping`, тайм-ауты) и
+    /// отдать события бою.
+    pub fn frame(&mut self, drive: &mut Drive, map: &str) {
+        self.poll(map);
+        let now = self.now();
+        let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
+        role.now = now;
+        role.host_id = self.session.players().find(|p| p.slot == 0).map(|p| p.id);
+        for event in std::mem::take(&mut self.queued) {
+            drive.net_event(event, now, map);
+        }
+        for g in drive.ghosts.iter_mut().filter(|g| g.nick.is_empty() && g.key == 0) {
+            if let Some(p) = self.session.players().find(|p| p.id == g.id) {
+                g.nick = p.nick.clone();
+            }
+        }
+    }
+
+    /// `--net-wait`: до начала прогона ждать подключения (хост — первого игрока, клиент — `Welcome` или отказа).
+    pub fn wait(&mut self, map: &str, seconds: f32) {
+        if seconds <= 0.0 {
+            return;
+        }
+        let started = Instant::now();
+        while started.elapsed().as_secs_f32() < seconds && !self.session.connected() && !matches!(self.session.state(), net::State::Rejected | net::State::Closed) {
+            self.poll(map);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.poll(map);
+        println!("сеть: ожидание {:.1} с, подключено: {}", started.elapsed().as_secs_f32(), if self.session.connected() { "да" } else { "нет" });
+    }
+
+    /// Список игроков для меню паузы (`MULTYPLAYER-TODO.md`, «Меню паузы»): ник, идентификатор, на связи ли, аватар — все,
+    /// кого сессия видела, сначала хост.
+    pub fn roster(&mut self) -> Vec<(String, String, bool, String)> {
+        let mut now: Vec<&net::PlayerInfo> = self.session.players().collect();
+        now.sort_by_key(|p| p.slot);
+        for p in &now {
+            let id = p.id.as_str().to_string();
+            match self.known.iter_mut().find(|k| k.0 == id) {
+                Some(k) => (k.1, k.2) = (p.nick.clone(), p.avatar.clone()),
+                None => self.known.push((id, p.nick.clone(), p.avatar.clone())),
+            }
+        }
+        let host = now.iter().find(|p| p.slot == 0).map(|p| p.id.as_str().to_string());
+        let mut list: Vec<(String, String, bool, String)> = self.known.iter().map(|(id, nick, avatar)| (nick.clone(), id.clone(), now.iter().any(|p| p.id.as_str() == id), avatar.clone())).collect();
+        list.sort_by_key(|p| Some(&p.1) != host.as_ref());
+        list
+    }
+
+    /// Хост: игроки, ждущие снимок мира (`Session::offer_snapshot`).
+    pub fn take_wanted(&mut self) -> Vec<net::NetId> {
+        std::mem::take(&mut self.wanted)
+    }
+
+    /// Гость: хост сменил мир с прошлого вызова — взять снимок заново (`Join::reload`).
+    pub fn take_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset)
+    }
+
+    /// Хост: кто-то ушёл с прошлого вызова (сетевое автосохранение).
+    pub fn take_left(&mut self) -> bool {
+        std::mem::take(&mut self.left)
+    }
+
+    /// Текст отказа хоста, если он уже пришёл (окно меню показывает его игроку).
+    pub fn rejected(&self) -> Option<String> {
+        self.queued.iter().find_map(|e| if let net::Event::Rejected(t) = e { Some(t.clone()) } else { None })
+    }
+
+    /// Прогон `--shot`: шаг `i` — не раньше `i × STEP` настоящего времени от шага 0.
+    pub fn pace(&mut self, i: usize) {
+        let start = *self.paced.get_or_insert_with(Instant::now);
+        let due = start + Duration::from_secs_f64(i as f64 * physics::STEP as f64);
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+    }
+
+    /// Итог прогона: игроки сессии и призраки с последней позой.
+    pub fn report(&self, drive: &Drive) {
+        let players: Vec<String> = self.session.players().map(|p| format!("{} ({}, слот {})", p.nick, p.id, p.slot)).collect();
+        println!("сеть: {}, игроки: {}", if self.session.connected() { "на связи" } else { "нет связи" }, players.join(", "));
+        println!("сеть: призраков {}", drive.ghosts.iter().filter(|g| g.shown()).count());
+        for g in &drive.ghosts {
+            if let Some(p) = g.last() {
+                println!("  призрак {} ({}): {} в ({:.1} {:.1} {:.1}), шаг {}, здоровье {:.0}{}", g.nick, g.id, p.proto, p.pos[0], p.pos[1], p.pos[2], p.step, p.health, if p.alive { "" } else { ", остов" });
+            }
+        }
+    }
+}
+
+/// Гость подключается из окна «Новая игра», не останавливая окно: ждёт `Welcome`, просит снимок мира хоста и принимает его
+/// (`tick` — каждый кадр меню). Готово — `JoinStep::Done` со снимком (сжатый сейв хоста, `netsave::unpack`).
+pub struct Join {
+    pub net: Net,
+    /// Возрождение: мир без своего прошлого (`netsave::personalize` без своего сейва — Bug01 и 100 монет).
+    pub fresh: bool,
+    /// С какого времени ждём: ответа хоста (`Welcome`) или, после просьбы снимка, — очередного куска.
+    since: Instant,
+    asked: bool,
+    got: usize,
+}
+
+pub enum JoinStep {
+    Wait(String),
+    Done(Vec<u8>),
+    Failed(String),
+}
+
+/// Сколько ждать ответа хоста и сколько — очередного куска снимка.
+const JOIN_WAIT: Duration = Duration::from_secs(5);
+const SNAP_STALL: Duration = Duration::from_secs(15);
+
+impl Join {
+    pub fn new(net: Net) -> Join {
+        Join { net, fresh: false, since: Instant::now(), asked: false, got: 0 }
+    }
+
+    /// Хост сменил мир (загрузил сейв, начал сначала после гибели): сессия есть, мир хоста — заново, своё — из своего
+    /// сетевого сохранения (его пишут перед этим).
+    pub fn reload(net: Net) -> Join {
+        Join::new(net)
+    }
+
+    /// Возрождение гостя (`MULTYPLAYER-TODO.md`, «Респавн»): сессия уже есть, мир хоста — заново, как при первом входе.
+    pub fn respawn(net: Net) -> Join {
+        Join { fresh: true, ..Join::new(net) }
+    }
+
+    pub fn tick(&mut self) -> JoinStep {
+        self.net.poll("");
+        if let Some(b) = self.net.snapshot.take() {
+            return JoinStep::Done(b);
+        }
+        let waited = self.since.elapsed();
+        match self.net.session.state() {
+            net::State::Rejected => JoinStep::Failed(format!("Хост отказал: {}", self.net.rejected().unwrap_or_default())),
+            net::State::Closed => JoinStep::Failed("Связь с хостом потеряна.".into()),
+            net::State::Connecting if waited > JOIN_WAIT => JoinStep::Failed("Хост не отвечает.".into()),
+            net::State::Connecting => JoinStep::Wait("Подключение к хосту…".into()),
+            net::State::Connected => {
+                if !self.asked {
+                    self.asked = true;
+                    self.since = Instant::now();
+                    self.net.session.request_snapshot();
+                }
+                match self.net.session.snapshot_progress() {
+                    Some((got, total)) => {
+                        if got != self.got {
+                            (self.got, self.since) = (got, Instant::now());
+                        }
+                        if self.since.elapsed() > SNAP_STALL {
+                            return JoinStep::Failed("Хост перестал присылать мир.".into());
+                        }
+                        JoinStep::Wait(format!("Загрузка мира хоста: {}%", got * 100 / total.max(1)))
+                    }
+                    None if waited > SNAP_STALL => JoinStep::Failed("Хост не прислал мир.".into()),
+                    None => JoinStep::Wait("Хост сохраняет мир…".into()),
+                }
+            }
+        }
+    }
+}
+
+/// Событие сети — в лог.
+fn log_event(event: &net::Event, map: &str, now: f64) {
+    let who = |p: &net::PlayerInfo| format!("{} ({}, слот {})", p.nick, p.id, p.slot);
+    match event {
+        net::Event::Connected { slot, map: theirs, players } => {
+            println!("сеть {now:.1} с: хост принял, слот {slot}, карта хоста {theirs}, игроков {}", players.len());
+            if !map.is_empty() && theirs != map {
+                println!("сеть {now:.1} с: карта хоста {theirs}, а у нас {map} — машины других игроков показываться не будут");
+            }
+        }
+        net::Event::Joined(p) => println!("сеть {now:.1} с: присоединился {}", who(p)),
+        net::Event::Left(p) => println!("сеть {now:.1} с: {} отключился", who(p)),
+        net::Event::Rejected(text) => println!("сеть {now:.1} с: хост отказал: {text}"),
+        net::Event::Disconnected(why) => println!("сеть {now:.1} с: связь потеряна: {why}"),
+        // `EXM_DEBUG_NET=1`: каждая принятая поза.
+        net::Event::Pose(p) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: поза {} шаг {} {} ({:.1} {:.1} {:.1})", p.id, p.step, p.proto, p.pos[0], p.pos[1], p.pos[2]),
+        net::Event::Pose(_) => {}
+        net::Event::Outfit(o) => println!("сеть {now:.1} с: снаряжение {}:{} — {}, частей {}", o.id, o.key, o.proto, o.parts.len()),
+        net::Event::Damage(d) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: урон от {}:{} по {} часть {} — {:.1}", d.from, d.by, d.key, d.part, d.raw),
+        net::Event::Damage(_) => {}
+        net::Event::SnapshotWanted(id) => println!("сеть {now:.1} с: {id} просит снимок мира"),
+        net::Event::Snapshot(b) => println!("сеть {now:.1} с: снимок мира принят, {} байт", b.len()),
+        net::Event::WorldReset(m) => println!("сеть {now:.1} с: хост сменил мир, карта {m}"),
+        net::Event::Cine(c) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: катсцена хоста {}, камера {}", c.active, c.zoom > 0.0),
+        net::Event::Cine(_) => {}
+    }
+}
+
+/// Перед шагом мира: ввод уже лежит в `Drive::input`; призраки встают на позы к концу шага.
+fn before_step(drive: &mut Drive, net: Option<&mut Net>, game: &Game, level: &Level) {
+    if let Some(net) = net {
+        drive.move_ghosts(net.now(), game, level);
+    }
+}
+
+/// После шага мира: позы (своя — 30 в секунду, у хоста машины ИИ рядом с другими игроками), снаряжение, катсцена
+/// хоста, урон по чужим машинам (`Drive::net_out`).
+fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
+    let Some(net) = net else { return };
+    net.steps = net.steps.wrapping_add(1);
+    let out = drive.net_out(net.steps, &level.name);
+    let debug = std::env::var("EXM_DEBUG_NET").is_ok();
+    for o in &out.outfits {
+        net.session.send_outfit(o);
+    }
+    for pose in &out.poses {
+        if debug && pose.key == 0 && net.steps % 60 == 0 {
+            println!("сеть {:.2} с: своя поза шаг {} ({:.1} {:.1} {:.1}), ИИ {}, связь {:?}", net.now(), pose.step, pose.pos[0], pose.pos[1], pose.pos[2], out.poses.len() - 1, net.session.state());
+        }
+        net.session.send_pose(pose);
+    }
+    if let Some(c) = &out.cine {
+        net.session.send_cine(c);
+    }
+    for d in &out.damages {
+        if debug {
+            println!("сеть {:.2} с: свой урон по {}:{} часть {} — {:.1}", net.now(), d.to, d.key, d.part, d.raw);
+        }
+        net.session.send_damage(d);
+    }
+}
+
+/// Один шаг мира (`physics::STEP`) с педалями `pedals`.
+pub fn step(drive: &mut Drive, mut net: Option<&mut Net>, pedals: physics::Input, game: &Game, level: &Level) {
+    drive.input.pedals = pedals;
+    before_step(drive, net.as_deref_mut(), game, level);
+    drive.step(game, level);
+    after_step(drive, net, level);
+}
+
+/// Шаги мира, пока накопленного времени `pending` хватает на шаг; остаток остаётся в `pending`.
+pub fn advance(drive: &mut Drive, mut net: Option<&mut Net>, pending: &mut f32, pedals: physics::Input, game: &Game, level: &Level) {
+    while *pending >= physics::STEP {
+        step(drive, net.as_deref_mut(), pedals, game, level);
+        *pending -= physics::STEP;
+    }
+}

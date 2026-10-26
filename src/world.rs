@@ -277,6 +277,8 @@ pub struct PrefabChild {
 
 #[derive(Default)]
 pub struct World {
+    /// Машины других игроков по сети (у хоста, `drive/ghosts.rs`): в сейв не пишутся.
+    pub remote: Vec<i32>,
     /// Объекты, приехавшие с игроком с другой карты (`put_passed`): их не создают заново, и случайный скин
     /// (`CreateObject` → `SetRandomSkin`) им не выпадает.
     pub passed: std::collections::HashSet<i32>,
@@ -290,7 +292,10 @@ pub struct World {
     /// Ящики «земли» (`FlushInReferenceChests`): бой ставит их на свободное место радиуса 1 м у точки
     /// (`GetValidPosition`), а не в саму машину.
     pub place_free: std::collections::HashSet<i32>,
+    /// Игрок для скриптов (`g_Player`): в сетевой игре — хост.
     pub player: Option<i32>,
+    /// Объекты всех игроков: первый — хост (он же `player`), остальные — подключённые (`add_player`).
+    pub players: Vec<i32>,
     pub level_name: String,
     /// Сторона карты, м.
     pub level_size: f32,
@@ -753,6 +758,7 @@ impl World {
             }
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
+                self.players.insert(0, id);
                 if let Some(n) = obj.child("Runtime").and_then(|r| r.attr("NumVehicleWithoutName")).and_then(|v| v.trim().parse().ok()) {
                     self.vehicles_without_name = n;
                 }
@@ -1143,6 +1149,7 @@ impl World {
     /// `SaveVisitedMap`, уже без игрока.
     pub fn take_passed(&mut self) -> Option<Passed> {
         let player = self.player.take()?;
+        self.players.retain(|&p| p != player);
         let mut ids = Vec::new();
         let mut stack = vec![player];
         // Спутники (`NPCMotionController::SetPassedToAnotherMapStatus`): контроллер с машиной, а машина в
@@ -1231,6 +1238,7 @@ impl World {
     /// убирается), его машина — с ним. Машина игрока ждёт пересборки боем (`parts_changed`).
     pub fn put_passed(&mut self, p: Passed) {
         if let Some(old) = self.player.take() {
+            self.players.retain(|&p| p != old);
             self.remove(old);
         }
         let top = p.entities.iter().map(|e| e.id as usize + 1).max().unwrap_or(0);
@@ -1267,6 +1275,7 @@ impl World {
         self.time = p.time;
         self.relations = p.relations;
         self.player = Some(p.player);
+        self.players.insert(0, p.player);
         if let Some(v) = self.player_vehicle() {
             self.parts_changed.insert(v);
         }
@@ -1447,8 +1456,55 @@ impl World {
 
     /// Машина игрока — первая машина среди детей игрока.
     pub fn player_vehicle(&self) -> Option<i32> {
-        let player = self.get(self.player?)?;
+        self.player_vehicle_of(self.player?)
+    }
+
+    /// Машина игрока `who` (объект `Player`) — первая машина среди его детей.
+    pub fn player_vehicle_of(&self, who: i32) -> Option<i32> {
+        let player = self.get(who)?;
         player.children.iter().copied().find(|&c| matches!(self.entities[c as usize].kind, Kind::Vehicle(_)))
+    }
+
+    /// Завести ещё одного игрока (сетевая игра): объект `Player` с деньгами. Хост остаётся первым и `World::player`.
+    #[allow(dead_code)] // зовёт сетевой слой (следующий этап), пока — тесты
+    pub fn add_player(&mut self, id: i32) {
+        if !self.players.contains(&id) {
+            self.players.push(id);
+        }
+    }
+
+    /// Второй игрок для проверок: объект `Player` того же прототипа, что у хоста, с деньгами `money` и своей машиной
+    /// (того же прототипа, что у машины хоста).
+    #[cfg(test)]
+    pub fn add_test_player(&mut self, money: i64) -> i32 {
+        let host = self.player.expect("хост");
+        let proto = self.get(host).unwrap().prototype.clone();
+        let vehicle_proto = self.player_vehicle().and_then(|v| self.get(v)).unwrap().prototype.clone();
+        let id = self.create(&proto);
+        assert_eq!(self.get(id).unwrap().kind, Kind::Player);
+        self.get_mut(id).unwrap().money = money;
+        let v = self.create(&vehicle_proto);
+        self.get_mut(v).unwrap().kind = Kind::Vehicle(None);
+        self.adopt(id, v);
+        self.add_player(id);
+        id
+    }
+
+    /// Хост для вызовов «кто» из окон и скриптов одиночной игры: `World::player` или −1, если игрока нет (`get(-1)` пуст).
+    pub fn host(&self) -> i32 {
+        self.player.unwrap_or(-1)
+    }
+
+    /// Деньги игрока `who` (0, если такого объекта нет).
+    pub fn money_of(&self, who: i32) -> i64 {
+        self.get(who).map_or(0, |e| e.money)
+    }
+
+    /// Списать у игрока `who` (без нижней границы, как делали торговля и мастерская: цену проверяют до списания).
+    pub fn spend(&mut self, who: i32, amount: i64) {
+        if let Some(e) = self.get_mut(who) {
+            e.money -= amount;
+        }
     }
 
     /// Класс прототипа и что он значит для движка.
@@ -1471,6 +1527,8 @@ impl World {
 
     /// Убрать объект из мира вместе с детьми (`Obj::Remove`); предмет уходит и со склада.
     pub fn remove(&mut self, id: i32) {
+        // Ушедший игрок (отключился гость) не остаётся в списке висячим номером.
+        self.players.retain(|&p| p != id);
         let Some(e) = self.get_mut(id) else { return };
         if !e.alive {
             return;
@@ -1909,6 +1967,11 @@ impl World {
     /// `Player::AddChild` машины: безымянная получает имя `PlayerVehicle_<игрок>_<n>` — по нему её находят триггеры и сейв.
     pub fn name_player_vehicle(&mut self, vehicle: i32) {
         let Some(player) = self.player else { return };
+        self.name_player_vehicle_of(player, vehicle);
+    }
+
+    /// То же для игрока `player` (машина гостя именуется по его номеру).
+    pub fn name_player_vehicle_of(&mut self, player: i32, vehicle: i32) {
         if self.get(vehicle).is_some_and(|e| e.name.is_empty() && matches!(e.kind, Kind::Vehicle(_))) {
             let name = format!("PlayerVehicle_{player}_{}", self.vehicles_without_name);
             self.vehicles_without_name += 1;
@@ -1920,12 +1983,19 @@ impl World {
     /// прежняя перестаёт быть ребёнком игрока, новая встаёт на её место с её поворотом и
     /// группировкой. Бой пересоберёт машину игрока по новой (`Drive::rebuild_player`). Возвращает
     /// прежнюю машину.
+    #[allow(dead_code)] // зовут тесты; окна передают «кто» явно
     pub fn change_player_vehicle(&mut self, new: i32) -> Option<i32> {
         let player = self.player?;
+        self.change_player_vehicle_of(player, new)
+    }
+
+    /// То же для игрока `player`: пересаживается он, а не хост, и прежнюю машину теряет он.
+    pub fn change_player_vehicle_of(&mut self, player: i32, new: i32) -> Option<i32> {
+        self.get(player)?;
         self.get(new)?;
         // `SM_PLAYER_VEHICLE_CHANGED` → энциклопедия: новая машина с частями.
         self.met_objs.push(new);
-        let old = self.player_vehicle();
+        let old = self.player_vehicle_of(player);
         if let Some(o) = old {
             self.entities[player as usize].children.retain(|&c| c != o);
             let e = &mut self.entities[o as usize];
@@ -1933,7 +2003,7 @@ impl World {
             e.kind = Kind::Vehicle(None);
         }
         self.adopt(player, new);
-        self.name_player_vehicle(new);
+        self.name_player_vehicle_of(player, new);
         let place = old.and_then(|o| self.get(o)).map(|e| (e.pos, e.rot, e.belong));
         let e = &mut self.entities[new as usize];
         if let Some((pos, rot, belong)) = place {
@@ -2017,6 +2087,29 @@ pub fn kind_of_class(class: &str) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::Modifier;
+
+    /// Игроки: хост (`World::player`) первый в `players`, у второго своя машина и свои деньги.
+    #[test]
+    fn players_list() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = crate::game::Game::open(root).expect("игра");
+        let mut world = super::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let host = world.player.expect("хост");
+        assert_eq!(world.players, [host]);
+        assert_eq!(world.host(), host);
+        let guest = world.add_test_player(500);
+        assert_eq!(world.players, [host, guest]);
+        assert_eq!(world.player, Some(host));
+        assert_eq!(world.money_of(guest), 500);
+        let (hv, gv) = (world.player_vehicle().unwrap(), world.player_vehicle_of(guest).unwrap());
+        assert_eq!(world.player_vehicle_of(host), Some(hv));
+        assert_ne!(hv, gv);
+        // Передача на другую карту уносит хоста; гость остаётся в списке.
+        let passed = world.take_passed().expect("переезд");
+        assert_eq!(world.players, [guest]);
+        world.put_passed(passed);
+        assert_eq!(world.players, [host, guest]);
+    }
 
     /// Строки модификаторов из скриптов игры (`Modifier::ReadFromStr`, `Apply`).
     #[test]

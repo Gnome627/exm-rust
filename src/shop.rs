@@ -595,7 +595,7 @@ pub fn fits_gun_counter(world: &World, obj: i32) -> bool {
 /// Игрок покупает предмет с прилавка (`RepositoryWnd::GiveUpItem` прилавка, затем `AddItem`
 /// кузова): цена — `GetBuyPriceByObjId`; денег не хватает — «NotEnoughGold». Место в кузове —
 /// клетка `origin` или первое свободное.
-pub fn buy_from_counter(game: &Game, world: &mut World, building: i32, counter: i32, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) -> Result<(), Refusal> {
+pub fn buy_from_counter(game: &Game, world: &mut World, who: i32, building: i32, counter: i32, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) -> Result<(), Refusal> {
     let Some(item) = world.repos.get(&counter).and_then(|r| r.items.iter().find(|it| it.obj == obj)).copied() else { return Err("") };
     let fits = world.repos.get(&vehicle).is_some_and(|r| match origin {
         Some(o) => r.fits(item.size, o, None),
@@ -608,13 +608,13 @@ pub fn buy_from_counter(game: &Game, world: &mut World, building: i32, counter: 
     if price < 0 {
         return Err("");
     }
-    let Some(player) = world.player else { return Err("") };
-    if (price as i64) > world.get(player).map_or(0, |e| e.money) {
+    if world.get(who).is_none() {
+        return Err("");
+    }
+    if (price as i64) > world.money_of(who) {
         return Err("NotEnoughGold");
     }
-    if let Some(p) = world.get_mut(player) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
     match origin {
         Some(o) => {
             world.move_item(counter, obj, vehicle, o);
@@ -630,7 +630,7 @@ pub fn buy_from_counter(game: &Game, world: &mut World, building: i32, counter: 
 /// Игрок продаёт предмет кузова на прилавок (`GiveUpItem` кузова к прилавку, `AddItem`
 /// прилавка): деньги — `GetSellPriceByObjId`, предмет ложится на первое свободное место (прилавок
 /// сам сортируется), чинится и заряжается (`help::RepairObj`).
-pub fn sell_to_counter(game: &Game, world: &mut World, building: i32, counter: i32, vehicle: i32, obj: i32) -> bool {
+pub fn sell_to_counter(game: &Game, world: &mut World, who: i32, building: i32, counter: i32, vehicle: i32, obj: i32) -> bool {
     if !fits_gun_counter(world, obj) {
         return false;
     }
@@ -643,9 +643,7 @@ pub fn sell_to_counter(game: &Game, world: &mut World, building: i32, counter: i
         return false;
     }
     if price >= 0 {
-        if let Some(p) = world.player {
-            world.add_money(p, price as i64);
-        }
+        world.add_money(who, price as i64);
     }
     world.repo_add_object(counter, obj);
     repair(world, obj);
@@ -698,7 +696,7 @@ pub type Refusal = &'static str;
 
 /// Игрок покупает штуку товара (`WareList::SellWare`): город должен его вывозить и иметь, денег
 /// должно хватить, в кузове — найтись место.
-pub fn sell_to_player(game: &Game, world: &mut World, shop: i32, proto: &str, vehicle: i32) -> Result<(), Refusal> {
+pub fn sell_to_player(game: &Game, world: &mut World, who: i32, shop: i32, proto: &str, vehicle: i32) -> Result<(), Refusal> {
     let price = town_sells_for(game, world, shop, proto);
     if price == NOT_SELLED {
         return Err("WareNotSelledByTown");
@@ -709,8 +707,10 @@ pub fn sell_to_player(game: &Game, world: &mut World, shop: i32, proto: &str, ve
     if world.shops.get(&shop).map_or(0, |s| s.amount(game, proto)) == 0 {
         return Err("NoWare");
     }
-    let Some(player) = world.player else { return Err("") };
-    if price as i64 > world.get(player).map_or(0, |e| e.money) {
+    if world.get(who).is_none() {
+        return Err("");
+    }
+    if price as i64 > world.money_of(who) {
         return Err("NotEnoughGold");
     }
     let obj = world.create(proto);
@@ -718,9 +718,7 @@ pub fn sell_to_player(game: &Game, world: &mut World, shop: i32, proto: &str, ve
         world.remove(obj);
         return Err("NotEnoughSpace");
     }
-    if let Some(p) = world.get_mut(player) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
     if let Some(a) = world.shops.get_mut(&shop).and_then(|s| s.article_mut(game, proto)) {
         a.amount -= 1;
     }
@@ -738,7 +736,7 @@ pub fn is_goods(world: &World, obj: i32) -> bool {
 
 /// Игрок продаёт предмет из кузова: сначала деньги по текущей цене (`RepositoryWnd::GiveUpItem`),
 /// затем товар ложится на склад города (`Workshop::BuyArticle`), а предмет пропадает.
-pub fn buy_from_player(game: &Game, world: &mut World, rand: &mut Rand, shop: i32, vehicle: i32, obj: i32) -> bool {
+pub fn buy_from_player(game: &Game, world: &mut World, rand: &mut Rand, who: i32, shop: i32, vehicle: i32, obj: i32) -> bool {
     if !is_goods(world, obj) || !world.shops.contains_key(&shop) {
         return false;
     }
@@ -747,9 +745,7 @@ pub fn buy_from_player(game: &Game, world: &mut World, rand: &mut Rand, shop: i3
         return false;
     }
     if price >= 0 {
-        if let Some(p) = world.player {
-            world.add_money(p, price as i64);
-        }
+        world.add_money(who, price as i64);
     }
     let proto = world.get(obj).map(|e| e.prototype.clone()).unwrap_or_default();
     if game.prototype_attr(&proto, "Class") == Some("Ware") {
@@ -865,5 +861,41 @@ mod tests {
         assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "порядок {ranks:?}");
         assert!(items.iter().any(|it| world.get(it.obj).unwrap().class == "Gadget"));
         assert!(with_affixes > 0, "ни одного аффикса");
+    }
+
+    /// Покупка и продажа вторым игроком (объект `Player` с деньгами) трогают его кошелёк, а не хоста.
+    #[test]
+    fn second_player_pays() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let dir = game.root.join("data/maps/r1m1");
+        let mut world = World::load(&game, &dir, "r1m1", 4096.0);
+        let towns = crate::towns::load(&game, &dir, &mut world, &mut Rand::new(1));
+        let shop = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.shop).expect("магазин Южного");
+        let host = world.player.unwrap();
+        world.get_mut(host).unwrap().money = 1000;
+        let guest = world.add_test_player(1000);
+        let vehicle = world.player_vehicle_of(guest).unwrap();
+        let price = town_sells_for(&game, &world, shop, "firewood") as i64;
+        assert!(price > 0);
+        // Дрова из магазина: деньги списываются у гостя.
+        let ground = world.items.ground_size;
+        world.repos.entry(vehicle).or_insert_with(|| crate::repository::Repository::plain(ground));
+        sell_to_player(&game, &mut world, guest, shop, "firewood", vehicle).expect("купить дрова");
+        assert_eq!(world.get(guest).unwrap().money, 1000 - price);
+        assert_eq!(world.get(host).unwrap().money, 1000);
+        // Без денег гостя отказ, хост при этом богат.
+        world.get_mut(guest).unwrap().money = 0;
+        assert_eq!(sell_to_player(&game, &mut world, guest, shop, "firewood", vehicle), Err("NotEnoughGold"));
+        assert_eq!(world.get(host).unwrap().money, 1000);
+        // Продажа предмета кузова — деньги гостю.
+        world.get_mut(guest).unwrap().money = 0;
+        let potato = world.create("potato");
+        assert!(world.repo_add_object(vehicle, potato));
+        let mut rand = Rand::new(1);
+        let earn = object_buy_price(&game, &world, shop, potato) as i64;
+        assert!(buy_from_player(&game, &mut world, &mut rand, guest, shop, vehicle, potato));
+        assert_eq!(world.get(guest).unwrap().money, earn);
+        assert_eq!(world.get(host).unwrap().money, 1000);
     }
 }

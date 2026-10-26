@@ -1,0 +1,319 @@
+//! Аватар игрока сетевой игры (`MULTYPLAYER-TODO.md`, «Аватар»): модель человека, скин и облик (конфигурация мешей,
+//! `gam::Model::visible_cfg`). Окно выбора (`Top::Avatar`) открывается кнопкой из окна «Новая игра» и строится кодом из
+//! образцов окна сложности (затемнение, рамка, заголовок, список, кнопки) и портрета титров (`wndPortrait`); портреты
+//! игроков в меню паузы — `avatar_portrait`. Модели, которой нет (у хоста нет мода гостя), окно модели не рисует —
+//! `set_model_look` отвечает `false`, вылета нет.
+
+use super::super::model::ModelWnd;
+use super::*;
+
+/// Аватар: модель из `animmodels.xml`, скин и облик. По сети и в профиле — строкой `модель:скин:облик`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Avatar {
+    pub model: String,
+    pub skin: usize,
+    pub cfg: usize,
+}
+
+impl Avatar {
+    pub fn parse(s: &str) -> Option<Avatar> {
+        let mut it = s.trim().split(':');
+        let model = it.next()?.trim().to_ascii_lowercase();
+        if model.is_empty() {
+            return None;
+        }
+        let mut num = || it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let skin = num();
+        Some(Avatar { model, skin, cfg: num() })
+    }
+
+    pub fn text(&self) -> String {
+        format!("{}:{}:{}", self.model, self.skin, self.cfg)
+    }
+}
+
+/// Модели людей для аватара — из `animmodels.xml`: жители (`r1_man`, `r2_woman`…) и маски героев (`mask_*`); люди из
+/// модов попадают сюда сами. Жители — первыми.
+pub fn models(game: &Game) -> Vec<String> {
+    let human = |id: &str| {
+        let b = id.as_bytes();
+        id.starts_with("mask_") || (b.len() > 3 && b[0] == b'r' && b[1].is_ascii_digit() && b[2] == b'_' && (id.ends_with("_man") || id.ends_with("_woman")))
+    };
+    let mut list: Vec<String> = game.model_files().into_iter().map(|(id, _)| id).filter(|id| human(id)).collect();
+    list.sort();
+    list.dedup();
+    list.sort_by_key(|id| id.starts_with("mask_"));
+    list
+}
+
+/// Подпись модели в списке: «Мужчина (r1)», «Женщина (r2)», «Маска: lisa».
+pub fn title(model: &str) -> String {
+    if let Some(m) = model.strip_prefix("mask_") {
+        return format!("Маска: {m}");
+    }
+    match model.split_once('_') {
+        Some((region, "man")) => format!("Мужчина ({region})"),
+        Some((region, "woman")) => format!("Женщина ({region})"),
+        _ => model.to_string(),
+    }
+}
+
+/// Скинов и обликов у модели (нет модели — по одному).
+pub fn counts(model: &str) -> (usize, usize) {
+    super::super::model::load(model).map_or((1, 1), |m| (m.skins.len().max(1), m.cfg_count()))
+}
+
+/// Случайный аватар («Случайно» и первый вход без выбора).
+pub fn random(models: &[String], rand: &mut crate::combat::Rand) -> Avatar {
+    let Some(model) = models.get(rand.next() as usize % models.len().max(1)).cloned() else { return Avatar::default() };
+    let (skins, cfgs) = counts(&model);
+    Avatar { skin: rand.next() as usize % skins, cfg: rand.next() as usize % cfgs, model }
+}
+
+/// Окно выбора аватара.
+pub(super) struct AvatarWnd {
+    pub wnd: usize,
+    view: Option<ModelWnd>,
+    model_cb: Option<usize>,
+    cfg_lbl: Option<usize>,
+    skin_lbl: Option<usize>,
+    pub models: Vec<String>,
+    cur: Avatar,
+    pub rand: crate::combat::Rand,
+}
+
+impl Menu {
+    /// Окно выбора аватара: копия окна сложности без детей (затемнение во весь экран), в рамке — заголовок, модель во
+    /// вьюпорте (кадр портрета титров, вращается), строки «Модель» (список), «Облик» и «Скин» (◄ номер из скольких ►),
+    /// внизу «Случайно» и «Готово».
+    pub(super) fn build_avatar(&mut self, game: &Game) {
+        let Some((d, cb)) = self.difficulty else { return };
+        let find = |m: &Menu, n: &str| m.ui.find(d, n);
+        let (Some(frame), Some(btn), Some(title_pat)) = (find(self, "wndMainFrame"), find(self, "btnChose"), find(self, "lbl")) else { return };
+        let (sep, emboss) = (find(self, "wndSeparator1"), find(self, "emboss_btnChose"));
+        let label = self.new_game.as_ref().and_then(|f| f.labels.first().map(|l| l.0));
+        let portrait = self.credits.as_ref().and_then(|c| c.portrait.as_ref()).map(|p| p.wnd);
+        let mut root = self.ui.wnds[d].clone();
+        (root.children, root.parent, root.name) = (Vec::new(), None, "wndAvatar".into());
+        let w = self.ui.wnds.len();
+        self.ui.wnds.push(root);
+        const W: f32 = 680.0;
+        const H: f32 = 712.0;
+        const FIELD_W: f32 = 334.0;
+        let f = self.ui.wnds[frame].bounds;
+        let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
+        let (x0, y0) = ((cx - W * 0.5).round(), (cy - H * 0.5).round());
+        let (left, inner) = (x0 + 50.0, W - 100.0);
+        let field_x = left + inner - FIELD_W;
+        let copy = |m: &mut Menu, pattern: usize, name: &str, caption: &str, r: Rect| -> usize {
+            let mut c = m.ui.wnds[pattern].clone();
+            (c.children, c.name, c.caption, c.bounds) = (Vec::new(), name.into(), caption.into(), r);
+            let id = m.ui.add(c, w);
+            m.register(game, id);
+            id
+        };
+        copy(self, title_pat, "", "Аватар", Rect::new(left, y0 + 32.0, inner, 70.0));
+        let view = portrait.map(|p| {
+            let id = copy(self, p, "wndAvatarView", "", Rect::new(cx - 170.0, y0 + 112.0, 340.0, 320.0));
+            // Поясной кадр образца, как портреты в баре; медленно вращается — видно облик со всех сторон.
+            let mut v = ModelWnd::npc(&self.ui, id);
+            v.rotate = true;
+            v
+        });
+        let rows = [y0 + 446.0, y0 + 504.0, y0 + 562.0];
+        let lbl = |m: &mut Menu, text: &str, r: Rect, format: i32| label.map(|l| {
+            let id = copy(m, l, "", text, r);
+            m.ui.wnds[id].format = format;
+            id
+        });
+        lbl(self, "Модель", Rect::new(left, rows[0], field_x - left - 16.0, 36.0), text::TF_RIGHT);
+        let model_cb = Some(copy(self, cb, "cbAvatarModel", "", Rect::new(field_x, rows[0], FIELD_W, 51.0)));
+        let mut values = [None; 2];
+        for (k, (title, prev, next)) in [("Облик", "btnCfgPrev", "btnCfgNext"), ("Скин", "btnSkinPrev", "btnSkinNext")].into_iter().enumerate() {
+            let y = rows[k + 1];
+            lbl(self, title, Rect::new(left, y, field_x - left - 16.0, 51.0), text::TF_RIGHT);
+            for (name, caption, x) in [(prev, "<", field_x), (next, ">", field_x + FIELD_W - 60.0)] {
+                let b = copy(self, btn, name, "", Rect::new(x, y + 3.0, 60.0, 45.0));
+                if let Some(wd) = self.widgets.get_mut(&b) {
+                    wd.caption = caption.into();
+                }
+            }
+            values[k] = lbl(self, "", Rect::new(field_x + 60.0, y, FIELD_W - 120.0, 51.0), text::TF_CENTER);
+        }
+        if let Some(s) = sep {
+            copy(self, s, "", "", Rect::new(left, y0 + 626.0, inner, 3.0));
+            copy(self, s, "", "", Rect::new(left, y0 + 102.0, inner, 3.0));
+        }
+        let (bw, by) = (self.ui.wnds[btn].bounds.w, y0 + 641.0);
+        for (name, caption, x) in [("btnAvatarRandom", "Случайно", cx - 10.0 - bw), ("btnAvatarOk", "Готово", cx + 10.0)] {
+            let b = copy(self, btn, name, "", Rect::new(x, by, bw, 45.0));
+            self.ui.wnds[b].tip.clear();
+            if let Some(wd) = self.widgets.get_mut(&b) {
+                wd.caption = caption.into();
+            }
+            if let Some(e) = emboss {
+                copy(self, e, "", "", Rect::new(x - 2.0, by - 3.0, bw + 5.0, 51.0));
+            }
+        }
+        // Рамка — последней: последний ребёнок рисуется ниже всех.
+        copy(self, frame, "", "", Rect::new(x0, y0, W, H));
+        self.avatar = Some(AvatarWnd { wnd: w, view, model_cb, cfg_lbl: values[0], skin_lbl: values[1], models: models(game), cur: Avatar::default(), rand: crate::combat::Rand::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())) });
+    }
+
+    /// Аватар профиля (`Settings::coop_avatar`), а нет или модели такой нет — случайный (и он запоминается).
+    pub(super) fn profile_avatar(&mut self) -> Avatar {
+        let models = self.avatar.as_ref().map(|a| a.models.clone()).unwrap_or_default();
+        if let Some(a) = Avatar::parse(&self.settings.coop_avatar).filter(|a| models.contains(&a.model)) {
+            return a;
+        }
+        let Some(aw) = self.avatar.as_mut() else { return Avatar::default() };
+        let a = random(&models, &mut aw.rand);
+        self.settings.coop_avatar = a.text();
+        a
+    }
+
+    /// Окно показано: аватар профиля. Окно «Новая игра» под ним снимается с экрана (фон панелей полупрозрачный, его
+    /// подписи просвечивали) и возвращается в `avatar_done` таким, каким было, — без перезаполнения полей.
+    pub(super) fn avatar_fill(&mut self) {
+        if let Some((d, _)) = self.difficulty {
+            self.ui.detach(d);
+        }
+        let cur = self.profile_avatar();
+        let Some(aw) = self.avatar.as_mut() else { return };
+        aw.cur = cur;
+        self.avatar_apply();
+    }
+
+    /// Аватар — в окно: облик и скин в пределах модели, список, подписи «N из M», модель с случайной стоячей анимацией.
+    fn avatar_apply(&mut self) {
+        let Some(aw) = self.avatar.as_mut() else { return };
+        let (skins, cfgs) = counts(&aw.cur.model);
+        aw.cur.skin %= skins;
+        aw.cur.cfg %= cfgs;
+        let a = aw.cur.clone();
+        let names: Vec<String> = aw.models.iter().map(|m| title(m)).collect();
+        let sel = aw.models.iter().position(|m| *m == a.model).unwrap_or(0);
+        let (cb, cfg_lbl, skin_lbl) = (aw.model_cb, aw.cfg_lbl, aw.skin_lbl);
+        if let Some(v) = aw.view.as_mut() {
+            if !v.npc_setup(&a.model, a.skin, a.cfg, &mut aw.rand) {
+                v.clear(&mut self.ui);
+            }
+        }
+        self.set_combo(cb, names, sel);
+        for (l, n, of) in [(cfg_lbl, a.cfg, cfgs), (skin_lbl, a.skin, skins)] {
+            if let Some(l) = l {
+                self.ui.wnds[l].caption = format!("{} из {of}", n + 1);
+            }
+        }
+    }
+
+    /// Кнопки окна аватара.
+    pub(super) fn avatar_click(&mut self, name: &str) {
+        let Some(aw) = self.avatar.as_mut() else { return };
+        let (skins, cfgs) = counts(&aw.cur.model);
+        match name {
+            "btnCfgPrev" => aw.cur.cfg = (aw.cur.cfg + cfgs - 1) % cfgs,
+            "btnCfgNext" => aw.cur.cfg = (aw.cur.cfg + 1) % cfgs,
+            "btnSkinPrev" => aw.cur.skin = (aw.cur.skin + skins - 1) % skins,
+            "btnSkinNext" => aw.cur.skin = (aw.cur.skin + 1) % skins,
+            "btnAvatarRandom" => aw.cur = random(&aw.models, &mut aw.rand),
+            "btnAvatarOk" => return self.avatar_done(true),
+            _ => return,
+        }
+        self.avatar_apply();
+    }
+
+    /// Модель выбрана в списке: облик и скин — первые.
+    pub(super) fn avatar_pick(&mut self, i: usize) {
+        let Some(aw) = self.avatar.as_mut() else { return };
+        if let Some(m) = aw.models.get(i) {
+            aw.cur = Avatar { model: m.clone(), skin: 0, cfg: 0 };
+        }
+        self.avatar_apply();
+    }
+
+    /// Окно закрылось: «Готово» и Enter запоминают аватар в профиле, Esc — нет.
+    pub(super) fn avatar_done(&mut self, keep: bool) {
+        if keep {
+            if let Some(aw) = self.avatar.as_ref() {
+                self.settings.coop_avatar = aw.cur.text();
+                self.save_settings();
+            }
+        }
+        self.hide(Top::Avatar);
+        if let Some((d, _)) = self.difficulty.filter(|_| self.shown.contains(&Top::Difficulty)) {
+            let root = self.ui.root;
+            self.ui.wnds[d].parent = Some(root);
+            self.ui.wnds[root].children.insert(0, d);
+        }
+        self.update_new_game();
+    }
+
+    /// Кадр окна аватара и портретов меню паузы.
+    pub(super) fn avatar_frame(&mut self) {
+        if self.top() == Some(Top::Avatar) {
+            if let Some(aw) = self.avatar.as_mut() {
+                if let Some(v) = aw.view.as_mut() {
+                    v.npc_update(&mut aw.rand);
+                    v.tick(&mut self.ui);
+                }
+            }
+        }
+        if self.top() == Some(Top::Game) {
+            let rand = &mut self.avatar.as_mut().map(|a| a.rand.clone());
+            for p in &mut self.portraits {
+                if let Some(r) = rand.as_mut() {
+                    p.npc_update(r);
+                }
+                p.tick(&mut self.ui);
+            }
+        }
+    }
+
+    /// Портрет игрока в меню паузы: окно по образцу портрета титров в `r`, модель аватара (поясной кадр, как портреты
+    /// в баре — `ModelWnd::npc`). Аватара нет или модели нет — пустое место.
+    pub(super) fn avatar_portrait(&mut self, avatar: &str, r: Rect, parent: usize) {
+        let Some(p) = self.credits.as_ref().and_then(|c| c.portrait.as_ref()).map(|p| p.wnd) else { return };
+        let Some(a) = Avatar::parse(avatar) else { return };
+        let mut c = self.ui.wnds[p].clone();
+        (c.children, c.name, c.caption, c.bounds) = (Vec::new(), String::new(), String::new(), r);
+        let id = self.ui.add(c, parent);
+        self.ui.move_first(parent, id);
+        let mut v = ModelWnd::npc(&self.ui, id);
+        let mut rand = crate::combat::Rand::new(self.portraits.len() as u32 + 7);
+        if v.npc_setup(&a.model, a.skin, a.cfg, &mut rand) {
+            self.portraits.push(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_text_roundtrip() {
+        let a = Avatar { model: "r2_woman".into(), skin: 3, cfg: 41 };
+        assert_eq!(Avatar::parse(&a.text()), Some(a));
+        assert_eq!(Avatar::parse("R1_MAN"), Some(Avatar { model: "r1_man".into(), skin: 0, cfg: 0 }));
+        assert_eq!(Avatar::parse(""), None);
+        assert_eq!(title("r1_man"), "Мужчина (r1)");
+        assert_eq!(title("mask_lisa"), "Маска: lisa");
+    }
+
+    #[test]
+    fn human_models_and_counts_from_game() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        super::super::super::model::register(&game);
+        let list = models(&game);
+        assert!(list.iter().any(|m| m == "r1_man") && list.iter().any(|m| m == "mask_lisa"), "{list:?}");
+        assert!(list.iter().position(|m| m == "r4_man") < list.iter().position(|m| m.starts_with("mask_")));
+        let (skins, cfgs) = counts("r1_man");
+        assert!(skins >= 1 && cfgs > 1, "у жителя обликов много: {cfgs}");
+        assert_eq!(counts("нет_такой"), (1, 1));
+        let mut r = crate::combat::Rand::new(5);
+        let a = random(&list, &mut r);
+        let (s, c) = counts(&a.model);
+        assert!(list.contains(&a.model) && a.skin < s && a.cfg < c);
+    }
+}

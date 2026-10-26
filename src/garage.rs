@@ -163,7 +163,7 @@ pub fn uninstall_to(world: &mut World, vehicle: i32, slot: &str, to: i32, origin
 
 /// Продать часть из гнезда на прилавок орудий (`ItemWnd::GiveUpItem` к прилавку: деньги по цене,
 /// почём город покупает; `AddItem` прилавка — первое место, починка и заряд).
-pub fn sell_from_slot(game: &Game, world: &mut World, building: i32, counter: i32, vehicle: i32, slot: &str) -> bool {
+pub fn sell_from_slot(game: &Game, world: &mut World, who: i32, building: i32, counter: i32, vehicle: i32, slot: &str) -> bool {
     let Some(obj) = slot_obj(world, vehicle, slot) else { return false };
     if !shop::fits_gun_counter(world, obj) {
         return false;
@@ -175,9 +175,7 @@ pub fn sell_from_slot(game: &Game, world: &mut World, building: i32, counter: i3
     let price = shop::object_buy_price(game, world, building, obj);
     clear_slot(world, vehicle, slot);
     if price >= 0 {
-        if let Some(p) = world.player {
-            world.add_money(p, price as i64);
-        }
+        world.add_money(who, price as i64);
     }
     world.repo_add_object(counter, obj);
     shop::repair(world, obj);
@@ -187,7 +185,7 @@ pub fn sell_from_slot(game: &Game, world: &mut World, building: i32, counter: i3
 
 /// Купить предмет прилавка прямо в гнездо (`RepositoryWnd::GiveUpItem` прилавка: цена города, денег
 /// мало — «NotEnoughGold»; затем `ItemWnd::AddItem` гнезда).
-pub fn buy_into_slot(game: &Game, world: &mut World, building: i32, counter: i32, obj: i32, vehicle: i32, slot: &str) -> Result<(), Refusal> {
+pub fn buy_into_slot(game: &Game, world: &mut World, who: i32, building: i32, counter: i32, obj: i32, vehicle: i32, slot: &str) -> Result<(), Refusal> {
     if !fits_slot(game, world, vehicle, slot, obj) {
         return Err("");
     }
@@ -202,13 +200,13 @@ pub fn buy_into_slot(game: &Game, world: &mut World, building: i32, counter: i32
     if price < 0 {
         return Err("");
     }
-    let Some(player) = world.player else { return Err("") };
-    if price as i64 > world.get(player).map_or(0, |e| e.money) {
+    if world.get(who).is_none() {
+        return Err("");
+    }
+    if price as i64 > world.money_of(who) {
         return Err("NotEnoughGold");
     }
-    if let Some(p) = world.get_mut(player) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
     world.repo_take(counter, obj);
     install(game, world, vehicle, slot, obj, true)
 }
@@ -277,8 +275,8 @@ pub fn units_to_repair(world: &World, vehicle: i32) -> i32 {
 /// Сколько можно починить на деньги игрока и почём (`GarageWnd::GetPossibleRepair`): сначала
 /// здоровье машины, потом части по порядку гнёзд; на какой части деньги кончились — та чинится
 /// на остаток.
-pub fn possible_repair(game: &Game, world: &World, building: i32, vehicle: i32) -> (i32, i32) {
-    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+pub fn possible_repair(game: &Game, world: &World, who: i32, building: i32, vehicle: i32) -> (i32, i32) {
+    let money = world.money_of(who) as i32;
     let mut per_unit = health_unit_price(game, world, building, vehicle);
     if per_unit <= 0.0 {
         per_unit = 1.0;
@@ -352,15 +350,13 @@ pub fn repair(world: &mut World, vehicle: i32, units: i32) {
 }
 
 /// Починить всё, на что хватит денег (`GarageWnd::MaxRepair`).
-pub fn max_repair(game: &Game, world: &mut World, building: i32, vehicle: i32) {
-    let (units, price) = possible_repair(game, world, building, vehicle);
+pub fn max_repair(game: &Game, world: &mut World, who: i32, building: i32, vehicle: i32) {
+    let (units, price) = possible_repair(game, world, who, building, vehicle);
     if units == 0 {
         return;
     }
     repair(world, vehicle, units);
-    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
 }
 
 /// Сколько не хватает топлива (`GarageWnd::GetUnitsToRefuel`).
@@ -369,8 +365,8 @@ pub fn units_to_refuel(world: &World, vehicle: i32) -> i32 {
 }
 
 /// Сколько топлива можно купить и почём (`GetPossibleRefuel`): единица — 1 (`help::GetFuelPriceForOneUnit`).
-pub fn possible_refuel(world: &World, vehicle: i32) -> (i32, i32) {
-    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+pub fn possible_refuel(world: &World, who: i32, vehicle: i32) -> (i32, i32) {
+    let money = world.money_of(who) as i32;
     let per_unit = 1;
     let mut units = units_to_refuel(world, vehicle);
     let mut price = 0;
@@ -396,8 +392,8 @@ fn finish_price(money: i32, units: i32, price: i32) -> (i32, i32) {
 }
 
 /// Заправить всё, на что хватит денег (`MaxRefuel`).
-pub fn max_refuel(world: &mut World, vehicle: i32) {
-    let (units, price) = possible_refuel(world, vehicle);
+pub fn max_refuel(world: &mut World, who: i32, vehicle: i32) {
+    let (units, price) = possible_refuel(world, who, vehicle);
     if units == 0 {
         return;
     }
@@ -405,9 +401,7 @@ pub fn max_refuel(world: &mut World, vehicle: i32) {
         f.0 += units as f32;
     }
     world.parts_changed.insert(vehicle);
-    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
 }
 
 /// Орудие машины, которое можно перезарядить (`CanGunBeReloaded`): с перезарядкой и ограниченным
@@ -443,8 +437,8 @@ fn shell_price(game: &Game, world: &World, obj: i32) -> i32 {
 
 /// Сколько снарядов можно купить и почём (`GetPossibleRecharge`): орудие за орудием; на каком
 /// деньги кончились — за него берётся цена всего набранного (причуда оригинала).
-pub fn possible_recharge(game: &Game, world: &World, vehicle: i32) -> (i32, i32) {
-    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as i32;
+pub fn possible_recharge(game: &Game, world: &World, who: i32, vehicle: i32) -> (i32, i32) {
+    let money = world.money_of(who) as i32;
     let (mut units, mut price) = (0, 0);
     for (_, &o) in &world.parts_of(vehicle) {
         let Some((c, ic, p, ip)) = gun_ammo(game, world, o) else { continue };
@@ -489,15 +483,13 @@ pub fn recharge(game: &Game, world: &mut World, vehicle: i32, units: i32) {
 }
 
 /// Перезарядить всё, на что хватит денег (`MaxRecharge`).
-pub fn max_recharge(game: &Game, world: &mut World, vehicle: i32) {
-    let (units, price) = possible_recharge(game, world, vehicle);
+pub fn max_recharge(game: &Game, world: &mut World, who: i32, vehicle: i32) {
+    let (units, price) = possible_recharge(game, world, who, vehicle);
     if units == 0 {
         return;
     }
     recharge(game, world, vehicle, units);
-    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
 }
 
 /// Служба со списком (`AdvancedList`: `RefuelList`, `RepairList`, `RechargeList`) — строка на объект, купить
@@ -574,8 +566,8 @@ pub fn service_possible(max_units: i32, unit_price: f32, money: i32) -> i32 {
 
 /// Купить `units` единиц службы объекту строки (`RefuelList::BuyService`, `RepairList::BuyService`,
 /// `RechargeList::BuyService`): денег мало или нечего — ничего; снаряды — сначала в обойму, остаток — в запас.
-pub fn buy_service(game: &Game, world: &mut World, building: i32, vehicle: i32, s: Service, obj: i32, units: i32) {
-    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money);
+pub fn buy_service(game: &Game, world: &mut World, who: i32, building: i32, vehicle: i32, s: Service, obj: i32, units: i32) {
+    let money = world.money_of(who);
     let price = service_price(service_unit_price(game, world, building, vehicle, s, obj), units);
     if price as i64 > money || units == 0 {
         return;
@@ -600,9 +592,7 @@ pub fn buy_service(game: &Game, world: &mut World, building: i32, vehicle: i32, 
         }
     }
     world.parts_changed.insert(vehicle);
-    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-        p.money -= price as i64;
-    }
+    world.spend(who, price as i64);
 }
 
 /// Цвет цены службы (`GarageWnd::GetValueColor` → `EnumColor2Color`): нечего — обычный (0), можно
@@ -1052,29 +1042,27 @@ fn sell_repository(world: &mut World, t: &Trade) {
 /// Купить машину (`BuyVehicle`): склад прежней машины — мастерской, машина с прилавка — игроку на
 /// место прежней (`ChangeVehicleByExisting`), прежняя со всем, что на ней осталось, — на прилавок
 /// машин, починенной.
-fn buy_vehicle(world: &mut World, t: &Trade) {
+fn buy_vehicle(world: &mut World, who: i32, t: &Trade) {
     if world.part_in(t.player, "BASKET").is_some() {
         sell_repository(world, t);
     }
     world.repo_take(t.counter, t.hacked);
-    world.change_player_vehicle(t.hacked);
+    world.change_player_vehicle_of(who, t.hacked);
     add_to_workshop(world, t.building, t.player);
 }
 
 /// Купить (`ZnayuKakProdatWnd::Buy` → `ReplaceParentPart`): денег мало — «NotEnoughGold». Части
 /// игрока под стороной сделки и сама его часть уходят мастерской (у кузова — и склад, кроме
 /// перенесённого на новый кузов), части с машины мастерской встают игроку на те же гнёзда.
-pub fn trade_buy(game: &Game, world: &mut World, t: &Trade) -> Result<(), Refusal> {
+pub fn trade_buy(game: &Game, world: &mut World, who: i32, t: &Trade) -> Result<(), Refusal> {
     let Some(cost) = trade_cost(game, world, t) else { return Err("") };
-    let money = world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money);
+    let money = world.money_of(who);
     if cost as i64 > money {
         return Err("NotEnoughGold");
     }
     if t.kind == TradeKind::Vehicle {
-        buy_vehicle(world, t);
-        if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-            p.money -= cost as i64;
-        }
+        buy_vehicle(world, who, t);
+        world.spend(who, cost as i64);
         return Ok(());
     }
     let slot = t.kind.slot();
@@ -1113,9 +1101,7 @@ pub fn trade_buy(game: &Game, world: &mut World, t: &Trade) -> Result<(), Refusa
     }
     validate_parts(game, world, t.player);
     add_to_workshop(world, t.building, old_part);
-    if let Some(p) = world.player.and_then(|p| world.get_mut(p)) {
-        p.money -= cost as i64;
-    }
+    world.spend(who, cost as i64);
     world.remove(t.hacked);
     Ok(())
 }
@@ -1248,11 +1234,11 @@ mod tests {
         let player = world.player.unwrap();
         world.get_mut(player).unwrap().money = 100_000;
         let units = units_to_repair(&world, v);
-        let (can, price) = possible_repair(&game, &world, ws, v);
+        let (can, price) = possible_repair(&game, &world, player, ws, v);
         println!("чинить {units}, можно {can} за {price}; единица здоровья {:.2}, кабина {}", health_unit_price(&game, &world, ws, v), part_repair_price(&game, &world, ws, cabin));
         assert_eq!(units, can);
         assert!(price > 0);
-        max_repair(&game, &mut world, ws, v);
+        max_repair(&game, &mut world, player, ws, v);
         assert_eq!(units_to_repair(&world, v), 0);
         assert_eq!(world.get(player).unwrap().money, 100_000 - price as i64);
     }
@@ -1271,7 +1257,7 @@ mod tests {
         world.fuel.insert(v, (100.0, 220.0));
         assert_eq!(service_max_units(&game, &world, Service::Refuel, v), 120);
         assert_eq!(service_unit_price(&game, &world, ws, v, Service::Refuel, v), 1.0);
-        buy_service(&game, &mut world, ws, v, Service::Refuel, v, 50);
+        buy_service(&game, &mut world, player, ws, v, Service::Refuel, v, 50);
         assert_eq!(service_max_units(&game, &world, Service::Refuel, v), 70);
         assert_eq!(world.get(player).unwrap().money, 950);
         // Ремонт: машина, кабина, кузов, потом прочее — без шасси.
@@ -1291,13 +1277,13 @@ mod tests {
         assert_eq!(service_max_units(&game, &world, Service::Recharge, gun), 10 + missing_charge);
         let each = service_unit_price(&game, &world, ws, v, Service::Recharge, gun);
         world.get_mut(player).unwrap().money = 100_000;
-        buy_service(&game, &mut world, ws, v, Service::Recharge, gun, missing_charge + 2);
+        buy_service(&game, &mut world, player, ws, v, Service::Recharge, gun, missing_charge + 2);
         let (_, ic, _, ip) = gun_ammo(&game, &world, gun).unwrap();
         assert_eq!((ic, ip), (c, p - 8));
         assert_eq!(world.get(player).unwrap().money, 100_000 - service_price(each, missing_charge + 2) as i64);
         // Дороже денег — ничего.
         world.get_mut(player).unwrap().money = 0;
-        buy_service(&game, &mut world, ws, v, Service::Refuel, v, 10);
+        buy_service(&game, &mut world, player, ws, v, Service::Refuel, v, 10);
         assert_eq!(service_max_units(&game, &world, Service::Refuel, v), 70);
         assert_eq!(service_possible(70, 1.0, 0), 0);
     }
@@ -1329,7 +1315,7 @@ mod tests {
         assert!(after.0 < before.0, "перенесённое орудие не продаётся");
         assert_eq!(after.1, before.1);
         let cost = trade_cost(&game, &world, &t).unwrap();
-        trade_buy(&game, &mut world, &t).expect("купить");
+        trade_buy(&game, &mut world, player, &t).expect("купить");
         assert_eq!(world.part_in(v, "CABIN"), Some(cabin));
         assert_eq!(world.part_in(v, &slot), Some(gun), "орудие на новой кабине");
         assert_eq!(world.get(old_cabin).unwrap().holder, Some(counter), "старая кабина — на прилавке");
@@ -1367,7 +1353,7 @@ mod tests {
         println!("до переноса: игроку {} / мастерской {}; после: {} / {}; на новой: {:?}", before.0, before.1, after.0, after.1, protos(&world, car));
         assert!(after.0 < before.0, "перенесённое не продаётся");
         let cost = trade_cost(&game, &world, &t).unwrap();
-        trade_buy(&game, &mut world, &t).expect("купить");
+        trade_buy(&game, &mut world, player, &t).expect("купить");
         let counter = world.counter(ws, crate::world::Counter::Vehicles).unwrap();
         assert_eq!(world.player_vehicle(), Some(car), "игрок пересел");
         assert_eq!(world.get(car).unwrap().holder, None);
@@ -1410,5 +1396,62 @@ mod tests {
         trade_cancel(&mut world, &t);
         assert_eq!(world.part_in(v, &slot), Some(gun));
         assert_eq!(world.repos[&counter].items.iter().find(|it| it.obj == cabin).map(|it| it.origin), Some(origin));
+    }
+
+    /// Гость покупает машину целиком: деньги списываются у него, пересаживается и теряет прежнюю машину он, а не хост.
+    #[test]
+    fn second_player_buys_vehicle() {
+        let (game, mut world, hv) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).expect("мастерская Южного");
+        let host = world.player.unwrap();
+        world.get_mut(host).unwrap().money = 100_000;
+        let guest = world.add_test_player(100_000);
+        let gv = world.player_vehicle_of(guest).unwrap();
+        let proto = world.get(gv).unwrap().prototype.clone();
+        let mut parts: Vec<(String, String)> = generator::default_parts(&game, &proto).into_iter().collect();
+        parts.sort();
+        for (slot, p) in parts {
+            let obj = world.create(&p);
+            world.set_part(gv, &slot, Some(obj));
+        }
+        world.parts_changed.clear();
+        let &car = workshop_vehicles(&world, ws).first().expect("машина на прилавке Южного");
+        let t = start_trade(&game, &mut world, ws, car, gv).expect("сделка");
+        let cost = trade_cost(&game, &world, &t).unwrap();
+        trade_buy(&game, &mut world, guest, &t).expect("купить");
+        assert_eq!(world.player_vehicle_of(guest), Some(car), "гость пересел");
+        assert_eq!(world.player_vehicle(), Some(hv), "машина хоста на месте");
+        assert_eq!(world.get(hv).unwrap().parent, Some(host));
+        assert_eq!(world.get(gv).unwrap().parent, None, "прежняя машина гостя ушла");
+        assert_eq!(world.get(guest).unwrap().money, 100_000 - cost as i64);
+        assert_eq!(world.get(host).unwrap().money, 100_000);
+    }
+
+    /// Ремонт, заправка и перезарядка за деньги второго игрока (`who`) списывают у него, а не у хоста.
+    #[test]
+    fn second_player_pays_for_services() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).expect("мастерская Южного");
+        let host = world.player.unwrap();
+        world.get_mut(host).unwrap().money = 100_000;
+        let guest = world.add_test_player(100_000);
+        let full = world.get(v).unwrap().health.map_or(850.0, |h| h.1);
+        world.get_mut(v).unwrap().health = Some((full - 100.0, full));
+        let (units, price) = possible_repair(&game, &world, guest, ws, v);
+        assert!(units > 0 && price > 0);
+        // Денег хоста хватает, гостя — нет: возможное считается по кошельку того, кто платит.
+        world.get_mut(guest).unwrap().money = 0;
+        assert_eq!(possible_repair(&game, &world, guest, ws, v).0, 0);
+        world.get_mut(guest).unwrap().money = 100_000;
+        max_repair(&game, &mut world, guest, ws, v);
+        assert_eq!(world.get(guest).unwrap().money, 100_000 - price as i64);
+        assert_eq!(world.get(host).unwrap().money, 100_000);
+        let after_repair = world.get(guest).unwrap().money;
+        world.fuel.insert(v, (10.0, 100.0));
+        buy_service(&game, &mut world, guest, ws, v, Service::Refuel, v, 50);
+        assert_eq!(world.get(guest).unwrap().money, after_repair - 50);
+        assert_eq!(world.get(host).unwrap().money, 100_000);
     }
 }
