@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.48";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.49";
 
 mod camera;
 mod cinematic;
@@ -587,7 +587,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
+    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1487,6 +1487,10 @@ struct App {
     meter: (u32, f64, f64, Instant),
     /// Худшая работа кадра (игра и отрисовка, без ожидания монитора) с прошлого обновления заголовка, мс.
     worst_frame: f64,
+    /// Разбивка «игры» кадра для `exm_perf.log` с прошлого обновления заголовка: сеть, ход мира, синхронизация с
+    /// рендером, звук, меню и консоль (с); раз в `DIAG_EVERY` — части шага и счётчики (`diag_line`).
+    parts: [f64; 5],
+    diag: (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]),
     /// Звук и музыка (только в окне).
     audio: Option<audio::Audio>,
     /// Окно в фокусе (`PauseAllSounds`, когда нет).
@@ -2258,11 +2262,15 @@ impl App {
             }
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
             drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt }, false);
+            let t = Instant::now();
             if let Some(net) = &mut self.net {
                 net.frame(drive, &self.level.name, &self.game);
                 net_chores(&self.game, drive, &mut state.renderer, &state.camera, net, &mut self.net_autosave);
             }
+            self.parts[0] += t.elapsed().as_secs_f64();
+            let t = Instant::now();
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
+            self.parts[1] += t.elapsed().as_secs_f64();
             // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
             if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused && !net_live {
                 drive.paused_tick(&self.game, &self.level);
@@ -2271,7 +2279,9 @@ impl App {
             // наводит камеру уже на них.
             drive.physics.render_alpha = Some(state.pending / physics::STEP);
             drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
+            let t = Instant::now();
             drive.sync(&self.game, &self.level, &mut state.renderer);
+            self.parts[2] += t.elapsed().as_secs_f64();
             // Анимации моделей (`SgAnimatedModelNode::Think`) и частицы: в паузе стоят, в городе тоже — панель города
             // модальная и держит таймер (`MotherPanel` → `Pause()`); идут только под катсценой города.
             let town_cine = drive.in_town.is_some() && drive.cinematic_mode() && !waits;
@@ -2675,9 +2685,13 @@ impl App {
                 }
                 self.inventory_was_open = open;
                 self.frame_dt = dt;
+                let t = Instant::now();
                 self.menu_frame(event_loop);
                 self.console_frame(event_loop);
+                self.parts[4] += t.elapsed().as_secs_f64();
+                let t = Instant::now();
                 self.audio_frame(dt);
+                self.parts[3] += t.elapsed().as_secs_f64();
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
                 }
@@ -2844,8 +2858,16 @@ impl App {
                     state.window.set_title(&line);
                     // То же — в `exm_perf.log` в корне игры (в полноэкранном режиме заголовка не видно): время от запуска,
                     // фокус окна.
-                    perf_log(&self.game.root, &format!("{:8.1} с {} {line}", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }));
+                    let p = self.parts.map(|t| t / n * 1000.0);
+                    perf_log(&self.game.root, &format!("{:8.1} с {} {line} [сеть {:.1}, мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], p[4]));
                     self.meter = (0, 0.0, 0.0, Instant::now());
+                    self.parts = [0.0; 5];
+                    if self.diag.0.elapsed() >= DIAG_EVERY {
+                        if let Some(d) = state.drive.as_ref() {
+                            let line = diag_line(&mut self.diag, d, self.audio.as_ref());
+                            perf_log(&self.game.root, &format!("{:8.1} с   {line}", self.started.elapsed().as_secs_f64()));
+                        }
+                    }
                 }
                 state.window.request_redraw();
             }
@@ -2872,6 +2894,20 @@ fn crash_log(root: &std::path::Path) {
         }
         previous(info);
     }));
+}
+
+/// Как часто `exm_perf.log` получает части шага мира и счётчики (`diag_line`).
+const DIAG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Части шага мира и синхронизации с рендером с прошлой строки (мс на шаг) и счётчики того, что может копиться: машины,
+/// призраки, ящики, тела физики, узлы и голоса звука. Долгий кадр у игрока виден по ним, без отладчика.
+fn diag_line(diag: &mut (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]), drive: &Drive, audio: Option<&audio::Audio>) -> String {
+    let secs = diag.0.elapsed().as_secs_f64().max(0.001);
+    let steps = secs / physics::STEP as f64;
+    let parts: Vec<String> = drive::PROF_NAMES.iter().zip(drive.prof.iter().zip(diag.1)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
+    let sync: Vec<String> = drive::SYNC_NAMES.iter().zip(drive.sync_prof.iter().zip(diag.2)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
+    *diag = (Instant::now(), drive.prof, drive.sync_prof);
+    format!("шаг, мс: {}; синхронизация: {}; {}; {}; звук: {}", parts.join(", "), sync.join(", "), drive.diag_counts(), drive.physics.counters(), audio.map_or(String::new(), |a| a.diag()))
 }
 
 /// Строка в `exm_perf.log` в корне игры (файл начинается заново при каждом запуске).

@@ -3243,6 +3243,22 @@ impl Drive {
         out
     }
 
+    /// Счётчики для `exm_perf.log` (`diag_line`): что может копиться за игру.
+    pub fn diag_counts(&self) -> String {
+        let alive = self.others.iter().filter(|u| !u.gone && !u.dead).count();
+        let ghosts = self.ghosts.iter().filter(|g| !g.gone).count();
+        let entities = self.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.iter().filter(|e| e.alive).count());
+        format!(
+            "машин {} (живых {alive}), призраков {ghosts}, ящиков {}, трассеров {}+{}, брызг колёс {}, эффектов в очереди {}, объектов мира {entities}",
+            self.others.len(),
+            self.chests.iter().filter(|c| !c.gone).count(),
+            self.tracers.len(),
+            self.tracer_fx.len(),
+            self.splashes.len(),
+            self.effects.len()
+        )
+    }
+
     /// Гудок машины игрока (`Vehicle::SetHorn`: `HornSound` прототипа машины с петлёй на шасси), пока держится клавиша
     /// и машина едет сама (не по внешнему пути, жива, не в городе).
     pub fn horn_sound(&self, game: &Game) -> Option<(String, Vec3)> {

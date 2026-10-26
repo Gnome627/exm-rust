@@ -620,8 +620,7 @@ impl Sound {
         self.music_src.as_ref().map(|m| m.0.path.clone())
     }
 
-    /// Сколько голосов в микшере (для проверок).
-    #[cfg(test)]
+    /// Сколько голосов в микшере (проверки и `exm_perf.log`).
     pub fn voice_count(&self) -> usize {
         self.mixer.as_ref().map_or(0, |m| m.lock().unwrap().voices.len())
     }

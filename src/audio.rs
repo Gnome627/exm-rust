@@ -497,6 +497,11 @@ impl Audio {
         self.nodes.retain(|_, n| !n.freeing || n.srcs.iter().any(|s| s.ch.is_some_and(|c| sound.is_playing(c))));
     }
 
+    /// Счётчики для `exm_perf.log`: узлы эффектов, каналы интерфейса и голоса микшера.
+    pub fn diag(&self) -> String {
+        format!("узлов {}, каналов {}, голосов {}", self.nodes.len(), self.channels.len(), self.sound.voice_count())
+    }
+
     /// Кадр: пауза игры и окна, слушатель — камера, вид музыки (`PlayHackedMusic`), угасание смены музыки.
     pub fn frame(&mut self, dt: f32, camera: (Vec3, Vec3, Vec3), paused: bool, inactive: bool) {
         if paused != self.paused {
