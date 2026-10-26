@@ -58,63 +58,126 @@ struct Light {
 const LIGHT_TILES: i32 = 7;
 @group(0) @binding(9) var projector_tex: texture_2d_array<f32>;
 
-// Точка мира в истории SSR: xy — доли кадра, z — глубина точки вдоль взгляда камеры истории; за камерой — z < 0.
-fn ssr_project(q: vec3<f32>) -> vec3<f32> {
+// Ближе этого к камере истории луч не ведётся (за ней проекция теряет смысл), м.
+const SSR_NEAR: f32 = 0.3;
+// Шагов луча по клеткам пирамиды: проход пустого экрана — десяток, у предметов — спуск до точки; вдоль стены, видной
+// вскользь (берег воды в тоннеле), луч идёт по точкам — 64 там не хватало.
+const SSR_STEPS: i32 = 128;
+
+// Точка мира на экране истории SSR: xy — точки нулевого уровня истории, z — глубина вдоль взгляда камеры истории
+// (как в истории, `ssr.rs`). Звать только перед камерой (z > `SSR_NEAR`).
+fn ssr_screen(q: vec3<f32>, size: vec2<f32>) -> vec3<f32> {
     let c = g.prev_view_proj * vec4<f32>(q, 1.0);
-    if (c.w <= 0.01) {
-        return vec3<f32>(0.0, 0.0, -1.0);
-    }
     let ndc = c.xy / c.w;
-    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, dot(q - g.prev_camera.xyz, g.prev_forward.xyz));
+    return vec3<f32>((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y, dot(q - g.prev_camera.xyz, g.prev_forward.xyz));
 }
 
-fn ssr_depth(uv: vec2<f32>) -> f32 {
-    let size = vec2<f32>(textureDimensions(ssr_history));
-    return textureLoad(ssr_history, vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0)), 0).a;
+// Уверенность у края кадра: к краю на нет, чтобы граница отражения не резала воду.
+fn ssr_edge(uv: vec2<f32>) -> f32 {
+    return smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
 }
 
-// Отражение в экранном пространстве (опция «Отражения» — SSR): луч из `p` по `r` шагами, растущими с расстоянием
-// (0,4 м у поверхности — до ~800 м за 28 шагов), против глубины прошлого кадра; первая точка за поверхностью кадра
-// уточняется делением пополам. Толщина поверхности — длина шага: ушёл глубже — луч прошёл за предметом, промах.
-// Возвращает цвет и уверенность 0…1 (к краям кадра и концу луча — на нет); промах — 0, тогда остаётся кубическая карта.
+// Отражение в экранном пространстве (опция «Отражения» — SSR): луч из `p` по `r` до конца тумана — отрезком на экране
+// истории (обратная глубина вдоль него линейна) клетками пирамиды (Hi-Z, `ssr.rs`): клетку, где ближайшее дальше
+// луча на всём её отрезке, проходит целиком и поднимается уровнем выше, иначе спускается; на нулевом уровне попадание —
+// когда глубины луча в точке захватывают поверхность толщиной 0,6 м (дальше — 3% глубины) с запасом в ход луча по
+// глубине на одну точку (щель в точку между частями модели — стык сегментов тоннеля — луч не пропускает). Так видная вскользь
+// поверхность (потолок тоннеля над водой) не теряется, а тонкое (листва) не перескакивается. Прошёл за предметом
+// глубже толщины — луч идёт дальше. Дошёл до конца, а в его направлении на экране небо — цвет неба кадра; неба
+// нет — первое, за чем он прошёл.
+// Возвращает цвет и уверенность 0…1 (к краям кадра — на нет); промах — 0, тогда остаётся кубическая карта.
 // Только выборки без производных — можно звать в неоднородном ветвлении.
 fn ssr_trace(p: vec3<f32>, r: vec3<f32>) -> vec4<f32> {
     if (g.prev_camera.w < 0.5) {
         return vec4<f32>(0.0);
     }
-    var a = 0.0;
-    var t = 0.4;
-    var hit = false;
-    for (var i = 0; i < 28; i = i + 1) {
-        let s = ssr_project(p + r * t);
-        if (s.z < 0.0 || any(s.xy < vec2<f32>(0.0)) || any(s.xy > vec2<f32>(1.0))) {
-            break;
-        }
-        let behind = s.z - ssr_depth(s.xy);
-        if (behind > 0.0) {
-            hit = behind < max(0.5, t - a);
-            break;
-        }
-        a = t;
-        t = t * 1.25 + 0.3;
-    }
-    if (!hit) {
+    let size = vec2<f32>(textureDimensions(ssr_history));
+    let levels = i32(textureNumLevels(ssr_history));
+    let q0 = p + r * 0.25;
+    let z0 = dot(q0 - g.prev_camera.xyz, g.prev_forward.xyz);
+    if (z0 < SSR_NEAR) {
         return vec4<f32>(0.0);
     }
-    var b = t;
-    for (var i = 0; i < 5; i = i + 1) {
-        let m = (a + b) * 0.5;
-        let s = ssr_project(p + r * m);
-        if (s.z > ssr_depth(s.xy)) {
-            b = m;
+    var len = max(g.params.w, 800.0);
+    let rz = dot(r, g.prev_forward.xyz);
+    if (rz < 0.0) {
+        len = min(len, (z0 - SSR_NEAR) / -rz);
+    }
+    let a = ssr_screen(q0, size);
+    if (any(a.xy < vec2<f32>(0.0)) || any(a.xy >= size)) {
+        return vec4<f32>(0.0);
+    }
+    let b = ssr_screen(q0 + r * len, size);
+    let k0 = 1.0 / a.z;
+    let k1 = 1.0 / b.z;
+    let d = b.xy - a.xy;
+    // Отрезок обрезан краем экрана: дальше истории нет.
+    var end = 1.0;
+    if (d.x > 0.0) { end = min(end, (size.x - a.x) / d.x); }
+    if (d.x < 0.0) { end = min(end, -a.x / d.x); }
+    if (d.y > 0.0) { end = min(end, (size.y - a.y) / d.y); }
+    if (d.y < 0.0) { end = min(end, -a.y / d.y); }
+    let dd = select(d, vec2<f32>(1.0e-5), abs(d) < vec2<f32>(1.0e-5));
+    let side = select(vec2<f32>(0.0), vec2<f32>(1.0), dd > vec2<f32>(0.0));
+    // Сдвиг за границу клетки — сотая точки.
+    let eps = 0.01 / max(max(abs(d.x), abs(d.y)), 1.0e-3);
+    // Своя точка луча не проверяется: из неё он выходит.
+    let c0 = floor(a.xy);
+    var u = min(min(((c0.x + side.x) - a.x) / dd.x, ((c0.y + side.y) - a.y) / dd.y), end) + eps;
+    var level = 0;
+    var hit = -1.0;
+    var behind = -1.0;
+    for (var i = 0; i < SSR_STEPS; i = i + 1) {
+        if (u >= end) {
+            break;
+        }
+        let scale = exp2(f32(level));
+        let cell = floor((a.xy + d * u) / scale);
+        let exit = min(min(((cell.x + side.x) * scale - a.x) / dd.x, ((cell.y + side.y) * scale - a.y) / dd.y), end);
+        let last = max(vec2<i32>(size) >> vec2<u32>(u32(level)), vec2<i32>(1)) - 1;
+        let near = textureLoad(ssr_history, min(vec2<i32>(cell), last), level).a;
+        let z_in = 1.0 / mix(k0, k1, u);
+        let z_out = 1.0 / mix(k0, k1, exit);
+        if (max(z_in, z_out) < near) {
+            u = exit + eps;
+            level = min(level + 1, levels - 1);
+        } else if (level > 0) {
+            level = level - 1;
+        } else if (min(z_in, z_out) <= near + max(0.6, near * 0.03) + abs(z_out - z_in)) {
+            // Точка, где луч входит в поверхность: обратная глубина линейна по отрезку.
+            hit = u;
+            if (abs(k1 - k0) > 1.0e-9) {
+                hit = clamp((1.0 / near - k0) / (k1 - k0), u, exit);
+            }
+            break;
         } else {
-            a = m;
+            if (behind < 0.0) {
+                behind = u;
+            }
+            u = exit + eps;
         }
     }
-    let uv = ssr_project(p + r * b).xy;
-    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let w = smoothstep(0.0, 0.06, edge) * (1.0 - smoothstep(500.0, 800.0, b));
-    return vec4<f32>(textureSampleLevel(ssr_history, lightmap_sampler, uv, 0.0).rgb, w);
+    if (hit < 0.0) {
+        // Шаги кончились посреди пути — неизвестно, что там: промах.
+        if (u < end) {
+            return vec4<f32>(0.0);
+        }
+        // Луч прошёл весь путь: в его направлении на экране небо — небо кадра.
+        let ci = g.prev_view_proj * vec4<f32>(r, 0.0);
+        if (ci.w > 1.0e-4) {
+            let uv = vec2<f32>(ci.x / ci.w * 0.5 + 0.5, 0.5 - ci.y / ci.w * 0.5);
+            if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && textureLoad(ssr_history, vec2<i32>(uv * size), 0).a > 30000.0) {
+                return vec4<f32>(textureSampleLevel(ssr_history, lightmap_sampler, uv, 0.0).rgb, ssr_edge(uv));
+            }
+        }
+        // Неба нет — первое, за чем луч прошёл (в замкнутом месте это стена за щелью кадра), иначе промах.
+        if (behind < 0.0) {
+            return vec4<f32>(0.0);
+        }
+        hit = behind;
+    }
+    let uv = (a.xy + d * hit) / size;
+    return vec4<f32>(textureSampleLevel(ssr_history, lightmap_sampler, uv, 0.0).rgb, ssr_edge(uv));
 }
 
 // Лёгкие отражения (опция «Отражения» — небо): небо погоды над горизонтом, туман у него, земля под точкой снизу
