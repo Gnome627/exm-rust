@@ -1442,6 +1442,9 @@ impl Hud {
         }
         if let Some(c) = self.cursor.as_mut() {
             c.update(drive.capturing(), game.death.lock_timeout);
+            // Катсцена прячет курсор-прицел с самого начала, ещё до затемнения (`CinematicInit`: `SetCursorShow(false)`),
+            // а главное окно с остальным интерфейсом — только после него (issue #11).
+            self.ui.show(c.wnd, !cine.cursor_hidden);
         }
         if let Some(w) = self.weapons.as_mut() {
             w.update(&mut self.ui, &drive.player_guns());
@@ -1522,7 +1525,7 @@ impl Hud {
                 }
             }
             // Кольцо захвата поверх креста прицела (`SmartCursorWnd::OnPaint`).
-            if let Some(c) = self.cursor.as_ref().filter(|c| c.wnd == id) {
+            if let Some(c) = self.cursor.as_ref().filter(|c| c.wnd == id && self.ui.wnds[id].style & WS_IS_VISIBLE != 0) {
                 c.sprites(original, out);
             }
             if let Some(inv) = self.inventory.as_ref() {

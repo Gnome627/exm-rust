@@ -4403,10 +4403,16 @@ impl Drive {
             (self.seen, self.seen_for, self.locked) = (None, 0.0, None);
             return;
         }
-        let seen = match self.physics.bullet_ray(Some(&self.player.car), &[], self.look_from, self.look_dir, AIM_REACH).map(|h| h.1) {
-            Some(physics::Hit::Car(c)) => self.owner_of(c).map(|o| o.0),
-            Some(physics::Hit::Placement(p)) => level.placements[p].owner.map(Who::Turret),
-            _ => None,
+        // Кого видно под прицелом (`m_seenObjId`), ищется только в режиме игры (`_UpdateSeenObjAndWeapons` →
+        // `bIsMousePointing`); в катсцене остаётся прежний.
+        let seen = if self.cinematic_mode() {
+            self.seen
+        } else {
+            match self.physics.bullet_ray(Some(&self.player.car), &[], self.look_from, self.look_dir, AIM_REACH).map(|h| h.1) {
+                Some(physics::Hit::Car(c)) => self.owner_of(c).map(|o| o.0),
+                Some(physics::Hit::Placement(p)) => level.placements[p].owner.map(Who::Turret),
+                _ => None,
+            }
         }
         .filter(|&w| self.alive(w));
         match seen {
@@ -6384,7 +6390,9 @@ impl Drive {
         // `Player::Update`: объект сведений ищется раз в `InfoObjUpdateTimeout`.
         if self.info_timer >= game.death.info_update_timeout {
             self.info_timer = 0.0;
-            self.info = self.find_info(game, level);
+            // Конус наводится только мышью в режиме игры (`InfoCone::SetVehicleId` → `bIsMousePointing`): в катсцене,
+            // и на её затемнении входа тоже, объекта сведений нет.
+            self.info = if self.cinematic_mode() { None } else { self.find_info(game, level) };
         } else {
             self.info_timer += physics::STEP;
         }

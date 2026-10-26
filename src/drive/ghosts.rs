@@ -628,7 +628,7 @@ impl Drive {
                 _ => hint.to_string(),
             });
         }
-        Some(crate::cinematic::View { panel: c.panel, scroll: scroll_msg.is_some(), text, message, scroll_msg, scroll_time: c.scroll_time, fade: c.fade, gui_hidden: c.gui_hidden })
+        Some(crate::cinematic::View { panel: c.panel, scroll: scroll_msg.is_some(), text, message, scroll_msg, scroll_time: c.scroll_time, fade: c.fade, gui_hidden: c.gui_hidden, cursor_hidden: true })
     }
 
     /// Гость нажал пропуск в катсцене хоста: пропускает только хост — подсказка в панели.

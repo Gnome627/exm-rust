@@ -634,6 +634,9 @@ pub struct Cinematic {
     /// катсцены (окно 18) и затемнение (окно 19) на экране.
     pub gui_shown: bool,
     pub close_modals: bool,
+    /// Курсор игры — он же прицел (`SetCursorShow`): гаснет сразу в `CinematicInit`, до затемнения, и
+    /// возвращается только в конце `CINEMATIC_EXIT_FADE_IN` последнего ролика.
+    pub cursor_shown: bool,
     pub panel_shown: bool,
     pub fade_shown: bool,
     fade_panel_period: f32,
@@ -666,6 +669,7 @@ impl Cinematic {
             cam: Cam::default(),
             gui_shown: true,
             close_modals: false,
+            cursor_shown: true,
             panel_shown: false,
             fade_shown: false,
             fade_panel_period: fade_period,
@@ -938,6 +942,7 @@ impl Cinematic {
     /// с затемнения входа, затемнение на экране.
     fn init(&mut self) {
         self.in_cinematic = true;
+        self.cursor_shown = false;
         self.mode = Mode::Cinematic;
         self.play_time = 0;
         self.fade_start = 0;
@@ -1087,6 +1092,7 @@ impl Cinematic {
                     self.start();
                 } else {
                     self.load_defaults();
+                    self.cursor_shown = true;
                 }
                 true
             }
@@ -1154,6 +1160,7 @@ impl Cinematic {
         self.gui_shown = true;
         self.mode = Mode::Game;
         self.load_defaults();
+        self.cursor_shown = true;
     }
 
     /// Катсцена ведёт камеру или держит её (режим катсцены).
@@ -1173,6 +1180,7 @@ impl Cinematic {
             scroll_time: p.scroll_time,
             fade: self.fade_shown.then(|| self.fade_alpha() as u8),
             gui_hidden: !self.gui_shown,
+            cursor_hidden: !self.cursor_shown,
         }
     }
 }
@@ -1191,6 +1199,8 @@ pub struct View {
     pub scroll_time: f32,
     pub fade: Option<u8>,
     pub gui_hidden: bool,
+    /// Курсор-прицел спрятан (`SetCursorShow(false)`).
+    pub cursor_hidden: bool,
 }
 
 #[cfg(test)]
@@ -1265,5 +1275,34 @@ mod tests {
         c.handle(1.0);
         assert!(c.events.contains(&Event::Skip));
         assert_eq!(c.state, State::ExitFadeIn);
+    }
+
+    /// Курсор-прицел (`SetCursorShow`): гаснет сразу при входе, пока интерфейс ещё на экране, и возвращается
+    /// только в конце затемнения выхода — позже интерфейса (issue #11).
+    #[test]
+    fn cursor_hidden_from_init_to_exit_fade_in() {
+        let mut c = Cinematic::new(1.0, 0.7, Panel::default());
+        c.paths.insert("p".into(), path(&[(Vec3::ZERO, 1.0)]));
+        assert!(c.cursor_shown);
+        c.change_mode(true);
+        c.cur.flags = 3;
+        c.set_path("p");
+        c.play(2.0);
+        c.start();
+        c.handle(0.5);
+        assert_eq!(c.state, State::EnterFadeOut);
+        assert!(c.gui_shown && !c.cursor_shown);
+        let mut t = 0.0f32;
+        while c.state != State::ExitFadeIn && t < 10.0 {
+            c.handle(0.1);
+            t += 0.1;
+            assert!(!c.cursor_shown);
+        }
+        assert!(c.gui_shown && !c.cursor_shown);
+        while c.state != State::NotInited && t < 20.0 {
+            c.handle(0.1);
+            t += 0.1;
+        }
+        assert!(c.cursor_shown);
     }
 }

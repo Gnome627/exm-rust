@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.54";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.55";
 
 mod camera;
 mod cinematic;
@@ -728,7 +728,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         camera.pos = cp;
                         camera.look_at(ct);
                     }
-                    drive.input.firing = args.fire && now >= args.fire_from;
+                    // Как в окне: в катсцене (и на её затемнении входа) гашетка не действует.
+                    drive.input.firing = args.fire && now >= args.fire_from && !drive.in_cinematic();
                     // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
                     drive.input.fire_groups = [drive.input.firing; crate::weapongroups::GROUPS];
                     let mode = if !menu.in_game { 2 } else { usize::from(drive.in_cinematic()) };
