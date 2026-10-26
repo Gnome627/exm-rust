@@ -824,7 +824,7 @@ impl Menu {
                 "ButtonWnd" => Kind::Button,
                 "CheckWnd" => Kind::Check(wnd.attr("isChecked").is_some_and(|v| v.trim() == "1")),
                 "SliderWnd" => Kind::Slider { min: 0, max: 10, cur: 0 },
-                "ComboBoxWnd" => Kind::Combo(Combo { wnd: Some(id), items: Vec::new(), sel: 0, open: false }),
+                "ComboBoxWnd" => Kind::Combo(Combo { wnd: Some(id), items: Vec::new(), sel: 0, open: false, top: 0 }),
                 // Списки раскладки и сейвов — свои (`BindKeysList`, `SaveList`: строки — окна), не списки строк.
                 "StringsListBoxWnd" if wnd.name != "lstBindings" && wnd.name != "wndSaveList" => Kind::List { items: Vec::new(), sel: None, last: (-1.0, None) },
                 "EditWnd" => Kind::Edit(String::new()),
@@ -1744,6 +1744,14 @@ impl Menu {
                 }
             }
             "wheel" => {
+                // Открытый список под мышью листается (колесо вверх — к началу).
+                let hit = self.widget_at(x, y);
+                if let Some(Widget { kind: Kind::Combo(c), .. }) = hit.and_then(|h| self.widgets.get_mut(&h)) {
+                    if c.open {
+                        c.scroll(&self.ui, -steps.signum() as i32 * steps.abs().ceil().max(1.0) as i32);
+                        return;
+                    }
+                }
                 if let Some(l) = self.bind_list() {
                     if inside(&self.ui.screen_rect(l), x, y) {
                         self.scroll_to(self.options.as_ref().map_or(0.0, |o| o.scroll) - steps * BIND_ITEM_H);

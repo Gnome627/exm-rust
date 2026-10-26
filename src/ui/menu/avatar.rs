@@ -75,6 +75,8 @@ pub(super) struct AvatarWnd {
     pub wnd: usize,
     view: Option<ModelWnd>,
     model_cb: Option<usize>,
+    /// Облик — номер вводится руками (обликов у модели бывают тысячи), рядом — «из N».
+    cfg_edit: Option<usize>,
     cfg_lbl: Option<usize>,
     skin_lbl: Option<usize>,
     pub models: Vec<String>,
@@ -84,8 +86,8 @@ pub(super) struct AvatarWnd {
 
 impl Menu {
     /// Окно выбора аватара: копия окна сложности без детей (затемнение во весь экран), в рамке — заголовок, модель во
-    /// вьюпорте (кадр портрета титров, вращается), строки «Модель» (список), «Облик» и «Скин» (◄ номер из скольких ►),
-    /// внизу «Случайно» и «Готово».
+    /// вьюпорте (кадр портрета титров, анфас — решение пользователя 26.10.2026), строки «Модель» (список), «Облик»
+    /// (поле номера и «из скольких»), «Скин» (◄ номер из скольких ►), внизу «Случайно» и «Готово».
     pub(super) fn build_avatar(&mut self, game: &Game) {
         let Some((d, cb)) = self.difficulty else { return };
         let find = |m: &Menu, n: &str| m.ui.find(d, n);
@@ -98,7 +100,7 @@ impl Menu {
         let w = self.ui.wnds.len();
         self.ui.wnds.push(root);
         const W: f32 = 680.0;
-        const H: f32 = 712.0;
+        const H: f32 = 752.0;
         const FIELD_W: f32 = 334.0;
         let f = self.ui.wnds[frame].bounds;
         let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
@@ -115,9 +117,12 @@ impl Menu {
         copy(self, title_pat, "", "Аватар", Rect::new(left, y0 + 32.0, inner, 70.0));
         let view = portrait.map(|p| {
             let id = copy(self, p, "wndAvatarView", "", Rect::new(cx - 170.0, y0 + 112.0, 340.0, 320.0));
-            // Поясной кадр образца, как портреты в баре; медленно вращается — видно облик со всех сторон.
+            // Поясной кадр образца, как портреты в баре: анфас, не вращается. Модель вдвое дальше и вдвое крупнее —
+            // кадр тот же, а ближняя плоскость отсечения относительно вдвое ближе: у масок с длинным носом он не
+            // срезается.
             let mut v = ModelWnd::npc(&self.ui, id);
-            v.rotate = true;
+            v.default_translation *= 2.0;
+            v.scale *= 2.0;
             v
         });
         let rows = [y0 + 446.0, y0 + 504.0, y0 + 562.0];
@@ -128,23 +133,32 @@ impl Menu {
         });
         lbl(self, "Модель", Rect::new(left, rows[0], field_x - left - 16.0, 36.0), text::TF_RIGHT);
         let model_cb = Some(copy(self, cb, "cbAvatarModel", "", Rect::new(field_x, rows[0], FIELD_W, 51.0)));
-        let mut values = [None; 2];
-        for (k, (title, prev, next)) in [("Облик", "btnCfgPrev", "btnCfgNext"), ("Скин", "btnSkinPrev", "btnSkinNext")].into_iter().enumerate() {
-            let y = rows[k + 1];
-            lbl(self, title, Rect::new(left, y, field_x - left - 16.0, 51.0), text::TF_RIGHT);
-            for (name, caption, x) in [(prev, "<", field_x), (next, ">", field_x + FIELD_W - 60.0)] {
-                let b = copy(self, btn, name, "", Rect::new(x, y + 3.0, 60.0, 45.0));
-                if let Some(wd) = self.widgets.get_mut(&b) {
-                    wd.caption = caption.into();
-                }
+        // Облик: поле номера (образец — поле имени нового профиля) и «из N».
+        lbl(self, "Облик", Rect::new(left, rows[1], field_x - left - 16.0, 51.0), text::TF_RIGHT);
+        let cfg_edit = self.new_profile_wnd.and_then(|w| self.ui.find(w, "editName")).map(|e| {
+            let mut c = self.ui.wnds[e].clone();
+            (c.children, c.name, c.caption, c.bounds) = (Vec::new(), "editAvatarCfg".into(), String::new(), Rect::new(field_x, rows[1], 120.0, 51.0));
+            c.style &= !super::WS_EDIT_QUICK_ERASE;
+            let id = self.ui.add(c, w);
+            self.register(game, id);
+            id
+        });
+        let cfg_lbl = lbl(self, "", Rect::new(field_x + 136.0, rows[1], FIELD_W - 136.0, 51.0), text::TF_LEFT);
+        // Скин: ◄ номер из скольких ► (скинов мало).
+        let y = rows[2];
+        lbl(self, "Скин", Rect::new(left, y, field_x - left - 16.0, 51.0), text::TF_RIGHT);
+        for (name, caption, x) in [("btnSkinPrev", "<", field_x), ("btnSkinNext", ">", field_x + FIELD_W - 60.0)] {
+            let b = copy(self, btn, name, "", Rect::new(x, y + 3.0, 60.0, 45.0));
+            if let Some(wd) = self.widgets.get_mut(&b) {
+                wd.caption = caption.into();
             }
-            values[k] = lbl(self, "", Rect::new(field_x + 60.0, y, FIELD_W - 120.0, 51.0), text::TF_CENTER);
         }
+        let skin_lbl = lbl(self, "", Rect::new(field_x + 60.0, y, FIELD_W - 120.0, 51.0), text::TF_CENTER);
         if let Some(s) = sep {
-            copy(self, s, "", "", Rect::new(left, y0 + 626.0, inner, 3.0));
+            copy(self, s, "", "", Rect::new(left, y0 + 641.0, inner, 3.0));
             copy(self, s, "", "", Rect::new(left, y0 + 102.0, inner, 3.0));
         }
-        let (bw, by) = (self.ui.wnds[btn].bounds.w, y0 + 641.0);
+        let (bw, by) = (self.ui.wnds[btn].bounds.w, y0 + 656.0);
         for (name, caption, x) in [("btnAvatarRandom", "Случайно", cx - 10.0 - bw), ("btnAvatarOk", "Готово", cx + 10.0)] {
             let b = copy(self, btn, name, "", Rect::new(x, by, bw, 45.0));
             self.ui.wnds[b].tip.clear();
@@ -157,7 +171,7 @@ impl Menu {
         }
         // Рамка — последней: последний ребёнок рисуется ниже всех.
         copy(self, frame, "", "", Rect::new(x0, y0, W, H));
-        self.avatar = Some(AvatarWnd { wnd: w, view, model_cb, cfg_lbl: values[0], skin_lbl: values[1], models: models(game), cur: Avatar::default(), rand: crate::combat::Rand::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())) });
+        self.avatar = Some(AvatarWnd { wnd: w, view, model_cb, cfg_edit, cfg_lbl, skin_lbl, models: models(game), cur: Avatar::default(), rand: crate::combat::Rand::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())) });
     }
 
     /// Аватар профиля (`Settings::coop_avatar`), а нет или модели такой нет — случайный (и он запоминается).
@@ -193,27 +207,41 @@ impl Menu {
         let a = aw.cur.clone();
         let names: Vec<String> = aw.models.iter().map(|m| title(m)).collect();
         let sel = aw.models.iter().position(|m| *m == a.model).unwrap_or(0);
-        let (cb, cfg_lbl, skin_lbl) = (aw.model_cb, aw.cfg_lbl, aw.skin_lbl);
+        let (cb, cfg_edit, cfg_lbl, skin_lbl) = (aw.model_cb, aw.cfg_edit, aw.cfg_lbl, aw.skin_lbl);
         if let Some(v) = aw.view.as_mut() {
             if !v.npc_setup(&a.model, a.skin, a.cfg, &mut aw.rand) {
                 v.clear(&mut self.ui);
             }
         }
         self.set_combo(cb, names, sel);
-        for (l, n, of) in [(cfg_lbl, a.cfg, cfgs), (skin_lbl, a.skin, skins)] {
-            if let Some(l) = l {
-                self.ui.wnds[l].caption = format!("{} из {of}", n + 1);
-            }
+        if let Some(l) = skin_lbl {
+            self.ui.wnds[l].caption = format!("{} из {skins}", a.skin + 1);
+        }
+        if let Some(l) = cfg_lbl {
+            self.ui.wnds[l].caption = format!("из {cfgs}");
+        }
+        // Поле облика — номером, если в нём не он же (набираемое руками не трогается).
+        if self.edit_text(cfg_edit).trim().parse::<usize>().ok() != Some(a.cfg + 1) {
+            self.set_edit(cfg_edit, (a.cfg + 1).to_string());
+        }
+    }
+
+    /// Номер облика, набранный в поле: годный (1…N) и другой — облик сменился.
+    fn avatar_typed(&mut self) {
+        let Some(aw) = self.avatar.as_ref() else { return };
+        let (_, cfgs) = counts(&aw.cur.model);
+        let Some(n) = self.edit_text(aw.cfg_edit).trim().parse::<usize>().ok().filter(|&n| n >= 1 && n <= cfgs) else { return };
+        if n - 1 != aw.cur.cfg {
+            self.avatar.as_mut().unwrap().cur.cfg = n - 1;
+            self.avatar_apply();
         }
     }
 
     /// Кнопки окна аватара.
     pub(super) fn avatar_click(&mut self, name: &str) {
         let Some(aw) = self.avatar.as_mut() else { return };
-        let (skins, cfgs) = counts(&aw.cur.model);
+        let (skins, _) = counts(&aw.cur.model);
         match name {
-            "btnCfgPrev" => aw.cur.cfg = (aw.cur.cfg + cfgs - 1) % cfgs,
-            "btnCfgNext" => aw.cur.cfg = (aw.cur.cfg + 1) % cfgs,
             "btnSkinPrev" => aw.cur.skin = (aw.cur.skin + skins - 1) % skins,
             "btnSkinNext" => aw.cur.skin = (aw.cur.skin + 1) % skins,
             "btnAvatarRandom" => aw.cur = random(&aw.models, &mut aw.rand),
@@ -252,6 +280,7 @@ impl Menu {
     /// Кадр окна аватара и портретов меню паузы.
     pub(super) fn avatar_frame(&mut self) {
         if self.top() == Some(Top::Avatar) {
+            self.avatar_typed();
             if let Some(aw) = self.avatar.as_mut() {
                 if let Some(v) = aw.view.as_mut() {
                     v.npc_update(&mut aw.rand);

@@ -25,6 +25,9 @@ pub struct Combo {
     pub items: Vec<(i32, String, String)>,
     pub sel: usize,
     pub open: bool,
+    /// Первый видимый пункт открытого списка: пунктов больше, чем влезает в `maxListHeight`, — список листается
+    /// колесом мыши (у оригинала у списков карт пунктов всегда мало; список моделей аватара — длинный).
+    pub top: usize,
 }
 
 impl Combo {
@@ -34,7 +37,7 @@ impl Combo {
         if let Some(c) = wnd {
             ui.wnds[c].caption.clear();
         }
-        Combo { wnd, items: Vec::new(), sel: 0, open: false }
+        Combo { wnd, items: Vec::new(), sel: 0, open: false, top: 0 }
     }
 
     /// Выбранный пункт.
@@ -85,14 +88,37 @@ impl Combo {
         if self.open && inside(&list, x, y) {
             let bar = ui.pane_bar_used(&ui.wnds[self.wnd?].pane, 0);
             let i = ((y - list.y - bar) / item_h).floor();
-            return (i >= 0.0 && (i as usize) < self.items.len()).then_some(ComboHit::Item(i as usize));
+            let i = i as usize + self.top;
+            return (i < self.items.len() && y >= list.y + bar).then_some(ComboHit::Item(i));
         }
         inside(&text, x, y).then_some(ComboHit::Text)
+    }
+
+    /// Сколько пунктов видно в открытом списке.
+    fn visible(&self, ui: &Ui) -> usize {
+        self.geom(ui).map_or(0, |(_, list, item_h)| {
+            let bar = self.wnd.map_or(0.0, |c| ui.pane_bar_used(&ui.wnds[c].pane, 0));
+            (((list.h - bar * 2.0) / item_h).round() as usize).max(1)
+        })
+    }
+
+    /// Колесо мыши над открытым списком: на столько пунктов (вниз — положительное).
+    pub fn scroll(&mut self, ui: &Ui, steps: i32) {
+        let max = self.items.len().saturating_sub(self.visible(ui));
+        self.top = (self.top as i64 + steps as i64).clamp(0, max as i64) as usize;
     }
 
     /// `ComboBoxWnd::SetState`: окно растёт на высоту открытого списка (`RecalcSelfBounds`).
     pub fn set_open(&mut self, ui: &mut Ui, open: bool) {
         self.open = open;
+        // Открытый — с выбранным пунктом на виду.
+        if open {
+            let n = self.visible(ui);
+            if self.sel < self.top || self.sel >= self.top + n {
+                self.top = self.sel.saturating_sub(n / 2);
+            }
+            self.scroll(ui, 0);
+        }
         if let (Some((text, list, _)), Some(c)) = (self.geom(ui), self.wnd) {
             ui.wnds[c].bounds.h = text.h + if open { list.h } else { 0.0 };
         }
@@ -147,8 +173,8 @@ impl Combo {
             let bar = ui.pane_bar_used(&w.pane, 0);
             let clip = clipped.intersect(&list_r);
             if let Some(f) = ui.fonts.get(font) {
-                for (i, (_, _, caption)) in self.items.iter().enumerate() {
-                    let y = list_r.y + bar + i as f32 * item_h;
+                for (i, (_, _, caption)) in self.items.iter().enumerate().skip(self.top).take(self.visible(ui)) {
+                    let y = list_r.y + bar + (i - self.top) as f32 * item_h;
                     let row = Rect::new(list_r.x, y, list_r.w, item_h);
                     let c = if inside(&row, mouse.0, mouse.1) || i == self.sel { 0xFF23_781B } else { text_color };
                     let line = text::Line { x: list_r.x + bar + COMBO_SPACE, y, text: format!("@{c:08x}{caption}"), color: 0xFFFF_FFFF };
