@@ -231,6 +231,9 @@ pub struct GarageView {
     /// Сеть (`netshop`): кабины, кузова и машины прилавка, за которые сейчас идёт сделка у другого игрока, — его ник.
     /// Строка подписана им, кнопка покупки выключена (решение пользователя 26.10.2026). Ставит окно снаряжения.
     pub busy: HashMap<i32, String>,
+    /// Сеть (`netshop`): прилавки ведёт хост и они меняются под открытым списком. Ставит окно снаряжения; в одиночной
+    /// игре — нет, и список ведёт себя как у оригинала.
+    pub net: bool,
 }
 
 /// Подпись детали или машины прилавка, за которую идёт сделка у другого игрока (сеть).
@@ -402,7 +405,7 @@ impl GarageView {
         let slider_tex = [tex("sliderLeft"), tex("sliderRight"), tex("sliderBody"), tex("sliderThumb")];
         let slider_ratio = schema.as_ref().and_then(|s| s.attr("sliderNotchWidthRatio")).and_then(|v| v.trim().parse().ok()).unwrap_or(1.0);
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false, services, svc: None, slider_tex, slider_ratio, dragging: None, busy: HashMap::new() })
+        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false, services, svc: None, slider_tex, slider_ratio, dragging: None, busy: HashMap::new(), net: false })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
@@ -1005,8 +1008,8 @@ impl GarageView {
             self.close_list(ui);
         }
         // Открытый список деталей: прилавок сменился (сеть: прилавки хоста, `netshop`; у оригинала список строится при
-        // открытии, и прилавок под ним не меняется) — строки заново.
-        if let Some(i) = self.cur {
+        // открытии, и прилавок под ним не меняется) — строки заново. Только в сети.
+        if let Some(i) = self.cur.filter(|_| self.net) {
             let resource = if self.lists[i].kind == TradeKind::Cabin { "CABIN" } else { "BASKET" };
             if g::compatible_parts(game, world, building, vehicle, resource) != self.lists[i].rows.iter().map(|r| r.obj).collect::<Vec<_>>() {
                 self.lists[i].sel = None;

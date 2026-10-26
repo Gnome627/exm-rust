@@ -2294,6 +2294,9 @@ impl Inventory {
         if !script.shared.borrow().net_shop.on {
             return;
         }
+        if let Some(g) = self.garage.as_mut() {
+            g.net = true;
+        }
         if let Some((obj, key, asked)) = self.pending_buy.clone() {
             let (granted, denied) = {
                 let st = &script.shared.borrow().net_shop;
