@@ -590,6 +590,8 @@ pub struct InfoStatus {
     pub durability: Option<(f32, f32)>,
     pub resist: [f32; 3],
     pub distance: f32,
+    /// Сеть: машина другого игрока — его ник (окно пишет его вместо имени машины).
+    pub nick: Option<String>,
 }
 
 /// Машина или турель для радара: где, отношение её группировки к игроку (`CheckTolerance`), на
@@ -4487,6 +4489,8 @@ impl Drive {
         let sh = script.shared.borrow();
         let entity = self.entity_of(who).and_then(|id| sh.world.get(id));
         let (name, prototype) = entity.map_or((String::new(), String::new()), |e| (e.name.clone(), e.prototype.clone()));
+        // Сеть: призрак без записи реестра (машина ИИ хоста у гостя) — имя и прототип владельца; машина игрока — с ником.
+        let (name, prototype, nick) = self.ghost_title(who, name, prototype);
         let (health, durability, resist) = match who {
             Who::Turret(t) => ((self.target_health[t].max(0.0), level.targets[t].max_health), None, [0.0; 3]),
             _ => {
@@ -4514,6 +4518,7 @@ impl Drive {
             durability,
             resist,
             distance: self.center(who, level).distance(self.physics.car_transform(&self.player.car).w_axis.truncate()),
+            nick,
         })
     }
 

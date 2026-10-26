@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.50";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.51";
 
 mod camera;
 mod cinematic;
@@ -1217,6 +1217,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 }
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
+                hud.nameplates(&drive, &camera, renderer.width() as f32 / renderer.height().max(1) as f32);
                 print_journal(&drive, &hud);
                 // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).
                 renderer.ui.sprites = if menu.open() || !menu.in_game { menu.sprites() } else { hud.sprites() };
@@ -2778,6 +2779,7 @@ impl App {
                         if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
                             hud.animate(self.frame_dt);
                             hud.update(drive, &self.game, &self.level);
+                            hud.nameplates(drive, &state.camera, state.renderer.width() as f32 / state.renderer.height().max(1) as f32);
                             state.renderer.ui.sprites = hud.sprites();
                         }
                         // В главном меню и в меню игры интерфейса езды нет (`OnChangeGameMenuMode`).

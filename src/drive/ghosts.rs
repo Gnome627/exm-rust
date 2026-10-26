@@ -148,6 +148,8 @@ pub struct Ghost {
     outfit: Option<net::Outfit>,
     wear: Option<net::Wear>,
     wear_dirty: bool,
+    /// Надетый скин владельца (`Outfit::skin`).
+    skin: Option<i32>,
     /// Принятые позы со временем владельца (номер шага × `STEP`) по возрастанию.
     poses: VecDeque<(f64, net::Pose)>,
     /// Время владельца минус наше время приёма: наименьшее (самый быстрый пакет), медленно ползёт вверх — так часы
@@ -170,7 +172,7 @@ pub struct Ghost {
 
 impl Ghost {
     fn new(id: net::NetId, key: u32) -> Ghost {
-        Ghost { id, key, nick: String::new(), slot: None, built: None, outfit: None, wear: None, wear_dirty: false, poses: VecDeque::new(), offset: None, placed: false, cine_hid: false, pass: false, heard: 0.0, gone: false, entity: None }
+        Ghost { id, key, nick: String::new(), slot: None, built: None, outfit: None, wear: None, wear_dirty: false, skin: None, poses: VecDeque::new(), offset: None, placed: false, cine_hid: false, pass: false, heard: 0.0, gone: false, entity: None }
     }
 
     pub fn last(&self) -> Option<&net::Pose> {
@@ -488,10 +490,14 @@ impl Drive {
             let Some(p) = self.pose_of(who, me, key, step, map) else { continue };
             let props = self.outfit_props(who);
             let u = self.unit(who).unwrap();
-            let due = self.net.as_ref().unwrap().sent_outfit.get(&key).is_none_or(|&(h, at)| h != p.outfit || step.wrapping_sub(at) >= OUTFIT_EVERY);
+            // Скин — не в свёртке позы, но сменился — снаряжение уходит сразу (призрак переоденется).
+            let sent = p.outfit ^ (u.skin as u32).rotate_left(16);
+            let due = self.net.as_ref().unwrap().sent_outfit.get(&key).is_none_or(|&(h, at)| h != sent || step.wrapping_sub(at) >= OUTFIT_EVERY);
             if due {
-                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props });
-                self.net.as_mut().unwrap().sent_outfit.insert(key, (p.outfit, step));
+                let name = if key == 0 { String::new() } else { self.entity_of(who).and_then(|id| self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()))).unwrap_or_default() };
+                let u = self.unit(who).unwrap();
+                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin: u.skin, name });
+                self.net.as_mut().unwrap().sent_outfit.insert(key, (sent, step));
             }
             out.poses.push(p);
         }
@@ -574,6 +580,33 @@ impl Drive {
         }
         // У гостя противники — хоста: свои машины ИИ и турели урона не наносят.
         !(!host && matches!(attacker, Some(Who::Other(_) | Who::Turret(_))))
+    }
+
+    /// Сеть: ники над машинами других игроков (`Hud::nameplates`) — ник и точка над крышей.
+    pub fn net_nameplates(&self) -> Vec<(String, Vec3)> {
+        self.ghosts
+            .iter()
+            .filter(|g| g.key == 0 && !g.gone)
+            .filter_map(|g| {
+                let u = &self.others[g.slot?];
+                if u.hidden || u.gone || u.dead {
+                    return None;
+                }
+                let at = self.physics.car_transform(&u.car).w_axis.truncate() + Vec3::Y * (u.size.y + 1.0);
+                Some((if g.nick.is_empty() { g.id.as_str().to_string() } else { g.nick.clone() }, at))
+            })
+            .collect()
+    }
+
+    /// Окну сведений о цели (`info_status`): у призрака имя и прототип — от владельца, если своих в реестре нет; машина
+    /// другого игрока — с его ником.
+    pub(super) fn ghost_title(&self, who: Who, name: String, prototype: String) -> (String, String, Option<String>) {
+        let Who::Other(slot) = who else { return (name, prototype, None) };
+        let Some(g) = self.ghosts.iter().find(|g| g.slot == Some(slot) && !g.gone) else { return (name, prototype, None) };
+        let name = if name.is_empty() { g.outfit.as_ref().map_or(name, |o| o.name.clone()) } else { name };
+        let prototype = if prototype.is_empty() { self.others[slot].prototype.clone() } else { prototype };
+        let nick = (g.key == 0).then(|| if g.nick.is_empty() { g.id.as_str().to_string() } else { g.nick.clone() });
+        (name, prototype, nick)
     }
 
     /// Катсцена хоста идёт (у гостя).
@@ -887,7 +920,8 @@ impl Drive {
             if g.gone || stale > STALE {
                 continue;
             }
-            let Some(p) = g.last() else { continue };
+            let Some(p) = g.last().cloned() else { continue };
+            let p = &p;
             // Снаряжение: то, что совпало со свёрткой позы; нет такого — по прототипу, пока не придёт.
             let outfit = g.outfit.as_ref().filter(|o| o.proto == p.proto && net::Outfit::hash(&o.proto, &o.parts, &o.props) == p.outfit);
             let parts = outfit.map(|o| o.parts.clone());
@@ -895,6 +929,20 @@ impl Drive {
             let want = (p.proto.clone(), if parts.is_some() { p.outfit } else { 0 });
             let revived = g.slot.is_some_and(|s| self.others[s].dead) && p.alive;
             let rebuild = g.built.as_ref() != Some(&want) && (g.built.as_ref().is_none_or(|b| b.0 != want.0) || parts.is_some());
+            // Скин владельца — призраку (и записи реестра у хоста: `sync_skins` надевает её номер).
+            let skin = g.outfit.as_ref().map(|o| o.skin).filter(|&s| s >= 0);
+            if let (Some(slot), Some(s), false) = (g.slot, skin, revived || rebuild) {
+                if self.ghosts[gi].skin != Some(s) && !self.others[slot].dead {
+                    self.others[slot].skin_pending = Some(s);
+                    self.ghosts[gi].skin = Some(s);
+                    if let (Some(id), Some(script)) = (self.ghosts[gi].entity, self.script.as_ref()) {
+                        if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                            e.skin = s;
+                        }
+                    }
+                }
+            }
+            let g = &self.ghosts[gi];
             if !(g.slot.is_none() || revived || rebuild) {
                 continue;
             }
@@ -917,6 +965,9 @@ impl Drive {
             let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, belong);
             unit.prototype = want.0.clone();
             unit.remote = true;
+            if let Some(s) = skin {
+                unit.skin_pending = Some(s);
+            }
             unit.car.remote = Some(steer);
             unit.health = health.clamp(0.0, unit.max_health);
             let slot = match self.ghosts[gi].slot.or_else(|| self.net.as_mut().unwrap().free.pop()) {
@@ -937,6 +988,7 @@ impl Drive {
             g.pass = false;
             // Пересобранный — износ заново.
             g.wear_dirty = g.wear.is_some();
+            g.skin = skin;
             println!("сеть: призрак {} ({}:{}) — {} в ({:.1} {:.1} {:.1}){}{}", g.nick, g.id, g.key, want.0, pos.x, pos.y, pos.z, if parts.is_some() { ", снаряжение владельца" } else { "" }, if props.is_empty() { String::new() } else { format!(", аффиксы: {props:?}") });
             g.built = Some(want.clone());
             // У хоста машина другого игрока — объект реестра: её видят ИИ (враги нападают и на неё) и скрипты.
@@ -954,6 +1006,9 @@ impl Drive {
                     if let Some(e) = sh.world.get_mut(id) {
                         e.prototype = want.0.clone();
                         e.belong = belong;
+                        if let Some(s) = skin {
+                            e.skin = s;
+                        }
                         e.pos = pos;
                         e.kind = crate::world::Kind::Vehicle(Some(slot + 1));
                     }

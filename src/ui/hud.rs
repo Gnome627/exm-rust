@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Ники над машинами других игроков видны не дальше стольких метров от камеры.
+const PLATE_RANGE: f32 = 300.0;
+
 /// Главное окно езды (`MainGameInterfaceWnd`) и его дети в порядке вставки (`GameDataSetup`):
 /// первый ребёнок рисуется поверх остальных.
 const MAIN: &str = "IW_WND_MAIN_GAME_INTERFACE";
@@ -86,6 +89,10 @@ impl TargetInfo {
     /// группировки (`Belong_<N>_abb`).
     fn name(ui: &Ui, st: &InfoStatus) -> String {
         let full = ui.object_names.get(&st.name.to_ascii_lowercase()).or_else(|| ui.model_names.get(&st.prototype.to_ascii_lowercase())).cloned().unwrap_or_default();
+        // Сеть: машина другого игрока — «ник (машина)».
+        if let Some(nick) = st.nick.as_ref() {
+            return if full.is_empty() { nick.clone() } else { format!("{nick} ({full})") };
+        }
         let abb = ui.string(&format!("Belong_{}_abb", st.belong));
         if abb.is_empty() { full } else { format!("{full} ({abb})") }
     }
@@ -1154,6 +1161,8 @@ pub struct Hud {
     speedometer: Option<Speedometer>,
     cursor: Option<Cursor>,
     target: Option<TargetInfo>,
+    /// Сеть: окна ников над машинами других игроков (`nameplates`).
+    plates: Vec<usize>,
     radar: Option<Radar>,
     weapons: Option<WeaponList>,
     borders: Option<Borders>,
@@ -1251,7 +1260,7 @@ impl Hud {
         });
         let messages = windows.get("IW_WND_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, false));
         let important = windows.get("IW_WND_IMPORTANT_FADING_MSG_LIST").map(|&w| FadingList::new(&ui, w, true));
-        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, fade_under_panel: false, panel_was_open: false, asking: false, counter: None, boss: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
+        let mut hud = Hud { ui, fresh: true, windows, damage: DamageInfo::default(), speedometer: None, cursor: None, target: None, plates: Vec::new(), radar: None, weapons: None, borders, hits_seen: 0, main, nearby_chests, nearby_town, messages, important, started: Instant::now(), last_ms: 0, inventory: None, msgbox: None, script_ask: false, script_answer: None, passage_fade: None, fade_under_panel: false, panel_was_open: false, asking: false, counter: None, boss: None, cinema, help, help_screen_seen: None, hidden_by_user: false };
         hud.inventory = super::inventory::Inventory::new(game, &mut hud.ui);
         hud.setup_damage_info();
         hud.setup_speedometer();
@@ -1306,6 +1315,46 @@ impl Hud {
     }
 
     /// Обновить окна по состоянию игры (кадр интерфейса, `GameDataUpdate` 89).
+    /// Сеть: ники над машинами других игроков (решение пользователя 27.10.2026) — окна по образцу имени в сведениях о
+    /// цели, каждый кадр — в точке экрана над машиной; за камерой и дальше `PLATE_RANGE` не видны.
+    pub fn nameplates(&mut self, drive: &Drive, camera: &crate::camera::Camera, aspect: f32) {
+        let list = drive.net_nameplates();
+        if list.is_empty() && self.plates.is_empty() {
+            return;
+        }
+        let Some(pattern) = self.target.as_ref().map(|t| t.name) else { return };
+        let vp = camera.view_proj(aspect);
+        let origin = self.ui.screen_rect(self.main);
+        let (pw, ph) = (self.ui.wnds[pattern].bounds.w, self.ui.wnds[pattern].bounds.h);
+        let mut shown = 0;
+        for (nick, at) in list {
+            if at.distance(camera.pos) > PLATE_RANGE {
+                continue;
+            }
+            let c = vp * at.extend(1.0);
+            if c.w <= 0.01 {
+                continue;
+            }
+            let (x, y) = ((c.x / c.w + 1.0) * 0.5 * self.ui.width, (1.0 - c.y / c.w) * 0.5 * self.ui.height);
+            if shown == self.plates.len() {
+                let id = self.ui.clone_under(pattern, "", self.main);
+                self.plates.push(id);
+            }
+            let id = self.plates[shown];
+            shown += 1;
+            let w = &mut self.ui.wnds[id];
+            w.caption = nick;
+            // Образец гаснет вместе с окном сведений — у ника своя полная яркость.
+            w.text_color |= 0xFF00_0000;
+            w.color &= 0x00FF_FFFF;
+            self.ui.place(id, Rect::new(x - pw * 0.5 - origin.x, y - ph - origin.y, pw, ph));
+            self.ui.show(id, true);
+        }
+        for &id in &self.plates[shown..] {
+            self.ui.show(id, false);
+        }
+    }
+
     pub fn update(&mut self, drive: &Drive, game: &Game, level: &Level) {
         // События квестов за прошлый кадр — журналу (взятые, метки).
         if let Some(s) = drive.script.as_ref() {

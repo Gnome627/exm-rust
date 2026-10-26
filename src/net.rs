@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -153,6 +153,11 @@ pub struct Outfit {
     /// Изменённые свойства частей по гнёздам (аффиксы: урон, темп, дальность орудий, мощность кабины…) — номер
     /// свойства и значение (`affix::Props`).
     pub props: Vec<(String, Vec<(u8, f32)>)>,
+    /// Скин машины владельца (`Vehicle::m_skinNumber`): у призрака тот же. В свёртку не входит — сменился без
+    /// перемены частей, и призрак переодевается, а не пересобирается.
+    pub skin: i32,
+    /// Имя машины в мире владельца (`object_names.xml` знает уникальных — «Бандит Гриша»): окну сведений о цели.
+    pub name: String,
 }
 
 impl Outfit {
@@ -787,6 +792,8 @@ impl Message {
                         o.f32(*v);
                     }
                 }
+                o.i32(f.skin);
+                o.str(&f.name);
                 o.0
             }
             Message::Wear(w) => {
@@ -1068,7 +1075,8 @@ impl Message {
                     }
                     props.push((slot, values));
                 }
-                Message::Outfit(Outfit { id, key, proto, parts, props })
+                let (skin, name) = (i.i32()?, i.str()?);
+                Message::Outfit(Outfit { id, key, proto, parts, props, skin, name })
             }
             T_WEAR => {
                 let id = i.id()?;
@@ -2433,8 +2441,8 @@ mod tests {
             Message::Left(info(3, "Новый", "NEW3")),
             Message::Ping,
             Message::Bye,
-            Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])] }),
-            Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![], props: vec![] }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])], skin: 2, name: "BanditCar1".into() }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![], props: vec![], skin: -1, name: String::new() }),
             Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])] }] }),
             Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]) }),
             Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
@@ -2735,7 +2743,7 @@ mod tests {
         pump(&mut [&mut host, &mut a, &mut b], 100);
 
         // Снаряжение Анны видят хост и Борис; машины ИИ (ключ не 0) от клиента хост не пересылает.
-        let f = Outfit { id: id("XXXX"), key: 0, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 50.0)])] };
+        let f = Outfit { id: id("XXXX"), key: 0, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 50.0)])], skin: 1, name: String::new() };
         a.send_outfit(&f);
         a.send_outfit(&Outfit { key: 5, ..f.clone() });
         a.send_pose(&Pose { key: 5, ..pose("ANNA", 3) });
