@@ -14,11 +14,13 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// Пока карта грузится, игра не опрашивает сеть: после переезда и смены мира хоста столько тишины разрывом не считается.
+const LOAD_GRACE: Duration = Duration::from_secs(90);
 /// Как часто клиент повторяет `Hello`, пока нет `Welcome`.
 const HELLO_RETRY: Duration = Duration::from_millis(500);
 /// Как часто шлётся `Ping`, если собеседник живёт без поз.
@@ -206,6 +208,18 @@ pub struct Cine {
     pub scroll_time: f32,
 }
 
+/// Хост едет на другую карту (`MULTYPLAYER-TODO.md`, «Переходы между картами»): ждёт у выезда, пока все игроки не
+/// соберутся в круге `pos`/`radius`; `ready` — кто уже в нём, `go` — собрались (или переезд сюжетный), экран темнеет и
+/// мир сменится. Пустая `map` — ожидание отменено.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PassWait {
+    pub map: String,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub ready: Vec<NetId>,
+    pub go: bool,
+}
+
 impl Default for Cine {
     fn default() -> Cine {
         Cine { active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
@@ -249,6 +263,8 @@ pub enum Message {
     BusyReq { key: Option<crate::netshop::Key> },
     /// Хост: все замки — кто какой предмет держит.
     BusyList { locks: Vec<(NetId, crate::netshop::Key)> },
+    /// Хост: ожидание у выезда (повторяется, пока идёт).
+    PassWait(PassWait),
 }
 
 const T_HELLO: u8 = 1;
@@ -272,6 +288,7 @@ const T_WORLD_ACK: u8 = 18;
 const T_TRADE: u8 = 19;
 const T_BUSY_REQ: u8 = 20;
 const T_BUSY_LIST: u8 = 21;
+const T_PASS_WAIT: u8 = 22;
 
 /// Строку — не длиннее `max` байт, по границе символа.
 fn clip(s: &str, max: usize) -> &str {
@@ -585,6 +602,19 @@ impl Message {
                 }
                 o.0
             }
+            Message::PassWait(p) => {
+                let mut o = Out::new(T_PASS_WAIT);
+                o.str(&p.map);
+                o.f32s(&p.pos);
+                o.f32(p.radius);
+                let ready = &p.ready[..p.ready.len().min(MAX_PLAYERS)];
+                o.u8(ready.len() as u8);
+                for id in ready {
+                    o.id(*id);
+                }
+                o.u8(p.go as u8);
+                o.0
+            }
         }
     }
 
@@ -728,6 +758,20 @@ impl Message {
                 }
                 Message::BusyList { locks }
             }
+            T_PASS_WAIT => {
+                let map = i.str()?;
+                let pos = i.f32s()?;
+                let radius = i.f32()?;
+                let n = i.u8()? as usize;
+                if n > MAX_PLAYERS {
+                    return None;
+                }
+                let mut ready = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ready.push(i.id()?);
+                }
+                Message::PassWait(PassWait { map, pos, radius, ready, go: i.flag()? })
+            }
             _ => return None,
         };
         (i.p == b.len()).then_some(msg)
@@ -769,6 +813,8 @@ pub enum Event {
     BusyReq(NetId, Option<crate::netshop::Key>),
     /// Клиент: таблица замков хоста.
     BusyList(Vec<(NetId, crate::netshop::Key)>),
+    /// Клиент: хост ждёт у выезда, отменил ожидание или едет.
+    PassWait(PassWait),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -848,6 +894,8 @@ pub struct Session {
     /// Гость: собираемая ревизия итога (куски) и последняя принятая целиком.
     world_in: Option<(u32, Vec<Option<Vec<u8>>>)>,
     world_rev: u32,
+    /// До какого времени тишина собеседников — не разрыв (`LOAD_GRACE`: переезд, смена мира хоста).
+    grace: Option<Instant>,
     /// Гость: номер своей сделки; хост: номера принятых сделок (повторы отсекаются).
     trade_seq: u32,
     seen_trades: std::collections::VecDeque<(NetId, u32)>,
@@ -895,6 +943,7 @@ impl Session {
             world_sent: now,
             world_in: None,
             world_rev: 0,
+            grace: None,
             trade_seq: 0,
             seen_trades: Default::default(),
             #[cfg(test)]
@@ -1182,9 +1231,31 @@ impl Session {
         self.epoch = self.epoch.wrapping_add(1);
         let msg = Message::WorldReset { epoch: self.epoch, map: self.map.clone() };
         let now = Instant::now();
+        // Гости грузят новый мир.
+        self.grace = Some(now + LOAD_GRACE);
         let to: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
         for a in to {
             self.send_repeated(a, &msg, now);
+        }
+    }
+
+    /// Хост: ожидание у выезда — всем клиентам (повторяет игра, пока оно идёт). Едет (`go`) — дальше его загрузка: тишина
+    /// гостей до `LOAD_GRACE` не разрыв.
+    pub fn send_pass(&mut self, p: &PassWait) {
+        if !self.host {
+            return;
+        }
+        if p.go {
+            self.grace = Some(Instant::now() + LOAD_GRACE);
+        }
+        self.broadcast(&Message::PassWait(p.clone()));
+    }
+
+    /// Сколько тишины собеседника считать разрывом сейчас.
+    fn timeout_at(&self, now: Instant) -> Duration {
+        match self.grace {
+            Some(g) if now < g => self.timeout.max(LOAD_GRACE),
+            _ => self.timeout,
         }
     }
 
@@ -1433,7 +1504,7 @@ impl Session {
                 events.push(Event::BusyReq(self.peers[i].info.id, key));
             }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) => {}
         }
     }
 
@@ -1457,7 +1528,7 @@ impl Session {
     }
 
     fn host_timers(&mut self, now: Instant, events: &mut Vec<Event>) {
-        let timeout = self.timeout;
+        let timeout = self.timeout_at(now);
         while let Some(i) = self.peers.iter().position(|p| p.addr.is_some() && now.saturating_duration_since(p.heard) > timeout) {
             self.drop_peer(i, now, events);
         }
@@ -1568,7 +1639,18 @@ impl Session {
                 if self.state == State::Connected && epoch != self.epoch {
                     self.epoch = epoch;
                     self.map = map.clone();
+                    // Дальше — своя загрузка мира хоста.
+                    self.grace = Some(now + LOAD_GRACE);
                     events.push(Event::WorldReset(map));
+                }
+            }
+            Message::PassWait(p) => {
+                if self.state == State::Connected {
+                    // Хост едет: дальше его загрузка, а потом своя.
+                    if p.go {
+                        self.grace = Some(now + LOAD_GRACE);
+                    }
+                    events.push(Event::PassWait(p));
                 }
             }
             Message::World { rev, index, total, data } => {
@@ -1619,7 +1701,7 @@ impl Session {
                 }
             }
             State::Connected => {
-                if now.saturating_duration_since(self.host_heard) > self.timeout {
+                if now.saturating_duration_since(self.host_heard) > self.timeout_at(now) {
                     self.state = State::Closed;
                     events.push(Event::Disconnected("хост не отвечает".to_string()));
                     return;
@@ -1711,6 +1793,8 @@ mod tests {
             Message::BusyReq { key: Some(crate::netshop::Key { building: 4321, counter: 2, x: -1, y: 7, proto: "Кабина".into() }) },
             Message::BusyList { locks: vec![(id("AB12"), crate::netshop::Key { building: 1, counter: 1, x: 0, y: 0, proto: "Cabin01".into() })] },
             Message::BusyList { locks: vec![] },
+            Message::PassWait(PassWait { map: "r1m2".into(), pos: [1.0, 2.0, 3.0], radius: 40.0, ready: vec![id("AB12")], go: false }),
+            Message::PassWait(PassWait::default()),
         ];
         for m in messages {
             let bytes = m.encode();
@@ -2010,6 +2094,22 @@ mod tests {
         assert_eq!(ev, vec![Event::Disconnected("хост не отвечает".into())]);
         assert_eq!(client.state(), State::Closed);
         assert!(client.poll_at(later).is_empty());
+    }
+
+    /// Переезд: хост сказал «едем» — пока он и гости грузят карту (опроса нет), тишина до `LOAD_GRACE` не разрыв, дальше — разрыв.
+    #[test]
+    fn passage_silence_is_not_a_drop() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 100);
+        host.send_pass(&PassWait { map: "r1m2".into(), go: true, ..Default::default() });
+        let ev = pump(&mut [&mut host, &mut client], 20);
+        assert!(ev[1].iter().any(|e| matches!(e, Event::PassWait(p) if p.go && p.map == "r1m2")), "{:?}", ev[1]);
+        let loading = Instant::now() + TIMEOUT * 4;
+        assert!(host.poll_at(loading).is_empty());
+        assert!(client.poll_at(loading).is_empty());
+        assert_eq!(client.state(), State::Connected);
+        let gone = Instant::now() + LOAD_GRACE + Duration::from_secs(1);
+        assert_eq!((host.timeout_at(gone), client.timeout_at(gone)), (TIMEOUT, TIMEOUT));
     }
 
     #[test]

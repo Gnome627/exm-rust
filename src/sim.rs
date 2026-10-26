@@ -54,11 +54,16 @@ pub struct Net {
     gone: Vec<net::NetId>,
     busy_sent: f64,
     busy_list: Option<Vec<(net::NetId, crate::netshop::Key)>>,
+    /// Переезд вместе (`drive/netpass.rs`): хост разослал ожидание у выезда (гостям надо сказать об отмене), когда слал
+    /// последний раз и до какого времени повторять отмену.
+    pass_on: bool,
+    pass_sent: f64,
+    pass_cancel: f64,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0 }
     }
 
     /// Часы сессии, секунды.
@@ -113,6 +118,49 @@ impl Net {
         }
         self.world_frame(drive, now, game);
         self.shop_frame(drive, now, game);
+        self.pass_frame(drive, now);
+    }
+
+    /// Переезд вместе (`drive/netpass.rs`): хост ведёт ожидание у выезда и рассылает его при перемене и раз в
+    /// `PASS_EVERY`; отменённое — пустым ожиданием ещё `PASS_CANCEL` секунд.
+    fn pass_frame(&mut self, drive: &mut Drive, now: f64) {
+        if !self.session.is_host() {
+            return;
+        }
+        let me = self.session.id();
+        let guests: Vec<net::NetId> = self.session.players().filter(|p| p.id != me).map(|p| p.id).collect();
+        let changed = drive.net_pass_host(guests);
+        match drive.net_pass().cloned() {
+            Some(p) => {
+                if changed || now - self.pass_sent >= PASS_EVERY {
+                    self.session.send_pass(&p);
+                    self.pass_sent = now;
+                }
+                self.pass_on = true;
+            }
+            None if self.pass_on => {
+                self.pass_on = false;
+                self.pass_cancel = now + PASS_CANCEL;
+                self.pass_sent = f64::MIN;
+            }
+            None => {}
+        }
+        if drive.net_pass().is_none() && now < self.pass_cancel && now - self.pass_sent >= PASS_EVERY {
+            self.session.send_pass(&net::PassWait::default());
+            self.pass_sent = now;
+        }
+    }
+
+    /// Хост уезжает с карты (экран стемнел, дальше загрузка): гостям — `go` (и после сюжетного переезда без ожидания),
+    /// они темнеют и ждут его новый мир (`WorldReset` после загрузки — `announce_world`).
+    pub fn leave_map(&mut self, drive: &Drive) {
+        if let Some(p) = drive.net_pass_leaving() {
+            println!("сеть: хост уезжает на {}", p.map);
+            for _ in 0..3 {
+                self.session.send_pass(&p);
+            }
+        }
+        (self.pass_on, self.pass_cancel) = (false, 0.0);
     }
 
     /// Общие прилавки (`netshop`): хост применяет сделки гостей и ведёт замки (таблица — всем при перемене и раз в
@@ -306,6 +354,9 @@ pub enum JoinStep {
 
 /// Сколько ждать ответа хоста и сколько — очередного куска снимка.
 const JOIN_WAIT: Duration = Duration::from_secs(5);
+/// Ожидание у выезда: повтор, пока идёт, и сколько повторять отмену, с.
+const PASS_EVERY: f64 = 0.5;
+const PASS_CANCEL: f64 = 2.0;
 const SNAP_STALL: Duration = Duration::from_secs(15);
 
 impl Join {
@@ -388,6 +439,9 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::World(_) => {}
         net::Event::Trade(id, b) => println!("сеть {now:.1} с: сделка {id}, {} байт", b.len()),
         net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
+        net::Event::PassWait(p) if p.map.is_empty() => println!("сеть {now:.1} с: хост отменил переезд"),
+        net::Event::PassWait(p) if std::env::var("EXM_DEBUG_NET").is_ok() || p.go => println!("сеть {now:.2} с: хост у выезда на {}, в сборе {}, едем {}", p.map, p.ready.len(), p.go),
+        net::Event::PassWait(_) => {}
     }
 }
 

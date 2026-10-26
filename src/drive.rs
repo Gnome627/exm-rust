@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 mod ghosts;
+mod netpass;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -6932,6 +6933,10 @@ impl Drive {
     /// прошло `fadingTimeBeforeNextMap` (или переезд без затемнения) — `true`, пора переезжать
     /// (`_PassToMapAfterFading`, `take_carry`).
     pub fn passage_frame(&mut self, dt: f32) -> bool {
+        // Сеть: хост ждёт игроков у выезда, гость ждёт или темнеет вслед за хостом (`netpass.rs`).
+        if let Some(go) = self.net_pass_frame(dt) {
+            return go;
+        }
         let Some(script) = self.script.as_ref() else { return false };
         let mut sh = script.shared.borrow_mut();
         let Some(p) = sh.passage.as_mut() else {
@@ -6945,6 +6950,9 @@ impl Drive {
 
     /// Доля затемнения перед другой картой (`FadePanelBeforeNextMap`): 0…1, `None` — переезда нет.
     pub fn passage_fade(&self) -> Option<f32> {
+        if let Some(f) = self.net_pass_fade() {
+            return Some(f);
+        }
         let sh = self.script.as_ref()?.shared.borrow();
         let p = sh.passage.as_ref().filter(|p| !p.immediate)?;
         Some((p.fading / self.fade_before_map.max(0.001)).clamp(0.0, 1.0))

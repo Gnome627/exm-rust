@@ -84,11 +84,18 @@ pub struct NetRole {
     voice_msg: i32,
     /// Гость: когда жал пропуск катсцены хоста.
     skip_asked: Option<f64>,
+    /// Переезд вместе (`netpass.rs`): у хоста — гости на связи; ожидание у выезда; гость в круге закреплён; сколько
+    /// секунд темнеет экран гостя после `go`; когда давали подсказку.
+    pub guests: Vec<net::NetId>,
+    pub pass: Option<net::PassWait>,
+    pub pass_pinned: bool,
+    pub pass_fade: f32,
+    pub pass_hint: f64,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN }
     }
 }
 
@@ -127,7 +134,7 @@ pub struct Ghost {
     /// Когда пришла последняя поза (наши часы).
     heard: f64,
     /// Ушёл: место освобождается в `sync_ghosts`.
-    gone: bool,
+    pub(super) gone: bool,
     /// У хоста: объект реестра машины другого игрока (его видят ИИ и скрипты).
     entity: Option<i32>,
 }
@@ -194,7 +201,7 @@ fn release_unit(physics: &mut physics::Physics, renderer: &mut Renderer, unit: &
 
 impl Drive {
     /// Сообщение панели езды (`AddFadingMsg`) без строки из файла.
-    fn net_message(&mut self, text: String) {
+    pub(super) fn net_message(&mut self, text: String) {
         println!("сообщение: {text}");
         if let Some(script) = self.script.as_ref() {
             script.shared.borrow_mut().messages.push(Message { important: false, by_id: false, text, params: Vec::new() });
@@ -237,6 +244,7 @@ impl Drive {
                 }
             }
             net::Event::Rejected(text) => self.net_message(format!("Хост отказал: {text}")),
+            net::Event::PassWait(p) => self.net_pass_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
             net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(_) => {}
             net::Event::Outfit(o) => {

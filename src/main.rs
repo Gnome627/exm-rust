@@ -1089,11 +1089,16 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // Затемнение идёт по настоящему времени и под окном сообщения, а переезд — когда оно закрыто.
                     if drive.passage_frame(physics::STEP) && !drive.modal() {
                         print_player_state(&drive, &level, "до переезда");
+                        if let Some(n) = net.as_mut() {
+                            n.leave_map(&drive);
+                        }
                         if let Some(carry) = drive.take_carry(game, &renderer) {
                             let (l, d) = next_map(game, &mut renderer, carry, args.fog)?;
                             (level, drive) = (l, d);
                             hud = ui::hud::Hud::new(game, &level.name);
                             println!("t={now:.1} с: карта {}", level.name);
+                            // Сеть: гости берут мир хоста на новой карте.
+                            announce_world(&mut net, &level.name);
                         }
                     }
                     step_time += (t1 - t0).as_secs_f64();
@@ -2276,6 +2281,9 @@ impl App {
             state.renderer.animate(whole as u32);
             // Экран темнеет перед другой картой (по настоящему времени); стемнел — переезд следующим кадром.
             if drive.passage_frame(dt) && !drive.modal() {
+                if let Some(n) = self.net.as_mut() {
+                    n.leave_map(drive);
+                }
                 state.loading = drive.take_carry(&self.game, &state.renderer);
             }
             // Въехал в город — панель города; панель велела выехать — выезд.
@@ -2738,6 +2746,8 @@ impl App {
                             self.level = level;
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
                             state.drive = Some(drive);
+                            // Сеть: гости берут мир хоста на новой карте.
+                            announce_world(&mut self.net, &self.level.name);
                         }
                         Err(e) => eprintln!("переезд: {e:#}"),
                     }
@@ -3149,6 +3159,8 @@ fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Gam
                 "IM_QUICK_SAVE" if !modal => ask = ImpulseAsk::QuickSave,
                 "IM_QUICK_LOAD" if !modal => ask = ImpulseAsk::QuickLoad,
                 "IM_RELOAD_WEAPON" if !modal => drive.reload_weapons(),
+                // Сеть: хост ждёт игроков у выезда — Esc отменяет переезд, а не открывает меню (`drive/netpass.rs`).
+                "IM_MODE_GAME_MENU" if !modal && drive.net_pass_cancel() => {}
                 "IM_MODE_GAME_MENU" if !modal => ask = ImpulseAsk::GameMenu,
                 _ => {}
             }
