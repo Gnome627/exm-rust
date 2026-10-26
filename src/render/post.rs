@@ -9,16 +9,17 @@
 //!   размытия крестом из четырёх выборок с шагом `(BloomWidth + 0,25 + проход) / размер экрана` туда-обратно
 //!   (`post_blur_ps20`);
 //! - размытие движения: прошлый кадр (уменьшенная копия, `g_tex1`) ложится на сцену с альфой `MotionBlurAlpha`.
-//!   Своё: у оригинала копия кадра в историю — каждый кадр, а она уже с блумом и сепией и снова идёт через них. С
-//!   блумом погоды, где `Orig + Blur > 1` (восход r1m1), петля при альфе около 1 уходит в белое, и тем быстрее, чем
-//!   чаще кадры (на 144 Гц втрое быстрее, чем на 60). Поэтому история пишется по часам 60 раз в секунду, а кадры между
-//!   записями берут последнюю: петля идёт темпом оригинала на 60 Гц при любой частоте экрана;
+//!   Решение пользователя 26.10.2026: у оригинала в историю копировался готовый кадр — с блумом и сепией, — и они
+//!   шли по петле снова; с блумом погоды, где `Orig + Blur > 1` (восход r1m1), удар уводил кадр в белое, тем быстрее,
+//!   чем чаще кадры. Здесь история — кадр после смешивания с прошлой, до блума, листа и сепии: они ложатся один раз, а
+//!   след — просто плавный. Пишется история около 60 раз в секунду (`HISTORY_MS`): длина следа не зависит от частоты
+//!   экрана;
 //! - сведение блума `post_composite_ps20` (ps_1_1): `кадр·Orig + размытое·Blur + 2·Intensity·альфа размытого`, со срезом
 //!   регистров ps_1_1 в −1…1;
 //! - лист `Mask` — цвет с альфой поверх;
 //! - сепия без плёнки (`post_bw_ps11`): `lrp(доля, яркость·цвет, кадр)`;
-//! - копия кадра в историю размытия движения — после сепии, до плёнки; здесь — тем же проходом в уменьшенную цель
-//!   (выборка сведённого в точках уменьшенной сетки — как `StretchRect` готового кадра).
+//! - копия кадра в историю размытия движения — у оригинала после сепии; здесь — тем же проходом в уменьшенную цель, но
+//!   только смешивание с прошлой (место чисел 6, `step.z`).
 //!
 //! Между проходами оригинала кадр лежит в 8-битной цели — сведение прижимает цвет к 0…1 после каждого шага.
 
@@ -91,6 +92,10 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     if (params.on.x > 0.0) {
         c = sat(mix(c, textureSample(history, lin, in.uv).rgb, params.on.x));
     }
+    // Проход истории: без блума, листа и сепии — иначе они копятся по петле.
+    if (params.step.z > 0.0) {
+        return vec4<f32>(c, 1.0);
+    }
     if (params.on.y > 0.0) {
         let b = textureSample(bloom_tex, lin, in.uv);
         var r = r11(b.rgb * params.bloom.y);
@@ -162,7 +167,8 @@ pub struct PostPass {
     fresh: bool,
     /// Когда история записана последний раз (`Frame::now`, мс).
     written: Option<u32>,
-    /// Группы привязок: выборка ярких, четыре размытия, сведение с прошлой историей 0 или 1. Меняются только с целями.
+    /// Группы привязок: выборка ярких, четыре размытия, сведение и запись истории с прошлой историей 0 или 1. Меняются
+    /// только с целями.
     binds: Vec<wgpu::BindGroup>,
 }
 
@@ -200,7 +206,7 @@ impl PostPass {
             })
         };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 6, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 7, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         PostPass {
             down: pipeline("fs_down"),
             blur: pipeline("fs_blur"),
@@ -234,6 +240,9 @@ impl PostPass {
         }
         for h in 0..2 {
             binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 0));
+        }
+        for h in 0..2 {
+            binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 6));
         }
         self.binds = binds;
     }
@@ -293,12 +302,17 @@ impl PostPass {
             None => (0.0, [0.0; 4]),
         };
         let on = [blur_alpha, bloom_on, frame.mask.is_some() as u8 as f32, sepia_on];
-        // Места: 0 — сведение, 1 — выборка ярких, 2…5 — размытия со своим шагом (`(BloomWidth + 0,25 + проход) / экран`).
-        let mut slots = [[[0.0f32; 4]; 16]; 6];
+        // Места: 0 — сведение, 1 — выборка ярких, 2…5 — размытия со своим шагом (`(BloomWidth + 0,25 + проход) / экран`),
+        // 6 — история (только смешивание с прошлой).
+        let mut slots = [[[0.0f32; 4]; 16]; 7];
         let width = frame.bloom.map_or(0.0, |bl| bl.width);
         for (i, slot) in slots.iter_mut().enumerate() {
             let w = width + 0.25 + i.saturating_sub(2) as f32;
-            let step = if i >= 2 { [w / self.size.0 as f32, w / self.size.1 as f32, 0.0, 0.0] } else { [0.0; 4] };
+            let step = match i {
+                2..=5 => [w / self.size.0 as f32, w / self.size.1 as f32, 0.0, 0.0],
+                6 => [0.0, 0.0, 1.0, 0.0],
+                _ => [0.0; 4],
+            };
             slot[..5].copy_from_slice(&[on, b, mask, sepia, step]);
         }
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&slots));
@@ -317,7 +331,7 @@ impl PostPass {
         let wanted = frame.motion_blur && frame.blur_alpha > 0.0;
         let due = !self.fresh || self.written.is_none_or(|w| frame.now.wrapping_sub(w) >= HISTORY_MS);
         if wanted && due {
-            Self::quad(encoder, "post history", &self.small.history[next], &self.compose, bind);
+            Self::quad(encoder, "post history", &self.small.history[next], &self.compose, &self.binds[7 + prev]);
             self.current = next;
             self.written = Some(match self.written {
                 // Шаг ровно по `HISTORY_MS` без накопления опоздания, но и без догонялок после долгой паузы.

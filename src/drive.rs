@@ -2955,9 +2955,8 @@ impl Drive {
             let map = sh.world.level_name.clone();
             sh.levels.save_prices(&map, &town.name, prices);
         }
-        // Конец `OnLeaveTown`: плёнка гаснет — уже после перезагрузки постэффектов погодой выше. Странность оригинала:
-        // `Reload` обнулил сохранённую `BWFadeIn` сепию погоды, и `BWFadeOut` возвращает 0 — тонировка погоды пропадает
-        // до следующего `UpdateWeather` (блум остаётся).
+        // Конец `OnLeaveTown`: плёнка гаснет — уже после перезагрузки постэффектов погодой выше; возвращать после `Reload`
+        // нечего, и тонировка остаётся погодной (у оригинала пропадала — `posteffects::PostEffects::start`).
         self.post_asks.extend(crate::posteffects::fade_out());
         // `SendVehicleOff`: счётчик въезда — 0, путь выезда — путь игрока (по его концу ворота закроются).
         self.towns[t].entering = 0;

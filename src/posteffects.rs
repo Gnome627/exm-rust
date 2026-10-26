@@ -414,6 +414,12 @@ impl PostEffects {
             let unit = self.models[mi].units[ui].clone();
             let Some(vi) = unit.var else { continue };
             let var = &mut self.vars[vi];
+            // Решение пользователя 26.10.2026: вернуть нечего — переменная не трогается. У оригинала юнит `Restore` без
+            // сохранённого ставил `InitVal`, а потом «сохранённое» — ноль после `Reload`: выезд из города (`UpdateDayTime`
+            // до `BWFadeOut`), закрытие меню после загрузки, `cinematicEnd` после смены погоды гасили тонировку погоды.
+            if unit.action == Action::Restore && var[SAVED_FLAG] == 0.0 {
+                continue;
+            }
             if var[SAVED_FLAG] == 0.0 && unit.action == Action::Save {
                 var[SAVED_FLAG] = 1.0;
                 var[SAVED] = var[VALUE];
@@ -694,10 +700,10 @@ mod tests {
         assert!(frames.iter().all(|&a| a <= 0.99 + 1e-6), "отрицательный хвост не попал в кадр");
     }
 
-    /// Сепия погоды переживает меню (`BWFadeIn` сохраняет, `BWFadeOut` возвращает), а после `Reload` (выезд из
-    /// города: `UpdateDayTime` до `BWFadeOut`) сохранённое пропадает — у оригинала так же.
+    /// Сепия погоды переживает меню (`BWFadeIn` сохраняет, `BWFadeOut` возвращает) и выезд из города (`Reload` погодой
+    /// до `BWFadeOut`: возвращать нечего — остаётся погода; у оригинала пропадала).
     #[test]
-    fn fade_restores_saved_sepia_but_not_after_reload() {
+    fn fade_keeps_weather_sepia_even_after_reload() {
         let mut p = PostEffects::from_text(DAMAGE);
         for a in weather("Weather") {
             p.ask(&a);
@@ -720,8 +726,10 @@ mod tests {
         for a in weather("Weather").into_iter().chain(fade_out()) {
             p.ask(&a);
         }
-        assert_eq!(p.get("Sepia"), Some(0.0));
-        assert!(p.frame(50, true).sepia.is_none());
+        assert_eq!(p.get("Sepia"), Some(1.0));
+        let f = p.frame(50, true);
+        assert!(f.film.is_none());
+        assert_eq!(f.sepia.map(|s| s.1), Some(0.3));
     }
 
     /// Последовательность без моделей (`Shift`) не запускается; повторный запуск идущей гасит прежнюю.
