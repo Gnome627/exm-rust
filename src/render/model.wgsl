@@ -134,6 +134,10 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var cube = vec4<f32>(0.0);
     if (material.shade.y > 0.5) {
         cube = textureSample(cube_map, albedo_sampler, reflect(-to_view, n));
+        // Общая `lobbycube` вместо пустого `CUBE_MAP_0` — только в окне модели интерфейса.
+        if (material.flags.z > 0.5 && g.weather.w < 0.5) {
+            cube = vec4<f32>(0.0);
+        }
     }
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
