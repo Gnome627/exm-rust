@@ -112,7 +112,7 @@ pub struct Look {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialUniform {
     diffuse: [f32; 4],
-    /// x — альфа-тест, y — без освещения, z — цвет вершины, w — цвет от земли.
+    /// x — альфа-тест, y — без освещения, z — кубическая карта общая (своей нет: в мире отражение чёрное), w — цвет от земли.
     flags: [f32; 4],
     /// x — дальность прорисовки, 0 — без ограничения; y — краска с деталями (машины); z — лайтмап по второму UV.
     extra: [f32; 4],
@@ -1012,9 +1012,18 @@ impl MaterialFactory<'_> {
                 }
                 _ => self.textures.flat.clone(),
             };
+            // Своей кубической карты нет, а отражение шейдер берёт (колёса Белаза): у оригинала `CUBE_MAP_0` пуст —
+            // в мире отражение чёрное (небо и SSR — по опции). В окне модели мастерской — общая `lobbycube.dds`
+            // (`AnimatedModel::SetCubeMapTexName`, карты своего `CUBEMAP` не задают; решение пользователя 27.10.2026:
+            // шина не уходит в чёрное).
+            let shared_cube = shade[1] > 0.0 && mat.texture(gam::TEX_CUBE).is_none();
             let cube = match (shade[1] > 0.0, mat.texture(gam::TEX_CUBE)) {
                 (true, Some(f)) => {
                     let p = self.game.texture_path(&model.dir, f);
+                    self.textures.get_cube(self.device, self.queue, &p, stats)
+                }
+                (true, None) => {
+                    let p = self.game.root.join("data/models/textures/lobbycube.dds");
                     self.textures.get_cube(self.device, self.queue, &p, stats)
                 }
                 _ => self.textures.cube.clone(),
@@ -1026,7 +1035,7 @@ impl MaterialFactory<'_> {
                     // её под блеск (семейства bump/specular кладут туда gloss).
                     let cutout = has_alpha && !shader.contains("bump") && !shader.contains("spec");
                     let unlit = shader.contains("nolights");
-                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, 0.0, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
+                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, shared_cube as u8 as f32, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
                 }
                 Shading::Ground { distance } => (true, [1.0, 0.0, 0.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
