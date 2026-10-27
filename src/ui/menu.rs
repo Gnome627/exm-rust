@@ -3178,6 +3178,14 @@ impl Menu {
             KeyCode::Home | KeyCode::End | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Delete if self.top_edit().is_some() => {
                 self.edit_key(code);
             }
+            // Вставка из буфера обмена (у оригинала её нет; пользователь 27.10.2026 — адрес хоста кооператива): первая
+            // строка без пробелов по краям, буквами через `text` — сколько влезет в поле.
+            KeyCode::KeyV | KeyCode::Insert if self.top_edit().is_some() && (self.mods[0] && code == KeyCode::KeyV || self.mods[1] && code == KeyCode::Insert) => {
+                if let Some(c) = crate::console::get_clipboard() {
+                    let line = c.lines().next().unwrap_or("").trim().to_string();
+                    self.text(&line);
+                }
+            }
             KeyCode::Tab if self.top() == Some(Top::Difficulty) => self.next_edit(self.mods[1]),
             KeyCode::Enter | KeyCode::NumpadEnter => match self.top() {
                 Some(Top::Difficulty) => self.close_difficulty(game, true),

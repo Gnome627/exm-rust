@@ -589,7 +589,7 @@ fn set_clipboard(s: &str) {
 }
 
 #[cfg(windows)]
-fn get_clipboard() -> Option<String> {
+pub(crate) fn get_clipboard() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
     const CF_UNICODETEXT: u32 = 13;
@@ -619,7 +619,7 @@ fn get_clipboard() -> Option<String> {
 fn set_clipboard(_s: &str) {}
 
 #[cfg(not(windows))]
-fn get_clipboard() -> Option<String> {
+pub(crate) fn get_clipboard() -> Option<String> {
     None
 }
 
