@@ -569,6 +569,8 @@ pub struct Menu {
     /// Окно выбора аватара и портреты игроков в меню паузы (`avatar.rs`).
     avatar: Option<avatar::AvatarWnd>,
     portraits: Vec<super::model::ModelWnd>,
+    /// Частота монитора — предел ползунков ограничителя кадров (`set_refresh_rate`).
+    refresh_hz: u32,
     /// Сетевая игра: игроки для меню паузы — ник, идентификатор, на связи ли (`set_net_players`).
     net_players: Vec<(String, String, bool, String)>,
 }
@@ -710,12 +712,16 @@ impl Menu {
             net_players: Vec::new(),
             avatar: None,
             portraits: Vec::new(),
+            refresh_hz: 144,
         };
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
         menu.new_profile_wnds = [new_profile_wnd, new_profile_alone.or(new_profile_wnd)];
         if let Some(p) = pages[3] {
             menu.add_day_cycle_row(p);
+        }
+        if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
+            menu.add_fps_rows(video, game_page);
         }
         for w in [menu.main, difficulty, options, save, load_wnd, profiles_wnd, new_profile_wnd, new_profile_alone].into_iter().flatten() {
             menu.register(game, w);
@@ -1244,6 +1250,67 @@ impl Menu {
         }
     }
 
+    /// Свои строки «Графики» под опциями (issue #26): «Огран. FPS» и «В фоне» — флажок (копия флажка вкладки «Игра»)
+    /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
+    fn add_fps_rows(&mut self, video: usize, game_page: usize) {
+        let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
+        for (row, label) in [("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
+            let parts = [
+                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), 867.0, 45.0),
+                (game_page, "checkAutoHelp", format!("check{row}"), 867.0, 45.0),
+                (video, "btnGammaPrev", format!("btn{row}Prev"), 912.0, 45.0),
+                (video, "sliderGamma", format!("slider{row}"), 957.0, 210.0),
+                (video, "btnGammaNext", format!("btn{row}Next"), 1167.0, 45.0),
+                (video, "lblGamma", format!("lbl{row}"), -1.0, -1.0),
+            ];
+            for (page, from, name, x, w) in parts {
+                let Some(s) = src(self, page, from) else { continue };
+                let mut wnd = self.ui.wnds[s].clone();
+                (wnd.name, wnd.children) = (name, Vec::new());
+                if x >= 0.0 {
+                    (wnd.bounds.x, wnd.bounds.w) = (x, w);
+                }
+                if from == "lblGamma" {
+                    wnd.caption = label.into();
+                }
+                self.ui.add(wnd, video);
+            }
+        }
+    }
+
+    /// Предел ползунков ограничителя: частота монитора (не меньше `FPS_MIN`).
+    pub fn set_refresh_rate(&mut self, hz: u32) {
+        self.refresh_hz = hz.max(crate::graphics::FPS_MIN);
+    }
+
+    /// Строки ограничителя по настройкам: флажки, ползунки 60…частота монитора, подписи с числом; «В фоне»
+    /// выключена, пока не включён основной ограничитель.
+    fn update_fps_rows(&mut self) {
+        let g = self.settings.graphics;
+        let max = self.refresh_hz as i32;
+        let min = crate::graphics::FPS_MIN as i32;
+        for (row, label, on, value, enabled) in [("FpsLimit", "Огран. FPS", g.fps_on, g.fps, true), ("FpsBg", "В фоне", g.bg_on, g.bg_fps, g.fps_on)] {
+            self.set_check(self.page_child(0, &format!("check{row}")), on);
+            let v = (value as i32).clamp(min, max);
+            self.set_slider(self.page_child(0, &format!("slider{row}")), min, max, v);
+            if let Some(l) = self.page_child(0, &format!("lbl{row}")) {
+                self.ui.wnds[l].caption = format!("{label}: {v}");
+            }
+            for part in ["check", "slider", "btn"] {
+                let names: Vec<String> = if part == "btn" { vec![format!("btn{row}Prev"), format!("btn{row}Next")] } else { vec![format!("{part}{row}")] };
+                for n in names {
+                    if let Some(w) = self.page_child(0, &n) {
+                        if enabled {
+                            self.ui.wnds[w].style &= !WS_DISABLE;
+                        } else {
+                            self.ui.wnds[w].style |= WS_DISABLE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn page_child(&self, tab: usize, name: &str) -> Option<usize> {
         let p = self.options.as_ref()?.pages[tab]?;
         self.ui.find(p, name)
@@ -1284,6 +1351,10 @@ impl Menu {
             if crate::graphics::CHOICES.get(i).is_some() {
                 names.push(vec![cb, lbl, emboss]);
             }
+        }
+        let fps: Vec<Vec<String>> = ["FpsLimit", "FpsBg"].iter().map(|r| ["emboss_check", "check", "slider", "lbl"].iter().map(|p| format!("{p}{r}")).chain([format!("btn{r}Prev"), format!("btn{r}Next")]).collect()).collect();
+        for row in &fps {
+            names.push(row.iter().map(String::as_str).collect());
         }
         names.into_iter().map(|row| row.into_iter().filter_map(|n| self.page_child(0, n)).collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect()
     }
@@ -1436,6 +1507,23 @@ impl Menu {
                     let at = shown.iter().position(|&v| v == (c.get)(&s.graphics)).unwrap_or(0);
                     self.set_combo(self.page_child(0, cb), shown.iter().map(|&v| c.values[v].to_string()).collect(), at);
                 }
+                // Строки ограничителя — под последней опцией, тем же шагом (флажок по середине строки).
+                if step > 0.0 {
+                    for (k, row) in ["FpsLimit", "FpsBg"].iter().enumerate() {
+                        let y = first + step * (crate::graphics::CHOICES.len() + k) as f32;
+                        for part in ["emboss_check", "check", "slider", "lbl", "btnPrev", "btnNext"] {
+                            let name = match part {
+                                "btnPrev" => format!("btn{row}Prev"),
+                                "btnNext" => format!("btn{row}Next"),
+                                _ => format!("{part}{row}"),
+                            };
+                            if let Some(w) = self.page_child(0, &name) {
+                                self.ui.wnds[w].bounds.y = y;
+                            }
+                        }
+                    }
+                }
+                self.update_fps_rows();
                 for name in ["sliderFarDistance", "btnFarDistancePrev", "btnFarDistanceNext", "lblFarDistance"] {
                     if let Some(w) = self.page_child(0, name) {
                         self.ui.show(w, false);
@@ -1808,6 +1896,10 @@ impl Menu {
     fn hit_in(&self, id: usize, x: f32, y: f32) -> Option<usize> {
         let r = self.ui.screen_rect(id);
         let w = &self.ui.wnds[id];
+        // Спрятанное окно мышь не ловит (строки «Графики», ушедшие за черты прокруткой, и спрятанные опции оригинала).
+        if !w.visible() {
+            return None;
+        }
         // Прокручиваемый список рисует строки только в своих границах (`ScrollWnd`): строки, уехавшие за край, мышь не
         // ловят — иначе скрытая строка раскладки под ползунком чувствительности забирала щелчок.
         let clipped = Some(id) == self.bind_list() || self.top().and_then(|t| self.ls_list(t)).is_some_and(|l| l.wnd == id);
@@ -2012,7 +2104,12 @@ impl Menu {
             "sliderNumReplies" => s.replies = v as f32 * 0.01,
             // Яркость — сразу (рендер берёт опции графики каждый кадр), разрешение — «Применить».
             "sliderGamma" => s.graphics.brightness = v as f32 * 0.01,
+            "sliderFpsLimit" => s.graphics.fps = v.max(0) as u32,
+            "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
             _ => return,
+        }
+        if name.starts_with("sliderFps") {
+            self.update_fps_rows();
         }
         self.acts.push(Act::Settings);
     }
@@ -2023,6 +2120,11 @@ impl Menu {
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
             "checkDayCycle" => self.settings.day_cycle = on,
+            "checkFpsLimit" => {
+                self.settings.graphics.fps_on = on;
+                self.update_fps_rows();
+            }
+            "checkFpsBg" => self.settings.graphics.bg_on = on,
             "checkCoopFirst" | "checkCoopResume" => return self.update_new_game(),
             _ => return,
         }
@@ -3085,6 +3187,10 @@ impl Menu {
                     self.acts.push(Act::Video);
                 }
             }
+            "btnFpsLimitPrev" => self.step_slider(game, "sliderFpsLimit", 0, -1),
+            "btnFpsLimitNext" => self.step_slider(game, "sliderFpsLimit", 0, 1),
+            "btnFpsBgPrev" => self.step_slider(game, "sliderFpsBg", 0, -1),
+            "btnFpsBgNext" => self.step_slider(game, "sliderFpsBg", 0, 1),
             "btnGammaPrev" => self.step_slider(game, "sliderGamma", 0, -1),
             "btnGammaNext" => self.step_slider(game, "sliderGamma", 0, 1),
             "btnMusicVolumePrev" => self.step_slider(game, "sliderMusicVolume", 1, -1),
@@ -3691,6 +3797,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
+    /// Строки ограничителя кадров (issue #26): «В фоне» выключена, пока не включён основной; флажки и ползунки — в
+    /// настройки, ползунки 60…частота монитора, подпись с числом.
+    #[test]
+    fn video_page_fps_limit_rows() {
+        let (game, mut m) = menu();
+        m.set_refresh_rate(165);
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnVideo");
+        click(&mut m, &game, w);
+        let off = |m: &Menu, name: &str| m.ui.wnds[m.page_child(0, name).unwrap()].style & WS_DISABLE != 0;
+        assert!(!off(&m, "checkFpsLimit") && off(&m, "checkFpsBg") && off(&m, "sliderFpsBg"));
+        let check = m.page_child(0, "checkFpsLimit").unwrap();
+        m.set_check(Some(check), true);
+        m.on_check(check, true);
+        assert!(m.settings.graphics.fps_on);
+        assert!(!off(&m, "checkFpsBg") && !off(&m, "sliderFpsBg"));
+        let Kind::Slider { min, max, .. } = m.widgets[&m.page_child(0, "sliderFpsLimit").unwrap()].kind else { panic!("не ползунок") };
+        assert_eq!((min, max), (60, 165));
+        m.step_slider(&game, "sliderFpsLimit", 0, -4);
+        assert_eq!(m.settings.graphics.fps, 140);
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblFpsLimit").unwrap()].caption, "Огран. FPS: 140");
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
     /// Полоса «Графики» (issue #24): видна всегда; строки влезают — выключена; не влезают — колесо листает целыми
     /// строками, ушедшие за черты строки спрятаны.
     #[test]
@@ -3704,8 +3837,9 @@ mod tests {
         click(&mut m, &game, w);
         let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
         let bar = m.video_bar_rect().expect("полоса видна");
-        assert!(!m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbResolution") && visible(&m, "cbBlum"));
+        // Строк 11 (с ограничителем кадров), влезает 10: полоса включена, последняя строка спрятана.
+        assert!(m.options.as_ref().unwrap().video_bar.enabled());
+        assert!(visible(&m, "cbResolution") && visible(&m, "cbBlum") && !visible(&m, "checkFpsBg"));
         // Черта под четвёртой строкой: влезают разрешение, яркость, две опции.
         let gamma_y = m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y;
         let res_y = m.ui.wnds[m.page_child(0, "lblResolution").unwrap()].bounds.y;
