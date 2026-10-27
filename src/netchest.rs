@@ -111,8 +111,10 @@ fn load_item(world: &mut World, chest: i32, n: &Element) -> Option<i32> {
     Some(obj)
 }
 
-/// Новый ящик в мире на точке (`Drive::spawn_scripted` поставит его телом).
-fn new_chest(world: &mut World, proto: &str, pos: Vec3) -> Option<i32> {
+/// Новый ящик в мире на точке (`Drive::spawn_scripted` поставит его телом). `free` — как ящик «земли» у машины
+/// (`World::to_ground`): движок найдёт ему свободное место рядом, а не под машиной (issue #34: ящик гостя вставал в
+/// его машину); зеркало ящика хоста у гостя — точно в точке хоста.
+fn new_chest(world: &mut World, proto: &str, pos: Vec3, free: bool) -> Option<i32> {
     let c = world.create(proto);
     if !alive_chest(world, c) {
         if c >= 0 {
@@ -122,6 +124,9 @@ fn new_chest(world: &mut World, proto: &str, pos: Vec3) -> Option<i32> {
     }
     if let Some(e) = world.get_mut(c) {
         e.pos = pos;
+    }
+    if free {
+        world.place_free.insert(c);
     }
     world.created.push(c);
     Some(c)
@@ -185,7 +190,7 @@ pub fn apply(world: &mut World, state: &mut State, node: &Element, me: &str, now
                 c
             }
             None => {
-                let Some(c) = new_chest(world, proto, pos) else { continue };
+                let Some(c) = new_chest(world, proto, pos, false) else { continue };
                 changed += 1;
                 c
             }
@@ -349,7 +354,7 @@ pub fn apply_trade(world: &mut World, state: &mut State, id: &str, doc: &Element
             .filter(|&c| alive_chest(world, c))
             .or_else(|| state.from.iter().find(|(&c, f)| **f == tag && alive_chest(world, c)).map(|(&c, _)| c));
         for it in p.children_named("Item") {
-            let Some(c) = chest.or_else(|| new_chest(world, &proto, pos).inspect(|&c| {
+            let Some(c) = chest.or_else(|| new_chest(world, &proto, pos, true).inspect(|&c| {
                 state.from.insert(c, tag.clone());
             })) else {
                 break;
@@ -357,7 +362,7 @@ pub fn apply_trade(world: &mut World, state: &mut State, id: &str, doc: &Element
             chest = Some(c);
             let obj = load_item(world, c, it).or_else(|| {
                 // Не влез — в новый ящик рядом.
-                let more = new_chest(world, &proto, pos)?;
+                let more = new_chest(world, &proto, pos, true)?;
                 load_item(world, more, it)
             });
             match obj {
@@ -410,7 +415,7 @@ mod tests {
         let (mut h, mut g) = (world(&game), world(&game));
         let (mut hs, mut gs) = (State::default(), State::default());
         // Хост: ящик с двумя орудиями.
-        let chest = new_chest(&mut h, GROUND_CHEST, Vec3::new(100.0, 10.0, 100.0)).unwrap();
+        let chest = new_chest(&mut h, GROUND_CHEST, Vec3::new(100.0, 10.0, 100.0), false).unwrap();
         let guns: Vec<i32> = (0..2).map(|_| h.create("hornet01")).collect();
         for &o in &guns {
             assert!(h.repo_add_object(chest, o));
@@ -436,7 +441,7 @@ mod tests {
         apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 1.0);
         assert!(!alive_chest(&g, mirror));
         // Гость выложил своё в новый ящик — хост заводит его, а гость узнаёт свой по метке.
-        let own = new_chest(&mut g, GROUND_CHEST, Vec3::new(50.0, 10.0, 50.0)).unwrap();
+        let own = new_chest(&mut g, GROUND_CHEST, Vec3::new(50.0, 10.0, 50.0), false).unwrap();
         assert!(g.repo_add_object(own, l0));
         // Взятое ждёт отказа хоста `TAKE_WAIT` — потом оно своё и уходит вкладом.
         assert!(diff(&g, &mut gs, 2.0).is_none());

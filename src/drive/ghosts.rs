@@ -433,7 +433,24 @@ impl Drive {
             fire,
             outfit: net::Outfit::hash(&u.prototype, &outfit_parts(u), &self.outfit_props(who)),
             aim: u.aimed.filter(|_| !u.dead).map(|a| a.to_array()),
+            lights: u.headlights(),
+            // Гудок — у машины игрока (`horn_sound`: держится, жива, не в городе, не на пути города).
+            horn: who == Who::Player && key == 0 && self.horn_held && !u.dead && self.in_town.is_none(),
         })
+    }
+
+    /// Гудки призраков машин игроков (issue #34): номер места и эффект с точкой, пока владелец держит гудок.
+    pub fn ghost_horns(&self, game: &crate::game::Game) -> Vec<(usize, String, Vec3)> {
+        self.ghosts
+            .iter()
+            .filter(|g| g.key == 0 && !g.gone)
+            .filter_map(|g| {
+                let (slot, last) = (g.slot?, g.last()?);
+                let u = self.others.get(slot).filter(|u| !u.dead && !u.hidden && last.horn)?;
+                let name = game.prototype_attr(&u.prototype, "HornSound").map(str::trim).filter(|n| !n.is_empty())?;
+                Some((slot, name.to_string(), self.physics.car_transform(&u.car).w_axis.truncate()))
+            })
+            .collect()
     }
 
     /// Изменённые свойства частей машины игрока (аффиксы) по гнёздам — для `Outfit` (`PART_PROPS`); у машин ИИ — нет.
@@ -820,7 +837,7 @@ impl Drive {
             let g = &self.ghosts[gi];
             let (Some(slot), Some(offset), false) = (g.slot, g.offset, g.gone) else { continue };
             let Some(last) = g.last() else { continue };
-            let (alive, damage, health) = (last.alive, last.damage, last.health);
+            let (alive, damage, health, lights) = (last.alive, last.damage, last.health, last.lights);
             // К концу шага, который сейчас будет.
             let t = now + physics::STEP as f64 + offset - DELAY;
             let Some(s) = sample(&g.poses, t) else { continue };
@@ -844,6 +861,11 @@ impl Drive {
             }
             unit.health = health.min(unit.max_health);
             unit.car.remote = Some(s.steer);
+            // Фары владельца (issue #34).
+            if unit.headlights() != lights {
+                unit.set_headlights(lights);
+                println!("сеть: фары призрака {} — {}", g.id, if lights { "включены" } else { "выключены" });
+            }
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
             let jump = !placed || at.distance(s.pos) > JUMP;
             if (now * 60.0) as u64 % 30 == 0 && std::env::var("EXM_DEBUG_NET").is_ok() {
