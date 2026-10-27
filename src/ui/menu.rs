@@ -1223,7 +1223,9 @@ impl Menu {
     fn add_day_cycle_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let dy = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
-        for (from, name) in [("emboss_checkAutoHelp", "emboss_checkDayCycle"), ("checkAutoHelp", "checkDayCycle"), ("lblAutoHelp", "lblDayCycle")] {
+        // Флажок — раньше тиснения, как в `gameoptionswnd.xml`: первый ребёнок рисуется сверху, а тиснение поверх
+        // непрозрачного флажка легло бы на него светлым квадратом (issue #25).
+        for (from, name) in [("checkAutoHelp", "checkDayCycle"), ("emboss_checkAutoHelp", "emboss_checkDayCycle"), ("lblAutoHelp", "lblDayCycle")] {
             let Some(src) = self.ui.find(page, from) else { continue };
             let mut w = self.ui.wnds[src].clone();
             (w.name, w.children) = (name.into(), Vec::new());
@@ -3301,9 +3303,17 @@ impl Menu {
                 }
                 text(&wd.caption, text_color, out);
             }
+            // `CheckWnd::OnNcPaint`: квадрат со стороной в высоту окна, панелью `SetCheck` — `checkedPaneName` или
+            // `uncheckedPaneName` (по умолчанию `defaultCheckChecked`/`defaultCheckUnchecked`, `paneName` окна она
+            // заменяет), состояние — как у кнопки: под мышью, нажат, выключен (issue #25: был `paneName` с «нажат»
+            // вместо галочки).
             Kind::Check(on) => {
                 let r = Rect::new(0.0, 0.0, w.bounds.h, w.bounds.h);
-                self.ui.paint_pane_state(&w.pane, w.pane_flags, if *on { 1 } else { 0 }, &r, self.ui.resolve(w.color), original, clipped, out);
+                let pane = match *on {
+                    true => w.attr("checkedPaneName").map(str::trim).filter(|p| !p.is_empty()).unwrap_or("defaultCheckChecked"),
+                    false => w.attr("uncheckedPaneName").map(str::trim).filter(|p| !p.is_empty()).unwrap_or("defaultCheckUnchecked"),
+                };
+                self.ui.paint_pane_state(pane, w.pane_flags, state, &r, self.ui.resolve(w.color), original, clipped, out);
             }
             Kind::Slider { min, max, cur } => {
                 // `SliderWnd::OnPaint`: края, полоса, бегунок.
