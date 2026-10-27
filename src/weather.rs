@@ -7,6 +7,10 @@
 //! выезде из города, а не сами по ходу времени. Солнце — по высотам карты на восход, день и закат
 //! (`SUN_*_ASCENTION`), ночью на горизонте.
 //!
+//! В сети (решение пользователя 27.10.2026, issue #20) время суток у всех игроков сменяется само, как только
+//! наступит его час по общему игровому времени, и плавно (`fade_day_time`): цвета, солнце, тени и звёзды за
+//! `FADE_SECONDS` переходят от прежних к новым, лайтмап и облака рендер смешивает с прежними с той же долей.
+//!
 //! Погода карты — случайная из тех, что есть и в `weather.xml`, и в её `weatherdetail.xml`;
 //! гроза (`WeatherThunderstorm`) время от времени вспыхивает молнией: цвета на миг белеют и за
 //! `m_thunderWorktime` мс возвращаются. Ветер раз в `windChangeVelTime` секунд меняет силу, раз в
@@ -267,6 +271,18 @@ impl Sun {
     }
 }
 
+/// Сколько секунд идёт плавная смена времени суток в сети.
+pub const FADE_SECONDS: f32 = 30.0;
+
+/// Плавная смена времени суток: то, что было видно в её начале, и доля нового (0…1).
+struct Fade {
+    colors: [Vec3; 7],
+    sun: Vec3,
+    shadow: f32,
+    stars: f32,
+    t: f32,
+}
+
 pub struct Weather {
     /// Границы суток в секундах (`m_globalTimeParams`).
     times: [f32; 4],
@@ -285,6 +301,8 @@ pub struct Weather {
     pub lightning: Vec<(String, u32)>,
     /// Ширина экрана в точках для столбца молнии (`r_width`).
     pub screen_width: u32,
+    /// Идёт плавная смена времени суток (только в сети).
+    fade: Option<Fade>,
 }
 
 impl Weather {
@@ -315,7 +333,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024 };
+        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None };
         w.set_active(current);
         Some(w)
     }
@@ -327,6 +345,7 @@ impl Weather {
         }
         self.day_time = day_time.min(3);
         self.stale = true;
+        self.fade = None;
     }
 
     pub fn kind(&self) -> &Kind {
@@ -355,6 +374,7 @@ impl Weather {
         }
         if index != self.current {
             self.stale = true;
+            self.fade = None;
         }
         self.current = index;
         if let Some(t) = self.kinds[index].thunder.as_mut() {
@@ -365,10 +385,21 @@ impl Weather {
     /// `UpdateDayTime`: время суток по игровому времени (час, минута, день — третье число списка
     /// оригинал складывает как секунды) и цвета на него. Возвращает, сменилось ли время суток.
     pub fn update_day_time(&mut self, time: [i32; 5]) -> bool {
+        let old = self.day_time;
+        self.day_time = self.day_time_at(time);
+        if old != self.day_time {
+            self.stale = true;
+            self.fade = None;
+        }
+        self.update_colors();
+        old != self.day_time
+    }
+
+    /// Время суток на игровое время (`UpdateDayTime`).
+    fn day_time_at(&self, time: [i32; 5]) -> usize {
         let secs = (time[2] + 60 * time[1] + 3600 * time[0]) as f32;
         let t = &self.times;
-        let old = self.day_time;
-        self.day_time = if secs >= t[0] && secs < t[1] {
+        if secs >= t[0] && secs < t[1] {
             SUNRISE
         } else if secs >= t[1] && secs < t[2] {
             DAY
@@ -376,19 +407,45 @@ impl Weather {
             SUNSET
         } else {
             NIGHT
-        };
-        self.update_colors();
-        if old != self.day_time {
-            self.stale = true;
         }
-        old != self.day_time
+    }
+
+    /// Сеть: время суток сменилось по игровому времени — сразу и плавно (решение пользователя 27.10.2026, issue #20;
+    /// у оригинала — ступенью при выезде из города). Переход начинается с того, что видно сейчас, даже если прежний
+    /// не кончился. Возвращает, сменилось ли время суток.
+    pub fn fade_day_time(&mut self, time: [i32; 5]) -> bool {
+        let next = self.day_time_at(time);
+        if next == self.day_time {
+            return false;
+        }
+        let colors = std::array::from_fn(|i| self.base_color(i));
+        let shadow = match self.shadow() {
+            (true, s) => s,
+            _ => 0.0,
+        };
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), shadow, stars: self.stars_alpha(), t: 0.0 });
+        self.day_time = next;
+        self.stale = true;
+        self.update_colors();
+        true
+    }
+
+    /// Доля нового времени суток в плавной смене (1 — смены нет): ею рендер смешивает лайтмап и облака с прежними.
+    pub fn fade(&self) -> f32 {
+        self.fade.as_ref().map_or(1.0, |f| f.t)
+    }
+
+    /// Цвет погоды без вспышки молнии, с плавной сменой времени суток.
+    fn base_color(&self, item: usize) -> Vec3 {
+        let c = self.kinds[self.current].colors[item][self.day_time];
+        self.fade.as_ref().map_or(c, |f| f.colors[item].lerp(c, f.t))
     }
 
     /// `UpdateColors`: цвета времени суток; у грозы во вспышке — от белого к своим.
     fn update_colors(&mut self) {
-        let kind = &self.kinds[self.current];
         for i in 0..7 {
-            let mut c = kind.colors[i][self.day_time];
+            let mut c = self.base_color(i);
+            let kind = &self.kinds[self.current];
             if let Some(t) = kind.thunder.as_ref().filter(|t| t.active) {
                 c = (c - Vec3::splat(255.0)) * t.lerp + Vec3::splat(255.0);
             }
@@ -424,6 +481,12 @@ impl Weather {
             }
         }
         self.clouds_offset += dt * kind.clouds_speed[day_time];
+        if let Some(f) = self.fade.as_mut() {
+            f.t += dt / FADE_SECONDS;
+            if f.t >= 1.0 {
+                self.fade = None;
+            }
+        }
         self.update_colors();
     }
 
@@ -433,15 +496,30 @@ impl Weather {
     }
 
     pub fn sun_dir(&self) -> Vec3 {
-        self.sun.direction(self.day_time)
+        let dir = self.sun.direction(self.day_time);
+        self.fade.as_ref().map_or(dir, |f| f.sun.lerp(dir, f.t).normalize_or(dir))
     }
 
     /// Видны ли тени и их прозрачность. Ночью теней нет при любой погоде — явное правило движка (тени у нас свои):
     /// у `r1m2_rain` в `weather.xml` ночью `ShadowVisibility="1"`, а ночное солнце лежит на горизонте, и тени
-    /// тянулись через весь кадр.
+    /// тянулись через весь кадр. В плавной смене невидимые тени — это сила 0: они проявляются и гаснут.
     pub fn shadow(&self) -> (bool, f32) {
         let k = self.kind();
-        (k.shadow_visible[self.day_time] && self.day_time != NIGHT, k.shadow_transparency[self.day_time])
+        let visible = k.shadow_visible[self.day_time] && self.day_time != NIGHT;
+        let transparency = k.shadow_transparency[self.day_time];
+        match self.fade.as_ref() {
+            None => (visible, transparency),
+            Some(f) => {
+                let s = f.shadow + (if visible { transparency } else { 0.0 } - f.shadow) * f.t;
+                (s > 0.0, s)
+            }
+        }
+    }
+
+    /// Звёзды ночью (0…1): в плавной смене они проявляются и гаснут.
+    pub fn stars_alpha(&self) -> f32 {
+        let s = if self.day_time == NIGHT { 1.0 } else { 0.0 };
+        self.fade.as_ref().map_or(s, |f| f.stars + (s - f.stars) * f.t)
     }
 
     pub fn lightmap(&self, level_dir: &Path) -> Option<PathBuf> {
@@ -484,5 +562,39 @@ mod tests {
         assert!(w.sun_dir().y.abs() < 1e-5);
         assert!(!w.shadow().0);
         assert!(w.lightmap(&game.root.join("data/maps/r1m1")).is_some());
+    }
+
+    /// Сеть: ночь → восход плавно — цвета, солнце и звёзды на полпути на половине `FADE_SECONDS`, потом ровно новые.
+    #[test]
+    fn day_time_fades_in_network() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
+        let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
+        let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).expect("погода r1m1");
+        w.set_calm();
+        w.update_day_time([2, 0, 10, 9, 2234]);
+        let night = (w.color(SKY), w.sun_dir());
+        assert!(!w.fade_day_time([2, 30, 10, 9, 2234]), "та же ночь — смены нет");
+        assert!(w.fade_day_time([10, 0, 10, 9, 2234]));
+        assert_eq!(w.day_time, SUNRISE);
+        assert_eq!(w.fade(), 0.0);
+        assert!((w.color(SKY) - night.0).length() < 1e-5, "в начале — как было");
+        let mut rand = Rand::new(2);
+        let steps = (FADE_SECONDS / 2.0 / 0.02).round() as usize;
+        for _ in 0..steps {
+            w.frame(0.02, 0, &mut rand);
+        }
+        let k = w.kind();
+        let half = (night.0 * 255.0).lerp(k.colors[SKY][SUNRISE], 0.5) / 255.0;
+        assert!((w.color(SKY) - half).length() < 1e-3, "на полпути {:?} ≠ {:?}", w.color(SKY), half);
+        assert!((w.stars_alpha() - 0.5).abs() < 1e-3);
+        assert!(w.sun_dir().y > night.1.y && w.sun_dir().y < w.sun.direction(SUNRISE).y);
+        for _ in 0..steps + 1 {
+            w.frame(0.02, 0, &mut rand);
+        }
+        assert_eq!(w.fade(), 1.0);
+        assert_eq!(w.color(SKY), w.kind().colors[SKY][SUNRISE] / 255.0);
+        assert_eq!(w.stars_alpha(), 0.0);
     }
 }

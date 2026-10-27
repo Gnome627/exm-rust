@@ -133,6 +133,8 @@ pub struct Shared {
     /// Просьбы скриптов к погоде (`UpdateWeather`, `SetWeather`): `None` — пересчитать время суток,
     /// номер — сменить погоду и пересчитать.
     pub weather: Vec<Option<usize>>,
+    /// Сеть, гость: погода хоста из итога сюжета (`worldsync`) — номер, как у `SetWeather`.
+    pub net_weather: Option<usize>,
     /// Просьбы скриптов к музыке: `Some(имя)` — `PlayCustomMusic`, `None` — `StopPlayingCustomMusic`.
     pub music: Vec<Option<String>>,
     /// Хост сетевой игры: действия скриптов, которых не видно в командах боя (музыка, пути пешеходов), — гостям
@@ -2570,6 +2572,7 @@ impl Script {
             caravan_hits: Vec::new(),
             forced_fire: HashMap::new(),
             weather: Vec::new(),
+            net_weather: None,
             music: Vec::new(),
             net_ops: Vec::new(),
             radio_paused: false,

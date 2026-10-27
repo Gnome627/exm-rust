@@ -298,12 +298,18 @@ impl Net {
             return;
         }
         self.world_at = now;
-        let doc = crate::worldsync::collect(game, script);
+        let mut doc = crate::worldsync::collect(game, script);
+        if let Some(w) = drive.weather.as_ref() {
+            doc.set("Weather", w.current);
+        }
+        // Часы переставлены (`SetGameTime` сюжета меняет `ms0`) — это перемена: гостям сразу, а не через `RESYNC`, иначе
+        // время суток у них сменится позже, чем у хоста.
+        let time = { let t = &script.shared.borrow().world.time; (t.ms, t.ms0) };
+        doc.set("Seconds0", time.1);
         let h = crate::worldsync::hash(&doc);
         if self.world_hash == Some(h) && now - self.world_sent < crate::worldsync::RESYNC {
             return;
         }
-        let time = { let t = &script.shared.borrow().world.time; (t.ms, t.ms0) };
         let data = crate::worldsync::pack(&doc, time);
         if self.world_hash != Some(h) {
             println!("сеть {now:.1} с: итог сюжета сменился, {} байт", data.len());

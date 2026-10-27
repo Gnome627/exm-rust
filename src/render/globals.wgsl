@@ -33,6 +33,9 @@ struct Globals {
     lights: vec4<f32>,
     // Сторона текселя каскадов солнечных теней, м: тени источников размываются так же (`light_visibility`).
     sun_texel: vec4<f32>,
+    // Плавная смена времени суток (`weather.rs`, сеть): x — доля нового лайтмапа и облаков (1 — прежние не нужны),
+    // y — сила звёзд.
+    blend: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -57,6 +60,17 @@ struct Light {
 @group(0) @binding(8) var light_shadows: texture_depth_2d;
 const LIGHT_TILES: i32 = 7;
 @group(0) @binding(9) var projector_tex: texture_2d_array<f32>;
+// Прежний лайтмап в плавной смене времени суток (без неё — тот же, что `lightmap`).
+@group(0) @binding(10) var lightmap_prev: texture_2d<f32>;
+
+// Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).
+fn lightmap_level(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;
+    if (g.blend.x >= 1.0) {
+        return c;
+    }
+    return mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, c, g.blend.x);
+}
 
 // Ближе этого к камере истории луч не ведётся (за ней проекция теряет смысл), м.
 const SSR_NEAR: f32 = 0.3;
@@ -188,7 +202,7 @@ fn sky_env(r: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
         return mix(g.fog.rgb, g.sky.rgb, smoothstep(0.0, 0.35, r.y));
     }
     let size = g.params.x;
-    let ground = textureSampleLevel(lightmap, lightmap_sampler, vec2<f32>(world.x / size, 1.0 - world.z / size), 0.0).rgb * 0.8;
+    let ground = lightmap_level(vec2<f32>(world.x / size, 1.0 - world.z / size)) * 0.8;
     return mix(g.fog.rgb, ground, smoothstep(0.0, 0.25, -r.y));
 }
 
@@ -242,7 +256,7 @@ fn ground_tint(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     for (var i = 0; i < 4; i = i + 1) {
         let o = vec2<f32>(select(-2.5, 2.5, (i & 1) == 1), select(-2.5, 2.5, (i & 2) == 2));
         let p = c + o;
-        sum = sum + textureSampleLevel(lightmap, lightmap_sampler, vec2<f32>(p.x / size, 1.0 - p.y / size), 0.0).rgb;
+        sum = sum + lightmap_level(vec2<f32>(p.x / size, 1.0 - p.y / size));
     }
     let up = clamp(n.y, 0.0, 1.0);
     return mix(sum * 0.5, vec3<f32>(1.0), up * 0.65);
@@ -252,7 +266,12 @@ fn ground_tint(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // ландшафт, дороги, трава, — красится им с множителем 2.
 fn ground_light(world: vec3<f32>) -> vec3<f32> {
     let size = g.params.x;
-    return textureSample(lightmap, lightmap_sampler, vec2<f32>(world.x / size, 1.0 - world.z / size)).rgb * 2.0;
+    let uv = vec2<f32>(world.x / size, 1.0 - world.z / size);
+    let c = textureSample(lightmap, lightmap_sampler, uv).rgb;
+    if (g.blend.x >= 1.0) {
+        return c * 2.0;
+    }
+    return mix(textureSample(lightmap_prev, lightmap_sampler, uv).rgb, c, g.blend.x) * 2.0;
 }
 
 // Сторона текселя солнечной тени в точке, м: каскад — по глубине, как в `sun_visibility`.

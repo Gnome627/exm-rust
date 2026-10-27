@@ -2,6 +2,8 @@
 // купол растворяется в цвете тумана, которым залит фон (как в WeatherManager оригинала).
 @group(1) @binding(0) var clouds: texture_2d<f32>;
 @group(1) @binding(1) var clouds_sampler: sampler;
+// Прежние облака в плавной смене времени суток: смешиваются с новыми по доле `blend.x`.
+@group(1) @binding(2) var clouds_prev: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -49,12 +51,13 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(clouds, clouds_sampler, in.uv).rgb;
+    let tex = mix(textureSample(clouds_prev, clouds_sampler, in.uv).rgb, textureSample(clouds, clouds_sampler, in.uv).rgb, g.blend.x);
     let s = sun(in.dir, tex);
     return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, max(in.alpha, s.a));
 }
 
-// Звёзды ночью — поверх облаков, по неподвижным координатам, цвет текстуры как есть.
+// Звёзды ночью — поверх облаков, по неподвижным координатам, цвет текстуры как есть; в плавной смене времени
+// суток проявляются и гаснут (`blend.y`).
 @vertex
 fn vs_stars(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) alpha: f32) -> VsOut {
     var out: VsOut;
@@ -68,5 +71,5 @@ fn vs_stars(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2
 
 @fragment
 fn fs_stars(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, in.alpha);
+    return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, in.alpha * g.blend.y);
 }

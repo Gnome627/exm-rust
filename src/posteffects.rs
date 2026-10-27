@@ -139,6 +139,17 @@ pub enum Ask {
     Set(String, f32),
     /// `ReloadPostEffects`: всё заново из файла, переменные — начальные.
     Reload,
+    /// Сеть, плавная смена времени суток (`weather.rs`, решение пользователя 27.10.2026): последовательность погоды
+    /// без `Reload` (идущие удары не гаснут), а переменные её первой модели кадр показывает переходом от прежних
+    /// значений за столько миллисекунд.
+    Glide(String, u32),
+}
+
+/// Плавный переход переменных к новой погоде: прежние значения (номер, значение), начало и длительность, мс.
+struct Glide {
+    from: Vec<(usize, f32)>,
+    start: u32,
+    duration: u32,
 }
 
 /// Блум кадра (`post_downsample`, `post_blur` ×4, `post_composite`).
@@ -217,6 +228,7 @@ pub struct PostEffects {
     next_id: u64,
     /// Часы кадра, мс.
     now: u32,
+    glide: Option<Glide>,
 }
 
 /// Последовательность удара (`DamageWatch`: `DamageStatic`, `DamageBlast`, `DamagePiercing`…) — временная: всё, что она
@@ -340,7 +352,7 @@ impl PostEffects {
     fn from_parts(pristine: (Vec<Model>, HashMap<String, Sequence>)) -> PostEffects {
         let (models, sequences) = pristine.clone();
         let n = VARS.len() + 1;
-        PostEffects { pristine, vars: initial_vars(), models, sequences, effects: Vec::new(), scopes: vec![Vec::new(); n], base: vec![0.0; n], unreg: Vec::new(), next_id: 0, now: 0 }
+        PostEffects { pristine, vars: initial_vars(), models, sequences, effects: Vec::new(), scopes: vec![Vec::new(); n], base: vec![0.0; n], unreg: Vec::new(), next_id: 0, now: 0, glide: None }
     }
 
     #[cfg(test)]
@@ -356,6 +368,7 @@ impl PostEffects {
         self.effects.clear();
         self.scopes.iter_mut().for_each(Vec::clear);
         self.unreg.clear();
+        self.glide = None;
     }
 
     /// Просьбы кадра — по порядку. Ответ на каждую: удалось ли (для консоли).
@@ -368,7 +381,27 @@ impl PostEffects {
                 self.reload();
                 true
             }
+            Ask::Glide(name, ms) => self.glide_to(name, *ms),
         }
+    }
+
+    /// `Ask::Glide`: прежние значения переменных первой модели последовательности — и сама последовательность.
+    fn glide_to(&mut self, name: &str, ms: u32) -> bool {
+        let Some(&mi) = self.sequences.get(name).and_then(|s| s.list.first()) else { return false };
+        let from = self.models[mi].units.iter().filter_map(|u| u.var).map(|vi| (vi, self.shown(vi))).collect();
+        if !self.add(name, 0.0, 0) {
+            return false;
+        }
+        self.glide = Some(Glide { from, start: self.now, duration: ms.max(1) });
+        true
+    }
+
+    /// Значение переменной, как его видно в кадре (в плавном переходе — смешанное).
+    fn shown(&self, vi: usize) -> f32 {
+        let v = self.vars[vi][VALUE];
+        let Some(g) = self.glide.as_ref() else { return v };
+        let t = (self.now.wrapping_sub(g.start) as f32 / g.duration as f32).min(1.0);
+        g.from.iter().find(|(i, _)| *i == vi).map_or(v, |&(_, f)| f + (v - f) * t)
     }
 
     /// `GetParam`.
@@ -587,6 +620,23 @@ impl PostEffects {
                 self.effects.remove(p);
             }
         }
+        // Плавный переход к новой погоде: кадр видит смешанные значения, сами переменные — новые.
+        if self.glide.as_ref().is_some_and(|g| now.wrapping_sub(g.start) >= g.duration) {
+            self.glide = None;
+        }
+        let real: Vec<(usize, f32)> = self.glide.as_ref().map(|g| g.from.iter().map(|&(vi, _)| (vi, self.vars[vi][VALUE])).collect()).unwrap_or_default();
+        for &(vi, _) in &real {
+            self.vars[vi][VALUE] = self.shown(vi);
+        }
+        let frame = self.snapshot(now, bloom_on);
+        for (vi, v) in real {
+            self.vars[vi][VALUE] = v;
+        }
+        frame
+    }
+
+    /// Снимок переменных для кадра (`PostEffectManager::Render`).
+    fn snapshot(&mut self, now: u32, bloom_on: bool) -> Frame {
         let v = |i: usize| self.vars[i][VALUE];
         let bloom = (v(BLOOM) != 0.0 && bloom_on).then(|| Bloom {
             threshold: v(BLOOM_THRESHOLD),
@@ -713,6 +763,11 @@ pub fn weather(name: &str) -> [Ask; 2] {
     [Ask::Reload, Ask::Add(name.to_string(), 0.0)]
 }
 
+/// Сеть, плавная смена времени суток: последовательность погоды переходом за `seconds`.
+pub fn weather_glide(name: &str, seconds: f32) -> Ask {
+    Ask::Glide(name.to_string(), (seconds * 1000.0) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +873,29 @@ mod tests {
         p.frame(20, true);
         assert!(p.running().is_empty());
         assert!(!p.ask(&Ask::Kill("BWFadeIn".into())));
+    }
+
+    /// Сеть: ночь → день переходом — сепия кадра на полпути через половину срока, переменная сразу дневная, удар не
+    /// гаснет (без `Reload`), после срока кадр ровно дневной.
+    #[test]
+    fn weather_glide_blends_frame() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let mut pe = PostEffects::load(&root);
+        pe.set_clock(0);
+        for a in weather("wNight_r1m1") {
+            pe.ask(&a);
+        }
+        let night = pe.frame(10, true).sepia.expect("сепия ночи");
+        pe.ask(&Ask::Add("DamageStatic".into(), 0.0));
+        pe.set_clock(1000);
+        assert!(pe.ask(&weather_glide("wDay_r1m1", 30.0)));
+        assert_eq!(pe.get("SepiaIntensity"), Some(0.08));
+        assert!(pe.running().contains(&"DamageStatic"), "удар идёт: {:?}", pe.running());
+        let half = pe.frame(16_000, true).sepia.expect("сепия");
+        assert!((half.1 - (night.1 + 0.08) / 2.0).abs() < 1e-3, "{} {}", half.1, night.1);
+        assert_eq!(pe.get("SepiaIntensity"), Some(0.08), "переменная не тронута смешиванием");
+        let day = pe.frame(31_500, true).sepia.expect("сепия");
+        assert!((day.1 - 0.08).abs() < 1e-6 && (day.0[1] - 0.52).abs() < 1e-6);
     }
 
     #[test]
