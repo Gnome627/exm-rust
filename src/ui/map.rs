@@ -36,6 +36,9 @@ const MARK_SIZE_SEL: (f32, f32) = (64.0, 32.0);
 const COLOR_ENEMY: u32 = 0xFF88_0000;
 const COLOR_NEUTRAL: u32 = 0xFFCC_CCCC;
 const COLOR_FRIEND: u32 = 0xFF00_6600;
+/// Как часто обновляются метки других игроков сети на карте (issue #22: «раз в секунду»).
+const NET_MARKS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Машина игрока (`PlayerMarkWnd`) и метка (`NavPointMarkWnd`), точек.
 const PLAYER_SIZE: f32 = 16.0;
 const NAV_SIZE: f32 = 16.0;
@@ -254,6 +257,9 @@ pub struct LocalMapView {
     nav_marks: Vec<NavMark>,
     /// Машина игрока на карте: точка окна карты и угол.
     player: Option<((f32, f32), f32)>,
+    /// Другие игроки сети (issue #22): точка окна карты, угол, ник; когда обновлены (раз в секунду).
+    net_marks: Vec<((f32, f32), f32, String)>,
+    net_at: Option<std::time::Instant>,
     sell_items: Vec<SellItem>,
     user_location: Option<i32>,
     pressed: Option<Hit>,
@@ -431,6 +437,8 @@ impl LocalMapView {
             name_marks: Vec::new(),
             nav_marks: Vec::new(),
             player: None,
+            net_marks: Vec::new(),
+            net_at: None,
             sell_items: Vec::new(),
             user_location: None,
             pressed: None,
@@ -589,6 +597,21 @@ impl LocalMapView {
         self.update_nav_marks(ui, drive);
     }
 
+    /// Метки других игроков сети (issue #22): тем же значком, что машина игрока, с ником; только на карте, где игрок.
+    fn update_net_marks(&mut self, ui: &Ui, drive: &Drive) {
+        self.net_at = Some(std::time::Instant::now());
+        self.net_marks.clear();
+        if self.level != self.current || self.size <= 0.0 {
+            return;
+        }
+        let client = self.chart_client(ui);
+        for (nick, pos, forward) in drive.net_map_players(&self.level) {
+            let at = world_to_chart(&client, self.north, self.size, pos);
+            let d = chart_dir(forward.normalize_or_zero(), self.north);
+            self.net_marks.push((at, d.x.atan2(-d.z), nick));
+        }
+    }
+
     /// `UpdateNavPointMarks`: метки этой карты, только пока игрок на ней.
     fn update_nav_marks(&mut self, ui: &Ui, drive: &Drive) {
         self.nav_marks.clear();
@@ -611,6 +634,9 @@ impl LocalMapView {
 
     /// Журнал или сведения о картах изменились, пока окно открыто: метки и кнопки заново.
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive) {
+        if self.net_at.is_none_or(|t| t.elapsed() >= NET_MARKS_EVERY) {
+            self.update_net_marks(ui, drive);
+        }
         let Some(script) = drive.script.as_ref() else { return };
         let v = {
             let sh = script.shared.borrow();
@@ -1158,6 +1184,15 @@ impl LocalMapView {
                 ui.draw_wnd_text(&t, &at, &c, out);
             }
         }
+        // Другие игроки сети: тот же значок, над ним ник — без рамки, поверх имён (issue #22).
+        for ((x, y), angle, nick) in &self.net_marks {
+            out.push(super::hud::rotated_about(self.tex_player.clone(), (original.x + x, original.y + y), (PLAYER_SIZE * 0.5, PLAYER_SIZE * 0.5), white, *angle, (0.0, 0.0)));
+            let (tw, th) = ui.measure(nick, 1, 0, 0.0);
+            let rect = Rect::new(x - tw * 0.5 - 2.0, y - PLAYER_SIZE * 0.5 - th - 2.0, tw + 4.0, th + 2.0);
+            let t = temp_wnd(w, nick, rect, 0x220, [2.0, 1.0, 2.0, 1.0], "", NAME_COLOR);
+            let at = Rect::new(original.x + rect.x, original.y + rect.y, rect.w, rect.h);
+            ui.draw_wnd_text(&t, &at, &clip.intersect(&at), out);
+        }
         // Метки (`NavPointMarkWnd`): значок по виду.
         for m in &self.nav_marks {
             let at = Rect::new(original.x + m.rect.x, original.y + m.rect.y, m.rect.w, m.rect.h);
@@ -1215,6 +1250,9 @@ impl LocalMapView {
     /// Строки окна карты для проверки без окна.
     pub fn dump(&self, ui: &Ui) -> String {
         let mut s = format!("локальная карта {} (игрок на {}): значков {}, меток {}", self.level, self.current, self.marks.len(), self.nav_marks.len());
+        for ((x, y), a, nick) in &self.net_marks {
+            s += &format!(", игрок сети {nick} в точке карты {x:.0} {y:.0}, курс {:.0}", a.to_degrees().rem_euclid(360.0));
+        }
         if let Some(((x, y), a)) = self.player {
             s += &format!(", игрок в точке карты {x:.0} {y:.0}, курс {:.0}", a.to_degrees().rem_euclid(360.0));
         }
