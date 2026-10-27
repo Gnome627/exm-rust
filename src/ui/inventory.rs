@@ -1730,11 +1730,16 @@ impl Inventory {
         self.town.is_some() && self.cur_tab == Some("Characteristic") && self.workshop_building.is_some()
     }
 
-    /// Сетка под курсором и точка в её окне.
+    /// Сетка под курсором и точка в её окне. Мышь склад получает, как в оригинале, только через
+    /// `FindWndUnderPoint`: сетка на экране и верхнее окно под курсором — она сама, её ребёнок или (у прозрачной для
+    /// мыши) её родитель. Окно поверх (разговор из скрипта при открытом инвентаре в пути, issue #8) её закрывает.
     fn grid_at(&self, ui: &Ui, x: f32, y: f32) -> Option<(i32, f32, f32)> {
+        let top = ui.window_under(x, y)?;
         self.grids().find_map(|(owner, g)| {
             let r = ui.screen_rect(g.wnd);
-            (g.size.0 > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h).then_some((owner, x - r.x, y - r.y))
+            let inside = g.size.0 > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+            let on_top = ui.on_screen(g.wnd) && (ui.is_under(top, g.wnd) || ui.is_under(g.wnd, top));
+            (inside && on_top).then_some((owner, x - r.x, y - r.y))
         })
     }
 
