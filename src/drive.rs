@@ -1795,6 +1795,9 @@ pub struct Drive {
     pub net: Option<NetRole>,
     /// Идёт разговор (окно разговора открыто): в сети мир под ним идёт, и машина игрока стоит на тормозе (issue #21).
     pub talk_stop: bool,
+    /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
+    /// дожидаясь выезда из города. В сети — всегда (решение пользователя 27.10.2026).
+    pub day_cycle: bool,
     turrets: Vec<Turret>,
     arms: Vec<Arm>,
     platforms: Vec<Platform>,
@@ -2345,6 +2348,7 @@ impl Drive {
             placed_nodes: HashMap::new(),
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
+            day_cycle: true,
             node_moves: Vec::new(),
             splash_free: Vec::new(),
             traces: Default::default(),
@@ -6137,18 +6141,6 @@ impl Drive {
             self.post_asks.extend(w.post_asks());
             println!("погода хоста: {}", w.kind().name);
         }
-        // Сеть: время суток сменяется у всех сразу по общему игровому времени и плавно, не дожидаясь выезда из города
-        // (решение пользователя 27.10.2026, issue #20); сообщение — то же, что у оригинала при выезде (`OnLeaveTown`).
-        if self.net.is_some() && w.fade_day_time(sh.world.time.list()) {
-            // Постэффекты погоды — тоже переходом; в городе их не трогать (там плёнка города), при выезде погода
-            // перезапускает их сама (`leave_town`).
-            if self.in_town.is_none() {
-                self.post_asks.push(crate::posteffects::weather_glide(&w.kind().post_effects[w.day_time], weather::FADE_SECONDS));
-            }
-            let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
-            println!("t={:.1} с: погода: плавно к {}, часы {:?}, сообщение {text}", self.clock, ["восходу", "дню", "закату", "ночи"][w.day_time], sh.world.time.hms());
-            sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
-        }
         for ask in std::mem::take(&mut sh.weather) {
             if let Some(i) = ask {
                 w.set_active(i);
@@ -6159,6 +6151,22 @@ impl Drive {
             if w.stale || before != w.day_time {
                 println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
             }
+        }
+        // Сеть: время суток сменяется у всех сразу по общему игровому времени и плавно, не дожидаясь выезда из города
+        // (решение пользователя 27.10.2026, issue #20); сообщение — то же, что у оригинала при выезде (`OnLeaveTown`).
+        // В одиночной — так же, если включена опция «Динамическая смена времени суток» (№53; выключена — как у
+        // оригинала, ступенью при выезде); в сети — всегда (решение пользователя 27.10.2026).
+        // После просьб скриптов: `UpdateWeather`/`SetWeather` меняют время суток ступенью, как у оригинала, и плавной
+        // смене после них сменять нечего (иначе `SetGameTime(…) UpdateWeather()` начинал бы переход, а не ставил время).
+        if (self.net.is_some() || self.day_cycle) && w.fade_day_time(sh.world.time.list()) {
+            // Постэффекты погоды — тоже переходом; в городе их не трогать (там плёнка города), при выезде погода
+            // перезапускает их сама (`leave_town`).
+            if self.in_town.is_none() {
+                self.post_asks.push(crate::posteffects::weather_glide(&w.kind().post_effects[w.day_time], weather::FADE_SECONDS));
+            }
+            let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
+            println!("t={:.1} с: погода: плавно к {}, часы {:?}, сообщение {text}", self.clock, ["восходу", "дню", "закату", "ночи"][w.day_time], sh.world.time.hms());
+            sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
         }
         w.frame(physics::STEP, (self.clock * 1000.0) as i64, &mut sh.rand);
     }
@@ -6203,7 +6211,7 @@ impl Drive {
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
         // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
         let night = w.day_time == weather::NIGHT;
-        renderer.set_lamps(game, !shadows);
+        renderer.set_lamps(game, w.lamps());
         for u in self.others.iter_mut().filter(|u| !u.dead) {
             u.set_headlights(night);
         }

@@ -707,6 +707,9 @@ impl Menu {
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
         menu.new_profile_wnds = [new_profile_wnd, new_profile_alone.or(new_profile_wnd)];
+        if let Some(p) = pages[3] {
+            menu.add_day_cycle_row(p);
+        }
         for w in [menu.main, difficulty, options, save, load_wnd, profiles_wnd, new_profile_wnd, new_profile_alone].into_iter().flatten() {
             menu.register(game, w);
         }
@@ -1215,6 +1218,23 @@ impl Menu {
         }
     }
 
+    /// Своя строка вкладки «Игра» под «Автоподсказками» — флажок «Динамическая смена времени суток» (у оригинала нет):
+    /// копии флажка, его тиснения и подписи на шаг строк ниже (шаг — от «Реплик в бою» до «Автоподсказок»).
+    fn add_day_cycle_row(&mut self, page: usize) {
+        let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
+        let dy = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
+        for (from, name) in [("emboss_checkAutoHelp", "emboss_checkDayCycle"), ("checkAutoHelp", "checkDayCycle"), ("lblAutoHelp", "lblDayCycle")] {
+            let Some(src) = self.ui.find(page, from) else { continue };
+            let mut w = self.ui.wnds[src].clone();
+            (w.name, w.children) = (name.into(), Vec::new());
+            w.bounds.y += dy;
+            if name == "lblDayCycle" {
+                w.caption = "Динамическая смена времени суток".into();
+            }
+            self.ui.add(w, page);
+        }
+    }
+
     fn page_child(&self, tab: usize, name: &str) -> Option<usize> {
         let p = self.options.as_ref()?.pages[tab]?;
         self.ui.find(p, name)
@@ -1322,6 +1342,7 @@ impl Menu {
                 self.set_combo(self.page_child(3, "cbGameDifficulty"), names, s.difficulty);
                 self.set_slider(self.page_child(3, "sliderNumReplies"), 0, 100, (s.replies * 100.0).round() as i32);
                 self.set_check(self.page_child(3, "checkAutoHelp"), s.autohelp);
+                self.set_check(self.page_child(3, "checkDayCycle"), s.day_cycle);
             }
             _ => {}
         }
@@ -1877,6 +1898,7 @@ impl Menu {
             "checkMouseFlipY" => self.settings.flip_y = on,
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
+            "checkDayCycle" => self.settings.day_cycle = on,
             "checkCoopFirst" | "checkCoopResume" => return self.update_new_game(),
             _ => return,
         }
@@ -3560,6 +3582,28 @@ mod tests {
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.antialiasing, 4);
         assert_eq!(m.take_acts(), vec![Act::Settings; 5]);
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Вкладка «Игра»: своя строка «Динамическая смена времени суток» под «Автоподсказками», по умолчанию включена,
+    /// щелчок по флажку — в настройки (№53).
+    #[test]
+    fn game_page_day_cycle_check() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnGame");
+        click(&mut m, &game, w);
+        let [help, check, label] = ["checkAutoHelp", "checkDayCycle", "lblDayCycle"].map(|n| m.page_child(3, n).unwrap_or_else(|| panic!("нет {n}")));
+        assert!(m.ui.screen_rect(check).y > m.ui.screen_rect(help).y + 10.0, "строка ниже «Автоподсказок»");
+        assert_eq!(m.ui.wnds[label].caption, "Динамическая смена времени суток");
+        assert!(matches!(m.widgets[&check].kind, Kind::Check(true)), "по умолчанию включена");
+        m.take_acts();
+        click(&mut m, &game, check);
+        assert!(!m.settings.day_cycle);
+        assert_eq!(m.take_acts(), vec![Act::Settings]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

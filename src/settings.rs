@@ -37,6 +37,9 @@ pub struct Settings {
     pub help_shown: std::collections::BTreeSet<String>,
     /// `PP_WARELIST_MODE`: 0 — список товаров магазина показывает все товары (`MODE_FULL`), 1 — только продаваемые.
     pub ware_full: bool,
+    /// «Динамическая смена времени суток» вкладки «Игра» (своё, у оригинала нет; `EXM_DAY_CYCLE`): время суток
+    /// сменяется само и плавно по игровому времени, а не ступенью при выезде из города. По умолчанию включена.
+    pub day_cycle: bool,
     /// Окно «Новая игра» движка: режим (0 — одиночная) и поля кооператива по `ui::menu::COOP_FIELDS` (ник, IP, порт,
     /// пароль, идентификатор) — своё, у оригинала нет (`EXM_COOP_MODE`, `EXM_COOP_0`…`4` в `settings.xml` профиля).
     pub coop_mode: usize,
@@ -145,6 +148,7 @@ impl Settings {
             autohelp: false,
             help_shown: Default::default(),
             ware_full: false,
+            day_cycle: true,
             coop_mode: 0,
             coop: Default::default(),
             coop_avatar: String::new(),
@@ -167,6 +171,7 @@ impl Settings {
         (self.difficulty, self.mouse_sensitivity, self.flip_x, self.flip_y, self.replies, self.autohelp) = (1, 0.5, false, false, 1.0, false);
         self.help_shown.clear();
         self.ware_full = false;
+        self.day_cycle = true;
         (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(game, profile)) {
             self.apply_param(&id, &v);
@@ -198,6 +203,7 @@ impl Settings {
             "PP_NUM_RADIO_REPLIES_COEFF" => self.replies = f.unwrap_or(self.replies),
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
+            "EXM_DAY_CYCLE" => self.day_cycle = b,
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
             "EXM_COOP_AVATAR" => self.coop_avatar = v.to_string(),
             _ if id.starts_with("EXM_COOP_") => {
@@ -263,6 +269,7 @@ impl Settings {
         let d = own_dir(root, profile);
         std::fs::create_dir_all(&d)?;
         let mut shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
+        shown += &format!("\n\tEXM_DAY_CYCLE=\"{}\"", self.day_cycle as u8);
         shown += &format!("\n\tEXM_COOP_MODE=\"{}\"\n\tEXM_COOP_AVATAR=\"{}\"", self.coop_mode, self.coop_avatar.replace('"', ""));
         for (i, v) in self.coop.iter().enumerate() {
             // Ник и пароль набирает игрок — экранировать.
@@ -323,7 +330,10 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("exm_settings_test_{}", std::process::id()));
         // Поля кооператива: кириллица и кавычки в нике и пароле переживают запись (файл — UTF-8).
         s.coop_mode = 2;
-        s.coop = ["Игрок \"2\"".into(), "10.0.0.5".into(), "27500".into(), "п<&>".into(), "AB12".into()];
+        // Динамическая смена времени суток по умолчанию включена; выключенная переживает запись.
+        assert!(s.day_cycle);
+        s.day_cycle = false;
+        s.coop =["Игрок \"2\"".into(), "10.0.0.5".into(), "27500".into(), "п<&>".into(), "AB12".into()];
         s.save(&tmp, Some("Тест")).expect("запись");
         let mut back = Settings::load(&game);
         for file in [dir(&tmp).join("config.xml"), own_dir(&tmp, "Тест").join("settings.xml")] {

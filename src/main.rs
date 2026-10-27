@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.65";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.66";
 
 mod camera;
 mod cinematic;
@@ -1040,6 +1040,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         net_chores(game, &drive, &mut renderer, &camera, net, &mut net_autosave);
                     }
                     drive.talk_stop = hud.talking();
+                    drive.day_cycle = menu.settings.day_cycle;
                     if !held && !modal {
                         sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     } else if held && !modal {
@@ -2280,6 +2281,7 @@ impl App {
             self.parts[0] += t.elapsed().as_secs_f64();
             let t = Instant::now();
             drive.talk_stop = state.hud.as_ref().is_some_and(|h| h.talking());
+            drive.day_cycle = self.menu.as_ref().is_none_or(|m| m.settings.day_cycle);
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
             self.parts[1] += t.elapsed().as_secs_f64();
             // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).

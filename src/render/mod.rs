@@ -2117,6 +2117,7 @@ impl Renderer {
             return;
         }
         self.lights.lamps_on = on;
+        println!("фонари: {} ({})", if on { "горят" } else { "погашены" }, self.lights.lamps.len());
         let mut keys: Vec<u64> = self.lights.lamps.keys().copied().collect();
         keys.sort_unstable();
         for key in keys {
