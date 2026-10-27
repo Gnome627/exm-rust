@@ -75,7 +75,16 @@ pub struct Graphics {
     pub brightness: f32,
     /// Фильтрация текстур мира (issue #23): номер в [`FILTERING`] — билинейная, трилинейная, анизотропная 2×–16×.
     pub filtering: u32,
+    /// Ограничитель кадров окна (issue #26): включён ли и до скольких кадров в секунду; «В фоне» — свой предел, пока
+    /// окно не в фокусе (действует, только когда включён основной). Шаг мира (физика) от него не зависит.
+    pub fps_on: bool,
+    pub fps: u32,
+    pub bg_on: bool,
+    pub bg_fps: u32,
 }
+
+/// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора.
+pub const FPS_MIN: u32 = 60;
 
 /// Значения опции «Фильтрация текстур»: размытие между мипами (трилинейная) и наибольшая анизотропия. У оригинала —
 /// трилинейная без анизотропии; до опции движок рисовал анизотропной 8× — она и по умолчанию.
@@ -83,7 +92,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
     }
 }
 
@@ -173,12 +182,32 @@ impl Graphics {
         supported_samples().iter().copied().filter(|&n| n <= self.antialiasing).max().unwrap_or(1)
     }
 
+    /// Предел кадров в секунду для окна в фокусе или в фоне; `None` — без ограничения.
+    pub fn frame_cap(&self, focused: bool) -> Option<u32> {
+        match (self.fps_on, focused || !self.bg_on) {
+            (false, _) => None,
+            (true, true) => Some(self.fps.max(FPS_MIN)),
+            (true, false) => Some(self.bg_fps.max(FPS_MIN)),
+        }
+    }
+
     /// Одна запись настроек; `false` — ключ не графики.
     pub fn apply_param(&mut self, key: &str, v: &str) -> bool {
         if key == "gammaGamma" {
             if let Ok(x) = v.trim_end_matches(['f', 'F']).parse::<f32>() {
                 self.brightness = x.clamp(0.0, 1.0);
             }
+            return true;
+        }
+        let n = v.trim().parse::<u32>().ok();
+        match key {
+            "exm_fps_on" => self.fps_on = n.unwrap_or(0) != 0,
+            "exm_fps" => self.fps = n.unwrap_or(self.fps).max(FPS_MIN),
+            "exm_bg_on" => self.bg_on = n.unwrap_or(0) != 0,
+            "exm_bg_fps" => self.bg_fps = n.unwrap_or(self.bg_fps).max(FPS_MIN),
+            _ => {}
+        }
+        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -194,6 +223,7 @@ impl Graphics {
         for c in CHOICES {
             s += &format!("\n\t{}=\"{}\"", c.key, (c.get)(self));
         }
+        s += &format!("\n\texm_fps_on=\"{}\"\n\texm_fps=\"{}\"\n\texm_bg_on=\"{}\"\n\texm_bg_fps=\"{}\"", self.fps_on as u8, self.fps, self.bg_on as u8, self.bg_fps);
         s
     }
 
@@ -237,5 +267,27 @@ mod tests {
         let aa = CHOICES.iter().find(|c| c.key == "exm_antialiasing").unwrap();
         assert_eq!(aa.shown(), [0, 2]);
         assert_eq!((aa.get)(&Graphics::default()), 2);
+    }
+
+    /// Ограничитель кадров (issue #26): выключен — без предела; «В фоне» — только при включённом основном и вне
+    /// фокуса; пределы не ниже 60; запись и чтение настроек.
+    #[test]
+    fn frame_cap_rules() {
+        let mut g = Graphics::default();
+        assert_eq!(g.frame_cap(true), None);
+        g.bg_on = true;
+        assert_eq!(g.frame_cap(false), None);
+        g.fps_on = true;
+        (g.fps, g.bg_fps) = (120, 30);
+        assert_eq!(g.frame_cap(true), Some(120));
+        assert_eq!(g.frame_cap(false), Some(60));
+        g.bg_on = false;
+        assert_eq!(g.frame_cap(false), Some(120));
+        let mut back = Graphics::default();
+        for line in g.attrs().lines().filter(|l| l.contains('=')) {
+            let (k, v) = line.trim().split_once('=').unwrap();
+            back.apply_param(k, v.trim_matches('"'));
+        }
+        assert_eq!((back.fps_on, back.fps, back.bg_on, back.bg_fps), (true, 120, false, 60));
     }
 }

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.81";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.82";
 
 mod camera;
 mod cinematic;
@@ -1538,6 +1538,10 @@ impl App {
         modes.sort();
         modes.dedup();
         menu.modes = modes;
+        // Частота монитора — предел ползунков ограничителя кадров (issue #26).
+        if let Some(mhz) = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
+            menu.set_refresh_rate((mhz + 500) / 1000);
+        }
         if self.args.menu {
             menu.open_main(&self.game);
         } else {
@@ -2880,6 +2884,18 @@ impl App {
                             let line = diag_line(&mut self.diag, d, self.audio.as_ref());
                             perf_log(&self.game.root, &format!("{:8.1} с   {line}", self.started.elapsed().as_secs_f64()));
                         }
+                    }
+                }
+                // Ограничитель кадров (issue #26): кадр дожидается своего срока от начала (`self.last`). Шаг мира идёт
+                // по настоящему времени (`update(dt)`), поэтому физика от предела не зависит — шагов на кадр больше.
+                if let Some(cap) = self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused)) {
+                    let until = self.last + std::time::Duration::from_secs_f64(1.0 / cap as f64);
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left > std::time::Duration::from_micros(1500) {
+                        std::thread::sleep(left - std::time::Duration::from_micros(1000));
+                    }
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
                     }
                 }
                 state.window.request_redraw();
