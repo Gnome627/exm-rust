@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.87";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.88";
 
 mod camera;
 mod cinematic;
@@ -2050,6 +2050,7 @@ impl App {
                 drive.horn_held = false;
             }
             audio.horn(drive.horn_sound(&self.game));
+            audio.ghost_horns(drive.ghost_horns(&self.game));
             if std::mem::take(&mut drive.recharge_sound) {
                 audio.recharge();
             }
