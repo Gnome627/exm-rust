@@ -352,7 +352,11 @@ pub struct QuestLogView {
     item_mode: bool,
     complete_filter: u16,
     list: QuestList,
-    scroll: f32,
+    /// Полоса списка (`ListBoxWnd::m_scrollVWnd`, панель `scrollPaneName`); `drawFlags & 2` — видна, только когда
+    /// список не влезает (у `lstQuests` так), иначе всегда, выключенная.
+    scroll: super::scroll::ScrollBar,
+    scroll_pane: Option<super::menu::ScrollPane>,
+    scroll_hide: bool,
     diz: Diz,
     snap: Snapshot,
     seen: Option<u64>,
@@ -444,7 +448,9 @@ impl QuestLogView {
             item_mode: false,
             complete_filter: FILTER_ALL,
             list: QuestList::default(),
-            scroll: 0.0,
+            scroll: Default::default(),
+            scroll_pane: ui.wnds[list_pat].attr("scrollPaneName").and_then(|n| super::menu::ScrollPane::load(game, n.trim())),
+            scroll_hide: ui.wnds[list_pat].attr("drawFlags").and_then(|f| f.trim().parse::<u32>().ok()).is_some_and(|f| f & 2 != 0),
             diz: Diz::default(),
             snap: Snapshot::default(),
             seen: None,
@@ -558,12 +564,15 @@ impl QuestLogView {
     /// `QuestItemList::CreateItems` и описание выбранного.
     fn create_items(&mut self, ui: &Ui) {
         let prev = self.list.sel.and_then(|i| self.list.rows.get(i)).map(|r| r.quest);
-        let w = ui.wnds[self.list_wnd].client().w;
+        let w = self.list_client(ui).w;
         let rows = self.build_rows(ui, -1, w);
         let sel = prev.and_then(|q| rows.iter().position(|r| r.quest == q)).or(rows.len().checked_sub(1));
         self.list = QuestList { rows, sel };
+        // `RecalcLayout` → `SetScrollRect`: прежний сдвиг держится, пока содержимое не влезет.
         let total: f32 = self.list.rows.iter().map(|r| r.h).sum();
-        self.scroll = self.scroll.clamp(0.0, (total - ui.wnds[self.list_wnd].client().h).max(0.0));
+        let pos = self.scroll.pos();
+        self.scroll.set_content(self.list_client(ui).h, total);
+        self.scroll.set_pos(pos);
         self.setup_diz(ui);
     }
 
@@ -670,6 +679,35 @@ impl QuestLogView {
         Rect::new(r.x + c.x, r.y + c.y, c.w, c.h)
     }
 
+    /// Клиент списка квестов на экране без полосы справа (`ListBoxWnd::GetClientBounds`: ширина полосы вычтена всегда,
+    /// видна она или нет).
+    fn list_client(&self, ui: &Ui) -> Rect {
+        let mut c = Self::client(ui, self.list_wnd);
+        c.w = (c.w - self.scroll_pane.as_ref().map_or(0.0, |p| p.width())).max(0.0);
+        c
+    }
+
+    /// Полоса списка на экране (`RecalcNcLayout`: справа от клиента, его высотой), если она есть и видна.
+    fn scroll_bar(&self, ui: &Ui) -> Option<(&super::menu::ScrollPane, Rect)> {
+        let p = self.scroll_pane.as_ref()?;
+        if self.item_mode || (self.scroll_hide && !self.scroll.enabled()) {
+            return None;
+        }
+        let c = self.list_client(ui);
+        Some((p, Rect::new(c.x + c.w, c.y, p.width(), c.h)))
+    }
+
+    /// Мышь двигается: тянущийся бегунок полосы списка — за ней.
+    pub fn scroll_motion(&mut self, ui: &Ui, y: f32) {
+        if let (Some((_, bar)), Some(p)) = (self.scroll_bar(ui), self.scroll_pane.as_ref()) {
+            self.scroll.motion(p, &bar, y);
+        }
+    }
+
+    pub fn scroll_release(&mut self) {
+        self.scroll.release();
+    }
+
     fn hit(&self, ui: &Ui, x: f32, y: f32) -> Option<Hit> {
         match self.combo.hit(ui, x, y) {
             Some(super::combo::ComboHit::Item(i)) => return Some(Hit::ComboItem(i)),
@@ -686,9 +724,9 @@ impl QuestLogView {
         if self.item_mode {
             return self.items_list.as_ref().and_then(|l| l.item_at(ui, x, y)).map(Hit::Item);
         }
-        let lc = Self::client(ui, self.list_wnd);
+        let lc = self.list_client(ui);
         if inside(&lc, x, y) {
-            let mut top = lc.y - self.scroll;
+            let mut top = lc.y - self.scroll.pos();
             for (i, r) in self.list.rows.iter().enumerate() {
                 if y >= top && y < top + r.h {
                     let nav = Rect::new(lc.x, top + ITEM_Y_SPACE0, NAV_BTN, NAV_BTN);
@@ -718,6 +756,13 @@ impl QuestLogView {
     /// Нажатие: строки списков выбираются сразу (`ListBoxWnd`), кнопки срабатывают по отпусканию.
     /// `true` — нажатие пришлось на окно журнала.
     pub fn press(&mut self, ui: &mut Ui, x: f32, y: f32) -> bool {
+        if let (Some((_, bar)), Some(p)) = (self.scroll_bar(ui), self.scroll_pane.as_ref()) {
+            if self.scroll.press(p, &bar, x, y) {
+                self.pressed = None;
+                self.combo.set_open(ui, false);
+                return true;
+            }
+        }
         let h = self.hit(ui, x, y);
         self.pressed = h;
         let Some(h) = h else {
@@ -802,10 +847,9 @@ impl QuestLogView {
             }
             return;
         }
-        let lc = Self::client(ui, self.list_wnd);
-        if inside(&lc, x, y) {
-            let total: f32 = self.list.rows.iter().map(|r| r.h).sum();
-            self.scroll = (self.scroll - steps * 30.0).clamp(0.0, (total - lc.h).max(0.0));
+        if inside(&Self::client(ui, self.list_wnd), x, y) {
+            let pos = self.scroll.pos() - steps * 30.0;
+            self.scroll.set_pos(pos);
         }
     }
 
@@ -872,13 +916,16 @@ impl QuestLogView {
     /// Свои рисунки окон журнала заданий.
     pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), out: &mut Vec<Sprite>) {
         if id == self.list_wnd {
-            let c = Self::client(ui, id);
+            let c = self.list_client(ui);
             let clip = clipped.intersect(&c);
             let p = match self.pressed {
                 Some(Hit::RowNav(i)) => Some(i),
                 _ => None,
             };
-            self.paint_rows(ui, &self.list, c.x, c.y - self.scroll, original, &clip, mouse, p, out);
+            self.paint_rows(ui, &self.list, c.x, c.y - self.scroll.pos(), original, &clip, mouse, p, out);
+            if let Some((pane, bar)) = self.scroll_bar(ui) {
+                self.scroll.paint(ui, pane, &bar, clipped, mouse, out);
+            }
         } else if id == self.diz_wnd && self.diz.quest.is_some() {
             let c = Self::client(ui, id);
             let clip = clipped.intersect(&c);

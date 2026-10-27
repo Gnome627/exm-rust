@@ -24,6 +24,7 @@ pub mod vehicle;
 pub mod msgbox;
 pub mod shop;
 pub mod slots;
+pub mod scroll;
 pub mod splash;
 pub mod text;
 

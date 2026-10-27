@@ -208,13 +208,15 @@ const GAME_MENU_ITEM_H: f32 = 42.0;
 /// Полоса прокрутки (`ScrollWnd` с панелью `scrollPaneName` из `Scrolls` в `frames.xml`): ширина
 /// полосы, размер бегунка и кнопок, картинка бегунка, панели полосы и кнопок.
 pub(super) struct ScrollPane {
-    bar_width: f32,
-    thumb: (f32, f32),
-    btn: (f32, f32),
-    thumb_tex: Option<PathBuf>,
-    bar_pane: String,
-    prev_pane: String,
-    next_pane: String,
+    pub(super) bar_width: f32,
+    pub(super) thumb: (f32, f32),
+    pub(super) btn: (f32, f32),
+    /// Сколько тело полосы выступает за кнопки при рисовании (`scrollSpace`, `ScrollWnd::OnPaint`).
+    pub(super) space: f32,
+    pub(super) thumb_tex: Option<PathBuf>,
+    pub(super) bar_pane: String,
+    pub(super) prev_pane: String,
+    pub(super) next_pane: String,
 }
 
 impl ScrollPane {
@@ -236,6 +238,7 @@ impl ScrollPane {
             bar_width: e.attr("scrollBarWidth").and_then(|v| v.trim().parse().ok()).unwrap_or(28.0),
             thumb: pair("scrollThumbSize"),
             btn: pair("scrollBtnSize"),
+            space: e.attr("scrollSpace").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0),
             thumb_tex: e.attr("scrollThumb").and_then(|p| super::game_path(game, p)),
             bar_pane: e.attr("scrollBarPane").unwrap_or("").trim().to_string(),
             prev_pane: e.attr("scrollBtnPrevPane").unwrap_or("").trim().to_string(),
