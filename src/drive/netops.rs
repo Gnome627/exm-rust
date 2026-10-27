@@ -225,6 +225,13 @@ impl Drive {
                 net::Op::Effect { name, pos, life } => script.borrow_mut().effects.push((name, Vec3::from_array(pos), life)),
                 net::Op::Turret { target } => self.net_turret_destroyed(target),
                 net::Op::Credit { to, belong } => self.net_take_credit(to, belong),
+                net::Op::Money { amount } => {
+                    let mut sh = script.borrow_mut();
+                    if let Some(p) = sh.world.player {
+                        sh.world.add_money(p, amount as i64);
+                        println!("сеть: награда хоста — {amount}");
+                    }
+                }
             }
         }
     }

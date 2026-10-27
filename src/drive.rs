@@ -5972,11 +5972,25 @@ impl Drive {
             return;
         }
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
-        let Some(player_id) = self.entity_of(Who::Player) else { return };
+        let Some(host_id) = self.entity_of(Who::Player) else { return };
         let place = self.physics.car_transform(&self.player.car);
-        let (player_pos, player_dir) = (place.w_axis.truncate(), place.z_axis.truncate());
+        let (host_pos, host_dir) = (place.w_axis.truncate(), place.z_axis.truncate());
+        // Сеть, хост: машины других игроков (issue #34: высадки были только у хоста).
+        let remote: Vec<(Who, i32, Vec3, Vec3)> = (0..self.others.len())
+            .filter(|&i| self.others[i].remote && !self.others[i].dead && !self.others[i].gone && !self.others[i].hidden)
+            .filter_map(|i| {
+                let id = self.entity_of(Who::Other(i))?;
+                let t = self.physics.car_transform(&self.others[i].car);
+                Some((Who::Other(i), id, t.w_axis.truncate(), t.z_axis.truncate()))
+            })
+            .collect();
         let mut zones = std::mem::take(&mut self.zones);
         for zone in &mut zones {
+            // Игрок зоны: хост, если он внутри, иначе первый игрок сети внутри (`_WatchPlayerInside` по каждому).
+            let (focus, player_id, player_pos, player_dir) = match remote.iter().find(|r| !zone.contains(host_pos) && zone.contains(r.2)) {
+                Some(&(w, id, pos, dir)) => (w, id, pos, dir),
+                None => (Who::Player, host_id, host_pos, host_dir),
+            };
             let team_vehicles: Vec<i32> = {
                 let sh = shared.borrow();
                 zone.team.and_then(|t| sh.world.get(t)).map_or(Vec::new(), |t| t.children.iter().copied().filter(|&c| sh.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect())
@@ -6021,12 +6035,13 @@ impl Drive {
                 let strength = || {
                     // `_GetPlayerSchwarz` — сила машины игрока (`Vehicle::GetSchwarz`), без денег: деньги прибавляет только
                     // `Player::GetSchwarz` (награды поручений). С деньгами банды выходили крупнее и чаще.
-                    let player = self.player.schwarz(game);
+                    let Some(fu) = self.unit(focus) else { return (0.0, 0.0) };
+                    let player = fu.schwarz(game);
                     // Враги в шаре обзора игрока (`GetNearbyObstacles`).
                     let enemies: f32 = (0..self.others.len())
                         .map(Who::Other)
                         .filter_map(|w| self.unit(w))
-                        .filter(|u| !u.dead && !u.gone && self.physics.car_transform(&u.car).w_axis.truncate().distance(player_pos) < self.player.look_radius + u.radius && self.tolerance(self.player.belong, u.belong) <= game::ENEMY)
+                        .filter(|u| !u.dead && !u.gone && !u.remote && self.physics.car_transform(&u.car).w_axis.truncate().distance(player_pos) < fu.look_radius + u.radius && self.tolerance(fu.belong, u.belong) <= game::ENEMY)
                         .map(|u| u.schwarz(game))
                         .sum();
                     (player, enemies)
@@ -6039,7 +6054,7 @@ impl Drive {
                 zone.update(physics::STEP, player_pos, team_vehicles.len(), strength, props, &mut rand01)
             };
             if let Some(zones::Ask::DropOut { rest }) = ask {
-                if self.drop_out(game, level, zone, rest, player_pos, player_dir) {
+                if self.drop_out(game, level, zone, rest, player_pos, player_dir, focus == Who::Player) {
                     zone.dropped(props);
                     self.zone_waves += 1;
                 }
@@ -6049,7 +6064,7 @@ impl Drive {
         // Где игрок (`InfectionZone::IsPlayerInside`): по многоугольнику зоны, у машины игрока.
         if let Some(script) = self.script.as_ref() {
             let mut sh = script.shared.borrow_mut();
-            let inside: std::collections::HashSet<i32> = self.zones.iter().filter(|z| !self.player.dead && z.contains(player_pos)).filter_map(|z| sh.world.find(&z.name)).collect();
+            let inside: std::collections::HashSet<i32> = self.zones.iter().filter(|z| !self.player.dead && z.contains(host_pos)).filter_map(|z| sh.world.find(&z.name)).collect();
             sh.world.zones_inside = inside;
         }
     }
@@ -6058,7 +6073,9 @@ impl Drive {
     /// заводится при первой надобности; если она пуста и группировка зоны враг игроку — из одной-двух
     /// точек высадки, которые игрок не видит, дальше `MinDistToPlayer` и впереди него, выезжают
     /// машины прототипа банды и генератора на силу `rest`. Возвращает, вышла ли волна.
-    fn drop_out(&mut self, game: &Game, level: &Level, zone: &mut zones::Zone, rest: f32, player_pos: Vec3, player_dir: Vec3) -> bool {
+    /// `seen` — проверять видимость точек камерой (игрок зоны — хост; гостя камера хоста не видит).
+    #[allow(clippy::too_many_arguments)]
+    fn drop_out(&mut self, game: &Game, level: &Level, zone: &mut zones::Zone, rest: f32, player_pos: Vec3, player_dir: Vec3, seen: bool) -> bool {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return false };
         let team_alive = zone.team.is_some_and(|t| shared.borrow().world.get(t).is_some_and(|e| e.alive));
         if !team_alive {
@@ -6092,7 +6109,7 @@ impl Drive {
             .drops
             .iter()
             .map(|d| Vec3::new(d.x, level.terrain.height(d.x, d.y), d.y))
-            .filter(|p| !self.cell_visible(level, p.x, p.z))
+            .filter(|p| !seen || !self.cell_visible(level, p.x, p.z))
             .filter(|p| {
                 let dist = p.distance(player_pos);
                 dist > zone.min_dist && player_dir.dot(*p - player_pos) / (player_dir.length() * dist) > zone.drop_cos

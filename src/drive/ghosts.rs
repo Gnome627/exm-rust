@@ -501,7 +501,14 @@ impl Drive {
             send.push((Who::Player, 0));
         }
         if host && step % AI_EVERY == 0 {
-            let near: Vec<Vec3> = self.ghosts.iter().filter(|g| g.key == 0 && !g.gone).filter_map(|g| g.slot).filter(|&s| !self.others[s].hidden).map(|s| self.physics.car_transform(&self.others[s].car).w_axis.truncate()).collect();
+            // Рядом с гостями — и со спрятанными катсценой хоста; в катсцене — ещё у её камеры: её гости и видят (issue #34:
+            // машины NPC в катсцене были только у хоста — гостей прячет катсцена, и список был пуст).
+            let mut near: Vec<Vec3> = self.ghosts.iter().filter(|g| g.key == 0 && !g.gone).filter_map(|g| g.slot).map(|s| self.physics.car_transform(&self.others[s].car).w_axis.truncate()).collect();
+            if !near.is_empty() && self.in_cinematic() {
+                if let Some(s) = self.script.as_ref() {
+                    near.push(s.shared.borrow().cine.cam.pos);
+                }
+            }
             if !near.is_empty() {
                 for (i, u) in self.others.iter().enumerate() {
                     if u.remote || u.hidden || u.gone || (u.dead && u.since_death > AI_DEAD_SEND) {
