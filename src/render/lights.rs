@@ -88,6 +88,8 @@ pub struct Source {
     pub at: Mat4,
     pub desc: Desc,
     pub group: Option<u32>,
+    /// Множитель силы (накал фонаря в плавной смене времени суток).
+    pub dim: f32,
 }
 
 /// Источник для шейдера (`globals.wgsl`, `Light`).
@@ -178,6 +180,8 @@ pub struct LightPass {
     /// Фонари `LightObj` по своему номеру.
     pub lamps: HashMap<u64, Lamp>,
     pub lamps_on: bool,
+    /// Накал фонарей (`Look::lamp_glow`).
+    pub glow: f32,
     /// Источники заготовок эффектов по имени эффекта (пусто — эффект без света; не разбирать каждый кадр).
     prefab_lights: HashMap<String, Vec<Desc>>,
     /// Где сдвинулась статика с прошлых карт (`set_placement`): место и радиус — кэш фонарей рядом рисуется заново.
@@ -342,6 +346,7 @@ impl LightPass {
             world: HashMap::new(),
             lamps: HashMap::new(),
             lamps_on: false,
+            glow: 1.0,
             prefab_lights: HashMap::new(),
             moved: Vec::new(),
             slots: [None; POINT_SHADOWS],
@@ -489,7 +494,7 @@ impl LightPass {
             match s.desc {
                 Desc::Point(i) => {
                     let d = self.points[i];
-                    l.color = d.color.extend(0.0).into();
+                    l.color = (d.color * s.dim).extend(0.0).into();
                     if let Some(&slot) = slot_of.get(&s.key) {
                         // Фонарь переехал (узел эффекта двигают) — карта рисуется заново.
                         if let Some(sl) = self.slots[slot].as_mut().filter(|sl| sl.at != pos) {
@@ -520,7 +525,7 @@ impl LightPass {
                     let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
                     let vp = Mat4::perspective_lh(PROJECTOR_FOV, d.aspect, SPOT_NEAR, d.radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(pos, dir, up);
                     l.color = [1.0, 1.0, 1.0, 1.0];
-                    l.dir = dir.extend(strength).into();
+                    l.dir = dir.extend(strength * s.dim).into();
                     l.info[1] = d.layer as f32;
                     l.vp = vp.to_cols_array_2d();
                     if shadows && spots < SPOT_SHADOWS {

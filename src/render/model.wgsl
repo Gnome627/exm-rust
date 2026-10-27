@@ -190,7 +190,8 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
         light = ground * light;
     } else if (material.flags.y < 0.5) {
-        lum = max(dot(n, g.sun.xyz), 0.0) * visibility;
+        // В плавной смене времени суток тень на модели проявляется вместе с тенью земли (`blend.z`, №55).
+        lum = max(dot(n, g.sun.xyz), 0.0) * mix(1.0, visibility, g.blend.z);
         var ambient_light = g.ambient.rgb;
         var sun_light = g.diffuse.rgb;
         if (g.options.x > 0.5 && g.weather.w < 0.5) {

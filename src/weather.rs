@@ -281,6 +281,9 @@ struct Fade {
     colors: [Vec3; 7],
     sun: Vec3,
     shadow: f32,
+    /// Доля теней на солнечном свете моделей (`shadow_presence`) и накал фонарей (`lamp_glow`) в начале смены (№55).
+    presence: f32,
+    glow: f32,
     stars: f32,
     t: f32,
 }
@@ -429,7 +432,7 @@ impl Weather {
             (true, s) => s,
             _ => 0.0,
         };
-        self.fade = Some(Fade { colors, sun: self.sun_dir(), shadow, stars: self.stars_alpha(), t: 0.0 });
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 });
         self.day_time = next;
         self.stale = true;
         self.update_colors();
@@ -526,9 +529,28 @@ impl Weather {
     /// фонари — вместе с ним; в плавной смене они зажигаются в её начале (смеркается сразу) и гаснут в конце (пока
     /// светает) — сила теней доходит до нуля только к концу перехода, и фонари полминуты не горели в темноте (№52).
     pub fn lamps(&self) -> bool {
+        self.shadows_hidden() || self.fade.as_ref().is_some_and(|f| f.shadow <= 0.0)
+    }
+
+    /// Погода на время суток не показывает теней (ночь, ненастье с `ShadowVisibility="0"`).
+    fn shadows_hidden(&self) -> bool {
         let k = self.kind();
-        let hidden = !(k.shadow_visible[self.day_time] && self.day_time != NIGHT);
-        hidden || self.fade.as_ref().is_some_and(|f| f.shadow <= 0.0)
+        !(k.shadow_visible[self.day_time] && self.day_time != NIGHT)
+    }
+
+    /// Насколько тени гасят солнечный свет моделей (0…1). Вне смены — 1: у оригинала тень на модели — это просто нет
+    /// солнца. В плавной смене тени проявляются и гаснут вместе с силой теней земли (`shadow`); без этой доли модели в
+    /// первый же кадр перехода к утру теряли солнце в тени целиком, и тени появлялись разом (№55).
+    pub fn shadow_presence(&self) -> f32 {
+        let s = if self.shadows_hidden() { 0.0 } else { 1.0 };
+        self.fade.as_ref().map_or(s, |f| f.presence + (s - f.presence) * f.t)
+    }
+
+    /// Накал фонарей (0…1): у оригинала они зажигаются и гаснут ступенью; в плавной смене их свет разгорается за
+    /// переход к темноте и меркнет за переход к свету, а сами фонари горят, пока накал не дошёл до нуля (`lamps`, №55).
+    pub fn lamp_glow(&self) -> f32 {
+        let s = if self.shadows_hidden() { 1.0 } else { 0.0 };
+        self.fade.as_ref().map_or(s, |f| f.glow + (s - f.glow) * f.t)
     }
 
     /// Звёзды ночью (0…1): в плавной смене они проявляются и гаснут.
@@ -606,6 +628,9 @@ mod tests {
         assert!((w.stars_alpha() - 0.5).abs() < 1e-3);
         assert!(w.sun_dir().y > night.1.y && w.sun_dir().y < w.sun.direction(SUNRISE).y);
         assert!(w.lamps(), "светает — фонари ещё горят");
+        // Тень на моделях и накал фонарей — тоже на полпути, а не ступенью (№55).
+        assert!((w.shadow_presence() - 0.5).abs() < 1e-3, "тени моделей {}", w.shadow_presence());
+        assert!((w.lamp_glow() - 0.5).abs() < 1e-3, "накал фонарей {}", w.lamp_glow());
         for _ in 0..steps + 1 {
             w.frame(0.02, 0, &mut rand);
         }
@@ -613,8 +638,10 @@ mod tests {
         assert_eq!(w.color(SKY), w.kind().colors[SKY][SUNRISE] / 255.0);
         assert_eq!(w.stars_alpha(), 0.0);
         assert!(w.shadow().0 && !w.lamps(), "рассвет кончился — тени есть, фонари погасли");
-        // К ночи фонари зажигаются в начале перехода, а не когда тени догаснут (№52).
+        assert_eq!((w.shadow_presence(), w.lamp_glow()), (1.0, 0.0));
+        // К ночи фонари зажигаются в начале перехода, а не когда тени догаснут (№52), — с нулевого накала.
         assert!(w.fade_day_time([23, 30, 10, 9, 2234]));
         assert!(w.shadow().0 && w.lamps());
+        assert_eq!((w.shadow_presence(), w.lamp_glow()), (1.0, 0.0));
     }
 }

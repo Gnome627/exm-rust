@@ -6235,6 +6235,8 @@ impl Drive {
             clouds_offset: w.clouds_offset,
             stars: w.stars_alpha(),
             fade: w.fade(),
+            shadow_presence: w.shadow_presence(),
+            lamp_glow: w.lamp_glow(),
             inclement: w.kind().inclement.is_some(),
         });
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
