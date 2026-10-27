@@ -207,8 +207,43 @@ impl Animated {
 
 #[derive(Clone)]
 struct MaterialGpu {
-    bind_group: wgpu::BindGroup,
+    bind_group: MaterialBind,
     two_sided: bool,
+}
+
+/// Группа привязок материала и то, из чего она собрана: при смене фильтрации текстур (`graphics::FILTERING`) её
+/// собирают заново с новым сэмплером, текстуры заново не грузятся.
+#[derive(Clone)]
+struct MaterialBind {
+    group: wgpu::BindGroup,
+    /// Диффуз, детали, параметры, нормали, кубическая карта.
+    views: [wgpu::TextureView; 5],
+    buffer: wgpu::Buffer,
+    clamp: bool,
+}
+
+impl MaterialBind {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, repeat: &wgpu::Sampler, clamp_sampler: &wgpu::Sampler, views: [wgpu::TextureView; 5], buffer: wgpu::Buffer, clamp: bool) -> MaterialBind {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if clamp { clamp_sampler } else { repeat }) },
+                wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[3]) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&views[4]) },
+            ],
+        });
+        MaterialBind { group, views, buffer, clamp }
+    }
+
+    /// Та же группа с другими сэмплерами.
+    fn rebuild(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, repeat: &wgpu::Sampler, clamp_sampler: &wgpu::Sampler) {
+        *self = MaterialBind::new(device, layout, repeat, clamp_sampler, self.views.clone(), self.buffer.clone(), self.clamp);
+    }
 }
 
 /// Модель подвижной: id из `animmodels.xml` (строчными), скин, конфигурация мешей.
@@ -361,7 +396,7 @@ struct BatchGpu {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
-    bind_group: wgpu::BindGroup,
+    bind_group: MaterialBind,
 }
 
 pub struct Stats {
@@ -430,6 +465,10 @@ pub struct Renderer {
     shadows_on: bool,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_bind: wgpu::BindGroup,
+    /// Из чего собрана `terrain_bind` (индекс клеток, массив тайлов, высоты) — для смены фильтрации.
+    terrain_views: [wgpu::TextureView; 3],
+    /// Фильтрация, которой собраны сэмплеры мира (`graphics::FILTERING`).
+    filtering: u32,
     terrain_vertices: wgpu::Buffer,
     terrain_indices: wgpu::Buffer,
     terrain_index_count: u32,
@@ -696,6 +735,22 @@ fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> w
     })
 }
 
+/// Сэмплер текстур мира по опции «Фильтрация текстур» (`graphics::FILTERING`): билинейная — ближайший мип,
+/// трилинейная — между мипами, анизотропная — ещё и до N выборок вдоль наклона (wgpu её требует с трилинейной).
+fn world_sampler(device: &wgpu::Device, mode: wgpu::AddressMode, filtering: u32) -> wgpu::Sampler {
+    let (trilinear, anisotropy) = crate::graphics::FILTERING[(filtering as usize).min(crate::graphics::FILTERING.len() - 1)];
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: mode,
+        address_mode_v: mode,
+        address_mode_w: mode,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: if trilinear { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest },
+        anisotropy_clamp: anisotropy,
+        ..Default::default()
+    })
+}
+
 fn texture_entry(binding: u32, dimension: wgpu::TextureViewDimension, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -897,31 +952,20 @@ struct MaterialFactory<'a> {
 }
 
 impl MaterialFactory<'_> {
-    fn bind(&self, view: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> wgpu::BindGroup {
+    fn bind(&self, view: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> MaterialBind {
         self.bind_layers(view, &self.textures.white, &self.textures.white, &self.textures.flat, &self.textures.cube, clamp, uniform)
     }
 
     /// Привязка с картой деталей и картой параметров поверхности.
     #[allow(clippy::too_many_arguments)]
-    fn bind_layers(&self, view: &wgpu::TextureView, detail: &wgpu::TextureView, surface: &wgpu::TextureView, normal: &wgpu::TextureView, cube: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> wgpu::BindGroup {
+    fn bind_layers(&self, view: &wgpu::TextureView, detail: &wgpu::TextureView, surface: &wgpu::TextureView, normal: &wgpu::TextureView, cube: &wgpu::TextureView, clamp: bool, uniform: MaterialUniform) -> MaterialBind {
         let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&uniform),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if clamp { self.clamp } else { self.repeat }) },
-                wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(detail) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(surface) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(normal) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(cube) },
-            ],
-        })
+        let views = [view.clone(), detail.clone(), surface.clone(), normal.clone(), cube.clone()];
+        MaterialBind::new(self.device, self.layout, self.repeat, self.clamp, views, buffer, clamp)
     }
 
     fn texture(&mut self, path: Option<&Path>, stats: &mut Stats) -> (wgpu::TextureView, bool) {
@@ -1227,7 +1271,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tile_index) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tile_array) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(&device, wgpu::AddressMode::Repeat, 8)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&world_sampler(&device, wgpu::AddressMode::Repeat, crate::graphics::Graphics::default().filtering)) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
@@ -1279,8 +1323,9 @@ impl Renderer {
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, water: water_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
 
-        let repeat_sampler = sampler(&device, wgpu::AddressMode::Repeat, 8);
-        let clamp_sampler = sampler(&device, wgpu::AddressMode::ClampToEdge, 8);
+        let filtering = crate::graphics::Graphics::default().filtering;
+        let repeat_sampler = world_sampler(&device, wgpu::AddressMode::Repeat, filtering);
+        let clamp_sampler = world_sampler(&device, wgpu::AddressMode::ClampToEdge, filtering);
         let flat = upload_texture(&device, &queue, &dds::Texture::from_rgba(1, 1, vec![128, 128, 255, 255]));
         let black = dds::Texture { width: 1, height: 1, format: dds::Format::Rgba8, faces: 6, mips: vec![vec![0, 0, 0, 255]; 6] };
         let cube = upload_texture(&device, &queue, &black);
@@ -1476,6 +1521,8 @@ impl Renderer {
             shadows_on: true,
             terrain_pipeline,
             terrain_bind,
+            terrain_views: [tile_index.clone(), tile_array.clone(), heights.clone()],
+            filtering,
             terrain_vertices,
             terrain_indices,
             terrain_index_count,
@@ -1872,7 +1919,7 @@ impl Renderer {
                         if material.two_sided != two_sided {
                             continue;
                         }
-                        pass.set_bind_group(1, &material.bind_group, &[]);
+                        pass.set_bind_group(1, &material.bind_group.group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -2821,6 +2868,34 @@ impl Renderer {
 
     /// Сменить число выборок сцены (опция «Сглаживание»): цели кадра и окон с моделями, конвейеры сцены, частиц и
     /// обводки, проход истории SSR (глубину он читает многовыборочной или простой) — заново.
+    /// Фильтрация текстур сменилась: сэмплеры мира новые, группы привязок земли, моделей, травы, дорог и скал — с ними.
+    fn set_filtering(&mut self, filtering: u32) {
+        self.filtering = filtering;
+        let device = &self.device;
+        self.repeat_sampler = world_sampler(device, wgpu::AddressMode::Repeat, filtering);
+        self.clamp_sampler = world_sampler(device, wgpu::AddressMode::ClampToEdge, filtering);
+        let (layout, repeat, clamp) = (&self.material_layout, &self.repeat_sampler, &self.clamp_sampler);
+        let models = self.models.iter_mut().chain(self.dynamic.iter_mut()).chain(self.grass.iter_mut()).flat_map(|m| m.materials.iter_mut());
+        let cached = self.dynamic_cache.values_mut().flat_map(|c| c.1.iter_mut());
+        for m in models.chain(cached) {
+            m.bind_group.rebuild(device, layout, repeat, clamp);
+        }
+        for b in self.roads.iter_mut().chain(self.cliffs.iter_mut()) {
+            b.bind_group.rebuild(device, layout, repeat, clamp);
+        }
+        let [index, array, heights] = &self.terrain_views;
+        self.terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain"),
+            layout: &self.terrain_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(index) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(array) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&world_sampler(device, wgpu::AddressMode::Repeat, filtering)) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(heights) },
+            ],
+        });
+    }
+
     fn set_samples(&mut self, samples: u32) {
         let (device, (width, height)) = (&self.device, self.size);
         self.samples = samples;
@@ -3019,6 +3094,9 @@ impl Renderer {
         if self.graphics.samples() != self.samples {
             self.set_samples(self.graphics.samples());
         }
+        if self.graphics.filtering != self.filtering {
+            self.set_filtering(self.graphics.filtering);
+        }
         // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята.
         let ssr_on = self.graphics.reflections == crate::graphics::Reflections::Ssr;
         if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
@@ -3084,7 +3162,7 @@ impl Renderer {
                 }
                 pass.set_vertex_buffer(1, model.instances.slice(..));
                 for mesh in &model.meshes {
-                    pass.set_bind_group(1, &model.materials[mesh.material].bind_group, &[]);
+                    pass.set_bind_group(1, &model.materials[mesh.material].bind_group.group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
                     for r in &ranges {
@@ -3095,7 +3173,7 @@ impl Renderer {
             }
             pass.set_vertex_buffer(1, self.identity.slice(..));
             for batch in &self.cliffs {
-                pass.set_bind_group(1, &batch.bind_group, &[]);
+                pass.set_bind_group(1, &batch.bind_group.group, &[]);
                 pass.set_vertex_buffer(0, batch.vertices.slice(..));
                 pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..batch.index_count, 0, 0..1);
@@ -3208,7 +3286,7 @@ impl Renderer {
                             if material.two_sided != two_sided {
                                 continue;
                             }
-                            pass.set_bind_group(1, &material.bind_group, &[]);
+                            pass.set_bind_group(1, &material.bind_group.group, &[]);
                             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
                             for r in ranges {
@@ -3249,7 +3327,7 @@ impl Renderer {
             for (pipeline, batches) in [(&self.model_pipeline, &self.cliffs), (&self.road_pipeline, &self.roads)] {
                 pass.set_pipeline(pipeline);
                 for batch in batches {
-                    pass.set_bind_group(1, &batch.bind_group, &[]);
+                    pass.set_bind_group(1, &batch.bind_group.group, &[]);
                     pass.set_vertex_buffer(0, batch.vertices.slice(..));
                     pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
                     pass.draw_indexed(0..batch.index_count, 0, 0..1);

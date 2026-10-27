@@ -73,11 +73,17 @@ pub struct Graphics {
     pub bloom: u32,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
     pub brightness: f32,
+    /// Фильтрация текстур мира (issue #23): номер в [`FILTERING`] — билинейная, трилинейная, анизотропная 2×–16×.
+    pub filtering: u32,
 }
+
+/// Значения опции «Фильтрация текстур»: размытие между мипами (трилинейная) и наибольшая анизотропия. У оригинала —
+/// трилинейная без анизотропии; до опции движок рисовал анизотропной 8× — она и по умолчанию.
+pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true, 4), (true, 8), (true, 16)];
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5 }
+        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4 }
     }
 }
 
@@ -145,6 +151,14 @@ pub const CHOICES: &[Choice] = &[
         allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
     },
     Choice { key: "exm_bloom", label: "Блум", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
+    Choice {
+        key: "exm_filtering",
+        label: "Фильтрация текстур",
+        values: &["Билинейная", "Трилинейная", "Анизотропная 2x", "Анизотропная 4x", "Анизотропная 8x", "Анизотропная 16x"],
+        get: |g| (g.filtering as usize).min(FILTERING.len() - 1),
+        set: |g, i| g.filtering = i.min(FILTERING.len() - 1) as u32,
+        allowed: always,
+    },
 ];
 
 impl Graphics {
