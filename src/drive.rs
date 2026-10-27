@@ -1730,6 +1730,10 @@ pub enum CameraMode {
     Fly,
 }
 
+/// Сколько секунд машина игрока неуязвима после конца пути выезда из города — выбраться из проезда (решение
+/// пользователя 27.10.2026; у оригинала на выезде неуязвимости нет).
+const EXIT_SHIELD: f32 = 5.0;
+
 /// Поездка машины игрока по пути въезда или выезда города (`Town::SendVehicleIn`,
 /// `SendVehicleOff`): город, въезд ли это, номер пути машины (`m_PlayerPathIndex`), отложенная
 /// постановка на начало пути (`m_VehicleShouldBeMoved`: первая и последняя точки) — её делает
@@ -1843,6 +1847,8 @@ pub struct Drive {
     pub towns: Vec<crate::towns::Town>,
     near_town: Option<usize>,
     town_ride: Option<TownRide>,
+    /// Сколько секунд машина игрока ещё неуязвима после выезда из города (`EXIT_SHIELD`).
+    exit_shield: f32,
     pub in_town: Option<usize>,
     /// Внешние пути машин по номеру объекта, счётчик путей; машины на своём управлении
     /// (`SetCustomControlEnabled`) и их газ (`SetThrottle`).
@@ -2310,6 +2316,7 @@ impl Drive {
             towns: Vec::new(),
             near_town: None,
             town_ride: None,
+            exit_shield: 0.0,
             in_town: None,
             ext_paths: HashMap::new(),
             path_index: 0,
@@ -2533,8 +2540,10 @@ impl Drive {
     #[allow(clippy::too_many_arguments)]
     fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool, hit: Option<(Vec3, Vec3, Vec3)>) -> f32 {
         // На пути въезда машина игрока неуязвима (`setGodMode(true)` в `SendVehicleIn`), и пока
-        // экран темнеет перед другой картой.
-        if victim == Who::Player && (self.god || self.town_ride.as_ref().is_some_and(|r| r.entering)) {
+        // экран темнеет перед другой картой. На выезде — тоже и ещё `EXIT_SHIELD` после него: у оригинала
+        // `SendVehicleOff` неуязвимости не даёт, и тяжёлая машина (Белаз из Сели) разбивалась в проезде (решение
+        // пользователя 27.10.2026).
+        if victim == Who::Player && (self.god || self.town_ride.is_some() || self.exit_shield > 0.0) {
             return 0.0;
         }
         // Сеть: пока игрок в городе, мир идёт, а его машина у ворот неуязвима (`MULTYPLAYER-TODO.md`, «Синхронизация
@@ -3041,6 +3050,7 @@ impl Drive {
         self.towns[t].player_path = index;
         if quick {
             self.place_to_end_of_path(Who::Player, level, None);
+            self.exit_shield = EXIT_SHIELD;
             return;
         }
         self.town_ride = Some(TownRide { town: t, entering: false, index, placement: None });
@@ -3076,6 +3086,8 @@ impl Drive {
                     }
                     if r.entering {
                         self.enter_town(r.town);
+                    } else {
+                        self.exit_shield = EXIT_SHIELD;
                     }
                 }
                 _ => {}
@@ -6473,6 +6485,7 @@ impl Drive {
     }
 
     pub fn step(&mut self, game: &Game, level: &Level) {
+        self.exit_shield = (self.exit_shield - physics::STEP).max(0.0);
         self.sync_frozen();
         self.apply_speeds();
         self.step_bosses(level);
