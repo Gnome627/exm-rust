@@ -391,7 +391,15 @@ pub struct System {
     attrs: Vec<Attr>,
     /// Модель частиц (`Model`, `PhysicModel`).
     pub model: String,
+    /// Блик линзы фонаря или фары (`PS_LENS_*`): на экране не меньше `LENS_MIN_PX` точек.
+    pub lens: bool,
 }
+
+/// Наименьший размер блика линзы (`System::lens`) на экране, точек (issue #16): у оригинала блик — в метрах мира, и фары
+/// дальних машин ночью тают до точки; вблизи блик своего размера.
+const LENS_MIN_PX: f32 = 7.0;
+/// Вид вершин блика линзы со светом и туманом (`particles.wgsl`): туман — `fog^0,3`, а не `fog`.
+pub const LENS_SHADER: f32 = 5.0;
 
 fn scan_f(e: &xml::Element, k: &str) -> Option<f32> {
     let v = e.attr(k)?.trim();
@@ -476,6 +484,7 @@ impl System {
             pos: [Force::default(); 3],
             attrs: Vec::new(),
             model: ps.child("Model").and_then(|m| m.attr("Name")).unwrap_or("").trim().to_string(),
+            lens: false,
         };
         // `ReadVolumeParams`: недостающие PosMin/PosMax берут границы скорости.
         if let Some(f) = ps.child("Force") {
@@ -1210,7 +1219,8 @@ impl Particles {
         if let Some(&s) = self.by_id.get(&key) {
             return s;
         }
-        let loaded = self.files.get(&key).and_then(|f| crate::perf::disk(crate::perf::Disk::Particles, || System::load(game, f))).map(|s| {
+        let loaded = self.files.get(&key).and_then(|f| crate::perf::disk(crate::perf::Disk::Particles, || System::load(game, f))).map(|mut s| {
+            s.lens = key.starts_with("PS_LENS");
             self.systems.push(s);
             self.systems.len() - 1
         });
@@ -1510,9 +1520,14 @@ impl Particles {
                 }
                 let q = [-up - right, -up + right, right + up, up - right];
                 let k = if local { scale } else { 1.0 };
+                // Блик линзы — не меньше `LENS_MIN_PX` точек экрана (`pixel` — точка на расстоянии 1); свет с туманом
+                // у него — свой вид вершин 5 (`particles.wgsl`: туман мягче, дальние фары не тают раньше машин).
+                let lens = sys.lens;
+                let lens_min = if lens { self.pixel * LENS_MIN_PX * 0.5 } else { 0.0 };
+                let sh = if lens && sys.shader == 1 { LENS_SHADER } else { sh };
                 for p in &l.particles {
                     let o = world(p);
-                    let s = p.size * dir_scale * k;
+                    let s = (p.size * dir_scale * k).max(o.distance(cam) * lens_min * dir_scale.min(1.0));
                     Self::quad(&mut v, q.map(|c| o + c * s), [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
                 }
                 Self::push(out, sys, sys.class == Class::Quad, &v);
@@ -1707,6 +1722,32 @@ impl Particles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Блик линзы (`PS_LENS_*`, issue #16): вблизи — свой размер, вдали — не меньше `LENS_MIN_PX` точек экрана.
+    #[test]
+    fn lens_keeps_screen_size_far() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut ps = Particles::new(&game, None, None);
+        ps.pixel = 2.0 * (0.5f32).tan() / 1080.0;
+        let at = Vec3::new(0.0, 0.0, 0.0);
+        ps.spawn(&game, None, &[("PS_LENS_D1".into(), false)], Mat4::from_translation(at), false).expect("узел");
+        for _ in 0..30 {
+            ps.update(17);
+        }
+        let width = |ps: &Particles, d: f32| {
+            let f = ps.frame(at + Vec3::new(0.0, 0.0, -d), Vec3::X, Vec3::Y, None);
+            let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
+            xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min)
+        };
+        let (near, far) = (width(&ps, 5.0), width(&ps, 2000.0));
+        assert!(near > 0.0, "блика нет");
+        let px_far = far / (2000.0 * ps.pixel);
+        assert!(px_far >= LENS_MIN_PX - 0.01, "вдали {px_far} точек");
+        assert!(far > near, "вдали не крупнее: {near} → {far}");
+        // Свет с туманом — своим видом вершин (мягкий туман).
+        let f = ps.frame(at + Vec3::new(0.0, 0.0, -50.0), Vec3::X, Vec3::Y, None);
+        assert!(f.vertices.iter().all(|v| v.shader == LENS_SHADER));
+    }
 
     /// Все системы игры читаются; взрыв выпускает частицы, они стареют и пропадают, вершины строятся.
     #[test]
