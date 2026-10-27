@@ -733,6 +733,27 @@ impl Drive {
         }
     }
 
+    /// Другие игроки сети на карте `map` (issue #22): ник, место и курс — по последней позе машины каждого игрока (её
+    /// шлёт сам владелец, хост только пересылает), продлённой по скорости на возраст позы в часах владельца
+    /// (`now + offset - t`, не больше секунды): у каждого игрока своя задержка, и метка не отстаёт на неё.
+    pub fn net_map_players(&self, map: &str) -> Vec<(String, Vec3, Vec3)> {
+        let Some(role) = self.net.as_ref() else { return Vec::new() };
+        self.ghosts
+            .iter()
+            .filter(|g| g.key == 0 && !g.gone)
+            .filter_map(|g| {
+                let (t, p) = g.poses.back()?;
+                if p.map != map || !p.alive {
+                    return None;
+                }
+                let age = g.offset.map_or(0.0, |o| (role.now + o - t).clamp(0.0, 1.0)) as f32;
+                let pos = Vec3::from(p.pos) + Vec3::from(p.vel) * age;
+                let forward = glam::Quat::from_array(p.rot).normalize() * Vec3::Z;
+                Some((g.nick.clone(), pos, forward))
+            })
+            .collect()
+    }
+
     /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, и облёта
     /// своего остова после гибели.
     pub(super) fn net_skip_own_cine(&self) -> bool {
