@@ -224,6 +224,18 @@ fn look_box(me: &Me, looking: bool, path_point: Vec3, guide: Vec3, av: &Avoidanc
     (me.pos + dir * length * 0.5, half, facing(dir))
 }
 
+/// Задевает ли шар `(p, r)` препятствие, как `IntersectionManager::_GetIntersectedObjectsCustom` с `bCheckBoxes`:
+/// шары пересекаются, а у препятствия с коробкой (`static_obstacles.xml`) шар задевает и саму коробку — шар такого
+/// препятствия описан вокруг всей коробки (у пирса r1m4 — 100 м) и один ничего не говорит.
+pub fn sphere_hits(ob: &Obstacle, p: Vec3, r: f32) -> bool {
+    if ob.pos.distance_squared(p) >= (ob.radius + r).powi(2) {
+        return false;
+    }
+    let Some((half, rot)) = ob.cuboid else { return true };
+    let local = rot.inverse() * (p - ob.pos);
+    local.distance_squared(local.clamp(-half, half)) < r * r
+}
+
 /// Точка касания препятствия и коробки (`dCollide`), если они пересекаются.
 fn touch(ob: &Obstacle, (center, half, rot): (Vec3, Vec3, Quat)) -> Option<Vec3> {
     let reach = half.length();

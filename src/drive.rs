@@ -3551,14 +3551,14 @@ impl Drive {
         let place = self.physics.car_transform(&self.player.car);
         let my = place.w_axis.truncate();
         let radius = self.player.radius;
-        let taken: Vec<(Vec3, f32)> = match self.script.as_ref() {
+        let taken: Vec<pilot::Obstacle> = match self.script.as_ref() {
             Some(s) => {
                 let sh = s.shared.borrow();
-                collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &[], &self.settlements, &sh.world).into_iter().filter(|o| o.owner != Some(0)).map(|o| (o.pos, o.radius)).collect()
+                collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world).into_iter().filter(|o| o.owner != Some(0)).collect()
             }
             None => Vec::new(),
         };
-        let found = self.valid_position(my, radius, &taken);
+        let found = self.valid_position_obstacles(level, my, radius, &taken, true);
         let overturned = place.y_axis.truncate().y < -0.2;
         let pos = found.unwrap_or(my);
         if (found.is_some() || overturned) && ((my.x - pos.x).hypot(my.z - pos.z) > 1.0 || overturned) {
@@ -5897,7 +5897,34 @@ impl Drive {
     /// Свободное место для шара (`GetValidPosition`): сама точка или первая свободная из 8 сторон
     /// на кольцах шагом в радиус, до 100 м; `taken` — шары уже поставленных машин.
     fn valid_position(&self, pos: Vec3, radius: f32, obstacles: &[(Vec3, f32)]) -> Option<Vec3> {
-        let free = |p: Vec3| obstacles.iter().all(|&(c, r)| c.distance(p) >= r + radius);
+        Self::free_position(pos, radius, |p| obstacles.iter().all(|&(c, r)| c.distance(p) >= r + radius))
+    }
+
+    /// `GetValidPosition` по препятствиям оригинала (`IsSphereValid`): у статики шар проверяется и против её коробки;
+    /// `player` (`bForPlayerVehicle`) — ещё и против невидимых стен `player_passmap`.
+    fn valid_position_obstacles(&self, level: &Level, pos: Vec3, radius: f32, obstacles: &[pilot::Obstacle], player: bool) -> Option<Vec3> {
+        Self::free_position(pos, radius, |p| obstacles.iter().all(|o| !pilot::sphere_hits(o, p, radius)) && !(player && Self::pass_wall_hit(level, p, radius)))
+    }
+
+    /// Шар задевает невидимую стену `player_passmap` (коробка клетки 16 × 50 × 16 м на высоте рельефа в её середине, как
+    /// `Physics::add_pass_walls`).
+    fn pass_wall_hit(level: &Level, p: Vec3, r: f32) -> bool {
+        let cell = |v: f32| ((v / crate::level::PASS_CELL).floor() as i64).max(0) as u32;
+        let half = crate::level::PASS_CELL * 0.5;
+        (cell(p.x - r)..=cell(p.x + r)).any(|x| {
+            (cell(p.z - r)..=cell(p.z + r)).any(|z| {
+                if level.pass_walls.binary_search(&(x, z)).is_err() {
+                    return false;
+                }
+                let (cx, cz) = ((x as f32 + 0.5) * crate::level::PASS_CELL, (z as f32 + 0.5) * crate::level::PASS_CELL);
+                let d = p - Vec3::new(cx, level.terrain.height(cx, cz), cz);
+                d.distance_squared(d.clamp(Vec3::new(-half, -25.0, -half), Vec3::new(half, 25.0, half))) < r * r
+            })
+        })
+    }
+
+    /// Перебор `GetValidPosition`: сама точка или первая свободная из 8 сторон на кольцах шагом в радиус, до 100 м.
+    fn free_position(pos: Vec3, radius: f32, free: impl Fn(Vec3) -> bool) -> Option<Vec3> {
         if free(pos) {
             return Some(pos);
         }
@@ -9543,15 +9570,14 @@ impl Drive {
         // земля лучом с постройками и дорогами, над ней — высота колеса. Раньше машина вставала на рельеф + 1,2 м и
         // на r1m3 у выезда с r1m2 (опора на метр выше рельефа) сидела корпусом в земле.
         let radius = game.prototype_f32(&self.player.prototype, "IntersectionRadius").unwrap_or(0.0);
-        let taken: Vec<(Vec3, f32)> = {
+        let taken: Vec<pilot::Obstacle> = {
             let sh = script.shared.borrow();
             collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world)
                 .into_iter()
-                .filter(|o| o.pos.distance(place.w_axis.truncate()) > 0.01)
-                .map(|o| (o.pos, o.radius))
+                .filter(|o| o.owner != Some(0))
                 .collect()
         };
-        let spot = self.valid_position(at, radius, &taken).unwrap_or(at);
+        let spot = self.valid_position_obstacles(level, at, radius, &taken, true).unwrap_or(at);
         let body = self.player.car.body();
         self.physics.place_car(body, Vec3::new(spot.x, level.terrain.height(spot.x, spot.z) + 50.0, spot.z), Some(Quat::from_rotation_y(yaw)));
         self.put_on_ground(level, 0, spot);
@@ -9584,8 +9610,8 @@ impl Drive {
         let place = first.map(|v| {
             let proto = shared.borrow().world.get(v).map(|e| e.prototype.clone()).unwrap_or_default();
             let radius = game.prototype_f32(&proto, "IntersectionRadius").unwrap_or(0.0);
-            let taken: Vec<(Vec3, f32)> = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &shared.borrow().world).into_iter().map(|o| (o.pos, o.radius)).collect();
-            let mut p = self.valid_position(at, radius, &taken).unwrap_or(at - dir * 10.0);
+            let taken = collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &shared.borrow().world);
+            let mut p = self.valid_position_obstacles(level, at, radius, &taken, false).unwrap_or(at - dir * 10.0);
             p.y = level.terrain.height(p.x, p.z);
             (v, p)
         });

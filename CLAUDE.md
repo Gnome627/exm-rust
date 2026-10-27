@@ -792,3 +792,7 @@ engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --car 3
 - Репутация от урона игрока (`lose_reputation`) в катсцене не списывается (`GetCurGameMode() != GS_CINEMATIC` у
   `Chassis` и `StaticAutoGun`): ролики таранят машину игрока машинами скриптов (Лиса r1m3, issue #30). `Save/Restore
   AllToleranceStatus` скриптов этого не спасают — сообщение «поссорились» и квест на мир выходят до `Restore`.
+- Свободное место (`GetValidPosition`) — шаром против препятствий **с коробками**: у статики `static_obstacles.xml` шар
+  описан вокруг всей коробки (до 100 м), и проверка одних шаров выкидывает машину далеко (прибытие r3m1 → r1m4, issue
+  #31). Для машины игрока — `valid_position_obstacles(…, true)` (ещё и стены `player_passmap`); `valid_position` по
+  шарам годен только там, где статики нет в списке.
