@@ -6177,7 +6177,17 @@ impl Drive {
         // оригинала, ступенью при выезде); в сети — всегда (решение пользователя 27.10.2026).
         // После просьб скриптов: `UpdateWeather`/`SetWeather` меняют время суток ступенью, как у оригинала, и плавной
         // смене после них сменять нечего (иначе `SetGameTime(…) UpdateWeather()` начинал бы переход, а не ставил время).
-        if (self.net.is_some() || self.day_cycle) && w.fade_day_time(sh.world.time.list()) {
+        // Сейв хранит время суток, какое было видно (у оригинала оно сменяется при выезде), — часы могли уйти дальше. При
+        // плавной смене загрузка сразу ставит время суток по часам, без перехода и сообщения: иначе сейв в городе под утро
+        // начинал с «Наступило утро» и перехода от ночи (№54).
+        let dynamic = self.net.is_some() || self.day_cycle;
+        if std::mem::take(&mut w.from_save) && dynamic && w.update_day_time(sh.world.time.list()) {
+            if self.in_town.is_none() {
+                self.post_asks.extend(w.post_asks());
+            }
+            println!("погода после загрузки: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
+        }
+        if dynamic && w.fade_day_time(sh.world.time.list()) {
             // Постэффекты погоды — тоже переходом; в городе их не трогать (там плёнка города), при выезде погода
             // перезапускает их сама (`leave_town`).
             if self.in_town.is_none() {

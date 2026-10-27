@@ -305,6 +305,9 @@ pub struct Weather {
     pub screen_width: u32,
     /// Идёт плавная смена времени суток (только в сети).
     fade: Option<Fade>,
+    /// Время суток взято из сейва (`load_state`): при плавной смене первый шаг ставит время суток по часам сразу, без
+    /// перехода и сообщения (№54).
+    pub from_save: bool,
 }
 
 impl Weather {
@@ -335,7 +338,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None };
+        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, from_save: false };
         w.set_active(current);
         Some(w)
     }
@@ -348,6 +351,7 @@ impl Weather {
         self.day_time = day_time.min(3);
         self.stale = true;
         self.fade = None;
+        self.from_save = true;
     }
 
     pub fn kind(&self) -> &Kind {

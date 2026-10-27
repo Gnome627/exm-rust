@@ -145,6 +145,16 @@ pub enum Ask {
     Glide(String, u32),
 }
 
+/// Проходы в плавном переходе: флажок прохода, доли сведения с «пустым» значением (проход не меняет кадр) и форма.
+/// Выключенная сторона смешивается не своими числами — их не видно, а смесь с ними даёт кадр, которого нет ни у одной
+/// погоды (№54: от `Reload` — блум выключен, порог 0,8, сила 0,4 — к восходу r3m2 — порог 0, сила 0 — на полпути
+/// порог 0,4 при силе 0,2, небо в белое). Доли идут от пустых, форма — как у включённой стороны.
+const GLIDE_GROUPS: [(usize, &[(usize, f32)], &[usize]); 3] = [
+    (BLOOM, &[(BLOOM_ORIG, 1.0), (BLOOM_BLUR, 0.0), (BLOOM_INTENSITY, 0.0)], &[BLOOM_WIDTH, BLOOM_THRESHOLD]),
+    (SEPIA, &[(SEPIA_INTENSITY, 0.0)], &[SEPIA_R, SEPIA_R + 1, SEPIA_R + 2]),
+    (MASK, &[(MASK_INTENSITY, 0.0)], &[MASK_R, MASK_R + 1, MASK_R + 2]),
+];
+
 /// Плавный переход переменных к новой погоде: прежние значения (номер, значение), начало и длительность, мс.
 struct Glide {
     from: Vec<(usize, f32)>,
@@ -401,7 +411,33 @@ impl PostEffects {
         let v = self.vars[vi][VALUE];
         let Some(g) = self.glide.as_ref() else { return v };
         let t = (self.now.wrapping_sub(g.start) as f32 / g.duration as f32).min(1.0);
-        g.from.iter().find(|(i, _)| *i == vi).map_or(v, |&(_, f)| f + (v - f) * t)
+        let from = |i: usize| g.from.iter().find(|(j, _)| *j == i).map_or(self.vars[i][VALUE], |&(_, f)| f);
+        let to = |i: usize| self.vars[i][VALUE];
+        let (mut a, mut b) = (from(vi), v);
+        for (flag, terms, shape) in GLIDE_GROUPS {
+            // Сепию без своего флажка показывает и плёнка (`sepia_film`).
+            let on = |val: &dyn Fn(usize) -> f32| val(flag) != 0.0 || (flag == SEPIA && val(FILM) != 0.0);
+            let (on_a, on_b) = (on(&from), on(&to));
+            if vi == flag {
+                // Проход идёт весь переход, если включён хоть с одной стороны.
+                return if t >= 1.0 || !(on_a || on_b) { a + (b - a) * t } else if on_b { b } else { a };
+            }
+            if let Some(&(_, empty)) = terms.iter().find(|(i, _)| *i == vi) {
+                if !on_a {
+                    a = empty;
+                }
+                if !on_b {
+                    b = empty;
+                }
+            } else if shape.contains(&vi) {
+                if !on_a {
+                    a = b;
+                } else if !on_b {
+                    b = a;
+                }
+            }
+        }
+        a + (b - a) * t
     }
 
     /// `GetParam`.
@@ -625,8 +661,10 @@ impl PostEffects {
             self.glide = None;
         }
         let real: Vec<(usize, f32)> = self.glide.as_ref().map(|g| g.from.iter().map(|&(vi, _)| (vi, self.vars[vi][VALUE])).collect()).unwrap_or_default();
-        for &(vi, _) in &real {
-            self.vars[vi][VALUE] = self.shown(vi);
+        // Сперва все смешанные, потом запись: `shown` смотрит и на соседние переменные группы.
+        let shown: Vec<(usize, f32)> = real.iter().map(|&(vi, _)| (vi, self.shown(vi))).collect();
+        for (vi, v) in shown {
+            self.vars[vi][VALUE] = v;
         }
         let frame = self.snapshot(now, bloom_on);
         for (vi, v) in real {
@@ -896,6 +934,28 @@ mod tests {
         assert_eq!(pe.get("SepiaIntensity"), Some(0.08), "переменная не тронута смешиванием");
         let day = pe.frame(31_500, true).sepia.expect("сепия");
         assert!((day.1 - 0.08).abs() < 1e-6 && (day.0[1] - 0.52).abs() < 1e-6);
+    }
+
+    /// №54: переход от выключенного блума и сепии (после `Reload`, как у сейва r3m2 под утро: ночи у погоды нет) к восходу
+    /// r3m2 (порог 0, сила 0) — на всём пути сила блума 0 и порог восхода, а цвет сепии — восхода с растущей долей.
+    #[test]
+    fn weather_glide_from_off_pass() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let mut pe = PostEffects::load(&root);
+        pe.set_clock(0);
+        pe.ask(&Ask::Reload);
+        assert!(pe.frame(10, true).bloom.is_none() && pe.frame(10, true).sepia.is_none());
+        pe.set_clock(1000);
+        assert!(pe.ask(&weather_glide("wr3m2_rise", 30.0)));
+        for ms in [1_500, 8_000, 16_000, 24_000, 30_900] {
+            let f = pe.frame(ms, true);
+            let b = f.bloom.expect("блум идёт весь переход");
+            assert!(b.intensity == 0.0 && b.threshold == 0.0 && b.width == 0.0 && b.orig == 1.0, "{ms}: {} {} {} {}", b.intensity, b.threshold, b.width, b.orig);
+            assert!(b.blur > 0.0 - 1e-6 && b.blur <= 0.19 + 1e-6);
+            let (color, share) = f.sepia.expect("сепия идёт весь переход");
+            assert!((color[1] - 0.69).abs() < 1e-6 && share <= 0.14 + 1e-6, "{ms}: {color:?} {share}");
+        }
+        assert!(pe.frame(31_500, true).bloom.is_some_and(|b| (b.blur - 0.19).abs() < 1e-6));
     }
 
     #[test]
