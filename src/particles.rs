@@ -1758,6 +1758,14 @@ mod tests {
         let ys: Vec<f32> = f.vertices.iter().map(|v| v.pos[1]).collect();
         let h = ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
         assert!(h < 0.1, "толщина {h}");
+        // Машина уехала и повернула: узел стоит, начало ставится к новому дулу, конец — в ту же точку попадания.
+        let muzzle = Vec3::new(6.0, 1.0, 0.0);
+        ps.move_particles(key, &[muzzle, at]);
+        ps.update(17);
+        let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None);
+        let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
+        let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!((lo - muzzle.x).abs() < 0.5 && (hi - at.x).abs() < 0.5, "полоса за дулом {lo}..{hi}");
         for _ in 0..30 {
             ps.update(17);
         }
