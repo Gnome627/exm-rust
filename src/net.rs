@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 17;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -313,6 +313,9 @@ pub enum Op {
     WalkPath { id: i32, name: String, set: bool },
     /// Эффект скрипта (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): имя, место, сколько живёт.
     Effect { name: String, pos: [f32; 3], life: Option<f32> },
+    /// Деньги игроку от скрипта хоста (`Player:AddMoney` > 0 — награды сюжетных и дополнительных квестов; issue #34:
+    /// награда всем, списания — только у хоста): каждый гость — себе.
+    Money { amount: i32 },
     /// Турель карты разрушена (номер в `Level::targets`).
     Turret { target: u32 },
     /// Игрок `to` убил машину группировки `belong` — его охотам (`DynamicQuestManager::ConsiderPlayerKill`) и статистике.
@@ -450,6 +453,7 @@ const OP_WALK_PATH: u8 = 10;
 const OP_FADING: u8 = 11;
 const OP_TURRET: u8 = 12;
 const OP_CREDIT: u8 = 13;
+const OP_MONEY: u8 = 14;
 
 /// Пакет действий скриптов — не больше стольких байт (и действий), чтобы пройти без дробления.
 const OPS_BYTES: usize = 1100;
@@ -610,6 +614,10 @@ impl Out {
                 self.id(*to);
                 self.i32(*belong);
             }
+            Op::Money { amount } => {
+                self.u8(OP_MONEY);
+                self.i32(*amount);
+            }
         }
     }
     fn player(&mut self, p: &PlayerInfo) {
@@ -726,6 +734,7 @@ impl<'a> In<'a> {
             }
             OP_TURRET => Op::Turret { target: self.u32()? },
             OP_CREDIT => Op::Credit { to: self.id()?, belong: self.i32()? },
+            OP_MONEY => Op::Money { amount: self.i32()? },
             _ => return None,
         })
     }

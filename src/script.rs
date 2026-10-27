@@ -1193,7 +1193,14 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(())
                 }),
                 "AddMoney" => f!(move |lua, (_, m): (Value, i64)| {
-                    shared(lua).borrow_mut().world.add_money(id, m);
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    sh.world.add_money(id, m);
+                    // Хост сетевой игры: награду скрипта получают и гости (каждый себе); списание — только хост
+                    // (issue #34, решение пользователя 27.10.2026).
+                    if m > 0 && sh.net_shop.on && sh.net_shop.host && sh.world.player == Some(id) {
+                        sh.net_ops.push(crate::net::Op::Money { amount: m.min(i32::MAX as i64) as i32 });
+                    }
                     Ok(())
                 }),
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
