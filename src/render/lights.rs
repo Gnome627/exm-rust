@@ -719,7 +719,7 @@ impl LightPass {
                     let m = models.get(mi).unwrap_or_else(|| &grass[mi - models.len()]);
                     pass.set_vertex_buffer(1, self.casters.slice(start as u64 * 64..(start + count) as u64 * 64));
                     for mesh in &m.meshes {
-                        pass.set_bind_group(1, &m.materials[mesh.material].bind_group, &[]);
+                        pass.set_bind_group(1, &m.materials[mesh.material].bind_group.group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..mesh.index_count, 0, 0..count);
@@ -730,7 +730,7 @@ impl LightPass {
                     let m = &dynamic[h];
                     pass.set_vertex_buffer(1, m.instances.slice(..));
                     for mesh in &m.meshes {
-                        pass.set_bind_group(1, &m.materials[mesh.material].bind_group, &[]);
+                        pass.set_bind_group(1, &m.materials[mesh.material].bind_group.group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
