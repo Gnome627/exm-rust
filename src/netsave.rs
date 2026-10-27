@@ -136,6 +136,16 @@ fn player_of(doc: &Element) -> Option<&Element> {
 /// (машина с частями, грузом и состоянием, деньги); нет — `GUEST_CAR` с частями по умолчанию и `GUEST_MONEY`.
 /// Номер, имя, группировка и место машины остаются хоста: на них ссылаются скрипты мира, а место гость сменит сам
 /// (`join_near_host`).
+/// Ход машины из `Runtime` — прочь: скорости, передача, обороты и места колёс сняты там, где машина была (у гостя — в его
+/// мире, у машины хоста — для её прототипа), а встаёт она на место машины хоста. Колёса оставались за сотни метров от
+/// кузова: машина замирала, а гость ехал невидимым телом (issue #34). Прочее (`ImmortalMode`) — как было.
+fn without_motion(car: &mut xml::Element) {
+    if let Some(rt) = car.children.iter_mut().find(|c| c.name == "Runtime") {
+        rt.attrs.retain(|(k, _)| !matches!(k.as_str(), "LinearVelocity" | "AngularVelocity" | "CurrentGear" | "EngineRPM"));
+        rt.children.retain(|c| c.name != "Wheels");
+    }
+}
+
 pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
     let path = dir.join("maps").join("currentmap.xml");
     let mut doc = xml::load(&path)?;
@@ -154,6 +164,7 @@ pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
                 }
             }
             car.children = my_car.children.clone();
+            without_motion(car);
             player.attrs.retain(|(k, _)| k != "Money");
             if let Some(m) = p.attr("Money") {
                 player.set("Money", m);
@@ -163,6 +174,7 @@ pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
             car.attrs.retain(|(k, _)| k != "Prototype" && k != "SkinNumber");
             car.set("Prototype", GUEST_CAR);
             car.children.retain(|c| c.name != "Parts" && c.name != "Repository");
+            without_motion(car);
             player.attrs.retain(|(k, _)| k != "Money");
             player.set("Money", GUEST_MONEY);
         }

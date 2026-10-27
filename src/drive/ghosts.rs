@@ -81,6 +81,9 @@ pub struct NetRole {
     own: Option<Vec3>,
     /// Гость: идентификатор хоста (слот 0 списка игроков сессии, ставит `sim::Net::frame`) и встал ли уже рядом с ним на этой карте.
     pub host_id: Option<net::NetId>,
+    /// Гость: машина хоста погибла — ждём, пока он загрузит игру или начнёт сначала (issue #34): своя машина
+    /// закреплена и неуязвима.
+    pub host_dead: bool,
     near_host: bool,
     /// Машины не-хостов спрятаны катсценой хоста.
     cine_hide: bool,
@@ -124,7 +127,7 @@ pub struct NetRole {
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
     }
 }
 
@@ -768,6 +771,23 @@ impl Drive {
         }
     }
 
+    /// Гость: погиб хост — машина стоит закреплённой и неуязвимой, пока он не загрузит игру (новый мир придёт
+    /// `WorldReset`); ожил без смены мира — снова едет.
+    fn net_host_death(&mut self) {
+        let Some(role) = self.net.as_ref().filter(|r| !r.host) else { return };
+        let Some(host) = role.host_id else { return };
+        let dead = self.ghosts.iter().find(|g| g.id == host && g.key == 0 && !g.gone).and_then(|g| g.last()).is_some_and(|p| !p.alive);
+        if dead == role.host_dead {
+            return;
+        }
+        self.net.as_mut().unwrap().host_dead = dead;
+        self.physics.pin_car(&self.player.car, dead);
+        if dead {
+            println!("сеть: хост погиб — ждём загрузки");
+            self.net_message("Хост погиб — ждём, пока он загрузит игру.".into());
+        }
+    }
+
     /// Другие игроки сети на карте `map` (issue #22): ник, место и курс — по последней позе машины каждого игрока (её
     /// шлёт сам владелец, хост только пересылает), продлённой по скорости на возраст позы в часах владельца
     /// (`now + offset - t`, не больше секунды): у каждого игрока своя задержка, и метка не отстаёт на неё.
@@ -798,6 +818,7 @@ impl Drive {
     /// Перед шагом мира: пришедший урон — своим машинам; призраки — к позе на время `now - DELAY` по часам владельца,
     /// орудия — в точку владельца по его спуску; гибель по позе.
     pub fn move_ghosts(&mut self, now: f64, game: &Game, level: &Level) {
+        self.net_host_death();
         let Some(role) = self.net.as_mut() else { return };
         role.now = now;
         let host = role.host;

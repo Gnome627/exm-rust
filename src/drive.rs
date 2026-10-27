@@ -2544,7 +2544,7 @@ impl Drive {
         // экран темнеет перед другой картой. На выезде — тоже и ещё `EXIT_SHIELD` после него: у оригинала
         // `SendVehicleOff` неуязвимости не даёт, и тяжёлая машина (Белаз из Сели) разбивалась в проезде (решение
         // пользователя 27.10.2026).
-        if victim == Who::Player && (self.god || self.town_ride.is_some() || self.exit_shield > 0.0) {
+        if victim == Who::Player && (self.god || self.town_ride.is_some() || self.exit_shield > 0.0 || self.net.as_ref().is_some_and(|r| r.host_dead)) {
             return 0.0;
         }
         // Сеть: пока игрок в городе, мир идёт, а его машина у ворот неуязвима (`MULTYPLAYER-TODO.md`, «Синхронизация
@@ -6508,6 +6508,17 @@ impl Drive {
 
     pub fn step(&mut self, game: &Game, level: &Level) {
         self.exit_shield = (self.exit_shield - physics::STEP).max(0.0);
+        // Сеть: катсцену запустил другой игрок, а этот — в городе (мир в сети идёт и там): из города он выходит, как по
+        // `MotherPanel:LeaveTown` скрипта (issue #34: город не закрывался).
+        if self.net.is_some() && self.in_town.is_some() && self.town_ride.is_none() && self.in_cinematic() {
+            if let Some(s) = self.script.as_ref() {
+                let mut sh = s.shared.borrow_mut();
+                if sh.talk.leave_town.is_none() {
+                    println!("сеть: катсцена — выхожу из города");
+                    sh.talk.leave_town = Some(true);
+                }
+            }
+        }
         self.sync_frozen();
         self.apply_speeds();
         self.step_bosses(level);
