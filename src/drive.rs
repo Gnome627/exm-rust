@@ -5025,6 +5025,13 @@ impl Drive {
                     self.hidden_placements.push(i);
                 }
             }
+            // Машины её команды (`settlementTeam` внутри баррикады): в оригинале баррикады нет целиком, а здесь их тела уже
+            // собраны — в реестре они умерли вместе с баррикадой, и, оставшись в бою, стояли без команды и ИИ, не замечая
+            // игрока и не отвечая на огонь (issue #17).
+            let cars: Vec<usize> = (0..self.others.len().min(level.vehicles.len())).filter(|&i| mine(&level.vehicles[i].name)).collect();
+            for i in cars {
+                self.vanish(i);
+            }
             println!("баррикада {name} убрана (Probability)");
         }
     }
