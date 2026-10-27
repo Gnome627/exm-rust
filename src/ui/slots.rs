@@ -206,12 +206,9 @@ impl Slots {
         n
     }
 
-    /// Гнездо под точкой экрана.
+    /// Гнездо под точкой экрана — только то, что получает мышь: панель вкладки поверх гнёзд закрывает их (issue #28).
     pub fn at(&self, ui: &Ui, x: f32, y: f32) -> Option<usize> {
-        self.list.iter().position(|s| {
-            let r = ui.screen_rect(s.wnd);
-            ui.wnds[s.wnd].parent.is_some() && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
-        })
+        self.list.iter().position(|s| ui.wnds[s.wnd].parent.is_some() && ui.takes_mouse(s.wnd, x, y))
     }
 
     /// `VehiclePartWnd::OnPaint`. `hidden` — часть, которую несут из этого гнезда (её не видно).

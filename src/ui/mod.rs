@@ -1185,6 +1185,15 @@ impl Ui {
         std::iter::successors(Some(id), |&i| self.wnds.get(i).and_then(|w| w.parent)).all(|i| self.wnds.get(i).is_some_and(|w| w.visible()))
     }
 
+    /// Окно получает мышь в точке (`FindWndUnderPoint`): оно на экране, точка в нём, а верхнее окно под точкой —
+    /// оно само, его ребёнок или (у прозрачного для мыши) его родитель. Панель вкладки поверх (журнал, мастерская,
+    /// разговор) его закрывает, хотя окно и осталось в дереве (issues #8, #28).
+    pub fn takes_mouse(&self, id: usize, x: f32, y: f32) -> bool {
+        let r = self.screen_rect(id);
+        let inside = x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+        inside && self.on_screen(id) && self.window_under(x, y).is_some_and(|top| self.is_under(top, id) || self.is_under(id, top))
+    }
+
     /// Ход подсказки за кадр (`Wnd::OnMouseIn` → 500 мс, `OnTick`: показать на 3000 мс, потом убрать;
     /// уход курсора с окна убирает её — `WndStation::OnMouseMove`).
     pub fn tick_tooltip(&mut self, mouse: (f32, f32), dt_ms: f32) {
