@@ -40,6 +40,10 @@ pub struct Settings {
     /// «Динамическая смена времени суток» вкладки «Игра» (своё, у оригинала нет; `EXM_DAY_CYCLE`): время суток
     /// сменяется само и плавно по игровому времени, а не ступенью при выезде из города. По умолчанию включена.
     pub day_cycle: bool,
+    /// Сетевая игра (пожелания #34, `EXM_COOP_TELEPORT`, `EXM_COOP_TRIGGERS`): гость встаёт к хосту на сюжетных
+    /// моментах; у хоста триггеры локаций замечают машины гостей. По умолчанию — оба включены.
+    pub coop_teleport: bool,
+    pub coop_triggers: bool,
     /// Окно «Новая игра» движка: режим (0 — одиночная) и поля кооператива по `ui::menu::COOP_FIELDS` (ник, IP, порт,
     /// пароль, идентификатор) — своё, у оригинала нет (`EXM_COOP_MODE`, `EXM_COOP_0`…`4` в `settings.xml` профиля).
     pub coop_mode: usize,
@@ -149,6 +153,8 @@ impl Settings {
             help_shown: Default::default(),
             ware_full: false,
             day_cycle: true,
+            coop_teleport: true,
+            coop_triggers: true,
             coop_mode: 0,
             coop: Default::default(),
             coop_avatar: String::new(),
@@ -172,6 +178,7 @@ impl Settings {
         self.help_shown.clear();
         self.ware_full = false;
         self.day_cycle = true;
+        (self.coop_teleport, self.coop_triggers) = (true, true);
         (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(game, profile)) {
             self.apply_param(&id, &v);
@@ -204,6 +211,8 @@ impl Settings {
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
             "EXM_DAY_CYCLE" => self.day_cycle = b,
+            "EXM_COOP_TELEPORT" => self.coop_teleport = b,
+            "EXM_COOP_TRIGGERS" => self.coop_triggers = b,
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
             "EXM_COOP_AVATAR" => self.coop_avatar = v.to_string(),
             _ if id.starts_with("EXM_COOP_") => {
@@ -270,6 +279,7 @@ impl Settings {
         std::fs::create_dir_all(&d)?;
         let mut shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
         shown += &format!("\n\tEXM_DAY_CYCLE=\"{}\"", self.day_cycle as u8);
+        shown += &format!("\n\tEXM_COOP_TELEPORT=\"{}\"\n\tEXM_COOP_TRIGGERS=\"{}\"", self.coop_teleport as u8, self.coop_triggers as u8);
         shown += &format!("\n\tEXM_COOP_MODE=\"{}\"\n\tEXM_COOP_AVATAR=\"{}\"", self.coop_mode, self.coop_avatar.replace('"', ""));
         for (i, v) in self.coop.iter().enumerate() {
             // Ник и пароль набирает игрок — экранировать.

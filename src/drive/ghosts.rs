@@ -112,6 +112,8 @@ pub struct NetRole {
     pub slot: u8,
     pub place_due: Option<bool>,
     pub place_out: Vec<(net::NetId, [f32; 3], f32)>,
+    /// Хост: места, что поставили скрипты (`netask::net_remote_move`) — уходят с `forced`.
+    pub place_forced: Vec<(net::NetId, [f32; 3], f32)>,
     pub place_in: Option<(Vec3, f32, f64)>,
     /// Действия скриптов (`netops.rs`): у хоста — собранные за шаг; у гостя — свои поломки ломаемых объектов хосту,
     /// пришедшие по сети (обратно не идут), номера объектов хоста -> свои и сколько объектов было в снимке (их номера
@@ -127,7 +129,7 @@ pub struct NetRole {
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
     }
 }
 
@@ -144,6 +146,8 @@ pub struct NetOut {
     pub place: Vec<(net::NetId, [f32; 3], f32)>,
     /// Хост: турели рядом с гостями (`netturrets.rs`).
     pub turrets: Vec<net::TurretState>,
+    /// Хост: места, что поставили скрипты (`Place::forced`).
+    pub forced: Vec<(net::NetId, [f32; 3], f32)>,
 }
 
 pub struct Ghost {
@@ -579,6 +583,7 @@ impl Drive {
         }
         out.damages = std::mem::take(&mut self.net.as_mut().unwrap().outbox);
         out.place = std::mem::take(&mut self.net.as_mut().unwrap().place_out);
+        out.forced = std::mem::take(&mut self.net.as_mut().unwrap().place_forced);
         out.turrets = self.net_turrets_out(step);
         out
     }
