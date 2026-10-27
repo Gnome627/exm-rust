@@ -465,6 +465,9 @@ impl Piece {
 pub struct Unit {
     /// Прототип машины.
     pub prototype: String,
+    /// Камера за машиной (`CameraHeight`, `Vehicle::GetCameraMaxDist`): у каждой машины своя — пересев, игрок берёт
+    /// числа новой (№63: на r3m2 Урал ездил с камерой Scout'а и наоборот).
+    pub camera: (f32, f32),
     pub car: physics::Car,
     /// Точки сцепки `LP_TRAIL01` (`_AttachExistingTrailer`): на кузове (тягач) и на шасси (прицеп).
     pub hitch: (Option<Vec3>, Option<Vec3>),
@@ -715,6 +718,7 @@ impl Unit {
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
             prototype: spec.prototype.clone(),
+            camera: (spec.camera_height, spec.camera_max_dist),
             pilot: Pilot::default(),
             radius: game.prototype_f32(&spec.prototype, "IntersectionRadius").unwrap_or(0.0),
             look_radius: game.prototype_f32(&spec.prototype, "LookRadius").unwrap_or(0.0),
@@ -2056,10 +2060,6 @@ pub struct Drive {
     radio_near: Vec<bool>,
     pub radio: Vec<(i32, u8, String)>,
     fight_sent: u8,
-    /// Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной,
-    /// углы задаёт мышь, дистанцию — колесо.
-    camera_height: f32,
-    camera_max_dist: f32,
     /// Скорость свободной камеры, м/с (`camSpeed` из `config.cfg`; консоль меняет её на ходу).
     pub fly_speed: f32,
     pub orbit_yaw: f32,
@@ -2092,6 +2092,9 @@ pub struct Carry {
     pub passage: crate::script::Passage,
     /// Карта, на которой игрок уже был: её сцена — записанная при отъезде (`LoadVisitedMap`, `SAVE_LEVEL`).
     pub revisit: bool,
+    /// Дальность камеры: текущая и желаемая (`m_gameCameraRho`, `m_desiredDistance` — поля вида игры, а не карты: переезд
+    /// их не сбрасывает). Иначе на r3m2 её задавал Scout сцены (`ScoutAAA`), и приехавший Урал ездил с камерой вплотную (№63).
+    pub camera: (f32, f32),
 }
 
 /// Что `SaveVisitedMap` выбрасывает из покидаемой карты. В реестре движка из них живут только банды зон.
@@ -2384,8 +2387,6 @@ impl Drive {
             drone_paths: HashMap::new(),
             placed: 0,
             spawned_cars: 0,
-            camera_height: spec.camera_height,
-            camera_max_dist: spec.camera_max_dist,
             orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
             orbit_pitch: -12.0,
             rho: distance,
@@ -4568,6 +4569,9 @@ impl Drive {
     pub fn start_scripts_with(&mut self, game: &Game, level: &Level, carry: Option<Carry>) {
         let map_dir = game.root.join("data/maps").join(&level.name);
         let mut carry = carry;
+        if let Some(c) = carry.as_ref() {
+            (self.rho, self.desired) = c.camera;
+        }
         let again = carry.as_ref().is_some_and(|c| c.revisit);
         let mut w = match carry.as_mut() {
             None => world::World::load(game, &map_dir, &level.name, level.terrain.world_size()),
@@ -9497,7 +9501,7 @@ impl Drive {
             crate::save::visited_scene(&snapshot, script.next_id())
         };
         script.store_visited(scene);
-        Some(Carry { script, passed, passage, revisit: false })
+        Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired) })
     }
 
     /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на
@@ -9647,13 +9651,17 @@ impl Drive {
             // `SetMoveStatus(MOVE_IDLE)`: своя дорога у новой машины игрока кончается.
             if let Some(v) = new {
                 sh.world.parts_changed.remove(&v);
+                // Оставленная машина из сейва ездила собранной по сцене — собрать по реестру: аффиксы, прочность (№63).
+                if sh.world.left_vehicles.remove(&v) {
+                    sh.world.parts_changed.insert(v);
+                }
             }
         }
         if let Some(v) = new {
             self.ext_paths.remove(&v);
             self.throttles.remove(&v);
         }
-        println!("игрок пересел в машину боя: {}", self.player.prototype);
+        println!("игрок пересел в машину боя: {} (камера: высота {}, дальность до {})", self.player.prototype, self.player.camera.0, self.player.camera.1);
         // Чужие машины частей в реестре не имеют — у новой машины игрока они заводятся по собранной машине.
         let bare = new.is_some_and(|v| shared.borrow().world.parts_of(v).is_empty());
         if bare {
@@ -10034,7 +10042,7 @@ impl Drive {
     }
 
     pub fn zoom_camera(&mut self, steps: f32) {
-        self.desired = (self.desired - steps * 2.0).clamp(3.0, self.camera_max_dist);
+        self.desired = (self.desired - steps * 2.0).clamp(3.0, self.player.camera.1);
     }
 
     /// Камера не за машиной: прицел — по её же лучу взгляда.
@@ -10149,7 +10157,13 @@ impl Drive {
             }
             CameraMode::Follow => {}
         }
-        let target = car + Vec3::Y * self.camera_height;
+        // Камера следования, как в оригинале: висит на луче взгляда позади точки над машиной, углы задаёт мышь,
+        // дистанцию — колесо. Предел дальности — машины, за которой камера сейчас (`CM_FOLLOWMODE` каждый кадр
+        // прижимает `m_gameCameraRho` и `m_desiredDistance` к `GetCameraMaxDist()`): пересел — новый предел.
+        let (height, max_dist) = self.player.camera;
+        self.rho = self.rho.clamp(0.0, max_dist);
+        self.desired = self.desired.clamp(0.0, max_dist);
+        let target = car + Vec3::Y * height;
         let step = CAMERA_DISTANCE_SPEED * dt;
         self.rho += (self.desired - self.rho).clamp(-step, step);
         let back = -render::look_dir(self.orbit_yaw, self.orbit_pitch);
