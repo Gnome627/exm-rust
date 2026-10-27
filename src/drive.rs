@@ -53,10 +53,11 @@ const TRACER_FX_LIFE: f32 = 0.5;
 /// пули; две частицы — у дула и в точке попадания (`PROP_PS_ADD_PARTICLES` + `SpecifyTracer`).
 struct TracerFx {
     effect: String,
-    /// Тело машины стрелка (узел едет с ним) и место узла в его осях; у турели — место узла в мире.
-    body: Option<physics::RigidBodyHandle>,
+    /// Чей ствол (стрелок и номер орудия): узел едет с ним — ствол доворачивает на цель, и в повороте машины трассер не
+    /// мотается за корпусом; место узла — в осях ствола.
+    gun: (Who, usize),
     local: Mat4,
-    /// Начало пули (у машины — в осях её корпуса, как `local`), конец её луча на дальности и точка попадания — в мире.
+    /// Начало пули (в осях ствола, как `local`), конец её луча на дальности и точка попадания — в мире.
     from: Vec3,
     end: Vec3,
     at: Vec3,
@@ -3966,16 +3967,34 @@ impl Drive {
         }
     }
 
-    /// Трассер пули эффектом (`BulletLauncher::_LaunchShells`): узел в 20 м впереди дула по лучу пули, в осях машины.
+    /// Трассер пули эффектом (`BulletLauncher::_LaunchShells`): узел в 20 м впереди дула по лучу пули, в осях ствола.
     #[allow(clippy::too_many_arguments)]
-    fn push_tracer_fx(&mut self, who: Who, owner: Mat4, effect: &str, from: Vec3, way: Vec3, end: Vec3, at: Vec3) {
-        let node = Mat4::from_translation(from + way * 20.0);
-        let body = self.unit(who).map(|u| u.car.body());
-        let local = if body.is_some() { owner.inverse() * node } else { node };
-        // Дуло — в осях машины, как и узел: частицы рождаются в `sync`, когда машина уже сдвинулась с шага выстрела, и
+    fn push_tracer_fx(&mut self, who: Who, index: usize, owner: Mat4, effect: &str, from: Vec3, way: Vec3, end: Vec3, at: Vec3) {
+        let to_barrel = self.gun(who, index).barrel(owner).inverse();
+        let local = to_barrel * Mat4::from_translation(from + way * 20.0);
+        // Дуло — в осях ствола, как и узел: частицы рождаются в `sync`, когда машина уже сдвинулась с шага выстрела, и
         // начало трассера в мировых координатах шага отставало от ствола на ходу.
-        let from = if body.is_some() { owner.inverse().transform_point3(from) } else { from };
-        self.tracer_fx.push(TracerFx { effect: effect.to_string(), body, local, from, end, at, key: None, life: TRACER_FX_LIFE });
+        let from = to_barrel.transform_point3(from);
+        self.tracer_fx.push(TracerFx { effect: effect.to_string(), gun: (who, index), local, from, end, at, key: None, life: TRACER_FX_LIFE });
+    }
+
+    /// Ствол орудия в мире сейчас — для узла трассера в `sync`; машины нет на карте — `None`.
+    fn barrel_now(&self, (who, index): (Who, usize)) -> Option<Mat4> {
+        let (owner, gun) = match who {
+            Who::Turret(t) => {
+                let turret = self.turrets.iter().find(|x| x.target == t)?;
+                (turret.world, &turret.gun)
+            }
+            _ => {
+                let unit = self.unit(who)?;
+                let body = unit.car.body();
+                if !self.physics.has_body(body) {
+                    return None;
+                }
+                (self.physics.body_transform(body), unit.guns.get(index)?)
+            }
+        };
+        Some(gun.barrel(owner))
     }
 
     fn work_guns(&mut self, game: &Game, level: &Level, who: Who, owner: Mat4, aim: Option<Vec3>, firing: bool, gate: Option<(Vec3, Option<Who>)>) {
@@ -4122,7 +4141,7 @@ impl Drive {
                         if let Some((effect, _)) = spec.tracer.as_ref().filter(|_| traced) {
                             let end = from + way * spec.firing_range;
                             let at = hit.map_or(end, |h| from + way * h.0);
-                            self.push_tracer_fx(who, owner, effect, from, way, end, at);
+                            self.push_tracer_fx(who, index, owner, effect, from, way, end, at);
                         }
                         if let Some((distance, what)) = hit {
                             self.shell_hit(game, level, shot, from + way * distance, way, what);
@@ -6874,26 +6893,24 @@ impl Drive {
             None => (a, b),
         }));
         // Трассеры пуль: новый узел получает две частицы (`Bullet::Update`: дуло и конец луча) и тут же сдвигает вторую в
-        // точку попадания (`SpecifyTracer`), пуля уходит — узел отпущен доиграть (`~Bullet`: `CanBeFree`); пока частицы
-        // живы, узел едет со стволом.
+        // точку попадания (`SpecifyTracer`), пуля уходит — узел отпущен доиграть (`~Bullet`: `CanBeFree`).
+        // Лучше оригинала (issue #6): там узел — ребёнок ствола, и в повороте машины, пока ствол доворачивает за
+        // прицелом, частицы в осях узла мотаются вместе с ним на метры. Здесь узел стоит в мире, где родился, а частицы
+        // каждый кадр ставятся заново: начало — у нынешнего дула (на ходу не отстаёт), конец — в точке попадания.
+        let barrels: Vec<Option<Mat4>> = self.tracer_fx.iter().map(|t| self.barrel_now(t.gun)).collect();
+        let mut barrels = barrels.into_iter();
         self.tracer_fx.retain_mut(|t| {
-            let (m, from) = match t.body {
-                Some(b) if physics.has_body(b) => {
-                    let body = physics.body_transform(b);
-                    (body * t.local, body.transform_point3(t.from))
-                }
-                Some(_) => return false,
-                None => (t.local, t.from),
-            };
+            let Some(barrel) = barrels.next().flatten() else { return false };
+            let from = barrel.transform_point3(t.from);
             match t.key {
                 Some(key) => {
                     if t.life <= 0.0 {
                         return false;
                     }
-                    renderer.move_node(key, m);
+                    renderer.particles.move_particles(key, &[from, t.at]);
                 }
                 None => {
-                    let key = renderer.start_node(game, &t.effect, m);
+                    let key = renderer.start_node(game, &t.effect, barrel * t.local);
                     renderer.particles.add_particles(key, &[from, t.end]);
                     renderer.particles.move_particles(key, &[from, t.at]);
                     renderer.free_node(key);
