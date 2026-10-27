@@ -873,8 +873,8 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
 }
 
 /// Объекты сцены из `dynamicscene.xml` на любой глубине вложенности: деревья, ящики, турели,
-/// а также содержимое заготовок (`ObjInfos` баррикад и `ObjPrefab`) — оно в сцену не записано
-/// и создаётся при загрузке, как в `objprefab.cpp` оригинала.
+/// а также записанные в сцену дети заготовок (баррикады, `ObjPrefab`). Из `ObjInfos` заводятся только части
+/// заготовки, созданной скриптом и пришедшей из сейва (модели без объекта, `ObjPrefab::CreateChildren`).
 fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     for obj in node.children_named("Object") {
         collect_scene(obj, game, terrain, out, targets);
@@ -905,6 +905,12 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
         // Заготовка из сейва (`ObjectId`): её стены и турели — объекты, записанные в сейв сами (или
         // убранные — тогда их нет); заводятся заново только безымянные части без объекта (модели).
         let from_save = obj.attr("ObjectId").is_some() && !name.is_empty();
+        // Заготовка сцены карты (`SAVE_LEVEL`): оригинал грузит её через `CreateEntityForLoad` без `CreateChildren` —
+        // детей у неё ровно столько, сколько записано в сцене. Части, удалённые в редакторе (мешки и заборы засад r3m2,
+        // вместо которых стоят свои, повёрнутые), второй раз с нулевым углом не встают (issue #4).
+        if !from_save {
+            continue;
+        }
         for (n, info) in infos.children_named("ObjInfo").enumerate() {
             let Some(child) = info.attr("Prototype") else { continue };
             let child_name = format!("{name}_Child{}", n + 1);
@@ -1026,5 +1032,19 @@ mod tests {
         assert_eq!((pos, lin, ang), (Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(-40.0, 0.0, 0.0)));
         let still = xml::parse(r#"<Object Prototype="Bug01"><Runtime Headlights="1"/></Object>"#).unwrap();
         assert!(motion_of(&still).is_none());
+    }
+    /// Заготовки сцены карты — только с записанными в сцену детьми (`CreateEntityForLoad` без `CreateChildren`, issue
+    /// #4): у `js_brickbar57` r3m2 записан один дот — стен `Breakable_BrickWall1` из `ObjInfos` с нулевым углом нет,
+    /// у `js_barrelbar44` (записана только команда) — ни одного ребёнка; турели засад на месте.
+    #[test]
+    fn scene_prefab_children_only_written() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r3m2").expect("карта");
+        let names = level.placements.iter().map(|p| &p.object).chain(level.targets.iter().map(|t| &t.name));
+        let of = |prefix: &str| names.clone().filter(|n| n.to_ascii_lowercase().starts_with(prefix)).cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(of("js_brickbar57_child").into_iter().collect::<Vec<_>>(), ["js_brickbar57_Child1"]);
+        assert!(of("js_barrelbar44_child").is_empty());
+        assert_eq!(of("barricade5_gwg79_child").len(), 2);
     }
 }
