@@ -30,9 +30,14 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
         c = vec4<f32>(c.rgb * lit, c.a);
     }
     // Туман (`VertexFog`): весь цвет к нулю от начала до конца тумана по глубине вдоль взгляда.
-    if (kind == 0 || kind == 1) {
+    if (kind == 0 || kind == 1 || kind == 5) {
         let depth = dot(pos - g.camera.xyz, g.forward.xyz);
-        let fog = clamp((g.params.w - depth) / max(g.params.w - g.params.z, 0.001), 0.0, 1.0);
+        var fog = clamp((g.params.w - depth) / max(g.params.w - g.params.z, 0.001), 0.0, 1.0);
+        // Блик фары или фонаря (`particles::LENS_SHADER`, issue #16): туман мягче — дальняя фара видна ярко почти до
+        // конца тумана и гаснет у края вместе с машиной.
+        if (kind == 5) {
+            fog = pow(fog, 0.3);
+        }
         c = c * fog;
     }
     o.color = c;
