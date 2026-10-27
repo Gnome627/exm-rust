@@ -705,7 +705,8 @@ pub type Refusal = &'static str;
 
 /// Игрок покупает штуку товара (`WareList::SellWare`): город должен его вывозить и иметь, денег
 /// должно хватить, в кузове — найтись место.
-pub fn sell_to_player(game: &Game, world: &mut World, who: i32, shop: i32, proto: &str, vehicle: i32) -> Result<(), Refusal> {
+/// `Ok` — новый предмет в кузове.
+pub fn sell_to_player(game: &Game, world: &mut World, who: i32, shop: i32, proto: &str, vehicle: i32) -> Result<i32, Refusal> {
     let price = town_sells_for(game, world, shop, proto);
     if price == NOT_SELLED {
         return Err("WareNotSelledByTown");
@@ -734,7 +735,7 @@ pub fn sell_to_player(game: &Game, world: &mut World, who: i32, shop: i32, proto
     // `Workshop::SellArticle`: торговля игрока — в статистику.
     let level = world.level_name.clone();
     world.stats.add_int(crate::stats::WARES, &level, 1);
-    Ok(())
+    Ok(obj)
 }
 
 /// Проверки `sell_to_player` без покупки (сеть: гость спрашивает хоста только о том, что купил бы); место в кузове —

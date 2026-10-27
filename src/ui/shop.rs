@@ -253,6 +253,20 @@ impl ShopView {
         }
     }
 
+    /// Мигание строки (`WareList::TwinkleItem`): строка прототипа снимается со списка и возвращается (`RemoveChild`,
+    /// `AddChild`); `false` — строки нет.
+    pub fn show_row(&self, ui: &mut Ui, proto: &str, show: bool) -> bool {
+        let Some(row) = self.rows.iter().find(|r| r.proto.as_deref() == Some(proto)) else { return false };
+        let here = ui.wnds[row.wnd].parent == Some(self.list);
+        if show && !here {
+            ui.wnds[row.wnd].parent = Some(self.list);
+            ui.wnds[self.list].children.push(row.wnd);
+        } else if !show && here {
+            ui.detach(row.wnd);
+        }
+        true
+    }
+
     /// Кнопка режима (`UpdateModeButtonState`): «плюс» — показать все, «минус» — только продаваемые.
     fn update_mode_button(&self, ui: &mut Ui) {
         if let Some(b) = self.mode_btn {

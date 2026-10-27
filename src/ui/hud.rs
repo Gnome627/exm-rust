@@ -1580,6 +1580,7 @@ impl Hud {
         let removed = self.ui.animate(dt * 1000.0);
         if let Some(inv) = self.inventory.as_mut() {
             inv.on_removed(&mut self.ui, &removed);
+            inv.tick_twinkles(&mut self.ui, dt * 1000.0);
         }
     }
 

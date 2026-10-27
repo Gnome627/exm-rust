@@ -302,6 +302,24 @@ enum Slot {
     Conversation,
 }
 
+/// Что мигает (`RepositoryWnd::TwinkleInfo` — предмет склада, `WareList::TwinkleInfo` — строка товара).
+#[derive(Clone, PartialEq, Debug)]
+enum TwinkleOf {
+    Item(i32),
+    Ware(String),
+}
+
+/// Мигание пришедшего предмета (`SetItemToTwinkle`): время с первого кадра, где цель на экране (`m_startTime`).
+struct Twinkle {
+    of: TwinkleOf,
+    ms: Option<f32>,
+    hidden: bool,
+}
+
+/// `AuxInfo::m_twinklePeriod`, `m_numTwinkles`: два раза по 300 мс, первая половина периода — спрятан.
+const TWINKLE_PERIOD: f32 = 300.0;
+const TWINKLES: f32 = 2.0;
+
 pub struct Inventory {
     pub open: bool,
     panel: usize,
@@ -318,6 +336,7 @@ pub struct Inventory {
     /// Машина игрока (номер объекта) на время открытого окна.
     vehicle: Option<i32>,
     held: Option<Held>,
+    twinkles: Vec<Twinkle>,
     mouse: (f32, f32),
     pressed: Option<usize>,
     /// Иконки клеток (`Cell`, `CellSelected`, `CellSuitable`, `CellUnsuitable`) и красный фон
@@ -557,7 +576,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, trade_key: None, pending_buy: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
+        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, twinkles: Vec::new(), mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, trade_key: None, pending_buy: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
         // Панели встают по местам только через `ShowPanels`: из заготовки все уходят.
         for w in inv.panel_windows() {
             ui.detach(w);
@@ -590,6 +609,7 @@ impl Inventory {
             return;
         }
         self.held = None;
+        self.stop_twinkles(ui);
         if let Some(g) = self.garage.as_mut() {
             g.close_skins(ui);
         }
@@ -2168,7 +2188,10 @@ impl Inventory {
                 if Some(to) == counter {
                     if let Some(b) = self.shop_building {
                         let who = sh.world.host();
-                        crate::garage::sell_from_slot(game, &mut sh.world, who, b, to, h.from, &slot);
+                        if crate::garage::sell_from_slot(game, &mut sh.world, who, b, to, h.from, &slot) {
+                            drop(sh);
+                            self.twinkle(TwinkleOf::Item(h.item.obj));
+                        }
                     }
                 } else {
                     crate::garage::uninstall_to(&mut sh.world, h.from, &slot, to, origin);
@@ -2456,6 +2479,9 @@ impl Inventory {
         if let Some(key) = key.as_ref() {
             self.net_quick_done(drive, key, done.is_ok());
         }
+        if done.is_ok() && origin.is_none() {
+            self.twinkle(TwinkleOf::Item(obj));
+        }
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
@@ -2521,11 +2547,59 @@ impl Inventory {
         let (Some(script), Some(b), Some(c), Some(v)) = (drive.script.as_ref(), self.shop_building, self.counter_owner, self.vehicle) else { return };
         let who = script.shared.borrow().world.host();
         let done = crate::shop::sell_to_counter(game, &mut script.shared.borrow_mut().world, who, b, c, v, obj);
+        if done {
+            self.twinkle(TwinkleOf::Item(obj));
+        }
         if !done && self.counter_takes(drive, obj) {
             self.message = Some(ui.string("NotEnoughSpace"));
         }
         self.refresh(ui, drive, game);
         self.update_bunches(ui, drive, game);
+    }
+
+    /// `SetItemToTwinkle`: предмет склада (`RepositoryWnd::AddItem` — пришёл быстрым переносом или продан на прилавок)
+    /// или строка товара (`WareWnd::AddItem`) мигает.
+    fn twinkle(&mut self, of: TwinkleOf) {
+        self.twinkles.push(Twinkle { of, ms: None, hidden: false });
+    }
+
+    /// Предмет спрятан фазой мигания.
+    fn twinkle_hidden(&self, obj: i32) -> bool {
+        self.twinkles.iter().any(|t| t.hidden && t.of == TwinkleOf::Item(obj))
+    }
+
+    /// `OnNewFrame` → `TwinkleItem` на `dt` мс по таймеру без замедления: цели нет на экране — ждёт, не начав; первая
+    /// половина каждого периода — спрятана, после всех периодов — на виду, и мигание снято.
+    pub fn tick_twinkles(&mut self, ui: &mut Ui, dt: f32) {
+        if self.twinkles.is_empty() {
+            return;
+        }
+        let shown: std::collections::HashSet<i32> = self.all_grids().flat_map(|(_, g)| g.items.iter().map(|(it, _)| it.obj)).collect();
+        for t in &mut self.twinkles {
+            let here = match &t.of {
+                TwinkleOf::Item(obj) => shown.contains(obj),
+                TwinkleOf::Ware(proto) => self.shop.as_ref().is_some_and(|s| s.show_row(ui, proto, !t.hidden)),
+            };
+            if !here {
+                continue;
+            }
+            let ms = t.ms.map_or(0.0, |m| m + dt);
+            t.ms = Some(ms);
+            t.hidden = ms < TWINKLE_PERIOD * TWINKLES && (ms / (TWINKLE_PERIOD * 0.5)) as i32 % 2 == 0;
+            if let (TwinkleOf::Ware(proto), Some(s)) = (&t.of, self.shop.as_ref()) {
+                s.show_row(ui, proto, !t.hidden);
+            }
+        }
+        self.twinkles.retain(|t| t.ms.is_none_or(|m| m < TWINKLE_PERIOD * TWINKLES));
+    }
+
+    /// Окно закрылось: мигание обрывается, строки товаров — на виду.
+    fn stop_twinkles(&mut self, ui: &mut Ui) {
+        for t in self.twinkles.drain(..) {
+            if let (TwinkleOf::Ware(proto), Some(s)) = (&t.of, self.shop.as_ref()) {
+                s.show_row(ui, proto, true);
+            }
+        }
     }
 
     /// Правая кнопка (`RepositoryWnd::OnMouseButton1` → быстрый перенос): предмет — в другую
@@ -2567,6 +2641,8 @@ impl Inventory {
             });
             if let Some(origin) = spot {
                 w.move_item(owner, item.obj, to, origin);
+                drop(sh);
+                self.twinkle(TwinkleOf::Item(item.obj));
             }
         }
         self.refresh(ui, drive, game);
@@ -2584,6 +2660,9 @@ impl Inventory {
         }
         let done = crate::shop::sell_to_player(game, &mut script.shared.borrow_mut().world, who, b, proto, v);
         self.net_quick_done(drive, &key, done.is_ok());
+        if let Ok(obj) = done {
+            self.twinkle(TwinkleOf::Item(obj));
+        }
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
@@ -2602,7 +2681,12 @@ impl Inventory {
             let mut sh = script.shared.borrow_mut();
             let sh = &mut *sh;
             let who = sh.world.host();
-            crate::shop::buy_from_player(game, &mut sh.world, &mut sh.rand, who, b, v, obj);
+            let proto = sh.world.get(obj).map(|e| e.prototype.clone());
+            if crate::shop::buy_from_player(game, &mut sh.world, &mut sh.rand, who, b, v, obj) {
+                if let Some(proto) = proto {
+                    self.twinkles.push(Twinkle { of: TwinkleOf::Ware(proto), ms: None, hidden: false });
+                }
+            }
         }
         if let Some(s) = self.shop.as_mut() {
             s.rebuild(ui, game, &script.shared.borrow().world);
@@ -2796,7 +2880,7 @@ impl Inventory {
         }
         // Предметы (`GeomSlot`): иконка прототипа на своих клетках; взятый в руку — пусто.
         for (it, icon) in &g.items {
-            if self.held.as_ref().is_some_and(|h| h.started && h.item.obj == it.obj && h.from == owner) {
+            if self.held.as_ref().is_some_and(|h| h.started && h.item.obj == it.obj && h.from == owner) || self.twinkle_hidden(it.obj) {
                 continue;
             }
             let r = g.to_wnd(Bounds::new(it.origin.0, it.origin.1, it.size.0, it.size.1));
