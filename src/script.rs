@@ -1136,6 +1136,14 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         sh.world.entities[c as usize].alive = false;
                         sh.world.commands.push(Command::Kill(c));
                     }
+                    // Команда уходит со всеми машинами (`Team::Remove`: `vehicle->Remove()` для `m_vehicles`). Без этого
+                    // `MerCar:Remove()` катсцены тайника r1m3 оставлял машину мэра рядом с актёром `vehMer` и после роликов.
+                    if sh.world.get(id).is_some_and(|e| is_team(&e.class)) {
+                        for v in sh.team_members(id) {
+                            sh.world.entities[v as usize].alive = false;
+                            sh.world.commands.push(Command::Kill(v));
+                        }
+                    }
                     if let Some(e) = sh.world.get_mut(id) {
                         e.alive = false;
                     }
