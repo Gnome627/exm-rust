@@ -1167,6 +1167,21 @@ impl Menu {
                 self.ui.move_first(gm, id);
                 y += FACE + 6.0;
             }
+            // Пожелания #34: у гостя — «Телепортироваться к хосту», у хоста — «Активация триггеров гостями».
+            let (name, label, on) = if self.net_guest { ("checkCoopTeleport", "Телепортироваться к хосту", self.settings.coop_teleport) } else { ("checkCoopTriggers", "Активация триггеров гостями", self.settings.coop_triggers) };
+            y += 6.0;
+            const BOX: f32 = 32.0;
+            let mut c = blank("CheckWnd", Rect::new(base_x, y, BOX, BOX), WS_IS_VISIBLE | WS_NOFRAME, "defaultCheckUnchecked");
+            c.name = name.into();
+            c.pane_flags = 1;
+            let cid = self.ui.add(c, gm);
+            self.widgets.insert(cid, Widget { kind: Kind::Check(on), caption: String::new(), images: None, id: 0 });
+            let (tw, th) = self.ui.measure(label, 0, 0, 0.0);
+            let mut l = blank("Wnd", Rect::new(base_x + BOX + 10.0, y + (BOX - th) * 0.5, tw + 2.0, th), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0xC00, "defaultWnd");
+            l.caption = label.into();
+            let id = self.ui.add(l, gm);
+            self.ui.move_first(gm, id);
+            y += BOX + 6.0;
         }
         // «Назад» — кроме уровня гибели и нижнего уровня.
         if self.tree.at(&self.cur).name != "DeathMenu" && self.cur != self.min {
@@ -2120,6 +2135,8 @@ impl Menu {
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
             "checkDayCycle" => self.settings.day_cycle = on,
+            "checkCoopTeleport" => self.settings.coop_teleport = on,
+            "checkCoopTriggers" => self.settings.coop_triggers = on,
             "checkFpsLimit" => {
                 self.settings.graphics.fps_on = on;
                 self.update_fps_rows();
@@ -3766,6 +3783,25 @@ mod tests {
         assert!(!names.contains(&m.ui.string("Back")) && !names.contains(&m.ui.string("Load Game")));
         m.key(&game, KeyCode::Escape, true);
         assert!(m.open());
+    }
+
+    /// Сеть, пожелания #34: под списком игроков у гостя — «Телепортироваться к хосту», у хоста — «Активация триггеров
+    /// гостями»; щелчок — в настройки.
+    #[test]
+    fn coop_pause_checks() {
+        for guest in [true, false] {
+            let (game, mut m) = menu();
+            m.start_game();
+            m.net_guest = guest;
+            m.set_net_players(&game, vec![("Хост".into(), "HOST".into(), true, String::new()), ("Гость".into(), "GST1".into(), true, String::new())]);
+            m.open_game_menu(&game, "main");
+            let name = if guest { "checkCoopTeleport" } else { "checkCoopTriggers" };
+            let id = m.widgets.keys().copied().find(|&i| m.ui.wnds[i].name == name).expect("флажок");
+            assert!(matches!(m.widgets[&id].kind, Kind::Check(true)));
+            click(&mut m, &game, id);
+            assert_eq!(if guest { m.settings.coop_teleport } else { m.settings.coop_triggers }, false);
+            let _ = std::fs::remove_dir_all(&m.root_dir);
+        }
     }
 
     #[test]

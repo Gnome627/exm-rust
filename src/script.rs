@@ -188,6 +188,8 @@ pub struct Shared {
     /// `g_Player:GetVehicle()` отдаёт её, окно сообщения уходит ему, `PassToMap` — с ним инициатором (решение
     /// пользователя 27.10.2026, issue #34: выезд гостя с карты).
     pub acting: Option<i32>,
+    /// Сеть, хост: замечают ли локации машины других игроков («Активация триггеров гостями», пожелание #34).
+    pub remote_triggers: bool,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
     pub passage: Option<Passage>,
     /// Справка (`HelpManager`): автосправка и показанные экраны профиля, просьбы скриптов показать справку.
@@ -2631,6 +2633,7 @@ impl Script {
             levels: crate::levelinfo::LevelInfos::load(root),
             ask: None,
             acting: None,
+            remote_triggers: true,
             passage: None,
         }));
         lua.set_app_data(shared.clone());
@@ -3613,7 +3616,8 @@ impl Script {
             let raised: Vec<(String, String, u64)> = events.into_iter().map(|(ev, id, seq)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default(), seq)).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             // Локации видят машины и платформу-босса (`m_targetClasses`: `Vehicle`, `Boss02`).
-            let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).map(|e| (e.id, e.pos, e.belong)).collect();
+            let remote_off = !sh.remote_triggers;
+            let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).filter(|e| !(remote_off && sh.world.remote.contains(&e.id))).map(|e| (e.id, e.pos, e.belong)).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
             // Неактивная локация (`Active`, свойство 53) никого не проверяет (`Location::Update`): ни событий, ни переезда.
             let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).filter(|l| !sh.world.inactive.contains(l)).collect();

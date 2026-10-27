@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 17;
+pub const VERSION: u16 = 18;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -286,6 +286,9 @@ pub struct PassWait {
 pub struct Place {
     pub seq: u32,
     pub spots: Vec<(NetId, [f32; 3], f32)>,
+    /// Место поставил скрипт (триггер от лица гостя: разворот у закрытого выезда) — гость встаёт и с выключенным
+    /// «Телепортироваться к хосту»; иначе это сбор к хосту на сюжетных моментах.
+    pub forced: bool,
 }
 
 /// Хост: действие скриптов над миром (`drive/netops.rs`) — гость повторяет его у себя: постройки и люди скриптов, их
@@ -991,6 +994,7 @@ impl Message {
                     o.f32s(pos);
                     o.f32(*yaw);
                 }
+                o.u8(p.forced as u8);
                 o.0
             }
             Message::Ops { map, first, ops } => {
@@ -1267,7 +1271,7 @@ impl Message {
                     let pos = i.f32s()?;
                     spots.push((id, pos, i.f32()?));
                 }
-                Message::Place(Place { seq, spots })
+                Message::Place(Place { seq, spots, forced: i.flag()? })
             }
             T_OPS => {
                 let map = i.str()?;
@@ -1928,12 +1932,12 @@ impl Session {
     }
 
     /// Хост: безопасная расстановка — всем клиентам с повторами (каждый берёт своё место).
-    pub fn send_place(&mut self, spots: Vec<(NetId, [f32; 3], f32)>) {
+    pub fn send_place(&mut self, spots: Vec<(NetId, [f32; 3], f32)>, forced: bool) {
         if !self.host || spots.is_empty() {
             return;
         }
         self.place_seq = self.place_seq.wrapping_add(1);
-        let msg = Message::Place(Place { seq: self.place_seq, spots });
+        let msg = Message::Place(Place { seq: self.place_seq, spots, forced });
         let now = Instant::now();
         let to: Vec<SocketAddr> = self.peers.iter().filter_map(|p| p.addr).collect();
         for a in to {
@@ -2413,7 +2417,8 @@ impl Session {
             }
             Message::BusyList { locks, refused } => events.push(Event::BusyList(locks, refused)),
             Message::Place(p) => {
-                if self.state == State::Connected && p.seq != self.place_seq {
+                // Номера хоста растут: повторы прежних (и уже принятых между ними) — мимо.
+                if self.state == State::Connected && (p.seq.wrapping_sub(self.place_seq) as i32) > 0 {
                     self.place_seq = p.seq;
                     events.push(Event::Place(p));
                 }
@@ -2588,7 +2593,7 @@ mod tests {
             Message::Answer { seq: 7, r: 1 },
             Message::PassCancel,
             Message::PassWait(PassWait::default()),
-            Message::Place(Place { seq: 7, spots: vec![(id("AB12"), [1.0, 2.0, 3.0], 90.0), (id("CD34"), [4.0, 5.0, 6.0], -45.0)] }),
+            Message::Place(Place { seq: 7, spots: vec![(id("AB12"), [1.0, 2.0, 3.0], 90.0), (id("CD34"), [4.0, 5.0, 6.0], -45.0)], forced: true }),
         ];
         for m in messages {
             let bytes = m.encode();
@@ -2951,7 +2956,7 @@ mod tests {
         let (mut host, mut client) = pair("secret");
         pump(&mut [&mut host, &mut client], 100);
         let me = client.id();
-        host.send_place(vec![(me, [10.0, 50.0, 20.0], 90.0)]);
+        host.send_place(vec![(me, [10.0, 50.0, 20.0], 90.0)], false);
         let mut got = pump(&mut [&mut host, &mut client], 20).swap_remove(1);
         for later in [300, 500] {
             host.poll_at(Instant::now() + Duration::from_millis(later));
@@ -2960,7 +2965,7 @@ mod tests {
         let places: Vec<&Place> = got.iter().filter_map(|e| if let Event::Place(p) = e { Some(p) } else { None }).collect();
         assert_eq!(places.len(), 1, "{got:?}");
         assert_eq!(places[0].spots, vec![(me, [10.0, 50.0, 20.0], 90.0)]);
-        host.send_place(vec![(me, [1.0, 2.0, 3.0], 0.0)]);
+        host.send_place(vec![(me, [1.0, 2.0, 3.0], 0.0)], false);
         let ev = pump(&mut [&mut host, &mut client], 20);
         assert!(ev[1].iter().any(|e| matches!(e, Event::Place(p) if p.spots[0].1 == [1.0, 2.0, 3.0])), "{:?}", ev[1]);
     }

@@ -210,6 +210,11 @@ impl Drive {
 
     /// Гость: хост прислал расстановку — запомнить своё место (ставится в `net_place_guest`, когда можно).
     pub(super) fn net_place_event(&mut self, p: net::Place) {
+        // «Телепортироваться к хосту» выключен (пожелание #34): сбор к хосту — нет, место скрипта — да.
+        if !p.forced && !self.coop_teleport {
+            println!("сеть: расстановка хоста пропущена (телепорт к хосту выключен)");
+            return;
+        }
         let Some(role) = self.net.as_mut().filter(|r| !r.host) else { return };
         if let Some(&(_, pos, yaw)) = p.spots.iter().find(|s| s.0 == role.me) {
             role.place_in = Some((Vec3::from_array(pos), yaw, role.now));

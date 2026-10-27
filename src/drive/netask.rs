@@ -100,8 +100,8 @@ impl Drive {
         let (owner, last) = (g.id, g.last().map(|p| (glam::Vec3::from_array(p.pos), glam::Quat::from_array(p.rot))));
         let Some(role) = self.net.as_mut().filter(|r| r.host) else { return false };
         let (mut at, mut face) = last.unwrap_or((glam::Vec3::ZERO, glam::Quat::IDENTITY));
-        if let Some(i) = role.place_out.iter().position(|s| s.0 == owner) {
-            let (_, p, yaw) = role.place_out.remove(i);
+        if let Some(i) = role.place_forced.iter().position(|s| s.0 == owner) {
+            let (_, p, yaw) = role.place_forced.remove(i);
             (at, face) = (glam::Vec3::from_array(p), glam::Quat::from_rotation_y(yaw.to_radians()));
         }
         at = pos.unwrap_or(at);
@@ -109,7 +109,7 @@ impl Drive {
         let fwd = face * glam::Vec3::Z;
         let yaw = fwd.x.atan2(fwd.z).to_degrees();
         println!("сеть: скрипт ставит машину {owner} в ({:.1} {:.1}), курс {yaw:.0}", at.x, at.z);
-        role.place_out.push((owner, at.to_array(), yaw));
+        role.place_forced.push((owner, at.to_array(), yaw));
         true
     }
 

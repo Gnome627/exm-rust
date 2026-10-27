@@ -1808,6 +1808,10 @@ pub struct Drive {
     /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
     /// дожидаясь выезда из города. В сети — всегда (решение пользователя 27.10.2026).
     pub day_cycle: bool,
+    /// Сеть, пожелания #34 (`Settings::coop_teleport`, `coop_triggers`): гость — вставать к хосту на сюжетных моментах;
+    /// хост — триггеры локаций замечают машины гостей (выезд гостя и прочее «от лица въехавшего»).
+    pub coop_teleport: bool,
+    pub coop_triggers: bool,
     turrets: Vec<Turret>,
     arms: Vec<Arm>,
     platforms: Vec<Platform>,
@@ -2361,6 +2365,8 @@ impl Drive {
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
             day_cycle: true,
+            coop_teleport: true,
+            coop_triggers: true,
             node_moves: Vec::new(),
             splash_free: Vec::new(),
             traces: Default::default(),
@@ -6508,6 +6514,9 @@ impl Drive {
 
     pub fn step(&mut self, game: &Game, level: &Level) {
         self.exit_shield = (self.exit_shield - physics::STEP).max(0.0);
+        if let Some(s) = self.script.as_ref().filter(|_| self.net.is_some()) {
+            s.shared.borrow_mut().remote_triggers = self.coop_triggers;
+        }
         // Сеть: катсцену запустил другой игрок, а этот — в городе (мир в сети идёт и там): из города он выходит, как по
         // `MotherPanel:LeaveTown` скрипта (issue #34: город не закрывался).
         if self.net.is_some() && self.in_town.is_some() && self.town_ride.is_none() && self.in_cinematic() {

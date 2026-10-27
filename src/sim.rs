@@ -576,7 +576,10 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
         }
     }
     if !out.place.is_empty() {
-        net.session.send_place(out.place);
+        net.session.send_place(out.place, false);
+    }
+    if !out.forced.is_empty() {
+        net.session.send_place(out.forced, true);
     }
     net.session.send_turrets(out.turrets);
     for d in &out.damages {
