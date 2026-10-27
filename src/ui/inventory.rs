@@ -376,6 +376,8 @@ pub struct Inventory {
     counter_owner: Option<i32>,
     /// Предметы, уже отданные энциклопедии (`report_met`).
     met_seen: std::collections::HashSet<i32>,
+    /// Сеть: предметы «земли» из ящиков, от которых машина отъехала с открытым окном, — в красной рамке, не берутся.
+    far: std::collections::HashSet<i32>,
     badge_tex: [Option<PathBuf>; 2],
     /// Мастерская города (для цен частей машины в окне сведений).
     workshop_building: Option<i32>,
@@ -576,7 +578,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, twinkles: Vec::new(), mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, trade_key: None, pending_buy: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
+        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, twinkles: Vec::new(), mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), far: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, trade_key: None, pending_buy: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
         // Панели встают по местам только через `ShowPanels`: из заготовки все уходят.
         for w in inv.panel_windows() {
             ui.detach(w);
@@ -1430,6 +1432,17 @@ impl Inventory {
             let b = g.set(ui, sh.world.repos.get(&GROUND), &protos);
             ui.place(g.wnd, b);
         }
+        // Сеть: под окном мир идёт, и машина может уехать от ящика — его предметы на «земле» остаются, но взять их
+        // нельзя, пока ящик снова не в шаре подбора (issue #21, решение пользователя 27.10.2026). В одиночной игре
+        // окно держит мир, и все ящики «земли» в досягаемости.
+        self.far.clear();
+        if drive.net.is_some() && self.town.is_none() && self.cur_tab == Some("Inventory") {
+            let near = drive.chests_in_reach(game);
+            if let Some(r) = sh.world.repos.get(&GROUND) {
+                let far = r.items.iter().filter(|it| sh.world.ground_origin.get(&it.obj).is_some_and(|c| !near.contains(c)));
+                self.far.extend(far.map(|it| it.obj));
+            }
+        }
         let shown = self.counter_shown();
         if let (Some(g), Some(c), true) = (self.counter.as_mut(), self.counter_owner, shown) {
             let b = g.set(ui, sh.world.repos.get(&c), &protos);
@@ -1448,7 +1461,7 @@ impl Inventory {
         }
         if let Some(b) = self.pick_all {
             // `UpdatePickupButtonState`: есть что взять и есть куда.
-            let enabled = sh.world.repos.get(&GROUND).is_some_and(|r| !r.items.is_empty()) && self.vehicle.is_some_and(|v| sh.world.repos.contains_key(&v));
+            let enabled = sh.world.repos.get(&GROUND).is_some_and(|r| r.items.iter().any(|it| !self.far.contains(&it.obj))) && self.vehicle.is_some_and(|v| sh.world.repos.contains_key(&v));
             if enabled {
                 ui.wnds[b].style &= !super::WS_DISABLE;
             } else {
@@ -1576,6 +1589,11 @@ impl Inventory {
             kids.into_iter().find(|&n| script.shared.borrow().world.npcs.contains_key(&n) && self.replies.first_npc_reply(n, script).is_some())
         });
         let Some(npc) = npc else { return };
+        // Сеть: разговор из триггера при открытом снаряжении в пути — окно закрывается, как кнопкой (ящики «земли»
+        // разбираются), и разговор открывает панель заново (issue #21, решение пользователя 27.10.2026).
+        if self.open && self.town.is_none() && drive.net.is_some() {
+            self.escape(ui, drive);
+        }
         if !self.open {
             self.vehicle = drive.player_entity();
             self.attach_panel(ui);
@@ -2013,8 +2031,9 @@ impl Inventory {
                 if let Some((owner, gx, gy)) = self.grid_at(ui, x, y) {
                     let g = self.grid_mut(owner).unwrap();
                     let cell = g.to_cell(gx, gy);
-                    if let Some(item) = g.item_at(cell) {
-                        let icon = g.items.iter().find(|(it, _)| it.obj == item.obj).and_then(|(_, i)| i.clone());
+                    let found = g.item_at(cell).map(|item| (item, g.items.iter().find(|(it, _)| it.obj == item.obj).and_then(|(_, i)| i.clone())));
+                    // Предмет ящика, от которого машина уехала (сеть), не берётся.
+                    if let Some((item, icon)) = found.filter(|(it, _)| !(owner == GROUND && self.far.contains(&it.obj))) {
                         self.held = Some(Held { from: owner, slot: None, item, icon, started: false, press: (x, y) });
                     }
                 }
@@ -2172,6 +2191,11 @@ impl Inventory {
         // `DragDropItemsWnd::Drop` → `PlayDropSound`.
         if h.started {
             ui.play_control("SOUND_DROP_ITEM", Some(false));
+        }
+        // Сеть: пока предмет «земли» был в руке, машина уехала от его ящика — он возвращается на место.
+        if h.from == GROUND && self.far.contains(&h.item.obj) {
+            self.refresh(ui, drive, game);
+            return;
         }
         // На гнездо машины (`ItemWnd::AddItem` после `GiveUpItem` источника).
         if let Some(i) = self.slots.at(ui, self.mouse.0, self.mouse.1) {
@@ -2617,6 +2641,9 @@ impl Inventory {
         let Some((owner, gx, gy)) = self.grid_at(ui, x, y) else { return };
         let g = self.grid_mut(owner).unwrap();
         let Some(item) = g.item_at(g.to_cell(gx, gy)) else { return };
+        if owner == GROUND && self.far.contains(&item.obj) {
+            return;
+        }
         // В магазине (`ShopWnd::OnDDItemQuickDrop`): предмет прилавка — в кузов; из кузова товар —
         // в окно товаров, орудие и гаджет — на прилавок, и магазин переключается на ту вкладку.
         if self.in_shop() {
@@ -2707,7 +2734,7 @@ impl Inventory {
         if self.pick_all.is_some_and(|b| ui.wnds[b].style & super::WS_DISABLE != 0) {
             return;
         }
-        let (all, added) = script.shared.borrow_mut().world.ground_pick_all(v);
+        let (all, added) = script.shared.borrow_mut().world.ground_pick_all(v, &self.far);
         if all != added {
             self.message = Some(ui.string("NotEnoughSpace"));
         }
@@ -2892,6 +2919,12 @@ impl Inventory {
             ui.imaged(original, clipped, &r, white, icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
             // Значки в правом нижнем углу (`GeomSlot::OnPaint`): «не подходит» — с краю, «не по
             // карману» — левее.
+            // Сеть: ящик предмета позади — красная рамка (взять нельзя).
+            if owner == GROUND && self.far.contains(&it.obj) {
+                for e in [Rect::new(r.x, r.y, r.w, 2.0), Rect::new(r.x, r.y + r.h - 2.0, r.w, 2.0), Rect::new(r.x, r.y, 2.0, r.h), Rect::new(r.x + r.w - 2.0, r.y, 2.0, r.h)] {
+                    ui.imaged(original, clipped, &e, FAR_FRAME, None, [0.0, 0.0, 1.0, 1.0], out);
+                }
+            }
             let (unfit, rich) = g.badges.get(&it.obj).copied().unwrap_or_default();
             for (n, on) in [(0, unfit), (1, rich)] {
                 if on {
@@ -2920,6 +2953,9 @@ impl Inventory {
         ui.imaged(&full, &full, &Rect::new(self.mouse.0 - w * 0.5, self.mouse.1 - hh * 0.5, w, hh), 0xFFFF_FFFF, h.icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
     }
 }
+
+/// Рамка предмета ящика вне досягаемости (сеть).
+const FAR_FRAME: u32 = 0xFFE0_2020;
 
 /// Встанет ли предмет из руки на клетки `origin` склада `owner` (`CanAddThingToPlace`).
 fn fits(g: &Grid, h: &Held, owner: i32, origin: (i32, i32)) -> bool {

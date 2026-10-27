@@ -1793,6 +1793,8 @@ pub struct Drive {
     pub ghosts: Vec<Ghost>,
     /// Сетевая игра (`--host`/`--join`): роль, урон, катсцена хоста; без сети — `None`.
     pub net: Option<NetRole>,
+    /// Идёт разговор (окно разговора открыто): в сети мир под ним идёт, и машина игрока стоит на тормозе (issue #21).
+    pub talk_stop: bool,
     turrets: Vec<Turret>,
     arms: Vec<Arm>,
     platforms: Vec<Platform>,
@@ -2214,6 +2216,7 @@ impl Drive {
             others,
             ghosts: Vec::new(),
             net: None,
+            talk_stop: false,
             turrets,
             arms: Vec::new(),
             platforms: Vec::new(),
@@ -3518,7 +3521,8 @@ impl Drive {
                 return i;
             }
         }
-        if self.in_town.is_some() {
+        // Сеть: в разговоре — как в городе (в одиночной игре разговор держит мир). Решение пользователя 27.10.2026.
+        if self.in_town.is_some() || (self.talk_stop && self.net.is_some()) {
             return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true, auto_brake: false };
         }
         if cinematic { self.held } else { keys }

@@ -1694,6 +1694,13 @@ impl Hud {
             return;
         }
         if let Some(ask) = drive.take_ask() {
+            // Сеть: триггер спрашивает, пока открыто снаряжение в пути (мир под ним идёт, машина въехала в локацию), —
+            // окно закрывается, как кнопкой, до вопроса (issue #21, решение пользователя 27.10.2026).
+            if drive.net.is_some() && drive.in_town.is_none() {
+                if let Some(inv) = self.inventory.as_mut().filter(|i| i.open && !i.talking()) {
+                    inv.escape(&mut self.ui, drive);
+                }
+            }
             self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &ask.text, ask.buttons);
             self.script_ask = self.msgbox.is_some();
             if self.msgbox.is_none() {

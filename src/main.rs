@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.64";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.65";
 
 mod camera;
 mod cinematic;
@@ -1039,6 +1039,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         net.frame(&mut drive, &level.name, game);
                         net_chores(game, &drive, &mut renderer, &camera, net, &mut net_autosave);
                     }
+                    drive.talk_stop = hud.talking();
                     if !held && !modal {
                         sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     } else if held && !modal {
@@ -1080,7 +1081,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // Анимации моделей и частицы идут временем игры и в паузе стоят. Панель города модальная
                     // (`ShowWindow(IW_DLG_MOTHER_PANEL, …, pause)` → `Pause()`, масштаб времени 0): в городе стоят
                     // и они; идут только под катсценой города.
-                    let frozen = modal || (hud.inventory_open() && !(drive.in_town.is_some() && drive.cinematic_mode()));
+                    let frozen = modal || (held && !(drive.in_town.is_some() && drive.cinematic_mode()));
                     renderer.animate(if frozen { 0 } else { (physics::STEP * 1000.0).round() as u32 });
                     // Кадров между снимками не рисуется, а записи в буферы (`write_buffer`) копятся в очереди до
                     // отправки: пустая отправка с опросом их отпускает (в окне это делает каждый кадр).
@@ -2001,6 +2002,7 @@ impl App {
     }
 
     fn audio_frame_inner(&mut self, dt: f32, video_request: &mut Option<String>) {
+        let net_live = self.net.is_some();
         let Some(audio) = self.audio.as_mut() else { return };
         let mut paused = false;
         if let Some(menu) = self.menu.as_mut() {
@@ -2022,7 +2024,10 @@ impl App {
             // Панель — модальное окно с паузой и в городе (`GUI_BeginModalDlg(forcePause)` → `CMiracle3d::Pause` →
             // `PauseGroup(2)`): звуки мира молчат, шум зданий и музыка города — в других группах. Раньше в городе были
             // слышны выстрелы и эффекты окружения.
-            paused |= hud.inventory_open() || hud.help_open() || drive.modal();
+            // Сеть: под снаряжением в пути мир идёт, и звуки мира с ним (issue #21, решение пользователя 27.10.2026);
+            // панель города глушит их, как в одиночной.
+            let held = hud.inventory_open() && !(net_live && drive.in_town.is_none());
+            paused |= held || hud.help_open() || drive.modal();
             audio.fight(std::mem::take(&mut drive.fight_events));
             let requests = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().music)).unwrap_or_default();
             audio.script_music(requests);
@@ -2274,6 +2279,7 @@ impl App {
             }
             self.parts[0] += t.elapsed().as_secs_f64();
             let t = Instant::now();
+            drive.talk_stop = state.hud.as_ref().is_some_and(|h| h.talking());
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
             self.parts[1] += t.elapsed().as_secs_f64();
             // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).

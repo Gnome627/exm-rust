@@ -1869,9 +1869,10 @@ impl World {
     }
 
     /// «Взять всё» (`GroundWnd::PickUpAll` → `PickUpNearbyObjects` без пересбора «земли»): всё, что
-    /// влезает, — с «земли» в кузов. Возвращает, сколько было и сколько взято.
-    pub fn ground_pick_all(&mut self, vehicle: i32) -> (usize, usize) {
-        let items = self.repos.get(&GROUND).map_or(Vec::new(), |r| r.items.clone());
+    /// влезает, — с «земли» в кузов, кроме предметов ящиков вне досягаемости (`far`, сеть). Возвращает, сколько было и
+    /// сколько взято.
+    pub fn ground_pick_all(&mut self, vehicle: i32, far: &std::collections::HashSet<i32>) -> (usize, usize) {
+        let items: Vec<_> = self.repos.get(&GROUND).map_or(Vec::new(), |r| r.items.iter().filter(|it| !far.contains(&it.obj)).copied().collect());
         let mut added = 0;
         if self.repos.contains_key(&vehicle) {
             for it in &items {
