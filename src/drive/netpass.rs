@@ -4,6 +4,10 @@
 //! (`Physics::pin_car`) и неуязвимы. Собрались — `go`: у всех темнеет экран, хост переезжает, гости берут его мир на
 //! новой карте (`WorldReset` → `sim::Join::reload`) и встают рядом с ним. Сюжетный переезд из катсцены (`immediate`) не
 //! ждёт. Хост отменяет ожидание по Esc (`net_pass_cancel`): переезд снят, машины отпущены.
+//!
+//! Выезд начал гость (решение пользователя 27.10.2026, issue #34): триггер выезда хоста выполнился от его лица
+//! (`script::Passage::initiator`, `netask.rs`) — круг сбора вокруг его машины, ждут всех, и хоста тоже (хост закрепляется,
+//! въехав в круг); отменяет переезд только инициатор (Esc гостя → `PassCancel`).
 
 use super::Drive;
 use crate::net;
@@ -33,21 +37,29 @@ impl Drive {
     pub fn net_pass_host(&mut self, guests: Vec<net::NetId>) -> bool {
         let Some(role) = self.net.as_mut().filter(|r| r.host) else { return false };
         role.guests = guests;
-        let passage = self.script.as_ref().and_then(|s| s.shared.borrow().passage.as_ref().map(|p| (p.map.clone(), p.immediate)));
-        let Some((map, false)) = passage else {
+        let passage = self.script.as_ref().and_then(|s| s.shared.borrow().passage.as_ref().map(|p| (p.map.clone(), p.immediate, p.initiator)));
+        let Some((map, false, initiator)) = passage else {
             return false;
         };
+        // Гость-инициатор: его номер и место по последней позе.
+        let init = initiator.and_then(|e| self.ghosts.iter().find(|g| g.entity == Some(e) && g.key == 0 && !g.gone)).map(|g| (g.id, g.nick.clone(), g.last().map(|p| Vec3::from_array(p.pos))));
         let role = self.net.as_ref().unwrap();
         if role.pass.is_none() {
             if role.guests.is_empty() {
                 return false;
             }
-            let pos = self.own_pos();
-            self.pin_own(true);
-            println!("сеть: переезд на {map} — ждём игроков у выезда ({:.0} {:.0})", pos.x, pos.z);
+            let (pos, by) = match &init {
+                Some((id, _, Some(p))) => (*p, Some(*id)),
+                _ => (self.own_pos(), None),
+            };
+            if by.is_none() {
+                self.pin_own(true);
+            }
+            println!("сеть: переезд на {map} — ждём игроков у выезда ({:.0} {:.0}){}", pos.x, pos.z, by.map_or(String::new(), |b| format!(", начал {b}")));
             let role = self.net.as_mut().unwrap();
-            role.pass = Some(net::PassWait { map, pos: pos.to_array(), radius: RADIUS, ready: Vec::new(), go: false });
+            role.pass = Some(net::PassWait { map, pos: pos.to_array(), radius: RADIUS, ready: Vec::new(), go: false, initiator: by });
             role.pass_hint = f64::MIN;
+            role.pass_pinned = by.is_none();
         }
         let level = self.script.as_ref().map(|s| s.shared.borrow().world.level_name.clone()).unwrap_or_default();
         let role = self.net.as_ref().unwrap();
@@ -65,6 +77,20 @@ impl Drive {
             })
             .collect();
         let (total, now) = (role.guests.len(), role.now);
+        // Начавший переезд гость ушёл из сессии — ожидание снято.
+        if pass.initiator.is_some_and(|id| !role.guests.contains(&id)) {
+            self.net_pass_drop();
+            return true;
+        }
+        // Переезд гостя: хост тоже едет в круг; въехал — закреплён.
+        let by_guest = pass.initiator.is_some();
+        let host_dist = flat_dist(self.own_pos(), at);
+        let host_in = !by_guest || host_dist <= RADIUS;
+        if by_guest && host_in && !role.pass_pinned {
+            self.pin_own(true);
+            self.net.as_mut().unwrap().pass_pinned = true;
+            self.net_message("Вы у выезда — ждём остальных.".into());
+        }
         let role = self.net.as_mut().unwrap();
         let hint = now - role.pass_hint >= HINT_EVERY;
         if hint {
@@ -74,14 +100,19 @@ impl Drive {
         let changed = ready != pass.ready;
         let count = ready.len();
         pass.ready = ready;
-        if count >= total {
+        if count >= total && host_in {
             pass.go = true;
             println!("сеть: все у выезда — едем на {}", pass.map);
             self.net_message("Все в сборе — едем.".into());
             return true;
         }
         if hint {
-            self.net_message(format!("Ждём игроков у выезда: {count} из {total} в сборе. Esc — отменить переезд."));
+            let text = match (&init, host_in) {
+                (Some((_, nick, _)), false) => format!("{nick} начал переезд — подъезжайте к нему (до него {host_dist:.0} м)."),
+                (Some(_), true) => format!("Ждём игроков у выезда: {count} из {total} в сборе."),
+                (None, _) => format!("Ждём игроков у выезда: {count} из {total} в сборе. Esc — отменить переезд."),
+            };
+            self.net_message(text);
         }
         changed
     }
@@ -95,7 +126,7 @@ impl Drive {
                 if pinned {
                     self.pin_own(false);
                 }
-                self.net_message("Хост отменил переезд.".into());
+                self.net_message("Переезд отменён.".into());
             }
             return;
         }
@@ -109,25 +140,50 @@ impl Drive {
         }
     }
 
-    /// Хост ждёт у выезда, `go` ещё не было (Esc отменяет ожидание, а не открывает меню).
+    /// Хост ждёт у выезда своего переезда, `go` ещё не было (Esc отменяет ожидание, а не открывает меню).
     pub fn net_pass_waiting(&self) -> bool {
-        self.net.as_ref().is_some_and(|r| r.host && r.pass.as_ref().is_some_and(|p| !p.go))
+        self.net.as_ref().is_some_and(|r| r.host && r.pass.as_ref().is_some_and(|p| !p.go && p.initiator.is_none()))
     }
 
-    /// Хост отменил ожидание у выезда: переезд снят (триггер выезда сработает снова на новом въезде), машина отпущена;
-    /// гостям отмену разошлёт `sim::Net::frame`.
+    /// Esc у выезда: хост отменяет свой переезд, гость — начатый им (хосту уйдёт `PassCancel`). `true` — отменено
+    /// (меню не открывается). Чужой переезд отменить нельзя (решение пользователя 27.10.2026).
     pub fn net_pass_cancel(&mut self) -> bool {
+        if let Some(role) = self.net.as_mut().filter(|r| !r.host) {
+            let mine = role.pass.as_ref().is_some_and(|p| !p.go && p.initiator == Some(role.me));
+            if mine {
+                role.pass_cancel_out = true;
+                println!("сеть: отменяю свой переезд");
+                self.net_message("Переезд отменён.".into());
+            }
+            return mine;
+        }
         if !self.net_pass_waiting() {
             return false;
         }
+        self.net_pass_drop();
+        true
+    }
+
+    /// Хост: гость `from` отменил начатый им переезд.
+    pub(super) fn net_pass_cancel_by(&mut self, from: net::NetId) {
+        let pending = self.net.as_ref().filter(|r| r.host).and_then(|r| r.pass.as_ref()).is_some_and(|p| !p.go && p.initiator == Some(from));
+        if pending {
+            self.net_pass_drop();
+        }
+    }
+
+    /// Хост: ожидание у выезда снято (триггер выезда сработает снова на новом въезде), своя машина отпущена; гостям
+    /// отмену разошлёт `sim::Net::frame`.
+    fn net_pass_drop(&mut self) {
         if let Some(s) = self.script.as_ref() {
             s.shared.borrow_mut().passage = None;
         }
-        self.net.as_mut().unwrap().pass = None;
+        let role = self.net.as_mut().unwrap();
+        role.pass = None;
+        role.pass_pinned = false;
         self.pin_own(false);
         println!("сеть: переезд отменён");
         self.net_message("Переезд отменён.".into());
-        true
     }
 
     /// Хост уезжает (экран стемнел): ожидание с `go` для гостей — и для сюжетного переезда, который не ждал.
@@ -169,9 +225,19 @@ impl Drive {
         self.god = role.pass_pinned || pass.go;
         if pass.go {
             role.pass_fade += dt;
-        } else if !role.pass_pinned && role.now - role.pass_hint >= HINT_EVERY {
+        } else if role.now - role.pass_hint >= HINT_EVERY {
             role.pass_hint = role.now;
-            self.net_message(format!("Хост ждёт у выезда — подъезжайте к нему (до него {:.0} м).", dist));
+            let mine = pass.initiator == Some(role.me);
+            let by = pass.initiator.filter(|_| !mine).and_then(|id| self.ghosts.iter().find(|g| g.id == id && g.key == 0)).map(|g| g.nick.clone());
+            let text = match (mine, by, role.pass_pinned) {
+                (true, _, _) => Some(format!("Вы начали переезд — ждём остальных ({} в сборе). Esc — отменить.", pass.ready.len())),
+                (false, _, true) => None,
+                (false, Some(nick), false) => Some(format!("{nick} начал переезд — подъезжайте к нему (до него {dist:.0} м).")),
+                (false, None, false) => Some(format!("Хост ждёт у выезда — подъезжайте к нему (до него {dist:.0} м).")),
+            };
+            if let Some(t) = text {
+                self.net_message(t);
+            }
         }
         Some(false)
     }

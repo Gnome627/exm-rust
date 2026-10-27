@@ -202,7 +202,10 @@ impl Drive {
         for (id, (p, _)) in ids.iter().zip(&spots) {
             println!("сеть: расстановка — {id} встаёт в ({:.1} {:.1}), хост в ({:.1} {:.1})", p.x, p.z, center.x, center.z);
         }
-        self.net.as_mut().unwrap().place_out = ids.into_iter().zip(spots).map(|(id, (p, yaw))| (id, p.to_array(), yaw)).collect();
+        // К местам, что поставили скрипты (`net_remote_move`), — подобранные.
+        let role = self.net.as_mut().unwrap();
+        role.place_out.retain(|s| !ids.contains(&s.0));
+        role.place_out.extend(ids.into_iter().zip(spots).map(|(id, (p, yaw))| (id, p.to_array(), yaw)));
     }
 
     /// Гость: хост прислал расстановку — запомнить своё место (ставится в `net_place_guest`, когда можно).

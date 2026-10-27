@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.86";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.87";
 
 mod camera;
 mod cinematic;
@@ -1762,7 +1762,7 @@ impl App {
                         continue;
                     }
                     match self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()) {
-                        Some(script) => script.shared.borrow_mut().passage = Some(script::Passage { map: name, location: String::new(), angle: -1, immediate: true, fading: 0.0 }),
+                        Some(script) => script.shared.borrow_mut().passage = Some(script::Passage { map: name, location: String::new(), angle: -1, immediate: true, fading: 0.0, initiator: None }),
                         None => self.console.print("Скрипты не загружены\n"),
                     }
                 }

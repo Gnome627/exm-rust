@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 mod ghosts;
+mod netask;
 mod netpass;
 mod netplace;
 mod netops;
@@ -5322,6 +5323,9 @@ impl Drive {
                 // Выезд сразу (`Hide(true)` → `SendVehicleOff`); панель закроется своим кадром, и её просьба выехать
                 // уже ничего не сделает — игрок не в городе.
                 Command::LeaveTown(quick) => self.leave_town(game, level, quick),
+                // Хост: скрипт двигает машину другого игрока (триггер от его лица) — место уйдёт ему (`netask.rs`).
+                Command::SetPositionOnGround(id, p) | Command::SetPosition(id, p) if self.net_remote_move(id, Some(p), None) => {}
+                Command::SetRotation(id, r) if self.net_remote_move(id, None, Some(r)) => {}
                 Command::SetPositionOnGround(id, p) if self.entities.iter().any(|e| *e == Some(id)) => {
                     let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
                     self.put_on_ground(level, n, p);
@@ -7156,12 +7160,17 @@ impl Drive {
 
     /// Ждут ли скрипты ответа окна сообщения (`DoModal`: игра стоит).
     pub fn modal(&self) -> bool {
-        self.script.as_ref().is_some_and(|s| s.waiting())
+        // Ответа ждут от другого игрока сети — мир хоста идёт.
+        self.script.as_ref().is_some_and(|s| s.waiting() && !s.waiting_remote())
     }
 
     /// Окно сообщения, о котором просит триггер (одно, забирается один раз).
     pub fn take_ask(&mut self) -> Option<crate::script::Ask> {
         let ask = self.script.as_ref()?.shared.borrow_mut().ask.take()?;
+        // Сеть: триггер от лица гостя — спрашивает гостя (`netask.rs`).
+        if self.net_ask_out(&ask) {
+            return None;
+        }
         // `--skip-intro` пропускает и вопрос новой игры об интерактивной помощи (`tr_Tutotial_Start`,
         // строка 90000): «Нет».
         if self.skip_intro.is_some() && ask.id == TUTORIAL_QUESTION {
@@ -7174,6 +7183,10 @@ impl Drive {
 
     /// Ответ окна сообщения ждущему триггеру.
     pub fn answer(&mut self, r: i32) {
+        // Гость: это был вопрос хоста — ответ ему (`netask.rs`).
+        if self.net_answer_out(r) {
+            return;
+        }
         if let Some(s) = self.script.as_mut() {
             s.answer(r);
         }

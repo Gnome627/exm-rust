@@ -83,6 +83,11 @@ pub struct Trigger {
     /// Номер первого поднятого события (`World::event_seq`), которое триггер ещё слышит: включённый триггер подписан на
     /// события с этой минуты (`m_eventRecipients`), а поднятые раньше — уже разосланы (`CauseEvent` → `PostMessage`).
     pub since: u64,
+    /// От чьего лица выполнить скрипт (`Shared::acting`): машина другого игрока сети, вызвавшая событие локации.
+    pub acting: Option<i32>,
+    /// Включён (`Activate`) из скрипта от лица другого игрока: и сам выполнится от его лица (ролик выезда
+    /// `RolikExitToMap12` разворачивает машину того, кто въехал в `ToR1M2`).
+    pub inherit: Option<i32>,
 }
 
 /// Общие данные скриптов и движка: реестр объектов, триггеры, сводка.
@@ -179,6 +184,10 @@ pub struct Shared {
     pub levels: crate::levelinfo::LevelInfos,
     /// Окно сообщения, которого ждёт триггер (`MsgManager:ShowMsgBox`): его покажет интерфейс.
     pub ask: Option<Ask>,
+    /// Сеть, у хоста: триггер выполняется от лица другого игрока — машина его в реестре (`World::remote`).
+    /// `g_Player:GetVehicle()` отдаёт её, окно сообщения уходит ему, `PassToMap` — с ним инициатором (решение
+    /// пользователя 27.10.2026, issue #34: выезд гостя с карты).
+    pub acting: Option<i32>,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
     pub passage: Option<Passage>,
     /// Справка (`HelpManager`): автосправка и показанные экраны профиля, просьбы скриптов показать справку.
@@ -211,6 +220,8 @@ pub struct Ask {
     pub text: String,
     pub buttons: u32,
     pub pause: bool,
+    /// Триггер выполняется от лица другого игрока сети (`Shared::acting`): спросить его машину, а не показывать здесь.
+    pub remote: Option<i32>,
 }
 
 /// Переезд (`PassageData`): куда, в какую локацию, курс (-1 — от парной локации) и сколько секунд
@@ -222,6 +233,8 @@ pub struct Passage {
     pub angle: i32,
     pub immediate: bool,
     pub fading: f32,
+    /// Переезд начат триггером от лица другого игрока сети (машина в реестре хоста): сбор у него, отменяет он.
+    pub initiator: Option<i32>,
 }
 
 /// Скрипты и консоль игры (`g_Console`): текст в вывод (`PrintF`), строки как набранные (`InputLine`), команды
@@ -1161,7 +1174,15 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 "GetNumVehicles" if is_team(&class) => f!(move |lua, _: Value| Ok(shared(lua).borrow().team_members(id).len() as i64)),
                 // Игрок.
                 "GetVehicle" => f!(move |lua, _: Value| {
-                    let v = shared(lua).borrow().world.player_vehicle();
+                    let sh = shared(lua);
+                    let v = {
+                        let sh = sh.borrow();
+                        // Триггер от лица другого игрока сети: машина игрока — его.
+                        match sh.acting {
+                            Some(a) if sh.world.player == Some(id) => Some(a),
+                            _ => sh.world.player_vehicle(),
+                        }
+                    };
                     object(lua, v)
                 }),
                 "GetMoney" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.money))),
@@ -1229,15 +1250,18 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         let mut sh = s.borrow_mut();
                         let clock = sh.world.clock;
                         let seq = sh.world.event_seq();
+                        let acting = sh.acting;
                         let t = &mut sh.triggers[i];
                         Ok(match key.as_str() {
                             "Activate" => {
                                 activate(t, clock, seq);
+                                t.inherit = acting;
                                 Value::Nil
                             }
                             "Deactivate" => {
                                 t.state = State::Off;
                                 t.count = 0;
+                                t.inherit = None;
                                 Value::Nil
                             }
                             "IsActivated" => Value::Boolean(t.state != State::Off),
@@ -2461,7 +2485,8 @@ pub struct Script {
     /// обработчики исполняют Lua посреди пересчёта.
     pub quests: Rc<crate::quests::QuestStates>,
     /// Триггер, который ждёт ответа окна сообщения (сопрограмма), и триггеры этого шага после него.
-    waiting: Option<(mlua::Thread, usize, String, Vec<(usize, String, i32)>)>,
+    /// Триггер, ждущий ответа окна сообщения: сопрограмма, номер, имя, от чьего лица, остальные триггеры шага.
+    waiting: Option<(mlua::Thread, usize, String, Option<i32>, Vec<(usize, String, i32, Option<i32>)>)>,
     /// Покинутые карты этой игры (`SaveVisitedMap` во временную папку, `<карта>.xml` сейва): сцена карты без
     /// игрока, записанная при отъезде, по имени карты. Вернувшись, игрок застаёт её такой (`LoadVisitedMap`).
     saved_maps: HashMap<String, crate::formats::xml::Element>,
@@ -2598,6 +2623,7 @@ impl Script {
             ))),
             levels: crate::levelinfo::LevelInfos::load(root),
             ask: None,
+            acting: None,
             passage: None,
         }));
         lua.set_app_data(shared.clone());
@@ -3043,7 +3069,9 @@ impl Script {
                 // Пауза, если не сказано `false` (`SpawnMessageBox` и `false` превращает в паузу).
                 let pause = !matches!(pause, Value::Boolean(false));
                 println!("окно сообщения {id}: {}", msg.text);
-                sh.ask = Some(Ask { id, text: msg.text, buttons: msg.buttons, pause });
+                // От лица другого игрока: спросить его, мир хоста не останавливать.
+                let remote = sh.acting;
+                sh.ask = Some(Ask { id, text: msg.text, buttons: msg.buttons, pause: pause && remote.is_none(), remote });
                 Ok(None)
             })?,
         )?;
@@ -3068,7 +3096,9 @@ impl Script {
                 let (map, location) = (text(&map.as_bytes()), text(&loc.as_bytes()));
                 println!("Passing to map '{map}', location '{location}', angle = {angle}, immediate = {}", immediate as i32);
                 // Переезд, уже начатый, затирается (как в оригинале).
-                shared(lua).borrow_mut().passage = Some(Passage { map, location, angle, immediate, fading: 0.0 });
+                let sh = shared(lua);
+                let initiator = sh.borrow().acting;
+                sh.borrow_mut().passage = Some(Passage { map, location, angle, immediate, fading: 0.0, initiator });
                 Ok(())
             })?,
         )?;
@@ -3389,6 +3419,8 @@ impl Script {
                 count: 0,
                 obj_ids: Vec::new(),
                 since: 0,
+                acting: None,
+                inherit: None,
             };
             for e in t.children_named("event") {
                 let id = e.attr("eventid").unwrap_or("").trim().to_string();
@@ -3651,15 +3683,17 @@ impl Script {
                     let level = sh.world.level_name.clone();
                     sh.world.stats.zero_level(&level);
                     println!("Passing to map '{map}', location '{location}', angle = -1, immediate = 0");
-                    sh.passage = Some(Passage { map: map.to_string(), location: location.to_string(), angle: -1, immediate: false, fading: 0.0 });
+                    sh.passage = Some(Passage { map: map.to_string(), location: location.to_string(), angle: -1, immediate: false, fading: 0.0, initiator: None });
                 }
             }
             let sh = &mut *sh;
+            let net_passing = !sh.world.remote.is_empty() && sh.passage.as_ref().is_some_and(|p| !p.immediate);
             for t in sh.triggers.iter_mut() {
                 if t.state != State::Wait {
                     continue;
                 }
                 let mut fire: Option<String> = None;
+                let mut acting = None;
                 if t.period.is_some() && clock >= t.due {
                     t.due = clock + t.period.unwrap_or(0.0) as f64;
                     fire = Some(t.name.clone());
@@ -3672,6 +3706,9 @@ impl Script {
                         e if e.contains("CINEMATIC") => cine.iter().any(|c| c.name() == e),
                         "GE_OBJECT_DIE" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
                         // Бессмертная машина без здоровья — каждый шаг (бой); смертная его не шлёт, она гибнет.
+                        // Сеть: переезд уже идёт (сбор у выезда) — второй выезд не спрашивает: хост, подъехав к
+                        // начавшему переезд гостю, иначе получал своё «Выехать?», и окно останавливало мир.
+                        e if e.contains("LOCATION") && net_passing => false,
                         e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),
                         // Прочее — события, поднятые объектами (`CauseEvent`): цель достигнута, без здоровья,
                         // выезд из города по условию.
@@ -3679,17 +3716,25 @@ impl Script {
                     };
                     if hit && fire.is_none() {
                         fire = Some(obj.clone());
+                        // Событие локации от машины другого игрока сети (а своей там нет) — скрипт от его лица.
+                        if event.contains("LOCATION") {
+                            let whos: Vec<i32> = sh.world.find(obj).and_then(|loc| location_events.get(&loc)).map(|l| l.iter().filter(|(k, _)| k == event).map(|(_, w)| *w).collect()).unwrap_or_default();
+                            if !whos.iter().any(|w| Some(*w) == player_vehicle) {
+                                acting = whos.into_iter().find(|w| sh.world.remote.contains(w));
+                            }
+                        }
                     }
                 }
                 if let Some(by) = fire {
                     t.state = State::Action;
                     t.call_obj = by;
+                    t.acting = acting.or(t.inherit);
                 }
             }
             for (i, t) in sh.triggers.iter_mut().enumerate() {
                 if t.state == State::Action && t.has_script {
                     t.state = State::Wait;
-                    due.push((i, t.name.clone(), t.entity));
+                    due.push((i, t.name.clone(), t.entity, t.acting.take()));
                 }
             }
         }
@@ -3786,23 +3831,25 @@ impl Script {
 
     /// Вызвать функции сработавших триггеров по порядку. Каждая идёт сопрограммой: уступила (ждёт
     /// окна сообщения) — остальные ждут вместе с ней (`Script::answer`).
-    fn run_triggers(&mut self, mut due: Vec<(usize, String, i32)>) {
+    fn run_triggers(&mut self, mut due: Vec<(usize, String, i32, Option<i32>)>) {
         due.reverse();
-        while let Some((i, name, entity)) = due.pop() {
+        while let Some((i, name, entity, acting)) = due.pop() {
             *self.shared.borrow_mut().report.fired.entry(name.clone()).or_default() += 1;
             if std::env::var_os("EXM_DEBUG_TRIGGERS").is_some() {
                 println!("триггер {name} (время {:.2} с)", self.shared.borrow().world.clock);
             }
+            self.shared.borrow_mut().acting = acting;
             let result = self.lua.globals().get::<Function>(format!("trigger{name}")).and_then(|f| {
                 let this = self.lua.create_userdata(Handle::Entity(entity))?;
                 let thread = self.lua.create_thread(f)?;
                 thread.resume::<()>(this)?;
                 Ok(thread)
             });
+            self.shared.borrow_mut().acting = None;
             match result {
                 Ok(thread) if thread.status() == mlua::ThreadStatus::Resumable => {
                     due.reverse();
-                    self.waiting = Some((thread, i, name, due));
+                    self.waiting = Some((thread, i, name, acting, due));
                     return;
                 }
                 Ok(_) => {}
@@ -3825,14 +3872,22 @@ impl Script {
         self.waiting.is_some()
     }
 
+    /// Ждёт ли триггер ответа другого игрока сети (выполняется от его лица): мир хоста не стоит.
+    pub fn waiting_remote(&self) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.3.is_some())
+    }
+
     /// Ответ окна сообщения (номер кнопки: 1 — «Да»/«ОК», 2 — «Нет», 3 — «Отмена»): ждавший
     /// триггер продолжается, за ним — остальные триггеры того шага.
     pub fn answer(&mut self, r: i32) {
-        let Some((thread, i, name, rest)) = self.waiting.take() else { return };
+        let Some((thread, i, name, acting, rest)) = self.waiting.take() else { return };
         println!("окно сообщения: ответ {r}");
-        match thread.resume::<()>(r) {
+        self.shared.borrow_mut().acting = acting;
+        let result = thread.resume::<()>(r);
+        self.shared.borrow_mut().acting = None;
+        match result {
             Ok(()) if thread.status() == mlua::ThreadStatus::Resumable => {
-                self.waiting = Some((thread, i, name, rest));
+                self.waiting = Some((thread, i, name, acting, rest));
                 return;
             }
             Ok(()) => {}
@@ -3987,7 +4042,7 @@ mod tests {
     fn msgbox_waits_in_trigger() {
         let (_game, mut script) = r1m1();
         script.exec("function triggerTestAsk(trigger) __answered = SpawnMessageBox(\"8801\") end");
-        script.run_triggers(vec![(usize::MAX, "TestAsk".into(), -1)]);
+        script.run_triggers(vec![(usize::MAX, "TestAsk".into(), -1, None)]);
         assert!(script.waiting(), "триггер ждёт ответа");
         let ask = script.shared.borrow_mut().ask.take().expect("просьба окна");
         assert_eq!(ask.buttons, 2);

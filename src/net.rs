@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -272,6 +272,8 @@ pub struct PassWait {
     pub radius: f32,
     pub ready: Vec<NetId>,
     pub go: bool,
+    /// Кто начал переезд (решение пользователя 27.10.2026: сбор — у него, отменяет он); `None` — хост.
+    pub initiator: Option<NetId>,
 }
 
 /// Хост: безопасная расстановка (`drive/netplace.rs`) — после сюжетной катсцены или телепорта хоста скриптом кому из
@@ -386,6 +388,13 @@ pub enum Message {
     Broke { index: u32, removed: bool },
     /// Хост: турели рядом с гостями — куда целятся, стреляют ли, здоровье (без повторов: идут потоком).
     Turrets(Vec<TurretState>),
+    /// Хост: окно сообщения триггера, выполняемого от лица гостя `to` (выезд с карты, «Выехать?»): номер вопроса, текст,
+    /// кнопки. Хост повторяет, пока не придёт ответ.
+    Ask { to: NetId, seq: u32, text: String, buttons: u32 },
+    /// Гость: ответ на вопрос `seq` (номер кнопки) — хосту с повторами.
+    Answer { seq: u32, r: i32 },
+    /// Гость: начатый им переезд отменён (Esc) — хосту с повторами.
+    PassCancel,
 }
 
 const T_HELLO: u8 = 1;
@@ -416,6 +425,9 @@ const T_OPS_ACK: u8 = 25;
 const T_BROKE: u8 = 26;
 const T_WEAR: u8 = 27;
 const T_TURRETS: u8 = 28;
+const T_ASK: u8 = 29;
+const T_ANSWER: u8 = 30;
+const T_PASS_CANCEL: u8 = 31;
 
 /// Свойств одной части в `Outfit`, групп мешей и дымов в `Wear` — не больше стольких.
 const MAX_PROPS: usize = 40;
@@ -946,6 +958,13 @@ impl Message {
                     o.id(*id);
                 }
                 o.u8(p.go as u8);
+                match p.initiator {
+                    Some(id) => {
+                        o.u8(1);
+                        o.id(id);
+                    }
+                    None => o.u8(0),
+                }
                 o.0
             }
             Message::Place(p) => {
@@ -982,6 +1001,21 @@ impl Message {
                 o.u8(*removed as u8);
                 o.0
             }
+            Message::Ask { to, seq, text, buttons } => {
+                let mut o = Out::new(T_ASK);
+                o.id(*to);
+                o.u32(*seq);
+                o.text(text, 1000);
+                o.u32(*buttons);
+                o.0
+            }
+            Message::Answer { seq, r } => {
+                let mut o = Out::new(T_ANSWER);
+                o.u32(*seq);
+                o.i32(*r);
+                o.0
+            }
+            Message::PassCancel => Out::new(T_PASS_CANCEL).0,
             Message::Turrets(list) => {
                 let mut o = Out::new(T_TURRETS);
                 o.u8(list.len().min(MAX_TURRETS) as u8);
@@ -1202,7 +1236,9 @@ impl Message {
                 for _ in 0..n {
                     ready.push(i.id()?);
                 }
-                Message::PassWait(PassWait { map, pos, radius, ready, go: i.flag()? })
+                let go = i.flag()?;
+                let initiator = if i.flag()? { Some(i.id()?) } else { None };
+                Message::PassWait(PassWait { map, pos, radius, ready, go, initiator })
             }
             T_PLACE => {
                 let seq = i.u32()?;
@@ -1230,6 +1266,9 @@ impl Message {
             }
             T_OPS_ACK => Message::OpsAck { upto: i.u32()? },
             T_BROKE => Message::Broke { index: i.u32()?, removed: i.flag()? },
+            T_ASK => Message::Ask { to: i.id()?, seq: i.u32()?, text: i.text()?, buttons: i.u32()? },
+            T_ANSWER => Message::Answer { seq: i.u32()?, r: i.i32()? },
+            T_PASS_CANCEL => Message::PassCancel,
             T_TURRETS => {
                 let n = i.u8()? as usize;
                 if n > MAX_TURRETS {
@@ -1296,6 +1335,12 @@ pub enum Event {
     Place(Place),
     /// Клиент: турели хоста рядом.
     Turrets(Vec<TurretState>),
+    /// Клиент: окно сообщения триггера хоста, выполняемого от его лица (повторы с тем же номером — тоже).
+    Ask { seq: u32, text: String, buttons: u32 },
+    /// Хост: ответ гостя на вопрос `seq`.
+    Answer(NetId, u32, i32),
+    /// Хост: гость отменил начатый им переезд.
+    PassCancel(NetId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1668,6 +1713,30 @@ impl Session {
         }
         while self.ops_log.len() > OPS_KEEP {
             self.ops_log.pop_front();
+        }
+    }
+
+    /// Хост: окно сообщения гостю `to` (повторяет игра, пока нет ответа).
+    pub fn send_ask(&mut self, to: NetId, seq: u32, text: &str, buttons: u32) {
+        if !self.host {
+            return;
+        }
+        if let Some(addr) = self.peers.iter().find(|p| p.info.id == to).and_then(|p| p.addr) {
+            self.send(addr, &Message::Ask { to, seq, text: text.to_string(), buttons });
+        }
+    }
+
+    /// Гость: ответ на окно хоста — с повторами.
+    pub fn send_answer(&mut self, seq: u32, r: i32) {
+        if let (false, Some(to)) = (self.host, self.host_addr) {
+            self.send_repeated(to, &Message::Answer { seq, r }, Instant::now());
+        }
+    }
+
+    /// Гость: отменить начатый им переезд — с повторами.
+    pub fn send_pass_cancel(&mut self) {
+        if let (false, Some(to)) = (self.host, self.host_addr) {
+            self.send_repeated(to, &Message::PassCancel, Instant::now());
         }
     }
 
@@ -2126,6 +2195,16 @@ impl Session {
                 self.peers[i].heard = now;
                 events.push(Event::Broke(self.peers[i].info.id, index, removed));
             }
+            Message::Answer { seq, r } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                events.push(Event::Answer(self.peers[i].info.id, seq, r));
+            }
+            Message::PassCancel => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                events.push(Event::PassCancel(self.peers[i].info.id));
+            }
             Message::Trade { seq, data } => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
@@ -2145,7 +2224,7 @@ impl Session {
                 events.push(Event::BusyReq(self.peers[i].info.id, key));
             }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } | Message::Turrets(_) => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } | Message::Turrets(_) | Message::Ask { .. } => {}
         }
     }
 
@@ -2325,7 +2404,12 @@ impl Session {
                 }
             }
             Message::Ops { map, first, ops } => self.ops_in(map, first, ops, from, events),
-            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } | Message::OpsAck { .. } | Message::Broke { .. } => {}
+            Message::Ask { to, seq, text, buttons } => {
+                if self.state == State::Connected && to == self.id {
+                    events.push(Event::Ask { seq, text, buttons });
+                }
+            }
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } | Message::OpsAck { .. } | Message::Broke { .. } | Message::Answer { .. } | Message::PassCancel => {}
         }
     }
 
@@ -2484,7 +2568,10 @@ mod tests {
             Message::BusyReq { key: Some(crate::netshop::Key { building: 4321, counter: 2, x: -1, y: 7, proto: "Кабина".into() }) },
             Message::BusyList { locks: vec![(id("AB12"), crate::netshop::Key { building: 1, counter: 1, x: 0, y: 0, proto: "Cabin01".into() })], refused: vec![(id("CD34"), crate::netshop::ware_key(9, "Ware"))] },
             Message::BusyList { locks: vec![], refused: vec![] },
-            Message::PassWait(PassWait { map: "r1m2".into(), pos: [1.0, 2.0, 3.0], radius: 40.0, ready: vec![id("AB12")], go: false }),
+            Message::PassWait(PassWait { map: "r1m2".into(), pos: [1.0, 2.0, 3.0], radius: 40.0, ready: vec![id("AB12")], go: false, initiator: Some(id("GST1")) }),
+            Message::Ask { to: id("GST1"), seq: 7, text: "Выехать?".into(), buttons: 3 },
+            Message::Answer { seq: 7, r: 1 },
+            Message::PassCancel,
             Message::PassWait(PassWait::default()),
             Message::Place(Place { seq: 7, spots: vec![(id("AB12"), [1.0, 2.0, 3.0], 90.0), (id("CD34"), [4.0, 5.0, 6.0], -45.0)] }),
         ];
