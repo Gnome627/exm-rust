@@ -1570,7 +1570,8 @@ exm-rust.exe r1m1 --skip-intro --join 127.0.0.1:27500 --password p --nick Guest 
 - **Справка** `IM_UI_HELP` (F1, `src/ui/help.rs`): `HelpManager` — справка экрана, который на виду
   (`CalcHelpIdForCurrentInterfaceState`: езда, снаряжение, характеристики, задания и квестовые предметы, карты, журнал,
   магазин, мастерская с её окнами и сделками, город, бар, разговор), открытая — закрывается. Езда — окно схемы
-  интерфейса (`HelpInMainGameInterfaceWnd`: наведённая часть схемы — своя справка), остальное — `HelpSimpleMsgWnd`
+  интерфейса (`HelpInMainGameInterfaceWnd`: наведённая часть схемы — своя справка по `id` окна 70000…70011, ушли с неё — пусто;
+  окно модальное, часть ищется только в нём), остальное — `HelpSimpleMsgWnd`
   (текст — строка с именем справки, заголовок — `_title`). Автосправка (`UM_HELP`): экран, справка которого ещё не
   показывалась, показывает её сам с флажком «больше не показывать»; флаги профиля `PP_AUTOHELP_ENABLED` и
   `PP_HELP_ID_*` пишутся в `settings.xml` профиля. Скриптам — `HelpManager:ShowHelp`, `EnableAutoHelp`,
@@ -1596,6 +1597,7 @@ exm-rust.exe r1m1 --skip-intro --join 127.0.0.1:27500 --password p --nick Guest 
 engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 1.5 IM_CAR_LIGHTS --drive 3 --throttle 0 --look 235 -5 --shot к.png
 # справка езды (F1), пауза, спрятанный интерфейс, меню-книга
 engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_UI_HELP --drive 3 --throttle 0 --shot к.png
+engine/target/release/exm-rust.exe r1m1 --skip-intro --press 2.5 IM_UI_HELP --mouse 3.4 100 100 move --drive 4 --shot к.png  # курсор на радаре — справка «Радар»
 engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 1.5 IM_PAUSE --press 3 IM_PAUSE --drive 4 --throttle 1 --shot к.png
 engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --press 2 IM_UI_TOGGLE_INTERFACE --drive 3.5 --throttle 0 --shot к.png
 ```

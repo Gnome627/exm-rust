@@ -1057,7 +1057,8 @@ impl Ui {
         let a = |k: &str| node.attr(k).unwrap_or("");
         let int = |k: &str| node.attr(k).and_then(|v| v.trim().parse::<i64>().ok());
         let edges: Vec<f32> = a("clientEdges").split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        let known = ["name", "class", "org", "style", "id", "caption", "tip", "backimage", "image", "paneFlags", "format", "font", "clientEdges", "wndColor", "textColor"];
+        // `id` (`m_wndId`) остаётся в атрибутах: по нему справка узнаёт части схемы (`GetHelpIdByCtrlId`).
+        let known = ["name", "class", "org", "style", "caption", "tip", "backimage", "image", "paneFlags", "format", "font", "clientEdges", "wndColor", "textColor"];
         let wnd = Wnd {
             name: a("name").to_string(),
             class: a("class").to_string(),
@@ -1150,6 +1151,15 @@ impl Ui {
     /// Верхнее видимое окно под точкой (`FindWndUnderPoint`): дети над родителем, первый ребёнок — сверху;
     /// прозрачные для мыши и выключенные пропускаются.
     pub fn window_under(&self, x: f32, y: f32) -> Option<usize> {
+        if let Some(m) = self.modal.filter(|&m| m < self.wnds.len()) {
+            return self.window_under_in(m, x, y);
+        }
+        let root = &self.wnds[self.root];
+        root.children.iter().find_map(|&c| self.window_under_in(c, x, y))
+    }
+
+    /// Окно под точкой внутри окна `id` и его детей — для модального окна, которому мышь отдана целиком.
+    pub fn window_under_in(&self, id: usize, x: f32, y: f32) -> Option<usize> {
         fn walk(ui: &Ui, id: usize, x: f32, y: f32) -> Option<usize> {
             let w = &ui.wnds[id];
             if !w.visible() || w.bounds.is_empty() {
@@ -1167,11 +1177,7 @@ impl Ui {
             // `GetWndForMousePoint`: прозрачное для мыши (`WS_TRANSPARENT`) и выключенное окно — не попадание.
             (w.style & (256 | WS_DISABLE) == 0).then_some(id)
         }
-        if let Some(m) = self.modal.filter(|&m| m < self.wnds.len()) {
-            return walk(self, m, x, y);
-        }
-        let root = &self.wnds[self.root];
-        root.children.iter().find_map(|&c| walk(self, c, x, y))
+        walk(self, id, x, y)
     }
 
     /// Окно на экране: видно оно и все его родители.

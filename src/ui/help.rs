@@ -279,8 +279,9 @@ impl Help {
                 }
             }
             "move" if main => {
-                // Наведённая часть схемы — её справка; ушли с неё — пусто.
-                let part = ui.window_under(x, y).filter(|&u| ui.is_under(u, wnd)).and_then(|u| {
+                // Наведённая часть схемы — её справка; ушли с неё — пусто. Окно модальное: ищется только в нём, а
+                // не среди окон езды под ним (радар, спидометр лежат там же и нашлись бы первыми).
+                let part = ui.window_under_in(wnd, x, y).and_then(|u| {
                     let id: i32 = ui.wnds[u].attr("id")?.trim().parse().ok()?;
                     (70000..70012).contains(&id).then_some(id as usize - 70000)
                 });
