@@ -512,6 +512,9 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::PassWait(p) if std::env::var("EXM_DEBUG_NET").is_ok() || p.go => println!("сеть {now:.2} с: хост у выезда на {}, в сборе {}, едем {}", p.map, p.ready.len(), p.go),
         net::Event::PassWait(_) => {}
         net::Event::Place(p) => println!("сеть {now:.1} с: расстановка хоста №{}, мест {}", p.seq, p.spots.len()),
+        net::Event::Ask { seq, text, .. } => println!("сеть {now:.1} с: вопрос хоста №{seq}: {text}"),
+        net::Event::Answer(id, seq, r) => println!("сеть {now:.1} с: {id} ответил на №{seq}: {r}"),
+        net::Event::PassCancel(id) => println!("сеть {now:.1} с: {id} отменил свой переезд"),
         net::Event::Turrets(list) => {
             if std::env::var("EXM_DEBUG_NET").is_ok() {
                 println!("сеть {now:.1} с: турели хоста {:?}", list.iter().map(|t| (t.target, t.firing, t.health as i32)).collect::<Vec<_>>());
@@ -555,6 +558,22 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
     }
     for (index, removed) in broke {
         net.session.send_broke(index, removed);
+    }
+    // Окно триггера от лица гостя (`drive/netask.rs`): хост — вопрос, гость — ответы и отмена своего переезда.
+    if net.session.is_host() {
+        let me = net.session.id();
+        let guests: Vec<net::NetId> = net.session.players().filter(|p| p.id != me).map(|p| p.id).collect();
+        if let Some(a) = drive.net_ask_due(&guests) {
+            net.session.send_ask(a.to, a.seq, &a.text, a.buttons);
+        }
+    } else {
+        let (answers, cancel) = drive.net_take_answers();
+        for (seq, r) in answers {
+            net.session.send_answer(seq, r);
+        }
+        if cancel {
+            net.session.send_pass_cancel();
+        }
     }
     if !out.place.is_empty() {
         net.session.send_place(out.place);
