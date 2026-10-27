@@ -387,6 +387,9 @@ pub struct World {
     /// Машины, у которых сменились части или их прочность (`SetPartByName`, ремонт): бой
     /// пересоберёт их по реестру (`Drive::sync`).
     pub parts_changed: std::collections::BTreeSet<i32>,
+    /// Оставленные машины игрока из сейва: части в реестре, а машина боя собрана по `<Parts>` сцены (без аффиксов и
+    /// прочности) — пересев в неё, игрок получает её пересобранной по реестру (`Drive::swap_player`, №63).
+    pub left_vehicles: std::collections::HashSet<i32>,
     /// Топливо машин, которое видят окна (сейчас и бак): бой пишет его каждый шаг, мастерская
     /// доливает.
     pub fuel: HashMap<i32, (f32, f32)>,
@@ -885,9 +888,18 @@ impl World {
             self.quest_items = q.split_whitespace().map(str::to_string).collect();
         }
         // Части в реестре — только у машины игрока (у чужих машин их там нет: бой собирает их по
-        // `<Parts>` сцены — `level::scene_parts`).
-        let vehicle = matches!(self.entities[id as usize].kind, Kind::Vehicle(_))
-            && self.entities[id as usize].parent.and_then(|p| self.get(p)).is_some_and(|p| p.prototype.eq_ignore_ascii_case("player"));
+        // `<Parts>` сцены — `level::scene_parts`) и у оставленной им машины: части объектами (`ObjectId`), группировка
+        // игрока (Scout на r3m2, `g_Player:AddChild`). Без этого после загрузки её части собирались по прототипам — без
+        // аффиксов и прочности, а склад раскладывался по чужому кузову (№63). Машины ИИ из сейва оригинала (там
+        // `ObjectId` у всех частей) — другой группировки.
+        let e = &self.entities[id as usize];
+        let player_belong = self.player.and_then(|p| self.get(p)).map(|p| p.belong);
+        let left = player_belong == Some(e.belong) && obj.child("Parts").is_some_and(|p| p.children.iter().any(|c| c.attr("ObjectId").is_some()));
+        let mine = e.parent.and_then(|p| self.get(p)).is_some_and(|p| p.prototype.eq_ignore_ascii_case("player"));
+        let vehicle = matches!(e.kind, Kind::Vehicle(_)) && (left || mine);
+        if vehicle && !mine {
+            self.left_vehicles.insert(id);
+        }
         if let (true, Some(parts)) = (vehicle, obj.child("Parts")) {
             let mut basket = None;
             for p in &parts.children {
@@ -2212,6 +2224,37 @@ mod tests {
         let world = super::World::load(&game, &dir, "test", 4096.0);
         let loc = world.find("Garage_loc").expect("локация");
         assert_eq!(world.saved_inside, [(loc, 9), (loc, 12)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Оставленная машина игрока в сейве (Урал у гаража r3m2, пока игрок на Scout'е): части объектами — в реестре, с
+    /// аффиксами и прочностью, склад — по своему кузову; машина ИИ с номерами частей (сейв оригинала) — нет (№63).
+    #[test]
+    fn left_player_vehicle_keeps_parts() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = crate::game::Game::open(root).expect("игра");
+        let dir = std::env::temp_dir().join(format!("exm_test_left_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = r#"<?xml version="1.0" encoding="windows-1251"?><DynamicScene>
+            <Object ObjectId="7" Name="Player1" Belong="1100" Prototype="player"><Object ObjectId="8" Name="PlayerScout" Belong="1100" Prototype="ArcadeScout01" Pos="0 0 0" /></Object>
+            <Object ObjectId="20" Name="PlayerVehicle_7_0" Belong="1100" Prototype="UralForSale" Pos="50 0 0"><Parts>
+                <BASKET present="1" ObjectId="21" Belong="1100" Prototype="uralCargo03" />
+                <BASKET_GIANT_GUN present="1" ObjectId="22" Belong="1100" Prototype="hammer01" Durability="439.527" MaxDurability="443.789" Damage="1885.746"><Prefix name="destructive_gun" targetResource="gun" /></BASKET_GIANT_GUN>
+            </Parts><Repository><Item PosX="0" PosY="0" ObjectId="23" Prototype="bottle" /></Repository></Object>
+            <Object ObjectId="30" Name="Bandit" Belong="1002" Prototype="UralForSale" Pos="90 0 0"><Parts><CABIN present="1" ObjectId="31" Belong="1002" Prototype="uralCab02" /></Parts></Object>
+        </DynamicScene>"#;
+        std::fs::write(dir.join("dynamicscene.xml"), scene).unwrap();
+        let world = super::World::load(&game, &dir, "test", 4096.0);
+        let ural = world.find("PlayerVehicle_7_0").expect("Урал");
+        let gun = world.part_in(ural, "BASKET_GIANT_GUN").expect("молот в реестре");
+        assert_eq!(gun, 22);
+        assert_eq!(crate::affix::names(&world, gun), ["destructive_gun"]);
+        assert_eq!(world.get(gun).unwrap().health, Some((439.527, 443.789)));
+        assert!(world.left_vehicles.contains(&ural));
+        assert_eq!(world.repo_amount(ural, "bottle"), 1);
+        let bandit = world.find("Bandit").expect("бандит");
+        assert!(world.parts_of(bandit).is_empty());
+        assert!(!world.left_vehicles.contains(&bandit));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
