@@ -800,6 +800,8 @@ enum Spot {
     Cabin(String),
     Basket(String),
     Repo((i32, i32)),
+    /// Гаджет в гнезде кабины (`SetupAsGadget`, номер гнезда `SlotNum`).
+    Gadget(i32),
 }
 
 /// Сделка мастерской (`ZnayuKakProdatWnd`): слева машина игрока, справа «машина мастерской» — за
@@ -849,6 +851,10 @@ fn save_state(game: &Game, world: &World, vehicle: i32, whole: bool, kind: Trade
         out.insert(c, Spot::Main);
         for (s, o) in child_parts(game, world, vehicle, "CABIN") {
             out.insert(o, Spot::Cabin(s));
+        }
+        // `SaveGadgetsState`.
+        for (slot, g) in crate::gadgets::of(world, vehicle) {
+            out.insert(g, Spot::Gadget(slot));
         }
     }
     if let (true, Some(b)) = (basket, world.part_in(vehicle, "BASKET")) {
@@ -900,7 +906,7 @@ pub fn start_trade(game: &Game, world: &mut World, building: i32, obj: i32, play
 /// её части, за кузов — кузов, его части и склад, за машину — всё это и шасси.
 fn relevant(world: &World, kind: TradeKind, obj: i32, spot: &Spot) -> bool {
     match spot {
-        Spot::Cabin(_) => kind != TradeKind::Basket,
+        Spot::Cabin(_) | Spot::Gadget(_) => kind != TradeKind::Basket,
         Spot::Basket(_) | Spot::Repo(_) => kind != TradeKind::Cabin,
         Spot::Main => match world.get(obj).map(|e| e.class.as_str()) {
             Some("Chassis") => kind == TradeKind::Vehicle,
@@ -943,7 +949,7 @@ pub fn trade_cost(game: &Game, world: &World, t: &Trade) -> Option<i32> {
 /// Осталось ли что-то на продаваемом у игрока (`CabinHasItems`, `BasketHasItems`, у машины —
 /// `VehicleHasItems`: то или другое) — об этом спрашивают перед покупкой.
 pub fn trade_left_items(game: &Game, world: &World, t: &Trade) -> bool {
-    let cabin = || !child_parts(game, world, t.player, "CABIN").is_empty();
+    let cabin = || !child_parts(game, world, t.player, "CABIN").is_empty() || !crate::gadgets::of(world, t.player).is_empty();
     let basket = || world.part_in(t.player, "BASKET").is_some() && (!child_parts(game, world, t.player, "BASKET").is_empty() || world.repos.get(&t.player).is_some_and(|r| !r.items.is_empty()));
     match t.kind {
         TradeKind::Cabin => cabin(),
@@ -968,6 +974,24 @@ fn transfer_parts(game: &Game, world: &mut World, kind: TradeKind, src: i32, dst
     }
 }
 
+/// Гаджеты — в первые подходящие свободные гнёзда другой машины; не вставший — на её склад только в сделке за
+/// машину целиком (`TransferGadgets`).
+fn transfer_gadgets(world: &mut World, kind: TradeKind, src: i32, dst: i32) {
+    for (slot, g) in crate::gadgets::of(world, src) {
+        if let Some(to) = crate::gadgets::valid_slot(world, dst, g, None) {
+            crate::gadgets::remove(world, src, slot);
+            if !crate::gadgets::add(world, dst, g, to) {
+                crate::gadgets::add(world, src, g, slot);
+            }
+        } else if kind == TradeKind::Vehicle && world.repos.contains_key(&dst) {
+            crate::gadgets::remove(world, src, slot);
+            if !world.repo_add_object(dst, g) {
+                crate::gadgets::add(world, src, g, slot);
+            }
+        }
+    }
+}
+
 /// Склад — на склад другой машины, что влезет (`TransferToRepository`).
 fn transfer_repository(world: &mut World, src: i32, dst: i32) {
     let items = world.repos.get(&src).map_or(Vec::new(), |r| r.items.clone());
@@ -986,13 +1010,17 @@ fn transfer_repository(world: &mut World, src: i32, dst: i32) {
 pub fn transfer_all(game: &Game, world: &mut World, t: &Trade, to_workshop: bool) {
     let (src, dst) = if to_workshop { (t.player, t.hacked) } else { (t.hacked, t.player) };
     match t.kind {
-        TradeKind::Cabin => transfer_parts(game, world, t.kind, src, dst, "CABIN"),
+        TradeKind::Cabin => {
+            transfer_parts(game, world, t.kind, src, dst, "CABIN");
+            transfer_gadgets(world, t.kind, src, dst);
+        }
         TradeKind::Basket => {
             transfer_parts(game, world, t.kind, src, dst, "BASKET");
             transfer_repository(world, src, dst);
         }
         TradeKind::Vehicle => {
             transfer_parts(game, world, t.kind, src, dst, "CABIN");
+            transfer_gadgets(world, t.kind, src, dst);
             if world.part_in(src, "BASKET").is_some() && world.part_in(dst, "BASKET").is_some() {
                 transfer_parts(game, world, t.kind, src, dst, "BASKET");
                 transfer_repository(world, src, dst);
@@ -1075,6 +1103,18 @@ pub fn trade_buy(game: &Game, world: &mut World, who: i32, t: &Trade) -> Result<
         world.set_part(t.player, &s, None);
         add_to_workshop(world, t.building, o);
     }
+    // Кабина: гаджеты новой — с «машины мастерской», прежние гаджеты игрока — мастерской.
+    let mut new_gadgets = Vec::new();
+    if t.kind == TradeKind::Cabin {
+        for (s, _) in crate::gadgets::of(world, t.hacked) {
+            new_gadgets.extend(crate::gadgets::remove(world, t.hacked, s).map(|g| (s, g)));
+        }
+        for (s, _) in crate::gadgets::of(world, t.player) {
+            if let Some(g) = crate::gadgets::remove(world, t.player, s) {
+                add_to_workshop(world, t.building, g);
+            }
+        }
+    }
     let mut moved = Vec::new();
     if t.kind == TradeKind::Basket {
         sell_repository(world, t);
@@ -1087,6 +1127,9 @@ pub fn trade_buy(game: &Game, world: &mut World, who: i32, t: &Trade) -> Result<
     world.set_part(t.player, slot, Some(new_part));
     for (s, o) in new_guns {
         world.set_part(t.player, &s, Some(o));
+    }
+    for (s, g) in new_gadgets {
+        crate::gadgets::add(world, t.player, g, s);
     }
     // Склад «машины мастерской» — на новый кузов игрока, на те же клетки, а нет — куда влезет.
     for it in moved {
@@ -1115,6 +1158,9 @@ pub fn trade_cancel(world: &mut World, t: &Trade) {
                 world.set_part(v, &s, None);
             }
         }
+        for (s, _) in crate::gadgets::of(world, v) {
+            crate::gadgets::remove(world, v, s);
+        }
         for it in world.repos.get(&v).map_or(Vec::new(), |r| r.items.clone()) {
             world.repo_take(v, it.obj);
         }
@@ -1124,6 +1170,12 @@ pub fn trade_cancel(world: &mut World, t: &Trade) {
             match spot {
                 Spot::Cabin(s) | Spot::Basket(s) => {
                     world.set_part(v, s, Some(obj));
+                }
+                Spot::Gadget(s) => {
+                    if let Some(h) = world.get(obj).and_then(|e| e.holder) {
+                        world.repo_take(h, obj);
+                    }
+                    crate::gadgets::add(world, v, obj, *s);
                 }
                 Spot::Repo(at) => {
                     if let Some(item) = world.repo_item(obj) {
@@ -1362,6 +1414,84 @@ mod tests {
         assert!(world.parts_changed.contains(&car), "бой пересоберёт машину");
         assert_eq!(world.get(player).unwrap().money, 100_000 - cost as i64);
         assert_eq!(workshop_vehicles(&world, ws), vec![v]);
+    }
+
+    /// Гаджет в гнезде кабины машины игрока (issue #27).
+    fn with_gadget(w: &mut World, v: i32) -> (i32, i32) {
+        let (_, slot, _) = crate::gadgets::slots(w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).expect("гнездо гаджета орудий");
+        let g = w.create("cooling_system_guns");
+        assert!(crate::gadgets::add(w, v, g, slot));
+        (g, slot)
+    }
+
+    /// Сделка за кабину (issue #27): «перенести всё» переносит и гаджеты (`TransferGadgets`), после покупки они на
+    /// новой кабине игрока; не перенесённый гаджет уходит мастерской вместе со старой кабиной (`ReplaceParentPart`) и
+    /// входит в цену; отмена возвращает его в своё гнездо.
+    #[test]
+    fn cabin_trade_gadgets() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).unwrap();
+        let player = world.player.unwrap();
+        world.get_mut(player).unwrap().money = 100_000;
+        let cabins: Vec<i32> = compatible_parts(&game, &world, ws, v, "CABIN");
+        let (g, slot) = with_gadget(&mut world, v);
+        // Кабина с гнездом под этот гаджет.
+        let cabin = cabins.into_iter().find(|&c| {
+            let p = world.get(c).unwrap().prototype.clone();
+            world.gadget_db.cabin_slots(&p).iter().any(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON"))
+        });
+        let Some(cabin) = cabin else { panic!("нет кабины с гнездом гаджета орудий") };
+        // Отмена после переноса — гаджет в прежнем гнезде.
+        let t = start_trade(&game, &mut world, ws, cabin, v).unwrap();
+        assert!(trade_left_items(&game, &world, &t), "гаджет на продаваемой кабине");
+        let before = trade_costs(&game, &world, &t);
+        transfer_all(&game, &mut world, &t, true);
+        assert_eq!(crate::gadgets::of(&world, v).len(), 0, "гаджет ушёл с кабины игрока");
+        assert_eq!(crate::gadgets::of(&world, t.hacked).values().copied().collect::<Vec<_>>(), vec![g]);
+        assert!(trade_costs(&game, &world, &t).0 < before.0, "перенесённый гаджет не продаётся");
+        trade_cancel(&mut world, &t);
+        assert_eq!(crate::gadgets::in_slot(&world, v, slot), Some(g), "отмена вернула гаджет");
+        // Покупка после переноса — гаджет на новой кабине.
+        let t = start_trade(&game, &mut world, ws, cabin, v).unwrap();
+        transfer_all(&game, &mut world, &t, true);
+        trade_buy(&game, &mut world, player, &t).expect("купить");
+        assert_eq!(world.part_in(v, "CABIN"), Some(cabin));
+        assert_eq!(crate::gadgets::of(&world, v).values().copied().collect::<Vec<_>>(), vec![g], "гаджет на новой кабине");
+        assert!(world.get(g).unwrap().alive);
+        assert_eq!(world.get(g).unwrap().parent, Some(v));
+        // Без переноса — гаджет продаётся мастерской вместе с кабиной.
+        let other = compatible_parts(&game, &world, ws, v, "CABIN").into_iter().next().expect("ещё кабина");
+        let t = start_trade(&game, &mut world, ws, other, v).unwrap();
+        trade_buy(&game, &mut world, player, &t).expect("купить");
+        assert!(crate::gadgets::of(&world, v).is_empty());
+        // `AddItemToWorkshop`: на прилавок орудий, а у мастерской Южного его нет — продан и пропал.
+        match world.counter(ws, crate::world::Counter::GunsAndGadgets) {
+            Some(guns) => assert_eq!(world.get(g).unwrap().holder, Some(guns), "гаджет — на прилавке мастерской"),
+            None => assert!(!world.get(g).unwrap().alive, "гаджет продан мастерской"),
+        }
+    }
+
+    /// Сделка за машину (issue #27): «перенести всё» переносит гаджеты, после покупки они на новой машине.
+    #[test]
+    fn vehicle_trade_gadgets() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).unwrap();
+        let player = world.player.unwrap();
+        world.get_mut(player).unwrap().money = 100_000;
+        let (g, _) = with_gadget(&mut world, v);
+        let car = workshop_vehicles(&world, ws)[0];
+        let t = start_trade(&game, &mut world, ws, car, v).unwrap();
+        transfer_all(&game, &mut world, &t, true);
+        let on_car = crate::gadgets::of(&world, car).values().copied().collect::<Vec<_>>();
+        let in_repo = world.get(g).unwrap().holder == Some(car);
+        println!("гаджет на машине мастерской: {on_car:?}, в кузове: {in_repo}");
+        assert!(on_car == vec![g] || in_repo, "гаджет переехал");
+        trade_buy(&game, &mut world, player, &t).expect("купить");
+        assert_eq!(world.player_vehicle(), Some(car));
+        assert!(world.get(g).unwrap().alive);
+        assert!(crate::gadgets::of(&world, car).values().any(|&o| o == g) || world.get(g).unwrap().holder == Some(car), "гаджет остался на новой машине");
     }
 
     /// Отмена сделки за машину: всё на местах, машина на прилавке, игрок на прежней.
