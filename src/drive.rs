@@ -3167,6 +3167,16 @@ impl Drive {
                 self.clear_spot_for_player(at, level);
             }
             self.physics.place_car(body, at, rot);
+            // `SetGamePositionOnGround(pos, true)`: над опорой — высота колеса этой машины, а не 1,2 м — Урал садился
+            // колёсами в пандус тоннеля r1m3 в конце ролика `RolikBegin_Tunel` (issue #31).
+            let link = match who {
+                Who::Player => Some(0),
+                Who::Other(i) => Some(i + 1),
+                Who::Turret(_) => None,
+            };
+            if let Some(n) = link {
+                self.put_on_ground(level, n, end);
+            }
         }
         self.path_done(id, seq);
     }
