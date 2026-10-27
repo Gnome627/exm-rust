@@ -208,13 +208,15 @@ const GAME_MENU_ITEM_H: f32 = 42.0;
 /// Полоса прокрутки (`ScrollWnd` с панелью `scrollPaneName` из `Scrolls` в `frames.xml`): ширина
 /// полосы, размер бегунка и кнопок, картинка бегунка, панели полосы и кнопок.
 pub(super) struct ScrollPane {
-    bar_width: f32,
-    thumb: (f32, f32),
-    btn: (f32, f32),
-    thumb_tex: Option<PathBuf>,
-    bar_pane: String,
-    prev_pane: String,
-    next_pane: String,
+    pub(super) bar_width: f32,
+    pub(super) thumb: (f32, f32),
+    pub(super) btn: (f32, f32),
+    /// Сколько тело полосы выступает за кнопки при рисовании (`scrollSpace`, `ScrollWnd::OnPaint`).
+    pub(super) space: f32,
+    pub(super) thumb_tex: Option<PathBuf>,
+    pub(super) bar_pane: String,
+    pub(super) prev_pane: String,
+    pub(super) next_pane: String,
 }
 
 impl ScrollPane {
@@ -236,6 +238,7 @@ impl ScrollPane {
             bar_width: e.attr("scrollBarWidth").and_then(|v| v.trim().parse().ok()).unwrap_or(28.0),
             thumb: pair("scrollThumbSize"),
             btn: pair("scrollBtnSize"),
+            space: e.attr("scrollSpace").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0),
             thumb_tex: e.attr("scrollThumb").and_then(|p| super::game_path(game, p)),
             bar_pane: e.attr("scrollBarPane").unwrap_or("").trim().to_string(),
             prev_pane: e.attr("scrollBtnPrevPane").unwrap_or("").trim().to_string(),
@@ -440,6 +443,10 @@ struct Options {
     bindings_changed: bool,
     /// Разрешение, выбранное в видео, но не применённое.
     video: Option<(u32, u32)>,
+    /// Прокрутка строк вкладки «Графика» (у оригинала её нет: строки опций движка не влезают между чертами) и места
+    /// окон строк без прокрутки.
+    video_bar: super::scroll::ScrollBar,
+    video_base: HashMap<usize, f32>,
 }
 
 /// Режим новой игры в окне «Новая игра»: строки списка `cbGameMode`.
@@ -739,7 +746,7 @@ impl Menu {
                 menu.register(game, b);
                 list = menu.ui.find(b, "lstBindings");
             }
-            menu.options = Some(Options { wnd: o, tabs, pages, cur: None, last: 0, list, rows: Vec::new(), scroll: 0.0, capture: None, bindings_changed: false, video: None });
+            menu.options = Some(Options { wnd: o, tabs, pages, cur: None, last: 0, list, rows: Vec::new(), scroll: 0.0, capture: None, bindings_changed: false, video: None, video_bar: Default::default(), video_base: HashMap::new() });
             menu.build_bind_rows();
         }
         // Титры (`CreditsWnd::GameDataSetup`, `LoadPageInfo`).
@@ -1270,10 +1277,121 @@ impl Menu {
     }
 
     /// Страница — по настройкам (`UpdateControls` вкладок).
+    /// Строки вкладки «Графика» сверху вниз: разрешение, яркость, видимые опции движка — окна каждой строки.
+    fn video_rows(&self) -> Vec<Vec<usize>> {
+        let mut names: Vec<Vec<&str>> = vec![vec!["cbResolution", "emboss_cbResolution", "lblResolution"], vec!["sliderGamma", "btnGammaPrev", "btnGammaNext", "lblGamma"]];
+        for (i, (cb, lbl, emboss)) in GFX_SLOTS.iter().enumerate() {
+            if crate::graphics::CHOICES.get(i).is_some() {
+                names.push(vec![cb, lbl, emboss]);
+            }
+        }
+        names.into_iter().map(|row| row.into_iter().filter_map(|n| self.page_child(0, n)).collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// Место окна страницы «Графика» без прокрутки.
+    fn video_y(&self, name: &str) -> Option<f32> {
+        let w = self.page_child(0, name)?;
+        Some(self.options.as_ref().and_then(|o| o.video_base.get(&w).copied()).unwrap_or(self.ui.wnds[w].bounds.y))
+    }
+
+    /// Область строк «Графики» в окне страницы: верх первой строки, низ (черта `wndLine2`), правый край (конец черты
+    /// `wndLine1`) и шаг строк («разрешение → яркость»).
+    fn video_area(&self) -> Option<(f32, f32, f32, f32)> {
+        let line = |n: &str| self.page_child(0, n).map(|w| self.ui.wnds[w].bounds);
+        let (top, gamma, line1, line2) = (self.video_y("lblResolution")?, self.video_y("lblGamma")?, line("wndLine1")?, line("wndLine2")?);
+        Some((top, line2.y, line1.x + line1.w, gamma - top))
+    }
+
+    /// Окна строк «Графики» — на места без прокрутки (перед раскладкой страницы).
+    fn video_unscroll(&mut self) {
+        let Some(o) = self.options.as_mut() else { return };
+        for (&w, &y) in &o.video_base {
+            self.ui.wnds[w].bounds.y = y;
+        }
+        o.video_base.clear();
+    }
+
+    /// После раскладки «Графики»: места строк запомнены, полоса — по их числу (видна всегда, выключена, пока строки
+    /// влезают; просьба тестировщика, issue #24), строки сдвинуты прокруткой.
+    fn video_layout(&mut self) {
+        let rows = self.video_rows();
+        let base: HashMap<usize, f32> = rows.iter().flatten().map(|&w| (w, self.ui.wnds[w].bounds.y)).collect();
+        let Some(o) = self.options.as_mut() else { return };
+        o.video_base = base;
+        let Some((top, bottom, _, step)) = self.video_area() else { return };
+        let o = self.options.as_mut().unwrap();
+        let pos = o.video_bar.pos();
+        o.video_bar.set_content(bottom - top, rows.len() as f32 * step);
+        o.video_bar.set_pos(pos);
+        self.video_apply();
+    }
+
+    /// Прокрутка «Графики» — целыми строками: строки сдвинуты, не влезшие между чертами спрятаны.
+    fn video_apply(&mut self) {
+        let Some((top, bottom, _, step)) = self.video_area() else { return };
+        let rows = self.video_rows();
+        let Some(o) = self.options.as_mut() else { return };
+        let pos = if step > 0.0 { (o.video_bar.pos() / step).round() * step } else { 0.0 };
+        if !o.video_bar.dragging() {
+            o.video_bar.set_pos(pos);
+        }
+        let base = o.video_base.clone();
+        for row in rows {
+            let first = row.iter().filter_map(|w| base.get(w)).fold(f32::MAX, |a, &b| a.min(b)) - pos;
+            let shown = first >= top - 0.5 && first + step <= bottom + 0.5;
+            for w in row {
+                if let Some(&y) = base.get(&w) {
+                    self.ui.wnds[w].bounds.y = y - pos;
+                }
+                self.ui.show(w, shown);
+            }
+        }
+    }
+
+    /// Полоса «Графики» на экране, если открыта эта вкладка: справа от списков, высотой в строки, что влезают.
+    fn video_bar_rect(&self) -> Option<Rect> {
+        let o = self.options.as_ref().filter(|o| o.cur == Some(0) && self.top() == Some(Top::Options))?;
+        let p = self.scroll_pane.as_ref()?;
+        let page = o.pages[0]?;
+        let (top, bottom, right, step) = self.video_area()?;
+        let r = self.ui.screen_rect(page);
+        let fit = ((bottom - top) / step.max(1.0)).floor();
+        Some(Rect::new(r.x + right - p.width(), r.y + top, p.width(), fit * step - 6.0))
+    }
+
+    /// Мышь у полосы «Графики»: нажатие, протяжка, колесо над строками. `true` — забрала.
+    fn video_mouse(&mut self, x: f32, y: f32, action: &str, steps: f32) -> bool {
+        let Some(bar) = self.video_bar_rect() else { return false };
+        let step = self.video_area().map_or(51.0, |a| a.3);
+        let page = self.options.as_ref().and_then(|o| o.pages[0]).map(|w| self.ui.screen_rect(w));
+        let (Some(p), Some(o)) = (self.scroll_pane.as_ref(), self.options.as_mut()) else { return false };
+        let took = match action {
+            "down" => o.video_bar.press(p, &bar, x, y),
+            "move" => o.video_bar.motion(p, &bar, y),
+            "up" => {
+                let was = o.video_bar.dragging();
+                o.video_bar.release();
+                was
+            }
+            "wheel" => {
+                let over = page.is_some_and(|r| inside(&Rect::new(r.x, bar.y, bar.x + bar.w - r.x, bar.h), x, y));
+                if over && o.video_bar.enabled() {
+                    let pos = o.video_bar.pos() - steps.signum() * step;
+                    o.video_bar.set_pos(pos);
+                }
+                false
+            }
+            _ => false,
+        };
+        self.video_apply();
+        took
+    }
+
     fn update_page(&mut self, tab: usize) {
         let s = self.settings.clone();
         match tab {
             0 => {
+                self.video_unscroll();
                 // `InitResolutionControls` + `UpdateResolutionControls`: режимы экрана, выбран текущий.
                 let mut modes = self.modes.clone();
                 if !modes.contains(&(s.width, s.height)) {
@@ -1326,6 +1444,7 @@ impl Menu {
                 if let Some(o) = self.options.as_mut() {
                     o.video = None;
                 }
+                self.video_layout();
             }
             1 => {
                 self.set_slider(self.page_child(1, "sliderMusicVolume"), 0, 100, s.music);
@@ -1731,6 +1850,9 @@ impl Menu {
             let key = if action == "right" { "KEY_RBUTTON" } else { "KEY_MBUTTON" };
             self.options.as_mut().unwrap().capture = None;
             self.process_binding(game, btn, vec![key.to_string()]);
+            return;
+        }
+        if self.video_mouse(x, y, action, steps) {
             return;
         }
         if action == "down" && self.scroll_press(x, y) {
@@ -3263,6 +3385,12 @@ impl Menu {
             if Some(id) == self.bind_list() {
                 self.paint_scroll(id, out);
             }
+            if let (Some(bar), Some(p), Some(o)) = (self.video_bar_rect(), self.scroll_pane.as_ref(), self.options.as_ref()) {
+                if o.pages[0] == Some(id) {
+                    let screen = Rect::new(0.0, 0.0, self.ui.width, self.ui.height);
+                    o.video_bar.paint(&self.ui, p, &bar, &screen, self.mouse, out);
+                }
+            }
         })
     }
 
@@ -3552,6 +3680,42 @@ mod tests {
         m.answered(&game, 2);
         assert_eq!(m.bindings.impulse_for(&["KEY_W".to_string()]), Some("IM_CAR_ACC"));
         assert_eq!(m.top(), Some(Top::Game));
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Полоса «Графики» (issue #24): видна всегда; строки влезают — выключена; не влезают — колесо листает целыми
+    /// строками, ушедшие за черты строки спрятаны.
+    #[test]
+    fn video_page_scrolls_rows() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnVideo");
+        click(&mut m, &game, w);
+        let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
+        let bar = m.video_bar_rect().expect("полоса видна");
+        assert!(!m.options.as_ref().unwrap().video_bar.enabled());
+        assert!(visible(&m, "cbResolution") && visible(&m, "cbBlum"));
+        // Черта под четвёртой строкой: влезают разрешение, яркость, две опции.
+        let gamma_y = m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y;
+        let res_y = m.ui.wnds[m.page_child(0, "lblResolution").unwrap()].bounds.y;
+        let line2 = m.page_child(0, "wndLine2").unwrap();
+        m.ui.wnds[line2].bounds.y = res_y + (gamma_y - res_y) * 4.0;
+        m.update_page(0);
+        assert!(m.options.as_ref().unwrap().video_bar.enabled());
+        assert!(visible(&m, "cbWaterQuality") && !visible(&m, "cbGrass"));
+        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
+        assert!(!visible(&m, "cbResolution"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y, res_y);
+        assert!(visible(&m, "cbGrass") && !visible(&m, "cbShadows"));
+        // Раскладка страницы заново (смена опции) держит прокрутку и места строк.
+        m.update_page(0);
+        assert!(!visible(&m, "cbResolution"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y, res_y);
+        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 5.0);
+        assert!(visible(&m, "cbResolution"));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

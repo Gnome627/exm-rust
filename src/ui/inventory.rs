@@ -1799,6 +1799,7 @@ impl Inventory {
         }
         if let Some(q) = self.questlog.as_mut() {
             q.model_motion(x, y);
+            q.scroll_motion(ui, y);
         }
         if let Some((_, v)) = self.video.as_mut() {
             v.motion(x, y);
@@ -2054,6 +2055,7 @@ impl Inventory {
         // Отпущена.
         if let Some(q) = self.questlog.as_mut() {
             q.model_release();
+            q.scroll_release();
         }
         if let Some((_, v)) = self.video.as_mut() {
             v.release();
