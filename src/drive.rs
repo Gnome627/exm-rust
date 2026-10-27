@@ -5541,6 +5541,12 @@ impl Drive {
     /// `GE_RELATION_CHANGED` для триггеров и поручений (провал квестов её городов), а первый город,
     /// где игрока терпят, даёт квест на мир с ней.
     fn lose_reputation(&mut self, victim: i32, share: f32, victim_id: Option<i32>) {
+        // В катсцене урон репутацию не трогает: `Chassis::_OnHealthValueBeforeApplyModifier` и
+        // `StaticAutoGun` зовут списание только при `GetCurGameMode() != GS_CINEMATIC` (r1m3: Лиса в
+        // ролике кражи диска таранит машину игрока, issue #30).
+        if self.cinematic_mode() {
+            return;
+        }
         let me = self.player.belong;
         let (before, after, pristine) = {
             let mut r = self.relations.borrow_mut();
