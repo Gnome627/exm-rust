@@ -5422,6 +5422,22 @@ impl Drive {
                         self.physics.set_car_velocity(body, v);
                     }
                 }
+                // Спящий ломаемый из скрипта садится на землю (`BreakableObject::SetPositionSelf` → `GetGroundPos(pos,
+                // true)`: луч сверху по рельефу и неподвижному миру, свои геомы на время пробы выключены). Мост r1m3 CR
+                // ставит на 205 м, а садится он на дно реки — иначе обломки висели на 45 м выше моста (issue #7).
+                Command::SetPosition(id, _) if self.scripted_breakables.contains_key(&id) => {
+                    if let (Some(script), Some((_, colliders))) = (self.script.as_ref(), self.scripted_breakables.get_mut(&id)) {
+                        self.physics.remove_colliders(&std::mem::take(colliders));
+                        self.physics.refresh_queries(false);
+                        if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                            const TOP: f32 = 3000.0;
+                            if let Some(d) = self.physics.static_ray(Vec3::new(e.pos.x, TOP, e.pos.z), -Vec3::Y, TOP + 100.0) {
+                                e.pos.y = TOP - d;
+                            }
+                        }
+                    }
+                    self.placed_moves.insert(id);
+                }
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.placed_models.contains_key(&id) => {
                     // Пешеход (`PhysicUnit::SetPositionSelf` → `GetGroundPos(pos, true)`): земля лучом сверху по
                     // неподвижному миру — по дорогам и постройкам, а не по рельефу (иначе он шёл по колено в полотне).

@@ -1901,7 +1901,9 @@ MolokovozTrailer --steer 1 --throttle 0.7 --drive 14`.
 Проверка: `EXM_DEBUG_BREAK=1` — смена состояния, обломки и толчок. Таран бочек — `r1m1 --skip-intro --car 3384 3305 0
 --throttle 1 --drive 4`; выстрел — `r1m1 --skip-intro --car 3384 3305 0 --throttle 0 --fire --aim-at 1 barrel12782
 --drive 4`; забор — `r1m1 --skip-intro --car 3196 3222 0 --throttle 1 --drive 5`; мост — `r1m3 --skip-intro --lua-at 1
-'TActivate("trBOOOM_cam011")' --cam 5560 225 1380 30 -20 --drive 6.5`.
+'TActivate("trBOOOM_cam011")' --cam 5560 225 1380 30 -20 --drive 6.5` (обломки — с 4-й секунды, полотно на ~220 м;
+спящий ломаемый из скрипта садится на землю по `SetPosition`, как `BreakableObject::SetPositionSelf`, — модель моста
+встаёт на дно реки 173,4 м).
 
 ## Кукла, пешеходы и провода (22.10.2026)
 
