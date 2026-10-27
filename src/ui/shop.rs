@@ -333,7 +333,7 @@ impl ShopView {
         }
         self.rows.iter().enumerate().find_map(|(i, r)| {
             let proto = r.proto.clone()?;
-            (ui.wnds[r.wnd].parent.is_some() && inside(&ui.screen_rect(r.wnd), x, y)).then_some((i, proto))
+            (ui.wnds[r.wnd].parent.is_some() && ui.takes_mouse(r.wnd, x, y)).then_some((i, proto))
         })
     }
 
