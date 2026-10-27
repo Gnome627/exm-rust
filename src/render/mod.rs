@@ -100,6 +100,10 @@ pub struct Look {
     pub stars: f32,
     /// Доля нового лайтмапа и облаков в плавной смене времени суток (`fade_lightmap`, `fade_clouds`); 1 — смены нет.
     pub fade: f32,
+    /// Насколько тени гасят солнечный свет моделей (`Weather::shadow_presence`): в плавной смене проявляются с силой теней.
+    pub shadow_presence: f32,
+    /// Накал фонарей (`Weather::lamp_glow`): в плавной смене их свет разгорается и меркнет.
+    pub lamp_glow: f32,
     /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет.
     pub inclement: bool,
 }
@@ -1060,7 +1064,7 @@ impl Renderer {
             prev_forward: [0.0, 0.0, 1.0, 0.0],
             lights: [0.0, 1.0, lights::FADE_END, 0.0],
             sun_texel: [0.05; 4],
-            blend: [1.0, 0.0, 0.0, 0.0],
+            blend: [1.0, 0.0, 1.0, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1581,7 +1585,8 @@ impl Renderer {
         self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
         self.globals.weather = [look.clouds_offset, look.shadow_transparency / 128.0, if look.shadows { 1.0 } else { 0.0 }, 0.0];
         self.background = wgpu::Color { r: look.fog.x as f64, g: look.fog.y as f64, b: look.fog.z as f64, a: 1.0 };
-        self.globals.blend = [look.fade, look.stars, 0.0, 0.0];
+        self.globals.blend = [look.fade, look.stars, look.shadow_presence, 0.0];
+        self.lights.glow = look.lamp_glow;
         self.sun_dir = look.sun;
         self.shadows_on = look.shadows;
         self.show_stars = look.stars > 0.0;
@@ -2133,8 +2138,11 @@ impl Renderer {
     /// (`ET_PS_PROJECTOR_*` на `LP_PROJECTOR` действия `RESERVED2`).
     fn light_sources(&mut self) -> Vec<lights::Source> {
         let mut out: Vec<lights::Source> = Vec::new();
+        // Свет фонарей — с накалом плавной смены времени суток (№55); узлы фонарей — те же ключи `lights.world`.
+        let lamps: std::collections::HashSet<u64> = if self.lights.glow < 1.0 { self.lights.lamps.values().filter_map(|l| l.node).collect() } else { Default::default() };
         for (&key, (at, descs)) in &self.lights.world {
-            out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc, group: None }));
+            let dim = if lamps.contains(&key) { self.lights.glow } else { 1.0 };
+            out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc, group: None, dim }));
         }
         let mut found = Vec::new();
         for (h, e) in self.dynamic_effects.iter().enumerate() {
@@ -2151,7 +2159,7 @@ impl Renderer {
         for (h, key, lp, descs) in found {
             let at = self.lp_matrix(h, &lp);
             let group = self.dynamic_group.get(&h).copied();
-            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc, group }));
+            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc, group, dim: 1.0 }));
         }
         out
     }
