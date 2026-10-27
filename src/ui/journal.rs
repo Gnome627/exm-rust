@@ -573,6 +573,7 @@ impl QuestLogView {
         let pos = self.scroll.pos();
         self.scroll.set_content(self.list_client(ui).h, total);
         self.scroll.set_pos(pos);
+        self.show_sel(ui);
         self.setup_diz(ui);
     }
 
@@ -697,6 +698,22 @@ impl QuestLogView {
         Some((p, Rect::new(c.x + c.w, c.y, p.width(), c.h)))
     }
 
+    /// `ListBoxWnd::SetCurSel`: выбранная строка вне средней половины клиента — сдвиг на её верх минус половину
+    /// высоты (нет выбора — к началу).
+    fn show_sel(&mut self, ui: &Ui) {
+        let Some(i) = self.list.sel.filter(|&i| i < self.list.rows.len()) else {
+            self.scroll.set_pos(0.0);
+            return;
+        };
+        let origin: f32 = self.list.rows[..i].iter().map(|r| r.h).sum();
+        let (top, h) = (origin - self.scroll.pos(), self.list.rows[i].h);
+        let band_h = self.list_client(ui).h * 0.5;
+        let band_top = (self.list_client(ui).h - band_h) * 0.5;
+        if band_top > h + top || top > band_top + band_h {
+            self.scroll.set_pos(origin - band_h);
+        }
+    }
+
     /// Мышь двигается: тянущийся бегунок полосы списка — за ней.
     pub fn scroll_motion(&mut self, ui: &Ui, y: f32) {
         if let (Some((_, bar)), Some(p)) = (self.scroll_bar(ui), self.scroll_pane.as_ref()) {
@@ -773,6 +790,7 @@ impl QuestLogView {
             Hit::Row(i) => {
                 if self.list.sel != Some(i) {
                     self.list.sel = Some(i);
+                    self.show_sel(ui);
                     self.setup_diz(ui);
                 }
             }
