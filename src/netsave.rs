@@ -6,6 +6,8 @@
 //! - `joined/` — снимок мира хоста, принятый гостем; гость загружает его вместо новой игры.
 //! - `guest/<id хоста>/` — свой сейв гостя в мире этого хоста: из него при следующем входе берётся личное — машина с
 //!   частями и грузом, деньги (`personalize`).
+//! - `saves/` — сохранения хоста посреди сетевой игры (быстрые, «Сохранить», автосохранения скриптов): свой список окна
+//!   загрузки, которого не видно в одиночной игре (`save::own_dir`); «Продолжить» берёт самое свежее (`latest`).
 //!
 //! Снимок по сети — папка сейва без снимка экрана, сложенная в один блок (`pack`: имя и байты каждого файла) и сжатая
 //! deflate (XML сжимается раз в 8–10).
@@ -36,9 +38,20 @@ pub fn guest_dir(root: &Path, host: &str) -> PathBuf {
     dir(root).join("guest").join(host)
 }
 
+pub fn saves_dir(root: &Path) -> PathBuf {
+    dir(root).join("saves")
+}
+
 /// Есть ли сейв в папке (`maps/currentmap.xml`).
 pub fn has_save(dir: &Path) -> bool {
     dir.join("maps").join("currentmap.xml").is_file()
+}
+
+/// Самое свежее сетевое сохранение хоста: `host/` или одно из `saves/`.
+pub fn latest(root: &Path) -> Option<PathBuf> {
+    let saves = std::fs::read_dir(saves_dir(root)).into_iter().flatten().flatten().map(|e| e.path());
+    let when = |d: &PathBuf| std::fs::metadata(d.join("maps").join("currentmap.xml")).and_then(|m| m.modified()).ok();
+    std::iter::once(host_dir(root)).chain(saves).filter(|d| has_save(d)).max_by_key(when)
 }
 
 /// Папку сейва — в один сжатый блок; снимок экрана не нужен.
@@ -227,6 +240,33 @@ mod tests {
         assert!(b.join("saveinfo.xml").is_file() && !b.join("screenshot.tga").exists());
         assert!(unpack(b"junk", &b).is_err());
         let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    }
+
+    /// Сохранения хоста посреди сетевой игры — в `exm_net/saves`, не в профиле; «Продолжить» берёт самое свежее из них и
+    /// `host/`.
+    #[test]
+    fn net_saves_apart_and_latest_wins() {
+        let root = tmp("latest");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(latest(&root), None);
+        assert_eq!(crate::save::own_dir(&root, "Игрок", true), saves_dir(&root));
+        assert_ne!(crate::save::own_dir(&root, "Игрок", false), saves_dir(&root));
+        let put = |d: &Path| {
+            std::fs::create_dir_all(d.join("maps")).unwrap();
+            std::fs::write(d.join("maps/currentmap.xml"), SCENE).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        };
+        put(&host_dir(&root));
+        assert_eq!(latest(&root), Some(host_dir(&root)));
+        let quick = saves_dir(&root).join("quick_00000000");
+        put(&quick);
+        assert_eq!(latest(&root), Some(quick.clone()));
+        // Папка без сейва не считается.
+        std::fs::create_dir_all(saves_dir(&root).join("00000000")).unwrap();
+        assert_eq!(latest(&root), Some(quick));
+        put(&host_dir(&root));
+        assert_eq!(latest(&root), Some(host_dir(&root)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

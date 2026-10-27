@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.62";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.63";
 
 mod camera;
 mod cinematic;
@@ -365,8 +365,8 @@ fn open_coop(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::
     unreachable!("гость подключается через sim::Join")
 }
 
-/// Кооператив хоста: новая игра с первой карты или, с «продолжить», сетевое сохранение (`exm_net/host`, пароль — из его
-/// `session.xml`). Что начать: карта или папка сейва.
+/// Кооператив хоста: новая игра с первой карты или, с «продолжить», самое свежее сетевое сохранение (`exm_net/host` или
+/// `exm_net/saves`, пароль — из `session.xml`). Что начать: карта или папка сейва.
 enum CoopStartAt {
     Map(String),
     Save(std::path::PathBuf),
@@ -377,19 +377,19 @@ fn open_host(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::
         let (n, map) = open_coop(game, c)?;
         return Ok((n, CoopStartAt::Map(map)));
     }
-    let dir = netsave::host_dir(&game.root);
-    if !netsave::has_save(&dir) {
-        return Err("Сетевого сохранения нет.".into());
-    }
-    let session = netsave::Session::load(&game.root).ok_or("В сетевом сохранении нет session.xml.")?;
+    let dir = netsave::latest(&game.root).ok_or("Сетевого сохранения нет.")?;
+    // Сохранение хоста до первого входа гостя пишется без `session.xml`: тогда пароль и id — из окна.
+    let session = netsave::Session::load(&game.root);
     let mut c = c.clone();
-    c.password = session.password;
     c.resume = false;
-    if net::NetId::parse(&session.host_id).is_some() {
-        c.id = session.host_id;
+    if let Some(s) = session.as_ref() {
+        c.password = s.password.clone();
+        if net::NetId::parse(&s.host_id).is_some() {
+            c.id = s.host_id.clone();
+        }
     }
     let (mut n, _) = open_coop(game, &c)?;
-    n.known = session.players;
+    n.known = session.map(|s| s.players).unwrap_or_default();
     if let Ok(saved) = save::read(&dir) {
         n.session.set_map(&saved.map);
     }
@@ -782,11 +782,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                     ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad if guest => println!("t={now:.1} с: сохраняет только хост"),
                                     ImpulseAsk::QuickSave => {
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
-                                        slot_save(game, &root, profile.as_deref(), &drive, &mut renderer, &camera, None);
+                                        slot_save(game, &root, profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, None);
                                     }
                                     ImpulseAsk::QuickLoad => {
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
-                                        if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p), "quick_")) {
+                                        if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p, net.is_some()), "quick_")) {
                                             (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
                                             hud = ui::hud::Hud::new(game, &level.name);
                                         }
@@ -978,7 +978,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             ui::menu::Act::Settings => game.difficulty.set(menu.settings.difficulty),
                             ui::menu::Act::Save { folder, name } => {
                                 let root = game.root.clone();
-                                if let Err(e) = save_now(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, &folder, &name) {
+                                if let Err(e) = save_now(game, &root, menu.profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, &folder, &name) {
                                     println!("t={now:.1} с: сейв не записан: {e:#}");
                                 }
                             }
@@ -1001,7 +1001,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // У гостя сетевой игры автосохранения скриптов нет: сохраняет только хост.
                     if let Some(name) = auto.filter(|_| net.as_ref().is_none_or(|n| n.session.is_host())) {
                         let root = game.root.clone();
-                        slot_save(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, Some(&name));
+                        slot_save(game, &root, menu.profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, Some(&name));
                     }
                     // Меню гибели по просьбе скрипта (`ShowDeathMenu`): окна сообщений закрываются отменой.
                     if drive.take_death_menu() {
@@ -1642,9 +1642,10 @@ impl App {
                 ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad if self.net.as_ref().is_some_and(|n| !n.session.is_host()) => {}
                 ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+                    let net = self.net.is_some();
                     if matches!(ask, ImpulseAsk::QuickSave) {
-                        slot_save(&self.game, &self.game.root, profile.as_deref(), drive, &mut state.renderer, &state.camera, None);
-                    } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p), "quick_")) {
+                        slot_save(&self.game, &self.game.root, profile.as_deref(), net, drive, &mut state.renderer, &state.camera, None);
+                    } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p, net), "quick_")) {
                         state.load_save = Some(si.dir);
                     }
                 }
@@ -1762,7 +1763,7 @@ impl App {
                 // `LoadSavedGame`: папка сейва — путь или имя папки в сейвах профиля.
                 ConsoleAct::Load(name) => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone()).unwrap_or_else(|| "default".into());
-                    let dir = if std::path::Path::new(&name).is_dir() { PathBuf::from(&name) } else { save::own_dir(&self.game.root, &profile).join(&name) };
+                    let dir = if std::path::Path::new(&name).is_dir() { PathBuf::from(&name) } else { save::own_dir(&self.game.root, &profile, self.net.is_some()).join(&name) };
                     if !dir.is_dir() {
                         self.console.print(&format!("Нет сейва {}\n", dir.display()));
                         continue;
@@ -1777,9 +1778,10 @@ impl App {
                 // `SaveGame(name, true)`.
                 ConsoleAct::Save(name) => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+                    let net = self.net.is_some();
                     if let Some(st) = self.state.as_mut() {
                         if let Some(d) = st.drive.as_ref() {
-                            match save_now(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, &name, &name) {
+                            match save_now(&self.game, &self.game.root, profile.as_deref(), net, d, &mut st.renderer, &st.camera, &name, &name) {
                                 Ok(dir) => self.console.print(&format!("Сохранено в {}\n", dir.display())),
                                 Err(e) => self.console.print(&format!("Сейв не записан: {e:#}\n")),
                             }
@@ -1842,7 +1844,7 @@ impl App {
             // У гостя сетевой игры автосохранения скриптов нет: сохраняет только хост.
             let auto = auto.filter(|_| self.net.as_ref().is_none_or(|n| n.session.is_host()));
             if let (Some(name), Some(d)) = (auto, st.drive.as_ref()) {
-                slot_save(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, Some(&name));
+                slot_save(&self.game, &self.game.root, profile.as_deref(), self.net.is_some(), d, &mut st.renderer, &st.camera, Some(&name));
             }
         }
         let Some(menu) = self.menu.as_mut() else { return };
@@ -1956,9 +1958,10 @@ impl App {
                 }
                 ui::menu::Act::Save { folder, name } => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
+                    let net = self.net.is_some();
                     if let Some(st) = self.state.as_mut() {
                         if let Some(d) = st.drive.as_ref() {
-                            if let Err(e) = save_now(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, &folder, &name) {
+                            if let Err(e) = save_now(&self.game, &self.game.root, profile.as_deref(), net, d, &mut st.renderer, &st.camera, &folder, &name) {
                                 eprintln!("сейв не записан: {e:#}");
                             }
                         }
@@ -2719,7 +2722,7 @@ impl App {
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
                             if let Some(sc) = drive.script.as_ref() {
                                 let name = save::read(&dir).ok().map(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
-                                let shown = save::list(&self.game, &self.game.root, self.menu.as_ref().and_then(|m| m.profile.as_deref()).unwrap_or("default")).into_iter().find(|s| s.dir == dir).map_or(name, |s| s.name);
+                                let shown = save::list(&self.game, &self.game.root, self.menu.as_ref().and_then(|m| m.profile.as_deref()).unwrap_or("default"), self.net.is_some()).into_iter().find(|s| s.dir == dir).map_or(name, |s| s.name);
                                 sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasLoaded".into(), params: vec![script::MsgParam::Str(shown)] });
                             }
                             state.drive = Some(drive);
@@ -3091,10 +3094,10 @@ fn prepare_menu_save(game: &Game, menu: &mut ui::menu::Menu, drive: &Drive, rend
 }
 
 /// Записать игру в свою папку сейва профиля (`SavesManager::SaveGame`) со снимком кадра и сказать игроку
-/// (`GameWasSaved`).
-fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, folder: &str, name: &str) -> Result<std::path::PathBuf> {
+/// (`GameWasSaved`); `net` — хост сетевой игры, в список сетевых сохранений.
+fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bool, drive: &Drive, renderer: &mut Renderer, camera: &Camera, folder: &str, name: &str) -> Result<std::path::PathBuf> {
     let profile = profile.unwrap_or("default");
-    let dir = save::own_dir(root, profile).join(folder);
+    let dir = save::own_dir(root, profile, net).join(folder);
     let (w, h) = screenshot_size(game);
     let rgba = renderer.capture(camera, w, h);
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
@@ -3108,7 +3111,7 @@ fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &
 }
 
 /// Быстрое сохранение (`QuickSave`) и автосохранение (`AutoSave`): слот папки и имя по оригиналу.
-fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, auto: Option<&str>) {
+fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bool, drive: &Drive, renderer: &mut Renderer, camera: &Camera, auto: Option<&str>) {
     // Быстрое сохранение (`IE_IMP_IM_QUICK_SAVE`): только когда скрипты разрешают — иначе сообщение.
     if auto.is_none() {
         if let Some(sc) = drive.script.as_ref() {
@@ -3122,7 +3125,7 @@ fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: 
     }
     let p = profile.unwrap_or("default");
     let (prefix, max, kind) = if auto.is_some() { ("auto_", 1, "AutoSave") } else { ("quick_", 5, "QuickSave") };
-    let folder = save::slot_folder(root, p, prefix, max);
+    let folder = save::slot_folder(root, p, prefix, max, net);
     let level = drive.script.as_ref().map(|sc| {
         let sh = sc.shared.borrow();
         let l = sh.world.level_name.clone();
@@ -3135,7 +3138,7 @@ fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: 
     };
     // `GetQuickSaveName`: номер слота + 1; у автосохранения слот один — без номера.
     let name = if auto.is_some() { format!("{base} {ui_word} ") } else { format!("{base} {ui_word} {}", save::slot_number(&folder, prefix) + 1) };
-    if let Err(e) = save_now(game, root, profile, drive, renderer, camera, &folder, &name) {
+    if let Err(e) = save_now(game, root, profile, net, drive, renderer, camera, &folder, &name) {
         eprintln!("сейв не записан: {e:#}");
     }
 }

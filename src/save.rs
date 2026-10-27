@@ -43,8 +43,12 @@ pub struct SaveInfo {
     pub own: bool,
 }
 
-/// Папка своих сейвов профиля.
-pub fn own_dir(root: &Path, profile: &str) -> PathBuf {
+/// Папка своих сейвов профиля; `net` — сохранения хоста в сетевой игре (`exm_net/saves`, решение пользователя 27.10.2026:
+/// отдельный список, в одиночной игре их не видно, а в сетевой не видно одиночных).
+pub fn own_dir(root: &Path, profile: &str, net: bool) -> PathBuf {
+    if net {
+        return crate::netsave::saves_dir(root);
+    }
     crate::settings::dir(root).join("profiles").join(profile).join("saves")
 }
 
@@ -70,10 +74,11 @@ fn read_info(dir: &Path, own: bool) -> Option<SaveInfo> {
     })
 }
 
-/// Сейвы профиля (`LoadInfos`): свои и оригинала, новые сверху.
-pub fn list(game: &Game, root: &Path, profile: &str) -> Vec<SaveInfo> {
+/// Сейвы профиля (`LoadInfos`): свои и оригинала, новые сверху; `net` — только сетевые сохранения хоста.
+pub fn list(game: &Game, root: &Path, profile: &str, net: bool) -> Vec<SaveInfo> {
     let mut out = Vec::new();
-    for (dir, own) in [(own_dir(root, profile), true), (data_dir(game, profile), false)] {
+    let dirs = if net { vec![(own_dir(root, profile, true), true)] } else { vec![(own_dir(root, profile, false), true), (data_dir(game, profile), false)] };
+    for (dir, own) in dirs {
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             if let Some(si) = read_info(&e.path(), own) {
                 out.push(si);
@@ -85,15 +90,15 @@ pub fn list(game: &Game, root: &Path, profile: &str) -> Vec<SaveInfo> {
 }
 
 /// Новая папка сейва (`GetNewSaveFolderName`): восемь цифр, первое свободное число.
-pub fn new_folder(root: &Path, profile: &str) -> String {
-    let dir = own_dir(root, profile);
+pub fn new_folder(root: &Path, profile: &str, net: bool) -> String {
+    let dir = own_dir(root, profile, net);
     (0u32..).map(|i| format!("{i:08}")).find(|n| !dir.join(n).exists()).unwrap()
 }
 
 /// Папка быстрого (`quick_`, до 5) или автосохранения (`auto_`, одно): первое свободное место, а нет —
 /// самое старое (`GetNewQuickSaveFolderName`, `GetNewAutoSaveFolderName`).
-pub fn slot_folder(root: &Path, profile: &str, prefix: &str, max: u32) -> String {
-    let dir = own_dir(root, profile);
+pub fn slot_folder(root: &Path, profile: &str, prefix: &str, max: u32, net: bool) -> String {
+    let dir = own_dir(root, profile, net);
     let names: Vec<String> = (0..max).map(|i| format!("{prefix}{i:08}")).collect();
     if let Some(free) = names.iter().find(|n| !dir.join(n).join("maps").join("currentmap.xml").is_file()) {
         return free.clone();
@@ -1103,7 +1108,7 @@ mod tests {
     fn reads_original_save() {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
         let Some(profile) = crate::settings::current_profile(&game) else { return };
-        let Some(si) = list(&game, &std::env::temp_dir().join("exm_no_saves"), &profile).into_iter().find(|s| !s.own) else { return };
+        let Some(si) = list(&game, &std::env::temp_dir().join("exm_no_saves"), &profile, false).into_iter().find(|s| !s.own) else { return };
         let l = read(&si.dir).expect("сейв");
         assert_eq!(l.map, si.level);
         assert!(l.scene.children_named("Object").count() > 100);

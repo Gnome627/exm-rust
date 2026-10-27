@@ -338,6 +338,8 @@ impl MenuItem {
 /// 26.10.2026: 45 с).
 const RESPAWN: &str = "Возродиться";
 const RESPAWN_WAIT: f32 = 45.0;
+/// Пометка сетевых сохранений в окнах сохранения и загрузки хоста (решение пользователя 27.10.2026).
+const NET_MARK: &str = "[Сеть] ";
 
 /// Дерево меню в игре (`CreateGameMenuWnd`).
 fn game_menu_tree() -> MenuItem {
@@ -535,7 +537,8 @@ pub struct Menu {
     /// Сетевая игра, и мы не хост: сохранять и загружать может только хост (`MULTYPLAYER-TODO.md`, «Сохранения»,
     /// решение пользователя 26.10.2026) — «Сохранить» и «Загрузить» выключены.
     pub net_guest: bool,
-    /// Сетевая игра, мы хост: «Загрузить последнюю» берёт и сетевое сохранение (`exm_net/host`), если оно свежее.
+    /// Сетевая игра, мы хост: окна сохранения и загрузки — со списком сетевых сохранений (`exm_net/saves`), «Загрузить
+    /// последнюю» берёт и сетевое сохранение (`exm_net/host`), если оно свежее.
     pub net_host: bool,
     /// Гость: когда (время меню) можно возродиться (`RESPAWN_WAIT` с открытия меню гибели) и какой остаток показан.
     respawn_at: Option<f32>,
@@ -955,8 +958,7 @@ impl Menu {
         }
         // У гибели «Загрузить» видны, только если есть сохранения; «Начать сначала» — всегда.
         if level == "DeathMenu" {
-            let net_save = self.net_host && crate::netsave::has_save(&crate::netsave::host_dir(&self.root_dir));
-            let has_saves = net_save || self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
+            let has_saves = if self.net_host { crate::netsave::latest(&self.root_dir).is_some() } else { self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p, false).is_empty()) };
             self.respawn_at = self.net_guest.then_some(self.clock + RESPAWN_WAIT);
             self.respawn_shown = -1;
             let death = self.tree.at_mut(&path);
@@ -1975,9 +1977,9 @@ impl Menu {
     }
 
     /// `SaveList::CreateItems`: у окна сохранения первая строка — новый сейв (имя карты, время сейчас),
-    /// дальше сейвы профиля по выбранному порядку; выбрана первая.
+    /// дальше сейвы профиля по выбранному порядку; выбрана первая. У хоста сетевой игры — только сетевые сохранения.
     fn refresh_saves(&mut self, game: &Game, top: Top) {
-        let saves = self.profile.as_ref().map_or(Vec::new(), |p| crate::save::list(game, &self.root_dir, p));
+        let saves = self.profile.as_ref().map_or(Vec::new(), |p| crate::save::list(game, &self.root_dir, p, self.net_host));
         let when = |t: std::time::SystemTime| local_time(t);
         let mut rows: Vec<SaveRow> = saves.into_iter().map(|si| SaveRow { name: si.name.clone(), when: when(si.modified), level: si.level.clone(), time: si.time, info: Some(si) }).collect();
         let (by_name, inc) = self.sort;
@@ -2108,7 +2110,7 @@ impl Menu {
                 self.ask(game, &text, 2, Ask::Overwrite { folder: si.folder, name });
             }
             None => {
-                let folder = crate::save::new_folder(&self.root_dir, &profile);
+                let folder = crate::save::new_folder(&self.root_dir, &profile, self.net_host);
                 self.finish_save(folder, name);
             }
         }
@@ -2189,7 +2191,9 @@ impl Menu {
             } else {
                 l.colors.1
             };
-            for (pat, text) in [(&l.name, &row.name), (&l.time, &row.when)] {
+            // Список хоста сетевой игры — сетевые сохранения: помечены, чтобы не путать с одиночными.
+            let name = if self.net_host { format!("{NET_MARK}{}", row.name) } else { row.name.clone() };
+            for (pat, text) in [(&l.name, &name), (&l.time, &row.when)] {
                 let mut w = pat.clone();
                 w.caption = text.clone();
                 w.text_color = color;
@@ -2785,10 +2789,12 @@ impl Menu {
             }
         }
         let Some(f) = self.new_game.as_ref() else { return };
-        let saved = crate::netsave::has_save(&crate::netsave::host_dir(&self.root_dir));
+        let saved = crate::netsave::latest(&self.root_dir).is_some();
         on.extend(f.resume.map(|c| (c, mode == 1 && saved)));
-        // Продолжая сохранение, пароль берётся из него (`MULTYPLAYER-TODO.md`: менять — только руками в файле).
-        let resuming = mode == 1 && saved && f.resume.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
+        // Продолжая сохранение, пароль берётся из него (`MULTYPLAYER-TODO.md`: менять — только руками в файле); сохранение
+        // до первого входа гостя — без `session.xml`, пароль тогда из окна.
+        let session = crate::netsave::Session::load(&self.root_dir).is_some();
+        let resuming = mode == 1 && saved && session && f.resume.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
         if resuming {
             on.extend(f.fields[3].map(|p| (p, false)));
         }
@@ -2843,13 +2849,12 @@ impl Menu {
             }
             // «Загрузить последнюю» (`LastLoad`): последний записанный сейв любого вида.
             105 => {
-                let last = self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p), "")).map(|si| si.dir);
-                // Хост сетевой игры: сетевое сохранение (вход и уход игроков, раз в 5 минут) часто свежее сейвов профиля.
-                let net = Some(crate::netsave::host_dir(&self.root_dir)).filter(|d| self.net_host && crate::netsave::has_save(d));
-                let when = |d: &std::path::PathBuf| std::fs::metadata(d.join("maps").join("currentmap.xml")).and_then(|m| m.modified()).ok();
-                let pick = match (last, net) {
-                    (Some(a), Some(b)) => Some(if when(&b) > when(&a) { b } else { a }),
-                    (a, b) => a.or(b),
+                // Хост сетевой игры: самое свежее из сетевых — свои сохранения и сохранение хоста (вход и уход игроков,
+                // раз в 5 минут).
+                let pick = if self.net_host {
+                    crate::netsave::latest(&self.root_dir)
+                } else {
+                    self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p, false), "")).map(|si| si.dir)
                 };
                 if let Some(dir) = pick {
                     self.close_all();
@@ -3743,7 +3748,7 @@ mod tests {
         assert_eq!(name, m.ui.string("DefaultProfileName"));
         assert_eq!(m.top(), Some(Top::Main));
         assert_eq!(crate::settings::current_profile_in(&game, &m.root_dir).as_deref(), Some(name.as_str()));
-        assert!(crate::save::list(&game, &m.root_dir, &name).is_empty());
+        assert!(crate::save::list(&game, &m.root_dir, &name, false).is_empty());
         // Удалить единственный профиль — окно нового профиля поверх окна профилей.
         let w = find(&m, Top::Main, "btnChangeProfile");
         click(&mut m, &game, w);
