@@ -916,7 +916,18 @@ impl World {
                     basket = Some(proto.to_string());
                 }
                 let rt = p.child("Runtime");
-                let num = |k: &str| rt.and_then(|r| r.attr_f32(k)).or_else(|| p.attr_f32(k));
+                // Составное орудие: патроны — у первой половинки (`CompoundGun::_GetFirstGun`), прочность — сумма их
+                // (`GetDurability`); сейв игры пишет их только в половинках (`CompoundVehiclePart::SaveToXML`).
+                let halves: Vec<&xml::Element> = p.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|h| h.attr("present").is_none_or(|v| matches!(v.trim(), "1" | "yes" | "true"))).collect());
+                let first_rt = halves.first().and_then(|h| h.child("Runtime"));
+                let num = |k: &str| rt.and_then(|r| r.attr_f32(k)).or_else(|| p.attr_f32(k)).or_else(|| first_rt.and_then(|r| r.attr_f32(k)));
+                if !halves.is_empty() && p.attr("Durability").is_none() {
+                    let sum = |k: &str| halves.iter().filter_map(|h| h.attr_f32(k)).sum::<f32>();
+                    let (now, max) = (sum("Durability"), sum("MaxDurability"));
+                    if max > 0.0 {
+                        self.entities[part as usize].health = Some((now, max));
+                    }
+                }
                 if self.entities[part as usize].class == "Chassis" {
                     let max = p.attr_f32("MaxHealth").or_else(|| game.prototype_f32(proto, "MaxHealth")).unwrap_or(1.0);
                     if let Some(h) = num("Health") {

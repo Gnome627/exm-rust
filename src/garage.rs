@@ -408,16 +408,24 @@ pub fn max_refuel(world: &mut World, who: i32, vehicle: i32) {
 /// запасом. Обойма и запас: размер и сколько сейчас.
 fn gun_ammo(game: &Game, world: &World, obj: i32) -> Option<(i32, i32, i32, i32)> {
     let e = world.get(obj)?;
-    if !crate::affix::GUN_CLASSES.contains(&e.class.as_str()) {
-        return None;
-    }
-    let flag = |k: &str| !matches!(game.prototype_attr(&e.prototype, k).map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("false" | "0"));
+    // Составное орудие (`CompoundGun`) — по первой половинке (`_GetFirstGun`): обойма и запас считаются один раз, а
+    // перезарядка раздаёт их обеим (`SetShellsInPool` — как у оригинала, вторая половинка заряжается даром).
+    let first = world.items.compound_parts(&e.prototype).first().map(|(_, p)| p.as_str());
+    let proto = match first {
+        Some(p) => p,
+        None if crate::affix::GUN_CLASSES.contains(&e.class.as_str()) => e.prototype.as_str(),
+        None => return None,
+    };
+    let flag = |k: &str| !matches!(game.prototype_attr(proto, k).map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("false" | "0"));
     // Без предела запаса (`IsWithShellsPoolLimit`: у пулемётов без `ShellsPoolSize`) перезаряжать нечего.
-    let (pool, limited) = crate::affix::shells_pool(game, &e.prototype);
+    let (pool, limited) = crate::affix::shells_pool(game, proto);
     if !flag("WithCharging") || !limited {
         return None;
     }
-    let charge = crate::affix::get(world, obj, crate::affix::CHARGE_SIZE) as i32;
+    let charge = match first {
+        Some(p) => crate::affix::default(world, p, crate::affix::CHARGE_SIZE).map_or(0.0, |d| d.0) as i32,
+        None => crate::affix::get(world, obj, crate::affix::CHARGE_SIZE) as i32,
+    };
     let pool = pool as i32;
     let (in_pool, in_charge) = world.props.get(&obj).and_then(|p| p.shells).map_or((pool, charge), |(p, c)| (p as i32, c as i32));
     Some((charge, in_charge, pool, in_pool))
@@ -431,7 +439,9 @@ pub fn units_to_recharge(game: &Game, world: &World, vehicle: i32) -> i32 {
 /// Цена снаряда орудия (`GetShellPrice`: цена прототипа снаряда).
 fn shell_price(game: &Game, world: &World, obj: i32) -> i32 {
     let Some(e) = world.get(obj) else { return 0 };
-    let Some(shell) = game.prototype_attr(&e.prototype, "BulletPrototype") else { return 0 };
+    // У составного орудия — снаряд первой половинки (`CompoundGun::GetShellPrototypeId`).
+    let proto = world.items.compound_parts(&e.prototype).first().map_or(e.prototype.as_str(), |(_, p)| p.as_str());
+    let Some(shell) = game.prototype_attr(proto, "BulletPrototype") else { return 0 };
     generator::price(game, shell).max(0.0) as i32
 }
 

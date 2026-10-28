@@ -235,7 +235,9 @@ fn agent_of(c: u8) -> Agent {
 
 /// Части машины по гнёздам — как их собирает `vehicle::build_with`.
 fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
-    let mut parts: Vec<(String, String)> = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+    // Составное орудие — одним гнездом, как его собирает `build_with` (`vehicle::Part::compound`).
+    let mut seen = std::collections::HashSet::new();
+    let mut parts: Vec<(String, String)> = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.clone())).map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
     parts.truncate(net::MAX_PARTS);
     parts
 }

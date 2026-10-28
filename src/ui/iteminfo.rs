@@ -16,8 +16,8 @@
 //! окно с рамкой `PaneTooltip` под курсором (на высоту курсора), у края экрана — левее или над ним.
 //! Строки, которых нет в файлах игры, выходят как `<id>MISSING!` — как `GetStringByStringId0`.
 //!
-//! Составных орудий (`CompoundGun`) в данных игры нет, поэтому они считаются как обычные: по своим
-//! значениям, а не по частям. Стопок (`GetAmount` > 1) в движке пока нет — строки «Количество» нет.
+//! Составные орудия (`CompoundGun`, бортовые установки CR) считаются по половинкам, как у оригинала: урон — сумма,
+//! прочие числа — первой (`gun_num`). Стопок (`GetAmount` > 1) в движке пока нет — строки «Количество» нет.
 
 use super::{Rect, Sprite, Ui};
 use crate::affix;
@@ -243,9 +243,27 @@ struct GunAmmo {
     in_pool: u32,
 }
 
+/// Прототип, по которому считаются числа орудия: у составного (`CompoundGun`) — первая половинка (`_GetFirstGun`).
+fn gun_proto<'a>(world: &'a World, proto: &'a str) -> &'a str {
+    world.items.compound_parts(proto).first().map_or(proto, |(_, p)| p.as_str())
+}
+
+/// Свойство орудия (`GetPropertyById`); у составного — по половинкам: урон — сумма (`CompoundGun::GetDamage`), прочее —
+/// первой (`GetFiringRate`, `GetFiringRange`, `GetChargeSize`…). Аффиксов у составных нет (`ApplyAffixes="false"`).
+fn gun_num(world: &World, obj: i32, proto: &str, id: u8) -> f32 {
+    let halves = world.items.compound_parts(proto);
+    let value = |p: &str| affix::default(world, p, id).map_or(0.0, |d| d.0);
+    match halves.first() {
+        None => affix::get(world, obj, id),
+        Some(_) if id == affix::DAMAGE => halves.iter().map(|(_, p)| value(p)).sum(),
+        Some((_, first)) => value(first),
+    }
+}
+
 fn gun_ammo(game: &Game, world: &World, obj: i32, proto: &str) -> GunAmmo {
+    let charge = gun_num(world, obj, proto, affix::CHARGE_SIZE).max(0.0) as u32;
+    let proto = gun_proto(world, proto);
     let flag = |k: &str| game.prototype_attr(proto, k).map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"));
-    let charge = affix::get(world, obj, affix::CHARGE_SIZE).max(0.0) as u32;
     let (pool_size, pool_limit) = affix::shells_pool(game, proto);
     let (in_pool, in_charge) = world.props.get(&obj).and_then(|p| p.shells).unwrap_or((pool_size, charge));
     GunAmmo { charging: flag("WithCharging").unwrap_or(true), pool_limit, charge, pool_size, in_charge, in_pool }
@@ -309,16 +327,16 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
         Prop::Speed if class == "Cabin" => format!("{}{}", units("MaxSpeed", "KmInSec"), affix::get(world, obj, affix::MAX_SPEED) as i32),
         Prop::Power if class == "Cabin" => format!("{}{}", name("EnginePower"), game.prototype_f32(proto, "MaxPower").unwrap_or(1.0) as i32),
         Prop::Damage if gun => {
-            let damage = affix::get(world, obj, affix::DAMAGE);
+            let damage = gun_num(world, obj, proto, affix::DAMAGE);
             if damage == 0.0 {
                 return None;
             }
-            let attr = game.prototype_attr(proto, "DamageType").unwrap_or("");
+            let attr = game.prototype_attr(gun_proto(world, proto), "DamageType").unwrap_or("");
             let kind = if attr.is_empty() { Some("Piercing") } else { DAMAGE_TYPES.iter().find(|d| d.0 == attr).map(|d| d.1) };
             format!("{}{}", prefix(format!("{} ({})", loc(ui, "Damage"), loc(ui, kind.unwrap_or("")))), damage as i32)
         }
-        Prop::FiringRate if gun => format!("{}{}", units("FiringRate", "ShotInMinute"), affix::get(world, obj, affix::FIRING_RATE) as i32),
-        Prop::FiringRange if gun => format!("{}{}", units("FiringRange", "Meter"), affix::get(world, obj, affix::FIRING_RANGE) as i32),
+        Prop::FiringRate if gun => format!("{}{}", units("FiringRate", "ShotInMinute"), gun_num(world, obj, proto, affix::FIRING_RATE) as i32),
+        Prop::FiringRange if gun => format!("{}{}", units("FiringRange", "Meter"), gun_num(world, obj, proto, affix::FIRING_RANGE) as i32),
         Prop::Price => {
             let price = price_smart(game, world, ctx, obj);
             let value = match price {
@@ -360,8 +378,8 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
             // — ещё `ReChargingTimePerShell`.
             let missing = a.charge.saturating_sub(a.in_charge);
             let shells = if a.pool_limit { missing.min(a.in_pool) } else { missing };
-            let per_shell = game.prototype_f32(proto, "ReChargingTimePerShell").unwrap_or(0.0);
-            let time = shells as f32 * per_shell + affix::get(world, obj, affix::RECHARGING_TIME);
+            let per_shell = game.prototype_f32(gun_proto(world, proto), "ReChargingTimePerShell").unwrap_or(0.0);
+            let time = shells as f32 * per_shell + gun_num(world, obj, proto, affix::RECHARGING_TIME);
             let precision = game.config_str("guiFloatPrecision").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(0, 10) as usize;
             format!("{}{time:.precision$}", units("RechargingTime", "Secunde"))
         }
@@ -397,7 +415,8 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
             let accuracy = if class == "BulletLauncher" { affix::get(world, obj, affix::ACCURACY).clamp(0.0, 100.0) } else { 100.0 };
             format!("{}{}", units("Accuracy", "percent"), accuracy as i32)
         }
-        Prop::FiringType if gun => format!("{}{}", name("GunType"), loc(ui, firing_type(game, proto).unwrap_or(""))),
+        // `CompoundGunPrototypeInfo::GetFiringType` — тип первой половинки.
+        Prop::FiringType if gun => format!("{}{}", name("GunType"), loc(ui, firing_type(game, gun_proto(world, proto)).unwrap_or(""))),
         Prop::Broken if gun => {
             if cur > 0.0 {
                 return None;

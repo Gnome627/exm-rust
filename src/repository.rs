@@ -376,6 +376,8 @@ pub struct Catalog {
     /// попадают в энциклопедию.
     pub named_belongs: std::collections::HashSet<i32>,
     pub ground_size: (i32, i32),
+    /// Половинки составных орудий (`CompoundGun`, `m_PartInfo`): имя части (`BASKET_SIDE_GUN_L`) и прототип по порядку.
+    compounds: HashMap<String, Vec<(String, String)>>,
 }
 
 /// Склад ящика (`Chest::Chest`).
@@ -401,6 +403,11 @@ impl Catalog {
     /// Тип ресурса гнезда машины (`GetResourceNameByVehiclePartName`), нижним регистром.
     pub fn part_resource(&self, slot: &str) -> Option<&str> {
         self.part_resource.get(slot).map(String::as_str)
+    }
+
+    /// Половинки составного орудия: имя части и прототип; у прочих прототипов — пусто.
+    pub fn compound_parts(&self, prototype: &str) -> &[(String, String)] {
+        self.compounds.get(&prototype.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
     }
 
     pub fn load(game: &Game) -> Self {
@@ -480,6 +487,25 @@ impl Catalog {
                     c.vehicle_basket.insert(key, b.clone());
                 }
             }
+        }
+        // Составное орудие: прочность и масса — суммы половинок (`CompoundVehiclePart::GetMaxDurability`, `GetMass`).
+        for name in game.prototype_names() {
+            if game.prototype_attr(name, "Class") != Some("CompoundGun") {
+                continue;
+            }
+            let parts: Vec<(String, String)> = game
+                .prototype_chain(name)
+                .iter()
+                .flat_map(|p| p.children_named("Part").chain(p.children_named("Parts").flat_map(|ps| ps.children_named("Part"))))
+                .filter_map(|p| Some((p.attr("id")?.to_string(), p.attr("Prototype")?.to_string())))
+                .collect();
+            let key = name.to_ascii_lowercase();
+            let durability: f32 = parts.iter().filter_map(|(_, p)| c.durability_of(p)).sum();
+            if durability > 0.0 {
+                c.durability.insert(key.clone(), durability);
+            }
+            c.mass.insert(key.clone(), parts.iter().map(|(_, p)| game.prototype_f32(p, "Mass").unwrap_or(0.0)).sum());
+            c.compounds.insert(key, parts);
         }
         c
     }
@@ -576,6 +602,19 @@ fn find_attr(el: &xml::Element, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Бортовая установка CR (`hailSideGun`): половинки по порядку, прочность и масса — их суммы
+    /// (`CompoundVehiclePart::GetMaxDurability`, `GetMass`).
+    #[test]
+    fn compound_gun_sums_halves() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let c = Catalog::load(&game);
+        let halves: Vec<&str> = c.compound_parts("hailSideGun").iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(halves, ["hail01L", "hail01R"]);
+        assert_eq!(c.durability_of("hailSideGun"), Some(600.0));
+        assert_eq!(c.mass_of("hailSideGun"), 2.0);
+        assert!(c.compound_parts("hail01L").is_empty());
+    }
 
     /// Обычный склад: предметы ложатся ряд за рядом, второй — правее первого.
     #[test]
