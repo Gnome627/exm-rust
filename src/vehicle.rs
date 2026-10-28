@@ -50,6 +50,16 @@ pub struct Part {
     pub droppable: bool,
     /// Гнездо, в котором стоит часть (`m_vehicleParts`); у деталей — пусто.
     pub slot: String,
+    /// Составное орудие (`CompoundGun`, `hailSideGun`), половинка которого эта часть: в гнезде и в реестре стоит оно,
+    /// а не половинка. У прочих частей — пусто.
+    pub compound: String,
+}
+
+impl Part {
+    /// Прототип того, что стоит в гнезде: составное орудие для его половинки, иначе сама часть.
+    pub fn slot_prototype(&self) -> &str {
+        if self.compound.is_empty() { &self.prototype } else { &self.compound }
+    }
 }
 
 /// Как орудие стреляет.
@@ -111,6 +121,8 @@ pub struct GunSpec {
     pub high_stop: f32,
     /// Стрелять можно, даже если цель вне сектора (`IgnoreStopAnglesWhenFire`).
     pub ignore_stops: bool,
+    /// Залп из всех дул разом за один выстрел (`MortarVolleyLauncher::Fire`).
+    pub salvo: bool,
     /// Дула в осях ствола (`LP_FIRE01`, `LP_FIRE02`…): точка и направление выстрела — ось Y
     /// кости, как в `GetMatrixForShot` оригинала. Стреляют по очереди.
     pub muzzles: Vec<(Vec3, Vec3)>,
@@ -377,7 +389,7 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
 }
 
 fn detail(model: &str, local: Mat4, parent: usize) -> Part {
-    Part { model: model.to_ascii_lowercase(), prototype: String::new(), local, parent: Some(parent), role: Role::Detail, durability: 0.0, coeffs: [0.0; 4], mass: 0.0, droppable: false, slot: String::new() }
+    Part { model: model.to_ascii_lowercase(), prototype: String::new(), local, parent: Some(parent), role: Role::Detail, durability: 0.0, coeffs: [0.0; 4], mass: 0.0, droppable: false, slot: String::new(), compound: String::new() }
 }
 
 /// Поставить часть из описания `desc` и все вложенные в неё; возвращает модель этой части.
@@ -397,7 +409,9 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
             .collect();
         for (i, child) in children.iter().enumerate() {
             if let (Some(point), Some(pm), Some(pi)) = (points.get(i), parent_model, parent_index) {
-                place(game, child, slot, Some(point), parent, Some(pm), Some(pi), spec, depth)?;
+                if let Some((index, ..)) = place(game, child, slot, Some(point), parent, Some(pm), Some(pi), spec, depth)? {
+                    spec.parts[index].compound = proto.clone();
+                }
             }
         }
         return Ok(None);
@@ -482,6 +496,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         mass,
         droppable: kind.is_some() && flag(game.prototype_attr(proto, "VisibleInEncyclopedia")).unwrap_or(true),
         slot: slot.to_string(),
+        compound: String::new(),
     });
     let index = spec.parts.len() - 1;
 
@@ -558,6 +573,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             low_stop,
             high_stop,
             ignore_stops: flag(game.prototype_attr(proto, "IgnoreStopAnglesWhenFire")).unwrap_or(false),
+            salvo: class == "MortarVolleyLauncher",
             muzzles,
             kind,
             firing_rate: number("FiringRate").unwrap_or(1.0).max(0.01),

@@ -438,6 +438,8 @@ struct Piece {
     droppable: bool,
     /// Гнездо части (`m_vehicleParts`); у деталей и колёс — пусто.
     slot: String,
+    /// Составное орудие гнезда, если часть — его половинка (`vehicle::Part::compound`).
+    compound: String,
     /// Середина (в осях части: у кабины начало модели — внизу, а не в середине) и полуразмеры коробки для обломка.
     center: Vec3,
     half: Vec3,
@@ -457,6 +459,11 @@ struct Piece {
 }
 
 impl Piece {
+    /// Прототип того, что стоит в гнезде: у половинки составного орудия — оно само (`hailSideGun`), а не половинка.
+    fn slot_prototype(&self) -> &str {
+        if self.compound.is_empty() { &self.prototype } else { &self.compound }
+    }
+
     fn attached(&self) -> bool {
         matches!(self.fate, Fate::Attached)
     }
@@ -643,6 +650,7 @@ impl Unit {
             mass: 10.0,
             droppable: false,
             slot: String::new(),
+            compound: String::new(),
             center: Vec3::ZERO,
             half,
             fate: Fate::Attached,
@@ -667,6 +675,7 @@ impl Unit {
                 mass: p.mass.max(1.0),
                 droppable: p.droppable,
                 slot: p.slot.clone(),
+                compound: p.compound.clone(),
                 center: center_of(i, p.local),
                 ..piece(&p.model, renderer.add_dynamic(game, &p.model), p.local, half_of(i))
             })
@@ -2649,7 +2658,8 @@ impl Drive {
             let mut sh = script.shared.borrow_mut();
             let Some(e) = sh.world.get(id) else { continue };
             let (proto, belong) = (e.prototype.clone(), e.belong);
-            let parts: Vec<(String, String)> = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+            let mut seen = HashSet::new();
+            let parts: Vec<(String, String)> = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.clone())).map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
             let sh = &mut *sh;
             let cat = sh.world.items.clone();
             sh.journal.enc_add_vehicle(&cat, &proto, &parts, belong);
@@ -4084,6 +4094,15 @@ impl Drive {
                     }
                 }
                 GunKind::Thunderbolt => trigger = firing && !enemies.is_empty(),
+                // Залп мортир (`MortarVolleyLauncher::Fire`: `_DoFire` на каждое дуло). Отступление (решение пользователя
+                // 28.10.2026): дул стреляет не больше, чем снарядов в обойме. У оригинала стреляют все, и беззнаковая
+                // обойма уходит через ноль в 4294967295 — почти бесконечный запас mars после перезарядки 1–2 снарядов.
+                GunKind::Mortar if gun.spec.salvo => {
+                    if gun.volley == 0 && firing {
+                        gun.volley = gun.shells.min(gun.spec.muzzles.len() as u32);
+                    }
+                    trigger = gun.volley > 0;
+                }
                 _ => {}
             }
             if let (true, Some((point, target))) = (trigger, gate) {
@@ -4094,6 +4113,9 @@ impl Drive {
             // звука выстрела).
             gun.is_firing = trigger && gun.can_fire(durable);
             if !gun.is_firing {
+                if gun.spec.salvo {
+                    gun.volley = 0;
+                }
                 continue;
             }
             let recoil_axis = gun.recoil_axis(owner);
@@ -4102,6 +4124,10 @@ impl Drive {
             gun.just_shot = true;
             gun.was_shot = true;
             gun.volley = gun.volley.saturating_sub(1);
+            // Следующее дуло залпа — без ожидания темпа (`m_timeFromLastShot = 1000000`), шагом позже.
+            if gun.spec.salvo && gun.volley > 0 {
+                gun.since_shot = 1e6;
+            }
             let spec = gun.spec.clone();
             let salvo_index = gun.volley as usize;
             let gun_id = match self.gun_names.iter().position(|n| *n == spec.prototype) {
@@ -4922,7 +4948,7 @@ impl Drive {
             let refit = self.refits.get(&id).map_or(&[][..], Vec::as_slice);
             let spec = vehicle::build_with(game, &e.prototype, refit).ok()?;
             let mut seen = HashSet::new();
-            let parts = spec.parts.iter().filter(|p| !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+            let parts = spec.parts.iter().filter(|p| !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
             let absent = refit.iter().filter(|(s, p)| p.is_empty() && !seen.contains(&s.to_ascii_uppercase())).map(|(s, _)| s.clone()).collect();
             let health = e.health.map_or(spec.max_health.max(1.0), |(h, _)| h);
             Some((id, crate::save::UnitState { parts, absent, wheels: Vec::new(), health, wreck: None, gone: false }))
@@ -4991,7 +5017,7 @@ impl Drive {
                     let id = self.entity_of(Who::Other(i))?;
                     let u = &self.others[i];
                     let mut seen = HashSet::new();
-                    let parts = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+                    let parts = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
                     let absent = u.parts.iter().filter(|p| !p.attached() && !p.slot.is_empty() && !seen.contains(&p.slot.to_ascii_uppercase())).map(|p| p.slot.clone()).collect();
                     let wreck = u.dead.then_some((u.since_death, u.last_damage, u.blown));
                     let wheels = u.wheels.iter().map(|w| w.attached()).collect();
@@ -7151,7 +7177,7 @@ impl Drive {
     /// Прототип машины игрока и её стоящие части по гнёздам (`m_vehicleParts`) — для проверки,
     /// подходит ли ей предмет (`help::IsChildObjCompatibleWithVehicle`).
     pub fn player_parts(&self) -> (String, HashMap<String, String>) {
-        let parts = self.player.parts.iter().filter(|p| p.attached() && !p.slot.is_empty()).map(|p| (p.slot.clone(), p.prototype.clone())).collect();
+        let parts = self.player.parts.iter().filter(|p| p.attached() && !p.slot.is_empty()).map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
         (self.player.prototype.clone(), parts)
     }
 
@@ -9799,10 +9825,12 @@ impl Drive {
             if p.slot.is_empty() || p.prototype.is_empty() || !seen.insert(p.slot.to_ascii_uppercase()) {
                 continue;
             }
-            let obj = w.create(&p.prototype);
-            if p.max_durability > 0.0 {
+            // Составное орудие — один объект гнезда, прочность — сумма половинок (`CompoundVehiclePart::GetDurability`).
+            let obj = w.create(p.slot_prototype());
+            let (now, max) = slot_durability(&self.player, &p.slot);
+            if max > 0.0 {
                 if let Some(e) = w.get_mut(obj) {
-                    e.health = Some((p.durability, p.max_durability));
+                    e.health = Some((now, max));
                 }
             }
             w.set_part(v, &p.slot, Some(obj));
@@ -9813,16 +9841,29 @@ impl Drive {
 
 }
 
+/// Прочность того, что стоит в гнезде, и наибольшая: у составного орудия — суммы по половинкам
+/// (`CompoundVehiclePart::GetDurability`, `GetMaxDurability`), у прочих — сама часть.
+fn slot_durability(unit: &Unit, slot: &str) -> (f32, f32) {
+    unit.parts
+        .iter()
+        .filter(|p| p.attached() && p.slot == slot && p.max_durability > 0.0)
+        .fold((0.0, 0.0), |(now, max), p| (now + p.durability.max(0.0), max + p.max_durability))
+}
+
 /// Прочность частей и патроны орудий машины — в их объекты (окна читают их оттуда).
 fn store_parts(unit: &Unit, w: &mut world::World, vehicle: i32) {
     let parts = w.parts_of(vehicle);
     for p in unit.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.max_durability > 0.0) {
         if let Some(e) = parts.get(&p.slot).and_then(|&o| w.get_mut(o)) {
-            e.health = Some((p.durability.max(0.0), p.max_durability));
+            e.health = Some(slot_durability(unit, &p.slot));
         }
     }
-    for g in &unit.guns {
+    for (i, g) in unit.guns.iter().enumerate() {
         let Some(&obj) = parts.get(&g.spec.slot) else { continue };
+        // Патроны составного орудия — первой половинки (`CompoundGun::_GetFirstGun`).
+        if unit.guns[..i].iter().any(|o| o.spec.slot == g.spec.slot) {
+            continue;
+        }
         let full = g.shells == g.spec.charge_size && g.pool == g.spec.pool;
         let shells = (!full).then(|| (g.pool.unwrap_or(0), g.shells));
         if shells.is_some() || g.charging.is_some() || w.props.contains_key(&obj) {
@@ -9908,10 +9949,16 @@ impl Drive {
             unit.health = now;
             unit.max_health = max.max(1.0);
         }
+        // Прочность составного орудия делится поровну между половинками (`CompoundVehiclePart::SetDurability`).
+        let shares: HashMap<String, f32> = unit.parts.iter().filter(|p| !p.compound.is_empty()).fold(HashMap::new(), |mut m, p| {
+            *m.entry(p.slot.clone()).or_default() += 1.0;
+            m
+        });
         for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty() && p.role != Role::Detail) {
             if let Some((now, max)) = parts.get(&piece.slot).and_then(|&o| w.get(o)).and_then(|e| e.health) {
-                piece.durability = now;
-                piece.max_durability = max;
+                let n = shares.get(&piece.slot).copied().unwrap_or(1.0);
+                piece.durability = now / n;
+                piece.max_durability = max / n;
             }
         }
         for g in &mut unit.guns {
@@ -10078,7 +10125,7 @@ impl Drive {
                 match list.iter_mut().find(|o| o.slot == g.slot) {
                     Some(o) => o.can_fire |= g.can_fire,
                     None => {
-                        let compound = u.parts.iter().find(|p| p.slot == g.slot && p.prototype != g.prototype).map(|p| p.prototype.clone());
+                        let compound = u.parts.iter().find(|p| p.slot == g.slot && !p.compound.is_empty()).map(|p| p.compound.clone());
                         list.push(GunStatus { prototype: compound.unwrap_or(g.prototype.clone()), ..g });
                     }
                 }

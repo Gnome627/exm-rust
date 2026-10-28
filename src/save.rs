@@ -776,6 +776,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             if let Some(t) = w.props.get(&p).and_then(|pr| pr.charging) {
                 rt.set("ChargeState", 1).set("CurrentReChargingTime", format!("{t:.3}"));
             }
+            compound_parts(w, p, &mut pn);
             ps.children.push(pn);
         }
     }
@@ -804,6 +805,38 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
 }
 
 /// Скорость и момент, заданные кабине скриптом (свойства `MaxSpeed`, `MaxTorque` кабины).
+/// Половинки составного орудия (`CompoundVehiclePart::SaveToXML`): сейв игры полный (`SAVE_FULL`), и половинка без своего
+/// узла при загрузке не заводится — без них игра загрузила бы пустую установку. Половинок в реестре нет (бой держит их
+/// частями машины), поэтому номеров у них нет; прочность — поровну от установки (`SetDurability`), патроны — её же.
+fn compound_parts(w: &World, part: i32, node: &mut Element) {
+    let e = &w.entities[part as usize];
+    let halves = w.items.compound_parts(&e.prototype);
+    if halves.is_empty() {
+        return;
+    }
+    let n = halves.len() as f32;
+    let (now, max) = e.health.unwrap_or((0.0, 0.0));
+    // Группировка — машины (`CompoundVehiclePart::SetBelong` раздаёт её половинкам).
+    let belong = e.parent.and_then(|v| w.get(v)).map_or(e.belong, |v| v.belong);
+    let rt = node.child("Runtime").cloned();
+    let ps = node.add(Element::new("Parts"));
+    for (i, (name, proto)) in halves.iter().enumerate() {
+        let hn = ps.add(Element::new(name));
+        hn.set("present", "yes").set("Belong", belong).set("Prototype", proto);
+        if max > 0.0 {
+            hn.set("Durability", format!("{:.3}", now / n)).set("MaxDurability", format!("{:.3}", max / n));
+        }
+        hn.set("CompoundVehiclePartIndex", i);
+        if let Some(rt) = &rt {
+            let mut r = Element::new("Runtime");
+            r.attrs = rt.attrs.iter().filter(|(k, _)| matches!(k.as_str(), "ShellsInCurrentCharge" | "ShellsInPool" | "ChargeState" | "CurrentReChargingTime")).cloned().collect();
+            if !r.attrs.is_empty() {
+                hn.children.push(r);
+            }
+        }
+    }
+}
+
 fn cabin_speeds(w: &World, vehicle: i32, node: &mut Element) {
     if let Some(sp) = w.speeds.get(&vehicle) {
         if let Some(v) = sp.cabin_speed {

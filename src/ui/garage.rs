@@ -1351,9 +1351,11 @@ impl GarageView {
 /// («Конструкция»), кабина, кузов или орудие (полное имя прототипа, значок типа стрельбы); перезарядка — орудие.
 fn service_label(ui: &Ui, game: &Game, world: &World, vehicle: i32, s: Service, obj: i32) -> (String, Option<PathBuf>) {
     let gun = |obj: i32| {
-        let Some(e) = world.get(obj).filter(|e| crate::affix::GUN_CLASSES.contains(&e.class.as_str())) else { return (String::new(), None) };
+        let Some(e) = world.get(obj).filter(|e| crate::affix::GUN_CLASSES.contains(&e.class.as_str()) || e.class == "CompoundGun") else { return (String::new(), None) };
         let name = ui.model_names.get(&e.prototype).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| e.prototype.clone());
-        (name, super::iteminfo::firing_type(game, &e.prototype).and_then(|t| ui.icon(t)))
+        // Значок составного — по типу стрельбы первой половинки (`CompoundGunPrototypeInfo::GetFiringType`).
+        let fire = world.items.compound_parts(&e.prototype).first().map_or(e.prototype.as_str(), |(_, p)| p.as_str());
+        (name, super::iteminfo::firing_type(game, fire).and_then(|t| ui.icon(t)))
     };
     let named = |id: &str| (ui.string(id), ui.icon(id));
     match s {
