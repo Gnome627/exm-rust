@@ -1356,7 +1356,8 @@ impl Ui {
         if w.class == "RepositoryWnd" {
             return;
         }
-        if w.class == "ImageWnd" {
+        // `TwinklingLampWnd` (лампы топлива и здоровья) — наследник `ImageWnd` со своим `OnTick`, рисуется так же.
+        if w.class == "ImageWnd" || w.class == "TwinklingLampWnd" {
             let c = w.client();
             self.imaged(original, clipped, &c, self.resolve(w.color), w.image.clone(), [0.0, 0.0, 1.0, 1.0], out);
             return;
