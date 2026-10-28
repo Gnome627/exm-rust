@@ -6293,11 +6293,17 @@ impl Drive {
         // плавной смене загрузка сразу ставит время суток по часам, без перехода и сообщения: иначе сейв в городе под утро
         // начинал с «Наступило утро» и перехода от ночи (№54).
         let dynamic = self.net.is_some() || self.day_cycle;
-        if std::mem::take(&mut w.from_save) && dynamic && w.update_day_time(sh.world.time.list()) {
+        if std::mem::take(&mut w.from_save) {
+            let changed = dynamic && w.update_day_time(sh.world.time.list());
+            // `LoadWeatherStateFromXMLNode`: постэффекты заново и последовательность времени суток сейва — всегда. Без
+            // этого оставалась та, что поставила загрузка мира по часам до чтения сейва (ночной сейв r1m2 шёл с
+            // восходной тонировкой до следующей смены суток, №75). В городе — плёнка, погоду вернёт выезд.
             if self.in_town.is_none() {
                 self.post_asks.extend(w.post_asks());
             }
-            println!("погода после загрузки: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
+            if changed {
+                println!("погода после загрузки: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
+            }
         }
         if dynamic && w.fade_day_time(sh.world.time.list()) {
             // Постэффекты погоды — тоже переходом; в городе их не трогать (там плёнка города), при выезде погода
