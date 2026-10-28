@@ -10071,7 +10071,19 @@ impl Drive {
                     group: groups.group_of(&g.spec.slot),
                 }
             })
-            .collect()
+            .fold(Vec::<GunStatus>::new(), |mut list, g| {
+                // Составное орудие (`CompoundGun`: боковые установки, по орудию на сторону) — одна строка, как одна часть
+                // гнезда у оригинала (`WeaponInfoList::CreateItems`, issue #32): значок — части гнезда (`hailSideGun`), заряд
+                // и запас — первой половинки (`_GetFirstGun`), стрелять можно, если может любая (`CompoundGun::CanFire`).
+                match list.iter_mut().find(|o| o.slot == g.slot) {
+                    Some(o) => o.can_fire |= g.can_fire,
+                    None => {
+                        let compound = u.parts.iter().find(|p| p.slot == g.slot && p.prototype != g.prototype).map(|p| p.prototype.clone());
+                        list.push(GunStatus { prototype: compound.unwrap_or(g.prototype.clone()), ..g });
+                    }
+                }
+                list
+            })
     }
 
     /// Где камера и куда смотрит по рыску (градусы, 0 — север, по часовой).
