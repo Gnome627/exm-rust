@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.95";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.96";
 
 mod camera;
 mod cinematic;
@@ -75,6 +75,7 @@ const LONG_FRAME_MS: f64 = 20.0;
 mod walkers;
 mod bosses;
 mod breakage;
+mod decals;
 mod gadgets;
 mod weapongroups;
 
@@ -770,7 +771,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         let polled = POLLED_IMPULSES.contains(&name.as_str());
                         for round in 0..2 {
                             if let Some(&(k, down)) = keys.get(round) {
-                                imp.key(k, down, mode, 0.0);
+                                // `KEY_MWHEEL` — шаг колеса на себя (камера ближе на 2 м).
+                                imp.key(k, down, mode, if k == input::KEY_MWHEEL { 1.0 } else { 0.0 });
                             } else if round == 1 && keys.is_empty() && !polled {
                                 // Разовый импульс окна отпускается сразу (окна читают только нажатие).
                                 imp.state_and_reset(name);

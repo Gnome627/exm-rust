@@ -524,6 +524,8 @@ pub struct Renderer {
     tracers: Vec<(Vec3, Vec3)>,
     /// Следы колёс кадра (`set_wheel_traces`).
     wheel_traces: crate::particles::Frame,
+    /// Декали на машинах кадра (`clear_decals`, `push_decals`).
+    decals: crate::particles::Frame,
     /// Клубы дымовой завесы кадра (`set_smoke`) и система, чьими текстурой и светом они рисуются.
     smoke: Vec<(Vec3, f32, u32)>,
     smoke_system: Option<usize>,
@@ -1564,6 +1566,7 @@ impl Renderer {
             tracer_buffer,
             tracers: Vec::new(),
             wheel_traces: Default::default(),
+            decals: Default::default(),
             smoke: Vec::new(),
             smoke_system: None,
             water,
@@ -2701,6 +2704,24 @@ impl Renderer {
         }
     }
 
+    /// Декали кадра — заново (их ставит `Drive::sync` каждой части).
+    pub fn clear_decals(&mut self) {
+        self.decals.vertices.clear();
+        self.decals.draws.clear();
+    }
+
+    /// Декали одного вида одной части (`DecalsList::Render`): треугольники в мире вершинами подряд, по альфе, без
+    /// записи глубины, глубина `LESSEQUAL` (`overlayStart`).
+    pub fn push_decals(&mut self, texture: Option<PathBuf>, tris: &[(Vec3, glam::Vec2)]) {
+        if tris.is_empty() {
+            return;
+        }
+        let f = &mut self.decals;
+        let first = f.vertices.len() as u32;
+        f.vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: p.to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER }));
+        f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, depth: true, first, count: tris.len() as u32 });
+    }
+
     pub fn set_tracers(&mut self, segments: impl Iterator<Item = (Vec3, Vec3)>) {
         self.tracers.clear();
         self.tracers.extend(segments.take(MAX_TRACERS));
@@ -3023,15 +3044,19 @@ impl Renderer {
         lap(0, &mut self.prof);
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
-        if !self.wheel_traces.vertices.is_empty() {
-            let shift = self.wheel_traces.vertices.len() as u32;
+        // Декали на машинах — за ними: глубину тоже не пишут, а частицы (дым, огонь попаданий) ложатся поверх.
+        for front in [&self.decals, &self.wheel_traces] {
+            if front.vertices.is_empty() {
+                continue;
+            }
+            let shift = front.vertices.len() as u32;
             for d in &mut pframe.draws {
                 d.first += shift;
             }
-            let mut draws = self.wheel_traces.draws.clone();
+            let mut draws = front.draws.clone();
             draws.append(&mut pframe.draws);
             pframe.draws = draws;
-            let mut vertices = self.wheel_traces.vertices.clone();
+            let mut vertices = front.vertices.clone();
             vertices.append(&mut pframe.vertices);
             pframe.vertices = vertices;
         }

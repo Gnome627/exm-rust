@@ -252,18 +252,50 @@ fn fnv(b: &[u8]) -> u32 {
 fn apply_wear(game: &Game, renderer: &mut Renderer, unit: &mut Unit, wear: &net::Wear) {
     for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
         let Some(wp) = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)) else { continue };
-        piece.durability = wp.durability.clamp(0.0, piece.max_durability.max(0.0));
+        let durability = wp.durability.clamp(0.0, piece.max_durability.max(0.0));
+        // Владелец починил часть — дырки на призраке тоже уходят (`_OnDurabilityValueAfterChange`).
+        if durability > piece.durability {
+            piece.decals.clear();
+        }
+        piece.durability = durability;
         let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
+        // Декали владельца, которых призрак ещё не видел (по номеру): и от чужих стрелков, и от своих.
+        let cat = crate::decals::catalog(game);
+        let seen = piece.decal_log.seq;
+        for &(seq, id, mesh, d) in wp.decals.iter().filter(|d| d.0 > seen) {
+            let s = crate::decals::Source::new(Vec3::new(d[0], d[1], d[2]), Vec3::new(d[3], d[4], d[5]));
+            let put = crate::decals::stamp(&cat, &mut piece.decals, id, s, &model, mesh as usize);
+            piece.decal_log.seq = piece.decal_log.seq.max(seq);
+            if std::env::var("EXM_DEBUG_BREAK").is_ok() {
+                println!("декаль владельца №{seq} на призраке {} меш {mesh}: {}", piece.model, if put { "поставлена" } else { "не встала" });
+            }
+        }
+        // Номер владельца меньше принятого — он начал заново (новая машина, загрузка): дальше считать от его номера.
+        if wp.decal_seq < piece.decal_log.seq {
+            piece.decal_log.seq = wp.decal_seq;
+        }
         if piece.groups.is_none() {
             piece.groups = crate::breakage::Groups::new(game, &model, &piece.prototype, piece.max_durability);
         }
         let Some(g) = piece.groups.as_mut() else { continue };
         let before = g.cfg(&model);
+        let old_variants = g.variants.clone();
         for (i, &v) in wp.variants.iter().enumerate() {
             if let Some(x) = g.variants.get_mut(i) {
                 *x = v as usize;
             }
         }
+        // Сменился вариант группы — декали её прежних мешей на новый (`_RecalcDecals`; меш попадания неизвестен).
+        let changed: Vec<(usize, usize)> = old_variants.iter().enumerate().filter(|&(gi, was)| g.variants.get(gi) != Some(was)).map(|(gi, &was)| (gi, was)).collect();
+        for (gi, was) in changed {
+            let group = &model.groups[gi];
+            for &k in group.variants.get(was).map_or(&[][..], |v| &v[..]) {
+                if let Some(&old_mesh) = group.meshes.get(k as usize) {
+                    Unit::recalc_decals(game, piece, &model, gi, old_mesh as usize);
+                }
+            }
+        }
+        let Some(g) = piece.groups.as_mut() else { continue };
         if let Some(h) = piece.handle.filter(|_| g.cfg(&model) != before) {
             renderer.set_dynamic_cfg(game, h, g.cfg(&model));
         }
@@ -494,6 +526,8 @@ impl Drive {
                 durability: p.durability.round(),
                 variants: p.groups.as_ref().map(|g| g.variants.iter().map(|&v| v.min(255) as u8).collect()).unwrap_or_default(),
                 jaded: p.groups.as_ref().map(|g| g.jaded.iter().enumerate().filter_map(|(i, j)| j.as_ref().map(|(n, at)| (i as u8, n.clone(), at.to_array()))).collect()).unwrap_or_default(),
+                decal_seq: p.decal_log.seq,
+                decals: p.decal_log.recent.iter().map(|&(seq, id, s, mesh)| (seq, id, mesh.min(u16::MAX as usize) as u16, [s.center.x, s.center.y, s.center.z, s.normal.x, s.normal.y, s.normal.z])).collect(),
             })
             .collect();
         Some(net::Wear { id: me, key: 0, parts })
@@ -592,7 +626,7 @@ impl Drive {
 
     /// Урон по машине в сети (из `hurt_unit`): применять ли его здесь. Урон по чужой машине от своего уходит владельцу,
     /// урон по своей от снарядов чужой не идёт — его пришлёт её владелец; тараны каждый считает своей машине сам.
-    pub(super) fn net_hurt(&mut self, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, hit: Option<(Vec3, Vec3, Vec3)>) -> bool {
+    pub(super) fn net_hurt(&mut self, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, hit: Option<super::HitAt>) -> bool {
         let Some(role) = self.net.as_ref() else { return true };
         if role.applying {
             return true;
@@ -610,13 +644,20 @@ impl Drive {
             };
             let Who::Other(slot) = victim else { return false };
             let Some(g) = self.ghosts.iter().find(|g| g.slot == Some(slot) && !g.gone) else { return false };
+            let (to, key, me) = (g.id, g.key, role.me);
             // Попадание — в осях машины-жертвы: у владельца она стоит чуть иначе, чем её призрак здесь.
             let inv = self.physics.car_transform(&self.others[slot].car).inverse();
-            let hit = hit.map(|(p, d, n)| {
+            let decal = hit.and_then(|h| h.3);
+            // Владелец ставит дырку своим `BreakModel` по `decal` урона. Машине другого игрока она вернётся с его износом
+            // (`WearPart::decals`), а машине ИИ хоста износа по сети нет — ей сразу у стрелка.
+            if let Some(h) = hit.filter(|h| h.3.is_some() && kind != super::WATER && key != 0) {
+                self.others[slot].stamp_ghost(part, h);
+            }
+            let hit = hit.map(|(p, d, n, _)| {
                 let (p, d, n) = (inv.transform_point3(p), inv.transform_vector3(d), inv.transform_vector3(n));
                 [p.x, p.y, p.z, d.x, d.y, d.z, n.x, n.y, n.z]
             });
-            let d = net::Damage { from: role.me, to: g.id, key: g.key, by, seq: 0, part: part.min(u16::MAX as usize) as u16, raw, kind: kind.min(255) as u8, agent: agent_code(agent), hit };
+            let d = net::Damage { from: me, to, key, by, seq: 0, part: part.min(u16::MAX as usize) as u16, raw, kind: kind.min(255) as u8, agent: agent_code(agent), hit, decal };
             self.net.as_mut().unwrap().outbox.push(d);
             return false;
         }
@@ -843,7 +884,7 @@ impl Drive {
             let attacker = self.ghosts.iter().find(|g| g.id == d.from && g.key == d.by && !g.gone).and_then(|g| g.slot).map(Who::Other);
             let part = if self.unit(victim).is_some_and(|u| (d.part as usize) < u.parts.len()) { d.part as usize } else { 0 };
             let at = self.unit(victim).map(|u| self.physics.car_transform(&u.car));
-            let hit = d.hit.zip(at).map(|(h, m)| (m.transform_point3(Vec3::new(h[0], h[1], h[2])), m.transform_vector3(Vec3::new(h[3], h[4], h[5])), m.transform_vector3(Vec3::new(h[6], h[7], h[8]))));
+            let hit = d.hit.zip(at).map(|(h, m)| (m.transform_point3(Vec3::new(h[0], h[1], h[2])), m.transform_vector3(Vec3::new(h[3], h[4], h[5])), m.transform_vector3(Vec3::new(h[6], h[7], h[8])), d.decal));
             self.net.as_mut().unwrap().applying = true;
             self.hurt_unit(game, level, victim, part, d.raw, d.kind as usize, attacker, agent_of(d.agent), true, hit);
             self.net.as_mut().unwrap().applying = false;
