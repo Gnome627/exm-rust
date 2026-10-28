@@ -2027,6 +2027,7 @@ impl Renderer {
 
     /// `ModelEffectList::adjustModelEffects` подвижной: эффекты рождаются на точках модели (`GetBoneMatrix(lp)`).
     fn adjust_effects(&mut self, game: &Game, handle: usize, mut new: Vec<crate::effects::LpEffect>) {
+        let gam = self.dynamic_gam(handle);
         let Some(effects) = self.dynamic_effects.get_mut(handle) else { return };
         // Эффекты подавленных точек не рождаются (`adjustModelEffects` с `suppressedLPs`).
         if let Some(s) = effects.suppressed.as_ref() {
@@ -2036,7 +2037,6 @@ impl Renderer {
             return;
         }
         let world = self.dynamic_world[handle];
-        let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
         let at = |lp: &str| world.transform_point3(gam.as_ref().and_then(|g| g.load_point(lp)).map_or(Vec3::ZERO, |m| m.w_axis.truncate()));
         let mut events = Vec::new();
         effects.adjust(new, &mut self.next_effect, at, &mut events);
@@ -2063,10 +2063,17 @@ impl Renderer {
         }
     }
 
+    /// Модель подвижной — для точек её эффектов. Узел турели, вынутый из статики (`set_placement_action`), в кэше
+    /// подвижных не лежит: его модель — у анимации. Без неё точки не находились, и вспышка и гильзы дота вставали в
+    /// начало модели (issue #38).
+    fn dynamic_gam(&self, handle: usize) -> Option<std::sync::Arc<gam::Model>> {
+        let cached = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
+        cached.or_else(|| self.dynamic.get(handle)?.anim.as_ref().map(|a| a.model.clone()))
+    }
+
     /// Матрица точки `lp` подвижной модели в мире (`GetBoneMatrix(lp)` под матрицей модели).
     fn lp_matrix(&self, handle: usize, lp: &str) -> Mat4 {
-        let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
-        self.dynamic_world[handle] * gam.and_then(|g| g.load_point(lp)).unwrap_or(Mat4::IDENTITY)
+        self.dynamic_world[handle] * self.dynamic_gam(handle).and_then(|g| g.load_point(lp)).unwrap_or(Mat4::IDENTITY)
     }
 
     /// Разовый эффект в мире (`PhysicBody::CreateEffectNode`, `CreateEffectTTLed`): частицы заготовки; без времени жизни
@@ -2438,6 +2445,9 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let casts_shadow = src.casts_shadow;
+        // Где экземпляр стоит сейчас: эффекты действия рождаются ниже, до `set_placement` этого кадра, — с единичной
+        // матрицей первая вспышка выходила в начале координат мира.
+        let at = src.cpu.get(inst as usize).map(Mat4::from_cols_array).or_else(|| self.placement_last.get(&placement).copied()).unwrap_or(Mat4::IDENTITY);
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
         // Экземпляр в статике сжимается в точку и не виден.
         self.queue.write_buffer(&self.models[mi].instances, inst as u64 * 64, bytemuck::cast_slice(&Mat4::from_scale(Vec3::ZERO).to_cols_array()));
@@ -2452,7 +2462,7 @@ impl Renderer {
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
         // Списки подвижных идут вровень по номеру: без этих записей номера всех следующих подвижных в матрицах и
         // эффектах съезжали на единицу, а освобождение последней выходило за край.
-        self.dynamic_world.push(Mat4::IDENTITY);
+        self.dynamic_world.push(at);
         self.dynamic_effects.push(Default::default());
         let handle = self.dynamic.len() - 1;
         self.placement_dynamic.insert(placement, handle);
@@ -2743,7 +2753,7 @@ impl Renderer {
         if !same && handle < self.dynamic_world.len() {
             self.dynamic_world[handle] = transform;
             if !self.dynamic_effects[handle].current.is_empty() {
-                let gam = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
+                let gam = self.dynamic_gam(handle);
                 for (e, key) in &self.dynamic_effects[handle].current {
                     let m = transform * gam.as_ref().and_then(|g| g.load_point(&e.lp)).unwrap_or(Mat4::IDENTITY);
                     self.particles.move_to(*key, m);
