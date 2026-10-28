@@ -8,6 +8,7 @@
 //! меню отдаёт просьбами `Act` (`take_acts`), как оригинал — сообщениями `UM_…` в очередь.
 
 mod avatar;
+mod netplayers;
 
 use super::combo::{Combo, ComboHit};
 use super::msgbox::{MsgBox, MB_OK};
@@ -573,6 +574,8 @@ pub struct Menu {
     refresh_hz: u32,
     /// Сетевая игра: игроки для меню паузы — ник, идентификатор, на связи ли (`set_net_players`).
     net_players: Vec<(String, String, bool, String)>,
+    /// Окно игроков слева от меню паузы (`netplayers.rs`).
+    net: netplayers::NetPlayersWnd,
 }
 
 /// Пустое окно класса `class` (`Wnd::Create`).
@@ -646,6 +649,7 @@ impl Menu {
         gm.parent = None;
         let game_wnd = ui.wnds.len();
         ui.wnds.push(gm);
+        let net = netplayers::NetPlayersWnd::new(&mut ui);
         // Ползунки (`TEX_SLIDER_*` из схемы).
         let schema = crate::formats::xml::load(&game.root.join("data/if/frames/uiSchema2.xml")).ok().and_then(|r| r.child("schema").cloned());
         let tex = |k: &str| schema.as_ref().and_then(|s| s.attr(k)).and_then(|p| super::game_path(game, p));
@@ -710,6 +714,7 @@ impl Menu {
             edit_focus: None,
             coop_status: None,
             net_players: Vec::new(),
+            net,
             avatar: None,
             portraits: Vec::new(),
             refresh_hz: 144,
@@ -887,6 +892,9 @@ impl Menu {
     fn hide(&mut self, top: Top) {
         if let Some(w) = self.wnd_of(top) {
             self.ui.detach(w);
+        }
+        if top == Top::Game {
+            self.ui.detach(self.net.wnd);
         }
         // `CreditsWnd::OnAfterRemoveFromWndStation` → `StopAllSoundsAndMusic`: музыка — снова игры.
         if top == Top::Credits && self.shown.contains(&Top::Credits) {
@@ -1140,49 +1148,6 @@ impl Menu {
             let gap = if item.ctrl != Ctrl::Blank && items.get(j + 1).is_some_and(|n| n.ctrl != Ctrl::Blank) { 16.0 } else { 0.0 };
             y += gap + h;
         }
-        // Сетевая игра: под пунктами корня — игроки (`MULTYPLAYER-TODO.md`, «Меню паузы»: ник, идентификатор, статус);
-        // отключённые — серым. Аватаров пока нет.
-        if !self.net_players.is_empty() && self.cur == self.min && self.tree.at(&self.cur).name != "DeathMenu" {
-            y += 16.0;
-            let line_h = self.ui.panes.get("PaneLineMenu").and_then(|p| p.frame[0]).map_or(3.0, |f| self.ui.frames[f].bar_width);
-            let id = self.ui.add(blank("LineWnd", Rect::new(frame_w, y, width - frame_w * 2.0, line_h), WS_IS_VISIBLE, "PaneLineMenu"), gm);
-            self.ui.move_first(gm, id);
-            y += line_h + 12.0;
-            let title = "Игроки".to_string();
-            let (tw, th) = self.ui.measure(&title, 0, 0, 0.0);
-            let mut l = blank("Wnd", Rect::new((base_w - tw) * 0.5 + base_x, y, tw + 2.0, th), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0xC00, "defaultWnd");
-            l.caption = title;
-            let id = self.ui.add(l, gm);
-            self.ui.move_first(gm, id);
-            y += th + 6.0;
-            // Строка игрока: портрет аватара слева, справа ник, идентификатор и статус.
-            const FACE: f32 = 56.0;
-            for (nick, pid, on, avatar) in self.net_players.clone() {
-                let row = if on { format!("{nick} ({pid}) — в игре") } else { format!("@ff8f8f8f{nick} ({pid}) — отключён") };
-                self.avatar_portrait(&avatar, Rect::new(base_x, y, FACE, FACE), gm);
-                let (tw, th) = self.ui.measure(&row, 0, 0, 0.0);
-                let mut l = blank("Wnd", Rect::new(base_x + FACE + 10.0, y + (FACE - th) * 0.5, tw + 2.0, th), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0xC00, "defaultWnd");
-                l.caption = row;
-                let id = self.ui.add(l, gm);
-                self.ui.move_first(gm, id);
-                y += FACE + 6.0;
-            }
-            // Пожелания #34: у гостя — «Телепортироваться к хосту», у хоста — «Активация триггеров гостями».
-            let (name, label, on) = if self.net_guest { ("checkCoopTeleport", "Телепортироваться к хосту", self.settings.coop_teleport) } else { ("checkCoopTriggers", "Активация триггеров гостями", self.settings.coop_triggers) };
-            y += 6.0;
-            const BOX: f32 = 32.0;
-            let mut c = blank("CheckWnd", Rect::new(base_x, y, BOX, BOX), WS_IS_VISIBLE | WS_NOFRAME, "defaultCheckUnchecked");
-            c.name = name.into();
-            c.pane_flags = 1;
-            let cid = self.ui.add(c, gm);
-            self.widgets.insert(cid, Widget { kind: Kind::Check(on), caption: String::new(), images: None, id: 0 });
-            let (tw, th) = self.ui.measure(label, 0, 0, 0.0);
-            let mut l = blank("Wnd", Rect::new(base_x + BOX + 10.0, y + (BOX - th) * 0.5, tw + 2.0, th), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0xC00, "defaultWnd");
-            l.caption = label.into();
-            let id = self.ui.add(l, gm);
-            self.ui.move_first(gm, id);
-            y += BOX + 6.0;
-        }
         // «Назад» — кроме уровня гибели и нижнего уровня.
         if self.tree.at(&self.cur).name != "DeathMenu" && self.cur != self.min {
             if !items.is_empty() {
@@ -1206,6 +1171,7 @@ impl Menu {
         b.h = bottom;
         b.x = (1920.0 - b.w) * 0.5;
         b.y = (1080.0 - b.h) * 0.5;
+        self.layout_net_players();
         let _ = game;
     }
 
@@ -1905,7 +1871,7 @@ impl Menu {
                 }
             }
         }
-        self.hit_in(top, x, y)
+        self.net_hit(x, y).or_else(|| self.hit_in(top, x, y))
     }
 
     fn hit_in(&self, id: usize, x: f32, y: f32) -> Option<usize> {
@@ -1917,7 +1883,7 @@ impl Menu {
         }
         // Прокручиваемый список рисует строки только в своих границах (`ScrollWnd`): строки, уехавшие за край, мышь не
         // ловят — иначе скрытая строка раскладки под ползунком чувствительности забирала щелчок.
-        let clipped = Some(id) == self.bind_list() || self.top().and_then(|t| self.ls_list(t)).is_some_and(|l| l.wnd == id);
+        let clipped = Some(id) == self.bind_list() || self.top().and_then(|t| self.ls_list(t)).is_some_and(|l| l.wnd == id) || self.net_clips(id);
         if clipped && !inside(&r, x, y) {
             return None;
         }
@@ -1959,7 +1925,7 @@ impl Menu {
             self.process_binding(game, btn, vec![key.to_string()]);
             return;
         }
-        if self.video_mouse(x, y, action, steps) {
+        if self.video_mouse(x, y, action, steps) || self.net_mouse(x, y, action, steps) {
             return;
         }
         if action == "down" && self.scroll_press(x, y) {
@@ -2867,8 +2833,7 @@ impl Menu {
         if list == self.net_players {
             return;
         }
-        self.net_players = list;
-        if self.top() == Some(Top::Game) {
+        self.net_players = list;        if self.top() == Some(Top::Game) {
             self.layout_game_menu(game);
         }
     }
@@ -3516,6 +3481,7 @@ impl Menu {
             if Some(id) == self.bind_list() {
                 self.paint_scroll(id, out);
             }
+            self.paint_net_bar(id, out);
             if let (Some(bar), Some(p), Some(o)) = (self.video_bar_rect(), self.scroll_pane.as_ref(), self.options.as_ref()) {
                 if o.pages[0] == Some(id) {
                     let screen = Rect::new(0.0, 0.0, self.ui.width, self.ui.height);
@@ -3657,7 +3623,7 @@ impl Menu {
 mod tests {
     use super::*;
 
-    fn menu() -> (Game, Menu) {
+    pub(super) fn menu() -> (Game, Menu) {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
         let settings = Settings::load(&game);
         let bindings = Bindings::defaults(&game);
@@ -3670,7 +3636,7 @@ mod tests {
     }
 
     /// Щелчок по середине окна `id`.
-    fn click(m: &mut Menu, game: &Game, id: usize) {
+    pub(super) fn click(m: &mut Menu, game: &Game, id: usize) {
         let r = m.ui.screen_rect(id);
         let (x, y) = (r.x + r.w * 0.5, r.y + r.h.min(30.0) * 0.5);
         m.mouse(game, x, y, "down", 0.0);
