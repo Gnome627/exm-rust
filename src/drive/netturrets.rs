@@ -66,7 +66,7 @@ impl Drive {
         }
         if attacker == Some(Who::Player) {
             if let Some(to) = role.host_id {
-                let d = net::Damage { from: role.me, to, key: net::TURRET_KEY | target as u32, by: 0, seq: 0, part: 0, raw, kind: 0, agent: 0, hit: None };
+                let d = net::Damage { from: role.me, to, key: net::TURRET_KEY | target as u32, by: 0, seq: 0, part: 0, raw, kind: 0, agent: 0, hit: None, decal: None };
                 role.outbox.push(d);
             }
         }

@@ -406,6 +406,10 @@ pub const LAND_SHADER: f32 = 6.0;
 /// Вид вершин блика линзы со светом и туманом (`particles.wgsl`): туман — `fog^0,3`, а не `fog`.
 pub const LENS_SHADER: f32 = 5.0;
 
+/// Вид вершин декали на машине (`decals.vs`/`decals.ps`, `particles.wgsl`): текстура как есть, без света, туман — к цвету
+/// тумана.
+pub const DECAL_SHADER: f32 = 7.0;
+
 fn scan_f(e: &xml::Element, k: &str) -> Option<f32> {
     let v = e.attr(k)?.trim();
     // `sscanf("%f")`: число в начале строки.

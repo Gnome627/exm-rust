@@ -1,6 +1,8 @@
 // Частицы: `ps_light.fx` / `ps_dust.fx` и варианты без тумана. Цвет вершины — D3DCOLOR (байты B, G, R, A).
 // Вид 4 — следы колёс (`WheelTraceMgr::Render`): текстура × цвет вершины × 2 (`TS_MODULATE2X`), прозрачность —
 // произведение, туман (`PushFog`) — к цвету тумана.
+// Вид 7 — декали на машинах (`decals.vs`/`decals.ps`): текстура как есть (цвет вершины белый), без света, туман — к цвету
+// тумана.
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var tex_sampler: sampler;
 
@@ -65,7 +67,7 @@ fn fs_alpha(i: Out) -> @location(0) vec4<f32> {
     if (c.a < 0.5 / 255.0 || outside_land(i)) {
         discard;
     }
-    if (i.kind == 4) {
+    if (i.kind == 4 || i.kind == 7) {
         c = vec4<f32>(apply_fog(c.rgb, i.world), c.a);
     }
     return c;

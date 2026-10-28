@@ -418,6 +418,10 @@ enum Fate {
     Gone,
 }
 
+/// Попадание в машину (`DamageInfo`): точка, направление и нормаль в мире и вид декали (`decalId`: у снаряда — орудия,
+/// у удара машин — `DC_CLASH`, у волн и воды — нет).
+pub type HitAt = (Vec3, Vec3, Vec3, Option<u16>);
+
 /// Модель части машины или колеса в рендере.
 /// Заготовки дыма разрушенной группы части (`JADED_EFFECT_NAMES`, выбор — `IntRandom(3)`).
 const JADED_EFFECTS: [&str; 3] = ["ET_PS_VEH_PART_JADED_FIRE", "ET_PS_VEH_PART_JADED_SMOKE", "ET_PS_VEH_PART_JADED_SPARKLE"];
@@ -456,6 +460,10 @@ struct Piece {
     groups: Option<crate::breakage::Groups>,
     /// Узлы рендера дыма разрушенных групп (`jadedEffect`): группа и номер узла.
     jaded_keys: Vec<(usize, u64)>,
+    /// Дырки и вмятины по видам (`m_decals`: узел `SgDecalsNode` на вид).
+    decals: Vec<crate::decals::List>,
+    /// Журнал декалей для сети: у своей машины — что ушло в износ, у призрака — что принято от владельца.
+    decal_log: crate::decals::Log,
 }
 
 impl Piece {
@@ -487,8 +495,9 @@ pub struct Unit {
     pub cruising: f32,
     parts: Vec<Piece>,
     wheels: Vec<Piece>,
-    /// Удары, ждущие разбора по мешам в `sync` (`BreakModel`): часть, точка, направление, нормаль, износ прочности.
-    breaks: Vec<(usize, Vec3, Vec3, Vec3, f32)>,
+    /// Удары, ждущие разбора по мешам в `sync` (`BreakModel`): часть, попадание, износ прочности (`None` — только
+    /// декаль: попадание в призрака сети, меши ему ломает владелец).
+    breaks: Vec<(usize, HitAt, Option<f32>)>,
     /// Подвеска каждого колеса: номер детали в `parts` и `SuspensionRange`.
     suspensions: Vec<Option<(usize, f32)>>,
     guns: Vec<Gun>,
@@ -659,6 +668,8 @@ impl Unit {
             anim: None,
             groups: None,
             jaded_keys: Vec::new(),
+            decals: Vec::new(),
+            decal_log: Default::default(),
             stop: None,
         };
         let parts: Vec<Piece> = spec
@@ -792,7 +803,7 @@ impl Unit {
     /// Урон `raw` вида `kind` в часть `part` (`Vehicle::InflictDamage`): прочность кабины и кузова
     /// срезает его долю, остаток снимается со здоровья, а прочность задетой части изнашивается.
     /// Возвращает `true`, если машина от этого погибла.
-    fn inflict(&mut self, part: usize, raw: f32, kind: usize, coeff: f32, hit: Option<(Vec3, Vec3, Vec3)>) -> bool {
+    fn inflict(&mut self, part: usize, raw: f32, kind: usize, coeff: f32, hit: Option<HitAt>) -> bool {
         if self.dead || raw < 0.01 {
             return false;
         }
@@ -817,11 +828,61 @@ impl Unit {
         let wear = (100.0 - special) * dealt * 0.0005;
         piece.durability = (piece.durability - wear).max(0.0);
         // Видимые повреждения — кроме воды (`BreakModel` с износом прочности).
-        if let (Some((pos, dir, normal)), false) = (hit, kind == WATER) {
-            self.breaks.push((part, pos, dir, normal, wear));
+        if let (Some(hit), false) = (hit, kind == WATER) {
+            self.breaks.push((part, hit, Some(wear)));
         }
         self.health -= dealt;
         self.health <= 0.0
+    }
+
+    /// Декали частей на кадр (`DecalsServer::RenderItem` узлов `SgDecalsNode`): в мир за частью — прикреплённой или
+    /// оторванной, на видимых мешах, за костью у меша на кости.
+    fn decals_frame(&self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer) {
+        let chassis = physics.car_transform(&self.car);
+        let cat = crate::decals::catalog(game);
+        let mut out = Vec::new();
+        for (i, piece) in self.parts.iter().enumerate() {
+            if piece.decals.is_empty() {
+                continue;
+            }
+            let at = match piece.fate {
+                Fate::Attached => self.part_matrix(i, chassis),
+                Fate::Flying(body, offset, _) => physics.body_transform(body) * offset,
+                Fate::Gone => continue,
+            };
+            let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
+            let visible = model.visible_cfg(piece.groups.as_ref().map_or(0, |g| g.cfg(&model)));
+            let pose = piece.handle.filter(|_| crate::decals::needs_pose(&model, &piece.decals)).and_then(|h| renderer.dynamic_pose(h));
+            for list in &piece.decals {
+                let Some(p) = cat.proto(list.id) else { continue };
+                out.clear();
+                list.world(at, |m| visible.get(m).copied().unwrap_or(false).then(|| crate::decals::bone_shift(&model, m, pose.as_deref())), &mut out);
+                renderer.push_decals(p.texture.clone(), &out);
+            }
+        }
+    }
+
+    /// Попадание в призрака сети: только декаль (меши, прочность и дым ему шлёт владелец, `apply_wear`).
+    pub(crate) fn stamp_ghost(&mut self, part: usize, hit: HitAt) {
+        let mut part = if part < self.parts.len() { part } else { 0 };
+        while self.parts[part].role == Role::Detail && part != 0 {
+            part = self.parts[part].parent.unwrap_or(0);
+        }
+        self.breaks.push((part, hit, None));
+    }
+
+    /// Декали части после смены варианта групп (`_RecalcDecals` у `BreakModel`; у призрака — варианты от владельца):
+    /// декали меша, ушедшего из видимых, — на первый меш нового варианта его группы.
+    fn recalc_decals(game: &Game, piece: &mut Piece, model: &crate::formats::gam::Model, group: usize, old_mesh: usize) {
+        let Some(groups) = piece.groups.as_ref() else { return };
+        let g = &model.groups[group];
+        let Some(new_mesh) = g.variants.get(groups.variants[group]).and_then(|v| v.first()).and_then(|&k| g.meshes.get(k as usize)).map(|&m| m as usize) else { return };
+        let cat = crate::decals::catalog(game);
+        for list in &mut piece.decals {
+            if let Some(p) = cat.proto(list.id) {
+                list.recalc(p, old_mesh, new_mesh, model.meshes.get(new_mesh));
+            }
+        }
     }
 
     /// Босс, а не машина (`Boss03`, тарелка, её станция и дроны): вода не топит, на радаре и в окне сведений его нет.
@@ -867,10 +928,15 @@ impl Unit {
     }
 
     /// Повреждения мешей из сейва (`MpHealth<i>`, `Cfg`): здоровье групп и варианты.
-    fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)]) {
+    fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[(String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved)]) {
         for piece in self.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
-            let Some((_, health, cfg, jaded)) = saved.iter().find(|(s, ..)| s.eq_ignore_ascii_case(&piece.slot)) else { continue };
+            let Some((_, health, cfg, jaded, decals)) = saved.iter().find(|(s, ..)| s.eq_ignore_ascii_case(&piece.slot)) else { continue };
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
+            // Декали — на модель части заново (`_InternalCreateVisualPart`: `AddDecal` каждой записанной).
+            piece.decals = crate::decals::restore(&crate::decals::catalog(game), &model, decals);
+            if std::env::var("EXM_DEBUG_BREAK").is_ok() && !piece.decals.is_empty() {
+                println!("декали восстановлены: {} — {}", piece.model, piece.decals.iter().map(|l| l.stamps.len()).sum::<usize>());
+            }
             let Some(mut g) = crate::breakage::Groups::new(game, &model, &piece.prototype, piece.max_durability) else { continue };
             for (i, h) in health.iter().enumerate() {
                 if let (Some(h), Some(x)) = (h, g.health.get_mut(i)) {
@@ -895,14 +961,19 @@ impl Unit {
 
     /// Повреждения мешей для сейва (`VehiclePart::SaveRuntimeValues`): гнездо, здоровье групп, номер конфигурации.
     /// У части без попаданий — полное здоровье (оригинал пишет `MpHealth<i>` всегда).
-    fn part_groups(&self, game: &Game) -> Vec<(String, Vec<f32>, usize, crate::breakage::Jaded)> {
+    fn part_groups(&self, game: &Game) -> Vec<(String, Vec<f32>, usize, crate::breakage::Jaded, crate::decals::Saved)> {
+        let cat = crate::decals::catalog(game);
         self.parts
             .iter()
             .filter(|p| p.attached() && !p.slot.is_empty() && p.role != Role::Detail)
             .filter_map(|p| {
                 let model = crate::breakage::model(game, &p.model)?;
-                let g = p.groups.clone().or_else(|| crate::breakage::Groups::new(game, &model, &p.prototype, p.max_durability))?;
-                Some((p.slot.clone(), g.health.clone(), g.cfg(&model), g.jaded.clone()))
+                let decals = crate::decals::save(&cat, &p.decals);
+                // Часть без групп мешей — только с декалями.
+                let Some(g) = p.groups.clone().or_else(|| crate::breakage::Groups::new(game, &model, &p.prototype, p.max_durability)) else {
+                    return (!decals.is_empty()).then(|| (p.slot.clone(), Vec::new(), 0, Vec::new(), decals));
+                };
+                Some((p.slot.clone(), g.health.clone(), g.cfg(&model), g.jaded.clone(), decals))
             })
             .collect()
     }
@@ -1238,16 +1309,32 @@ impl Unit {
         // Удары по частям (`VehiclePart::BreakModel`): меш под ударом, здоровье его группы, разбитый вариант.
         if !self.breaks.is_empty() {
             let chassis = physics.car_transform(&self.car);
-            for (part, pos, dir, normal, wear) in std::mem::take(&mut self.breaks) {
+            for (part, (pos, dir, normal, decal), wear) in std::mem::take(&mut self.breaks) {
                 let at = self.part_matrix(part, chassis);
                 let piece = &mut self.parts[part];
                 let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
                 if piece.groups.is_none() {
                     piece.groups = crate::breakage::Groups::new(game, &model, &piece.prototype, piece.max_durability);
                 }
+                let cfg = piece.groups.as_ref().map_or(0, |g| g.cfg(&model));
+                let Some((group, mesh, lp, ln)) = crate::breakage::pick(&model, cfg, at, pos, dir, normal) else { continue };
+                // `_AddDecal` — по нормали меша попадания (её возвращает `_CalcMeshToBreak` вместо направления удара), до
+                // смены варианта.
+                if let Some(id) = decal {
+                    let cat = crate::decals::catalog(game);
+                    let source = crate::decals::Source::new(lp, ln);
+                    if crate::decals::stamp(&cat, &mut piece.decals, id, source, &model, mesh) {
+                        piece.decal_log.push(id, source, mesh);
+                        if std::env::var("EXM_DEBUG_BREAK").is_ok() {
+                            let n: usize = piece.decals.iter().map(|l| l.stamps.len()).sum();
+                            println!("декаль {} на {} меш {} ({}), в точке {:.2} нормаль {:.2}; у части декалей {n}", cat.names[id as usize], piece.model, mesh, model.meshes[mesh].name, lp, ln);
+                        }
+                    }
+                }
+                let (Some(wear), Some(group)) = (wear, group) else { continue };
                 let Some(groups) = piece.groups.as_mut() else { continue };
-                let Some((group, lp, ln)) = crate::breakage::pick(&model, groups, at, pos, dir, normal) else { continue };
-                if groups.hit(&model, group, wear) {
+                let changed = groups.hit(&model, group, wear);
+                if changed {
                     self.part_broken = true;
                     if std::env::var("EXM_DEBUG_BREAK").is_ok() {
                         println!("часть {} разбита: группа {} ({}), вариант {}, здоровье {:.1}/{:.1}", piece.model, group, model.groups[group].name, groups.variants[group], groups.health[group], groups.max[group]);
@@ -1271,7 +1358,15 @@ impl Unit {
                         piece.jaded_keys.push((group, k));
                     }
                 }
+                // `_RecalcDecals(meshId, …)`: декали меша попадания — на новый вариант (декали других мешей старого
+                // варианта остаются, как у оригинала, — но те меши спрятаны, и с ними не рисуются: `decals_frame`).
+                if changed {
+                    Self::recalc_decals(game, piece, &model, group, mesh);
+                }
             }
+        }
+        if !self.hidden {
+            self.decals_frame(game, physics, renderer);
         }
         // Подвески (`Vehicle::_UpdateSuspensions`): кадр — ход колеса в осях машины от положения при сборке, в
         // пределах `±SuspensionRange`, середина анимации — колесо в покое; время анимацию не двигает.
@@ -1835,6 +1930,8 @@ pub struct Drive {
     /// им (номер, убран ли) — в `sync`.
     scripted_breakables: HashMap<i32, (String, Vec<physics::ColliderHandle>)>,
     scripted_breaks: Vec<(i32, bool)>,
+    /// Повреждения частей приехавших машин, ещё не нашедшие свою машину (`Carry::groups`).
+    pending_groups: HashMap<i32, Vec<SavedGroups>>,
     /// Оборванные провода (`Level::wires`) и оборванные провода на объекте-столбе (`m_connectedRopes`: имя столба ->
     /// номера кукол), чьи вторые концы ещё висят на мире.
     broken_wires: HashSet<usize>,
@@ -2115,7 +2212,14 @@ pub struct Carry {
     /// Дальность камеры: текущая и желаемая (`m_gameCameraRho`, `m_desiredDistance` — поля вида игры, а не карты: переезд
     /// их не сбрасывает). Иначе на r3m2 её задавал Scout сцены (`ScoutAAA`), и приехавший Урал ездил с камерой вплотную (№63).
     pub camera: (f32, f32),
+    /// Повреждения частей уезжающих машин (игрок, спутники) по номерам объектов: группы мешей, дым, декали. Часть у
+    /// оригинала едет сама с собой (`m_modelParts`, `m_cfgNum`; дым и декали — `PassToAnotherMapData`), у нас машина
+    /// собирается на новой карте заново.
+    pub groups: HashMap<i32, Vec<SavedGroups>>,
 }
+
+/// Повреждения части в сейве и переезде: гнездо, здоровье групп (`MpHealth<i>`), конфигурация, дым, декали.
+pub type SavedGroups = (String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved);
 
 /// Что `SaveVisitedMap` выбрасывает из покидаемой карты. В реестре движка из них живут только банды зон.
 const TRANSIENT_CLASSES: &[&str] = &["ParticleSplinter", "VehicleSplinter", "CompositeObj", "JointedObj", "Shell", "Thunderbolt", "EngineOilLocation", "SmokeScreenLocation", "InfectionTeam"];
@@ -2254,6 +2358,7 @@ impl Drive {
             breaks: Vec::new(),
             scripted_breakables: HashMap::new(),
             scripted_breaks: Vec::new(),
+            pending_groups: HashMap::new(),
             broken_wires: HashSet::new(),
             rope_links: HashMap::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
@@ -2554,7 +2659,7 @@ impl Drive {
     /// «бьёт всех» (`friends`); по игроку снаряды и волны бьют с коэффициентом сложности, таран
     /// игрока по чужим — со своим.
     #[allow(clippy::too_many_arguments)]
-    fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool, hit: Option<(Vec3, Vec3, Vec3)>) -> f32 {
+    fn hurt_unit(&mut self, game: &Game, level: &Level, victim: Who, part: usize, raw: f32, kind: usize, attacker: Option<Who>, agent: Agent, friends: bool, hit: Option<HitAt>) -> f32 {
         // На пути въезда машина игрока неуязвима (`setGodMode(true)` в `SendVehicleIn`), и пока
         // экран темнеет перед другой картой. На выезде — тоже и ещё `EXIT_SHIELD` после него: у оригинала
         // `SendVehicleOff` неуязвимости не даёт, и тяжёлая машина (Белаз из Сели) разбивалась в проезде (решение
@@ -2588,7 +2693,7 @@ impl Drive {
             return 0.0;
         }
         if let Some(i) = Some(victim).and_then(|v| if let Who::Other(i) = v { Some(i) } else { None }).filter(|&i| self.others[i].boss.is_some()) {
-            return self.hurt_boss(i, part, raw);
+            return self.hurt_boss(i, part, raw, kind, hit);
         }
         if let Some(i) = Some(victim).and_then(|v| if let Who::Other(i) = v { Some(i) } else { None }).filter(|&i| self.others[i].ufo.is_some()) {
             return self.hurt_ufo(i, part, raw, kind, hit);
@@ -3815,8 +3920,9 @@ impl Drive {
                 if victim == Who::Player {
                     self.met_gun(Some(shot.gun));
                 }
-                // Снаряд: точка попадания и направление полёта (`DamageInfo::hitPos`, `hitDir`).
-                self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false, Some((at, dir, -dir)));
+                // Снаряд: точка попадания и направление полёта (`DamageInfo::hitPos`, `hitDir`), декаль орудия (`decalId`).
+                let decal = self.gun_names.get(shot.gun).and_then(|g| crate::decals::catalog(game).of_gun(game, g));
+                self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false, Some((at, dir, -dir, decal)));
             }
             physics::Hit::World(_) => {}
         }
@@ -3892,7 +3998,7 @@ impl Drive {
                     }
                     // Волна: касание шара с частью — точка на части к центру волны, нормаль от центра.
                     let n = (center - at).normalize_or(Vec3::Y);
-                    self.hurt_unit(game, level, victim, part, blast.damage_at(dist) / parts, BLAST, attacker, Agent::Wave, true, Some((center, n, -n)));
+                    self.hurt_unit(game, level, victim, part, blast.damage_at(dist) / parts, BLAST, attacker, Agent::Wave, true, Some((center, n, -n, None)));
                 }
                 physics::Hit::Breakable(index) => {
                     let Some(threshold) = self.physics.breakable_threshold(index) else { continue };
@@ -4226,7 +4332,7 @@ impl Drive {
                             Who::Turret(t) => self.hurt_turret(level, t, spec.shell.damage, Some(who), false),
                             _ => {
                                 let way = (at - from).normalize_or(Vec3::Z);
-                                self.hurt_unit(game, level, enemy, 0, spec.shell.damage, ENERGY, Some(who), Agent::Shell, false, Some((at, way, -way)));
+                                self.hurt_unit(game, level, enemy, 0, spec.shell.damage, ENERGY, Some(who), Agent::Shell, false, Some((at, way, -way, None)));
                             }
                         }
                     }
@@ -4624,8 +4730,9 @@ impl Drive {
     pub fn start_scripts_with(&mut self, game: &Game, level: &Level, carry: Option<Carry>) {
         let map_dir = game.root.join("data/maps").join(&level.name);
         let mut carry = carry;
-        if let Some(c) = carry.as_ref() {
+        if let Some(c) = carry.as_mut() {
             (self.rho, self.desired) = c.camera;
+            self.pending_groups = std::mem::take(&mut c.groups);
         }
         let again = carry.as_ref().is_some_and(|c| c.revisit);
         let mut w = match carry.as_mut() {
@@ -5038,6 +5145,7 @@ impl Drive {
             chest_life: self.chests.iter().filter(|c| !c.gone).filter_map(|c| Some((c.entity, c.life?))).collect(),
             headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
             part_anims: anims,
+            decal_ids: crate::decals::catalog(game).names.clone(),
             part_groups: std::iter::once(Who::Player)
                 .chain((0..self.others.len()).map(Who::Other))
                 .filter_map(|who| {
@@ -6818,7 +6926,9 @@ impl Drive {
                 physics::Obstacle::Loose(other, halved) => (shared(other) * if halved { 0.5 } else { 1.0 }, None),
             };
             let agent = if attacker.is_some() { Agent::Ram } else { Agent::World };
-            let lost = self.hurt_unit(game, level, victim, part, weight * coeff * over * over, BLAST, attacker, agent, false, Some((impact.point, impact.normal, impact.normal)));
+            // Удар быстрее искр оставляет вмятину (`DamageInfo::decalId` — `DC_CLASH`).
+            let decal = (impact.speed > crate::decals::CLASH_SPEED).then(|| crate::decals::catalog(game).clash()).flatten();
+            let lost = self.hurt_unit(game, level, victim, part, weight * coeff * over * over, BLAST, attacker, agent, false, Some((impact.point, impact.normal, impact.normal, decal)));
             if victim == Who::Player {
                 self.crash_damage += lost;
             }
@@ -6975,6 +7085,16 @@ impl Drive {
         let shared = self.script.as_ref().map(|s| s.shared.clone());
         let mut rand = || shared.as_ref().and_then(|s| s.try_borrow_mut().ok().map(|mut sh| sh.rand.next())).unwrap_or(0);
         lap(3, &mut self.sync_prof);
+        // Приехавшие машины — с повреждениями, с которыми уехали (`Carry::groups`): как только машина с тем номером есть.
+        if !self.pending_groups.is_empty() {
+            for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
+                let Some(groups) = self.entity_of(who).and_then(|id| self.pending_groups.remove(&id)) else { continue };
+                if let Some(u) = self.unit_mut(who) {
+                    u.load_groups(game, renderer, &groups);
+                }
+            }
+        }
+        renderer.clear_decals();
         self.player.sync(game, &self.physics, renderer, &mut rand);
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand);
@@ -8052,7 +8172,7 @@ impl Drive {
                 if let Some(r) = pn.child("Runtime").filter(|r| r.attr("MpHealth0").is_some()) {
                     let health: Vec<Option<f32>> = (0..).map_while(|i| r.attr(&format!("MpHealth{i}")).map(|v| v.trim().parse().ok())).collect();
                     let cfg = r.attr("Cfg").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-                    groups.push((pn.name.clone(), health, cfg, Vec::new()));
+                    groups.push((pn.name.clone(), health, cfg, Vec::new(), Vec::new()));
                 }
             }
             self.seed = seed;
@@ -8250,7 +8370,7 @@ impl Drive {
     /// Урон тарелке, станции или дрону: прочность частей тарелки не бьётся (`Boss04Part::m_bIsDamageable` никто не
     /// включает); станция только ломает меши (`Boss04Station::InflictDamage` → `BreakModel` на весь урон); у дрона
     /// прочность задетой части — на весь урон, и меши ломаются (`Boss04Drone::InflictDamage`).
-    fn hurt_ufo(&mut self, i: usize, part: usize, raw: f32, kind: usize, hit: Option<(Vec3, Vec3, Vec3)>) -> f32 {
+    fn hurt_ufo(&mut self, i: usize, part: usize, raw: f32, kind: usize, hit: Option<HitAt>) -> f32 {
         let raw = raw * std::env::var("EXM_DEBUG_BOSS_DAMAGE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
         let unit = &mut self.others[i];
         if unit.gone || raw < 0.01 || unit.parts.is_empty() {
@@ -8270,8 +8390,8 @@ impl Drive {
         if drone {
             piece.durability = (before - raw).max(0.0);
         }
-        if let (true, Some((pos, dir, normal))) = (station || drone, hit.filter(|_| kind != WATER)) {
-            unit.breaks.push((part, pos, dir, normal, raw));
+        if let (true, Some(hit)) = (station || drone, hit.filter(|_| kind != WATER)) {
+            unit.breaks.push((part, hit, Some(raw)));
         }
         before - unit.parts[part].durability
     }
@@ -9406,7 +9526,7 @@ impl Drive {
     /// Урон боссу (`Boss03::InflictDamage`): прочность задетой части — на весь урон; часть босса бьётся, только
     /// когда стадия это разрешила (`Boss03Part::m_bIsDamageable`), и на нуле отлетает со всем, что на ней стоит
     /// (`Flow` и `FlowUnattachableParts` на 10 м/с). Здоровье самого босса бьётся только у малого вертолёта.
-    fn hurt_boss(&mut self, i: usize, part: usize, raw: f32) -> f32 {
+    fn hurt_boss(&mut self, i: usize, part: usize, raw: f32, kind: usize, hit: Option<HitAt>) -> f32 {
         let mut seed = self.seed;
         let unit = &mut self.others[i];
         if unit.dead || raw <= 0.0 {
@@ -9417,6 +9537,11 @@ impl Drive {
         let mut part = part.min(unit.parts.len() - 1);
         while unit.parts[part].role == Role::Detail && part != 0 {
             part = unit.parts[part].parent.unwrap_or(0);
+        }
+        // Меши и декали — на весь урон, кроме воды и волны, уязвима часть или нет (`Boss03::InflictDamage` →
+        // `BreakModel`).
+        if let (Some(hit), true) = (hit, unit.parts[part].attached() && kind != WATER && kind != BLAST) {
+            unit.breaks.push((part, hit, Some(raw)));
         }
         let Some(boss) = unit.boss.as_mut() else { return 0.0 };
         let piece = &unit.parts[part];
@@ -9640,7 +9765,16 @@ impl Drive {
             crate::save::visited_scene(&snapshot, script.next_id())
         };
         script.store_visited(scene);
-        Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired) })
+        let leaving: HashSet<i32> = passed.as_ref().map(|p| p.entities.iter().map(|e| e.id).collect()).unwrap_or_default();
+        let groups = std::iter::once(Who::Player)
+            .chain((0..self.others.len()).map(Who::Other))
+            .filter_map(|who| {
+                let id = self.entity_of(who).filter(|id| who == Who::Player || leaving.contains(id))?;
+                let u = self.unit(who).filter(|u| !u.gone)?;
+                Some((id, u.part_groups(game).into_iter().map(|(s, h, c, j, d)| (s, h.into_iter().map(Some).collect(), c, j, d)).collect()))
+            })
+            .collect();
+        Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired), groups })
     }
 
     /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на
@@ -9984,6 +10118,8 @@ impl Drive {
         for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
             let Some(oi) = self.player.parts.iter().position(|o| o.slot.eq_ignore_ascii_case(&piece.slot) && o.prototype == piece.prototype && o.model == piece.model) else { continue };
             let old = &self.player.parts[oi];
+            // Декали едут с частью; ремонт (прочность выросла) снимает все (`_OnDurabilityValueAfterChange`).
+            piece.decals = if piece.durability > old.durability { Vec::new() } else { old.decals.clone() };
             let Some(mut groups) = old.groups.clone() else { continue };
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
             let repaired = groups.repair(&model, piece.durability - old.durability);

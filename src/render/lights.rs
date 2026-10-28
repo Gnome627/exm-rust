@@ -209,7 +209,7 @@ pub struct LightPass {
 
 /// `<Item id file>` серверов `LightsServer` и `ProjectorsServer` из `commonservers.xml` и `servers.xml` карты; первое
 /// имя остаётся (`AddItem` с известным именем). Описание — корень файла или его ребёнок (`GetFirstChild`).
-fn server_items(game: &Game, map_dir: Option<&std::path::Path>, server: &str, node: &str) -> Vec<(String, xml::Element)> {
+pub(crate) fn server_items(game: &Game, map_dir: Option<&std::path::Path>, server: &str, node: &str) -> Vec<(String, xml::Element)> {
     let mut paths = vec![game.root.join("data/models/commonservers.xml")];
     if let Some(d) = map_dir {
         paths.push(d.join("servers.xml"));

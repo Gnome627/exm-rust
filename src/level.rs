@@ -282,8 +282,8 @@ pub struct PlayerStart {
     /// Анимации частей из сейва (`PhysicBody::LoadRuntimeValues`: `AnimAction`, `CurAnimTime` в `Runtime` гнезда).
     pub anims: Vec<(String, usize, i32)>,
     /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`,
-    /// `JadedEffect<i>`.
-    pub groups: Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)>,
+    /// `JadedEffect<i>`, декали (`LoadDecalsRuntime`).
+    pub groups: Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved)>,
     /// Внешний путь из сейва (`Vehicle::LoadRuntimeValues`: `IsMovingAlongExternalPath`, `PathNum`, `PathIndex` и
     /// `<Path PathPoints>`): точки, следующая точка, номер пути.
     pub path: Option<(Vec<glam::Vec2>, usize, i32)>,
@@ -292,7 +292,7 @@ pub struct PlayerStart {
 }
 
 /// Повреждения мешей частей машины сейва.
-pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded)> {
+pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved)> {
     let Some(ps) = obj.child("Parts") else { return Vec::new() };
     ps.children
         .iter()
@@ -308,7 +308,31 @@ pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize,
                     Some((n.attr("Name")?.trim().to_string(), pos))
                 })
                 .collect();
-            (!health.is_empty() || cfg != 0).then(|| (p.name.clone(), health, cfg, jaded))
+            let decals = scene_decals(rt);
+            (!health.is_empty() || cfg != 0 || !decals.is_empty()).then(|| (p.name.clone(), health, cfg, jaded, decals))
+        })
+        .collect()
+}
+
+/// Декали части из сейва (`LoadDecalsRuntime`): `<Decals Name Size Id>` в `Runtime`, у каждой — `Center<i>`,
+/// `Normal<i>`, `Tangent<i>`, `Mesh<i>` (без номера меша — прежний).
+fn scene_decals(rt: &xml::Element) -> crate::decals::Saved {
+    let vec = |n: &xml::Element, k: &str| n.attr_floats(k).filter(|v| v.len() >= 3).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+    rt.children_named("Decals")
+        .filter(|n| n.attr("Id").and_then(|v| v.trim().parse::<i32>().ok()).is_some_and(|id| id != -1))
+        .filter_map(|n| {
+            let size = n.attr("Size").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).max(0) as usize;
+            let mut mesh = 0;
+            let items = (0..size)
+                .map(|i| {
+                    if let Some(m) = n.attr(&format!("Mesh{i}")).and_then(|v| v.trim().parse::<i32>().ok()).filter(|&m| m >= 0) {
+                        mesh = m as usize;
+                    }
+                    let s = crate::decals::Source { center: vec(n, &format!("Center{i}")), normal: vec(n, &format!("Normal{i}")), tangent: vec(n, &format!("Tangent{i}")) };
+                    (s, mesh)
+                })
+                .collect();
+            Some((n.attr("Name")?.trim().to_string(), items))
         })
         .collect()
 }

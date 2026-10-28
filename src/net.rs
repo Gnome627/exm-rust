@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 18;
+pub const VERSION: u16 = 19;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -207,6 +207,10 @@ pub struct WearPart {
     pub durability: f32,
     pub variants: Vec<u8>,
     pub jaded: Vec<(u8, String, [f32; 3])>,
+    /// Декали: сколько поставлено всего и последние (`decals::NET_RECENT`): номер, вид, меш, середина и нормаль в осях
+    /// части. Призрак ставит те, что новее принятых.
+    pub decal_seq: u32,
+    pub decals: Vec<(u32, u16, u16, [f32; 6])>,
 }
 
 /// Урон по чужой машине: считает тот, кто стрелял, а применяет владелец машины (`Drive::hurt_unit`). Идёт с повторами,
@@ -229,6 +233,8 @@ pub struct Damage {
     /// Куда попало — в осях машины-жертвы (точка, направление, нормаль): у владельца разбивается тот же меш
     /// (`VehiclePart::BreakModel`). Таран и вода — без точки.
     pub hit: Option<[f32; 9]>,
+    /// Вид декали попадания (`decals::Catalog`, `DamageInfo::decalId`): владелец ставит ту же дырку.
+    pub decal: Option<u16>,
 }
 
 /// Ключ урона по турели (`Damage::key`): этот бит и номер турели карты (`Level::targets`). Турели живут у хоста — урон
@@ -442,6 +448,8 @@ const T_PASS_CANCEL: u8 = 31;
 /// Свойств одной части в `Outfit`, групп мешей и дымов в `Wear` — не больше стольких.
 const MAX_PROPS: usize = 40;
 const MAX_GROUPS: usize = 64;
+/// Декалей части в одном износе — не больше (`decals::NET_RECENT`, с запасом).
+const MAX_WEAR_DECALS: usize = 16;
 
 const OP_SPAWN: u8 = 1;
 const OP_MOVE: u8 = 2;
@@ -843,6 +851,14 @@ impl Message {
                         o.str(name);
                         o.f32s(at);
                     }
+                    o.u32(p.decal_seq);
+                    o.u8(p.decals.len().min(MAX_WEAR_DECALS) as u8);
+                    for (seq, id, mesh, at) in p.decals.iter().take(MAX_WEAR_DECALS) {
+                        o.u32(*seq);
+                        o.u16(*id);
+                        o.u16(*mesh);
+                        o.f32s(at);
+                    }
                 }
                 o.0
             }
@@ -861,6 +877,7 @@ impl Message {
                 if let Some(h) = &d.hit {
                     o.f32s(h);
                 }
+                o.u16(d.decal.unwrap_or(u16::MAX));
                 o.0
             }
             Message::Cine(c) => {
@@ -1157,7 +1174,16 @@ impl Message {
                         let name = i.str()?;
                         jaded.push((g, name, i.f32s()?));
                     }
-                    parts.push(WearPart { slot, durability, variants, jaded });
+                    let decal_seq = i.u32()?;
+                    let m = i.u8()? as usize;
+                    if m > MAX_WEAR_DECALS {
+                        return None;
+                    }
+                    let mut decals = Vec::with_capacity(m);
+                    for _ in 0..m {
+                        decals.push((i.u32()?, i.u16()?, i.u16()?, i.f32s()?));
+                    }
+                    parts.push(WearPart { slot, durability, variants, jaded, decal_seq, decals });
                 }
                 Message::Wear(Wear { id, key, parts })
             }
@@ -1172,7 +1198,8 @@ impl Message {
                 let kind = i.u8()?;
                 let agent = i.u8()?;
                 let hit = if i.flag()? { Some(i.f32s()?) } else { None };
-                Message::Damage(Damage { from, to, key, by, seq, part, raw, kind, agent, hit })
+                let decal = Some(i.u16()?).filter(|&d| d != u16::MAX);
+                Message::Damage(Damage { from, to, key, by, seq, part, raw, kind, agent, hit, decal })
             }
             T_CINE => {
                 let active = i.flag()?;
@@ -2547,8 +2574,8 @@ mod tests {
             Message::Bye,
             Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])], skin: 2, name: "BanditCar1".into() }),
             Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![], props: vec![], skin: -1, name: String::new() }),
-            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])] }] }),
-            Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]) }),
+            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])] }] }),
+            Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]), decal: Some(3) }),
             Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
@@ -2862,8 +2889,8 @@ mod tests {
         }
 
         // Урон Анны по Борису — через хоста, один раз, хотя уходит с повторами; от кого — подставлено хостом.
-        a.send_damage(&Damage { from: id("BORS"), to: id("BORS"), key: 0, by: 0, seq: 0, part: 2, raw: 30.0, kind: 1, agent: 0, hit: None });
-        a.send_damage(&Damage { from: id("XXXX"), to: id("HOST"), key: 7, by: 0, seq: 0, part: 0, raw: 5.0, kind: 0, agent: 1, hit: None });
+        a.send_damage(&Damage { from: id("BORS"), to: id("BORS"), key: 0, by: 0, seq: 0, part: 2, raw: 30.0, kind: 1, agent: 0, hit: None, decal: None });
+        a.send_damage(&Damage { from: id("XXXX"), to: id("HOST"), key: 7, by: 0, seq: 0, part: 0, raw: 5.0, kind: 0, agent: 1, hit: None, decal: None });
         let ev = pump(&mut [&mut host, &mut a, &mut b], 400);
         let got = |e: &[Event]| e.iter().filter_map(|e| if let Event::Damage(d) = e { Some(d.clone()) } else { None }).collect::<Vec<_>>();
         let to_b = got(&ev[2]);

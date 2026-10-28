@@ -4003,6 +4003,7 @@ mod tests {
                 chest_life: HashMap::new(),
                 part_anims: &anims,
                 part_groups: HashMap::new(),
+                decal_ids: Vec::new(),
                 wanderers: &[],
                 wander_teams: &wander_teams,
                 teams: &sh.teams,

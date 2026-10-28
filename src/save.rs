@@ -326,7 +326,9 @@ pub struct Snapshot<'a> {
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
     pub part_anims: &'a HashMap<i32, Vec<(String, usize, i32)>>,
     /// Повреждения мешей частей машин боя (`VehiclePart::SaveRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
-    pub part_groups: HashMap<i32, Vec<(String, Vec<f32>, usize, crate::breakage::Jaded)>>,
+    pub part_groups: HashMap<i32, Vec<(String, Vec<f32>, usize, crate::breakage::Jaded, crate::decals::Saved)>>,
+    /// Номера видов декалей (`DynamicScene::m_decalsNames`) для `Id` в `<Decals>`.
+    pub decal_ids: Vec<String>,
     /// Менеджеры странников, их команды в бою и состояния команд скриптов (путь, строй).
     pub wanderers: &'a [crate::wanderers::Manager],
     pub wander_teams: &'a HashMap<i32, crate::wanderers::Team>,
@@ -350,7 +352,7 @@ fn fmt_quat(q: glam::Quat) -> String {
 /// Анимация части (`PhysicBody::SaveRuntimeValues`): `AnimAction`, если не 0, и `CurAnimTime`, если больше 0.
 fn write_anim(s: &Snapshot, vehicle: i32, slot: &str, rt: &mut Element) {
     // Повреждения мешей (`VehiclePart::SaveRuntimeValues`: `MpHealth<i>` каждой группы; `PhysicBody`: `Cfg`, если не 0).
-    if let Some((_, health, cfg, jaded)) = s.part_groups.get(&vehicle).and_then(|g| g.iter().find(|(p, ..)| p.eq_ignore_ascii_case(slot))) {
+    if let Some((_, health, cfg, jaded, decals)) = s.part_groups.get(&vehicle).and_then(|g| g.iter().find(|(p, ..)| p.eq_ignore_ascii_case(slot))) {
         if *cfg != 0 {
             rt.set("Cfg", *cfg);
         }
@@ -361,6 +363,15 @@ fn write_anim(s: &Snapshot, vehicle: i32, slot: &str, rt: &mut Element) {
         for (i, j) in jaded.iter().enumerate() {
             if let Some((name, p)) = j {
                 rt.add(Element::new(&format!("JadedEffect{i}"))).set("Name", name).set("Pos", format!("{:.3} {:.3} {:.3}", p.x, p.y, p.z));
+            }
+        }
+        // Декали (`SaveDecalsRuntime`): `<Decals Name Size Id>` на вид, у каждой — середина, нормаль, касательная, меш.
+        for (name, items) in decals {
+            let id = s.decal_ids.iter().position(|n| n.eq_ignore_ascii_case(name)).map_or(-1, |i| i as i32);
+            let e = rt.add(Element::new("Decals"));
+            e.set("Name", name).set("Size", items.len()).set("Id", id);
+            for (i, (d, mesh)) in items.iter().enumerate() {
+                e.set(&format!("Center{i}"), fmt_vec(d.center)).set(&format!("Normal{i}"), fmt_vec(d.normal)).set(&format!("Tangent{i}"), fmt_vec(d.tangent)).set(&format!("Mesh{i}"), *mesh);
             }
         }
     }

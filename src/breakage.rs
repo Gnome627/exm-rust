@@ -124,9 +124,10 @@ impl Groups {
     }
 }
 
-/// `_CalcMeshToBreak`: удар в осях мира (`at` — матрица части) → группа видимого меша, в который попал луч, точка
-/// попадания и нормаль меша в осях части (нормаль — от начала части, как у оригинала).
-pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, normal: Vec3) -> Option<(usize, Vec3, Vec3)> {
+/// `_CalcMeshToBreak`: удар в осях мира (`at` — матрица части) → видимый меш конфигурации `cfg`, в который попал луч
+/// (все меши `cfg->m_meshes`, и вне групп — на них встаёт только декаль), его группа, точка попадания и нормаль меша в
+/// осях части (нормаль — от начала части, как у оригинала).
+pub fn pick(model: &Model, cfg: usize, at: Mat4, pos: Vec3, dir: Vec3, normal: Vec3) -> Option<(Option<usize>, usize, Vec3, Vec3)> {
     let inv = at.inverse();
     let d = dir.normalize_or(Vec3::X);
     let start = inv.transform_point3(pos - d * HALF_RAY_LENGTH);
@@ -141,7 +142,6 @@ pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, norm
     let cause = hit_point + to_cause;
     let length = start.distance(end);
     // Видимые меши конфигурации и их группы.
-    let cfg = groups.cfg(model);
     let visible = model.visible_cfg(cfg);
     let mut group_of = vec![None; model.meshes.len()];
     for (gi, g) in model.groups.iter().enumerate() {
@@ -151,9 +151,12 @@ pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, norm
             }
         }
     }
-    let mut best: Option<(f32, usize, Vec3, Vec3)> = None;
+    let mut best: Option<(f32, Option<usize>, usize, Vec3, Vec3)> = None;
     for (mi, mesh) in model.meshes.iter().enumerate() {
-        let Some(gi) = group_of[mi].filter(|_| visible.get(mi).copied().unwrap_or(false)) else { continue };
+        if !visible.get(mi).copied().unwrap_or(false) {
+            continue;
+        }
+        let gi = group_of[mi];
         // Габарит меша — быстрый отсев; луч, начатый внутри, проверяется всегда.
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for v in &mesh.vertices {
@@ -174,11 +177,11 @@ pub fn pick(model: &Model, groups: &Groups, at: Mat4, pos: Vec3, dir: Vec3, norm
                 if n.dot(p) < 0.0 {
                     n = -n;
                 }
-                best = Some((dist, gi, p, n));
+                best = Some((dist, gi, mi, p, n));
             }
         }
     }
-    best.map(|(_, g, p, n)| (g, p, n))
+    best.map(|(_, g, m, p, n)| (g, m, p, n))
 }
 
 fn segment_box(o: Vec3, d: Vec3, len: f32, lo: Vec3, hi: Vec3) -> bool {
@@ -204,7 +207,7 @@ fn segment_box(o: Vec3, d: Vec3, len: f32, lo: Vec3, hi: Vec3) -> bool {
 }
 
 /// Möller–Trumbore, обе стороны треугольника.
-fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+pub(crate) fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
     let (e1, e2) = (b - a, c - a);
     let p = d.cross(e2);
     let det = e1.dot(p);
@@ -246,7 +249,7 @@ mod tests {
         assert_eq!(back.variants, g.variants);
         assert!(!g.repair(&m, 1e6).is_empty());
         assert!(g.variants.iter().all(|&v| v == 0));
-        let picked = pick(&m, &g, Mat4::IDENTITY, Vec3::new(0.0, 1.0, 3.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
+        let picked = pick(&m, g.cfg(&m), Mat4::IDENTITY, Vec3::new(0.0, 1.0, 3.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
         assert!(picked.is_some(), "удар спереди не задел меши");
     }
 }
