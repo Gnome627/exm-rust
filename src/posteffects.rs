@@ -533,7 +533,8 @@ impl PostEffects {
                     var[VALUE] = unit.init;
                 }
                 if let Some(ci) = unit.cond {
-                    let limit = limit_of(var, self.models[mi].conds[ci].limit);
+                    let c = &self.models[mi].conds[ci];
+                    let limit = if c.limit == -1.0 { self.base[vi] } else { c.limit };
                     self.models[mi].conds[ci].increase = var[VALUE] < limit;
                 }
                 continue;
@@ -598,6 +599,9 @@ impl PostEffects {
         let time = self.now.wrapping_sub(start) as f64 as f32 * 0.001;
         self.effects[index].start = self.now;
         let model = &self.models[mi];
+        // `PostEffect::LimitOf`: затухание идёт к тому же сохранённому состоянию, что и Restore.
+        // У ударов оно в base, отдельно от SAVED меню и погоды; чужое сохранение не меняем.
+        let scoped = transient(&self.effects[index].name);
         for &ui in &model.dynamic {
             let unit = &model.units[ui];
             let Some(vi) = unit.var else { continue };
@@ -618,9 +622,10 @@ impl PostEffects {
             let mut all = true;
             for c in &model.conds {
                 let Some(vi) = c.var else { continue };
-                let var = &mut self.vars[vi];
-                if met(var, c) {
-                    var[VALUE] = limit_of(var, c.limit);
+                let mut var = self.vars[vi];
+                if scoped { var[SAVED] = self.base[vi]; }
+                if met(&var, c) {
+                    self.vars[vi][VALUE] = limit_of(&var, c.limit);
                 } else {
                     all = false;
                 }
@@ -628,7 +633,11 @@ impl PostEffects {
             all
         } else {
             // Первое выполненное, без прижима.
-            model.conds.iter().any(|c| c.var.is_some_and(|vi| met(&self.vars[vi], c)))
+            model.conds.iter().any(|c| c.var.is_some_and(|vi| {
+                let mut var = self.vars[vi];
+                if scoped { var[SAVED] = self.base[vi]; }
+                met(&var, c)
+            }))
         };
         if exit {
             let (id, name, number) = (self.effects[index].id, self.effects[index].name.clone(), self.effects[index].number);
@@ -864,6 +873,32 @@ mod tests {
         assert_eq!(p.get("MotionBlur"), Some(1.0), "MotionBlur вернулся к сохранённой 1");
         assert!(p.running().is_empty());
         assert!(frames.iter().all(|&a| a <= 0.99 + 1e-6), "отрицательный хвост не попал в кадр");
+    }
+
+    /// Возврат к ненулевой базе должен завершаться без скачка, даже если SAVED принадлежит меню.
+    #[test]
+    fn damage_fades_to_its_own_base() {
+        for unite in ["And", "Or"] {
+            for base in [0.3, 1.3] {
+                let text = DAMAGE.replace("LimitVal=\"0\"", "LimitVal=\"-1\"")
+                    .replace("Name=\"On2\" ExitConditionsUnite=\"Or\"", &format!("Name=\"On2\" ExitConditionsUnite=\"{unite}\""));
+                let mut p = PostEffects::from_text(&text);
+                p.vars[MOTION_BLUR_ALPHA] = [base, 0.7, 1.0];
+                p.ask(&Ask::Add("DamageStatic".into(), 30.0));
+                p.frame(200, true); // Нарастание кончилось; проверяем именно фазу затухания.
+                let mut previous = p.get("MotionBlurAlpha").unwrap();
+                for t in (220..5000).step_by(20) {
+                    p.frame(t, true);
+                    let value = p.get("MotionBlurAlpha").unwrap();
+                    assert!((value - previous).abs() <= 0.101, "{unite}: скачок {previous} -> {value}");
+                    previous = value;
+                }
+                assert_eq!(previous, base);
+                assert!(p.running().is_empty());
+                assert_eq!(p.vars[MOTION_BLUR_ALPHA][SAVED], 0.7);
+                assert_eq!(p.vars[MOTION_BLUR_ALPHA][SAVED_FLAG], 1.0);
+            }
+        }
     }
 
     /// Сепия погоды переживает меню (`BWFadeIn` сохраняет, `BWFadeOut` возвращает) и выезд из города (`Reload` погодой
