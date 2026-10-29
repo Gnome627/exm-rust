@@ -197,8 +197,10 @@ impl WaterPass {
         });
         let surf_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("прибой"),
-            address_mode_u: wgpu::AddressMode::MirrorRepeat,
-            address_mode_v: wgpu::AddressMode::MirrorRepeat,
+            // Landscape::Load: TM_WRAP_S/T = 3 (D3DTADDRESS_CLAMP).
+            // Повтор по поперечной координате возвращает ушедшую на берег пену обратно.
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
