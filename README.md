@@ -1619,6 +1619,12 @@ exm-rust.exe r1m1 --skip-intro --join 127.0.0.1:27500 --password p --nick Guest 
 
 ## Клавиши и импульсы (19.10.2026)
 
+Исправление #47 (29.10.2026, alpha 0.0.0.104): ручник применяется после педалей, как
+`CMiracle3d::Controls` (`SetThrottle` затем `SetHandBrake`). Он тормозит и при зажатом
+газе/заднем ходе и повороте; после отпускания ручника зажатая педаль снова разрешает тягу.
+Без педалей ручник остаётся включённым до следующего нажатия педали, как в оригинале.
+Проверка: `handbrake_overrides_held_pedals`, `handbrake_with_movement_keys`; живое окно не проверено.
+
 Ввод — по `GameImpulse`, `KeyBindStation` и `TruxxImpulse` оригинала (`src/input.rs`, разбор — `handle_impulse` и
 `poll_impulses` в `src/main.rs`):
 

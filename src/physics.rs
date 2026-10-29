@@ -2337,11 +2337,13 @@ impl Physics {
         } else {
             (0.0, e.self_braking, false)
         };
-        if live && input.handbrake {
-            car.handbrake = true;
-        }
         if throttle.abs() > 0.001 {
             car.handbrake = false;
+        }
+        // `CMiracle3d::Controls`: SetHandBrake идёт после SetThrottle, поэтому ручник
+        // действует и при зажатой педали; отпущенный ручник следующая педаль снимает.
+        if live && input.handbrake {
+            car.handbrake = true;
         }
         // `_KeepThrottle`: педаль против хода — это тормоз; стоя без газа — ручник.
         if auto_brake {
@@ -2982,6 +2984,38 @@ mod tests {
         let Hit::Car(c) = hit else { panic!("луч в низ шасси попал не в машину") };
         // У Sml301 кабина шире шасси и тоже уходит ниже пола: сбоку первой встречается она.
         assert!(car.part_of(c).is_some(), "низ корпуса — не часть машины");
+    }
+
+    /// Ручник при зажатых педалях и руле (`CMiracle3d::Controls`): после `SetThrottle` идёт
+    /// `SetHandBrake`. Отпускание ручника при зажатой педали снова разрешает тягу.
+    #[test]
+    fn handbrake_overrides_held_pedals() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Bug").expect("машина");
+        let at = Vec3::new(3000.0, level.terrain.height(3000.0, 1400.0) + 50.0, 1400.0);
+        let mut car = physics.add_car(&spec, at, Quat::IDENTITY);
+        for pedal in [-1.0, 1.0] {
+            for steer in [-1.0, 0.0, 1.0] {
+                physics.bodies[car.body].set_linvel(Vector3::new(0.0, 0.0, pedal * 12.0), true);
+                let input = Input { throttle: pedal, steer, handbrake: false, auto_brake: false };
+                physics.control(&mut car, input, true);
+                assert!(!car.handbrake, "педаль снимает прежний ручник");
+                for _ in 0..3 {
+                    physics.control(&mut car, Input { handbrake: true, ..input }, true);
+                    assert!(car.handbrake, "ручник при педали {pedal}, руле {steer}");
+                    assert_eq!(car.brake, 1.0, "полный тормоз при ручнике");
+                }
+                physics.control(&mut car, input, true);
+                assert!(!car.handbrake, "после отпускания ручника педаль разрешает тягу");
+                assert_eq!(car.brake, 0.0);
+            }
+        }
+        physics.control(&mut car, Input { handbrake: true, ..Input::default() }, true);
+        physics.control(&mut car, Input::default(), true);
+        assert!(car.handbrake, "без педалей ручник остаётся включён, как в оригинале");
     }
 
     /// Машина ИИ срывает ломаемый объект, как и игрок (`CollideVehicleAndBreakableObject` — для любой машины): на `r1m1`

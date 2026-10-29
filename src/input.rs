@@ -889,4 +889,26 @@ mod tests {
         imp.key(KEY_RBUTTON, true, 0, 0.0);
         assert!(imp.peek("IM_CAR_HORN") && !imp.peek("IM_CAR_FIRE_1"));
     }
+
+    /// Зажатые педаль и руль не мешают нажатию и отпусканию ручника (issue #47).
+    #[test]
+    fn handbrake_with_movement_keys() {
+        let bindings = Bindings::defaults(&game());
+        for pedal in ["IM_CAR_ACC", "IM_CAR_BREAK"] {
+            for steer in ["IM_CAR_LEFT", "IM_CAR_RIGHT"] {
+                let keys = |name| bindings.keys_for(name)[0].iter().map(|k| key_id(k).unwrap()).collect::<Vec<_>>();
+                let mut imp = Impulses::new(&bindings);
+                for name in [pedal, steer, "IM_CAR_HAND_BREAK"] {
+                    for key in keys(name) {
+                        imp.key(key, true, 0, 0.0);
+                    }
+                }
+                assert!(imp.peek(pedal) && imp.peek(steer) && imp.peek("IM_CAR_HAND_BREAK"));
+                for key in keys("IM_CAR_HAND_BREAK") {
+                    imp.key(key, false, 0, 0.0);
+                }
+                assert!(imp.peek(pedal) && imp.peek(steer) && !imp.peek("IM_CAR_HAND_BREAK"));
+            }
+        }
+    }
 }

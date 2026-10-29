@@ -584,6 +584,11 @@ engine/target/release/exm-rust.exe r1m1 --skip-intro --shot кадр.png --car 3
 
 ## Грабли
 
+- Ручник (#47, 29.10.2026): в `Physics::control` сначала снятие ручника педалью
+  (`Vehicle::SetThrottle`), затем его включение по вводу (`SetHandBrake`), как порядок
+  вызовов в `CMiracle3d::Controls`. Обратный порядок снимает только что нажатый ручник
+  при зажатом газе или заднем ходе. Тесты проверяют обе педали, руль и отпускание ручника.
+
 - Вода (29.10.2026, №73): `ShoreLine.xml` — тоже двоичный SFF v1. `Beachsets.xml` сначала у карты, затем общий
   `data/Beachsets.xml`. У оригинала обе осцилляции прибоя используют `tphase`, не `sphase`.
   `Landscape::Load` задаёт TM_WRAP_S/T=3 (clamp). Не MirrorRepeat: прозрачные края wave.dds/wave1.dds
