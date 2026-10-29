@@ -109,6 +109,9 @@ cp1251, см. `emagent/CLAUDE.md`.
 
 ## Сборка
 
+Курсор меню не зависит от скрытия HUD по F7: в `App::handle_window_event` исключение
+`menu_shown` нужно и для `interface_hidden`, и для катсцены (issue #42).
+
 Rust поставлен через winget; в Git Bash его нет в `PATH`:
 
 ```bash

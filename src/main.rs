@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.97";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.98";
 
 mod camera;
 mod cinematic;
@@ -2812,12 +2812,12 @@ impl App {
                         let mouse = (self.cursor.0 * 1920.0 / w, self.cursor.1 * 1080.0 / h);
                         let dt_ms = self.ui_tick.elapsed().as_secs_f32() * 1000.0;
                         self.ui_tick = Instant::now();
-                        // Спрятанный игроком интерфейс прячет и курсор (`SetCursorShow(false)`), пока не откроется окно.
+                        // Спрятанный игроком интерфейс прячет и курсор (`SetCursorShow(false)`), пока не откроется окно или меню.
                         let window_open = state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.msgbox_open() || h.help_open());
-                        let hidden = state.hud.as_ref().is_some_and(|h| h.interface_hidden()) && !window_open;
+                        let menu_shown = self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game);
+                        let hidden = state.hud.as_ref().is_some_and(|h| h.interface_hidden()) && !window_open && !menu_shown;
                         // Катсцена прячет курсор (`CinemaPanel`, `CinemaFadePanel`: `SetCursorShow(false)`), если поверх
                         // неё не открыто окно или меню.
-                        let menu_shown = self.menu.as_ref().is_some_and(|m| m.open() || !m.in_game);
                         let hidden = hidden || state.drive.as_ref().is_some_and(|d| d.in_cinematic()) && !window_open && !menu_shown;
                         let menu_ui = self.menu.as_mut().filter(|m| m.open() || !m.in_game).map(|m| &mut m.ui);
                         let ui = match menu_ui {
