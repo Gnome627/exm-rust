@@ -1236,9 +1236,11 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         for (row, label) in [("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
+            // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
+            // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
-                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), 867.0, 45.0),
                 (game_page, "checkAutoHelp", format!("check{row}"), 867.0, 45.0),
+                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), 867.0, 45.0),
                 (video, "btnGammaPrev", format!("btn{row}Prev"), 912.0, 45.0),
                 (video, "sliderGamma", format!("slider{row}"), 957.0, 210.0),
                 (video, "btnGammaNext", format!("btn{row}Next"), 1167.0, 45.0),
