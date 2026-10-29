@@ -28,6 +28,8 @@ pub fn load(path: &Path) -> Result<Texture> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
     if bytes.starts_with(b"DDS ") {
         parse_dds(&bytes).with_context(|| format!("DDS {}", path.display()))
+    } else if bytes.starts_with(b"BM") {
+        parse_bmp(&bytes).with_context(|| format!("BMP {}", path.display()))
     } else {
         // У TGA нет сигнатуры: формат по расширению, а файл без узнаваемой сигнатуры — тоже TGA. D3DX оригинала
         // (`D3DXCreateTextureFromFile`) смотрит на содержимое, не на расширение: карты нормалей r2_man
@@ -40,6 +42,32 @@ pub fn load(path: &Path) -> Result<Texture> {
             .into_rgba8();
         Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))
     }
+}
+
+/// D3DX оригинала сохраняет четвёртый байт 32-битных BI_RGB как альфу (`rock2.bmp`, #46).
+/// Обычный BMP-декодер `image` считает его заполнением и заменяет на 255. Цвет, размеры и
+/// остальные виды BMP читает библиотека; здесь возвращаем только потерянную альфу BI_RGB32.
+fn parse_bmp(bytes: &[u8]) -> Result<Texture> {
+    let mut img = image::load_from_memory_with_format(bytes, image::ImageFormat::Bmp)?.into_rgba8();
+    if bytes.len() >= 54 && u32_at(bytes, 14) >= 40
+        && u16::from_le_bytes([bytes[28], bytes[29]]) == 32 && u32_at(bytes, 30) == 0 {
+        let offset = u32_at(bytes, 10) as usize;
+        let stride = img.width() as usize * 4;
+        let size = stride.checked_mul(img.height() as usize).context("размер BMP")?;
+        let end = offset.checked_add(size).context("смещение BMP")?;
+        ensure!(end <= bytes.len(), "BMP обрезан");
+        let top_down = (u32_at(bytes, 22) as i32) < 0;
+        let height = img.height() as usize;
+        let pixels: &mut [u8] = img.as_mut();
+        for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+            let src_y = if top_down { y } else { height - 1 - y };
+            let src = &bytes[offset + src_y * stride..][..stride];
+            for (pixel, bgra) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                pixel[3] = bgra[3];
+            }
+        }
+    }
+    Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
@@ -131,6 +159,27 @@ fn channel(v: u32, mask: u32) -> u8 {
 }
 
 impl Texture {
+    /// Есть ли прозрачность в текстуре. DXT1 хранит её индексом 3 в трёхцветном блоке;
+    /// сам формат BC1 не означает ни непрозрачность, ни наличие прозрачных пикселей (#46).
+    pub fn has_alpha(&self) -> bool {
+        match self.format {
+            Format::Bc1 => self.mips[0].chunks_exact(8).enumerate().any(|(i, block)| {
+                let c0 = u16::from_le_bytes([block[0], block[1]]);
+                let c1 = u16::from_le_bytes([block[2], block[3]]);
+                if c0 > c1 { return false; }
+                let indices = u32::from_le_bytes(block[4..8].try_into().unwrap());
+                let columns = self.width.div_ceil(4) as usize;
+                (0..16).any(|k| {
+                    i % columns * 4 + k % 4 < self.width as usize
+                        && i / columns * 4 + k / 4 < self.height as usize
+                        && (indices >> (2 * k)) & 3 == 3
+                })
+            }),
+            Format::Bc2 | Format::Bc3 => true,
+            Format::Rgba8 => self.mips[0].chunks_exact(4).any(|p| p[3] < 250),
+        }
+    }
+
     /// Несжатая текстура с полной цепочкой мипов.
     pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
         Self { width, height, format: Format::Rgba8, faces: 1, mips: build_mips(width, height, rgba) }
@@ -169,6 +218,82 @@ impl Texture {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bc1_alpha_depends_on_palette_and_used_indices() {
+        let texture = |c0: u16, c1: u16, indices: u32| {
+            let mut block = Vec::new();
+            block.extend_from_slice(&c0.to_le_bytes());
+            block.extend_from_slice(&c1.to_le_bytes());
+            block.extend_from_slice(&indices.to_le_bytes());
+            Texture { width: 4, height: 4, format: Format::Bc1, faces: 1, mips: vec![block] }
+        };
+        // Индекс 3 — цвет в четырёхцветном блоке, прозрачность в трёхцветном.
+        for (c0, c1, indices, alpha) in [(1, 0, u32::MAX, false), (0, 1, 0, false),
+            (0, 1, 3, true), (0, 0, 3 << 30, true)] {
+            let tex = texture(c0, c1, indices);
+            assert_eq!(tex.has_alpha(), alpha);
+            assert_eq!(tex.decode_rgba().chunks_exact(4).any(|p| p[3] == 0), alpha);
+        }
+        // Заполнение блока за границей маленького мипа не относится к изображению.
+        let mut tex = texture(0, 1, 3 << 30);
+        tex.width = 1;
+        tex.height = 1;
+        assert!(!tex.has_alpha());
+        tex.mips[0][4] = 3;
+        assert!(tex.has_alpha());
+        // Прозрачность может находиться не в первом блоке.
+        let mut tex = texture(0, 1, 0);
+        tex.width = 8;
+        tex.mips[0].extend(texture(0, 1, 3).mips.remove(0));
+        assert!(tex.has_alpha());
+    }
+
+    #[test]
+    fn bmp_rgb32_keeps_alpha_and_row_order() {
+        for height in [2i32, -2] {
+            // Отступ перед пикселями и оба порядка строк; альфа 0, полупрозрачная и 255.
+            let mut bytes = vec![0u8; 70];
+            bytes[..2].copy_from_slice(b"BM");
+            bytes[2..6].copy_from_slice(&86u32.to_le_bytes());
+            bytes[10..14].copy_from_slice(&70u32.to_le_bytes());
+            bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bytes[18..22].copy_from_slice(&2i32.to_le_bytes());
+            bytes[22..26].copy_from_slice(&height.to_le_bytes());
+            bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bytes[28..30].copy_from_slice(&32u16.to_le_bytes());
+            let top = [3, 2, 1, 0, 6, 5, 4, 64];
+            let bottom = [9, 8, 7, 128, 12, 11, 10, 255];
+            if height < 0 { bytes.extend(top); bytes.extend(bottom); }
+            else { bytes.extend(bottom); bytes.extend(top); }
+            let tex = parse_bmp(&bytes).expect("BI_RGB32");
+            assert_eq!(tex.decode_rgba(), [1, 2, 3, 0, 4, 5, 6, 64, 7, 8, 9, 128, 10, 11, 12, 255]);
+            assert!(tex.has_alpha());
+            bytes.truncate(85);
+            assert!(parse_bmp(&bytes).is_err(), "обрезанный BMP не принимается");
+        }
+    }
+
+    #[test]
+    fn game_textures_keep_alpha() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).expect("папка игры")).expect("игра");
+        let tex = load(&game.resolve("data/models/textures/nature/region1/seedbed.dds")).expect("текстура грядок");
+        assert_eq!(tex.format, Format::Bc1);
+        assert!(tex.has_alpha(), "#46: грядки требуют альфа-теста");
+        // Альфа TGA частиц уже читается, даже при нуле бит атрибутов в заголовке.
+        // Исправление DXT1 не должно менять этот путь.
+        for name in ["exp10", "exp11"] {
+            let tex = load(&game.resolve(&format!("data/fx/exp/{name}.tga"))).unwrap();
+            assert!(tex.has_alpha(), "#46: альфа частиц {name}");
+        }
+        let rock = load(&game.resolve("data/fx/rock/rock2.bmp")).expect("камешки просёлка");
+        assert!(rock.has_alpha(), "#46: BMP дорожных частиц теряет альфу");
     }
 }
 

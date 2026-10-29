@@ -3495,11 +3495,7 @@ impl TextureCache {
         }
         let entry = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
             Ok(tex) => {
-                let has_alpha = match tex.format {
-                    dds::Format::Bc1 => false,
-                    dds::Format::Bc2 | dds::Format::Bc3 => true,
-                    dds::Format::Rgba8 => tex.mips[0].chunks_exact(4).any(|p| p[3] < 250),
-                };
+                let has_alpha = tex.has_alpha();
                 (upload_texture(device, queue, &tex), has_alpha)
             }
             Err(_) => {
