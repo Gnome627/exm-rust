@@ -142,6 +142,7 @@ impl Thunder {
 /// Одна погода (`Weather` и её классы).
 #[derive(Clone)]
 pub struct Kind {
+    pub water_waves: crate::render::water::Waves,
     pub name: String,
     pub class: String,
     /// Цвета 0…255: [предмет][время суток].
@@ -233,6 +234,7 @@ impl Kind {
             thunder = Some(t);
         }
         Kind {
+            water_waves: crate::render::water::Waves::read(item),
             name: item.attr("name").unwrap_or("").to_string(),
             class,
             colors,
@@ -289,6 +291,7 @@ struct Fade {
 }
 
 pub struct Weather {
+    pub water_seconds: f32,
     /// Границы суток в секундах (`m_globalTimeParams`).
     times: [f32; 4],
     pub stars: String,
@@ -341,7 +344,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, from_save: false };
+        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, from_save: false };
         w.set_active(current);
         Some(w)
     }
@@ -465,6 +468,7 @@ impl Weather {
     /// Кадр (`UpdateWheatherParticles` и `Render` погоды): ветер, молния по часам `now_ms`, цвета,
     /// сдвиг облаков. `dt` — секунды кадра.
     pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
+        self.water_seconds = now_ms as f32 * 0.001;
         let day_time = self.day_time;
         let kind = &mut self.kinds[self.current];
         kind.wind.update(dt, rand);

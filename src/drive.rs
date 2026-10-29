@@ -6448,6 +6448,8 @@ impl Drive {
         }
         let (shadows, shadow_transparency) = w.shadow();
         renderer.set_look(&render::Look {
+            water_waves: w.kind().water_waves,
+            water_seconds: w.water_seconds,
             sky: w.color(weather::SKY),
             fog: w.color(weather::FOG),
             ambient: w.color(weather::AMBIENT),

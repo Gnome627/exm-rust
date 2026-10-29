@@ -66,6 +66,7 @@ fn ground_with_lights(color: vec3<f32>, tile: vec3<f32>, world: vec3<f32>, lit: 
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let tile = tile_color(in.world);
     let color = tile * ground_light(in.world) * shade(sun_visibility(in.world));
+    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
     return vec4<f32>(ground_with_lights(color, tile, in.world, in.world), 1.0);
 }
 

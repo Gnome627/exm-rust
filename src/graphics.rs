@@ -62,6 +62,7 @@ pub fn supported_samples() -> &'static [u32] {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
+    pub water_improved: bool,
     pub lighting: Lighting,
     pub reflections: Reflections,
     pub lights: Lights,
@@ -92,7 +93,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
+        Graphics { water_improved: false, lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
     }
 }
 
@@ -168,6 +169,7 @@ pub const CHOICES: &[Choice] = &[
         set: |g, i| g.filtering = i.min(FILTERING.len() - 1) as u32,
         allowed: always,
     },
+    Choice { key: "exm_water", label: "Вода", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
 ];
 
 impl Graphics {
@@ -247,7 +249,8 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        g.apply_str("lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0");
+        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0");
+        assert!(g.water_improved);
         assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1));
         assert!((g.brightness - 0.7).abs() < 1e-6);
         let mut back = Graphics::default();

@@ -7,6 +7,8 @@ pub mod film;
 pub mod gputime;
 mod grade;
 pub mod lights;
+pub mod water;
+mod planar;
 mod ssr;
 mod particles;
 mod post;
@@ -81,6 +83,8 @@ struct Globals {
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
 pub struct Look {
+    pub water_waves: water::Waves,
+    pub water_seconds: f32,
     pub sky: Vec3,
     pub fog: Vec3,
     pub ambient: Vec3,
@@ -516,8 +520,8 @@ pub struct Renderer {
     cliffs: Vec<BatchGpu>,
     /// Единичная матрица для геометрии, которая уже стоит в мировых координатах.
     identity: wgpu::Buffer,
-    water_pipeline: wgpu::RenderPipeline,
-    water: Option<(wgpu::Buffer, u32)>,
+    water: water::WaterPass,
+    water_reflection: planar::Planar,
     tracer_pipeline: wgpu::RenderPipeline,
     tracer_buffer: wgpu::Buffer,
     /// Отрезки трассеров на этот кадр.
@@ -896,7 +900,6 @@ struct ScenePipelines {
     model_two_sided: wgpu::RenderPipeline,
     road: wgpu::RenderPipeline,
     road_underlay: wgpu::RenderPipeline,
-    water: wgpu::RenderPipeline,
     tracer: wgpu::RenderPipeline,
 }
 
@@ -929,7 +932,6 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
             underlay: true,
             ..spec("road underlay", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
         }),
-        water: pipeline(device, format, samples, spec("water", include_str!("water.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
         tracer: pipeline(device, format, samples, spec("tracer", include_str!("tracer.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
 }
@@ -1322,7 +1324,7 @@ impl Renderer {
                 cache: None,
             })
         };
-        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, water: water_pipeline, tracer: tracer_pipeline } =
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
 
         let filtering = crate::graphics::Graphics::default().filtering;
@@ -1472,7 +1474,8 @@ impl Renderer {
         stats.textures = factory.textures.map.len();
 
         // --- Вода ---
-        let water = water_mesh(&device, level);
+        let water_reflection = planar::Planar::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
+        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tracers"),
             size: (MAX_TRACERS * 6 * 12) as u64,
@@ -1561,7 +1564,6 @@ impl Renderer {
             roads: road_batches,
             cliffs: cliff_batches,
             identity,
-            water_pipeline,
             tracer_pipeline,
             tracer_buffer,
             tracers: Vec::new(),
@@ -1570,6 +1572,7 @@ impl Renderer {
             smoke: Vec::new(),
             smoke_system: None,
             water,
+            water_reflection,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
             video_tex: None,
@@ -1633,6 +1636,7 @@ impl Renderer {
     /// Свет и туман погоды на время суток (`WeatherManager`): цвета, солнце, тени, туман, облака,
     /// звёзды. Фон кадра — цвет тумана (`SetFrameClearColor`).
     pub fn set_look(&mut self, look: &Look) {
+        self.water.weather(look.water_waves, look.water_seconds);
         self.globals.sun = look.sun.extend(0.0).into();
         self.globals.ambient = look.ambient.extend(1.0).into();
         self.globals.diffuse = look.diffuse.extend(1.0).into();
@@ -2935,8 +2939,9 @@ impl Renderer {
         let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout });
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
-        (self.road_pipeline, self.road_underlay_pipeline, self.water_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.water, p.tracer);
+        (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
+        self.water.set_samples(device, self.format, &self.globals_layout, samples);
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
@@ -3089,6 +3094,8 @@ impl Renderer {
             self.queue.write_buffer(&self.tracer_buffer, 0, bytemuck::cast_slice(&tracer_vertices));
         }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
+        let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr).then(|| self.water.plane(camera)).flatten();
+        self.water.prepare(&self.queue, self.graphics.water_improved, water_plane);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
         self.globals.forward = camera.forward().extend(0.0).into();
@@ -3222,6 +3229,7 @@ impl Renderer {
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
         }
+        if let Some(height) = water_plane { self.water_reflection.draw(self, &mut encoder, camera, height); }
         lap(2, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
         if !self.contours.is_empty() {
@@ -3372,11 +3380,7 @@ impl Renderer {
                 t.mark_pass(&mut pass, "обрывы и полотно дорог");
             }
 
-            if let Some((vertices, count)) = &self.water {
-                pass.set_pipeline(&self.water_pipeline);
-                pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.draw(0..*count, 0..1);
-            }
+            self.water.draw(&mut pass);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "вода");
             }

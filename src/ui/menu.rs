@@ -155,7 +155,7 @@ const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-const GFX_SLOTS: [(&str, &str, &str); 7] = [
+const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -163,6 +163,7 @@ const GFX_SLOTS: [(&str, &str, &str); 7] = [
     ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
+    ("cbEngineWater", "lblEngineWater", "emboss_cbEngineWater"),
 ];
 const TABS: [(&str, &str); 4] =[("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
 
@@ -1234,6 +1235,13 @@ impl Menu {
     /// Свои строки «Графики» под опциями (issue #26): «Огран. FPS» и «В фоне» — флажок (копия флажка вкладки «Игра»)
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
+        for (from, name) in [("cbWaterQuality", "cbEngineWater"), ("lblWaterQuality", "lblEngineWater"), ("emboss_cbWaterQuality", "emboss_cbEngineWater")] {
+            if let Some(s) = self.ui.find(video, from) {
+                let mut wnd = self.ui.wnds[s].clone();
+                (wnd.name, wnd.children) = (name.into(), Vec::new());
+                self.ui.add(wnd, video);
+            }
+        }
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         for (row, label) in [("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.

@@ -123,7 +123,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Нормаль, отражение и выборка кубической карты — до отбрасывания пикселя: производные и выборки текстур идут в
     // общем для всех пикселей порядке.
     var vn = normalize(in.normal);
-    if (!front) {
+    if (front == (g.options.w > 0.0)) {
         vn = -vn;
     }
     var n = vn;
@@ -269,5 +269,6 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (g.lights.x > 0.5) {
         ls = light_sum(in.world, n);
     }
+    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
     return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
 }
