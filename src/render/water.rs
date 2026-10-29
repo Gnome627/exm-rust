@@ -372,10 +372,12 @@ impl WaterPass {
             surf: [1.0, 0.0, 192.0 / 255.0, 0.0],
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
+        // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.
+        p.clock[0] = self.seconds * if improved { 0.4 } else { 1.0 };
         for layer in &self.layers {
             // В оригинале обе осцилляции используют tphase, хотя в XML есть и sphase.
-            p.surf[0] = layer.scale.value(self.seconds, layer.phase);
-            p.surf[1] = layer.shift.value(self.seconds, layer.phase);
+            p.surf[0] = layer.scale.value(p.clock[0], layer.phase);
+            p.surf[1] = layer.shift.value(p.clock[0], layer.phase);
             queue.write_buffer(&layer.buffer, 0, bytemuck::bytes_of(&p));
         }
     }

@@ -9,11 +9,15 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>
     var o: VsOut;
     o.world = pos + vec3<f32>(0.0, 0.025, 0.0);
     o.clip = g.view_proj * vec4<f32>(o.world, 1.0);
-    o.uv = vec2<f32>(select(uv.x, along / 12.0, w.clock.y > 0.5), w.surf.x * (uv.y + w.surf.y));
-    o.edge = uv.y;
+    // Решение пользователя 29.10.2026: в улучшенном режиме пена вдвое мельче,
+    // полоса вдвое уже. Сохраняем её береговой край и исходный режим retruxx.
+    let edge = select(uv.y, (uv.y - 0.5) * 2.0, w.clock.y > 0.5);
+    o.uv = vec2<f32>(select(uv.x, along / 6.0, w.clock.y > 0.5), w.surf.x * (edge + w.surf.y));
+    o.edge = edge;
     return o;
 }
 @fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.edge < 0.0) { discard; }
     let tex = textureSample(foam_tex, foam_sampler, in.uv);
     let edge = select(in.edge, smoothstep(0.0, 0.8, in.edge) * (0.75 + 0.25 * sin(w.clock.x * 1.2 + in.uv.x)), w.clock.y > 0.5);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
