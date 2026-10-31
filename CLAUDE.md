@@ -88,6 +88,12 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- #51, 31.10.2026: `TruxxUiManager::OnLeaveTown` рассылает `GE_LEAVE_TOWN` и игроку, и городу.
+  Пропуск события ломал создание нефтевоза в Кефе. `CapturePlayerVehicle` — функция самого
+  `server.lua`, передающая машину команде через `AddChild`; отдельного нативного API ей не нужно.
+  Проверка — `script::tests::kef_oil_vehicle_roundtrip` и снимки/логи `scratchpad/82-before.png`,
+  `82-after.png`, `82-before.log`, `82-after.log` (штатный выезд и ролик, без окна).
+
 Восстановленные исходники оригинала — приватный репозиторий `DeusExMachinaOrg/retruxxextra`
 (пользователь — участник, `gh` авторизован). **Туда ничего не коммитить.** Постоянный клон — `retruxxextra/` в
 корне игры (рядом с `engine/` и `data/`; корень — не git-репозиторий, в `engine` и `emagent` клон не входит). Смотреть

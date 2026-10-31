@@ -3154,6 +3154,12 @@ impl Drive {
             let prices = town.shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default();
             let map = sh.world.level_name.clone();
             sh.levels.save_prices(&map, &town.name, prices);
+            // `TruxxUiManager::OnLeaveTown`: оба события нужны скриптам карты. В частности,
+            // r4m1 `trCreateMolokovoz` создаёт нефтевоз и подписывается на конец пути выезда.
+            if let Some(player) = sh.world.player {
+                sh.world.raise("GE_LEAVE_TOWN", player);
+            }
+            sh.world.raise("GE_LEAVE_TOWN", town.entity);
         }
         // Конец `OnLeaveTown`: плёнка гаснет — уже после перезагрузки постэффектов погодой выше; возвращать после `Reload`
         // нечего, и тонировка остаётся погодной (у оригинала пропадала — `posteffects::PostEffects::start`).

@@ -3969,6 +3969,42 @@ mod tests {
         (game, script)
     }
 
+    /// Настоящие скрипты r4m1: выезд из Кефа создаёт нефтевоз, конец пути запускает ролик,
+    /// его завершение пересаживает игрока; второй ролик возвращает личную машину.
+    #[test]
+    fn kef_oil_vehicle_roundtrip() {
+        let (game, mut script) = r1m1();
+        let passed = script.leave_map("r4m1").unwrap();
+        let dir = game.root.join("data/maps/r4m1");
+        let mut world = World::load_after(&game, &dir, "r4m1", 8192.0, script.next_id());
+        world.put_passed(passed);
+        script.enter_map(world, false, &dir);
+        let mut inside = HashSet::new();
+        script.exec("TDeactivate('trStartMap'); TActivate('trCreateMolokovoz')");
+        let old = script.shared.borrow().world.player_vehicle().unwrap();
+        {
+            let mut sh = script.shared.borrow_mut();
+            let town = sh.world.find("TheKef").unwrap();
+            sh.world.raise("GE_LEAVE_TOWN", town);
+        }
+        script.update(0.1, &[], &mut inside);
+        let oil = script.shared.borrow().world.find("PlayerMolokovoz").expect("нефтевоз создан при выезде");
+        assert_eq!(script.shared.borrow().world.player_vehicle(), Some(old));
+        script.shared.borrow_mut().world.raise("GE_TARGET_REACHED", old);
+        script.update(0.1, &[], &mut inside);
+        script.update(0.2, &[], &mut inside);
+        assert_eq!(script.shared.borrow().report.fired.get("cinMolokovozFirst"), Some(&1), "конец выезда запустил ролик нефтевоза");
+        script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
+        script.update(0.1, &[], &mut inside);
+        assert_eq!(script.shared.borrow().world.player_vehicle(), Some(oil));
+        assert_eq!(script.shared.borrow().world.find("OilPlayerCar"), Some(old));
+        script.exec("TActivate('cinPlCarReturn_End')");
+        script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
+        script.update(0.1, &[], &mut inside);
+        assert_eq!(script.shared.borrow().world.player_vehicle(), Some(old));
+        assert!(script.shared.borrow().report.errors.is_empty(), "{:?}", script.shared.borrow().report.errors);
+    }
+
     /// Записать покидаемую карту сценой (`SaveVisitedMap`), как это делает бой: здесь — без физики.
     fn store_scene(game: &Game, script: &mut Script) {
         let triggers = script.trigger_states();
