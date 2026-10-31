@@ -88,6 +88,10 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- #53, 31.10.2026: `miscicons.xml` регистрирует `SPECIAL_WEAPON` как общую Invent_cell,
+  хотя в ресурсах есть отдельная `data/if/ico/InventoryDlg/specialweapon.dds` (HD-варианта нет).
+  `ui/slots.rs` предпочитает этот файл для спецоружия, иначе берёт иконку реестра.
+
 - Прицеп Кефа, 31.10.2026: оригинальный `AttachTrailer` создаёт прицеп с белонгом -1, затем
   `_AttachExistingTrailer` вызывает `LinkToParent` и прицеп наследует белонг тягача. При пересадке
   игрока `Player::AddChild` снова зовёт `LinkToParent`, а `Vehicle::SetBelong` передаёт новый белонг
