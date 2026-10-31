@@ -200,14 +200,7 @@ impl Slots {
                 }
             };
             let state = old.get(&(v, slot.clone())).copied().unwrap_or(State::Unselected);
-            // #53: отдельная подложка спецоружия есть в ресурсах игры, но miscicons.xml
-            // регистрирует для SPECIAL_WEAPON общую Invent_cell. Без файла остаётся иконка реестра.
-            let special_bg = game.root.join("data/if/ico/InventoryDlg/specialweapon.dds");
-            let bg = if world.items.resources.kind_of(&desc.resource, "SPECIAL_WEAPON") && special_bg.is_file() {
-                Some(special_bg)
-            } else {
-                ui.icon(&desc.resource)
-            };
+            let bg = ui.icon(&desc.resource);
             self.list.push(PartSlot { wnd, vehicle: v, bg, slot, obj, icon, edges, state, gadget: None });
             n += 1;
         }

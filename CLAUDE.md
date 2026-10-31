@@ -113,9 +113,10 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
   ЁЖ, дым и масло не выбирали модель во всех окнах предпросмотра. Проверка настоящих моделей —
   `special_weapon_previews_load_real_models`; снимки инвентаря `scratchpad/86-before.png`, `86-after.png`.
 
-- #53, 31.10.2026: `miscicons.xml` регистрирует `SPECIAL_WEAPON` как общую Invent_cell,
-  хотя в ресурсах есть отдельная `data/if/ico/InventoryDlg/specialweapon.dds` (HD-варианта нет).
-  `ui/slots.rs` предпочитает этот файл для спецоружия, иначе берёт иконку реестра.
+- #53, 31.10.2026: оригинальный `VehiclePartWnd::UpdateBg` берёт иконку по имени типа ресурса;
+  `miscicons.xml` регистрирует `SPECIAL_WEAPON` как общую Invent_cell. Лежащая рядом
+  `data/if/ico/InventoryDlg/specialweapon.dds` — мусорный меч из другой игры, её не использовать.
+  `ui/slots.rs` для всех гнёзд берёт `ui.icon` по типу ресурса, без отдельного пути для спецоружия.
 
 - Прицеп Кефа, 31.10.2026: оригинальный `AttachTrailer` создаёт прицеп с белонгом -1, затем
   `_AttachExistingTrailer` вызывает `LinkToParent` и прицеп наследует белонг тягача. При пересадке
