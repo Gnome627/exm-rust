@@ -278,7 +278,7 @@ impl VehicleView {
             if let Some(n) = cb.name {
                 ui.wnds[n].caption = part.map_or(String::new(), |p| super::iteminfo::full_name(ui, world, p));
             }
-            let (v, b) = (part.map(|p| part_stats(game, world, p)), base_part.map(|p| part_stats(game, world, p)));
+            let (v, b) = (part.map(|p| part_stats(game, world, p)), base_part.map(|p| part_stats_with_base(game, world, p, (!hacked).then_some(base_vehicle))));
             for &(name, w) in &cb.vals {
                 let Some(v) = v.as_ref() else {
                     ui.wnds[w].caption.clear();
@@ -441,10 +441,14 @@ struct PartStats {
 }
 
 fn part_stats(game: &Game, world: &World, part: i32) -> PartStats {
+    part_stats_with_base(game, world, part, None)
+}
+
+fn part_stats_with_base(game: &Game, world: &World, part: i32, base_vehicle: Option<i32>) -> PartStats {
     use crate::affix::{CONTROL, MAX_DURABILITY, MAX_SPEED, MAX_TORQUE};
     let proto = world.get(part).map_or(String::new(), |e| e.prototype.clone());
     let c = crate::garage::dur_coeffs(game, &proto);
-    let get = |id| crate::affix::get(world, part, id);
+    let get = |id| base_vehicle.map_or_else(|| crate::affix::get(world, part, id), |v| crate::gadgets::base_value(world, v, part, id));
     PartStats {
         coeffs: [c[0] as i32, c[1] as i32, c[2] as i32],
         durability: get(MAX_DURABILITY) as i32,
@@ -467,6 +471,31 @@ fn part_stat(p: &PartStats, name: &str) -> i32 {
         "wndTorqueVal" => p.torque,
         "wndControlVal" => p.control,
         _ => p.capacity,
+    }
+}
+
+#[cfg(test)]
+mod gadget_color_tests {
+    use super::*;
+
+    #[test]
+    fn cabin_torque_compares_against_value_without_gadget() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut w = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let v = w.player_vehicle().unwrap();
+        let cabin = w.create("bugCab02");
+        w.set_part(v, "CABIN", Some(cabin));
+        let g = w.create("additional_torque");
+        let slot = crate::gadgets::valid_slot(&w, v, g, None).unwrap();
+        assert!(crate::gadgets::add(&mut w, v, g, slot));
+        let current = part_stats(&game, &w, cabin);
+        let base = part_stats_with_base(&game, &w, cabin, Some(v));
+        assert!(current.torque > base.torque);
+        assert!(value_text(current.torque, base.torque, false, false, 0xffffffff).starts_with(&format!("@{GREEN:08x}")));
+        crate::gadgets::remove(&mut w, v, slot);
+        let after = part_stats(&game, &w, cabin);
+        assert_eq!(after.torque, base.torque);
+        assert!(!value_text(after.torque, base.torque, false, false, 0xffffffff).starts_with('@'));
     }
 }
 

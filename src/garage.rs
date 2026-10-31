@@ -697,6 +697,7 @@ fn stats_of(game: &Game, world: &World, vehicle: i32, parts: &std::collections::
     }
     // Объём бака — свойство шасси (гаджеты его меняют).
     if let Some(ch) = parts.get("CHASSIS").copied() {
+        s.max_health = val(ch, crate::affix::MAX_HEALTH) as i32;
         s.max_fuel = val(ch, MAX_FUEL) as i32;
     }
     let parts: f32 = parts.values().filter_map(|&o| world.get(o)).map(|e| game.prototype_f32(&e.prototype, "Mass").unwrap_or(0.0)).sum();
@@ -1256,6 +1257,71 @@ mod tests {
         }
         world.parts_changed.clear();
         (game, world, v)
+    }
+
+    #[test]
+    fn construction_gadget_changes_live_health_and_removal_clamps_it() {
+        let (game, mut w, v) = world_with_parts();
+        let cabin = w.create("bugCab02");
+        w.set_part(v, "CABIN", Some(cabin));
+        let chassis = w.part_in(v, "CHASSIS").unwrap();
+        let base = crate::affix::get(&w, chassis, crate::affix::MAX_HEALTH);
+        w.get_mut(v).unwrap().health = Some((base, base));
+        let g = w.create("additional_stability");
+        let slot = crate::gadgets::valid_slot(&w, v, g, None).unwrap();
+        assert!(crate::gadgets::add(&mut w, v, g, slot));
+        assert_eq!(w.get(v).unwrap().health, Some((base + 50.0, base + 50.0)));
+        assert_eq!(vehicle_stats(&game, &w, v).max_health, (base + 50.0) as i32);
+        assert_eq!(vehicle_base_stats(&game, &w, v).max_health, base as i32);
+        // Реальный урон живёт у машины, а не в старом значении Props шасси.
+        w.get_mut(v).unwrap().health = Some((25.0, base + 50.0));
+        crate::gadgets::remove(&mut w, v, slot);
+        assert_eq!(w.get(v).unwrap().health, Some((0.0, base)));
+        assert_eq!(crate::affix::get(&w, chassis, crate::affix::HEALTH), 0.0);
+    }
+
+    #[test]
+    fn tank_gadget_leaves_fuel_on_add_and_clamps_on_remove() {
+        let (_game, mut w, v) = world_with_parts();
+        let cabin = w.create("bugCab02");
+        w.set_part(v, "CABIN", Some(cabin));
+        let chassis = w.part_in(v, "CHASSIS").unwrap();
+        let base = crate::affix::get(&w, chassis, crate::affix::MAX_FUEL);
+        w.fuel.insert(v, (base * 0.5, base));
+        let g = w.create("additional_fuel_tank");
+        let slot = crate::gadgets::valid_slot(&w, v, g, None).unwrap();
+        assert!(crate::gadgets::add(&mut w, v, g, slot));
+        assert_eq!(w.fuel[&v], (base * 0.5, base * 1.5));
+        w.fuel.insert(v, (base * 1.5, base * 1.5));
+        crate::gadgets::remove(&mut w, v, slot);
+        assert_eq!(w.fuel[&v], (base, base));
+    }
+
+    #[test]
+    fn vehicle_gadgets_compare_speed_torque_armor_and_construction_to_base() {
+        let (game, mut w, v) = world_with_parts();
+        let cabin = w.create("bugCab02");
+        w.set_part(v, "CABIN", Some(cabin));
+        let chassis = w.part_in(v, "CHASSIS").unwrap();
+        let max = crate::affix::get(&w, chassis, crate::affix::MAX_HEALTH);
+        w.get_mut(v).unwrap().health = Some((max, max));
+        let original = vehicle_stats(&game, &w, v);
+        for proto in ["add_speed_and_torque", "additional_durability", "additional_stability"] {
+            let g = w.create(proto);
+            let slot = crate::gadgets::valid_slot(&w, v, g, None).unwrap();
+            assert!(crate::gadgets::add(&mut w, v, g, slot));
+            let current = vehicle_stats(&game, &w, v);
+            let base = vehicle_base_stats(&game, &w, v);
+            assert_eq!((base.max_speed, base.torque, base.max_durability, base.max_health), (original.max_speed, original.torque, original.max_durability, original.max_health));
+            match proto {
+                "add_speed_and_torque" => { assert!(current.max_speed > base.max_speed); assert!(current.torque > base.torque); }
+                "additional_durability" => assert!(current.max_durability > base.max_durability),
+                _ => assert!(current.max_health > base.max_health),
+            }
+            crate::gadgets::remove(&mut w, v, slot);
+            let after = vehicle_stats(&game, &w, v);
+            assert_eq!((after.max_speed, after.torque, after.max_durability, after.max_health), (original.max_speed, original.torque, original.max_durability, original.max_health));
+        }
     }
 
     #[test]

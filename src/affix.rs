@@ -139,6 +139,18 @@ pub fn default(world: &World, proto: &str, id: u8) -> Option<(f32, bool)> {
 /// Текущее значение свойства объекта (`GetPropertyById`).
 pub fn get(world: &World, obj: i32, id: u8) -> f32 {
     let Some(e) = world.get(obj) else { return 0.0 };
+    // `Vehicle::GetHealth/GetFuel` делегируют шасси. В нашем реестре живые значения
+    // хранятся у машины; свойства шасси должны читать тот же источник.
+    if e.class == "Chassis" {
+        if let Some(vehicle) = e.parent.filter(|&v| world.get(v).is_some_and(|e| matches!(e.kind, crate::world::Kind::Vehicle(_)))) {
+            let value = match id {
+                HEALTH | MAX_HEALTH => world.get(vehicle).and_then(|e| e.health),
+                FUEL | MAX_FUEL => world.fuel.get(&vehicle).copied(),
+                _ => None,
+            };
+            if let Some((cur, max)) = value { return if matches!(id, HEALTH | FUEL) { cur } else { max }; }
+        }
+    }
     if matches!(id, DURABILITY | MAX_DURABILITY) {
         if let Some((cur, max)) = e.health {
             return if id == DURABILITY { cur } else { max };
@@ -152,6 +164,20 @@ pub fn get(world: &World, obj: i32, id: u8) -> f32 {
 
 /// Записать свойство (`SetPropertyById`).
 pub fn set(world: &mut World, obj: i32, id: u8, value: f32) {
+    let vehicle = world.get(obj).filter(|e| e.class == "Chassis").and_then(|e| e.parent)
+        .filter(|&v| world.get(v).is_some_and(|e| matches!(e.kind, crate::world::Kind::Vehicle(_))));
+    if let Some(vehicle) = vehicle.filter(|_| matches!(id, HEALTH | MAX_HEALTH | FUEL | MAX_FUEL)) {
+        let (cur_id, max_id) = if matches!(id, HEALTH | MAX_HEALTH) { (HEALTH, MAX_HEALTH) } else { (FUEL, MAX_FUEL) };
+        let (cur, max) = (get(world, obj, cur_id), get(world, obj, max_id));
+        // `Chassis::SetPropertyById`: текущее — setUnsafe; максимум — Numeric::set,
+        // ограничивающий текущее значение. Порядок нужен ApplyToObj при изменении максимума.
+        let pair = if id == cur_id { (value, max) } else { (cur.clamp(0.0, value.max(0.0)), value.max(0.0)) };
+        if matches!(id, HEALTH | MAX_HEALTH) {
+            world.get_mut(vehicle).unwrap().health = Some(pair);
+        } else {
+            world.fuel.insert(vehicle, pair);
+        }
+    }
     if matches!(id, DURABILITY | MAX_DURABILITY) {
         if let Some(e) = world.get_mut(obj) {
             let (mut cur, mut max) = e.health.unwrap_or((0.0, 0.0));

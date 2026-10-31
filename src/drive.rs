@@ -11158,6 +11158,8 @@ pub(crate) const PART_PROPS: [u8; 10] = [crate::affix::DAMAGE, crate::affix::FIR
 /// `apply_part_props` по значениям: `changed(гнездо, свойство)` — изменённое свойство части в этом гнезде.
 fn apply_part_values(game: &Game, spec: &mut vehicle::VehicleSpec, changed: impl Fn(&str, u8) -> Option<f32>) {
     use crate::affix::{ACCURACY, CHARGE_SIZE, CONTROL, DAMAGE, FIRING_RANGE, FIRING_RATE, FUEL_CONSUMPTION, MAX_SPEED, MAX_TORQUE, RECHARGING_TIME};
+    if let Some(max) = changed("CHASSIS", crate::affix::MAX_HEALTH) { spec.max_health = max.max(0.0); }
+    if let Some(max) = changed("CHASSIS", crate::affix::MAX_FUEL) { spec.engine.max_fuel = max.max(0.0); }
     for g in &mut spec.guns {
         let slot = g.slot.clone();
         if let Some(v) = changed(&slot, DAMAGE) {
