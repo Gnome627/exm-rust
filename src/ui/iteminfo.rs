@@ -252,6 +252,11 @@ fn gun_proto<'a>(world: &'a World, proto: &'a str) -> &'a str {
 /// первой (`GetFiringRate`, `GetFiringRange`, `GetChargeSize`…). Аффиксов у составных нет (`ApplyAffixes="false"`).
 fn gun_num(world: &World, obj: i32, proto: &str, id: u8) -> f32 {
     let halves = world.items.compound_parts(proto);
+    if !halves.is_empty() {
+        if let Some(value) = world.props.get(&obj).and_then(|p| p.values.get(&id)) {
+            return *value * if id == affix::DAMAGE { halves.len() as f32 } else { 1.0 };
+        }
+    }
     let value = |p: &str| affix::default(world, p, id).map_or(0.0, |d| d.0);
     match halves.first() {
         None => affix::get(world, obj, id),
@@ -511,6 +516,14 @@ pub fn paint(ui: &Ui, rows: &[Row], mouse: (f32, f32), cursor_h: f32, out: &mut 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compound_tooltip_uses_modified_reload() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut world = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let gun = world.create("hailSideGun");
+        crate::affix::set(&mut world, gun, crate::affix::RECHARGING_TIME, 2.75);
+        assert_eq!(super::gun_num(&world, gun, "hailSideGun", crate::affix::RECHARGING_TIME), 2.75);
+    }
     use super::*;
     use crate::combat::Rand;
     use crate::world::Counter;

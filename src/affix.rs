@@ -52,6 +52,8 @@ const PART_CLASSES: &[&str] = &["CompoundGun", "Cabin", "Basket", "Chassis", "Wh
 
 /// Номер свойства по имени у класса (`GetPropertyId`: свой набор класса, потом предков).
 pub fn property_id(class: &str, name: &str) -> Option<u8> {
+    // `Obj::LessNoCaseCStr`: таблицы свойств оригинала не различают регистр.
+    let name = DEFAULTED.iter().map(|&id| property_name(id)).find(|n| n.eq_ignore_ascii_case(name))?;
     let gun = GUN_CLASSES.contains(&class);
     let part = gun || PART_CLASSES.contains(&class);
     let id = match name {
@@ -126,6 +128,11 @@ pub struct Props {
 
 /// Значение свойства по прототипу (посчитанное при загрузке).
 pub fn default(world: &World, proto: &str, id: u8) -> Option<(f32, bool)> {
+    if matches!(id, DAMAGE | FIRING_RATE | FIRING_RANGE | ACCURACY | CHARGE_SIZE | RECHARGING_TIME | SHELLS_IN_POOL) {
+        if let Some((_, first)) = world.items.compound_parts(proto).first() {
+            return world.affixes.defaults.get(&first.to_ascii_lowercase()).and_then(|d| d.get(&id)).copied();
+        }
+    }
     world.affixes.defaults.get(&proto.to_ascii_lowercase()).and_then(|d| d.get(&id)).copied()
 }
 

@@ -1258,6 +1258,43 @@ mod tests {
         (game, world, v)
     }
 
+    #[test]
+    fn combined_cooling_gadget_changes_reload_and_restores_it() {
+        let (_game, mut world, vehicle) = world_with_parts();
+        let gun = world.parts_of(vehicle).into_iter().find(|(s, _)| s.contains("GUN")).unwrap().1;
+        let before = crate::affix::get(&world, gun, crate::affix::RECHARGING_TIME);
+        let gadget = world.create("cooling_system_guns_and_firing_rate_guns");
+        let slot = crate::gadgets::valid_slot(&world, vehicle, gadget, None).unwrap();
+        assert!(crate::gadgets::add(&mut world, vehicle, gadget, slot));
+        let after = crate::affix::get(&world, gun, crate::affix::RECHARGING_TIME);
+        assert!((after - before * 0.7).abs() < 0.001, "{before} -> {after}");
+        assert!((crate::gadgets::base_value(&world, vehicle, gun, crate::affix::RECHARGING_TIME) - before).abs() < 0.001);
+        crate::gadgets::remove(&mut world, vehicle, slot);
+        assert!((crate::affix::get(&world, gun, crate::affix::RECHARGING_TIME) - before).abs() < 0.001);
+    }
+
+    #[test]
+    fn cooling_gadget_changes_compound_reload() {
+        let (_game, mut world, vehicle) = world_with_parts();
+        let gun = world.create("hailSideGun");
+        world.set_part(vehicle, "BASKET_SIDE_GUN_0", Some(gun));
+        let first = world.items.compound_parts("hailSideGun")[0].1.clone();
+        let base = crate::affix::default(&world, &first, crate::affix::RECHARGING_TIME).unwrap().0;
+        let gadget = world.create("cooling_system_explosion");
+        let slot = crate::gadgets::valid_slot(&world, vehicle, gadget, None).unwrap();
+        assert!(crate::gadgets::add(&mut world, vehicle, gadget, slot));
+        let after = crate::affix::get(&world, gun, crate::affix::RECHARGING_TIME);
+        assert!((after - base * 0.8).abs() < 0.001, "{base} -> {after}");
+        let mut saved = crate::formats::xml::Element::new("Part");
+        crate::save::write_props(&world, gun, &mut saved);
+        let restored = world.create("hailSideGun");
+        world.load_props(&saved, restored);
+        assert!((crate::affix::get(&world, restored, crate::affix::RECHARGING_TIME) - after).abs() < 0.001, "перезарядка сохраняется и загружается");
+        assert!((crate::gadgets::base_value(&world, vehicle, gun, crate::affix::RECHARGING_TIME) - base).abs() < 0.001);
+        crate::gadgets::remove(&mut world, vehicle, slot);
+        assert!((crate::affix::get(&world, gun, crate::affix::RECHARGING_TIME) - base).abs() < 0.001);
+    }
+
     /// Орудие из кузова встаёт в гнездо кабины, прежнее уходит в кузов; снятое ложится на клетку.
     #[test]
     fn gun_into_cabin_slot() {

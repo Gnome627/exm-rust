@@ -1009,7 +1009,12 @@ impl World {
         let proto = self.entities[id as usize].prototype.clone();
         let (mut cur, mut max) = (None, None);
         for (k, v) in &obj.attrs {
-            let Some(pid) = crate::affix::property_id(&class, k) else { continue };
+            // Runtime составной установки хранит общие значения её половинок, как и бой.
+            let pid = crate::affix::property_id(&class, k).or_else(|| {
+                let (_, first) = self.items.compound_parts(&proto).first()?;
+                crate::affix::property_id(self.classes.get(&first.to_ascii_lowercase())?, k)
+            });
+            let Some(pid) = pid else { continue };
             let Ok(v) = v.trim().parse::<f32>() else { continue };
             match pid {
                 crate::affix::DURABILITY => cur = Some(v),

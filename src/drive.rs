@@ -11124,6 +11124,34 @@ fn apply_part_props(game: &Game, spec: &mut vehicle::VehicleSpec, w: &world::Wor
     apply_part_values(game, spec, |slot, id| parts.get(slot).and_then(|obj| w.props.get(obj)).and_then(|p| p.values.get(&id)).copied());
 }
 
+#[cfg(test)]
+mod reload_gadget_tests {
+    use super::*;
+
+    #[test]
+    fn cooling_reaches_both_compound_guns_in_combat_spec() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut w = world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let v = w.player_vehicle().unwrap();
+        for (slot, proto) in generator::default_parts(&game, "Ural01") {
+            let part = w.create(&proto);
+            w.set_part(v, &slot, Some(part));
+        }
+        let gun = w.create("hailSideGun");
+        w.set_part(v, "BASKET_SIDE_GUN_0", Some(gun));
+        let gadget = w.create("cooling_system_explosion");
+        let slot = crate::gadgets::valid_slot(&w, v, gadget, None).unwrap();
+        assert!(crate::gadgets::add(&mut w, v, gadget, slot));
+        let mut spec = vehicle::build_with(&game, "Ural01", &[("BASKET_SIDE_GUN_0".into(), "hailSideGun".into())]).unwrap();
+        let before: Vec<f32> = spec.guns.iter().filter(|g| g.slot == "BASKET_SIDE_GUN_0").map(|g| g.recharging_time).collect();
+        assert_eq!(before.len(), 2);
+        apply_part_props(&game, &mut spec, &w, &w.parts_of(v));
+        for (gun, base) in spec.guns.iter().filter(|g| g.slot == "BASKET_SIDE_GUN_0").zip(before) {
+            assert!((gun.recharging_time - base * 0.8).abs() < 0.001);
+        }
+    }
+}
+
 /// Свойства частей, которые меняют числа машины (`apply_part_values`): их шлёт сеть призраку (`net::Outfit::props`).
 pub(crate) const PART_PROPS: [u8; 10] = [crate::affix::DAMAGE, crate::affix::FIRING_RATE, crate::affix::FIRING_RANGE, crate::affix::ACCURACY, crate::affix::CHARGE_SIZE, crate::affix::RECHARGING_TIME, crate::affix::MAX_TORQUE, crate::affix::CONTROL, crate::affix::FUEL_CONSUMPTION, crate::affix::MAX_SPEED];
 

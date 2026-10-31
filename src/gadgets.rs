@@ -210,12 +210,10 @@ fn apply_to_part(world: &mut World, gadget_proto: &str, part: i32, enable: bool)
                         apply_obj(world, part, m, enable);
                     }
                 } else if class == "CompoundGun" {
-                    let guns: Vec<i32> = world.get(part).map_or(Vec::new(), |e| e.children.clone());
-                    let compound_firing = guns.iter().find_map(|&g| world.get(g).and_then(|x| world.gadget_db.firing.get(&x.prototype.to_ascii_lowercase()).cloned()));
+                    let compound_firing = world.items.compound_parts(&proto).first().and_then(|(_, p)| world.gadget_db.firing.get(&p.to_ascii_lowercase())).cloned();
                     if compound_firing.as_ref() == Some(f) {
-                        for g in guns {
-                            apply_obj(world, g, m, enable);
-                        }
+                        // Половинки боя читают свойства общего гнезда (`apply_part_values`).
+                        apply_obj(world, part, m, enable);
                     }
                 }
             }
@@ -228,8 +226,7 @@ fn apply_to_part(world: &mut World, gadget_proto: &str, part: i32, enable: bool)
 /// наибольшего здоровья текущее растёт в той же доле), прибавка — к значению (и к текущему).
 fn apply_obj(world: &mut World, obj: i32, m: &Mod, enable: bool) {
     use crate::affix::{get, set, DURABILITY, HEALTH, MAX_DURABILITY, MAX_HEALTH};
-    let Some(e) = world.get(obj) else { return };
-    let (proto, class) = (e.prototype.clone(), e.class.clone());
+    let Some((proto, class)) = property_target(world, obj, &m.property) else { return };
     let Some(id) = crate::affix::property_id(&class, &m.property) else {
         println!("Error: attempt to apply gadget for property '{}' of {proto}", m.property);
         return;
@@ -262,12 +259,23 @@ fn apply_obj(world: &mut World, obj: i32, m: &Mod, enable: bool) {
     set(world, obj, id, new);
 }
 
+/// У составной установки свойства орудия — первой половинки (`CompoundGun::_GetFirstGun`).
+/// В бою обе половинки используют значения общего объекта установки.
+fn property_target(world: &World, obj: i32, property: &str) -> Option<(String, String)> {
+    let e = world.get(obj)?;
+    if crate::affix::property_id(&e.class, property).is_some() {
+        return Some((e.prototype.clone(), e.class.clone()));
+    }
+    let proto = world.items.compound_parts(&e.prototype).first().map_or(e.prototype.as_str(), |(_, p)| p.as_str());
+    let class = world.classes.get(&proto.to_ascii_lowercase()).cloned().unwrap_or_else(|| e.class.clone());
+    Some((proto.to_string(), class))
+}
+
 /// Значение свойства без правок гаджетов машины (`GetBasePropertyValFromObjImpl`): из значения вычитается каждая
 /// применимая правка (множитель — доля значения прототипа).
 pub fn base_value(world: &World, vehicle: i32, obj: i32, id: u8) -> f32 {
     let mut value = crate::affix::get(world, obj, id);
-    let Some(e) = world.get(obj) else { return value };
-    let (proto, class) = (e.prototype.clone(), e.class.clone());
+    let Some((proto, class)) = property_target(world, obj, crate::affix::property_name(id)) else { return value };
     let base = crate::affix::default(world, &proto, id).map_or(0.0, |d| d.0);
     let res = world.items.resource_of(&proto).map(str::to_string);
     for (_, g) in of(world, vehicle) {
