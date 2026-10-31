@@ -718,7 +718,9 @@ impl Manager {
                         .iter()
                         .filter(|e| e.class == "Vehicle" && e.alive && e.holder.is_none() && matches!(e.kind, Kind::Vehicle(Some(_))))
                         .filter(|e| e.belong == 1002 || e.belong == 1005)
-                        .filter(|e| !e.name.is_empty() && self.full_names.get(&e.name.to_ascii_lowercase()).is_some_and(|f| !f.is_empty()))
+                        // hta.exe 0x6f095d/0x6f099d: принимается пустое имя ИЛИ пустой FullName.
+                        // В восстановленном Town::_GenerateDynamicQuest это условие перевёрнуто.
+                        .filter(|e| e.name.is_empty() || self.full_names.get(&e.name.to_ascii_lowercase()).is_none_or(|f| f.is_empty()))
                         .map(|e| e.id)
                         .collect();
                     if candidates.is_empty() {
@@ -1048,6 +1050,46 @@ mod tests {
         let dir = game.root.join("data/maps/r1m1");
         let world = World::load(&game, &dir, "r1m1", 4096.0);
         Script::new(&game.root, world, &dir).expect("скрипты")
+    }
+
+    #[test]
+    fn destroy_quest_names_unnamed_bandits() {
+        let s = south();
+        let mut sh = s.shared.borrow_mut();
+        let sh = &mut *sh;
+        let town = sh.world.find("TheTown").unwrap();
+        let bandits: Vec<_> = sh.world.entities.iter().filter(|e| e.class == "Vehicle" && matches!(e.belong, 1002 | 1005)).map(|e| e.id).collect();
+        assert!(bandits.len() >= 2);
+        for &id in &bandits {
+            sh.world.get_mut(id).unwrap().kind = Kind::Vehicle(None);
+        }
+        let target = bandits[0];
+        let story = bandits[1];
+        sh.world.rename(target, "UnnamedBandit");
+        sh.world.rename(story, "StoryBandit");
+        for id in [target, story] {
+            sh.world.get_mut(id).unwrap().kind = Kind::Vehicle(Some(0));
+        }
+        // Первая попытка после проверки вероятности должна выбрать уничтожение.
+        let seed = (0..1000).find(|&seed| {
+            let mut rand = crate::combat::Rand::new(seed);
+            rand.unit();
+            4 * rand.next() / 0x8000 == 0
+        }).unwrap();
+        with(sh, |m, sh| {
+            m.probability = 1.0;
+            m.names = vec!["u1".into()];
+            m.full_names.insert("storybandit".into(), "Сюжетный персонаж".into());
+            m.towns.get_mut(&town).unwrap().generated = false;
+            sh.rand = crate::combat::Rand::new(seed);
+            m.generate(sh, town);
+            let q = m.quests.values().find(|q| q.kind == Type::Destroy).expect("поручение на безымянного бандита");
+            assert_eq!(q.target, target);
+            assert_eq!(q.target_name, "u1");
+            assert_eq!(sh.world.get(target).unwrap().name, "u1");
+            assert_eq!(sh.world.get(story).unwrap().name, "StoryBandit");
+            assert!(m.names.is_empty(), "имя использовано один раз");
+        });
     }
 
     #[test]
