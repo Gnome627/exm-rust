@@ -927,19 +927,20 @@ impl Physics {
     /// обломки, сорванные объекты — луч не замечает (`InfoCone::TraceTo`).
     /// Земля под машиной (`GetHeightWithCollisions(x, z, forVehicle = true)` → `TraceLine` с `smartCollideWithTowns`):
     /// луч сверху с 3000 м по неподвижному, но модель города он проходит по слоям — из её касаний берётся N-е с конца
-    /// (`NumCollisionLayersBelowVehicle`, 0 — как обычная преграда). Так машина встаёт на нижний слой города (въезд в
+    /// (`NumCollisionLayersBelowVehicle`; при 0 город опоры не даёт). Так машина встаёт на нижний слой города (въезд в
     /// туннель Минина), а не на крышу над ним. Высота земли или `None`.
     pub fn ground_for_vehicle(&self, x: f32, z: f32) -> Option<f32> {
         const TOP: f32 = 3000.0;
         const MAX: f32 = TOP + 100.0;
         let ray = Ray::new(Point3::new(x, TOP, z), -Vector3::y());
-        let towns = |c: ColliderHandle| self.town_layers.get(&c).is_some_and(|&n| n > 0);
-        let fixed = |h: ColliderHandle, c: &Collider| !towns(h) && !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
+        // `TraceLine` с `smartCollideWithTowns`: любой Town из обычного луча исключается. При нуле
+        // слоев он вообще не даёт опоры (Марецция), иначе — отдельный выбор N-го касания с конца.
+        let fixed = |h: ColliderHandle, c: &Collider| !self.town_layers.contains_key(&h) && !c.parent().is_some_and(|b| !self.bodies[b].is_fixed());
         let groups = InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2));
         let mut best = self.q_cast_ray(&ray, MAX, true, QueryFilter::default().groups(groups).predicate(&fixed)).map(|(_, toi)| toi);
         // Все касания луча с моделью города (у сетки — каждая грань, как `dCollide` луча с сеткой), по расстановкам.
         let mut by_town: HashMap<usize, (u32, Vec<f32>)> = HashMap::new();
-        let only_towns = |h: ColliderHandle, _: &Collider| towns(h);
+        let only_towns = |h: ColliderHandle, _: &Collider| self.town_layers.get(&h).is_some_and(|&n| n > 0);
         self.q_intersections_with_ray(&ray, MAX, true, QueryFilter::default().groups(groups).predicate(&only_towns), |h, first| {
             let (Some(c), Some(&layers), Some(&index)) = (self.colliders.get(h), self.town_layers.get(&h), self.solid_colliders.get(&h)) else { return true };
             let hits = &mut by_town.entry(index).or_insert((layers, Vec::new())).1;
@@ -2824,6 +2825,23 @@ mod tests {
         let boxes = geom_shapes(&model, Vec3::ONE);
         println!("ратуша: сетка {} треугольников, примитивов {}", mesh.triangles.len(), boxes.len());
         assert!(!boxes.is_empty());
+    }
+
+    /// Марецция с `NumCollisionLayersBelowVehicle=0`: при постановке машины луч пропускает модель города,
+    /// а не ставит её на крышу (`TraceLine` с `smartCollideWithTowns`, issue #45).
+    #[test]
+    fn town_without_collision_layers_is_not_roof() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r2m2").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        physics.refresh_queries(true);
+        let (x, z) = (1829.361, 3300.456);
+        let ground = physics.ground_for_vehicle(x, z).expect("опора");
+        let terrain = level.terrain.height(x, z);
+        println!("Марецция: опора {ground}, рельеф {terrain}");
+        assert!(ground <= terrain + 2.0, "модель города стала крышей под машиной: {ground} при рельефе {terrain}");
     }
 
     /// Город Минин на `r1m3` (`TownMinin`, модель `minintown`): твёрдый — луч сверху на центр упирается в него.
