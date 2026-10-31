@@ -88,6 +88,12 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- #55, 31.10.2026: `GE_END_CINEMATIC` приходит в начале `CINEMATIC_EXIT_FADE_IN`. Если скрипт
+  сразу открывает `MsgManager:ShowMsgBox` (концовка `cinPlate_FullEnd` на r4m2), пауза мира не
+  должна останавливать это выходное затемнение: иначе окно невидимо под чёрным экраном и ответ
+  невозможен. `Drive::cinematic_exit_fade` разрешает ход только этой стадии; остальной мир стоит.
+  Полный прогон: сообщение 8901 → Enter → `ShowDeathMenu`, снимки `scratchpad/89-ending-*`.
+
 - #50, 31.10.2026: свойства шасси Health/MaxHealth/Fuel/MaxFuel должны читать и менять
   живые значения машины (у оригинала Vehicle делегирует шасси; у нас хранение обратное).
   `Chassis::SetPropertyById`: текущие значения — setUnsafe, максимумы — Numeric::set

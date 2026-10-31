@@ -3746,6 +3746,12 @@ impl Drive {
         self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.mode == crate::cinematic::Mode::Cinematic)
     }
 
+    /// Выходное затемнение последнего ролика: оно идёт и под модальным окном (`HandleCinematic` — по
+    /// немасштабированному времени кадра), иначе сообщение из `GE_END_CINEMATIC` остаётся под чёрным экраном.
+    pub fn cinematic_exit_fade(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.state == crate::cinematic::State::ExitFadeIn)
+    }
+
     /// Пора меню гибели (`OnGameModeChanged`: из катсцены в игру при погибшем игроке): игрок погиб, облёт остова
     /// (`PlayerDead`) позван и кончился.
     pub fn death_menu_due(&self) -> bool {

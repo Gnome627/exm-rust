@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.112";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.113";
 
 mod camera;
 mod cinematic;
@@ -1028,7 +1028,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let prof_before = drive.prof;
                     // Окно снаряжения и город ставят игру на паузу; катсцена идёт и в городе
                     // (`HandleCinematic` с настоящим временем кадра), а в паузе вне его — стоит. Окно
-                    // сообщения триггера держит всё (`DoModal` с паузой).
+                    // сообщения триггера держит мир (`DoModal` с паузой), но выходное затемнение заканчивается:
+                    // иначе сообщение концовки r4m2 остаётся под чёрным экраном (issue #55).
                     // Меню игры ставит на паузу всё (`SetGameMenuMode`, модальное окно).
                     // Справка — модальное окно, как окно сообщения.
                     // В сети — как в окне (`net_live` в `App::update`): меню, пауза, справка, снаряжение и город мир не держат.
@@ -1036,7 +1037,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let modal = drive.modal() || (!net_live && (menu.pauses() || drive.paused || hud.help_open()));
                     let held = hud.inventory_open() && !net_live;
                     let paused = (held && drive.in_town.is_none()) || modal;
-                    drive.cinematic_frame(if paused { 0.0 } else { physics::STEP }, false);
+                    drive.cinematic_frame(if paused && !drive.cinematic_exit_fade() { 0.0 } else { physics::STEP }, false);
                     if let Some(net) = &mut net {
                         net.frame(&mut drive, &level.name, game);
                         net_chores(game, &drive, &mut renderer, &camera, net, &mut net_autosave);
@@ -2279,8 +2280,9 @@ impl App {
                     drive.paused_tick(&self.game, &self.level);
                 }
             }
-            // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит.
-            drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) { 0.0 } else { dt }, false);
+            // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит, кроме
+            // выходного затемнения: сообщение из `GE_END_CINEMATIC` не должно держать чёрный экран (issue #55).
+            drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) && !drive.cinematic_exit_fade() { 0.0 } else { dt }, false);
             let t = Instant::now();
             if let Some(net) = &mut self.net {
                 net.frame(drive, &self.level.name, &self.game);

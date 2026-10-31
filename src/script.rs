@@ -4205,6 +4205,32 @@ mod tests {
         assert!(g.get::<Value>("__v2").unwrap().is_nil());
     }
 
+    /// Концовка у тарелки r4m2: после второй катсцены сообщение 8901 ждёт ответа, затем скрипт просит Game Over.
+    #[test]
+    fn r4m2_ending_message_then_death_menu() {
+        let (game, mut script) = r1m1();
+        let passed = script.leave_map("r4m2").unwrap();
+        let dir = game.root.join("data/maps/r4m2");
+        let mut world = World::load_after(&game, &dir, "r4m2", 8192.0, script.next_id());
+        world.put_passed(passed);
+        script.enter_map(world, false, &dir);
+        for t in &mut script.shared.borrow_mut().triggers { t.state = State::Off; }
+        let mut inside = HashSet::new();
+        script.exec("TActivate('cinPlateFirst')");
+        script.update(0.2, &[], &mut inside);
+        script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
+        script.update(0.1, &[], &mut inside);
+        script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
+        script.update(0.1, &[], &mut inside);
+        assert!(script.waiting(), "концовка ждёт ответа на сообщение: сработали {:?}, ошибки {:?}", script.shared.borrow().report.fired, script.shared.borrow().report.errors);
+        let ask = script.shared.borrow_mut().ask.take().expect("сообщение 8901");
+        assert_eq!(ask.id, 8901);
+        assert!(!script.shared.borrow().death_menu, "Game Over — только после ответа");
+        script.answer(1);
+        assert!(script.shared.borrow().death_menu, "после ответа открывается Game Over");
+        assert!(script.shared.borrow().report.errors.is_empty(), "{:?}", script.shared.borrow().report.errors);
+    }
+
     /// Окно сообщения в триггере (`SpawnMessageBox` → `MsgManager:ShowMsgBox`): сопрограмма уступает,
     /// интерфейс получает строку 8801 с двумя кнопками, ответ продолжает триггер с номером кнопки.
     #[test]
