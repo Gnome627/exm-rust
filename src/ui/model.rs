@@ -589,5 +589,22 @@ impl ModelWnd {
 
 /// Классы орудий (`ai::Gun` и потомки).
 pub fn is_gun_class(class: &str) -> bool {
-    matches!(class, "Gun" | "BulletLauncher" | "RocketLauncher" | "RocketVolleyLauncher" | "Mortar" | "MortarVolleyLauncher" | "PlasmaBunchLauncher" | "ThunderboltLauncher" | "TurboAccelerationPusher")
+    matches!(class, "Gun" | "BulletLauncher" | "RocketLauncher" | "RocketVolleyLauncher" | "Mortar" | "MortarVolleyLauncher" | "PlasmaBunchLauncher" | "ThunderboltLauncher" | "TurboAccelerationPusher" | "MinePusher" | "LocationPusher")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_weapon_previews_load_real_models() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        register(&game);
+        for prototype in ["minePusher", "minePusher_1", "minePusher_2", "Smoke", "engineOilPusher", "someTurboAccelerationPusher"] {
+            let mut view = ModelWnd::new(0, Framing::Item, ITEM_HAND_VELOCITY, false, 0xffffffff);
+            assert!(view.show_prototype(&game, prototype), "{prototype}: модель предпросмотра не выбрана");
+            assert!(!view.nodes.is_empty());
+            assert!(view.aabb.0.is_finite() && view.aabb.1.is_finite(), "{prototype}: габариты модели");
+        }
+    }
 }

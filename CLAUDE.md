@@ -88,6 +88,11 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- #54, 31.10.2026: `ContextModelWnd` оригинала проверяет наследование от `Gun`, включая
+  `MinePusher` и `LocationPusher`. Наш список `ui::model::is_gun_class` пропускал оба класса —
+  ЁЖ, дым и масло не выбирали модель во всех окнах предпросмотра. Проверка настоящих моделей —
+  `special_weapon_previews_load_real_models`; снимки инвентаря `scratchpad/86-before.png`, `86-after.png`.
+
 - #53, 31.10.2026: `miscicons.xml` регистрирует `SPECIAL_WEAPON` как общую Invent_cell,
   хотя в ресурсах есть отдельная `data/if/ico/InventoryDlg/specialweapon.dds` (HD-варианта нет).
   `ui/slots.rs` предпочитает этот файл для спецоружия, иначе берёт иконку реестра.
