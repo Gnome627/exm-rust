@@ -898,8 +898,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     if prop == "belong" {
-                        if let Some(e) = sh.world.get_mut(id) {
-                            e.belong = m.apply(e.belong as f32, e.belong as f32) as i32;
+                        if let Some(belong) = sh.world.get(id).map(|e| e.belong) {
+                            sh.world.set_belong(id, m.apply(belong as f32, belong as f32) as i32);
                         }
                     } else {
                         sh.world.commands.push(Command::Modify(id, prop, m));
@@ -907,9 +907,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(())
                 }),
                 "SetBelong" => f!(move |lua, (_, b): (Value, i32)| {
-                    if let Some(e) = shared(lua).borrow_mut().world.get_mut(id) {
-                        e.belong = b;
-                    }
+                    shared(lua).borrow_mut().world.set_belong(id, b);
                     Ok(())
                 }),
                 "GetPosition" => f!(move |lua, _: Value| {
@@ -1135,6 +1133,20 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     let parent = shared(lua).borrow().world.get(id).and_then(|e| e.parent);
                     object(lua, parent)
                 }),
+                // `Player::GetHealth` / `GetMaxHealth`: здоровье текущей машины, без машины — 0.
+                // Финал гонки r4m1 считает возврат страховки через `g_Player`, а не через Vehicle.
+                "GetHealth" | "GetMaxHealth" if class == "Player" => {
+                    let max = key == "GetMaxHealth";
+                    f!(move |lua, _: Value| {
+                        let s = shared(lua);
+                        let sh = s.borrow();
+                        let v = match sh.acting {
+                            Some(a) if sh.world.player == Some(id) => Some(a),
+                            _ => sh.world.player_vehicle_of(id),
+                        };
+                        Ok(v.and_then(|v| sh.world.get(v)).and_then(|e| e.health).map_or(0.0, |h| if max { h.1 } else { h.0 }))
+                    })
+                },
                 "GetHealth" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).and_then(|e| e.health).map(|h| h.0))),
                 "GetMaxHealth" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).and_then(|e| e.health).map(|h| h.1))),
                 "SetHealth" => f!(move |lua, (_, h): (Value, f32)| {
@@ -1777,9 +1789,10 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         eprintln!("Error: attaching invalid trailer {proto} to {id}");
                         return Ok(());
                     };
-                    let mut e = Entity::new(name, proto, class, kind, -1, Some(id));
+                    let mut e = Entity::new(name, proto, class, kind, -1, None);
                     (e.pos, e.rot) = (pos, rot);
                     let t = w.add(e);
+                    w.adopt(id, t);
                     w.created.push(t);
                     w.random_skins.push(t);
                     w.trailers.insert(id, t);
@@ -3617,7 +3630,7 @@ impl Script {
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             // Локации видят машины и платформу-босса (`m_targetClasses`: `Vehicle`, `Boss02`).
             let remote_off = !sh.remote_triggers;
-            let movers: Vec<(i32, Vec3, i32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).filter(|e| !(remote_off && sh.world.remote.contains(&e.id))).map(|e| (e.id, e.pos, e.belong)).collect();
+            let movers: Vec<(i32, Vec3, i32, f32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).filter(|e| !(remote_off && sh.world.remote.contains(&e.id))).map(|e| (e.id, e.pos, e.belong, sh.world.intersection_radii.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or(0.0))).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
             // Неактивная локация (`Active`, свойство 53) никого не проверяет (`Location::Update`): ни событий, ни переезда.
             let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).filter(|l| !sh.world.inactive.contains(l)).collect();
@@ -3658,11 +3671,13 @@ impl Script {
                 let troops = ["_enter", "_defend", "_attack", "_deploy", "_caravan"].iter().any(|k| name.contains(k));
                 let relations = sh.world.relations.clone();
                 let checks = |b: i32| belong == -1 || troops || relations.borrow().tolerance(b, belong) == crate::game::OWN;
-                for &(who, at, mover_belong) in &movers {
+                for &(who, at, mover_belong, intersection_radius) in &movers {
                     if !checks(mover_belong) {
                         continue;
                     }
-                    let now_in = at.distance(center) <= radius;
+                    // `Location::_CheckIncomingOutgoingObjects`: пересечение двух сфер через
+                    // `IntersectionManager`, а не попадание центра машины в локацию (фальстарт r4m1).
+                    let now_in = at.distance(center) <= radius + intersection_radius;
                     let was_in = inside.contains(&(loc, who));
                     let list = location_events.entry(loc).or_default();
                     if now_in && !was_in {
@@ -3720,7 +3735,18 @@ impl Script {
                         // Сеть: переезд уже идёт (сбор у выезда) — второй выезд не спрашивает: хост, подъехав к
                         // начавшему переезд гостю, иначе получал своё «Выехать?», и окно останавливало мир.
                         e if e.contains("LOCATION") && net_passing => false,
-                        e if e.contains("LOCATION") => sh.world.find(obj).and_then(|loc| location_events.get(&loc)).is_some_and(|l| l.iter().any(|(k, _)| *k == e)),
+                        e if e.contains("LOCATION") => {
+                            let mut hit = false;
+                            if let Some(list) = sh.world.find(obj).and_then(|loc| location_events.get(&loc)) {
+                                for &(_, who) in list.iter().filter(|(k, _)| *k == e) {
+                                    // `Trigger::_OnObjectChangesLocation`: все вызвавшие событие
+                                    // машины, без повторов, даже если действие уже назначено.
+                                    if !t.obj_ids.contains(&who) { t.obj_ids.push(who); }
+                                    hit = true;
+                                }
+                            }
+                            hit
+                        },
                         // Прочее — события, поднятые объектами (`CauseEvent`): цель достигнута, без здоровья,
                         // выезд из города по условию.
                         _ => raised.iter().any(|(ev, name, seq)| ev == event && name.eq_ignore_ascii_case(obj) && *seq >= t.since),
@@ -3866,6 +3892,9 @@ impl Script {
                 Ok(_) => {}
                 Err(e) => self.trigger_failed(i, &name, &e),
             }
+            // `Trigger::Update`: список живёт до конца вызова скрипта; при ожидании
+            // окна сообщения он ещё нужен сопрограмме и очищается в `answer`.
+            if let Some(t) = self.shared.borrow_mut().triggers.get_mut(i) { t.obj_ids.clear(); }
         }
     }
 
@@ -3904,6 +3933,7 @@ impl Script {
             Ok(()) => {}
             Err(e) => self.trigger_failed(i, &name, &e),
         }
+        if let Some(t) = self.shared.borrow_mut().triggers.get_mut(i) { t.obj_ids.clear(); }
         self.run_triggers(rest);
     }
 
@@ -3989,6 +4019,11 @@ mod tests {
         }
         script.update(0.1, &[], &mut inside);
         let oil = script.shared.borrow().world.find("PlayerMolokovoz").expect("нефтевоз создан при выезде");
+        let trailer = script.shared.borrow().world.trailers[&oil];
+        {
+            let sh = script.shared.borrow();
+            assert_eq!(sh.world.get(trailer).unwrap().belong, sh.world.get(oil).unwrap().belong, "прицеп наследует белонг тягача при создании");
+        }
         assert_eq!(script.shared.borrow().world.player_vehicle(), Some(old));
         script.shared.borrow_mut().world.raise("GE_TARGET_REACHED", old);
         script.update(0.1, &[], &mut inside);
@@ -3997,11 +4032,97 @@ mod tests {
         script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
         script.update(0.1, &[], &mut inside);
         assert_eq!(script.shared.borrow().world.player_vehicle(), Some(oil));
+        {
+            let sh = script.shared.borrow();
+            let belong = sh.world.get(sh.world.player.unwrap()).unwrap().belong;
+            assert_eq!(sh.world.get(oil).unwrap().belong, belong);
+            assert_eq!(sh.world.get(trailer).unwrap().belong, belong, "при пересадке белонг получает и прицеп");
+        }
         assert_eq!(script.shared.borrow().world.find("OilPlayerCar"), Some(old));
+        script.exec("GetPlayerVehicle():SetBelong(1025)");
+        assert_eq!(script.shared.borrow().world.get(trailer).unwrap().belong, 1025);
+        script.exec("GetPlayerVehicle():AddModifier('belong', '= 1001')");
+        assert_eq!(script.shared.borrow().world.get(trailer).unwrap().belong, 1001);
         script.exec("TActivate('cinPlCarReturn_End')");
         script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
         script.update(0.1, &[], &mut inside);
         assert_eq!(script.shared.borrow().world.player_vehicle(), Some(old));
+        assert!(script.shared.borrow().report.errors.is_empty(), "{:?}", script.shared.borrow().report.errors);
+    }
+
+    fn race() -> (Game, Script, HashSet<(i32, i32)>, i32) {
+        let (game, mut script) = r1m1();
+        let old = script.shared.borrow().world.player_vehicle().unwrap();
+        let passed = script.leave_map("r4m1").unwrap();
+        let dir = game.root.join("data/maps/r4m1");
+        let mut world = World::load_after(&game, &dir, "r4m1", 8192.0, script.next_id());
+        world.put_passed(passed);
+        script.enter_map(world, false, &dir);
+        for t in &mut script.shared.borrow_mut().triggers { t.state = State::Off; }
+        let mut inside = HashSet::new();
+        script.exec("TActivate('GlobalVar')");
+        script.update(0.2, &[], &mut inside);
+        script.exec("TActivate('trA')");
+        script.update(1.1, &[], &mut inside);
+        // В игре это делает Drive, поставив созданные скриптом машины в физический мир.
+        for (i, e) in script.shared.borrow_mut().world.entities.iter_mut().filter(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))).enumerate() {
+            e.kind = Kind::Vehicle(Some(i));
+            e.health = Some((1000.0, 1000.0));
+        }
+        (game, script, inside, old)
+    }
+
+    #[test]
+    fn race_false_start_returns_personal_vehicle() {
+        let (_game, mut script, mut inside, old) = race();
+        script.exec("GetPlayerVehicle():SetPosition(getPos('RaceStart8_loc') + CVector(0,3,0))");
+        script.update(0.02, &[], &mut inside);
+        script.exec("GetPlayerVehicle():SetPosition(getPos('RaceStart8_loc') + CVector(0,3,20))");
+        script.update(0.02, &[], &mut inside);
+        assert_eq!(script.shared.borrow().report.fired.get("trFalseStar"), Some(&1));
+        script.update(0.2, &[], &mut inside);
+        script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
+        script.update(0.02, &[], &mut inside);
+        assert_eq!(script.shared.borrow().world.player_vehicle(), Some(old));
+        assert!(script.shared.borrow().save_allowed);
+        assert!(script.shared.borrow().report.errors.is_empty(), "{:?}", script.shared.borrow().report.errors);
+    }
+
+    #[test]
+    fn race_opponents_continue_and_trigger_list_is_cleared() {
+        let (_game, mut script, mut inside, _) = race();
+        script.exec("TDeactivate('trFalseStar'); TDeactivate('trRaceTimer'); TActivate('trFormulaMoving'); \
+            getObj('FormulaCar1'):SetPosition(getPos('FormulaPath01_loc')); \
+            getObj('FormulaCar2'):SetPosition(getPos('FormulaPath01_loc'))");
+        script.shared.borrow_mut().world.commands.clear();
+        script.update(0.02, &[], &mut inside);
+        let sh = script.shared.borrow();
+        for name in ["FormulaCar1", "FormulaCar2"] {
+            let id = sh.world.find(name).unwrap();
+            assert!(sh.world.commands.iter().any(|c| matches!(c, Command::ExternalPath(v, path) if *v == id && !path.is_empty() && ["L", "M", "R"].iter().any(|side| sh.world.external_paths.get(&format!("Gonka_1-2_{side}")) == Some(path)))), "{name} получил следующий участок пути");
+        }
+        assert!(sh.triggers.iter().find(|t| t.name == "trFormulaMoving").unwrap().obj_ids.is_empty());
+        assert!(sh.report.errors.is_empty(), "{:?}", sh.report.errors);
+    }
+
+    #[test]
+    fn race_two_laps_finish_and_return_personal_vehicle() {
+        let (_game, mut script, mut inside, old) = race();
+        script.exec("TDeactivate('trFalseStar'); TDeactivate('trRaceTimer')");
+        for lap in 1..=2 {
+            for point in [2, 3, 4, 5, 6, 7, 8, 1] {
+                script.exec(&format!("GetPlayerVehicle():SetPosition(getPos('CheckPoint{point}_loc'))"));
+                script.update(0.02, &[], &mut inside);
+            }
+            let n: i32 = script.lua.load("return GetVar('LapCount0').AsInt").eval().unwrap();
+            assert_eq!(n, lap);
+        }
+        script.update(0.02, &[], &mut inside);
+        assert_eq!(script.shared.borrow().report.fired.get("trFinishRace"), Some(&1));
+        script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
+        script.update(0.02, &[], &mut inside);
+        assert_eq!(script.shared.borrow().world.player_vehicle(), Some(old), "ошибки: {:?}; триггеры: {:?}", script.shared.borrow().report.errors, script.shared.borrow().report.fired);
+        assert!(script.shared.borrow().save_allowed);
         assert!(script.shared.borrow().report.errors.is_empty(), "{:?}", script.shared.borrow().report.errors);
     }
 

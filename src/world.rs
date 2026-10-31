@@ -310,6 +310,8 @@ pub struct World {
     next_event: u64,
     /// Класс каждого прототипа (с наследованием), по имени в нижнем регистре.
     pub classes: HashMap<String, String>,
+    /// Сферы машин для локаций (`PhysicObj` → `Obstacle(this)`), радиус из прототипа.
+    pub intersection_radii: HashMap<String, f32>,
     /// Матрица решений прототипа (`DecisionMatrix`), если она есть.
     pub matrices: HashMap<String, String>,
     /// Ломаная строя команды по умолчанию (`caravanFormation`) и строи, которые назначают прототипы
@@ -575,6 +577,7 @@ impl World {
             })
             .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
+        w.intersection_radii = game.prototype_names().filter_map(|n| game.prototype_f32(n, "IntersectionRadius").map(|r| (n.to_ascii_lowercase(), r))).collect();
         w.prefab_children = game
             .prototype_names()
             .filter(|n| game.prototype_attr(n, "Class") == Some("ObjPrefab"))
@@ -873,6 +876,8 @@ impl World {
                 let trailer = t.attr("Name").and_then(|n| self.find(n)).or_else(|| (before < self.entities.len()).then_some(before as i32));
                 if let Some(trailer) = trailer.filter(|&t| matches!(self.entities[t as usize].kind, Kind::Vehicle(_))) {
                     self.trailers.insert(id, trailer);
+                    // `_AttachExistingTrailer` → `LinkToParent`: и при загрузке старого сейва.
+                    self.set_belong(trailer, self.entities[id as usize].belong);
                 }
             }
         }
@@ -1982,6 +1987,23 @@ impl World {
         }
         if let Some(p) = self.get_mut(parent) {
             p.children.push(child);
+            let belong = p.belong;
+            // `Obj::LinkToParent`: белонг наследуется вместе с иерархией.
+            self.set_belong(child, belong);
+        }
+    }
+
+    /// `Obj::SetBelong`, `Vehicle::SetBelong`: принадлежность меняется у детей и прицепа.
+    pub fn set_belong(&mut self, id: i32, belong: i32) {
+        let mut pending = vec![id];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) { continue; }
+            if let Some(e) = self.get_mut(id) {
+                e.belong = belong;
+                pending.extend(e.children.iter().copied());
+            }
+            if let Some(&trailer) = self.trailers.get(&id) { pending.push(trailer); }
         }
     }
 
@@ -2171,6 +2193,25 @@ pub fn kind_of_class(class: &str) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::Modifier;
+
+    #[test]
+    fn saved_trailer_inherits_tractor_belong() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut world = super::World::default();
+        let mut scene = crate::formats::xml::Element::new("Objects");
+        let mut tractor = crate::formats::xml::Element::new("Object");
+        tractor.set("Name", "SavedOil").set("Prototype", "Molokovoz01").set("Belong", 1001);
+        let mut trailer = crate::formats::xml::Element::new("Trailer");
+        trailer.set("Name", "SavedOil_Trailer").set("Prototype", "MolokovozTrailer").set("Belong", -1);
+        tractor.children.push(trailer);
+        scene.children.push(tractor);
+        world.collect(&game, &scene, None);
+        let tractor = world.find("SavedOil").unwrap();
+        let trailer = world.trailers[&tractor];
+        assert_eq!(world.get(trailer).unwrap().belong, 1001);
+        world.set_belong(tractor, 1025);
+        assert_eq!(world.get(trailer).unwrap().belong, 1025);
+    }
 
     /// Игроки: хост (`World::player`) первый в `players`, у второго своя машина и свои деньги.
     #[test]
