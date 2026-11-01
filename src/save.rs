@@ -773,9 +773,8 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             let mut pn = object_node(w, p, s);
             pn.name = part.slot.clone().unwrap_or_default();
             pn.attrs.insert(0, ("present".into(), "1".into()));
-            if pn.name.eq_ignore_ascii_case("CABIN") {
-                cabin_speeds(w, id, &mut pn);
-            }
+            // `MaxSpeed`/`MaxTorque` кабины здесь не штампуются: это свойства части-объекта, их пишет `object_node`
+            // из `props` (как игра); канал `speeds` у машин игрока — только скриптовый (№65).
             // Ход части: здоровье и бак шасси, патроны орудия, анимация.
             let rt = pn.child_or_add("Runtime");
             write_anim(s, id, part.slot.as_deref().unwrap_or(""), rt);

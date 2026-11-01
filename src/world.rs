@@ -788,17 +788,11 @@ impl World {
             if self.entities[id as usize].class == "NPCMotionController" {
                 self.controllers.insert(id, crate::companions::Controller::from_runtime(obj.child("Runtime")));
             }
-            // Скорость кабины (свойства `MaxSpeed`, `MaxTorque` части `CABIN`) и крейсерская (`CruisingSpeed` хода).
+            // Крейсерская скорость (`CruisingSpeed` хода). `MaxSpeed`/`MaxTorque` узла `CABIN` читает `load_saved`:
+            // там известно, чьи части — объекты реестра (у них эти атрибуты — обычные свойства части, `load_props`).
             if matches!(self.entities[id as usize].kind, Kind::Vehicle(_)) {
-                let cabin = obj.child("Parts").and_then(|p| p.child("CABIN"));
-                let sp = Speeds {
-                    cabin_speed: cabin.and_then(|c| c.attr_f32("MaxSpeed")),
-                    cabin_torque: cabin.and_then(|c| c.attr_f32("MaxTorque")),
-                    cruising: obj.child("Runtime").and_then(|r| r.attr_f32("CruisingSpeed")),
-                    ..Default::default()
-                };
-                if sp.cabin_speed.is_some() || sp.cabin_torque.is_some() || sp.cruising.is_some() {
-                    self.speeds.insert(id, sp);
+                if let Some(cruising) = obj.child("Runtime").and_then(|r| r.attr_f32("CruisingSpeed")) {
+                    self.speeds.entry(id).or_default().cruising = Some(cruising);
                 }
             }
             if obj.child("Runtime").and_then(|r| r.attr("CanBeDistractedFromMoving")).is_some_and(|v| matches!(v.trim(), "1" | "true")) {
@@ -905,6 +899,17 @@ impl World {
         let vehicle = matches!(e.kind, Kind::Vehicle(_)) && (left || mine);
         if vehicle && !mine {
             self.left_vehicles.insert(id);
+        }
+        // Скорость кабины (`MaxSpeed`/`MaxTorque` узла `CABIN`) — в `speeds` только у чужих машин: их части собираются
+        // по прототипам (`level::scene_parts`), иначе заданная скриптом скорость (`Vehicle::SetMaxSpeed`) потеряется.
+        // У машин игрока это обычные свойства части-объекта: их уже прочитал `load_props`, а дубль в `speeds`
+        // перекрывал бы бой (№65: гаджет/новая кабина меняли свойства, а ехала машина по старому числу).
+        if matches!(self.entities[id as usize].kind, Kind::Vehicle(_)) && !vehicle {
+            if let Some(cabin) = obj.child("Parts").and_then(|p| p.child("CABIN")) {
+                let sp = self.speeds.entry(id).or_default();
+                sp.cabin_speed = cabin.attr_f32("MaxSpeed");
+                sp.cabin_torque = cabin.attr_f32("MaxTorque");
+            }
         }
         if let (true, Some(parts)) = (vehicle, obj.child("Parts")) {
             let mut basket = None;

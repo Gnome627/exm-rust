@@ -1744,6 +1744,16 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     f!(move |lua, (_, v): (Value, f32)| {
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
+                        // `Vehicle::SetMaxSpeed/SetMaxTorque` пишут свойство объекту кабины (`GetCabin()->SetMaxSpeed`):
+                        // у машины с частью-объектом (игрок, оставленные им) — в её свойства, бой подхватит при
+                        // пересборке (`parts_changed`); у машин ИИ (части из прототипов) — в `speeds`, как раньше.
+                        if matches!(key.as_str(), "SetMaxSpeed" | "SetMaxTorque") {
+                            if let Some(cabin) = sh.world.part_in(id, "CABIN") {
+                                crate::affix::set(&mut sh.world, cabin, if key == "SetMaxSpeed" { crate::affix::MAX_SPEED } else { crate::affix::MAX_TORQUE }, v);
+                                sh.world.parts_changed.insert(id);
+                                return Ok(());
+                            }
+                        }
                         let max = sh.world.speed_now.get(&id).map_or(f32::MAX, |n| n.0);
                         let sp = sh.world.speeds.entry(id).or_default();
                         match key.as_str() {
