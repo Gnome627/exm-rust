@@ -724,7 +724,8 @@ impl World {
                 money: obj.attr("Money").and_then(|m| m.trim().parse().ok()).unwrap_or(0),
                 size: Vec3::splat(2.0),
                 model,
-                scale: 1.0,
+                // Свойство 7 `NodeScale` (`SgNodeObj::SetScale`, `SimplePhysicObj::m_scale`): артефакт Оракула 0,35.
+                scale: obj.attr_f32("NodeScale").unwrap_or(1.0),
                 destination: None,
                 moving: false,
                 holder: None,
@@ -2265,6 +2266,22 @@ mod tests {
         let world = super::World::load(&game, &dir, "test", 4096.0);
         assert_eq!(world.get(world.player_vehicle().unwrap()).unwrap().name, "MyCar");
         assert_eq!(world.vehicles_without_name, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Масштаб узла (`NodeScale`, свойство 7) из сейва: артефакты Оракула r3m2 (0,35) после загрузки не
+    /// распухают до 1 (#59); без атрибута — 1.
+    #[test]
+    fn node_scale_loaded() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = crate::game::Game::open(root).expect("игра");
+        let dir = std::env::temp_dir().join(format!("exm_test_scale_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = r#"<?xml version="1.0" encoding="windows-1251"?><DynamicScene><Object ObjectId="5" Name="art1" Prototype="SgNodeObject" ModelFile="ARTEFACT1" Pos="0 0 0" NodeScale="0.350" /><Object ObjectId="6" Name="art2" Prototype="SgNodeObject" ModelFile="ARTEFACT2" Pos="1 0 0" /></DynamicScene>"#;
+        std::fs::write(dir.join("dynamicscene.xml"), scene).unwrap();
+        let world = super::World::load(&game, &dir, "test", 4096.0);
+        assert_eq!(world.get(world.find("art1").unwrap()).unwrap().scale, 0.35);
+        assert_eq!(world.get(world.find("art2").unwrap()).unwrap().scale, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

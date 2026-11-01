@@ -440,6 +440,13 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if had(&n, "Rot") || physical {
         n.set("Rot", fmt_quat(e.rot));
     }
+    // Масштаб узла (свойство 7 `NodeScale`: `SgNodeObj`, `SimplePhysicObj`) — пишется, когда не 1, как у оригинала
+    // (артефакты Оракула r3m2, деревья 0,81–1,15); без него загрузка возвращала масштаб 1.
+    if (e.scale - 1.0).abs() > 1e-3 {
+        n.set("NodeScale", format!("{:.3}", e.scale));
+    } else {
+        n.attrs.retain(|(k, _)| k != "NodeScale");
+    }
     if e.radius > 0.0 && had(&n, "Radius") {
         n.set("Radius", format!("{:.3}", e.radius));
     }
