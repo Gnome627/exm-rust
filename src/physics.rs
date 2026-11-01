@@ -541,6 +541,11 @@ impl Car {
         self.body
     }
 
+    /// Тело тягача, если это прицеп на сцепке (`Vehicle::IsTrailer` + родитель).
+    pub fn towed_by(&self) -> Option<RigidBodyHandle> {
+        self.towed_by
+    }
+
     /// Часть машины, которой принадлежит коллайдер, если он её.
     pub fn part_of(&self, collider: ColliderHandle) -> Option<usize> {
         self.colliders.iter().find(|c| c.0 == collider).map(|c| c.1)

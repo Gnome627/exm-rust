@@ -4620,7 +4620,17 @@ impl Drive {
                 _ => None,
             }
         }
-        .filter(|&w| self.alive(w));
+        // Прицеп на сцепке — не цель (`InfoCone`: прицеп «стоит за» тягача, №64): луч в него значит тягача,
+        // а свой прицеп (тягач — сам игрок) не цель вовсе, как и своя машина в `_UpdateSeenObjAndWeapons`.
+        .map(|w| match w {
+            Who::Other(i) => match self.others[i].car.towed_by() {
+                Some(t) if self.player.car.body() == t => Who::Player,
+                Some(t) => self.others.iter().position(|u| u.car.body() == t).map_or(w, Who::Other),
+                None => w,
+            },
+            _ => w,
+        })
+        .filter(|&w| w != Who::Player && self.alive(w));
         match seen {
             Some(who) if Some(who) != self.locked => {
                 if self.seen != seen {
@@ -4661,8 +4671,10 @@ impl Drive {
         let length = reach + 10.0;
         // Полуширина: точка `InfoAreaRadius` правее прицела при угле обзора камеры по высоте 60°.
         let coef = game.death.info_area_radius * (30.0f32).to_radians().tan() / 540.0;
+        // Прицеп на сцепке целью не бывает (`InfoCone::GetInfoObjId`: он «стоит за» тягача — а тягач проверяется
+        // своими коробками, так что и его прицеливание на прицеп не даёт; №64). Отцепленный прицеп — обычная цель.
         let candidates = (0..self.others.len())
-            .filter(|&i| !self.others[i].gone)
+            .filter(|&i| !self.others[i].gone && self.others[i].car.towed_by().is_none())
             .map(|i| (Who::Other(i), self.center(Who::Other(i), level), self.others[i].size.length() * 0.5))
             .chain(self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0).map(|t| (Who::Turret(t.target), self.center(Who::Turret(t.target), level), level.targets[t.target].intersection.max(1.0))));
         let mut best: Option<(f32, Who)> = None;
