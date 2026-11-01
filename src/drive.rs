@@ -10082,8 +10082,16 @@ impl Drive {
             }
         };
         apply_part_props(game, &mut spec, w, &parts);
-        let place = self.physics.car_transform(&self.player.car);
-        let (_, rot, pos) = place.to_scale_rotation_translation();
+        // Та же машина пересобирается на своём месте в бою; новая встаёт там, где её оставили в
+        // мире (`Player::AddChild` лишь меняет `m_vehicleObjId`, машина не едет под игрока): личная
+        // машина гонок r4m1 ждёт на парковке, а не на месте снятой с гонки (issue #66). В мастерской
+        // её мир уже поставили на место прежней (`change_player_vehicle_of`) — выходит то же место.
+        let parked = (v != old).then(|| w.get(v).map(|e| (e.pos, e.rot))).flatten();
+        let (pos, rot) = parked.unwrap_or_else(|| {
+            let place = self.physics.car_transform(&self.player.car);
+            let (_, rot, pos) = place.to_scale_rotation_translation();
+            (pos, rot)
+        });
         let fuel = w.fuel.get(&v).map_or(self.player.car.fuel, |f| f.0);
         let health = w.get(v).and_then(|e| e.health);
         let motion = self.physics.motion(&self.player.car);
@@ -10101,7 +10109,10 @@ impl Drive {
             }
         }
         let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, self.player.belong);
-        self.physics.set_motion(&mut unit.car, &motion, v == old);
+        // Ход (скорость, передача, обороты) переезжает только на ту же машину: новая стоит, где стояла.
+        if v == old {
+            self.physics.set_motion(&mut unit.car, &motion, true);
+        }
         unit.set_headlights(self.player.headlights());
         unit.car.fuel = if spec.engine.max_fuel > 0.0 { fuel.min(spec.engine.max_fuel) } else { fuel };
         if let Some((now, max)) = health {
