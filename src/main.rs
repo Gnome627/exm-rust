@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.130";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.131";
 
 mod camera;
 mod cinematic;
@@ -76,6 +76,7 @@ mod walkers;
 mod bosses;
 mod breakage;
 mod decals;
+mod deform;
 mod gadgets;
 mod weapongroups;
 
@@ -1045,6 +1046,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.talk_stop = hud.talking();
                     drive.day_cycle = menu.settings.day_cycle;
                     drive.fov = menu.settings.fov;
+                    drive.deform = deform_power(&menu.settings);
                     (drive.coop_teleport, drive.coop_triggers) = (menu.settings.coop_teleport, menu.settings.coop_triggers);
                     if !held && !modal {
                         sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
@@ -2307,6 +2309,7 @@ impl App {
             drive.day_cycle = self.menu.as_ref().is_none_or(|m| m.settings.day_cycle);
             if let Some(m) = self.menu.as_ref() {
                 drive.fov = m.settings.fov;
+                drive.deform = deform_power(&m.settings);
                 (drive.coop_teleport, drive.coop_triggers) = (m.settings.coop_teleport, m.settings.coop_triggers);
             }
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
@@ -3376,6 +3379,11 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
 
 /// Состояние игрока для проверки переезда: карта, место и курс, деньги, машина, груз, квестовые
 /// предметы, взятые квесты, игровое время.
+/// Сила вмятин боя по настройкам «Деформации машин» (`Drive::deform`): 0 — выключена.
+fn deform_power(s: &settings::Settings) -> f32 {
+    if s.deform { s.deform_power as f32 / 100.0 } else { 0.0 }
+}
+
 fn print_player_state(drive: &Drive, level: &Level, what: &str) {
     let place = drive.physics.car_transform(&drive.player.car);
     let (p, f) = (place.w_axis, place.z_axis);

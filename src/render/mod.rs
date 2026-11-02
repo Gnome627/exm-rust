@@ -172,6 +172,8 @@ struct Animated {
     manual: bool,
     /// Поза костей последней выгрузки вершин: та же — пересчитывать нечего.
     uploaded: Vec<Mat4>,
+    /// Вмятины поверх позы (`Renderer::set_dynamic_dents`).
+    dents: Option<crate::deform::Dents>,
 }
 
 impl Animated {
@@ -183,7 +185,7 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new() })
+        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dents: None })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -205,7 +207,18 @@ impl Animated {
         if bones == self.uploaded {
             return Vec::new();
         }
-        let out = self.meshes.iter().filter_map(|&i| crate::anim::deform(&self.model, gpu[i].source, &bones).map(|v| (i, v))).collect();
+        let dents = self.dents.as_ref();
+        let out = self
+            .meshes
+            .iter()
+            .filter_map(|&i| {
+                let mut v = crate::anim::deform(&self.model, gpu[i].source, &bones)?;
+                if let Some(d) = dents {
+                    d.deform(&mut v);
+                }
+                Some((i, v))
+            })
+            .collect();
         self.uploaded = bones;
         out
     }
@@ -507,6 +520,8 @@ pub struct Renderer {
     logos: Option<std::sync::Arc<gam::Model>>,
     belong_logos: HashMap<i32, usize>,
     dynamic_logo: HashMap<usize, usize>,
+    /// Вмятины подвижных (`deform.rs`, опция «Деформация машин»): у мятой — свои буферы вершин всех мешей.
+    dynamic_dents: HashMap<usize, crate::deform::Dents>,
     /// Освобождённые подвижные по модели и скину — их отдают снова, а не заводят новые.
     dynamic_free: HashMap<ModelKey, Vec<usize>>,
     material_layout: wgpu::BindGroupLayout,
@@ -1557,6 +1572,7 @@ impl Renderer {
             logos,
             belong_logos,
             dynamic_logo: HashMap::new(),
+            dynamic_dents: HashMap::new(),
             dynamic_free: HashMap::new(),
             material_layout,
             terrain_layout,
@@ -2095,7 +2111,61 @@ impl Renderer {
 
     /// Матрица точки `lp` подвижной модели в мире (`GetBoneMatrix(lp)` под матрицей модели).
     fn lp_matrix(&self, handle: usize, lp: &str) -> Mat4 {
-        self.dynamic_world[handle] * self.dynamic_gam(handle).and_then(|g| g.load_point(lp)).unwrap_or(Mat4::IDENTITY)
+        self.dynamic_world[handle] * self.dented_lp(handle, self.dynamic_gam(handle).and_then(|g| g.load_point(lp)))
+    }
+
+    /// Точка модели подвижной с вмятинами: эффекты на мятом месте едут с ним (фары, выхлоп).
+    fn dented_lp(&self, handle: usize, lp: Option<Mat4>) -> Mat4 {
+        let m = lp.unwrap_or(Mat4::IDENTITY);
+        match self.dynamic_dents.get(&handle) {
+            Some(d) => Mat4::from_translation(d.offset(m.w_axis.truncate())) * m,
+            None => m,
+        }
+    }
+
+    /// Вмятины подвижной (`deform.rs`): меши заново под ними; пустой список — назад к общим вершинам модели.
+    pub fn set_dynamic_dents(&mut self, handle: usize, dents: &crate::deform::Dents) {
+        if dents.is_empty() {
+            if self.dynamic_dents.remove(&handle).is_none() {
+                return;
+            }
+        } else {
+            self.dynamic_dents.insert(handle, dents.clone());
+        }
+        self.apply_dents(handle);
+    }
+
+    /// Вершины мешей подвижной под её вмятинами: у неподвижных мешей — свой буфер (при первой вмятине — новый, потом
+    /// перезапись), двигающиеся пересчитывает анимация с теми же вмятинами. Без вмятин — общие буферы модели.
+    fn apply_dents(&mut self, handle: usize) {
+        let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
+        let Some((shared, _, _, model)) = self.dynamic_cache.get(key) else { return };
+        let dents = self.dynamic_dents.get(&handle);
+        let d = &mut self.dynamic[handle];
+        let animated: Vec<usize> = d.anim.as_ref().map(|a| a.meshes.clone()).unwrap_or_default();
+        if let Some(a) = d.anim.as_mut() {
+            a.dents = dents.cloned();
+            a.uploaded.clear();
+            a.upload(&self.queue, &d.meshes);
+        }
+        for (i, mesh) in d.meshes.iter_mut().enumerate() {
+            if animated.contains(&i) {
+                continue;
+            }
+            let Some(base) = shared.get(i) else { continue };
+            match (dents, model.meshes.get(mesh.source)) {
+                (Some(dents), Some(m)) => {
+                    let mut v = m.vertices.clone();
+                    dents.deform(&mut v);
+                    if mesh.vertices == base.vertices {
+                        mesh.vertices = vertex_buffer(&self.device, &v);
+                    } else {
+                        self.queue.write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&v));
+                    }
+                }
+                _ => mesh.vertices = base.vertices.clone(),
+            }
+        }
     }
 
     /// Разовый эффект в мире (`PhysicBody::CreateEffectNode`, `CreateEffectTTLed`): частицы заготовки; без времени жизни
@@ -2419,6 +2489,7 @@ impl Renderer {
             }
             n.info = a.info;
             n.manual = a.manual;
+            n.dents = a.dents;
             Some(Box::new(n))
         });
         let d = &mut self.dynamic[handle];
@@ -2430,6 +2501,10 @@ impl Renderer {
         }
         self.dynamic_keys[handle].0 = new;
         self.apply_logo(game, handle);
+        // Меши нового варианта — снова общие: вмятины на них заново.
+        if self.dynamic_dents.contains_key(&handle) {
+            self.apply_dents(handle);
+        }
         // `DefineSuppressedLPs` после смены конфигурации части.
         if self.dynamic_effects.get(handle).is_some_and(|e| e.suppressed.is_some()) {
             self.define_suppressed_lps(game, handle);
@@ -2653,7 +2728,7 @@ impl Renderer {
     }
 
     pub fn release_dynamic(&mut self, handle: usize) {
-        let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
+        let Some((key, _)) = self.dynamic_keys.get(handle).cloned() else { return };
         for (_, k) in &self.dynamic_effects[handle].current {
             self.particles.stop(*k, true);
         }
@@ -2667,7 +2742,11 @@ impl Renderer {
         }
         self.dynamic[handle].instance_count = 0;
         self.dynamic_group.remove(&handle);
-        self.dynamic_free.entry(key.clone()).or_default().push(handle);
+        // Следующему хозяину — гладкая.
+        if self.dynamic_dents.remove(&handle).is_some() {
+            self.apply_dents(handle);
+        }
+        self.dynamic_free.entry(key).or_default().push(handle);
     }
 
     /// Передвинуть объект уровня (по номеру его расстановки).
@@ -2795,7 +2874,7 @@ impl Renderer {
             if !self.dynamic_effects[handle].current.is_empty() {
                 let gam = self.dynamic_gam(handle);
                 for (e, key) in &self.dynamic_effects[handle].current {
-                    let m = transform * gam.as_ref().and_then(|g| g.load_point(&e.lp)).unwrap_or(Mat4::IDENTITY);
+                    let m = transform * self.dented_lp(handle, gam.as_ref().and_then(|g| g.load_point(&e.lp)));
                     self.particles.move_to(*key, m);
                     if self.collect_effects {
                         self.effect_events.push(crate::effects::Event::Move { key: *key, at: m.w_axis.truncate() });

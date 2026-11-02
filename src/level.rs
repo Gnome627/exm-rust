@@ -283,7 +283,7 @@ pub struct PlayerStart {
     pub anims: Vec<(String, usize, i32)>,
     /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`,
     /// `JadedEffect<i>`, декали (`LoadDecalsRuntime`).
-    pub groups: Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved)>,
+    pub groups: Vec<crate::drive::SavedGroups>,
     /// Внешний путь из сейва (`Vehicle::LoadRuntimeValues`: `IsMovingAlongExternalPath`, `PathNum`, `PathIndex` и
     /// `<Path PathPoints>`): точки, следующая точка, номер пути.
     pub path: Option<(Vec<glam::Vec2>, usize, i32)>,
@@ -292,7 +292,7 @@ pub struct PlayerStart {
 }
 
 /// Повреждения мешей частей машины сейва.
-pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved)> {
+pub fn scene_groups(obj: &xml::Element) -> Vec<crate::drive::SavedGroups> {
     let Some(ps) = obj.child("Parts") else { return Vec::new() };
     ps.children
         .iter()
@@ -309,7 +309,8 @@ pub fn scene_groups(obj: &xml::Element) -> Vec<(String, Vec<Option<f32>>, usize,
                 })
                 .collect();
             let decals = scene_decals(rt);
-            (!health.is_empty() || cfg != 0 || !decals.is_empty()).then(|| (p.name.clone(), health, cfg, jaded, decals))
+            let dents = crate::deform::read(rt);
+            (!health.is_empty() || cfg != 0 || !decals.is_empty() || !dents.is_empty()).then(|| (p.name.clone(), health, cfg, jaded, decals, dents))
         })
         .collect()
 }
