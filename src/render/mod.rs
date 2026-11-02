@@ -3199,7 +3199,9 @@ impl Renderer {
             }
             None => self.globals.prev_camera[3] = 0.0,
         }
-        self.globals.options = [(self.graphics.lighting == crate::graphics::Lighting::Enhanced) as u8 as f32, sun, self.graphics.reflections as u8 as f32, 0.0];
+        // x — сила Ground Ambient (0 — выключен, 1 — 100%).
+        let ambient = if self.graphics.lighting == crate::graphics::Lighting::Enhanced { self.graphics.lighting_power.clamp(crate::graphics::AMBIENT_MIN, crate::graphics::AMBIENT_MAX) as f32 * 0.01 } else { 0.0 };
+        self.globals.options = [ambient, sun, self.graphics.reflections as u8 as f32, 0.0];
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let improved = self.graphics.lights == crate::graphics::Lights::Improved;

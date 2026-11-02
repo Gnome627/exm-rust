@@ -155,7 +155,7 @@ const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-const GFX_SLOTS: [(&str, &str, &str); 8] = [
+const GFX_SLOTS: [(&str, &str, &str); 7] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -163,20 +163,30 @@ const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
-    ("cbEngineWater", "lblEngineWater", "emboss_cbEngineWater"),
 ];
 
-/// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров): сумеречные лучи — под «Солнцем»
-/// (просьба пользователя 02.11.2026), ограничитель — под последней опцией.
-const CHECK_ROWS: [&str; 3] = ["GodRays", "FpsLimit", "FpsBg"];
+/// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026):
+/// Ground Ambient — первой (где был список «Освещение»), сумеречные лучи — под «Солнцем», ограничитель — под
+/// последней опцией. Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой).
+const INLINE_ROWS: [(&str, &str); 2] = [("Ambient", ""), ("GodRays", "exm_sun")];
+const CHECK_ROWS: [&str; 4] = ["Ambient", "GodRays", "FpsLimit", "FpsBg"];
 
-/// Номер строки опций (от первой опции `graphics::CHOICES`) для опции `i` и строки лучей (`None`): лучи — сразу под
-/// «Солнцем», опции ниже сдвинуты на строку.
-fn gfx_row(i: Option<usize>) -> usize {
-    let rays = crate::graphics::CHOICES.iter().position(|c| c.key == "exm_sun").map_or(crate::graphics::CHOICES.len(), |s| s + 1);
-    match i {
-        None => rays,
-        Some(i) => i + (i >= rays) as usize,
+/// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
+fn gfx_order() -> Vec<Result<usize, &'static str>> {
+    let mut v: Vec<Result<usize, &'static str>> = INLINE_ROWS.iter().filter(|r| r.1.is_empty()).map(|r| Err(r.0)).collect();
+    for (i, c) in crate::graphics::CHOICES.iter().enumerate() {
+        v.push(Ok(i));
+        v.extend(INLINE_ROWS.iter().filter(|r| r.1 == c.key).map(|r| Err(r.0)));
+    }
+    v
+}
+
+/// Номер строки (от первой строки опций) опции или строки «флажок + ползунок»; строки ограничителя — после всех.
+fn gfx_row(row: Result<usize, &str>) -> usize {
+    let order = gfx_order();
+    match row {
+        Err(name) if !INLINE_ROWS.iter().any(|r| r.0 == name) => order.len() + CHECK_ROWS.iter().filter(|r| !INLINE_ROWS.iter().any(|i| i.0 == **r)).position(|r| *r == name).unwrap_or(0),
+        _ => order.iter().position(|r| *r == row).unwrap_or(0),
     }
 }
 const TABS: [(&str, &str); 4] =[("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
@@ -1272,16 +1282,8 @@ impl Menu {
     /// Свои строки «Графики» под опциями (issue #26): «Огран. FPS» и «В фоне» — флажок (копия флажка вкладки «Игра»)
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
-        let rows = [("cbWaterQuality", "cbEngineWater"), ("lblWaterQuality", "lblEngineWater"), ("emboss_cbWaterQuality", "emboss_cbEngineWater")];
-        for (from, name) in rows {
-            if let Some(s) = self.ui.find(video, from) {
-                let mut wnd = self.ui.wnds[s].clone();
-                (wnd.name, wnd.children) = (name.into(), Vec::new());
-                self.ui.add(wnd, video);
-            }
-        }
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
-        for (row, label) in [("GodRays", "Сумеречные лучи"), ("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
+        for (row, label) in [("Ambient", "Ground Ambient"), ("GodRays", "Сумеречные лучи"), ("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1361,7 +1363,10 @@ impl Menu {
         let max = self.refresh_hz as i32;
         let min = crate::graphics::FPS_MIN as i32;
         let (rays_min, rays_max) = (crate::graphics::GOD_RAYS_MIN as i32, crate::graphics::GOD_RAYS_MAX as i32);
+        let (amb_min, amb_max) = (crate::graphics::AMBIENT_MIN as i32, crate::graphics::AMBIENT_MAX as i32);
+        let ambient = g.lighting == crate::graphics::Lighting::Enhanced;
         let rows = [
+            ("Ambient", "Ground Ambient", ambient, g.lighting_power, true, (amb_min, amb_max), "%"),
             ("GodRays", "Сумеречные лучи", g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
             ("FpsLimit", "Огран. FPS", g.fps_on, g.fps, true, (min, max), ""),
             ("FpsBg", "В фоне", g.bg_on, g.bg_fps, g.fps_on, (min, max), ""),
@@ -1428,13 +1433,16 @@ impl Menu {
             vec!["checkFullScreen", "emboss_checkFullScreen", "lblFullScreen"],
             vec!["sliderGamma", "btnGammaPrev", "btnGammaNext", "lblGamma"]];
         let checks: Vec<Vec<String>> = CHECK_ROWS.iter().map(|r| ["emboss_check", "check", "slider", "lbl"].iter().map(|p| format!("{p}{r}")).chain([format!("btn{r}Prev"), format!("btn{r}Next")]).collect()).collect();
-        // Строки — в порядке мест: опции, лучи под «Солнцем», ограничитель.
-        let mut opts: Vec<(usize, Vec<&str>)> = GFX_SLOTS.iter().enumerate().filter(|(i, _)| crate::graphics::CHOICES.get(*i).is_some()).map(|(i, (cb, lbl, emboss))| (gfx_row(Some(i)), vec![*cb, *lbl, *emboss])).collect();
-        opts.push((gfx_row(None), checks[0].iter().map(String::as_str).collect()));
-        opts.sort_by_key(|r| r.0);
-        names.extend(opts.into_iter().map(|r| r.1));
-        for row in &checks[1..] {
-            names.push(row.iter().map(String::as_str).collect());
+        // Строки — в порядке мест (`gfx_order`), за ними ограничитель.
+        let check = |name: &str| checks[CHECK_ROWS.iter().position(|r| *r == name).unwrap()].iter().map(String::as_str).collect::<Vec<_>>();
+        for row in gfx_order() {
+            names.push(match row {
+                Ok(i) => GFX_SLOTS.get(i).map_or(Vec::new(), |(cb, lbl, emboss)| vec![*cb, *lbl, *emboss]),
+                Err(name) => check(name),
+            });
+        }
+        for row in CHECK_ROWS.iter().filter(|r| !INLINE_ROWS.iter().any(|i| i.0 == **r)) {
+            names.push(check(row));
         }
         names.into_iter().map(|row| row.into_iter().filter_map(|n| self.page_child(0, n)).collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect()
     }
@@ -1472,7 +1480,10 @@ impl Menu {
         let Some((top, bottom, _, step)) = self.video_area() else { return };
         let o = self.options.as_mut().unwrap();
         let pos = o.video_bar.pos();
-        o.video_bar.set_content(bottom - top, rows.len() as f32 * step);
+        // Видно — целое число строк, как рисует `video_bar_rect`: иначе дробный остаток области прибавлялся к ходу полосы,
+        // позиция округлялась до строки вниз, и последняя строка не показывалась (пользователь 02.11.2026).
+        let fit = if step > 0.0 { ((bottom - top) / step).floor() * step } else { bottom - top };
+        o.video_bar.set_content(fit, rows.len() as f32 * step);
         o.video_bar.set_pos(pos);
         self.video_apply();
     }
@@ -1560,15 +1571,16 @@ impl Menu {
                 }
                 // Списки опций оригинала движок не делает: их строки занимают опции движка (`graphics::CHOICES`) по
                 // порядку, лишние и дальность обзора спрятаны. Шаг строк в разметке неровный (у списка воды отступ
-                // больше) — строки встают через шаг «гамма → качество графики».
+                // больше) — строки встают под яркостью через шаг «разрешение → полный экран». Отсчёт — от строк, которые
+                // здесь не двигаются: от окон опций (`lblGraphicQuality`) раскладка уезжала при каждом вызове.
                 let top = |m: &Self, name: &str| m.page_child(0, name).map(|w| m.ui.wnds[w].bounds.y);
-                let (first, step) = match (top(self, "lblGamma"), top(self, "lblGraphicQuality")) {
-                    (Some(g), Some(q)) => (q, q - g),
+                let (first, step) = match (top(self, "lblResolution"), top(self, "lblFullScreen"), top(self, "lblGamma")) {
+                    (Some(r), Some(f), Some(g)) => (g + (f - r), f - r),
                     _ => (0.0, 0.0),
                 };
                 for (i, (cb, lbl, emboss)) in GFX_SLOTS.iter().enumerate() {
                     if let (Some(y), true) = (top(self, lbl), step > 0.0) {
-                        let dy = first + step * gfx_row(Some(i)) as f32 - y;
+                        let dy = first + step * gfx_row(Ok(i)) as f32 - y;
                         for name in [cb, lbl, emboss] {
                             if let Some(w) = self.page_child(0, name) {
                                 self.ui.wnds[w].bounds.y += dy;
@@ -1589,11 +1601,10 @@ impl Menu {
                     let at = shown.iter().position(|&v| v == (c.get)(&s.graphics)).unwrap_or(0);
                     self.set_combo(self.page_child(0, cb), shown.iter().map(|&v| c.values[v].to_string()).collect(), at);
                 }
-                // Строки лучей (под «Солнцем») и ограничителя (под последней опцией) — тем же шагом.
+                // Строки «флажок + ползунок» — на свои места (`gfx_row`) тем же шагом.
                 if step > 0.0 {
-                    for (k, row) in CHECK_ROWS.iter().enumerate() {
-                        let at = if k == 0 { gfx_row(None) } else { crate::graphics::CHOICES.len() + k };
-                        let y = first + step * at as f32;
+                    for row in CHECK_ROWS {
+                        let y = first + step * gfx_row(Err(row)) as f32;
                         for part in ["emboss_check", "check", "slider", "lbl", "btnPrev", "btnNext"] {
                             let name = match part {
                                 "btnPrev" => format!("btn{row}Prev"),
@@ -2189,10 +2200,11 @@ impl Menu {
             "sliderFpsLimit" => s.graphics.fps = v.max(0) as u32,
             "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
             "sliderGodRays" => s.graphics.god_rays_power = v.max(0) as u32,
+            "sliderAmbient" => s.graphics.lighting_power = v.max(0) as u32,
             "sliderFov" => s.fov = v as f32,
             _ => return,
         }
-        if name.starts_with("sliderFps") || name == "sliderGodRays" {
+        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" {
             self.update_fps_rows();
         }
         if name == "sliderFov" {
@@ -2215,6 +2227,7 @@ impl Menu {
             }
             "checkFpsBg" => self.settings.graphics.bg_on = on,
             "checkGodRays" => self.settings.graphics.god_rays = on,
+            "checkAmbient" => self.settings.graphics.lighting = if on { crate::graphics::Lighting::Enhanced } else { crate::graphics::Lighting::Original },
             // `r_fullScreen` — своим флажком (issue #68), режим меняется сразу.
             "checkFullScreen" => {
                 self.settings.fullscreen = on;
@@ -3284,6 +3297,8 @@ impl Menu {
             "btnFpsBgNext" => self.step_slider(game, "sliderFpsBg", 0, 1),
             "btnGodRaysPrev" => self.step_slider(game, "sliderGodRays", 0, -5),
             "btnGodRaysNext" => self.step_slider(game, "sliderGodRays", 0, 5),
+            "btnAmbientPrev" => self.step_slider(game, "sliderAmbient", 0, -5),
+            "btnAmbientNext" => self.step_slider(game, "sliderAmbient", 0, 5),
             "btnGammaPrev" => self.step_slider(game, "sliderGamma", 0, -1),
             "btnGammaNext" => self.step_slider(game, "sliderGamma", 0, 1),
             "btnMusicVolumePrev" => self.step_slider(game, "sliderMusicVolume", 1, -1),
@@ -3967,18 +3982,18 @@ mod tests {
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
         assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "cbBlum") && !visible(&m, "checkFpsBg"));
         assert!(!visible(&m, "btnApply") && !visible(&m, "wndLine2"));
-        // Низ области под четвёртой строкой: влезают разрешение, полный экран, яркость, одна опция.
+        // Низ области под четвёртой строкой: влезают разрешение, полный экран, яркость, Ground Ambient.
         let full_y = m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y;
         let res_y = m.ui.wnds[m.page_child(0, "lblResolution").unwrap()].bounds.y;
         let line2 = m.page_child(0, "wndLine2").unwrap();
         m.ui.wnds[line2].bounds.y = res_y + (full_y - res_y) * 4.0;
         m.update_page(0);
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbGraphicQuality") && !visible(&m, "cbWaterQuality"));
+        assert!(visible(&m, "checkAmbient") && !visible(&m, "cbGraphicQuality"));
         m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         assert!(!visible(&m, "cbResolution"));
         assert_eq!(m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y, res_y);
-        assert!(visible(&m, "cbWaterQuality") && !visible(&m, "cbGrass"));
+        assert!(visible(&m, "cbGraphicQuality") && !visible(&m, "checkGodRays"));
         // Раскладка страницы заново (смена опции) держит прокрутку и места строк.
         m.update_page(0);
         assert!(!visible(&m, "cbResolution"));
@@ -4050,27 +4065,35 @@ mod tests {
         assert!(!visible(&m, "sliderFarDistance"));
         assert!(visible(&m, "cbGraphicQuality"));
         let bar = m.video_bar_rect().expect("полоса видна");
-        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -(rows as f32));
-        assert!(visible(&m, "cbEngineWater"));
-        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", rows as f32);
+        // Прокрутка до конца показывает последнюю строку (пользователь 02.11.2026: «не опускается до конца»).
+        for _ in 0..rows {
+            m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
+        }
+        assert!(visible(&m, "checkFpsBg") && visible(&m, "sliderFpsBg"));
+        for _ in 0..rows {
+            m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 1.0);
+        }
         assert!(visible(&m, "cbGraphicQuality"));
         // Выбор в списке — сразу в настройки.
-        let cb = m.page_child(0, "cbGraphicQuality").unwrap();
-        m.on_combo(cb, 1);
+        let check = m.page_child(0, "checkAmbient").unwrap();
+        m.on_check(check, true);
         assert_eq!(m.settings.graphics.lighting, crate::graphics::Lighting::Enhanced);
-        let cb = m.page_child(0, "cbWaterQuality").unwrap();
+        m.step_slider(&game, "sliderAmbient", 0, -5);
+        assert_eq!(m.settings.graphics.lighting_power, crate::graphics::AMBIENT_MAX - 5);
+        m.take_acts();
+        let cb = m.page_child(0, "cbGraphicQuality").unwrap();
         m.on_combo(cb, 0);
         assert!(!m.settings.graphics.sun);
-        let cb = m.page_child(0, "cbGrass").unwrap();
+        let cb = m.page_child(0, "cbWaterQuality").unwrap();
         m.on_combo(cb, 2);
         assert_eq!(m.settings.graphics.reflections, crate::graphics::Reflections::Ssr);
         // Сглаживание: без устройства показаны «Выкл» и «MSAA 4x» — вторая строка списка — это 4 выборки.
-        let cb = m.page_child(0, "cbFiltration").unwrap();
+        let cb = m.page_child(0, "cbShadows").unwrap();
         m.on_combo(cb, 0);
         assert_eq!(m.settings.graphics.antialiasing, 1);
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.antialiasing, 4);
-        assert_eq!(m.take_acts(), vec![Act::Settings; 5]);
+        assert_eq!(m.take_acts(), vec![Act::Settings; 4]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
