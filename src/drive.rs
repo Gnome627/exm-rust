@@ -65,6 +65,42 @@ struct TracerFx {
     key: Option<u64>,
     life: f32,
 }
+/// Молния Зевса (`Thunderbolt::Render`): узел эффекта снаряда (`ET_PS_ZEUS01_FIRE`) в точке выстрела, частицы —
+/// ломаная от дула до середины цели; каждый кадр те же частицы переставляются в новую ломаную
+/// (`PROP_THUNDERBOLT_POINTS_UPDATE`), живёт молния `FlyTime` снаряда.
+struct Bolt {
+    effect: String,
+    /// Чьё дуло (начало следует за ним, как `getThunderboltPoint` у `m_Origin` — `GetMatrixForShot`), в осях ствола.
+    gun: (Who, usize),
+    from: Vec3,
+    /// Последние мировые начало и конец; конец следует за серединой цели, цель пропала — остаётся последняя
+    /// точка (`getThunderboltPoint` без объекта отдаёт запомненное).
+    head: Vec3,
+    target: Who,
+    at: Vec3,
+    /// Число звеньев ломаной — по расстоянию на выстреле (`m_nSteps = дистанция / AverageSegmentLength`).
+    steps: usize,
+    life: f32,
+    key: Option<u64>,
+}
+
+/// Ломаная молнии (`ThunderboltSegment::SegmentFinding`): точки равномерно от `a` до `b`, каждая сдвинута до
+/// длины звена по каждой оси; концы без сдвига.
+fn bolt_points(a: Vec3, b: Vec3, steps: usize, seed: &mut u32) -> Vec<Vec3> {
+    if steps == 0 {
+        return vec![a, b];
+    }
+    let d = b - a;
+    let step = d.length() / steps as f32;
+    let mut points = Vec::with_capacity(steps + 1);
+    points.push(a);
+    for i in 1..steps {
+        let k = i as f32 / steps as f32;
+        points.push(a + d * k + Vec3::new(random(seed), random(seed), random(seed)) * step);
+    }
+    points.push(b);
+    points
+}
 /// Обломки и отлетевшие колёса исчезают через минуту (`SetDeadTimer(60000)`).
 const DEBRIS_LIFE: f32 = 60.0;
 /// Ящик из убитой машины лежит две минуты (`LifeTime` прототипа `vanishingChest`).
@@ -2043,6 +2079,8 @@ pub struct Drive {
     tracers: Vec<(Vec3, Vec3, f32, Option<physics::RigidBodyHandle>)>,
     /// Трассеры пуль — эффекты `TracerEffect` (`BulletLauncher::_LaunchShells`, `Bullet::Update`, `SpecifyTracer`).
     tracer_fx: Vec<TracerFx>,
+    /// Молнии Зевса (`Thunderbolt::Render`) — ломаные от дул до середин целей.
+    bolts: Vec<Bolt>,
     /// Облака дымовой завесы (`smoke.rs`) и кто в них сейчас: машины ИИ по номерам `others`, турели по номерам `turrets`.
     smoke: Vec<crate::smoke::Cloud>,
     smoked: Vec<bool>,
@@ -2471,6 +2509,7 @@ impl Drive {
             input: crate::sim::PlayerInput::default(),
             tracers: Vec::new(),
             tracer_fx: Vec::new(),
+            bolts: Vec::new(),
             smoke: Vec::new(),
             smoked: Vec::new(),
             smoked_turrets: Vec::new(),
@@ -4339,12 +4378,30 @@ impl Drive {
                     // Молния бьёт по всем врагам с той стороны машины, где стоит орудие.
                     let side = owner.transform_vector3(Vec3::X);
                     let muzzle_side = (from - owner.w_axis.truncate()).dot(side);
+                    // `ThunderboltSegment::Render`: ломаная эффекта снаряда (`ET_PS_ZEUS01_FIRE`) от дула до цели;
+                    // без эффекта — прежний отрезок трассера.
+                    let effect = game.prototype_attr(&spec.shell.prototype, "Effect").map(str::trim).filter(|e| !e.is_empty()).map(str::to_string);
+                    let seg = game.prototype_f32(&spec.shell.prototype, "AverageSegmentLength").unwrap_or(0.1).max(0.01);
+                    let to_barrel = self.gun(who, index).barrel(owner).inverse();
                     for enemy in enemies {
                         let at = self.center(enemy, level);
                         if (at - owner.w_axis.truncate()).dot(side) * muzzle_side <= 0.0 {
                             continue;
                         }
-                        self.push_tracer(who, owner, from, at, TRACER_LIFE * 4.0);
+                        match effect.clone() {
+                            Some(effect) => self.bolts.push(Bolt {
+                                effect,
+                                gun: (who, index),
+                                from: to_barrel.transform_point3(from),
+                                head: from,
+                                target: enemy,
+                                at,
+                                steps: (at.distance(from) / seg) as usize,
+                                life: spec.shell.fly_time,
+                                key: None,
+                            }),
+                            None => self.push_tracer(who, owner, from, at, TRACER_LIFE * 4.0),
+                        }
                         match enemy {
                             Who::Turret(t) => self.hurt_turret(level, t, spec.shell.damage, Some(who), false),
                             _ => {
@@ -6746,6 +6803,9 @@ impl Drive {
         for t in &mut self.tracer_fx {
             t.life -= physics::STEP;
         }
+        for b in &mut self.bolts {
+            b.life -= physics::STEP;
+        }
         let chassis = self.physics.car_transform(&self.player.car);
 
         self.crash(game, level);
@@ -7212,6 +7272,37 @@ impl Drive {
                     renderer.particles.move_particles(key, &[from, t.at]);
                     renderer.free_node(key);
                     t.key = Some(key);
+                }
+            }
+            true
+        });
+        // Молнии Зевса (`Thunderbolt::Render`): начало следует за дулом (`GetMatrixForShot` у `m_Origin`), конец — за
+        // серединой цели (пропала — последняя точка); каждый кадр те же частицы переставляются в новую ломаную
+        // (`PROP_THUNDERBOLT_POINTS_UPDATE`), первый кадр — узел и частицы (`PROP_THUNDERBOLT_POINTS_INIT`).
+        let heads: Vec<Option<Vec3>> = self.bolts.iter().map(|b| self.barrel_now(b.gun).map(|m| m.transform_point3(b.from))).collect();
+        let ends: Vec<Vec3> = self.bolts.iter().map(|b| if self.alive(b.target) { self.center(b.target, level) } else { b.at }).collect();
+        let mut heads = heads.into_iter();
+        let mut ends = ends.into_iter();
+        let seed = &mut self.seed;
+        self.bolts.retain_mut(|b| {
+            if let Some(h) = heads.next().flatten() {
+                b.head = h;
+            }
+            if let Some(at) = ends.next() {
+                b.at = at;
+            }
+            if b.life <= 0.0 {
+                return false;
+            }
+            let points = bolt_points(b.head, b.at, b.steps, seed);
+            match b.key {
+                Some(key) => renderer.particles.move_particles(key, &points),
+                None => {
+                    let key = renderer.start_node(game, &b.effect, Mat4::from_translation(b.head));
+                    renderer.particles.add_particles(key, &points);
+                    renderer.particles.move_particles(key, &points);
+                    renderer.free_node(key);
+                    b.key = Some(key);
                 }
             }
             true
@@ -9979,6 +10070,11 @@ impl Drive {
         // Части уже в реестре (сейв, машина игрока из сцены карты): машина боя пересоберётся по ним — с прочностью,
         // патронами, здоровьем и баком из реестра. Части прогона (`--part`) встают и в реестр.
         if !w.parts_of(v).is_empty() {
+            // Машина прогона (`--vehicle`): мировой объект — того же прототипа, иначе пересборка из реестра
+            // вернёт машину сцены и потеряет гнёзда (например, бортовые орудия Урала на месте Жука).
+            if let Some(e) = w.get_mut(v) {
+                e.prototype = self.player.prototype.clone();
+            }
             for (slot, proto) in std::mem::take(&mut self.outfit_parts) {
                 let obj = w.create(&proto);
                 if let Some(old) = w.set_part(v, &slot, Some(obj)) {
@@ -11156,6 +11252,28 @@ fn refit_basket(world: &mut world::World, id: i32, refit: &[(String, String)]) {
 /// прототипу при сборке.
 fn apply_part_props(game: &Game, spec: &mut vehicle::VehicleSpec, w: &world::World, parts: &std::collections::BTreeMap<String, i32>) {
     apply_part_values(game, spec, |slot, id| parts.get(slot).and_then(|obj| w.props.get(obj)).and_then(|p| p.values.get(&id)).copied());
+}
+
+#[cfg(test)]
+mod bolt_tests {
+    use super::*;
+
+    /// Ломаная молнии (`ThunderboltSegment::SegmentFinding`): концы без сдвига, звеньев — `steps`,
+    /// середина сдвинута от прямой не дальше длины звена по каждой оси.
+    #[test]
+    fn bolt_points_jittered_between_ends() {
+        let (a, b) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(10.0, 1.0, 0.0));
+        let mut seed = 42;
+        let points = bolt_points(a, b, 5, &mut seed);
+        assert_eq!(points.len(), 6);
+        assert_eq!(points.first(), Some(&a));
+        assert_eq!(points.last(), Some(&b));
+        for (i, p) in points[1..5].iter().enumerate() {
+            let base = a + (b - a) * ((i + 1) as f32 / 5.0);
+            assert!((*p - base).abs().max_element() <= 2.0, "{p:?}");
+        }
+        assert_eq!(bolt_points(a, b, 0, &mut seed), vec![a, b]);
+    }
 }
 
 #[cfg(test)]
