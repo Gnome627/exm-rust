@@ -12,8 +12,8 @@ use crate::game::Game;
 use std::path::{Path, PathBuf};
 
 /// Пределы ползунка угла обзора (`Settings::fov`), градусы по горизонтали.
-pub const FOV_MIN: f32 = 60.0;
-pub const FOV_MAX: f32 = 120.0;
+pub const FOV_MIN: f32 = 30.0;
+pub const FOV_MAX: f32 = 150.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
