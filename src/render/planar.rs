@@ -6,6 +6,8 @@ use super::*;
 pub struct Planar {
     pub view: wgpu::TextureView,
     depth: wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
     globals: wgpu::Buffer,
     terrain: wgpu::RenderPipeline,
     model: wgpu::RenderPipeline,
@@ -16,22 +18,8 @@ pub struct Planar {
 
 impl Planar {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, layouts: &SceneLayouts) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("отражение воды"),
-            size: wgpu::Extent3d {
-                width: 768,
-                height: 432,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let depth = attachment(device, DEPTH_FORMAT, 768, 432, 1);
+        let size = (768, 432);
+        let (view, depth) = targets(device, format, size);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("зеркальная камера воды"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -109,6 +97,8 @@ impl Planar {
         Self {
             view,
             depth,
+            format,
+            size,
             globals,
             terrain,
             model,
@@ -116,6 +106,18 @@ impl Planar {
             sky,
             stars,
         }
+    }
+
+    /// Отражение в половину кадра `frame` (решение пользователя 02.11.2026: было 768×432 на любом экране — на 2K
+    /// мыло). `true` — текстура новая: привязки воды пересобрать.
+    pub fn ensure(&mut self, device: &wgpu::Device, frame: (u32, u32)) -> bool {
+        let size = ((frame.0 / 2).max(1), (frame.1 / 2).max(1));
+        if size == self.size {
+            return false;
+        }
+        self.size = size;
+        (self.view, self.depth) = targets(device, self.format, size);
+        true
     }
 
     pub fn draw(
@@ -217,4 +219,18 @@ impl Planar {
             }
         }
     }
+}
+
+fn targets(device: &wgpu::Device, format: wgpu::TextureFormat, (width, height): (u32, u32)) -> (wgpu::TextureView, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("отражение воды"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    (texture.create_view(&Default::default()), attachment(device, DEPTH_FORMAT, width, height, 1))
 }

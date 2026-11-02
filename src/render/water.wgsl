@@ -6,6 +6,9 @@ struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, sur
 @group(1) @binding(3) var wave_sampler: sampler;
 @group(1) @binding(4) var ground_height: texture_2d<f32>;
 @group(1) @binding(5) var planar_reflection: texture_2d<f32>;
+// Кадр непрозрачной сцены и его глубина вдоль взгляда (`refraction.rs`) — улучшенный режим с преломлением (clock.y = 2).
+@group(1) @binding(6) var refraction_color: texture_2d<f32>;
+@group(1) @binding(7) var refraction_depth: texture_2d<f32>;
 
 fn water_depth(world: vec3<f32>) -> f32 {
     let last = vec2<i32>(textureDimensions(ground_height)) - vec2<i32>(1);
@@ -17,6 +20,95 @@ fn water_depth(world: vec3<f32>) -> f32 {
     let c = textureLoad(ground_height, min(cell + vec2<i32>(0, 1), last), 0).r;
     let d = textureLoad(ground_height, min(cell + vec2<i32>(1, 1), last), 0).r;
     return max(0.0, world.y - mix(mix(a, b, f.x), mix(c, d, f.x), f.y));
+}
+
+// Высота рельефа в точке — те же треугольники, что сетка земли и heightfield физики
+// (диагональ (строка+1, столбец)–(строка, столбец+1), `Terrain::surface`): билинейная на склоне расходится на полметра.
+fn ground_at(xz: vec2<f32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(ground_height)) - vec2<i32>(1);
+    let uv = clamp(xz / 8.0, vec2<f32>(0.0), vec2<f32>(last));
+    let cell = min(vec2<i32>(floor(uv)), max(last - vec2<i32>(1), vec2<i32>(0)));
+    let f = uv - vec2<f32>(cell);
+    let a = textureLoad(ground_height, cell, 0).r;
+    let b = textureLoad(ground_height, min(cell + vec2<i32>(1, 0), last), 0).r;
+    let c = textureLoad(ground_height, min(cell + vec2<i32>(0, 1), last), 0).r;
+    let d = textureLoad(ground_height, min(cell + vec2<i32>(1, 1), last), 0).r;
+    if (f.x + f.y <= 1.0) {
+        return a + (b - a) * f.x + (c - a) * f.y;
+    }
+    return d + (c - d) * (1.0 - f.x) + (b - d) * (1.0 - f.y);
+}
+
+// Глубина сцены под точкой экрана, м вдоль взгляда; небо — очень далеко.
+fn scene_depth(px: vec2<f32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(refraction_depth)) - vec2<i32>(1);
+    return textureLoad(refraction_depth, clamp(vec2<i32>(px), vec2<i32>(0), last), 0).r;
+}
+
+// Доля тумана в точке — как `apply_fog`.
+fn fog_amount(world: vec3<f32>) -> f32 {
+    let depth = dot(world - g.camera.xyz, g.forward.xyz);
+    return clamp((depth - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
+}
+
+// Каустики: две бегущие навстречу выборки карты мелких волн; где их наклоны гасят друг друга, волны
+// фокусируют солнце — светлые жилки. Плотность сетки — масштаб узора, не физика.
+fn caustics(p: vec2<f32>, t: f32) -> f32 {
+    let a = textureSample(small_wave, wave_sampler, p * 0.11 + vec2<f32>(t * 0.019, t * 0.011)).rg * 2.0 - 1.0;
+    let b = textureSample(small_wave, wave_sampler, p.yx * 0.087 + vec2<f32>(-t * 0.014, t * 0.017)).rg * 2.0 - 1.0;
+    return pow(clamp(1.0 - length(a + b) * 0.8, 0.0, 1.0), 4.0) * 2.0;
+}
+
+// Улучшенная вода с преломлением (решение пользователя 02.11.2026). Дно (всё непрозрачное под водой) берётся из кадра
+// со смещением по наклону волн; свет гаснет по Беру — Ламберту отдельно по каналам на пути луча в воде и солнца до
+// дна; погасшее заменяет цвет толщи. У кромки толща стремится к нулю — вода сходит на нет без шва.
+fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, deep: vec3<f32>, env: vec3<f32>, spec: vec3<f32>, t: f32) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(refraction_depth));
+    let to = world - g.camera.xyz;
+    let dist = max(length(to), 0.001);
+    let dir = to / dist;
+    let along = max(dot(dir, g.forward.xyz), 0.05);
+    let surface = dot(to, g.forward.xyz);
+    let base = max(0.0, (scene_depth(px) - surface) / along);
+    // Смещение дна по наклону поверхности: растёт с толщей (у кромки дно на месте), до 4 м.
+    let moved = g.view_proj * vec4<f32>(world + vec3<f32>(normal.x, 0.0, normal.z) * min(base, 4.0) * 0.5, 1.0);
+    var at = (moved.xy / moved.w * vec2<f32>(0.5, -0.5) + 0.5) * size;
+    var depth = scene_depth(at);
+    // Смещение попало на то, что над водой (корпус, столб) — без смещения, иначе оно «затекает» в воду.
+    if (depth < surface + 0.05) {
+        at = px;
+        depth = scene_depth(px);
+    }
+    var bottom = textureSampleLevel(refraction_color, wave_sampler, clamp(at / size, vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb;
+    let thick = max(0.0, (depth - surface) / along);
+    // Мокрое дно темнее сухого берега — кромка воды читается и без толщи.
+    bottom = bottom * mix(1.0, 0.72, smoothstep(0.0, 0.1, thick));
+    let floor_pos = g.camera.xyz + dir * (depth / along);
+    let below = max(0.0, world.y - floor_pos.y);
+    // Каустики — на мелком освещённом дне; ночью и без теней (пасмурно) их нет.
+    let shallow = smoothstep(0.05, 0.4, below) * (1.0 - smoothstep(1.5, 6.0, below)) * max(0.0, g.sun.y) * g.weather.z;
+    let focus = caustics(floor_pos.xz, t);
+    if (shallow > 0.001) {
+        bottom = bottom + bottom * g.diffuse.rgb * focus * shallow * sun_visibility(floor_pos) * 0.5;
+    }
+    // Мутная озёрная вода: красный гаснет за ~2 м, зелёный и синий — за 5–6.
+    // Взвесь у берега (решение пользователя 02.11.2026: мелководье было прозрачным до самой кромки): даже тонкий
+    // слой немного мутный, поверхность с отражением держится до берега и гаснет только в последние сантиметры.
+    let transmit = exp(-vec3<f32>(0.55, 0.20, 0.16) * (thick + below)) * mix(1.0, 0.7, smoothstep(0.0, 0.25, thick));
+    let edge = smoothstep(0.0, 0.06, thick);
+    let f = fresnel * edge;
+    let keep = transmit * (1.0 - f);
+    // Дно в кадре уже в тумане своей глубины — туман поверхности ложится только на свою долю.
+    let rest = deep * (1.0 - transmit) * (1.0 - f) + env * f + spec * edge;
+    let haze = fog_amount(world);
+    var color = bottom * keep + rest * (1.0 - haze) + g.fog.rgb * haze * (1.0 - keep);
+    // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
+    let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
+    let ripple = textureSample(small_wave, wave_sampler, world.xz * 0.45 + vec2<f32>(t * 0.05, -t * 0.03)).rg;
+    let foam = object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6;
+    let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
+    color = mix(color, apply_fog(light * 0.92, world), foam);
+    return color;
 }
 
 // SSR воды: только подтверждённое пересечение над поверхностью. В общем ssr_trace есть запасной
@@ -124,6 +216,14 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let power = max(1.0, w.clock.w / broadening);
     let sun = max(dot(reflect(-normalize(g.sun.xyz), normal), view), 0.0);
     let spec = g.specular.rgb * g.diffuse.rgb * w.clock.z * pow(sun, power);
+    if (w.clock.y > 1.5) {
+        // Тень (дерево, мост, машина) гасит солнечный блик.
+        var lit = spec;
+        if (max(spec.r, max(spec.g, spec.b)) > 0.002 && g.weather.z > 0.5) {
+            lit = spec * sun_visibility(in.world);
+        }
+        return vec4<f32>(refracted(in.clip.xy, in.world, normal, fresnel, deep, env, lit, t), 1.0);
+    }
     let color = mix(deep, env, fresnel) + spec;
     // Улучшенный режим (решение пользователя 29.10.2026): поглощение света толщей воды.
     // Ближнее дно видно сквозь воду, глубокие участки становятся непрозрачными; под косым углом — отражение.

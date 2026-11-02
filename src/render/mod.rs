@@ -9,6 +9,7 @@ mod grade;
 pub mod lights;
 pub mod water;
 mod planar;
+mod refraction;
 mod ssr;
 mod particles;
 mod post;
@@ -522,6 +523,8 @@ pub struct Renderer {
     identity: wgpu::Buffer,
     water: water::WaterPass,
     water_reflection: planar::Planar,
+    /// Кадр и глубина под улучшенной водой (`refraction.rs`).
+    refraction: refraction::Refraction,
     tracer_pipeline: wgpu::RenderPipeline,
     tracer_buffer: wgpu::Buffer,
     /// Отрезки трассеров на этот кадр.
@@ -1475,7 +1478,8 @@ impl Renderer {
 
         // --- Вода ---
         let water_reflection = planar::Planar::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
-        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view);
+        let refraction = refraction::Refraction::new(&device, samples);
+        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tracers"),
             size: (MAX_TRACERS * 6 * 12) as u64,
@@ -1573,6 +1577,7 @@ impl Renderer {
             smoke_system: None,
             water,
             water_reflection,
+            refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
             video_tex: None,
@@ -2950,6 +2955,8 @@ impl Renderer {
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
+        self.refraction = refraction::Refraction::new(device, samples);
+        self.water.rebind(device, &self.water_reflection.view, &self.refraction);
         self.rebuild_globals_bind();
         // Окна с моделями уже поставлены на этот кадр (`set_model_views`) — их цели меняются на месте.
         for p in self.previews.values_mut() {
@@ -3100,7 +3107,20 @@ impl Renderer {
         }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr).then(|| self.water.plane(camera)).flatten();
-        self.water.prepare(&self.queue, self.graphics.water_improved, water_plane);
+        // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
+        let refract_on = self.graphics.water_improved && self.water.has_surface();
+        let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
+        if water_plane.is_some() {
+            rebind |= self.water_reflection.ensure(&self.device, self.size);
+        }
+        if rebind {
+            self.water.rebind(&self.device, &self.water_reflection.view, &self.refraction);
+        }
+        let refract_rect = refract_on
+            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
+            .flatten();
+        let refract = refract_rect.is_some();
+        self.water.prepare(&self.queue, self.graphics.water_improved, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
         self.globals.forward = camera.forward().extend(0.0).into();
@@ -3172,7 +3192,8 @@ impl Renderer {
         // Постэффекты: сцена сводится в текстуру прохода `post`, плёнка — после него в свою.
         let post_frame = self.post_frame;
         let post_on = post_frame.any();
-        let grade_on = (gamma - 1.0).abs() > 0.005 || (ssr_on && !post_on);
+        // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
+        let grade_on = (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -3385,6 +3406,31 @@ impl Renderer {
                 t.mark_pass(&mut pass, "обрывы и полотно дорог");
             }
 
+            if let Some(rect) = refract_rect {
+                // Непрозрачное сведено в `out` — оно и глубина уходят под воду, потом сцена продолжается поверх.
+                drop(pass);
+                let vp = camera.view_proj(aspect);
+                self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene over water"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: self.color.as_ref().unwrap_or(out),
+                        resolve_target: self.color.as_ref().map(|_| out),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(0, &self.globals_bind, &[]);
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark_pass(&mut pass, "преломление воды");
+                }
+            }
             self.water.draw(&mut pass);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "вода");
