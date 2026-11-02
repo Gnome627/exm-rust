@@ -94,8 +94,8 @@ enum Framing {
 pub struct ModelWnd {
     pub wnd: usize,
     key: PathBuf,
-    /// Модели в осях сборки (у одной модели — единичная матрица): модель, скин, конфигурация, место.
-    nodes: Vec<(String, usize, usize, Mat4)>,
+    /// Модели в осях сборки (у одной модели — единичная матрица): модель, скин, конфигурация, место, вмятины.
+    nodes: Vec<(String, usize, usize, Mat4, Option<Arc<crate::deform::Dents>>)>,
     /// Анимация одной модели (портреты); дробные миллисекунды шага.
     anim: Option<WndAnim>,
     anim_ms: f32,
@@ -289,7 +289,7 @@ impl ModelWnd {
         self.framing = Framing::Item;
         self.hand_velocity = ITEM_HAND_VELOCITY;
         self.aabb = all;
-        self.nodes = vec![(model.to_string(), skin, cfg, Mat4::IDENTITY)];
+        self.nodes = vec![(model.to_string(), skin, cfg, Mat4::IDENTITY, None)];
         self.anim = crate::anim::AnimInfo::new(&m).map(|info| WndAnim { clips: crate::anim::Clips::new(&m), model: m, info });
         self.placed();
         true
@@ -328,8 +328,9 @@ impl ModelWnd {
     }
 
     /// `ComplexModelWnd::SetupForVehicle`: части и колёса машины относительно середины их габаритов; орудия —
-    /// без своего поворота (`AddOneNode(..., false, ...)`), колёса — в повороте крепления.
-    pub fn set_vehicle(&mut self, game: &Game, prototype: &str, refit: &[(String, String)], skin: i32) -> bool {
+    /// без своего поворота (`AddOneNode(..., false, ...)`), колёса — в повороте крепления. `look` — вид самой машины
+    /// (оригинал берёт её узлы): разбитые варианты групп, вмятины, сдвиг на мятой точке крепления; без него — прототип.
+    pub fn set_vehicle(&mut self, game: &Game, prototype: &str, refit: &[(String, String)], skin: i32, look: Option<&crate::drive::VehicleLook>) -> bool {
         let Ok(spec) = crate::vehicle::build_with(game, prototype, refit) else {
             self.nodes.clear();
             return false;
@@ -348,7 +349,7 @@ impl ModelWnd {
             }
         };
         let guns: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
-        let mut nodes: Vec<(String, usize, Mat4)> = Vec::new();
+        let mut nodes: Vec<(String, usize, usize, Mat4, Option<Arc<crate::deform::Dents>>)> = Vec::new();
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         let mut embrace = |m: &str, at: Mat4| {
             if let Some((_, (a, b))) = bounds(m) {
@@ -362,17 +363,20 @@ impl ModelWnd {
         };
         for (i, p) in spec.parts.iter().enumerate() {
             let gun = guns.contains(&i);
+            // Часть машины на том же месте сборки и той же модели — её вид.
+            let seen = look.and_then(|l| l.parts.get(i)).filter(|l| l.model.eq_ignore_ascii_case(&p.model));
             let at = if gun { Mat4::from_translation(p.local.w_axis.truncate()) } else { p.local };
+            let at = Mat4::from_translation(seen.map_or(Vec3::ZERO, |l| l.shift)) * at;
             // Габариты — по частям (`m_pGeoms[0]`) и орудиям со стволами; подвеска и прочие детали без своего тела
             // в них не входят.
             if p.role != crate::vehicle::Role::Detail || gun {
                 embrace(&p.model, at);
             }
-            nodes.push((p.model.clone(), skin_of(&p.model), at));
+            nodes.push((p.model.clone(), skin_of(&p.model), seen.map_or(0, |l| l.cfg), at, seen.and_then(|l| l.dents.clone())));
         }
         for w in &spec.wheels {
             embrace(&w.model, w.mount);
-            nodes.push((w.model.clone(), skin_of(&w.model), w.mount));
+            nodes.push((w.model.clone(), skin_of(&w.model), 0, w.mount, None));
         }
         if nodes.is_empty() || lo.x > hi.x {
             self.nodes.clear();
@@ -383,7 +387,7 @@ impl ModelWnd {
         self.framing = Framing::Vehicle;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, s, at)| (m, s, 0, inv * at)).collect();
+        self.nodes = nodes.into_iter().map(|(m, s, cfg, at, dents)| (m, s, cfg, inv * at, dents)).collect();
         self.anim = None;
         self.placed();
         true
@@ -427,7 +431,7 @@ impl ModelWnd {
         self.framing = Framing::Gun;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, 0, inv * at)).collect();
+        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, 0, inv * at, None)).collect();
         self.anim = None;
         self.placed();
         true
@@ -447,7 +451,7 @@ impl ModelWnd {
         let model = game.prototype_model(prototype);
         let ok = match class {
             "Cabin" | "Basket" => model.is_some_and(|m| self.set_model(m, if skin == crate::skins::WRECK { crate::render::SKIN_WRECK } else { skin.max(0) as usize })),
-            "Vehicle" => self.set_vehicle(game, prototype, &[], skin),
+            "Vehicle" => self.set_vehicle(game, prototype, &[], skin, None),
             "CompoundGun" => self.set_gun(game, prototype),
             c if is_gun_class(c) => self.set_gun(game, prototype),
             "Gadget" => {
@@ -461,6 +465,17 @@ impl ModelWnd {
             self.nodes.clear();
         }
         ok
+    }
+
+    /// Вид части машины на модели окна с одной моделью (кабина, кузов — `ShowImageByObjId0` по самой части):
+    /// вариант групп и вмятины.
+    pub fn set_part_look(&mut self, look: &crate::drive::PartLook) {
+        if let [(model, _, cfg, _, dents)] = self.nodes.as_mut_slice() {
+            if model.eq_ignore_ascii_case(&look.model) {
+                *cfg = look.cfg;
+                *dents = look.dents.clone();
+            }
+        }
     }
 
     /// `ItemModelWnd::CalcAutosizeTranslation`.
@@ -502,7 +517,7 @@ impl ModelWnd {
         let items = self
             .nodes
             .iter()
-            .map(|(m, skin, cfg, at)| crate::render::ViewItem { model: m.clone(), skin: *skin, cfg: *cfg, matrix: wnd * *at, bones: bones.clone() })
+            .map(|(m, skin, cfg, at, dents)| crate::render::ViewItem { model: m.clone(), skin: *skin, cfg: *cfg, matrix: wnd * *at, bones: bones.clone(), dents: dents.clone() })
             .collect();
         ui.wnds[self.wnd].model = Some(WndModel { key: self.key.clone(), items, full: self.full, color: self.color });
     }
