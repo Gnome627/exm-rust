@@ -3059,7 +3059,8 @@ impl Renderer {
         }
         let horizon = (sun.y / 0.12).clamp(0.0, 1.0);
         let weather = self.globals.blend[2] * (1.0 - self.globals.blend[1]);
-        let strength = horizon * weather * if self.inclement { 0.35 } else { 1.0 };
+        let power = self.graphics.god_rays_power.clamp(crate::graphics::GOD_RAYS_MIN, crate::graphics::GOD_RAYS_MAX) as f32 * 0.01;
+        let strength = horizon * weather * power * if self.inclement { 0.35 } else { 1.0 };
         let light = Vec3::from_slice(&self.globals.diffuse[..3]);
         (strength > 0.001).then(|| (light / light.max_element().max(0.001), strength))
     }
