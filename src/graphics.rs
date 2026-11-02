@@ -63,6 +63,8 @@ pub fn supported_samples() -> &'static [u32] {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
     pub water_improved: bool,
+    /// Сумеречные лучи: объёмный свет солнца между предметами (`render/godrays.rs`).
+    pub god_rays: bool,
     pub lighting: Lighting,
     pub reflections: Reflections,
     pub lights: Lights,
@@ -93,7 +95,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { water_improved: false, lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
+        Graphics { water_improved: false, god_rays: false, lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
     }
 }
 
@@ -170,6 +172,7 @@ pub const CHOICES: &[Choice] = &[
         allowed: always,
     },
     Choice { key: "exm_water", label: "Вода", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
+    Choice { key: "exm_god_rays", label: "Сумеречные лучи", values: &["Выкл", "Вкл"], get: |g| g.god_rays as usize, set: |g, i| g.god_rays = i == 1, allowed: always },
 ];
 
 impl Graphics {

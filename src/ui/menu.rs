@@ -155,7 +155,7 @@ const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-const GFX_SLOTS: [(&str, &str, &str); 8] = [
+const GFX_SLOTS: [(&str, &str, &str); 9] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -164,6 +164,7 @@ const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbEngineWater", "lblEngineWater", "emboss_cbEngineWater"),
+    ("cbGodRays", "lblGodRays", "emboss_cbGodRays"),
 ];
 const TABS: [(&str, &str); 4] =[("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
 
@@ -1259,7 +1260,9 @@ impl Menu {
     /// Свои строки «Графики» под опциями (issue #26): «Огран. FPS» и «В фоне» — флажок (копия флажка вкладки «Игра»)
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
-        for (from, name) in [("cbWaterQuality", "cbEngineWater"), ("lblWaterQuality", "lblEngineWater"), ("emboss_cbWaterQuality", "emboss_cbEngineWater")] {
+        let rows = [("cbWaterQuality", "cbEngineWater"), ("lblWaterQuality", "lblEngineWater"), ("emboss_cbWaterQuality", "emboss_cbEngineWater")];
+        let god_rays = [("cbWaterQuality", "cbGodRays"), ("lblWaterQuality", "lblGodRays"), ("emboss_cbWaterQuality", "emboss_cbGodRays")];
+        for (from, name) in rows.into_iter().chain(god_rays) {
             if let Some(s) = self.ui.find(video, from) {
                 let mut wnd = self.ui.wnds[s].clone();
                 (wnd.name, wnd.children) = (name.into(), Vec::new());
@@ -3914,9 +3917,13 @@ mod tests {
         let w = find(&m, Top::Options, "tabBtnVideo");
         click(&mut m, &game, w);
         let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
-        // Строки опций движка — по таблице, лишние строки оригинала и дальность спрятаны.
+        // Строки опций движка — по таблице, лишние строки оригинала и дальность спрятаны. Нижние строки таблицы, не
+        // влезшие между чертами, спрятаны прокруткой — они показаны после неё.
+        let rows = m.video_rows().len();
         for (i, (cb, lbl, _)) in GFX_SLOTS.iter().enumerate() {
-            assert_eq!(visible(&m, cb), i < crate::graphics::CHOICES.len(), "{cb}");
+            if i >= crate::graphics::CHOICES.len() {
+                assert!(!visible(&m, cb), "{cb}");
+            }
             if let Some(c) = crate::graphics::CHOICES.get(i) {
                 assert_eq!(m.ui.wnds[m.page_child(0, lbl).unwrap()].caption, c.label);
                 let Kind::Combo(combo) = &m.widgets[&m.page_child(0, cb).unwrap()].kind else { panic!("{cb} не список") };
@@ -3924,6 +3931,12 @@ mod tests {
             }
         }
         assert!(!visible(&m, "sliderFarDistance"));
+        assert!(visible(&m, "cbGraphicQuality"));
+        let bar = m.video_bar_rect().expect("полоса видна");
+        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -(rows as f32));
+        assert!(visible(&m, "cbGodRays"));
+        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", rows as f32);
+        assert!(visible(&m, "cbGraphicQuality"));
         // Выбор в списке — сразу в настройки.
         let cb = m.page_child(0, "cbGraphicQuality").unwrap();
         m.on_combo(cb, 1);

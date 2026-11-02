@@ -1,0 +1,389 @@
+//! Сумеречные лучи — опция графики «Сумеречные лучи» (`graphics::Graphics::god_rays`, решение пользователя 02.11.2026).
+//! У оригинала их нет: воздух у него — только линейный туман по глубине.
+//!
+//! Воздух маршем луча по каскадам солнечных теней (`globals.wgsl`, привязки 3–4 группы 0): из каждой точки кадра луч
+//! идёт от камеры вдоль взгляда до поверхности (у неба — на [`MARCH_LENGTH`]), и в [`STEPS`] точках каскад отвечает,
+//! освещён ли там воздух. Рельеф каскадов не пишет (его тени — в лайтмапе), поэтому лучи дают только предметы.
+//!
+//! Чистая прибавка рассеянного света (как у физической дымки) заливает кадр белёсой пеленой, а полос почти не видно:
+//! на открытом месте весь воздух на солнце. Поэтому иначе: **затенённый воздух гасит то, что за ним** (за кроной, стеной,
+//! машиной в воздухе — тёмная плита), а **освещённый у солнца слегка светится** его цветом. На открытом месте кадр как у
+//! оригинала, в лесу и среди домов тёмные плиты теней чередуются с освещёнными просветами — это и есть лучи. Вес
+//! воздуха — полоса `(1 − e^(−t/NEAR))·e^(−t/DECAY)`: камера, стоящая в тени, не темнит весь кадр своими ближними
+//! метрами, а дальний воздух (там туман оригинала) почти не трогается.
+//!
+//! Марш — в половину кадра ([`FORMAT`]: r — затенённый воздух, g — освещённый, оба с фазовой функцией; b — глубина вдоль
+//! взгляда для апскейла), с неподвижным дрожанием начала шага (шум градиента Хименеса). Сведение в полный кадр —
+//! двусторонним фильтром 3×3 по глубине (шум сглаживается, край предмета не размывается на небо) и смешиванием
+//! `rgb + цель·(1 − a)`: rgb — свечение, a — затемнение. Кадр сведение не читает — проход яркости ради лучей не нужен.
+//! TAA не делать (решение пользователя 26.10.2026), поэтому дрожание от кадра к кадру не меняется. Ночью и без теней
+//! погоды (каскады не рисуются) проход не идёт; без опции — текстура 1×1, память под кадр не держится.
+
+/// Половинный кадр марша: r — затенённый воздух, g — освещённый, b — глубина вдоль взгляда (небо — [`SKY_DEPTH`]).
+pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Глубина неба в половинном кадре: дальше любого марша, `f16` её держит.
+const SKY_DEPTH: f32 = 30000.0;
+/// Длина марша, м: дальше воздух почти ничего не весит ([`DECAY`]).
+const MARCH_LENGTH: f32 = 120.0;
+/// Вес воздуха нарастает за `NEAR` м от камеры и спадает за `DECAY` м. Полоса видна, когда соседние точки экрана
+/// получают разную долю света: длинный луч усредняет десятки просветов листвы, и соседи выходят одинаковыми.
+const NEAR: f32 = 1.5;
+const DECAY: f32 = 25.0;
+/// Точек на луч.
+const STEPS: u32 = 40;
+/// Во сколько раз кадр марша меньше кадра по каждой стороне: лучи мягкие, а в половину кадра проход стоил 1,4 мс
+/// видеокарты на 2K.
+const DIV: u32 = 4;
+/// Затемнение кадра за полностью затенённым воздухом в сторону солнца и свечение полностью освещённого — при силе 1.
+const DARKEN: f32 = 1.0;
+const GLOW: f32 = 1.6;
+
+/// Общее начало обоих шейдеров: полноэкранный треугольник и данные прохода.
+const COMMON: &str = r#"
+struct Rays {
+    inv_view_proj: mat4x4<f32>,
+    camera: vec4<f32>,
+    forward: vec4<f32>,
+    // rgb — цвет света солнца, w — длина марша.
+    color: vec4<f32>,
+    // x — затемнение, y — свечение (с силой лучей кадра).
+    amount: vec4<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// Точка мира по доле экрана (верх — 0) и глубине буфера.
+fn unproject(uv: vec2<f32>, d: f32) -> vec3<f32> {
+    let w = r.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    return w.xyz / w.w;
+}
+"#;
+
+/// Марш: после `globals.wgsl` (группа 0 кадра) и [`COMMON`].
+const MARCH: &str = r#"
+@group(1) @binding(0) var depth: DEPTH_TYPE;
+@group(1) @binding(1) var<uniform> r: Rays;
+
+// Освещён ли воздух в точке: одна выборка каскада по глубине вдоль взгляда (у `sun_visibility` — 3×3, марш сглаживает
+// и так).
+fn air_lit(p: vec3<f32>) -> f32 {
+    let depth = dot(p - g.camera.xyz, g.forward.xyz);
+    if (depth >= g.splits.z) {
+        return 1.0;
+    }
+    var index = 0;
+    if (depth > g.splits.y) {
+        index = 2;
+    } else if (depth > g.splits.x) {
+        index = 1;
+    }
+    let q = g.shadow_vp[index] * vec4<f32>(p, 1.0);
+    let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);
+}
+
+// Хеньи — Гринстейн, доведённая до 1 в сторону солнца.
+fn hg(c: f32, k: f32) -> f32 {
+    return pow(1.0 - k, 3.0) / pow(1.0 + k * k - 2.0 * k * c, 1.5);
+}
+
+// Вес воздуха от камеры до `t` (интеграл полосы).
+fn band(t: f32) -> f32 {
+    let both = 1.0 / NEAR + 1.0 / DECAY;
+    return DECAY * (1.0 - exp(-t / DECAY)) - (1.0 - exp(-t * both)) / both;
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(pos.xy) * DIV;
+    let size = vec2<f32>(textureDimensions(depth));
+    let uv = (vec2<f32>(px) + f32(DIV) * 0.5) / size;
+    let d = textureLoad(depth, px, 0);
+    let sky = d >= 1.0;
+    let p = unproject(uv, select(d, 0.5, sky));
+    let to = p - r.camera.xyz;
+    let dir = normalize(to);
+    let len = select(min(length(to), r.color.w), r.color.w, sky);
+    // Шум градиента Хименеса: соседние точки начинают шаг со сдвигом, фильтр сведения их усредняет.
+    let jitter = fract(52.9829189 * fract(dot(pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    // Точки чаще у камеры (t = len·f²): ближние тени крупнее на экране.
+    var lit = 0.0;
+    var air = 0.0;
+    for (var i = 0u; i < STEPS; i = i + 1u) {
+        let f = (f32(i) + jitter) / f32(STEPS);
+        let t = len * f * f;
+        let w = len * 2.0 * f / f32(STEPS) * (1.0 - exp(-t / NEAR)) * exp(-t / DECAY);
+        lit = lit + air_lit(r.camera.xyz + dir * t) * w;
+        air = air + w;
+    }
+    // Доли всего воздуха марша: перед близкой поверхностью воздуха мало, и затемнять почти нечем.
+    let full = band(r.color.w);
+    let c = dot(dir, normalize(g.sun.xyz));
+    // Тень и свет видны и сбоку от солнца (широкая фаза), к солнцу — сильнее. Свечение — там, где на луче свет
+    // чередуется с тенью (`4·l·(1 − l)`: ноль в открытом небе и в сплошной тени, наибольшее — на просвет сквозь крону);
+    // открытый воздух светится только узкой дымкой у самого солнца, иначе небо у солнца выбивается в белое.
+    let l = lit / max(air, 1e-4);
+    let mixed = lit / full * smoothstep(0.0, 0.3, 1.0 - l) * (0.3 + 0.7 * hg(c, 0.6));
+    let shadowed = max(air - lit, 0.0) / full * (0.35 + 0.65 * hg(c, 0.5));
+    let glow = mixed + lit / full * hg(c, 0.85) * 0.06;
+    let ld = select(dot(to, r.forward.xyz), SKY, sky);
+    return vec4<f32>(shadowed, glow, ld, 0.0);
+}
+"#;
+
+/// Размытие малого кадра (`fs_blur`: двусторонний 3×3 по глубине — шум дрожания) и сведение (`fs`: четыре соседние точки
+/// малого кадра с билинейными весами и проверкой глубины; rgb — свечение, a — затемнение цели).
+const COMPOSITE: &str = r#"
+@group(0) @binding(0) var rays: texture_2d<f32>;
+@group(0) @binding(1) var depth: DEPTH_TYPE;
+@group(0) @binding(2) var<uniform> r: Rays;
+
+// Допуск глубины растёт с ней: вдали соседние точки малого кадра расходятся на метры.
+fn depth_weight(a: f32, b: f32) -> f32 {
+    return exp(-abs(a - b) / (0.5 + b * 0.05));
+}
+
+@fragment
+fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(pos.xy);
+    let last = vec2<i32>(textureDimensions(rays)) - 1;
+    let ld = textureLoad(rays, c, 0).b;
+    var sum = vec2<f32>(0.0);
+    var weight = 0.0;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let s = textureLoad(rays, clamp(c + vec2<i32>(x, y), vec2<i32>(0), last), 0).rgb;
+            let w = depth_weight(s.b, ld) * select(1.0, 0.5, x != 0 || y != 0);
+            sum = sum + s.rg * w;
+            weight = weight + w;
+        }
+    }
+    return vec4<f32>(sum / max(weight, 1e-4), ld, 0.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(pos.xy);
+    let size = vec2<f32>(textureDimensions(depth));
+    let d = textureLoad(depth, px, 0);
+    var ld = SKY;
+    if (d < 1.0) {
+        ld = dot(unproject((vec2<f32>(px) + 0.5) / size, d) - r.camera.xyz, r.forward.xyz);
+    }
+    let last = vec2<i32>(textureDimensions(rays)) - 1;
+    // Точка в осях малого кадра: середины его точек — на целых.
+    let q = (vec2<f32>(px) + 0.5) / f32(DIV) - 0.5;
+    let base = vec2<i32>(floor(q));
+    let f = q - floor(q);
+    var sum = vec2<f32>(0.0);
+    var weight = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let s = textureLoad(rays, clamp(base + o, vec2<i32>(0), last), 0).rgb;
+        let b = select(1.0 - f, f, vec2<bool>(o == vec2<i32>(1)));
+        let w = b.x * b.y * depth_weight(s.b, ld) + 1e-5;
+        sum = sum + s.rg * w;
+        weight = weight + w;
+    }
+    let v = sum / weight;
+    return vec4<f32>(r.color.rgb * v.y * r.amount.y, clamp(v.x * r.amount.x, 0.0, 1.0));
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    inv_view_proj: [[f32; 4]; 4],
+    camera: [f32; 4],
+    forward: [f32; 4],
+    color: [f32; 4],
+    amount: [f32; 4],
+}
+
+pub struct GodRays {
+    /// Малый кадр марша и он же размытый (без опции — 1×1).
+    view: wgpu::TextureView,
+    blurred: wgpu::TextureView,
+    size: (u32, u32),
+    march: wgpu::RenderPipeline,
+    march_layout: wgpu::BindGroupLayout,
+    blur: wgpu::RenderPipeline,
+    composite: wgpu::RenderPipeline,
+    composite_layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+}
+
+fn rays_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("god rays"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+fn depth_entry(binding: u32, samples: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 },
+        count: None,
+    }
+}
+
+fn params_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+impl GodRays {
+    /// `format` — цель сцены, `samples` — выборок у глубины сцены (опция «Сглаживание»): с MSAA она читается
+    /// многовыборочной, без — простой. Группа 0 марша — данные кадра (`globals_layout`).
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
+        let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
+        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst STEPS: u32 = {STEPS}u;\nconst DIV: i32 = {DIV};\nconst NEAR: f32 = {NEAR:.1};\nconst DECAY: f32 = {DECAY:.1};\n");
+        let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("god rays march"), entries: &[depth_entry(0, samples), params_entry(1)] });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("god rays composite"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                depth_entry(1, samples),
+                params_entry(2),
+            ],
+        });
+        let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("god rays march"),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{consts}{COMMON}{}", include_str!("globals.wgsl"), MARCH.replace("DEPTH_TYPE", depth_type)).into()),
+        });
+        let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("god rays composite"),
+            source: wgpu::ShaderSource::Wgsl(format!("{consts}{}{COMMON}", COMPOSITE.replace("DEPTH_TYPE", depth_type)).into()),
+        });
+        let pipeline = |label, module: &wgpu::ShaderModule, entry: &str, layouts: &[&wgpu::BindGroupLayout], target: wgpu::ColorTargetState| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: layouts, push_constant_ranges: &[] });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState { module, entry_point: Some(entry), targets: &[Some(target)], compilation_options: Default::default() }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let small = wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL };
+        let march = pipeline("god rays march", &march_module, "fs", &[globals_layout, &march_layout], small.clone());
+        let blur = pipeline("god rays blur", &composite_module, "fs_blur", &[&composite_layout], small);
+        // `свечение + цель·(1 − затемнение)`; альфа цели не трогается.
+        let color = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+        let composite = pipeline(
+            "god rays composite",
+            &composite_module,
+            "fs",
+            &[&composite_layout],
+            wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color, alpha: wgpu::BlendComponent::OVER }), write_mask: wgpu::ColorWrites::COLOR },
+        );
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("god rays"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (view, blurred) = (rays_texture(device, (1, 1)), rays_texture(device, (1, 1)));
+        GodRays { view, blurred, size: (1, 1), march, march_layout, blur, composite, composite_layout, params }
+    }
+
+    /// Малый кадр для кадра размером `frame` или 1×1 (`None` — лучей нет).
+    pub fn ensure(&mut self, device: &wgpu::Device, frame: Option<(u32, u32)>) {
+        let size = frame.map_or((1, 1), |(w, h)| ((w / DIV).max(1), (h / DIV).max(1)));
+        if size != self.size {
+            self.size = size;
+            (self.view, self.blurred) = (rays_texture(device, size), rays_texture(device, size));
+        }
+    }
+
+    /// Лучи кадра — в `target` (сведённая цель сцены, без выборок): свечение и затемнение. `depth` — глубина сцены (с
+    /// выборками, как у `new`), `globals` — группа 0 кадра, `color` — цвет света солнца, `strength` — сила лучей кадра
+    /// (1 — полная).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        globals: &wgpu::BindGroup,
+        inv_view_proj: glam::Mat4,
+        camera: glam::Vec3,
+        forward: glam::Vec3,
+        color: glam::Vec3,
+        strength: f32,
+    ) {
+        let params = Params {
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            camera: camera.extend(1.0).into(),
+            forward: forward.extend(0.0).into(),
+            color: color.extend(MARCH_LENGTH).into(),
+            amount: [DARKEN * strength, GLOW * strength, 0.0, 0.0],
+        };
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let march_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("god rays march"),
+            layout: &self.march_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: self.params.as_entire_binding() }],
+        });
+        let bind = |label, rays: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.composite_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(rays) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                ],
+            })
+        };
+        let (blur_bind, composite_bind) = (bind("god rays blur", &self.view), bind("god rays composite", &self.blurred));
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        for (label, view, load, pipeline, binds) in [
+            ("god rays march", &self.view, clear, &self.march, &[globals, &march_bind][..]),
+            ("god rays blur", &self.blurred, clear, &self.blur, &[&blur_bind][..]),
+            ("god rays composite", target, wgpu::LoadOp::Load, &self.composite, &[&composite_bind][..]),
+        ] {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            for (i, b) in binds.iter().enumerate() {
+                pass.set_bind_group(i as u32, *b, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
