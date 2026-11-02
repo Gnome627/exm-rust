@@ -2291,6 +2291,9 @@ pub struct Carry {
     /// Дальность камеры: текущая и желаемая (`m_gameCameraRho`, `m_desiredDistance` — поля вида игры, а не карты: переезд
     /// их не сбрасывает). Иначе на r3m2 её задавал Scout сцены (`ScoutAAA`), и приехавший Урал ездил с камерой вплотную (№63).
     pub camera: (f32, f32),
+    /// Фары машины игрока (`m_effectActions[1]`): у оригинала машина едет целым объектом и фары с ней, у нас бой на новой
+    /// карте собирает её заново — без этого фары гасли при каждом переезде (issue #63).
+    pub headlights: bool,
     /// Повреждения частей уезжающих машин (игрок, спутники) по номерам объектов: группы мешей, дым, декали. Часть у
     /// оригинала едет сама с собой (`m_modelParts`, `m_cfgNum`; дым и декали — `PassToAnotherMapData`), у нас машина
     /// собирается на новой карте заново.
@@ -4859,6 +4862,7 @@ impl Drive {
         let mut carry = carry;
         if let Some(c) = carry.as_mut() {
             (self.rho, self.desired) = c.camera;
+            self.player.set_headlights(c.headlights);
             self.pending_groups = std::mem::take(&mut c.groups);
         }
         let again = carry.as_ref().is_some_and(|c| c.revisit);
@@ -9937,7 +9941,7 @@ impl Drive {
                 Some((id, u.part_groups(game).into_iter().map(|(s, h, c, j, d)| (s, h.into_iter().map(Some).collect(), c, j, d)).collect()))
             })
             .collect();
-        Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired), groups })
+        Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired), headlights: self.player.headlights(), groups })
     }
 
     /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.122";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.123";
 
 mod camera;
 mod cinematic;
@@ -3372,13 +3372,14 @@ fn print_player_state(drive: &Drive, level: &Level, what: &str) {
     let player = w.player.and_then(|p| w.get(p));
     let vehicle = w.player_vehicle();
     println!(
-        "  деньги {}, машина {} (номер {}), здоровье {:.0} из {:.0}, топливо {:.1}",
+        "  деньги {}, машина {} (номер {}), здоровье {:.0} из {:.0}, топливо {:.1}, фары {}",
         player.map_or(0, |p| p.money),
         vehicle.and_then(|v| w.get(v)).map_or("—", |e| e.prototype.as_str()),
         vehicle.unwrap_or(-1),
         drive.player.health,
         drive.player.max_health,
-        drive.player.car.fuel
+        drive.player.car.fuel,
+        if drive.player.headlights() { "вкл" } else { "выкл" }
     );
     let parts = vehicle.map(|v| w.parts_of(v)).unwrap_or_default();
     let mut slots: Vec<String> = parts.iter().filter_map(|(slot, &o)| Some(format!("{slot}={}", w.get(o)?.prototype))).collect();
