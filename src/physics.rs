@@ -2747,6 +2747,27 @@ format!("коллайдеров {}, тел {}, пар {} (с телами на �
     }
 
     /// Положение корпуса в мире.
+    /// Коробки корпуса машины (без шаров орудий): коллайдер, часть, середина и полуразмеры в осях машины.
+    pub fn car_boxes(&self, car: &Car) -> Vec<(ColliderHandle, usize, glam::Vec3, glam::Vec3)> {
+        car.colliders
+            .iter()
+            .filter_map(|&(h, part)| {
+                let c = self.colliders.get(h)?;
+                let b = c.shape().as_cuboid()?;
+                let t = c.position_wrt_parent()?.translation;
+                Some((h, part, glam::Vec3::new(t.x, t.y, t.z), glam::Vec3::new(b.half_extents.x, b.half_extents.y, b.half_extents.z)))
+            })
+            .collect()
+    }
+
+    /// Коробка корпуса заново (вмятины, `deform.rs`). Масса тела та же: плотность коробок корпуса нулевая.
+    pub fn set_car_box(&mut self, collider: ColliderHandle, center: glam::Vec3, half: glam::Vec3) {
+        if let Some(c) = self.colliders.get_mut(collider) {
+            c.set_shape(SharedShape::cuboid(half.x.max(0.01), half.y.max(0.01), half.z.max(0.01)));
+            c.set_translation_wrt_parent(Vector3::new(center.x, center.y, center.z));
+        }
+    }
+
     pub fn car_transform(&self, car: &Car) -> Mat4 {
         let iso = self.pose(car.body);
         let (t, q) = (iso.translation.vector, iso.rotation.coords);

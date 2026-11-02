@@ -748,6 +748,7 @@ impl Menu {
         if let Some(p) = pages[3] {
             menu.add_day_cycle_row(p);
             menu.add_fov_row(p);
+            menu.add_deform_row(p);
         }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
             menu.add_fullscreen_row(video, game_page);
@@ -1270,6 +1271,45 @@ impl Menu {
         }
     }
 
+    /// Своя строка вкладки «Игра» под углом обзора — «Деформация машин» (`deform.rs`, решение пользователя 02.11.2026, у
+    /// оригинала нет): флажок и ползунок силы, как строки «Графики» (`add_fps_rows`): флажок — копия «Автоподсказок»,
+    /// кнопки и ползунок — копии «Реплик в бою», сдвинутые вправо на ширину флажка; на четыре шага строк ниже «Реплик».
+    fn add_deform_row(&mut self, page: usize) {
+        let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
+        let step = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
+        let y = self.ui.wnds[replies].bounds.y + step * 4.0;
+        // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: флажок — раньше тиснения (первый ребёнок рисуется сверху).
+        let parts = [
+            ("checkAutoHelp", "checkDeform", 867.0, 45.0),
+            ("emboss_checkAutoHelp", "emboss_checkDeform", 867.0, 45.0),
+            ("btnNumRepliesPrev", "btnDeformPrev", 912.0, 45.0),
+            ("sliderNumReplies", "sliderDeform", 957.0, 210.0),
+            ("btnNumRepliesNext", "btnDeformNext", 1167.0, 45.0),
+            ("lblNumReplies", "lblDeform", -1.0, -1.0),
+        ];
+        for (from, name, x, w) in parts {
+            let Some(src) = self.ui.find(page, from) else { continue };
+            let mut wnd = self.ui.wnds[src].clone();
+            (wnd.name, wnd.children) = (name.into(), Vec::new());
+            wnd.bounds.y = y;
+            if x >= 0.0 {
+                (wnd.bounds.x, wnd.bounds.w) = (x, w);
+            }
+            self.ui.add(wnd, page);
+        }
+    }
+
+    /// Флажок, ползунок и подпись деформации машин по настройкам.
+    fn update_deform_row(&mut self) {
+        let (min, max) = (crate::deform::POWER_MIN as i32, crate::deform::POWER_MAX as i32);
+        let v = (self.settings.deform_power as i32).clamp(min, max);
+        self.set_check(self.page_child(3, "checkDeform"), self.settings.deform);
+        self.set_slider(self.page_child(3, "sliderDeform"), min, max, v);
+        if let Some(l) = self.page_child(3, "lblDeform") {
+            self.ui.wnds[l].caption = format!("Деформация машин: {v}%");
+        }
+    }
+
     /// Ползунок и подпись угла обзора по настройкам.
     fn update_fov_row(&mut self) {
         let fov = self.settings.fov.round() as i32;
@@ -1645,6 +1685,7 @@ impl Menu {
                 self.set_check(self.page_child(3, "checkAutoHelp"), s.autohelp);
                 self.set_check(self.page_child(3, "checkDayCycle"), s.day_cycle);
                 self.update_fov_row();
+                self.update_deform_row();
             }
             _ => {}
         }
@@ -2202,6 +2243,7 @@ impl Menu {
             "sliderGodRays" => s.graphics.god_rays_power = v.max(0) as u32,
             "sliderAmbient" => s.graphics.lighting_power = v.max(0) as u32,
             "sliderFov" => s.fov = v as f32,
+            "sliderDeform" => s.deform_power = v.max(0) as u32,
             _ => return,
         }
         if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" {
@@ -2209,6 +2251,9 @@ impl Menu {
         }
         if name == "sliderFov" {
             self.update_fov_row();
+        }
+        if name == "sliderDeform" {
+            self.update_deform_row();
         }
         self.acts.push(Act::Settings);
     }
@@ -2219,6 +2264,7 @@ impl Menu {
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
             "checkDayCycle" => self.settings.day_cycle = on,
+            "checkDeform" => self.settings.deform = on,
             "checkCoopTeleport" => self.settings.coop_teleport = on,
             "checkCoopTriggers" => self.settings.coop_triggers = on,
             "checkFpsLimit" => {
@@ -3291,6 +3337,8 @@ impl Menu {
             }
             "btnFovPrev" => self.step_slider(game, "sliderFov", 3, -1),
             "btnFovNext" => self.step_slider(game, "sliderFov", 3, 1),
+            "btnDeformPrev" => self.step_slider(game, "sliderDeform", 3, -5),
+            "btnDeformNext" => self.step_slider(game, "sliderDeform", 3, 5),
             "btnFpsLimitPrev" => self.step_slider(game, "sliderFpsLimit", 0, -1),
             "btnFpsLimitNext" => self.step_slider(game, "sliderFpsLimit", 0, 1),
             "btnFpsBgPrev" => self.step_slider(game, "sliderFpsBg", 0, -1),
@@ -4138,6 +4186,30 @@ mod tests {
         assert_eq!(m.settings.fov, 91.0);
         assert_eq!(m.ui.wnds[label].caption, "Угол обзора: 91°");
         assert_eq!(m.take_acts(), vec![Act::Settings]);
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Вкладка «Игра»: строка «Деформация машин» под углом обзора — флажок (по умолчанию включён) и ползунок силы,
+    /// кнопки двигают её на 5%.
+    #[test]
+    fn game_page_deform_row() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnGame");
+        click(&mut m, &game, w);
+        let [fov, check, label, prev] = ["sliderFov", "checkDeform", "lblDeform", "btnDeformPrev"].map(|n| m.page_child(3, n).unwrap_or_else(|| panic!("нет {n}")));
+        assert!(m.ui.screen_rect(check).y > m.ui.screen_rect(fov).y + 10.0, "строка ниже угла обзора");
+        assert_eq!(m.ui.wnds[label].caption, format!("Деформация машин: {}%", crate::deform::POWER_DEFAULT));
+        assert!(matches!(m.widgets[&check].kind, Kind::Check(true)), "по умолчанию включена");
+        m.take_acts();
+        click(&mut m, &game, prev);
+        assert_eq!(m.settings.deform_power, crate::deform::POWER_DEFAULT - 5);
+        assert_eq!(m.take_acts(), vec![Act::Settings]);
+        click(&mut m, &game, check);
+        assert!(!m.settings.deform);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

@@ -47,6 +47,10 @@ pub struct Settings {
     /// Угол обзора камеры игрока по горизонтали, градусы (`exm_fov` в `config.xml`, issue #67, решение пользователя
     /// 02.11.2026: ползунок вкладки «Игра», катсцены не трогает). По умолчанию — `fov` из `config.cfg`, как у оригинала.
     pub fov: f32,
+    /// «Деформация машин» вкладки «Игра» (`deform.rs`, решение пользователя 02.11.2026, у оригинала нет): флажок и сила
+    /// вмятин в процентах (`exm_deform`, `exm_deform_power` в `config.xml`). По умолчанию включена на полную силу.
+    pub deform: bool,
+    pub deform_power: u32,
     /// Сетевая игра (пожелания #34, `EXM_COOP_TELEPORT`, `EXM_COOP_TRIGGERS`): гость встаёт к хосту на сюжетных
     /// моментах; у хоста триггеры локаций замечают машины гостей. По умолчанию — оба включены.
     pub coop_teleport: bool,
@@ -161,6 +165,8 @@ impl Settings {
             ware_full: false,
             day_cycle: true,
             fov: num("fov", 90.0),
+            deform: true,
+            deform_power: crate::deform::POWER_DEFAULT,
             coop_teleport: true,
             coop_triggers: true,
             coop_mode: 0,
@@ -220,6 +226,8 @@ impl Settings {
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
             "EXM_DAY_CYCLE" => self.day_cycle = b,
             "exm_fov" => self.fov = f.unwrap_or(self.fov),
+            "exm_deform" => self.deform = b,
+            "exm_deform_power" => self.deform_power = f.map_or(self.deform_power, |x| x.max(0.0) as u32),
             "EXM_COOP_TELEPORT" => self.coop_teleport = b,
             "EXM_COOP_TRIGGERS" => self.coop_triggers = b,
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
@@ -257,6 +265,7 @@ impl Settings {
         self.difficulty = self.difficulty.min(game.difficulty.levels.len().saturating_sub(1));
         self.replies = self.replies.clamp(0.0, 1.0);
         self.fov = self.fov.round().clamp(FOV_MIN, FOV_MAX);
+        self.deform_power = self.deform_power.clamp(crate::deform::POWER_MIN, crate::deform::POWER_MAX);
         self.width = self.width.max(320);
         self.height = self.height.max(240);
     }
@@ -267,7 +276,7 @@ impl Settings {
         let d = dir(root);
         std::fs::create_dir_all(&d)?;
         let config = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\texm_fov=\"{}\"{} />\n",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\texm_fov=\"{}\"\n\texm_deform=\"{}\"\n\texm_deform_power=\"{}\"{} />\n",
             self.width,
             self.height,
             self.fullscreen,
@@ -275,6 +284,8 @@ impl Settings {
             self.effects,
             self.speech,
             self.fov,
+            self.deform as u8,
+            self.deform_power,
             self.graphics.attrs()
         );
         std::fs::write(d.join("config.xml"), config)?;

@@ -216,11 +216,13 @@ struct Gun {
     pending_action: Option<usize>,
     /// Сколько сыграно анимации, назначенной с `pending_action` (сейв).
     pending_elapsed: Option<i32>,
+    /// Сдвиг гнезда в осях машины: точка крепления на мятой части (`deform.rs`).
+    shift: Vec3,
 }
 
 impl Gun {
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None, pending_elapsed: None }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None, pending_elapsed: None, shift: Vec3::ZERO }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
@@ -272,7 +274,7 @@ impl Gun {
             let dir = mortar_direction(self.fire_dir(owner), from, point, g.initial_velocity, low, high);
             point = from + dir * 1000.0;
         }
-        let to = ((owner * g.mount).inverse().transform_point3(point) - g.barrel_at).normalize_or(Vec3::Z);
+        let to = ((owner * Mat4::from_translation(self.shift) * g.mount).inverse().transform_point3(point) - g.barrel_at).normalize_or(Vec3::Z);
         let rate = g.turning_speed * physics::STEP;
         let wished_alpha = to.x.atan2(to.z);
         let wished_beta = to.y.clamp(-1.0, 1.0).asin();
@@ -294,7 +296,7 @@ impl Gun {
 
     /// Положение основания и ствола в мире.
     fn base_matrix(&self, owner: Mat4) -> Mat4 {
-        owner * self.spec.mount * Mat4::from_rotation_y(self.alpha)
+        owner * Mat4::from_translation(self.shift) * self.spec.mount * Mat4::from_rotation_y(self.alpha)
     }
 
     fn barrel(&self, owner: Mat4) -> Mat4 {
@@ -502,6 +504,11 @@ struct Piece {
     decals: Vec<crate::decals::List>,
     /// Журнал декалей для сети: у своей машины — что ушло в износ, у призрака — что принято от владельца.
     decal_log: crate::decals::Log,
+    /// Вмятины (`deform.rs`, в осях модели части; мнутся кабина и кузов) и ждут ли они рендера; сдвиг части в осях
+    /// машины — её точка крепления на мятом родителе.
+    dents: crate::deform::Dents,
+    dents_dirty: bool,
+    shift: Vec3,
 }
 
 impl Piece {
@@ -602,6 +609,9 @@ pub struct Unit {
     net_fire: Option<u16>,
     /// Куда навели орудия на этом шаге (для позы).
     aimed: Option<Vec3>,
+    /// Коробки корпуса без вмятин (`Physics::car_boxes`, берутся при первой) и ждут ли они вмятин (`reshape_hull`).
+    hull0: Vec<(physics::ColliderHandle, usize, Vec3, Vec3)>,
+    hull_dirty: bool,
 }
 
 /// Роль в бою с тарелкой пришельцев.
@@ -710,6 +720,9 @@ impl Unit {
             decals: Vec::new(),
             decal_log: Default::default(),
             stop: None,
+            dents: crate::deform::Dents::new(half),
+            dents_dirty: false,
+            shift: Vec3::ZERO,
         };
         let parts: Vec<Piece> = spec
             .parts
@@ -810,6 +823,8 @@ impl Unit {
             remote: false,
             net_fire: None,
             aimed: None,
+            hull0: Vec::new(),
+            hull_dirty: false,
             boss_anim: None,
             boss_aim: false,
         }
@@ -900,7 +915,8 @@ impl Unit {
             for list in &piece.decals {
                 let Some(p) = cat.proto(list.id) else { continue };
                 out.clear();
-                list.world(at, |m| visible.get(m).copied().unwrap_or(false).then(|| crate::decals::bone_shift(&model, m, pose.as_deref())), &mut out);
+                let bend = (!piece.dents.is_empty()).then_some(&piece.dents);
+                list.world(at, |m| visible.get(m).copied().unwrap_or(false).then(|| crate::decals::bone_shift(&model, m, pose.as_deref())), bend, &mut out);
                 renderer.push_decals(p.texture.clone(), &out);
             }
         }
@@ -972,9 +988,19 @@ impl Unit {
     }
 
     /// Повреждения мешей из сейва (`MpHealth<i>`, `Cfg`): здоровье групп и варианты.
-    fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[(String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved)]) {
+    fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[SavedGroups]) {
+        if saved.iter().any(|g| !g.5.is_empty()) {
+            self.hull_dirty = true;
+        }
         for piece in self.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
-            let Some((_, health, cfg, jaded, decals)) = saved.iter().find(|(s, ..)| s.eq_ignore_ascii_case(&piece.slot)) else { continue };
+            let Some((_, health, cfg, jaded, decals, dents)) = saved.iter().find(|(s, ..)| s.eq_ignore_ascii_case(&piece.slot)) else { continue };
+            if !dents.is_empty() {
+                piece.dents = dents.clone();
+                piece.dents_dirty = true;
+                if std::env::var_os("EXM_DEBUG_CRASH").is_some() {
+                    println!("вмятины из сейва: {} — {}", piece.model, dents.list.len());
+                }
+            }
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
             // Декали — на модель части заново (`_InternalCreateVisualPart`: `AddDecal` каждой записанной).
             piece.decals = crate::decals::restore(&crate::decals::catalog(game), &model, decals);
@@ -1001,11 +1027,12 @@ impl Unit {
             }
             piece.groups = Some(g);
         }
+        self.place_children();
     }
 
     /// Повреждения мешей для сейва (`VehiclePart::SaveRuntimeValues`): гнездо, здоровье групп, номер конфигурации.
     /// У части без попаданий — полное здоровье (оригинал пишет `MpHealth<i>` всегда).
-    fn part_groups(&self, game: &Game) -> Vec<(String, Vec<f32>, usize, crate::breakage::Jaded, crate::decals::Saved)> {
+    fn part_groups(&self, game: &Game) -> Vec<(String, Vec<f32>, usize, crate::breakage::Jaded, crate::decals::Saved, crate::deform::Dents)> {
         let cat = crate::decals::catalog(game);
         self.parts
             .iter()
@@ -1013,11 +1040,11 @@ impl Unit {
             .filter_map(|p| {
                 let model = crate::breakage::model(game, &p.model)?;
                 let decals = crate::decals::save(&cat, &p.decals);
-                // Часть без групп мешей — только с декалями.
+                // Часть без групп мешей — только с декалями и вмятинами.
                 let Some(g) = p.groups.clone().or_else(|| crate::breakage::Groups::new(game, &model, &p.prototype, p.max_durability)) else {
-                    return (!decals.is_empty()).then(|| (p.slot.clone(), Vec::new(), 0, Vec::new(), decals));
+                    return (!decals.is_empty() || !p.dents.is_empty()).then(|| (p.slot.clone(), Vec::new(), 0, Vec::new(), decals, p.dents.clone()));
                 };
-                Some((p.slot.clone(), g.health.clone(), g.cfg(&model), g.jaded.clone(), decals))
+                Some((p.slot.clone(), g.health.clone(), g.cfg(&model), g.jaded.clone(), decals, p.dents.clone()))
             })
             .collect()
     }
@@ -1290,7 +1317,76 @@ impl Unit {
                 return gun.barrel(chassis);
             }
         }
-        chassis * self.parts[index].local
+        chassis * Mat4::from_translation(self.parts[index].shift) * self.parts[index].local
+    }
+
+    /// Вмятина от удара в часть `part` (`deform.rs`): точка и направление вдавливания в мире, глубина и радиус. Мнутся
+    /// кабина и кузов — попадание в деталь или орудие мнёт часть, на которой оно стоит; шасси и колёса не мнутся.
+    /// `project` — точку сперва на коробку части (волна приходит из своей середины). Точки крепления детей и коробки
+    /// корпуса идут следом.
+    fn dent(&mut self, chassis: Mat4, part: usize, at: Vec3, dir: Vec3, (depth, radius): (f32, f32), project: bool) -> Option<usize> {
+        if depth <= 1e-4 || self.hidden {
+            return None;
+        }
+        let mut part = part;
+        while let Some(p) = self.parts.get(part) {
+            if matches!(p.role, Role::Cabin | Role::Basket) {
+                break;
+            }
+            match p.parent {
+                Some(up) => part = up,
+                None => return None,
+            }
+        }
+        let piece = self.parts.get_mut(part).filter(|p| p.attached())?;
+        let to_local = (chassis * Mat4::from_translation(piece.shift) * piece.local).inverse();
+        let mut c = to_local.transform_point3(at);
+        if project {
+            c = c.clamp(piece.center - piece.half, piece.center + piece.half);
+        }
+        let mut d = to_local.transform_vector3(dir).normalize_or_zero();
+        // Вдавливается внутрь части, как бы ни смотрела нормаль касания.
+        if d.dot(piece.center - c) < 0.0 {
+            d = -d;
+        }
+        piece.dents.add(c, d * depth, radius);
+        piece.dents_dirty = true;
+        self.place_children();
+        self.hull_dirty = true;
+        Some(part)
+    }
+
+    /// Сдвиги частей на мятых точках крепления родителей (`Piece::shift`, в осях машины) и орудий на них.
+    fn place_children(&mut self) {
+        for i in 0..self.parts.len() {
+            let shift = match self.parts[i].parent.filter(|&p| p < i) {
+                Some(p) => {
+                    let parent = &self.parts[p];
+                    let lp = parent.local.inverse().transform_point3(self.parts[i].local.w_axis.truncate());
+                    parent.shift + parent.local.transform_vector3(parent.dents.offset(lp))
+                }
+                None => Vec3::ZERO,
+            };
+            self.parts[i].shift = shift;
+        }
+        for g in &mut self.guns {
+            g.shift = self.parts.get(g.base).map_or(Vec3::ZERO, |p| p.shift);
+        }
+    }
+
+    /// Коробки корпуса по вмятинам частей (`deform::shrink_box`).
+    fn reshape_hull(&mut self, physics: &mut physics::Physics) {
+        if !std::mem::take(&mut self.hull_dirty) {
+            return;
+        }
+        if self.hull0.is_empty() {
+            self.hull0 = physics.car_boxes(&self.car);
+        }
+        for &(h, part, center, half) in &self.hull0 {
+            let Some(p) = self.parts.get(part) else { continue };
+            let (c, hh) = crate::deform::shrink_box(&p.dents, Mat4::from_translation(p.shift) * p.local, center + p.shift, half);
+            physics.set_car_box(h, c, hh);
+        }
     }
 
     /// Передать рендеру положения частей и колёс.
@@ -1371,6 +1467,13 @@ impl Unit {
         if self.boss.is_some() {
             let spawner = self.parts.iter().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER));
             self.boss_anim = spawner.and_then(|p| p.handle).and_then(|h| renderer.dynamic_real_action(h));
+        }
+        for piece in &mut self.parts {
+            if std::mem::take(&mut piece.dents_dirty) {
+                if let Some(h) = piece.handle {
+                    renderer.set_dynamic_dents(h, &piece.dents);
+                }
+            }
         }
         let chassis = physics.car_transform(&self.car);
         for i in 0..self.parts.len() {
@@ -1991,6 +2094,8 @@ pub struct Drive {
     pub day_cycle: bool,
     /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
     pub fov: f32,
+    /// Опция «Деформация машин» (`Settings::deform`, `deform.rs`): сила вмятин, 0 — выключена.
+    pub deform: f32,
     /// Угол обзора катсцены по горизонтали — `fov` из `config.cfg` (`m_fov` вида игры у оригинала, общий для всех камер).
     cine_fov: f32,
     /// Сеть, пожелания #34 (`Settings::coop_teleport`, `coop_triggers`): гость — вставать к хосту на сюжетных моментах;
@@ -2304,8 +2409,9 @@ pub struct Carry {
     pub groups: HashMap<i32, Vec<SavedGroups>>,
 }
 
-/// Повреждения части в сейве и переезде: гнездо, здоровье групп (`MpHealth<i>`), конфигурация, дым, декали.
-pub type SavedGroups = (String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved);
+/// Повреждения части в сейве и переезде: гнездо, здоровье групп (`MpHealth<i>`), конфигурация, дым, декали,
+/// вмятины (`deform.rs`).
+pub type SavedGroups = (String, Vec<Option<f32>>, usize, crate::breakage::Jaded, crate::decals::Saved, crate::deform::Dents);
 
 /// Что `SaveVisitedMap` выбрасывает из покидаемой карты. В реестре движка из них живут только банды зон.
 const TRANSIENT_CLASSES: &[&str] = &["ParticleSplinter", "VehicleSplinter", "CompositeObj", "JointedObj", "Shell", "Thunderbolt", "EngineOilLocation", "SmokeScreenLocation", "InfectionTeam"];
@@ -2566,6 +2672,7 @@ impl Drive {
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
             day_cycle: true,
+            deform: crate::deform::POWER_DEFAULT as f32 / 100.0,
             fov: game.config_f32("fov", 90.0),
             cine_fov: game.config_f32("fov", 90.0),
             coop_teleport: true,
@@ -4035,6 +4142,10 @@ impl Drive {
                 // Снаряд: точка попадания и направление полёта (`DamageInfo::hitPos`, `hitDir`), декаль орудия (`decalId`).
                 let decal = self.gun_names.get(shot.gun).and_then(|g| crate::decals::catalog(game).of_gun(game, g));
                 self.hurt_unit(game, level, victim, part, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false, Some((at, dir, -dir, decal)));
+                // Пушки и ракеты (`BLAST`) оставляют небольшую вмятину, пули и лазеры — нет.
+                if shot.kind == BLAST {
+                    self.dent_unit(victim, part, at, dir, crate::deform::shell(self.deform), false);
+                }
             }
             physics::Hit::World(_) => {}
         }
@@ -4111,6 +4222,8 @@ impl Drive {
                     // Волна: касание шара с частью — точка на части к центру волны, нормаль от центра.
                     let n = (center - at).normalize_or(Vec3::Y);
                     self.hurt_unit(game, level, victim, part, blast.damage_at(dist) / parts, BLAST, attacker, Agent::Wave, true, Some((center, n, -n, None)));
+                    let near = 1.0 - dist / blast.radius.max(1e-3);
+                    self.dent_unit(victim, part, at, n, crate::deform::wave(near, self.deform), true);
                 }
                 physics::Hit::Breakable(index) => {
                     let Some(threshold) = self.physics.breakable_threshold(index) else { continue };
@@ -7053,6 +7166,29 @@ impl Drive {
         }
     }
 
+    /// Вмятина машине (`Unit::dent`); опция выключена — ничего.
+    fn dent_unit(&mut self, victim: Who, part: usize, at: Vec3, dir: Vec3, size: (f32, f32), project: bool) {
+        if self.deform <= 0.0 {
+            return;
+        }
+        let unit = match victim {
+            Who::Player => &mut self.player,
+            Who::Other(i) => match self.others.get_mut(i) {
+                Some(u) => u,
+                None => return,
+            },
+            Who::Turret(_) => return,
+        };
+        if unit.is_boss() || unit.ufo.is_some() {
+            return;
+        }
+        let chassis = self.physics.car_transform(&unit.car);
+        let dented = unit.dent(chassis, part, at, dir, size, project);
+        if let Some(part) = dented.filter(|_| std::env::var_os("EXM_DEBUG_CRASH").is_some()) {
+            println!("t={:.2} с: вмятина {victim:?} часть {part} ({}) глубина {:.3} радиус {:.2}", self.clock, unit.parts[part].model, size.0, size.1);
+        }
+    }
+
     /// Урон от ударов (`CalcDamageToVehicles`): масса × коэффициент × квадрат скорости сближения
     /// сверх порога; две машины делят удар через приведённую массу. Вид урона — взрыв.
     fn crash(&mut self, game: &Game, level: &Level) {
@@ -7061,6 +7197,7 @@ impl Drive {
         let coeff = game.config_f32("ai_min_frame_time", 0.05) / physics::STEP * game.config_f32("ai_clash_coeff", 0.01);
         for impact in std::mem::take(&mut self.physics.impacts) {
             self.crash_effect(game, level, &impact);
+            self.crash_dent(&impact);
             let over = (impact.speed - floor).max(0.0);
             let Some((victim, part)) = self.owner_of(impact.collider).filter(|_| over > 0.0) else { continue };
             let Some(mass) = self.unit(victim).map(|u| self.physics.car_mass(&u.car)) else { continue };
@@ -7081,6 +7218,23 @@ impl Drive {
                 self.crash_damage += lost;
             }
         }
+    }
+
+    /// Вмятина от удара корпусом (`deform.rs`): машине доля удара по массам — лёгкая мнётся сильнее тяжёлой.
+    fn crash_dent(&mut self, impact: &physics::Impact) {
+        if self.deform <= 0.0 {
+            return;
+        }
+        let Some((victim, part)) = self.owner_of(impact.collider) else { return };
+        let Some(mass) = self.unit(victim).map(|u| self.physics.car_mass(&u.car)) else { return };
+        let share = |other: f32| 2.0 * other / (mass + other).max(1e-3);
+        let share = match impact.obstacle {
+            physics::Obstacle::Fixed => 1.0,
+            physics::Obstacle::Car(c) => self.owner_of(c).and_then(|(o, _)| self.unit(o)).map_or(1.0, |u| share(self.physics.car_mass(&u.car))),
+            physics::Obstacle::Loose(other, halved) => share(other) * if halved { 0.5 } else { 1.0 },
+        };
+        let Some(size) = crate::deform::crash(impact.speed, share, self.deform) else { return };
+        self.dent_unit(victim, part, impact.point, -impact.normal, size, false);
     }
 
     /// Эффект удара машины (`vehiclecolliders.cpp`): о машину и свободное тело — `ET_PS_VEHICLESPARKLE` (до 10 м/с —
@@ -7241,6 +7395,10 @@ impl Drive {
                     u.load_groups(game, renderer, &groups);
                 }
             }
+        }
+        // Вмятины (`deform.rs`): коробки корпуса — под них.
+        for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
+            u.reshape_hull(&mut self.physics);
         }
         renderer.clear_decals();
         self.player.sync(game, &self.physics, renderer, &mut rand);
@@ -8351,7 +8509,7 @@ impl Drive {
                 if let Some(r) = pn.child("Runtime").filter(|r| r.attr("MpHealth0").is_some()) {
                     let health: Vec<Option<f32>> = (0..).map_while(|i| r.attr(&format!("MpHealth{i}")).map(|v| v.trim().parse().ok())).collect();
                     let cfg = r.attr("Cfg").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-                    groups.push((pn.name.clone(), health, cfg, Vec::new(), Vec::new()));
+                    groups.push((pn.name.clone(), health, cfg, Vec::new(), Vec::new(), Default::default()));
                 }
             }
             self.seed = seed;
@@ -9950,7 +10108,7 @@ impl Drive {
             .filter_map(|who| {
                 let id = self.entity_of(who).filter(|id| who == Who::Player || leaving.contains(id))?;
                 let u = self.unit(who).filter(|u| !u.gone)?;
-                Some((id, u.part_groups(game).into_iter().map(|(s, h, c, j, d)| (s, h.into_iter().map(Some).collect(), c, j, d)).collect()))
+                Some((id, u.part_groups(game).into_iter().map(|(s, h, c, j, d, v)| (s, h.into_iter().map(Some).collect(), c, j, d, v)).collect()))
             })
             .collect();
         Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired), headlights: self.player.headlights(), groups })
@@ -10315,6 +10473,11 @@ impl Drive {
             let old = &self.player.parts[oi];
             // Декали едут с частью; ремонт (прочность выросла) снимает все (`_OnDurabilityValueAfterChange`).
             piece.decals = if piece.durability > old.durability { Vec::new() } else { old.decals.clone() };
+            // Вмятины — так же: ремонт выправляет (решение пользователя 02.11.2026).
+            if piece.durability <= old.durability && !old.dents.is_empty() {
+                piece.dents = old.dents.clone();
+                piece.dents_dirty = true;
+            }
             let Some(mut groups) = old.groups.clone() else { continue };
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
             let repaired = groups.repair(&model, piece.durability - old.durability);

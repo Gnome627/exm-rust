@@ -1,0 +1,252 @@
+//! Деформация машин — опция «Деформация машин» вкладки «Игра» (решение пользователя 02.11.2026; у оригинала её нет):
+//! вмятины кабин и кузовов от ударов, взрывных волн и снарядов вида `BLAST` (от волн и снарядов — небольшие).
+//!
+//! Вмятина — шар в осях модели части (середина, радиус, вектор вдавливания). Смещение точки — сумма вмятин с мягким
+//! спадом к краю шара и рябью «жести», не длиннее предела части. Одна функция (`Dents::offset`) двигает вершины мешей
+//! (`Renderer::set_dynamic_dents`), точки крепления детей (орудия встают на мятое место), декали и коробки корпуса для
+//! столкновений (`shrink_box`). Всё хранится в осях модели без деформации — попадания, декали и сейв считаются как
+//! раньше, а вмятины просто ложатся поверх.
+
+use crate::formats::gam;
+use glam::{Mat4, Vec3};
+
+/// Пределы ползунка силы, проценты (`Settings::deform_power`).
+pub const POWER_MIN: u32 = 10;
+pub const POWER_MAX: u32 = 100;
+pub const POWER_DEFAULT: u32 = 100;
+
+/// Вмятин на части не больше: новая сверх того сливается с ближайшей.
+const MAX_DENTS: usize = 24;
+/// Предел смещения точки — доля наименьшего габарита части, но не больше `MAX_DEPTH` (сильно не мнём).
+const DEPTH_SHARE: f32 = 0.2;
+const MAX_DEPTH: f32 = 0.35;
+/// Коробка корпуса ужимается не больше чем на эту долю своего полуразмера с каждой стороны.
+const BOX_SHRINK: f32 = 0.3;
+
+/// Удар корпусом: вмятина начинается со сближения `CRASH_SPEED` м/с, глубина — `CRASH_DEPTH` м на каждый м/с сверх него.
+pub const CRASH_SPEED: f32 = 4.0;
+const CRASH_DEPTH: f32 = 0.012;
+/// Снаряд вида `BLAST` и взрывная волна (у волны — у самого центра, к краю шара волны слабеет).
+const SHELL_DEPTH: f32 = 0.03;
+const SHELL_RADIUS: f32 = 0.3;
+const WAVE_DEPTH: f32 = 0.04;
+const WAVE_RADIUS: f32 = 0.7;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dent {
+    pub center: Vec3,
+    pub push: Vec3,
+    pub radius: f32,
+}
+
+/// Вмятины части и предел смещения её точки.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dents {
+    pub list: Vec<Dent>,
+    pub limit: f32,
+}
+
+/// Вмятина удара корпусом: глубина и радиус по скорости сближения; доля массы — сколько удара досталось этой машине.
+pub fn crash(speed: f32, share: f32, power: f32) -> Option<(f32, f32)> {
+    let over = speed - CRASH_SPEED;
+    (over > 0.0).then(|| (CRASH_DEPTH * over * share.clamp(0.0, 1.0) * power, (0.35 + 0.04 * speed).clamp(0.4, 1.2)))
+}
+
+/// Вмятина снаряда вида `BLAST`: глубина и радиус.
+pub fn shell(power: f32) -> (f32, f32) {
+    (SHELL_DEPTH * power, SHELL_RADIUS)
+}
+
+/// Вмятина взрывной волны: `near` — 1 у центра волны, 0 у края её шара.
+pub fn wave(near: f32, power: f32) -> (f32, f32) {
+    (WAVE_DEPTH * near.clamp(0.0, 1.0) * power, WAVE_RADIUS)
+}
+
+/// Спад вмятины к краю шара: 1 в середине, 0 и плоско на краю.
+fn bump(t2: f32) -> f32 {
+    let k = 1.0 - t2;
+    k * k
+}
+
+impl Dents {
+    /// Пустой список для части с полуразмерами `half`.
+    pub fn new(half: Vec3) -> Dents {
+        Dents { list: Vec::new(), limit: (half.min_element() * 2.0 * DEPTH_SHARE).clamp(0.03, MAX_DEPTH) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Вдавить точку `center` части на `push` (направление и глубина) в шаре `radius`. Рядом с вмятиной того же
+    /// направления — углубить её.
+    pub fn add(&mut self, center: Vec3, push: Vec3, radius: f32) {
+        if !push.is_finite() || !center.is_finite() || push.length_squared() < 1e-8 {
+            return;
+        }
+        let dir = push.normalize();
+        let limit = self.limit;
+        let same = self.list.iter_mut().find(|d| d.center.distance(center) < d.radius * 0.5 && d.push.normalize_or_zero().dot(dir) > 0.5);
+        if let Some(d) = same {
+            d.push = (d.push + push).clamp_length_max(limit);
+            d.radius = d.radius.max(radius);
+            return;
+        }
+        if self.list.len() >= MAX_DENTS {
+            if let Some(d) = self.list.iter_mut().min_by(|a, b| a.center.distance_squared(center).total_cmp(&b.center.distance_squared(center))) {
+                d.push = (d.push + push).clamp_length_max(limit);
+                d.radius = d.radius.max(radius);
+            }
+            return;
+        }
+        self.list.push(Dent { center, push: push.clamp_length_max(limit), radius });
+    }
+
+    /// Смещение точки части.
+    pub fn offset(&self, p: Vec3) -> Vec3 {
+        let mut d = Vec3::ZERO;
+        for dent in &self.list {
+            let r = p - dent.center;
+            let t2 = r.length_squared() / (dent.radius * dent.radius);
+            if t2 >= 1.0 {
+                continue;
+            }
+            // Рябь жести: ±25% по точке, неподвижная на детали.
+            let w = 1.0 + 0.25 * (r.x * 11.0 + r.z * 7.0).sin() * (r.y * 9.0 - r.x * 5.0).sin();
+            d += dent.push * bump(t2) * w;
+        }
+        d.clamp_length_max(self.limit)
+    }
+
+    /// Вершины меша под вмятинами: место и нормаль (нормаль — по смещённым соседним точкам касательной плоскости).
+    pub fn deform(&self, vertices: &mut [gam::Vertex]) {
+        const E: f32 = 0.03;
+        for v in vertices {
+            let p = Vec3::from(v.pos);
+            let d = self.offset(p);
+            if d.length_squared() < 1e-10 {
+                continue;
+            }
+            let n = Vec3::from(v.normal);
+            if let Some(n) = n.try_normalize() {
+                let (t1, t2) = n.any_orthonormal_pair();
+                let a = t1 * E + self.offset(p + t1 * E) - d;
+                let b = t2 * E + self.offset(p + t2 * E) - d;
+                if let Some(m) = a.cross(b).try_normalize() {
+                    v.normal = (if m.dot(n) < 0.0 { -m } else { m }).into();
+                }
+            }
+            v.pos = (p + d).into();
+        }
+    }
+}
+
+/// Коробка корпуса части после вмятин: середина и полуразмеры в осях машины. `local` — место части в машине. Каждая
+/// грань уходит внутрь на среднее между средним и наибольшим вдавливанием своих точек (сетка 5×5), не больше
+/// `BOX_SHRINK` полуразмера.
+pub fn shrink_box(dents: &Dents, local: Mat4, center: Vec3, half: Vec3) -> (Vec3, Vec3) {
+    if dents.is_empty() {
+        return (center, half);
+    }
+    let inv = local.inverse();
+    let (mut c, mut h) = (center, half);
+    for k in 0..3 {
+        let (a, b) = ((k + 1) % 3, (k + 2) % 3);
+        let mut shrink = [0.0f32; 2];
+        for (side, s) in [-1.0f32, 1.0].into_iter().enumerate() {
+            let (mut sum, mut max) = (0.0f32, 0.0f32);
+            for i in 0..5 {
+                for j in 0..5 {
+                    let mut q = center;
+                    q[k] += s * half[k];
+                    q[a] += (i as f32 * 0.5 - 1.0) * half[a];
+                    q[b] += (j as f32 * 0.5 - 1.0) * half[b];
+                    let d = local.transform_vector3(dents.offset(inv.transform_point3(q)));
+                    let inward = (-s * d[k]).max(0.0);
+                    sum += inward;
+                    max = max.max(inward);
+                }
+            }
+            shrink[side] = ((sum / 25.0 + max) * 0.5).min(half[k] * BOX_SHRINK);
+        }
+        c[k] += (shrink[0] - shrink[1]) * 0.5;
+        h[k] -= (shrink[0] + shrink[1]) * 0.5;
+    }
+    (c, h)
+}
+
+/// Вмятины в узел сейва (своё, оригинал этот узел не читает): `<ExmDents Limit Size>`, у каждой — `Center<i>`,
+/// `Push<i>`, `Radius<i>`.
+pub fn write(dents: &Dents, rt: &mut crate::formats::xml::Element) {
+    if dents.is_empty() {
+        return;
+    }
+    let v = |p: Vec3| format!("{:.3} {:.3} {:.3}", p.x, p.y, p.z);
+    let e = rt.add(crate::formats::xml::Element::new("ExmDents"));
+    e.set("Limit", format!("{:.3}", dents.limit)).set("Size", dents.list.len());
+    for (i, d) in dents.list.iter().enumerate() {
+        e.set(&format!("Center{i}"), v(d.center)).set(&format!("Push{i}"), v(d.push)).set(&format!("Radius{i}"), format!("{:.3}", d.radius));
+    }
+}
+
+/// Вмятины из узла `Runtime` части сейва.
+pub fn read(rt: &crate::formats::xml::Element) -> Dents {
+    let Some(n) = rt.child("ExmDents") else { return Dents::default() };
+    let vec = |k: &str| n.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
+    let num = |k: &str| n.attr(k).and_then(|v| v.trim().parse::<f32>().ok());
+    let size = num("Size").unwrap_or(0.0).max(0.0) as usize;
+    let list = (0..size.min(MAX_DENTS))
+        .filter_map(|i| Some(Dent { center: vec(&format!("Center{i}"))?, push: vec(&format!("Push{i}"))?, radius: num(&format!("Radius{i}"))?.max(0.01) }))
+        .collect();
+    Dents { list, limit: num("Limit").unwrap_or(MAX_DEPTH).clamp(0.0, MAX_DEPTH) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dent_is_limited_and_local() {
+        let mut d = Dents::new(Vec3::new(1.0, 0.8, 1.5));
+        assert!((d.limit - 0.32).abs() < 1e-5);
+        for _ in 0..20 {
+            d.add(Vec3::new(0.0, 0.0, 1.5), Vec3::new(0.0, 0.0, -0.1), 0.8);
+        }
+        assert_eq!(d.list.len(), 1, "удары в одно место углубляют одну вмятину");
+        let at = d.offset(Vec3::new(0.0, 0.0, 1.5));
+        assert!(at.z < -0.2 && at.length() <= d.limit + 1e-5, "{at}");
+        assert_eq!(d.offset(Vec3::new(0.0, 0.0, -1.5)), Vec3::ZERO, "дальняя сторона не тронута");
+    }
+
+    #[test]
+    fn box_shrinks_on_hit_side_only() {
+        let mut d = Dents::new(Vec3::new(1.0, 0.8, 1.5));
+        d.add(Vec3::new(0.0, 0.5, 1.5), Vec3::new(0.0, 0.0, -0.3), 1.2);
+        let (c, h) = shrink_box(&d, Mat4::IDENTITY, Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.0, 0.8, 1.5));
+        assert!(h.z < 1.5 && h.z >= 1.5 * (1.0 - BOX_SHRINK * 0.5) - 1e-4, "{h}");
+        assert!(c.z < 0.0, "середина уходит от удара: {c}");
+        assert!((c.z + h.z - 1.5).abs() > 0.01 && (c.z - h.z + 1.5).abs() < 1e-4, "задняя грань на месте");
+        assert_eq!((c.x, h.x), (0.0, 1.0));
+    }
+
+    #[test]
+    fn normals_tilt_inside_dent() {
+        let mut d = Dents::new(Vec3::splat(1.0));
+        d.add(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -0.3, 0.0), 1.0);
+        let mut v = [gam::Vertex { pos: [0.5, 1.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2] }];
+        d.deform(&mut v);
+        assert!(v[0].pos[1] < 1.0);
+        assert!(v[0].normal[0] < -0.05 && v[0].normal[1] > 0.5, "нормаль склона вмятины смотрит к её середине: {:?}", v[0].normal);
+    }
+
+    #[test]
+    fn save_roundtrip() {
+        let mut d = Dents::new(Vec3::splat(1.0));
+        d.add(Vec3::new(0.1, 0.2, 0.3), Vec3::new(0.0, -0.1, 0.0), 0.5);
+        let mut rt = crate::formats::xml::Element::new("Runtime");
+        write(&d, &mut rt);
+        let back = read(&rt);
+        assert_eq!(back.list.len(), 1);
+        assert!((back.list[0].center - d.list[0].center).length() < 1e-3 && (back.limit - d.limit).abs() < 1e-3);
+    }
+}

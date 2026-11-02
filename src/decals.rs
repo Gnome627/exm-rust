@@ -307,15 +307,17 @@ impl List {
     /// покоя, `invBind × bone`; иначе единичная) или `None`, если меш сейчас не виден. У оригинала декали спрятанного
     /// меша (прежний вариант разбитой группы) висят в воздухе — у нас не рисуются. Треугольники вершинами подряд:
     /// (место, текстура).
-    pub fn world(&self, at: Mat4, mesh: impl Fn(usize) -> Option<Mat4>, out: &mut Vec<(Vec3, Vec2)>) {
-        let scaled = at * Mat4::from_scale(Vec3::splat(SCALE));
+    /// `bend` — смещение точки в осях модели (вмятины `deform.rs`; без них — `None`).
+    pub fn world(&self, at: Mat4, mesh: impl Fn(usize) -> Option<Mat4>, bend: Option<&crate::deform::Dents>, out: &mut Vec<(Vec3, Vec2)>) {
+        let scale = Mat4::from_scale(Vec3::splat(SCALE));
         for st in &self.stamps {
             let Some(shift) = mesh(st.mesh) else { continue };
-            let m = scaled * shift;
+            let m = scale * shift;
             for t in &st.tris {
                 for &k in t {
                     let (p, uv) = st.verts[k as usize];
-                    out.push((m.transform_point3(p), uv));
+                    let q = m.transform_point3(p);
+                    out.push((at.transform_point3(bend.map_or(q, |d| q + d.offset(q))), uv));
                 }
             }
         }
