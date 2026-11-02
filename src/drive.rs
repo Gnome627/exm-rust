@@ -483,6 +483,8 @@ struct Piece {
     /// Середина (в осях части: у кабины начало модели — внизу, а не в середине) и полуразмеры коробки для обломка.
     center: Vec3,
     half: Vec3,
+    /// Эффект взрыва (`BlowEffect` прототипа части или колеса, по умолчанию `ET_PS_HARD_BLOW`).
+    blow: String,
     fate: Fate,
     /// Действие анимации, ждущее рендера (`SetNodeAction`).
     action: Option<usize>,
@@ -698,6 +700,7 @@ impl Unit {
             compound: String::new(),
             center: Vec3::ZERO,
             half,
+            blow: "ET_PS_HARD_BLOW".to_string(),
             fate: Fate::Attached,
             action: None,
             effects: None,
@@ -724,6 +727,7 @@ impl Unit {
                 slot: p.slot.clone(),
                 compound: p.compound.clone(),
                 center: center_of(i, p.local),
+                blow: game.prototype_attr(&p.prototype, "BlowEffect").unwrap_or("ET_PS_HARD_BLOW").trim().to_string(),
                 ..piece(&p.model, renderer.add_dynamic(game, &p.model), p.local, half_of(i))
             })
             .collect();
@@ -734,7 +738,11 @@ impl Unit {
             p.effects = Some(vec![crate::anim::STAND1, crate::anim::RESERVED1]);
             p.anim = Some(crate::anim::STAND1);
         }
-        let wheels: Vec<Piece> = spec.wheels.iter().map(|w| piece(&w.model, renderer.add_dynamic(game, &w.model), w.mount, Vec3::new(w.radius * 0.4, w.radius, w.radius))).collect();
+        let wheels: Vec<Piece> = spec
+            .wheels
+            .iter()
+            .map(|w| Piece { blow: w.blow_effect.clone(), ..piece(&w.model, renderer.add_dynamic(game, &w.model), w.mount, Vec3::new(w.radius * 0.4, w.radius, w.radius)) })
+            .collect();
         // Части машины (`VehiclePart::DefineSuppressedLPs` при создании узла): точки скрытых вариантов групп мешей эффектов
         // не дают; при смене конфигурации рендер пересчитывает их сам.
         for h in parts.iter().chain(&wheels).filter_map(|p| p.handle) {
@@ -1049,7 +1057,7 @@ impl Unit {
                         continue;
                     }
                     if i == self.last_hit_part {
-                        self.shed(physics, i, None, chassis, seed);
+                        self.blow(physics, i, chassis, seed);
                     } else {
                         self.shed(physics, i, Some(death.flow_part_velocity), chassis, seed);
                     }
@@ -1073,7 +1081,11 @@ impl Unit {
                     self.parts[i].anim = Some(crate::anim::DEATH1);
                 }
                 if root != 0 && self.parts[root].attached() {
-                    self.shed(physics, root, coin(seed).then_some(death.flow_part_velocity), chassis, seed);
+                    if coin(seed) {
+                        self.shed(physics, root, Some(death.flow_part_velocity), chassis, seed);
+                    } else {
+                        self.blow(physics, root, chassis, seed);
+                    }
                 }
                 for i in 0..self.wheels.len() {
                     // Подвеска — `SetProperty(8704, гибель)`; колесо отлетает или играет гибель само.
@@ -1162,7 +1174,7 @@ impl Unit {
         let part_chance = 1.0 / (death.energy_part_chance * self.real_parts as f32).max(1.0);
         for i in 1..self.parts.len() {
             if self.parts[i].role != Role::Detail && self.parts[i].attached() && uniform(seed) < part_chance {
-                self.shed(physics, i, None, chassis, seed);
+                self.blow(physics, i, chassis, seed);
                 self.blown += 1;
                 self.since_blow = 0.0;
             }
@@ -1170,7 +1182,7 @@ impl Unit {
         let wheel_chance = 1.0 / (death.energy_wheel_chance * self.wheels.len() as f32).max(1.0);
         for i in 0..self.wheels.len() {
             if self.wheels[i].attached() && uniform(seed) < wheel_chance {
-                self.shed_wheel(physics, i, None, chassis, seed);
+                self.blow_wheel(physics, i, chassis, seed);
                 self.blown += 1;
                 self.since_blow = 0.0;
             }
@@ -1178,8 +1190,37 @@ impl Unit {
         self.shed_orphans(physics, death.flow_wheel_velocity, chassis, seed);
     }
 
+    /// Часть взрывается (`ComplexPhysicObj::Blow`): её `BlowEffect` в её позе, и части с деталями больше нет.
+    fn blow(&mut self, physics: &mut physics::Physics, root: usize, chassis: Mat4, seed: &mut u32) {
+        let (_, rot, pos) = self.part_matrix(root, chassis).to_scale_rotation_translation();
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("часть {} взорвалась: {} в {pos:.1}", self.parts[root].model, self.parts[root].blow);
+        }
+        if !self.parts[root].blow.is_empty() {
+            self.part_effects.push((self.parts[root].blow.clone(), Mat4::from_rotation_translation(rot, pos)));
+        }
+        self.shed(physics, root, None, chassis, seed);
+    }
+
+    /// Колесо взрывается (`Vehicle::Blow`): его `BlowEffect` на месте колеса с поворотом машины.
+    fn blow_wheel(&mut self, physics: &mut physics::Physics, index: usize, chassis: Mat4, seed: &mut u32) {
+        if !self.wheels[index].attached() {
+            return;
+        }
+        let pos = physics.wheel_transforms(&self.car)[index].w_axis.truncate();
+        let (_, rot, _) = chassis.to_scale_rotation_translation();
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("колесо {} взорвалось: {} в {pos:.1}", self.wheels[index].model, self.wheels[index].blow);
+        }
+        if !self.wheels[index].blow.is_empty() {
+            self.part_effects.push((self.wheels[index].blow.clone(), Mat4::from_rotation_translation(rot, pos)));
+        }
+        self.shed_wheel(physics, index, None, chassis, seed);
+    }
+
     /// Часть `root` вместе со своими деталями (ствол, подвеска) покидает машину: со скоростью
-    /// `speed` отлетает обломком (`Flow`), без неё — взрывается и исчезает (`Blow`).
+    /// `speed` отлетает обломком (`Flow`), без неё — исчезает без следа (снятие при загрузке, в ящик;
+    /// взрыв с эффектом — `blow`).
     fn shed(&mut self, physics: &mut physics::Physics, root: usize, speed: Option<f32>, chassis: Mat4, seed: &mut u32) {
         let group: Vec<usize> = (0..self.parts.len())
             .filter(|&i| i == root || (self.parts[i].role == Role::Detail && self.parts[i].attached() && std::iter::successors(Some(i), |&j| self.parts[j].parent.filter(|_| self.parts[j].role == Role::Detail)).any(|j| j == root)))

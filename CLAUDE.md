@@ -88,6 +88,15 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- #62, 02.11.2026: `Blow` оригинала (`ComplexPhysicObj::Blow`, `Vehicle::Blow` для колеса) — не тихое
+  исчезновение: эффект `BlowEffect` прототипа части/колеса (по умолчанию `ET_PS_HARD_BLOW`) в мировой позе
+  части (у колеса — место колеса и поворот машины), потом часть убирается. У нас это `Unit::blow`/`blow_wheel`
+  (эффект в `part_effects`); `shed(…, None)` — только тихое снятие (загрузка сейва, орудие в ящик). Лазеры
+  (`PlasmaBunchLauncher`, Зевс) бьют `ENERGY`: остов раз в `EnergyBlowDeltaTime` взрывает части, пока не взорвано
+  60%. Проверка: `EXM_DEBUG_BREAK=1` печатает «часть … взорвалась»; прогон (взрывы на 5–10 с) —
+  `r1m1 --skip-intro --lua-at 1 'local p=GetPlayerVehicle():GetPosition() CreateVehicleEx("Sml301","Target1",CVector(p.x+20,p.y+2,p.z+20),1002) GetPlayerVehicle():SetMaxHealth(100000) GetPlayerVehicle():SetHealth(100000)' --drive 12 --throttle 0 --fire --fire-from 2.5 --aim-at 1.5 Target1 --part CABIN_SMALL_GUN maxim01`
+  (цель своей группировки 1100 урона не получает; у баррикады r1m1 3025 1425 цель убивают пулемёты).
+
 - #60, 02.11.2026: молния Зевса (`ThunderboltLauncher` → снаряд `Thunderbolt` с `Effect=ET_PS_ZEUS01_FIRE`,
   система `StripOne`) рисуется ломаной от дула до середины цели: узел эффекта в точке выстрела, частицы — точки
   ломаной (`bolt_points`, звено — `AverageSegmentLength` снаряда, сдвиг до длины звена на ось), первый кадр —
