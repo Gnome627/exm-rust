@@ -155,7 +155,7 @@ const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-const GFX_SLOTS: [(&str, &str, &str); 9] = [
+const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -164,8 +164,21 @@ const GFX_SLOTS: [(&str, &str, &str); 9] = [
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbEngineWater", "lblEngineWater", "emboss_cbEngineWater"),
-    ("cbGodRays", "lblGodRays", "emboss_cbGodRays"),
 ];
+
+/// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров): сумеречные лучи — под «Солнцем»
+/// (просьба пользователя 02.11.2026), ограничитель — под последней опцией.
+const CHECK_ROWS: [&str; 3] = ["GodRays", "FpsLimit", "FpsBg"];
+
+/// Номер строки опций (от первой опции `graphics::CHOICES`) для опции `i` и строки лучей (`None`): лучи — сразу под
+/// «Солнцем», опции ниже сдвинуты на строку.
+fn gfx_row(i: Option<usize>) -> usize {
+    let rays = crate::graphics::CHOICES.iter().position(|c| c.key == "exm_sun").map_or(crate::graphics::CHOICES.len(), |s| s + 1);
+    match i {
+        None => rays,
+        Some(i) => i + (i >= rays) as usize,
+    }
+}
 const TABS: [(&str, &str); 4] =[("tabBtnVideo", "VideoOptionsWnd"), ("tabBtnSound", "SoundOptionsWnd"), ("tabBtnControl", "ControlOptionsWnd"), ("tabBtnGame", "GameOptionsWnd")];
 
 /// Импульсы, которые игрок может перепривязать (`l_impulsesForEdit`).
@@ -1260,8 +1273,7 @@ impl Menu {
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let rows = [("cbWaterQuality", "cbEngineWater"), ("lblWaterQuality", "lblEngineWater"), ("emboss_cbWaterQuality", "emboss_cbEngineWater")];
-        let god_rays = [("cbWaterQuality", "cbGodRays"), ("lblWaterQuality", "lblGodRays"), ("emboss_cbWaterQuality", "emboss_cbGodRays")];
-        for (from, name) in rows.into_iter().chain(god_rays) {
+        for (from, name) in rows {
             if let Some(s) = self.ui.find(video, from) {
                 let mut wnd = self.ui.wnds[s].clone();
                 (wnd.name, wnd.children) = (name.into(), Vec::new());
@@ -1269,7 +1281,7 @@ impl Menu {
             }
         }
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
-        for (row, label) in [("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
+        for (row, label) in [("GodRays", "Сумеречные лучи"), ("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1342,18 +1354,24 @@ impl Menu {
         self.refresh_hz = hz.max(crate::graphics::FPS_MIN);
     }
 
-    /// Строки ограничителя по настройкам: флажки, ползунки 60…частота монитора, подписи с числом; «В фоне»
+    /// Строки лучей и ограничителя по настройкам: флажки, ползунки 60…частота монитора, подписи с числом; «В фоне»
     /// выключена, пока не включён основной ограничитель.
     fn update_fps_rows(&mut self) {
         let g = self.settings.graphics;
         let max = self.refresh_hz as i32;
         let min = crate::graphics::FPS_MIN as i32;
-        for (row, label, on, value, enabled) in [("FpsLimit", "Огран. FPS", g.fps_on, g.fps, true), ("FpsBg", "В фоне", g.bg_on, g.bg_fps, g.fps_on)] {
+        let (rays_min, rays_max) = (crate::graphics::GOD_RAYS_MIN as i32, crate::graphics::GOD_RAYS_MAX as i32);
+        let rows = [
+            ("GodRays", "Сумеречные лучи", g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
+            ("FpsLimit", "Огран. FPS", g.fps_on, g.fps, true, (min, max), ""),
+            ("FpsBg", "В фоне", g.bg_on, g.bg_fps, g.fps_on, (min, max), ""),
+        ];
+        for (row, label, on, value, enabled, (min, max), unit) in rows {
             self.set_check(self.page_child(0, &format!("check{row}")), on);
             let v = (value as i32).clamp(min, max);
             self.set_slider(self.page_child(0, &format!("slider{row}")), min, max, v);
             if let Some(l) = self.page_child(0, &format!("lbl{row}")) {
-                self.ui.wnds[l].caption = format!("{label}: {v}");
+                self.ui.wnds[l].caption = format!("{label}: {v}{unit}");
             }
             for part in ["check", "slider", "btn"] {
                 let names: Vec<String> = if part == "btn" { vec![format!("btn{row}Prev"), format!("btn{row}Next")] } else { vec![format!("{part}{row}")] };
@@ -1409,13 +1427,13 @@ impl Menu {
             vec!["cbResolution", "emboss_cbResolution", "lblResolution"],
             vec!["checkFullScreen", "emboss_checkFullScreen", "lblFullScreen"],
             vec!["sliderGamma", "btnGammaPrev", "btnGammaNext", "lblGamma"]];
-        for (i, (cb, lbl, emboss)) in GFX_SLOTS.iter().enumerate() {
-            if crate::graphics::CHOICES.get(i).is_some() {
-                names.push(vec![cb, lbl, emboss]);
-            }
-        }
-        let fps: Vec<Vec<String>> = ["FpsLimit", "FpsBg"].iter().map(|r| ["emboss_check", "check", "slider", "lbl"].iter().map(|p| format!("{p}{r}")).chain([format!("btn{r}Prev"), format!("btn{r}Next")]).collect()).collect();
-        for row in &fps {
+        let checks: Vec<Vec<String>> = CHECK_ROWS.iter().map(|r| ["emboss_check", "check", "slider", "lbl"].iter().map(|p| format!("{p}{r}")).chain([format!("btn{r}Prev"), format!("btn{r}Next")]).collect()).collect();
+        // Строки — в порядке мест: опции, лучи под «Солнцем», ограничитель.
+        let mut opts: Vec<(usize, Vec<&str>)> = GFX_SLOTS.iter().enumerate().filter(|(i, _)| crate::graphics::CHOICES.get(*i).is_some()).map(|(i, (cb, lbl, emboss))| (gfx_row(Some(i)), vec![*cb, *lbl, *emboss])).collect();
+        opts.push((gfx_row(None), checks[0].iter().map(String::as_str).collect()));
+        opts.sort_by_key(|r| r.0);
+        names.extend(opts.into_iter().map(|r| r.1));
+        for row in &checks[1..] {
             names.push(row.iter().map(String::as_str).collect());
         }
         names.into_iter().map(|row| row.into_iter().filter_map(|n| self.page_child(0, n)).collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect()
@@ -1550,7 +1568,7 @@ impl Menu {
                 };
                 for (i, (cb, lbl, emboss)) in GFX_SLOTS.iter().enumerate() {
                     if let (Some(y), true) = (top(self, lbl), step > 0.0) {
-                        let dy = first + step * i as f32 - y;
+                        let dy = first + step * gfx_row(Some(i)) as f32 - y;
                         for name in [cb, lbl, emboss] {
                             if let Some(w) = self.page_child(0, name) {
                                 self.ui.wnds[w].bounds.y += dy;
@@ -1571,10 +1589,11 @@ impl Menu {
                     let at = shown.iter().position(|&v| v == (c.get)(&s.graphics)).unwrap_or(0);
                     self.set_combo(self.page_child(0, cb), shown.iter().map(|&v| c.values[v].to_string()).collect(), at);
                 }
-                // Строки ограничителя — под последней опцией, тем же шагом (флажок по середине строки).
+                // Строки лучей (под «Солнцем») и ограничителя (под последней опцией) — тем же шагом.
                 if step > 0.0 {
-                    for (k, row) in ["FpsLimit", "FpsBg"].iter().enumerate() {
-                        let y = first + step * (crate::graphics::CHOICES.len() + k) as f32;
+                    for (k, row) in CHECK_ROWS.iter().enumerate() {
+                        let at = if k == 0 { gfx_row(None) } else { crate::graphics::CHOICES.len() + k };
+                        let y = first + step * at as f32;
                         for part in ["emboss_check", "check", "slider", "lbl", "btnPrev", "btnNext"] {
                             let name = match part {
                                 "btnPrev" => format!("btn{row}Prev"),
@@ -2165,14 +2184,15 @@ impl Menu {
             "sliderSpeakVolume" => s.speech = v,
             "sliderMouseSensitivity" => s.mouse_sensitivity = v as f32 * 0.01,
             "sliderNumReplies" => s.replies = v as f32 * 0.01,
-            // Яркость — сразу (рендер берёт опции графики каждый кадр), разрешение — «Применить».
+            // Яркость и прочее — сразу (рендер берёт опции графики каждый кадр).
             "sliderGamma" => s.graphics.brightness = v as f32 * 0.01,
             "sliderFpsLimit" => s.graphics.fps = v.max(0) as u32,
             "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
+            "sliderGodRays" => s.graphics.god_rays_power = v.max(0) as u32,
             "sliderFov" => s.fov = v as f32,
             _ => return,
         }
-        if name.starts_with("sliderFps") {
+        if name.starts_with("sliderFps") || name == "sliderGodRays" {
             self.update_fps_rows();
         }
         if name == "sliderFov" {
@@ -2194,6 +2214,7 @@ impl Menu {
                 self.update_fps_rows();
             }
             "checkFpsBg" => self.settings.graphics.bg_on = on,
+            "checkGodRays" => self.settings.graphics.god_rays = on,
             // `r_fullScreen` — своим флажком (issue #68), режим меняется сразу.
             "checkFullScreen" => {
                 self.settings.fullscreen = on;
@@ -3261,6 +3282,8 @@ impl Menu {
             "btnFpsLimitNext" => self.step_slider(game, "sliderFpsLimit", 0, 1),
             "btnFpsBgPrev" => self.step_slider(game, "sliderFpsBg", 0, -1),
             "btnFpsBgNext" => self.step_slider(game, "sliderFpsBg", 0, 1),
+            "btnGodRaysPrev" => self.step_slider(game, "sliderGodRays", 0, -5),
+            "btnGodRaysNext" => self.step_slider(game, "sliderGodRays", 0, 5),
             "btnGammaPrev" => self.step_slider(game, "sliderGamma", 0, -1),
             "btnGammaNext" => self.step_slider(game, "sliderGamma", 0, 1),
             "btnMusicVolumePrev" => self.step_slider(game, "sliderMusicVolume", 1, -1),
@@ -3911,6 +3934,18 @@ mod tests {
         m.step_slider(&game, "sliderFpsLimit", 0, -4);
         assert_eq!(m.settings.graphics.fps, 140);
         assert_eq!(m.ui.wnds[m.page_child(0, "lblFpsLimit").unwrap()].caption, "Огран. FPS: 140");
+        // Сумеречные лучи — та же строка, сразу под «Солнцем» (просьба пользователя 02.11.2026).
+        let y = |m: &Menu, name: &str| m.video_y(name).unwrap();
+        let step = y(&m, "lblFullScreen") - y(&m, "lblResolution");
+        let sun = GFX_SLOTS[crate::graphics::CHOICES.iter().position(|c| c.key == "exm_sun").unwrap()].1;
+        assert_eq!(y(&m, "lblGodRays"), y(&m, sun) + step);
+        assert_eq!(m.video_rows().iter().position(|r| r.contains(&m.page_child(0, "lblGodRays").unwrap())), m.video_rows().iter().position(|r| r.contains(&m.page_child(0, sun).unwrap())).map(|i| i + 1));
+        let check = m.page_child(0, "checkGodRays").unwrap();
+        m.on_check(check, true);
+        assert!(m.settings.graphics.god_rays);
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblGodRays").unwrap()].caption, format!("Сумеречные лучи: {}%", crate::graphics::GOD_RAYS_DEFAULT));
+        m.step_slider(&game, "sliderGodRays", 0, 5);
+        assert_eq!(m.settings.graphics.god_rays_power, crate::graphics::GOD_RAYS_DEFAULT + 5);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
@@ -4016,7 +4051,7 @@ mod tests {
         assert!(visible(&m, "cbGraphicQuality"));
         let bar = m.video_bar_rect().expect("полоса видна");
         m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -(rows as f32));
-        assert!(visible(&m, "cbGodRays"));
+        assert!(visible(&m, "cbEngineWater"));
         m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", rows as f32);
         assert!(visible(&m, "cbGraphicQuality"));
         // Выбор в списке — сразу в настройки.

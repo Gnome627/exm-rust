@@ -63,8 +63,10 @@ pub fn supported_samples() -> &'static [u32] {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
     pub water_improved: bool,
-    /// Сумеречные лучи: объёмный свет солнца между предметами (`render/godrays.rs`).
+    /// Сумеречные лучи: объёмный свет солнца между предметами (`render/godrays.rs`) — флажок и сила в процентах
+    /// ([`GOD_RAYS_MIN`]…[`GOD_RAYS_MAX`]; строка окна видео — как у ограничителя кадров, под «Солнцем»).
     pub god_rays: bool,
+    pub god_rays_power: u32,
     pub lighting: Lighting,
     pub reflections: Reflections,
     pub lights: Lights,
@@ -86,6 +88,11 @@ pub struct Graphics {
     pub bg_fps: u32,
 }
 
+/// Пределы силы сумеречных лучей, %; 100 — сила 0.0.0.127, по умолчанию в 1,8 раза слабее (пользователь 02.11.2026).
+pub const GOD_RAYS_MIN: u32 = 10;
+pub const GOD_RAYS_MAX: u32 = 100;
+pub const GOD_RAYS_DEFAULT: u32 = 55;
+
 /// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора.
 pub const FPS_MIN: u32 = 60;
 
@@ -95,7 +102,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { water_improved: false, god_rays: false, lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
+        Graphics { water_improved: false, god_rays: false, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
     }
 }
 
@@ -172,7 +179,6 @@ pub const CHOICES: &[Choice] = &[
         allowed: always,
     },
     Choice { key: "exm_water", label: "Вода", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
-    Choice { key: "exm_god_rays", label: "Сумеречные лучи", values: &["Выкл", "Вкл"], get: |g| g.god_rays as usize, set: |g, i| g.god_rays = i == 1, allowed: always },
 ];
 
 impl Graphics {
@@ -210,9 +216,11 @@ impl Graphics {
             "exm_fps" => self.fps = n.unwrap_or(self.fps).max(FPS_MIN),
             "exm_bg_on" => self.bg_on = n.unwrap_or(0) != 0,
             "exm_bg_fps" => self.bg_fps = n.unwrap_or(self.bg_fps).max(FPS_MIN),
+            "exm_god_rays" => self.god_rays = n.unwrap_or(0) != 0,
+            "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") {
+        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -229,6 +237,9 @@ impl Graphics {
             s += &format!("\n\t{}=\"{}\"", c.key, (c.get)(self));
         }
         s += &format!("\n\texm_fps_on=\"{}\"\n\texm_fps=\"{}\"\n\texm_bg_on=\"{}\"\n\texm_bg_fps=\"{}\"", self.fps_on as u8, self.fps, self.bg_on as u8, self.bg_fps);
+        s += &format!("
+	exm_god_rays=\"{}\"
+	exm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
         s
     }
 
@@ -295,5 +306,11 @@ mod tests {
             back.apply_param(k, v.trim_matches('"'));
         }
         assert_eq!((back.fps_on, back.fps, back.bg_on, back.bg_fps), (true, 120, false, 60));
+        (g.god_rays, g.god_rays_power) = (true, 30);
+        for line in g.attrs().lines().filter(|l| l.contains('=')) {
+            let (k, v) = line.trim().split_once('=').unwrap();
+            back.apply_param(k, v.trim_matches('"'));
+        }
+        assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
     }
 }
