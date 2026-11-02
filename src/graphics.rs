@@ -68,6 +68,8 @@ pub struct Graphics {
     pub god_rays: bool,
     pub god_rays_power: u32,
     pub lighting: Lighting,
+    /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; 100 — как до ползунка): доли земли в свете моделей.
+    pub lighting_power: u32,
     pub reflections: Reflections,
     pub lights: Lights,
     /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок; рисует рендер [`Graphics::samples`].
@@ -88,6 +90,10 @@ pub struct Graphics {
     pub bg_fps: u32,
 }
 
+/// Пределы силы Ground Ambient, %; строка окна — флажок и ползунок, как у лучей (пользователь 02.11.2026).
+pub const AMBIENT_MIN: u32 = 10;
+pub const AMBIENT_MAX: u32 = 100;
+
 /// Пределы силы сумеречных лучей, %; 100 — сила 0.0.0.127, по умолчанию в 1,8 раза слабее (пользователь 02.11.2026).
 pub const GOD_RAYS_MIN: u32 = 10;
 pub const GOD_RAYS_MAX: u32 = 100;
@@ -102,7 +108,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { water_improved: false, god_rays: false, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Original, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
+        Graphics { water_improved: false, god_rays: false, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Original, lighting_power: AMBIENT_MAX, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
     }
 }
 
@@ -130,14 +136,6 @@ fn always(_: usize) -> bool {
 }
 
 pub const CHOICES: &[Choice] = &[
-    Choice {
-        key: "exm_lighting",
-        label: "Освещение",
-        values: &["Оригинальное", "Ground Ambient"],
-        get: |g| (g.lighting == Lighting::Enhanced) as usize,
-        set: |g, i| g.lighting = if i == 1 { Lighting::Enhanced } else { Lighting::Original },
-        allowed: always,
-    },
     Choice { key: "exm_sun", label: "Солнце", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
     Choice {
         key: "exm_reflections",
@@ -216,11 +214,13 @@ impl Graphics {
             "exm_fps" => self.fps = n.unwrap_or(self.fps).max(FPS_MIN),
             "exm_bg_on" => self.bg_on = n.unwrap_or(0) != 0,
             "exm_bg_fps" => self.bg_fps = n.unwrap_or(self.bg_fps).max(FPS_MIN),
+            "exm_lighting" => self.lighting = if n.unwrap_or(0) != 0 { Lighting::Enhanced } else { Lighting::Original },
+            "exm_lighting_power" => self.lighting_power = n.unwrap_or(self.lighting_power).clamp(AMBIENT_MIN, AMBIENT_MAX),
             "exm_god_rays" => self.god_rays = n.unwrap_or(0) != 0,
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") {
+        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -237,9 +237,8 @@ impl Graphics {
             s += &format!("\n\t{}=\"{}\"", c.key, (c.get)(self));
         }
         s += &format!("\n\texm_fps_on=\"{}\"\n\texm_fps=\"{}\"\n\texm_bg_on=\"{}\"\n\texm_bg_fps=\"{}\"", self.fps_on as u8, self.fps, self.bg_on as u8, self.bg_fps);
-        s += &format!("
-	exm_god_rays=\"{}\"
-	exm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
+        s += &format!("\n\texm_lighting=\"{}\"\n\texm_lighting_power=\"{}\"", (self.lighting == Lighting::Enhanced) as u8, self.lighting_power);
+        s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
         s
     }
 
@@ -307,10 +306,12 @@ mod tests {
         }
         assert_eq!((back.fps_on, back.fps, back.bg_on, back.bg_fps), (true, 120, false, 60));
         (g.god_rays, g.god_rays_power) = (true, 30);
+        (g.lighting, g.lighting_power) = (Lighting::Enhanced, 40);
         for line in g.attrs().lines().filter(|l| l.contains('=')) {
             let (k, v) = line.trim().split_once('=').unwrap();
             back.apply_param(k, v.trim_matches('"'));
         }
         assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
+        assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 40));
     }
 }
