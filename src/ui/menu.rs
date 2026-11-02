@@ -444,8 +444,6 @@ struct Options {
     /// Кнопка раскладки, ждущая клавишу, и изменена ли раскладка.
     capture: Option<usize>,
     bindings_changed: bool,
-    /// Разрешение, выбранное в видео, но не применённое.
-    video: Option<(u32, u32)>,
     /// Прокрутка строк вкладки «Графика» (у оригинала её нет: строки опций движка не влезают между чертами) и места
     /// окон строк без прокрутки.
     video_bar: super::scroll::ScrollBar,
@@ -729,6 +727,7 @@ impl Menu {
             menu.add_fov_row(p);
         }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
+            menu.add_fullscreen_row(video, game_page);
             menu.add_fps_rows(video, game_page);
         }
         for w in [menu.main, difficulty, options, save, load_wnd, profiles_wnd, new_profile_wnd, new_profile_alone].into_iter().flatten() {
@@ -760,7 +759,7 @@ impl Menu {
                 menu.register(game, b);
                 list = menu.ui.find(b, "lstBindings");
             }
-            menu.options = Some(Options { wnd: o, tabs, pages, cur: None, last: 0, list, rows: Vec::new(), scroll: 0.0, capture: None, bindings_changed: false, video: None, video_bar: Default::default(), video_base: HashMap::new() });
+            menu.options = Some(Options { wnd: o, tabs, pages, cur: None, last: 0, list, rows: Vec::new(), scroll: 0.0, capture: None, bindings_changed: false, video_bar: Default::default(), video_base: HashMap::new() });
             menu.build_bind_rows();
         }
         // Титры (`CreditsWnd::GameDataSetup`, `LoadPageInfo`).
@@ -1296,6 +1295,48 @@ impl Menu {
         }
     }
 
+    /// Строка «Полный экран» под разрешением (issue #68): флажок (копия флажка вкладки «Игра») и подпись (копия
+    /// яркости); строки ниже сдвинуты на шаг. «Применить» и черта над ним убраны (решение пользователя 02.11.2026):
+    /// режим меняется сразу, строки опций занимают и их место — низ области (`wndLine2`) — низ рамки кнопки.
+    fn add_fullscreen_row(&mut self, video: usize, game_page: usize) {
+        let (Some(res), Some(gamma), Some(line2)) = (self.ui.find(video, "lblResolution"), self.ui.find(video, "lblGamma"), self.ui.find(video, "wndLine2")) else { return };
+        let (res_y, row_y, line_y) = (self.ui.wnds[res].bounds.y, self.ui.wnds[gamma].bounds.y, self.ui.wnds[line2].bounds.y);
+        let step = row_y - res_y;
+        for c in self.ui.wnds[video].children.clone() {
+            let y = self.ui.wnds[c].bounds.y;
+            if y > res_y + step / 2.0 && y < line_y {
+                self.ui.wnds[c].bounds.y += step;
+            }
+        }
+        if let Some(e) = self.ui.find(video, "emboss_btnApply") {
+            let b = self.ui.wnds[e].bounds;
+            self.ui.wnds[line2].bounds.y = b.y + b.h;
+        }
+        for name in ["wndLine2", "btnApply", "emboss_btnApply"] {
+            if let Some(w) = self.ui.find(video, name) {
+                self.ui.show(w, false);
+            }
+        }
+        // Как в `add_fps_rows`: тиснение — под флажком.
+        let parts = [
+            (game_page, "checkAutoHelp", "checkFullScreen", 867.0, 45.0),
+            (game_page, "emboss_checkAutoHelp", "emboss_checkFullScreen", 867.0, 45.0),
+            (video, "lblGamma", "lblFullScreen", -1.0, -1.0),
+        ];
+        for (page, from, name, x, w) in parts {
+            let Some(s) = self.ui.find(page, from) else { continue };
+            let mut wnd = self.ui.wnds[s].clone();
+            (wnd.name, wnd.children) = (name.into(), Vec::new());
+            wnd.bounds.y = row_y;
+            if x >= 0.0 {
+                (wnd.bounds.x, wnd.bounds.w) = (x, w);
+            } else {
+                wnd.caption = "Полный экран".into();
+            }
+            self.ui.add(wnd, video);
+        }
+    }
+
     /// Предел ползунков ограничителя: частота монитора (не меньше `FPS_MIN`).
     pub fn set_refresh_rate(&mut self, hz: u32) {
         self.refresh_hz = hz.max(crate::graphics::FPS_MIN);
@@ -1364,7 +1405,10 @@ impl Menu {
     /// Страница — по настройкам (`UpdateControls` вкладок).
     /// Строки вкладки «Графика» сверху вниз: разрешение, яркость, видимые опции движка — окна каждой строки.
     fn video_rows(&self) -> Vec<Vec<usize>> {
-        let mut names: Vec<Vec<&str>> = vec![vec!["cbResolution", "emboss_cbResolution", "lblResolution"], vec!["sliderGamma", "btnGammaPrev", "btnGammaNext", "lblGamma"]];
+        let mut names: Vec<Vec<&str>> = vec![
+            vec!["cbResolution", "emboss_cbResolution", "lblResolution"],
+            vec!["checkFullScreen", "emboss_checkFullScreen", "lblFullScreen"],
+            vec!["sliderGamma", "btnGammaPrev", "btnGammaNext", "lblGamma"]];
         for (i, (cb, lbl, emboss)) in GFX_SLOTS.iter().enumerate() {
             if crate::graphics::CHOICES.get(i).is_some() {
                 names.push(vec![cb, lbl, emboss]);
@@ -1383,12 +1427,12 @@ impl Menu {
         Some(self.options.as_ref().and_then(|o| o.video_base.get(&w).copied()).unwrap_or(self.ui.wnds[w].bounds.y))
     }
 
-    /// Область строк «Графики» в окне страницы: верх первой строки, низ (черта `wndLine2`), правый край (конец черты
-    /// `wndLine1`) и шаг строк («разрешение → яркость»).
+    /// Область строк «Графики» в окне страницы: верх первой строки, низ (спрятанная черта `wndLine2`, её место ставит
+    /// `add_fullscreen_row`), правый край (конец черты `wndLine1`) и шаг строк («разрешение → полный экран»).
     fn video_area(&self) -> Option<(f32, f32, f32, f32)> {
         let line = |n: &str| self.page_child(0, n).map(|w| self.ui.wnds[w].bounds);
-        let (top, gamma, line1, line2) = (self.video_y("lblResolution")?, self.video_y("lblGamma")?, line("wndLine1")?, line("wndLine2")?);
-        Some((top, line2.y, line1.x + line1.w, gamma - top))
+        let (top, second, line1, line2) = (self.video_y("lblResolution")?, self.video_y("lblFullScreen")?, line("wndLine1")?, line("wndLine2")?);
+        Some((top, line2.y, line1.x + line1.w, second - top))
     }
 
     /// Окна строк «Графики» — на места без прокрутки (перед раскладкой страницы).
@@ -1463,7 +1507,9 @@ impl Menu {
                 was
             }
             "wheel" => {
-                let over = page.is_some_and(|r| inside(&Rect::new(r.x, bar.y, bar.x + bar.w - r.x, bar.h), x, y));
+                // Открытый список листается сам, страница под ним стоит (issue #68).
+                let open = self.widgets.values().any(|w| matches!(&w.kind, Kind::Combo(c) if c.open));
+                let over = !open && page.is_some_and(|r| inside(&Rect::new(r.x, bar.y, bar.x + bar.w - r.x, bar.h), x, y));
                 if over && o.video_bar.enabled() {
                     let pos = o.video_bar.pos() - steps.signum() * step;
                     o.video_bar.set_pos(pos);
@@ -1547,9 +1593,7 @@ impl Menu {
                         self.ui.show(w, false);
                     }
                 }
-                if let Some(o) = self.options.as_mut() {
-                    o.video = None;
-                }
+                self.set_check(self.page_child(0, "checkFullScreen"), s.fullscreen);
                 self.video_layout();
             }
             1 => {
@@ -2150,6 +2194,12 @@ impl Menu {
                 self.update_fps_rows();
             }
             "checkFpsBg" => self.settings.graphics.bg_on = on,
+            // `r_fullScreen` — своим флажком (issue #68), режим меняется сразу.
+            "checkFullScreen" => {
+                self.settings.fullscreen = on;
+                self.save_settings();
+                return self.acts.push(Act::Video);
+            }
             "checkCoopFirst" | "checkCoopResume" => return self.update_new_game(),
             _ => return,
         }
@@ -2170,8 +2220,11 @@ impl Menu {
                 if !modes.contains(&(self.settings.width, self.settings.height)) {
                     modes.push((self.settings.width, self.settings.height));
                 }
-                if let (Some(&m), Some(o)) = (modes.get(i), self.options.as_mut()) {
-                    o.video = Some(m);
+                // Сразу, без «Применить» (решение пользователя 02.11.2026, issue #68): `ApplyResolution`.
+                if let Some(&(w, h)) = modes.get(i) {
+                    (self.settings.width, self.settings.height) = (w, h);
+                    self.save_settings();
+                    self.acts.push(Act::Video);
                 }
             }
             name => {
@@ -3202,15 +3255,6 @@ impl Menu {
                     self.close_options(game);
                 }
             }
-            // Видео: «Применить» (`ApplyResolution`, `/r_videomode`).
-            "btnApply" => {
-                if let Some((w, h)) = self.options.as_mut().and_then(|o| o.video.take()) {
-                    self.settings.width = w;
-                    self.settings.height = h;
-                    self.save_settings();
-                    self.acts.push(Act::Video);
-                }
-            }
             "btnFovPrev" => self.step_slider(game, "sliderFov", 3, -1),
             "btnFovNext" => self.step_slider(game, "sliderFov", 3, 1),
             "btnFpsLimitPrev" => self.step_slider(game, "sliderFpsLimit", 0, -1),
@@ -3883,27 +3927,65 @@ mod tests {
         click(&mut m, &game, w);
         let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
         let bar = m.video_bar_rect().expect("полоса видна");
-        // Строк 11 (с ограничителем кадров), влезает 10: полоса включена, последняя строка спрятана.
+        // Строк 12 (с полным экраном и ограничителем кадров), не все влезают: полоса включена, последняя спрятана;
+        // «Применить» и черта над ним убраны (issue #68).
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbResolution") && visible(&m, "cbBlum") && !visible(&m, "checkFpsBg"));
-        // Черта под четвёртой строкой: влезают разрешение, яркость, две опции.
-        let gamma_y = m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y;
+        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "cbBlum") && !visible(&m, "checkFpsBg"));
+        assert!(!visible(&m, "btnApply") && !visible(&m, "wndLine2"));
+        // Низ области под четвёртой строкой: влезают разрешение, полный экран, яркость, одна опция.
+        let full_y = m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y;
         let res_y = m.ui.wnds[m.page_child(0, "lblResolution").unwrap()].bounds.y;
         let line2 = m.page_child(0, "wndLine2").unwrap();
-        m.ui.wnds[line2].bounds.y = res_y + (gamma_y - res_y) * 4.0;
+        m.ui.wnds[line2].bounds.y = res_y + (full_y - res_y) * 4.0;
         m.update_page(0);
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbWaterQuality") && !visible(&m, "cbGrass"));
+        assert!(visible(&m, "cbGraphicQuality") && !visible(&m, "cbWaterQuality"));
         m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         assert!(!visible(&m, "cbResolution"));
-        assert_eq!(m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y, res_y);
-        assert!(visible(&m, "cbGrass") && !visible(&m, "cbShadows"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y, res_y);
+        assert!(visible(&m, "cbWaterQuality") && !visible(&m, "cbGrass"));
         // Раскладка страницы заново (смена опции) держит прокрутку и места строк.
         m.update_page(0);
         assert!(!visible(&m, "cbResolution"));
-        assert_eq!(m.ui.wnds[m.page_child(0, "lblGamma").unwrap()].bounds.y, res_y);
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y, res_y);
+        // Колесо над открытым списком листает список, а не страницу (issue #68).
+        let cb = m.page_child(0, "cbWaterQuality").unwrap();
+        if let Some(Widget { kind: Kind::Combo(c), .. }) = m.widgets.get_mut(&cb) {
+            c.set_open(&mut m.ui, true);
+        }
+        m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 5.0);
+        assert!(!visible(&m, "cbResolution"));
+        if let Some(Widget { kind: Kind::Combo(c), .. }) = m.widgets.get_mut(&cb) {
+            c.set_open(&mut m.ui, false);
+        }
         m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 5.0);
         assert!(visible(&m, "cbResolution"));
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Разрешение и полный экран (issue #68): выбор в списке и флажок меняют режим сразу, без «Применить».
+    #[test]
+    fn video_page_applies_mode_at_once() {
+        let (game, mut m) = menu();
+        m.modes = vec![(1280, 720), (1920, 1080)];
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnVideo");
+        click(&mut m, &game, w);
+        m.take_acts();
+        let check = m.page_child(0, "checkFullScreen").expect("флажок полного экрана");
+        assert!(matches!(m.widgets[&check].kind, Kind::Check(_)));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].caption, "Полный экран");
+        let full = !m.settings.fullscreen;
+        m.on_check(check, full);
+        assert_eq!(m.settings.fullscreen, full);
+        assert_eq!(m.take_acts(), vec![Act::Video]);
+        let cb = m.page_child(0, "cbResolution").unwrap();
+        m.on_combo(cb, 0);
+        assert_eq!((m.settings.width, m.settings.height), (1280, 720));
+        assert_eq!(m.take_acts(), vec![Act::Video]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.127";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.128";
 
 mod camera;
 mod cinematic;
@@ -1525,6 +1525,18 @@ struct Playing {
     intro: bool,
 }
 
+/// Полный экран на разрешении `w`×`h` (`/r_videomode` оригинала — смена режима экрана): свой режим монитора с
+/// наибольшей частотой; разрешение монитора или режима нет — без рамки (переключение окон без смены режима).
+fn fullscreen_mode(window: &Window, w: u32, h: u32) -> winit::window::Fullscreen {
+    let Some(monitor) = window.current_monitor() else { return winit::window::Fullscreen::Borderless(None) };
+    let native = monitor.size();
+    let mode = monitor.video_modes().filter(|m| (m.size().width, m.size().height) == (w, h)).max_by_key(|m| (m.refresh_rate_millihertz(), m.bit_depth()));
+    match mode {
+        Some(m) if (native.width, native.height) != (w, h) => winit::window::Fullscreen::Exclusive(m),
+        _ => winit::window::Fullscreen::Borderless(Some(monitor)),
+    }
+}
+
 impl App {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
         // Окно — по настройкам (`r_width`, `r_height`, `r_fullScreen`; полный экран — без рамки на
@@ -1532,10 +1544,10 @@ impl App {
         let settings = self.settings.take().unwrap_or_else(|| settings::Settings::load(&self.game));
         let (width, height) = if self.args.size_set { self.args.size } else { (settings.width, settings.height) };
         let mut attrs = Window::default_attributes().with_title(format!("exm — {}", self.level.name)).with_inner_size(winit::dpi::PhysicalSize::new(width, height));
-        if settings.fullscreen && !self.args.size_set {
-            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-        }
         let window = Arc::new(event_loop.create_window(attrs)?);
+        if settings.fullscreen && !self.args.size_set {
+            window.set_fullscreen(Some(fullscreen_mode(&window, width, height)));
+        }
         // Курсор — интерфейса (`default.cursor`), системный спрятан.
         window.set_cursor_visible(false);
         let mut menu = ui::menu::Menu::new(&self.game, settings, input::Bindings::load(&self.game));
@@ -1952,7 +1964,7 @@ impl App {
                     let (Some(m), Some(st)) = (self.menu.as_ref(), self.state.as_ref()) else { continue };
                     let s = &m.settings;
                     if s.fullscreen {
-                        st.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                        st.window.set_fullscreen(Some(fullscreen_mode(&st.window, s.width, s.height)));
                     } else {
                         st.window.set_fullscreen(None);
                         let _ = st.window.request_inner_size(winit::dpi::PhysicalSize::new(s.width, s.height));
