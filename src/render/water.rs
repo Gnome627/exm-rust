@@ -90,6 +90,7 @@ impl Oscillation {
 struct Layer {
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    texture: wgpu::TextureView,
     shift: Oscillation,
     scale: Oscillation,
     phase: f32,
@@ -107,6 +108,14 @@ pub struct WaterPass {
     waves: Waves,
     seconds: f32,
     cells: Vec<Vec3>,
+    /// Середины всех тайлов с водой — отбор камерой (`visible`).
+    tiles: Vec<Vec3>,
+    // Для пересборки привязок при смене отражения или преломления (`rebind`).
+    big: wgpu::TextureView,
+    small: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    surf_sampler: wgpu::Sampler,
+    heights: wgpu::TextureView,
 }
 
 const SURF_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
@@ -125,6 +134,7 @@ impl WaterPass {
         game: &Game,
         level: &Level,
         reflection: &wgpu::TextureView,
+        refraction: &super::refraction::Refraction,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("вода"),
@@ -148,6 +158,16 @@ impl WaterPass {
                 ),
                 texture_entry(
                     4,
+                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture_entry(
+                    6,
+                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                ),
+                texture_entry(
+                    7,
                     wgpu::TextureViewDimension::D2,
                     wgpu::TextureSampleType::Float { filterable: false },
                 ),
@@ -209,7 +229,7 @@ impl WaterPass {
         let buffer = params_buffer(device);
         let heights = super::height_texture(device, queue, level);
         let surface_bind = bind(
-            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection,
+            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction,
         );
         let beach = xml::load(&level.dir.join(key("BEACHSETS", "Beachsets.xml")))
             .or_else(|_| xml::load(&game.root.join("data/Beachsets.xml")));
@@ -230,10 +250,12 @@ impl WaterPass {
                     &surf_sampler,
                     &heights,
                     reflection,
+                    refraction,
                 );
                 layers.push(Layer {
                     buffer,
                     bind,
+                    texture: tex,
                     shift: Oscillation::read(n, "t", 0.1),
                     scale: Oscillation::read(n, "s", 2.0),
                     phase: n.attr_f32("tphase").unwrap_or(0.0),
@@ -292,7 +314,84 @@ impl WaterPass {
                     (q > 0 && level.terrain.height(x, z) < y).then_some(Vec3::new(x, y, z))
                 })
                 .collect(),
+            tiles: level
+                .water
+                .levels
+                .iter()
+                .enumerate()
+                .filter(|(_, &q)| q > 0)
+                .map(|(i, &q)| {
+                    let x = (i % level.water.side) as f32 * TILE + TILE * 0.5;
+                    let z = (i / level.water.side) as f32 * TILE + TILE * 0.5;
+                    Vec3::new(x, q as f32 * WATER_STEP, z)
+                })
+                .collect(),
+            big,
+            small,
+            sampler,
+            surf_sampler,
+            heights,
         }
+    }
+
+    /// Привязки заново: отражение (`planar.rs`) или преломление (`refraction.rs`) сменили текстуры.
+    pub fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        reflection: &wgpu::TextureView,
+        refraction: &super::refraction::Refraction,
+    ) {
+        self.bind = bind(
+            device, &self.layout, &self.buffer, &self.big, &self.small, &self.sampler, &self.heights,
+            reflection, refraction,
+        );
+        for layer in &mut self.layers {
+            layer.bind = bind(
+                device, &self.layout, &layer.buffer, &layer.texture, &layer.texture, &self.surf_sampler,
+                &self.heights, reflection, refraction,
+            );
+        }
+    }
+
+    /// Есть ли вода на карте вообще.
+    pub fn has_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    /// Прямоугольник кадра `size` (x, y, ширина, высота в точках), где видна вода: тайлы в пирамиде камеры `view_proj`
+    /// не глубже `far` (как отбор клеток моделей). `None` — воды в кадре нет.
+    pub fn screen_rect(&self, view_proj: Mat4, at: Vec3, forward: Vec3, far: f32, size: (u32, u32)) -> Option<[u32; 4]> {
+        let planes = side_planes(view_proj);
+        // Полудиагональ тайла плюс запас на волны.
+        let radius = TILE * 0.75;
+        let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
+        let mut any = false;
+        for &c in &self.tiles {
+            if !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -radius) || (c - at).dot(forward) - radius > far {
+                continue;
+            }
+            any = true;
+            for corner in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let p = view_proj * c.extend(1.0) + view_proj * Vec3::new(corner.0 * TILE * 0.5, 0.0, corner.1 * TILE * 0.5).extend(0.0);
+                if p.w <= 0.1 {
+                    // Тайл у камеры или за ней — весь кадр.
+                    return Some([0, 0, size.0, size.1]);
+                }
+                let ndc = glam::Vec2::new(p.x, p.y) / p.w;
+                lo = lo.min(ndc);
+                hi = hi.max(ndc);
+            }
+        }
+        if !any {
+            return None;
+        }
+        // В точки кадра (y вниз) с запасом на смещение дна волнами.
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let x0 = ((lo.x * 0.5 + 0.5) * w - 64.0).clamp(0.0, w) as u32;
+        let x1 = ((hi.x * 0.5 + 0.5) * w + 64.0).clamp(0.0, w) as u32;
+        let y0 = ((0.5 - hi.y * 0.5) * h - 64.0).clamp(0.0, h) as u32;
+        let y1 = ((0.5 - lo.y * 0.5) * h + 64.0).clamp(0.0, h) as u32;
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
     }
 
     fn pipelines(
@@ -355,12 +454,13 @@ impl WaterPass {
             .map(|p| p.y)
     }
 
-    pub fn prepare(&self, queue: &wgpu::Queue, improved: bool, plane: Option<f32>) {
+    /// `refracted` — в этом кадре под воду снято преломление (`refraction.rs`): режим 2 шейдера вместо альфы.
+    pub fn prepare(&self, queue: &wgpu::Queue, improved: bool, plane: Option<f32>, refracted: bool) {
         let w = self.waves;
         let mut p = Params {
             clock: [
                 self.seconds,
-                improved as u8 as f32,
+                if improved && refracted { 2.0 } else { improved as u8 as f32 },
                 w.specular[0],
                 w.specular[1],
             ],
@@ -419,6 +519,7 @@ fn bind(
     sampler: &wgpu::Sampler,
     heights: &wgpu::TextureView,
     reflection: &wgpu::TextureView,
+    refraction: &super::refraction::Refraction,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("вода"),
@@ -447,6 +548,14 @@ fn bind(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(reflection),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&refraction.color),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&refraction.depth),
             },
         ],
     })
