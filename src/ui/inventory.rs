@@ -1300,6 +1300,9 @@ impl Inventory {
     fn update_video(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let Some((wnd, _)) = self.video.as_ref() else { return };
         let shown = ui.wnds[*wnd].parent.is_some();
+        // Часть на машине игрока — со своими повреждениями (`ShowImageByObjId0` показывает саму часть).
+        let look = drive.player_status().look;
+        let mut part_look: Option<crate::drive::PartLook> = None;
         let want: Option<(String, String, i32)> = if !shown {
             None
         } else if let Some(o) = self.hover {
@@ -1310,9 +1313,17 @@ impl Inventory {
                 let e = w.get(o)?;
                 let owner = e.parent.filter(|&p| w.get(p).is_some_and(|v| matches!(v.kind, crate::world::Kind::Vehicle(_)))).or_else(|| w.player_vehicle());
                 let skin = if matches!(e.kind, crate::world::Kind::Vehicle(_)) { e.skin } else { owner.and_then(|v| w.get(v)).map_or(0, |v| v.skin) };
-                Some((e.prototype.clone(), skin))
+                let on_player = e.parent.is_some() && e.parent == w.player_vehicle();
+                let slot = e.slot.clone().filter(|_| on_player);
+                Some((e.prototype.clone(), skin, slot))
             });
-            found.map(|(p, skin)| (format!("o{o}:{skin}"), p, skin))
+            part_look = found.as_ref().and_then(|(p, _, slot)| {
+                let slot = slot.as_ref()?;
+                let model = game.prototype_model(p)?;
+                look.parts.iter().find(|l| l.slot.eq_ignore_ascii_case(slot) && l.model.eq_ignore_ascii_case(model)).cloned()
+            });
+            let rev = if part_look.is_some() { look.rev } else { 0 };
+            found.map(|(p, skin, _)| (format!("o{o}:{skin}:{rev}"), p, skin))
         } else {
             self.shop.as_ref().and_then(|s| s.row_at(ui, self.mouse.0, self.mouse.1)).map(|(_, p)| (format!("p{p}"), p, 0))
         };
@@ -1325,6 +1336,8 @@ impl Inventory {
             let ok = want.is_some_and(|(_, p, skin)| view.show_painted(game, &p, skin));
             if !ok {
                 view.clear(ui);
+            } else if let Some(l) = &part_look {
+                view.set_part_look(l);
             }
         }
         view.tick(ui);

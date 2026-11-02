@@ -272,7 +272,7 @@ type ModelKey = (String, usize, usize);
 pub const SKIN_WRECK: usize = usize::MAX;
 
 /// Модель в окне интерфейса: модель, скин, конфигурация, матрица; у анимированной — матрицы костей позы
-/// (анимацию ведёт окно, как `ModelWnd` оригинала, рендер двигает вершины).
+/// (анимацию ведёт окно, как `ModelWnd` оригинала, рендер двигает вершины); у мятой части машины — её вмятины.
 #[derive(Clone, Debug)]
 pub struct ViewItem {
     pub model: String,
@@ -280,6 +280,7 @@ pub struct ViewItem {
     pub cfg: usize,
     pub matrix: Mat4,
     pub bones: Option<std::sync::Arc<Vec<Mat4>>>,
+    pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
 }
 
 /// Модель в окне интерфейса (`ModelWnd`): что рисовать в текстуру окна. Спрайт окна ссылается на неё
@@ -302,8 +303,9 @@ struct Preview {
     bind: Option<wgpu::BindGroup>,
     /// Модели окна: ключ, буфер экземпляра, свои меши анимированной модели.
     items: Vec<(ModelKey, wgpu::Buffer, Option<Vec<MeshGpu>>)>,
-    /// Свои буферы вершин анимированных моделей окна (по номеру элемента и ключу) — живут, пока окно рисуется.
-    own: HashMap<(usize, ModelKey), Vec<MeshGpu>>,
+    /// Свои буферы вершин анимированных и мятых моделей окна (по номеру элемента и ключу; с какими вмятинами) —
+    /// живут, пока окно рисуется.
+    own: HashMap<(usize, ModelKey), (Vec<MeshGpu>, Option<std::sync::Arc<crate::deform::Dents>>)>,
 }
 
 struct ModelGpu {
@@ -1854,25 +1856,39 @@ impl Renderer {
                     contents: bytemuck::cast_slice(&[it.matrix.to_cols_array()]),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
-                // Анимированная: свои буферы двигающихся мешей, вершины — в позе окна.
-                let meshes = it.bones.as_ref().map(|bones| {
+                // Анимированная: свои буферы двигающихся мешей, вершины — в позе окна. Мятая (часть машины игрока):
+                // свои буферы всех мешей под её вмятинами — заводятся заново, когда вмятины сменились.
+                let dents = it.dents.as_deref();
+                let meshes = (it.bones.is_some() || dents.is_some()).then(|| {
                     let (shared, _, _, model) = &self.dynamic_cache[&key];
-                    let moving = crate::anim::animated_meshes(model);
-                    let mine = own.remove(&(n, key.clone())).unwrap_or_else(|| {
-                        let mut m = shared.clone();
-                        for g in m.iter_mut().filter(|g| moving.contains(&g.source)) {
-                            if let Some(src) = model.meshes.get(g.source) {
-                                g.vertices = vertex_buffer(&self.device, &src.vertices);
+                    let moving = if it.bones.is_some() { crate::anim::animated_meshes(model) } else { Default::default() };
+                    let mine = match own.remove(&(n, key.clone())) {
+                        Some((m, t)) if t == it.dents => m,
+                        _ => {
+                            let mut m = shared.clone();
+                            for g in m.iter_mut().filter(|g| dents.is_some() || moving.contains(&g.source)) {
+                                if let Some(src) = model.meshes.get(g.source) {
+                                    let mut v = src.vertices.clone();
+                                    if let Some(d) = dents {
+                                        d.deform(&mut v);
+                                    }
+                                    g.vertices = vertex_buffer(&self.device, &v);
+                                }
+                            }
+                            m
+                        }
+                    };
+                    if let Some(bones) = it.bones.as_ref() {
+                        for g in mine.iter().filter(|g| moving.contains(&g.source)) {
+                            if let Some(mut v) = crate::anim::deform(model, g.source, bones) {
+                                if let Some(d) = dents {
+                                    d.deform(&mut v);
+                                }
+                                self.queue.write_buffer(&g.vertices, 0, bytemuck::cast_slice(&v));
                             }
                         }
-                        m
-                    });
-                    for g in mine.iter().filter(|g| moving.contains(&g.source)) {
-                        if let Some(v) = crate::anim::deform(model, g.source, bones) {
-                            self.queue.write_buffer(&g.vertices, 0, bytemuck::cast_slice(&v));
-                        }
                     }
-                    keep_own.insert((n, key.clone()), mine.clone());
+                    keep_own.insert((n, key.clone()), (mine.clone(), it.dents.clone()));
                     mine
                 });
                 items.push((key, buffer, meshes));
@@ -2104,7 +2120,7 @@ impl Renderer {
     /// Модель подвижной — для точек её эффектов. Узел турели, вынутый из статики (`set_placement_action`), в кэше
     /// подвижных не лежит: его модель — у анимации. Без неё точки не находились, и вспышка и гильзы дота вставали в
     /// начало модели (issue #38).
-    fn dynamic_gam(&self, handle: usize) -> Option<std::sync::Arc<gam::Model>> {
+    pub fn dynamic_gam(&self, handle: usize) -> Option<std::sync::Arc<gam::Model>> {
         let cached = self.dynamic_keys.get(handle).and_then(|(k, _)| self.dynamic_cache.get(k)).map(|c| c.3.clone());
         cached.or_else(|| self.dynamic.get(handle)?.anim.as_ref().map(|a| a.model.clone()))
     }
@@ -2135,8 +2151,10 @@ impl Renderer {
         self.apply_dents(handle);
     }
 
-    /// Вершины мешей подвижной под её вмятинами: у неподвижных мешей — свой буфер (при первой вмятине — новый, потом
-    /// перезапись), двигающиеся пересчитывает анимация с теми же вмятинами. Без вмятин — общие буферы модели.
+    /// Вершины мешей подвижной под её вмятинами: у неподвижных мешей — каждый раз новый свой буфер, двигающиеся
+    /// пересчитывает анимация с теми же вмятинами. Без вмятин — общие буферы модели. Писать в нынешний буфер меша
+    /// нельзя: после смены скина он — общий буфер прежнего ключа кэша (не равен общему нынешнего), и вмятины одной
+    /// машины ложились на все машины той же модели, затирая их собственные (issue #73).
     fn apply_dents(&mut self, handle: usize) {
         let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
         let Some((shared, _, _, model)) = self.dynamic_cache.get(key) else { return };
@@ -2157,11 +2175,7 @@ impl Renderer {
                 (Some(dents), Some(m)) => {
                     let mut v = m.vertices.clone();
                     dents.deform(&mut v);
-                    if mesh.vertices == base.vertices {
-                        mesh.vertices = vertex_buffer(&self.device, &v);
-                    } else {
-                        self.queue.write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&v));
-                    }
+                    mesh.vertices = vertex_buffer(&self.device, &v);
                 }
                 _ => mesh.vertices = base.vertices.clone(),
             }

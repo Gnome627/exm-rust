@@ -62,6 +62,27 @@ pub fn wave(near: f32, power: f32) -> (f32, f32) {
     (WAVE_DEPTH * near.clamp(0.0, 1.0) * power, WAVE_RADIUS)
 }
 
+/// Точки модели части (вершины всех мешей, без повторов) — куда садится середина вмятины; один список на модель.
+pub fn surface(id: &str, model: &gam::Model) -> std::sync::Arc<Vec<Vec3>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<HashMap<String, Arc<Vec<Vec3>>>>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    c.get_or_insert_with(HashMap::new)
+        .entry(id.to_ascii_lowercase())
+        .or_insert_with(|| {
+            let mut seen = std::collections::HashSet::new();
+            let pts = model.meshes.iter().flat_map(|m| m.vertices.iter()).map(|v| Vec3::from(v.pos)).filter(|p| seen.insert(p.to_array().map(f32::to_bits))).collect();
+            Arc::new(pts)
+        })
+        .clone()
+}
+
+/// Ближайшая к `p` точка модели.
+pub fn nearest(points: &[Vec3], p: Vec3) -> Option<Vec3> {
+    points.iter().copied().min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+}
+
 /// Спад вмятины к краю шара: 1 в середине, 0 и плоско на краю.
 fn bump(t2: f32) -> f32 {
     let k = 1.0 - t2;
@@ -76,6 +97,15 @@ impl Dents {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Выправить вмятины ремонтом: остаётся доля `keep` глубины (0 — гладко). Совсем мелкие (меньше миллиметра) уходят.
+    pub fn relax(&mut self, keep: f32) {
+        let keep = keep.clamp(0.0, 1.0);
+        for d in &mut self.list {
+            d.push *= keep;
+        }
+        self.list.retain(|d| d.push.length_squared() >= 1e-6);
     }
 
     /// Вдавить точку `center` части на `push` (направление и глубина) в шаре `radius`. Рядом с вмятиной того же
@@ -216,6 +246,25 @@ mod tests {
         let at = d.offset(Vec3::new(0.0, 0.0, 1.5));
         assert!(at.z < -0.2 && at.length() <= d.limit + 1e-5, "{at}");
         assert_eq!(d.offset(Vec3::new(0.0, 0.0, -1.5)), Vec3::ZERO, "дальняя сторона не тронута");
+    }
+
+    /// Ремонт выправляет на долю, полный — гладко (issue #73).
+    #[test]
+    fn repair_relaxes_dents() {
+        let mut d = Dents::new(Vec3::ONE);
+        d.add(Vec3::Z, Vec3::new(0.0, 0.0, -0.2), 0.8);
+        d.relax(0.5);
+        assert!((d.list[0].push.z + 0.1).abs() < 1e-5);
+        d.relax(0.0);
+        assert!(d.is_empty());
+    }
+
+    /// Середина вмятины садится на ближайшую точку модели, а не на угол коробки корпуса (issue #73).
+    #[test]
+    fn nearest_surface_point() {
+        let pts = [Vec3::new(0.0, -0.5, 1.9), Vec3::new(0.9, 0.4, -1.0)];
+        assert_eq!(nearest(&pts, Vec3::new(1.4, 1.3, 2.0)), Some(pts[0]));
+        assert_eq!(nearest(&[], Vec3::ZERO), None);
     }
 
     #[test]

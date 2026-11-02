@@ -508,6 +508,8 @@ struct Piece {
     /// машины — её точка крепления на мятом родителе.
     dents: crate::deform::Dents,
     dents_dirty: bool,
+    /// Точки модели (кабина, кузов): середина вмятины садится на ближайшую — коробка корпуса шире модели.
+    surface: Option<std::sync::Arc<Vec<Vec3>>>,
     shift: Vec3,
 }
 
@@ -572,6 +574,10 @@ pub struct Unit {
     last_fx: f64,
     /// Часть сменила вариант разбитости (`GE_PART_BROKEN`) — для радио.
     part_broken: bool,
+    /// Вид частей для окон с моделью (`VehicleLook`): собирается заново в `sync`, когда сменились вмятины или
+    /// варианты групп.
+    look: std::sync::Arc<VehicleLook>,
+    look_dirty: bool,
     /// Разовые эффекты частей (`ET_PS_VEH_PART_BROKEN`) с поворотом — бой забирает их в `Drive::effects`.
     part_effects: Vec<(String, Mat4)>,
     /// Остова нет: машину разнесло взрывом.
@@ -638,7 +644,30 @@ pub struct PlayerStatus {
     pub cabin: Option<(f32, f32)>,
     pub basket: Option<(f32, f32)>,
     pub position: Vec3,
+    /// Вид машины для окон с моделью.
+    pub look: std::sync::Arc<VehicleLook>,
 }
+
+/// Вид части машины в окнах с моделью: `ComplexModelWnd::SetupForVehicle` оригинала показывает узлы самой машины
+/// (разбитые варианты групп), а не прототип; у нас ещё вмятины и сдвиг на мятой точке крепления (issue #73). Номер —
+/// как у частей сборки `vehicle::build_with`, модель — для сверки.
+#[derive(Clone)]
+pub struct PartLook {
+    pub model: String,
+    pub slot: String,
+    pub cfg: usize,
+    pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
+    pub shift: Vec3,
+}
+
+/// Вид машины: части и номер версии (новый при каждой смене — окна по нему узнают, что пересобрать).
+#[derive(Default)]
+pub struct VehicleLook {
+    pub rev: u64,
+    pub parts: Vec<PartLook>,
+}
+
+static LOOK_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Босс в окне здоровья (`BossIndicatorWnd`): прототип, имя объекта, здоровье — сейчас и наибольшее (`GetBossHealth`).
 pub struct BossStatus {
@@ -722,6 +751,7 @@ impl Unit {
             stop: None,
             dents: crate::deform::Dents::new(half),
             dents_dirty: false,
+            surface: None,
             shift: Vec3::ZERO,
         };
         let parts: Vec<Piece> = spec
@@ -750,6 +780,8 @@ impl Unit {
         for p in parts.iter_mut().filter(|p| matches!(p.role, Role::Cabin | Role::Basket)) {
             p.effects = Some(vec![crate::anim::STAND1, crate::anim::RESERVED1]);
             p.anim = Some(crate::anim::STAND1);
+            // Модель уже у рендера — с диска не читать (загрузки посреди игры — фризы).
+            p.surface = p.handle.and_then(|h| renderer.dynamic_gam(h)).map(|m| crate::deform::surface(&p.model, &m));
         }
         let wheels: Vec<Piece> = spec
             .wheels
@@ -792,6 +824,8 @@ impl Unit {
             blown: 0,
             last_fx: -1.0,
             part_broken: false,
+            look: Default::default(),
+            look_dirty: true,
             part_effects: Vec::new(),
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
@@ -1028,6 +1062,7 @@ impl Unit {
             piece.groups = Some(g);
         }
         self.place_children();
+        self.look_dirty = true;
     }
 
     /// Повреждения мешей для сейва (`VehiclePart::SaveRuntimeValues`): гнездо, здоровье групп, номер конфигурации.
@@ -1321,21 +1356,27 @@ impl Unit {
     }
 
     /// Вмятина от удара в часть `part` (`deform.rs`): точка и направление вдавливания в мире, глубина и радиус. Мнутся
-    /// кабина и кузов — попадание в деталь или орудие мнёт часть, на которой оно стоит; шасси и колёса не мнутся.
-    /// `project` — точку сперва на коробку части (волна приходит из своей середины). Точки крепления детей и коробки
-    /// корпуса идут следом.
+    /// кабина и кузов — попадание в деталь или орудие мнёт часть, на которой оно стоит; шасси сам не мнётся, удар в
+    /// него (низ корпуса, бампер — о стену и столб) мнёт ближайшую к точке кабину или кузов (issue #73: удары о
+    /// статику почти не мяли). `project` — точку сперва на коробку части (волна приходит из своей середины). Точки
+    /// крепления детей и коробки корпуса идут следом.
     fn dent(&mut self, chassis: Mat4, part: usize, at: Vec3, dir: Vec3, (depth, radius): (f32, f32), project: bool) -> Option<usize> {
         if depth <= 1e-4 || self.hidden {
             return None;
         }
         let mut part = part;
+        let mut project = project;
         while let Some(p) = self.parts.get(part) {
             if matches!(p.role, Role::Cabin | Role::Basket) {
                 break;
             }
             match p.parent {
                 Some(up) => part = up,
-                None => return None,
+                None => {
+                    part = self.nearest_shell(chassis, at)?;
+                    project = true;
+                    break;
+                }
             }
         }
         let piece = self.parts.get_mut(part).filter(|p| p.attached())?;
@@ -1343,6 +1384,11 @@ impl Unit {
         let mut c = to_local.transform_point3(at);
         if project {
             c = c.clamp(piece.center - piece.half, piece.center + piece.half);
+        }
+        // Точка касания лежит на коробке корпуса, а модель внутри неё: середина вмятины — на ближайшей точке модели,
+        // иначе шар вмятины до жести не достаёт (issue #73: удары о стену не мяли).
+        if let Some(p) = piece.surface.as_deref().and_then(|s| crate::deform::nearest(s, c)) {
+            c = p;
         }
         let mut d = to_local.transform_vector3(dir).normalize_or_zero();
         // Вдавливается внутрь части, как бы ни смотрела нормаль касания.
@@ -1354,6 +1400,17 @@ impl Unit {
         self.place_children();
         self.hull_dirty = true;
         Some(part)
+    }
+
+    /// Кабина или кузов на машине, чья коробка ближе всех к точке мира `at` (для вмятины от удара в шасси).
+    fn nearest_shell(&self, chassis: Mat4, at: Vec3) -> Option<usize> {
+        let gap = |p: &Piece| {
+            let c = (chassis * Mat4::from_translation(p.shift) * p.local).inverse().transform_point3(at);
+            c.distance(c.clamp(p.center - p.half, p.center + p.half))
+        };
+        (0..self.parts.len())
+            .filter(|&i| matches!(self.parts[i].role, Role::Cabin | Role::Basket) && self.parts[i].attached())
+            .min_by(|&a, &b| gap(&self.parts[a]).total_cmp(&gap(&self.parts[b])))
     }
 
     /// Сдвиги частей на мятых точках крепления родителей (`Piece::shift`, в осях машины) и орудий на них.
@@ -1470,6 +1527,7 @@ impl Unit {
         }
         for piece in &mut self.parts {
             if std::mem::take(&mut piece.dents_dirty) {
+                self.look_dirty = true;
                 if let Some(h) = piece.handle {
                     renderer.set_dynamic_dents(h, &piece.dents);
                 }
@@ -1516,6 +1574,7 @@ impl Unit {
                 let changed = groups.hit(&model, group, wear);
                 if changed {
                     self.part_broken = true;
+                    self.look_dirty = true;
                     if std::env::var("EXM_DEBUG_BREAK").is_ok() {
                         println!("часть {} разбита: группа {} ({}), вариант {}, здоровье {:.1}/{:.1}", piece.model, group, model.groups[group].name, groups.variants[group], groups.health[group], groups.max[group]);
                     }
@@ -1571,6 +1630,23 @@ impl Unit {
             };
             renderer.set_dynamic(handle, at);
         }
+        if std::mem::take(&mut self.look_dirty) {
+            self.look = std::sync::Arc::new(self.make_look(game));
+        }
+    }
+
+    /// Вид частей для окон с моделью: вариант групп, вмятины, сдвиг на мятой точке крепления.
+    fn make_look(&self, game: &Game) -> VehicleLook {
+        let parts = self
+            .parts
+            .iter()
+            .map(|p| {
+                let cfg = p.groups.as_ref().zip(crate::breakage::model(game, &p.model)).map_or(0, |(g, m)| g.cfg(&m));
+                let dents = (!p.dents.is_empty()).then(|| std::sync::Arc::new(p.dents.clone()));
+                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift }
+            })
+            .collect();
+        VehicleLook { rev: LOOK_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, parts }
     }
 }
 
@@ -7225,7 +7301,17 @@ impl Drive {
         if self.deform <= 0.0 {
             return;
         }
+        // Колесо (посадка с прыжка, наезд на бордюр) кузов не мнёт: оно `owner_of` отдаётся шасси, а шасси — ближайшей
+        // кабине.
+        if self.physics.wheel_owner(impact.collider).is_some() {
+            return;
+        }
         let Some((victim, part)) = self.owner_of(impact.collider) else { return };
+        // Днище шасси о рельеф и дорогу (сел на брюхо) — тоже не вмятина кабине.
+        let ground = matches!(impact.obstacle, physics::Obstacle::Fixed) && impact.breakable.is_none() && impact.surface != physics::Surface::Statics;
+        if ground && self.unit(victim).and_then(|u| u.parts.get(part)).is_some_and(|p| p.role == Role::Chassis) {
+            return;
+        }
         let Some(mass) = self.unit(victim).map(|u| self.physics.car_mass(&u.car)) else { return };
         let share = |other: f32| 2.0 * other / (mass + other).max(1e-3);
         let share = match impact.obstacle {
@@ -7234,7 +7320,7 @@ impl Drive {
             physics::Obstacle::Loose(other, halved) => share(other) * if halved { 0.5 } else { 1.0 },
         };
         let Some(size) = crate::deform::crash(impact.speed, share, self.deform) else { return };
-        self.dent_unit(victim, part, impact.point, -impact.normal, size, false);
+        self.dent_unit(victim, part, impact.middle, -impact.normal, size, false);
     }
 
     /// Эффект удара машины (`vehiclecolliders.cpp`): о машину и свободное тело — `ET_PS_VEHICLESPARKLE` (до 10 м/с —
@@ -10466,16 +10552,24 @@ impl Drive {
             // `CurrentReChargingTime`); без неё пустая обойма не стреляла до ручной перезарядки (issue #19).
             g.charging = props.and_then(|p| p.charging).filter(|_| g.spec.with_charging);
         }
-        // Повреждения мешей — с той же части в том же гнезде; выросшая прочность (ремонт) лечит каждую группу на
-        // прирост (`_OnDurabilityValueAfterChange`).
-        for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
+        // Ремонт вмятин (решение пользователя 02.11.2026, у оригинала их нет): мастерская чинит сперва здоровье машины
+        // (`GarageWnd::Repair`), а удары бьют именно его — вмятина остаётся на ту долю, что осталась от недостачи
+        // здоровья машины или прочности части, что меньше; полный ремонт — гладко (issue #73: ремонт их не снимал).
+        let lack = |now: f32, max: f32| (max - now).max(0.0);
+        let mended = |old: f32, new: f32| if new < old - 0.01 { new / old } else { 1.0 };
+        let keep_health = mended(lack(self.player.health, self.player.max_health), lack(unit.health, unit.max_health));
+        let same = v == old;
+        // Повреждения мешей — с той же части в том же гнезде той же машины (купленная машина — другие объекты);
+        // выросшая прочность (ремонт) лечит каждую группу на прирост (`_OnDurabilityValueAfterChange`).
+        for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty() && same) {
             let Some(oi) = self.player.parts.iter().position(|o| o.slot.eq_ignore_ascii_case(&piece.slot) && o.prototype == piece.prototype && o.model == piece.model) else { continue };
             let old = &self.player.parts[oi];
             // Декали едут с частью; ремонт (прочность выросла) снимает все (`_OnDurabilityValueAfterChange`).
             piece.decals = if piece.durability > old.durability { Vec::new() } else { old.decals.clone() };
-            // Вмятины — так же: ремонт выправляет (решение пользователя 02.11.2026).
-            if piece.durability <= old.durability && !old.dents.is_empty() {
+            if !old.dents.is_empty() {
                 piece.dents = old.dents.clone();
+                let keep_part = mended(lack(old.durability, old.max_durability), lack(piece.durability, piece.max_durability));
+                piece.dents.relax(keep_health.min(keep_part));
                 piece.dents_dirty = true;
             }
             let Some(mut groups) = old.groups.clone() else { continue };
@@ -10497,6 +10591,9 @@ impl Drive {
             }
             piece.groups = Some(groups);
         }
+        // Детям мятых частей — мятые точки крепления, корпусу — ужатые коробки.
+        unit.place_children();
+        unit.hull_dirty = true;
         // Части, которых больше нет, уносят свой дым.
         for (k, _) in carried.into_values().flatten() {
             renderer.detach_effect(usize::MAX, k);
@@ -10663,6 +10760,7 @@ impl Drive {
             cabin: part(Role::Cabin),
             basket: part(Role::Basket),
             position: place.w_axis.truncate(),
+            look: u.look.clone(),
         }
     }
 
