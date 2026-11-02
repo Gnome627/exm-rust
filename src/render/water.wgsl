@@ -184,7 +184,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let big_uv = w.sizes.y * (in.world.zx / 50.0 + t * w.sizes.zw);
     let ns = textureSample(small_wave, wave_sampler, small_uv).rg * 2.0 - 1.0;
     let nb = textureSample(big_wave, wave_sampler, big_uv).rg * 2.0 - 1.0;
-    let depth = water_depth(in.world);
+    // За краем карты (#71) глубина — у крайнего ряда рельефа, но не мель: за горой у края дно уходит вниз
+    // (`water::seabed_beyond`), вода не сходит на нет.
+    let outside = any(in.world.xz < vec2<f32>(0.0)) || any(in.world.xz > vec2<f32>(g.params.x));
+    let depth = select(water_depth(in.world), max(water_depth(in.world), 5.0), outside);
     let close = 1.0 - smoothstep(40.0, 160.0, distance(g.camera.xyz, in.world));
     let detail = textureSample(small_wave, wave_sampler, small_uv * 3.7 + vec2<f32>(t * 0.07, -t * 0.04)).rg * 2.0 - 1.0;
     let original_slope = (ns * w.heights.x - nb * w.heights.y) * 0.25;
