@@ -762,14 +762,18 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
         };
     }
     match (&handle, key) {
-        // Контейнер объектов (`ObjContainer`).
+        // Контейнер объектов (`ObjContainer`). Живость при поиске не проверяется: мёртвый объект оригинал
+        // отдаёт, пока он не убран (`Remove`) — скрипты рассчитывают на это (`getObj("Set_Bar_Customer1")`
+        // в trExitFromMap32 r3m1: пропавший посетитель убивал триггер выезда к Оракулу ошибкой, #61).
         (Handle::Global(g), "GetEntityByObjName") if g == "g_ObjContainer" => f!(move |lua, (_, name): (Value, mlua::String)| {
-            let id = shared(lua).borrow().world.find(&text(&name.as_bytes()));
+            let id = shared(lua).borrow().world.find_present(&text(&name.as_bytes()));
             object(lua, id)
         }),
         (Handle::Global(g), "GetEntityByObjId") if g == "g_ObjContainer" => f!(move |lua, (_, id): (Value, i32)| {
-            let alive = shared(lua).borrow().world.get(id).is_some_and(|e| e.alive);
-            object(lua, alive.then_some(id))
+            let sh = shared(lua);
+            let sh = sh.borrow();
+            let ok = sh.world.get(id).is_some_and(|e| !e.prototype.is_empty() && !sh.world.removed.contains(&id));
+            object(lua, ok.then_some(id))
         }),
         (Handle::Global(g), "AllowSave") if g == "g_ObjContainer" => f!(move |lua, (_, allow): (Value, Value)| {
             shared(lua).borrow_mut().save_allowed = truthy(&allow);
@@ -1163,6 +1167,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     // Заготовка уходит с детьми (`ObjPrefab::Remove`).
                     for c in sh.world.prefab_parts(id) {
                         sh.world.entities[c as usize].alive = false;
+                        sh.world.erase(c);
                         sh.world.commands.push(Command::Kill(c));
                     }
                     // Команда уходит со всеми машинами (`Team::Remove`: `vehicle->Remove()` для `m_vehicles`). Без этого
@@ -1170,12 +1175,14 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     if sh.world.get(id).is_some_and(|e| is_team(&e.class)) {
                         for v in sh.team_members(id) {
                             sh.world.entities[v as usize].alive = false;
+                            sh.world.erase(v);
                             sh.world.commands.push(Command::Kill(v));
                         }
                     }
                     if let Some(e) = sh.world.get_mut(id) {
                         e.alive = false;
                     }
+                    sh.world.erase(id);
                     sh.world.commands.push(Command::Kill(id));
                     Ok(())
                 }),
@@ -4259,6 +4266,69 @@ mod tests {
         script.exec("__outside = SpawnMessageBox(\"8801\") __none = SpawnMessageBox(\"123456\")");
         assert_eq!(script.lua.globals().get::<i32>("__outside").unwrap(), 3);
         assert_eq!(script.lua.globals().get::<i32>("__none").unwrap(), -1);
+    }
+
+    /// Выезд r3m1 → r3m2 к Оракулу (#61): посетителя бара `Set_Bar_Customer1`, которого ищет скрипт
+    /// триггера выезда, в оригинале убить нельзя, и поиск находит его всегда. Если он всё же погиб
+    /// (не убран), поиск обязан находить его, как контейнер оригинала, — иначе ошибка скрипта убивает
+    /// триггер навсегда (`m_bScriptPresent = false`) и окно переезда больше не появляется.
+    #[test]
+    fn oracle_exit_survives_dead_bar_customer() {
+        let (game, mut script) = r1m1();
+        let passed = script.leave_map("r3m1").unwrap();
+        let dir = game.root.join("data/maps/r3m1");
+        let mut world = World::load_after(&game, &dir, "r3m1", 4096.0, script.next_id());
+        world.put_passed(passed);
+        script.enter_map(world, false, &dir);
+        script.exec("TakeQuest('r3m1_GoToOracle')");
+        let customer = script.shared.borrow().world.find("Set_Bar_Customer1").expect("посетитель бара");
+        script.shared.borrow_mut().world.entities[customer as usize].alive = false;
+        // Погибший находится (`GetObjIdByObjName` живость не проверяет), убранный (`Obj::Remove`) — нет.
+        script.exec("__dead = GetEntityByName('Set_Bar_Customer1') ~= nil");
+        assert!(script.lua.globals().get::<bool>("__dead").unwrap(), "погибший посетитель находится");
+        let (i, entity) = {
+            let sh = script.shared.borrow();
+            let (i, t) = sh.triggers.iter().enumerate().find(|(_, t)| t.name == "trExitFromMap32").expect("триггер выезда");
+            (i, t.entity)
+        };
+        let errors = script.shared.borrow().report.errors.len();
+        script.run_triggers(vec![(i, "trExitFromMap32".into(), entity, None)]);
+        assert!(script.waiting(), "окно предложения переезда ждёт ответа");
+        script.shared.borrow_mut().ask.take();
+        script.answer(1);
+        {
+            let sh = script.shared.borrow();
+            assert_eq!(sh.passage.as_ref().map(|p| (p.map.as_str(), p.location.as_str())), Some(("r3m2", "FromR3M1")), "переезд заказан");
+            assert!(sh.triggers[i].has_script, "триггер не умер от ошибки скрипта");
+            assert_eq!(sh.report.errors.len(), errors, "{:?}", &sh.report.errors[errors..]);
+        }
+        script.shared.borrow_mut().world.remove(customer);
+        script.exec("__gone = GetEntityByName('Set_Bar_Customer1') == nil");
+        assert!(script.lua.globals().get::<bool>("__gone").unwrap(), "убранный не находится");
+    }
+
+    /// Пропавший из сейва человек возвращается сценой карты (#61): в оригинале люди бессмертны, их
+    /// пропажа — только от своей ошибки; без человека скрипт, который его ищет, умирает навсегда.
+    #[test]
+    fn missing_bar_customer_is_healed_from_scene() {
+        let (game, mut script) = r1m1();
+        let passed = script.leave_map("r3m1").unwrap();
+        let dir = game.root.join("data/maps/r3m1");
+        let mut world = World::load_after(&game, &dir, "r3m1", 4096.0, script.next_id());
+        world.put_passed(passed);
+        script.enter_map(world, false, &dir);
+        let customer = script.shared.borrow().world.find("Set_Bar_Customer1").expect("посетитель бара");
+        script.shared.borrow_mut().world.remove(customer);
+        assert!(script.shared.borrow().world.find_present("Set_Bar_Customer1").is_none());
+        // Карта записана уже без него (старая ошибка) и читается обратно: сцена его возвращает.
+        store_scene(&game, &mut script);
+        let scene = script.take_saved_map("r3m1").expect("r3m1 записана");
+        crate::level::set_scene(&dir, Some(crate::level::visited_scene(&game, &dir, scene)));
+        let world = World::load_after(&game, &dir, "r3m1", 4096.0, script.next_id());
+        crate::level::set_scene(&dir, None);
+        let healed = world.find_present("Set_Bar_Customer1").expect("посетитель возвращён сценой");
+        assert!(world.get(healed).unwrap().alive);
+        assert!(world.npcs.contains_key(&healed));
     }
 
     /// Переезд r1m1 → r1m2 → r1m1: объекты игрока едут со своими номерами и именами, с частями,

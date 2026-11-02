@@ -377,14 +377,10 @@ impl QuestStates {
         }
     }
 
-    /// `QuestState::Take`.
+    /// `QuestState::Take`: берётся, даже если его не давали (проверки `m_bCanBeGiven` у оригинала нет).
     fn take_state(&self, env: &dyn Env, id: i32) -> bool {
         let s = self.state(id).unwrap_or_default();
         if s.taken {
-            return false;
-        }
-        if !s.can_be_given {
-            println!("квесты: нельзя взять '{}' — его не дают", self.quest(id).name);
             return false;
         }
         let t = env.game_time();

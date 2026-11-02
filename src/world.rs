@@ -422,6 +422,9 @@ pub struct World {
     pub inactive: std::collections::HashSet<i32>,
     /// Разрушенные города (`IsRuined`).
     pub ruined: std::collections::HashSet<i32>,
+    /// Уничтоженные объекты (`Obj::Remove` → `AddObjIdToRemove`: убран из контейнера, имя стёрто) — в отличие
+    /// от погибших (`alive` = false), которых контейнер оригинала по-прежнему находит по имени и номеру.
+    pub removed: std::collections::HashSet<i32>,
     /// Оборванные провода, висящие на ломаемом объекте как на мире (`BreakableObject::m_connectedRopes` сейва): имя
     /// объекта нижним регистром -> номера кукол. Бой забирает при загрузке.
     pub rope_links: HashMap<String, Vec<i32>>,
@@ -631,6 +634,34 @@ impl World {
         }
         if let Some(doc) = scene.as_ref() {
             w.collect(game, doc, None);
+        }
+        // Люди (`Npc`) в оригинале бессмертны и неубираемы: пропавший из сейва человек — след своей
+        // ошибки, и его возвращает сцена карты (#61: без `Set_Bar_Customer1` триггер выезда к Оракулу
+        // умирал ошибкой скрипта, и окно переезда больше не появлялось).
+        if w.from_save {
+            if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
+                fn npcs<'a>(e: &'a xml::Element, parent: Option<&'a str>, game: &Game, out: &mut Vec<(&'a str, Option<&'a str>, &'a xml::Element)>) {
+                    for o in e.children_named("Object") {
+                        let name = o.attr("Name").unwrap_or("");
+                        if !name.is_empty() && game.prototype_attr(o.attr("Prototype").unwrap_or(""), "Class") == Some("Npc") {
+                            out.push((name, parent, o));
+                        }
+                        npcs(o, Some(name), game, out);
+                    }
+                }
+                let mut all = Vec::new();
+                npcs(&doc, None, game, &mut all);
+                for (name, parent, node) in all {
+                    if w.find_present(name).is_some() {
+                        continue;
+                    }
+                    let Some(p) = parent.and_then(|n| w.find_present(n)) else { continue };
+                    let mut wrap = xml::Element::new("Objects");
+                    wrap.children.push(node.clone());
+                    w.collect(game, &wrap, Some(p));
+                    println!("человек '{name}' возвращён на карту: в сейве его не было");
+                }
+            }
         }
         w.hire_barmen(game);
         // `ExternalPaths::Load`: путь без имени и повтор имени пропускаются.
@@ -1535,6 +1566,12 @@ impl World {
         self.by_name.get(name).copied().filter(|&id| self.entities[id as usize].alive)
     }
 
+    /// Объект по имени, живой или погибший (`GetObjIdByObjName` оригинала живость не проверяет):
+    /// не находятся только убранные (`Remove` стирает имя) и уехавшие на другую карту.
+    pub fn find_present(&self, name: &str) -> Option<i32> {
+        self.by_name.get(name).copied()
+    }
+
     pub fn get(&self, id: i32) -> Option<&Entity> {
         self.entities.get(usize::try_from(id).ok()?)
     }
@@ -1624,10 +1661,23 @@ impl World {
         self.add(Entity::new(String::new(), prototype.to_string(), class, kind, -1, None))
     }
 
+    /// Убрать объект из контейнера насовсем (`Obj::Remove` → уничтожение): имя стёрто, номер помечен —
+    /// в отличие от гибели (`alive` = false) объект больше не находится ни по имени, ни по номеру.
+    pub fn erase(&mut self, id: i32) {
+        if let Some(e) = self.entities.get(id as usize) {
+            if !e.name.is_empty() && self.by_name.get(&e.name) == Some(&id) {
+                let name = e.name.clone();
+                self.by_name.remove(&name);
+            }
+        }
+        self.removed.insert(id);
+    }
+
     /// Убрать объект из мира вместе с детьми (`Obj::Remove`); предмет уходит и со склада.
     pub fn remove(&mut self, id: i32) {
         // Ушедший игрок (отключился гость) не остаётся в списке висячим номером.
         self.players.retain(|&p| p != id);
+        self.erase(id);
         let Some(e) = self.get_mut(id) else { return };
         if !e.alive {
             return;
