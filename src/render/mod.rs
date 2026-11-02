@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod contour;
+mod godrays;
 pub mod film;
 pub mod gputime;
 mod grade;
@@ -561,6 +562,8 @@ pub struct Renderer {
     /// История SSR (опция «Отражения»): кадр и глубина для лучей следующего кадра, и камера, которой она снята.
     ssr: ssr::SsrPass,
     ssr_camera: Option<(Mat4, Vec3, Vec3)>,
+    /// Сумеречные лучи (опция «Сумеречные лучи»): марш по каскадам теней в половину кадра и сложение с кадром.
+    god_rays: godrays::GodRays,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
     contours: Vec<(usize, Vec<ContourNode>)>,
@@ -1490,6 +1493,7 @@ impl Renderer {
 
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
         let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
+        let god_rays = godrays::GodRays::new(&device, format, &globals_layout, samples);
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
@@ -1602,6 +1606,7 @@ impl Renderer {
             grade: grade::GradePass::new(&device, format, width, height),
             ssr,
             ssr_camera: None,
+            god_rays,
             contour,
             contours: Vec::new(),
             last_view: None,
@@ -2955,6 +2960,7 @@ impl Renderer {
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
+        self.god_rays = godrays::GodRays::new(device, self.format, &self.globals_layout, samples);
         self.refraction = refraction::Refraction::new(device, samples);
         self.water.rebind(device, &self.water_reflection.view, &self.refraction);
         self.rebuild_globals_bind();
@@ -3041,6 +3047,21 @@ impl Renderer {
             near = far;
         }
         result
+    }
+
+    /// Сумеречные лучи кадра: цвет света солнца погоды (доведённый до яркости 1, как у диска солнца в `sky.wgsl`) и сила,
+    /// или `None` — лучей нет: опция выключена, солнце за горизонтом, теней погоды нет. Сила — доля теней в плавной
+    /// смене времени суток; в ненастье втрое слабее (как солнце на небе), у горизонта гаснут.
+    fn god_rays_color(&self) -> Option<(Vec3, f32)> {
+        let sun = self.sun_dir.normalize_or_zero();
+        if !self.graphics.god_rays || !self.shadows_on || sun.y <= 0.0 {
+            return None;
+        }
+        let horizon = (sun.y / 0.12).clamp(0.0, 1.0);
+        let weather = self.globals.blend[2] * (1.0 - self.globals.blend[1]);
+        let strength = horizon * weather * if self.inclement { 0.35 } else { 1.0 };
+        let light = Vec3::from_slice(&self.globals.diffuse[..3]);
+        (strength > 0.001).then(|| (light / light.max_element().max(0.001), strength))
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
@@ -3470,6 +3491,24 @@ impl Renderer {
             }
         } else {
             self.ssr_camera = None;
+        }
+        // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
+        // берёт и их. Без теней погоды (ночь, ненастье) каскадов нет — нет и лучей.
+        let rays = self.god_rays_color();
+        self.god_rays.ensure(&self.device, rays.is_some().then_some(self.size));
+        if let Some((color, strength)) = rays {
+            let out = if post_on {
+                &self.post_pass.scene
+            } else if grade_on {
+                &self.grade.scene
+            } else {
+                target
+            };
+            let vp = camera.view_proj(aspect);
+            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "сумеречные лучи");
+            }
         }
         lap(4, &mut self.prof);
         if post_on {
