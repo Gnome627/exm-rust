@@ -725,6 +725,7 @@ impl Menu {
         menu.new_profile_wnds = [new_profile_wnd, new_profile_alone.or(new_profile_wnd)];
         if let Some(p) = pages[3] {
             menu.add_day_cycle_row(p);
+            menu.add_fov_row(p);
         }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
             menu.add_fps_rows(video, game_page);
@@ -1232,6 +1233,29 @@ impl Menu {
         }
     }
 
+    /// Своя строка вкладки «Игра» под «сменой суток» — ползунок угла обзора камеры игрока (issue #67, у оригинала нет):
+    /// копии строки «Реплик в бою» (ползунок, кнопки, подпись) на три шага строк ниже, подпись — с числом.
+    fn add_fov_row(&mut self, page: usize) {
+        let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
+        let dy = (self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y) * 3.0;
+        for (from, name) in [("sliderNumReplies", "sliderFov"), ("btnNumRepliesPrev", "btnFovPrev"), ("btnNumRepliesNext", "btnFovNext"), ("lblNumReplies", "lblFov")] {
+            let Some(src) = self.ui.find(page, from) else { continue };
+            let mut w = self.ui.wnds[src].clone();
+            (w.name, w.children) = (name.into(), Vec::new());
+            w.bounds.y += dy;
+            self.ui.add(w, page);
+        }
+    }
+
+    /// Ползунок и подпись угла обзора по настройкам.
+    fn update_fov_row(&mut self) {
+        let fov = self.settings.fov.round() as i32;
+        self.set_slider(self.page_child(3, "sliderFov"), crate::settings::FOV_MIN as i32, crate::settings::FOV_MAX as i32, fov);
+        if let Some(l) = self.page_child(3, "lblFov") {
+            self.ui.wnds[l].caption = format!("Угол обзора: {fov}°");
+        }
+    }
+
     /// Свои строки «Графики» под опциями (issue #26): «Огран. FPS» и «В фоне» — флажок (копия флажка вкладки «Игра»)
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
@@ -1543,6 +1567,7 @@ impl Menu {
                 self.set_slider(self.page_child(3, "sliderNumReplies"), 0, 100, (s.replies * 100.0).round() as i32);
                 self.set_check(self.page_child(3, "checkAutoHelp"), s.autohelp);
                 self.set_check(self.page_child(3, "checkDayCycle"), s.day_cycle);
+                self.update_fov_row();
             }
             _ => {}
         }
@@ -2097,10 +2122,14 @@ impl Menu {
             "sliderGamma" => s.graphics.brightness = v as f32 * 0.01,
             "sliderFpsLimit" => s.graphics.fps = v.max(0) as u32,
             "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
+            "sliderFov" => s.fov = v as f32,
             _ => return,
         }
         if name.starts_with("sliderFps") {
             self.update_fps_rows();
+        }
+        if name == "sliderFov" {
+            self.update_fov_row();
         }
         self.acts.push(Act::Settings);
     }
@@ -3179,6 +3208,8 @@ impl Menu {
                     self.acts.push(Act::Video);
                 }
             }
+            "btnFovPrev" => self.step_slider(game, "sliderFov", 3, -1),
+            "btnFovNext" => self.step_slider(game, "sliderFov", 3, 1),
             "btnFpsLimitPrev" => self.step_slider(game, "sliderFpsLimit", 0, -1),
             "btnFpsLimitNext" => self.step_slider(game, "sliderFpsLimit", 0, 1),
             "btnFpsBgPrev" => self.step_slider(game, "sliderFpsBg", 0, -1),
@@ -3931,6 +3962,28 @@ mod tests {
         m.take_acts();
         click(&mut m, &game, check);
         assert!(!m.settings.day_cycle);
+        assert_eq!(m.take_acts(), vec![Act::Settings]);
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// Вкладка «Игра»: строка угла обзора (issue #67) под «сменой суток», по умолчанию `fov` оригинала (90),
+    /// кнопки двигают его на градус и просят применить настройки.
+    #[test]
+    fn game_page_fov_slider() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnGame");
+        click(&mut m, &game, w);
+        let [day, slider, label, next] = ["checkDayCycle", "sliderFov", "lblFov", "btnFovNext"].map(|n| m.page_child(3, n).unwrap_or_else(|| panic!("нет {n}")));
+        assert!(m.ui.screen_rect(slider).y > m.ui.screen_rect(day).y + 10.0, "строка ниже «смены суток»");
+        assert_eq!(m.ui.wnds[label].caption, "Угол обзора: 90°");
+        m.take_acts();
+        click(&mut m, &game, next);
+        assert_eq!(m.settings.fov, 91.0);
+        assert_eq!(m.ui.wnds[label].caption, "Угол обзора: 91°");
         assert_eq!(m.take_acts(), vec![Act::Settings]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }

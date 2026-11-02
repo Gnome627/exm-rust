@@ -29,6 +29,11 @@ impl Camera {
         if r == Vec3::ZERO { Vec3::Y.cross(self.forward()).normalize_or_zero() } else { r }
     }
 
+    /// Угол по вертикали (как `fov` здесь) из угла по горизонтали (`fov` оригинала — `CCamera::SetFovX`), градусы.
+    pub fn fov_y_from_x(fov_x: f32, aspect: f32) -> f32 {
+        (2.0 * ((fov_x.to_radians() * 0.5).tan() / aspect.max(0.01)).atan()).to_degrees()
+    }
+
     /// Угол обзора по вертикали с увеличением, градусы.
     pub fn fov_y(&self) -> f32 {
         self.fov / self.zoom.max(0.01)

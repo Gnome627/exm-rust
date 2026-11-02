@@ -11,6 +11,10 @@ use crate::formats::xml;
 use crate::game::Game;
 use std::path::{Path, PathBuf};
 
+/// Пределы ползунка угла обзора (`Settings::fov`), градусы по горизонтали.
+pub const FOV_MIN: f32 = 60.0;
+pub const FOV_MAX: f32 = 120.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// `r_width`, `r_height`, `r_fullScreen`.
@@ -40,6 +44,9 @@ pub struct Settings {
     /// «Динамическая смена времени суток» вкладки «Игра» (своё, у оригинала нет; `EXM_DAY_CYCLE`): время суток
     /// сменяется само и плавно по игровому времени, а не ступенью при выезде из города. По умолчанию включена.
     pub day_cycle: bool,
+    /// Угол обзора камеры игрока по горизонтали, градусы (`exm_fov` в `config.xml`, issue #67, решение пользователя
+    /// 02.11.2026: ползунок вкладки «Игра», катсцены не трогает). По умолчанию — `fov` из `config.cfg`, как у оригинала.
+    pub fov: f32,
     /// Сетевая игра (пожелания #34, `EXM_COOP_TELEPORT`, `EXM_COOP_TRIGGERS`): гость встаёт к хосту на сюжетных
     /// моментах; у хоста триггеры локаций замечают машины гостей. По умолчанию — оба включены.
     pub coop_teleport: bool,
@@ -153,6 +160,7 @@ impl Settings {
             help_shown: Default::default(),
             ware_full: false,
             day_cycle: true,
+            fov: num("fov", 90.0),
             coop_teleport: true,
             coop_triggers: true,
             coop_mode: 0,
@@ -211,6 +219,7 @@ impl Settings {
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
             "EXM_DAY_CYCLE" => self.day_cycle = b,
+            "exm_fov" => self.fov = f.unwrap_or(self.fov),
             "EXM_COOP_TELEPORT" => self.coop_teleport = b,
             "EXM_COOP_TRIGGERS" => self.coop_triggers = b,
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
@@ -247,6 +256,7 @@ impl Settings {
         }
         self.difficulty = self.difficulty.min(game.difficulty.levels.len().saturating_sub(1));
         self.replies = self.replies.clamp(0.0, 1.0);
+        self.fov = self.fov.round().clamp(FOV_MIN, FOV_MAX);
         self.width = self.width.max(320);
         self.height = self.height.max(240);
     }
@@ -257,13 +267,14 @@ impl Settings {
         let d = dir(root);
         std::fs::create_dir_all(&d)?;
         let config = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"{} />\n",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\texm_fov=\"{}\"{} />\n",
             self.width,
             self.height,
             self.fullscreen,
             self.music,
             self.effects,
             self.speech,
+            self.fov,
             self.graphics.attrs()
         );
         std::fs::write(d.join("config.xml"), config)?;

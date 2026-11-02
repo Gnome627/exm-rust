@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.123";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.124";
 
 mod camera;
 mod cinematic;
@@ -1044,6 +1044,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     drive.talk_stop = hud.talking();
                     drive.day_cycle = menu.settings.day_cycle;
+                    drive.fov = menu.settings.fov;
                     (drive.coop_teleport, drive.coop_triggers) = (menu.settings.coop_teleport, menu.settings.coop_triggers);
                     if !held && !modal {
                         sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
@@ -1220,7 +1221,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let (pos, target) = drive.chase(0.0, &level);
                     camera.pos = pos;
                     camera.look_at(target);
-                    (camera.up, camera.zoom) = (drive.camera_up, drive.camera_zoom);
+                    (camera.up, camera.zoom, camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(renderer.aspect()));
                 }
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
@@ -1585,7 +1586,7 @@ impl App {
             let (pos, target) = drive.chase(0.0, &self.level);
             camera.pos = pos;
             camera.look_at(target);
-            (camera.up, camera.zoom) = (drive.camera_up, drive.camera_zoom);
+            (camera.up, camera.zoom, camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(renderer.aspect()));
         }
         if drive.is_none() {
             show_standing(&self.game, &self.level, &mut renderer, false);
@@ -2293,6 +2294,7 @@ impl App {
             drive.talk_stop = state.hud.as_ref().is_some_and(|h| h.talking());
             drive.day_cycle = self.menu.as_ref().is_none_or(|m| m.settings.day_cycle);
             if let Some(m) = self.menu.as_ref() {
+                drive.fov = m.settings.fov;
                 (drive.coop_teleport, drive.coop_triggers) = (m.settings.coop_teleport, m.settings.coop_triggers);
             }
             sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
@@ -2343,7 +2345,7 @@ impl App {
                 drive.physics.render_alpha = None;
                 state.camera.pos = pos;
                 state.camera.look_at(target);
-                (state.camera.up, state.camera.zoom) = (drive.camera_up, drive.camera_zoom);
+                (state.camera.up, state.camera.zoom, state.camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(state.renderer.aspect()));
                 return;
             }
             drive.physics.render_alpha = None;

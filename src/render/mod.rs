@@ -1635,6 +1635,11 @@ impl Renderer {
 
     /// Свет и туман погоды на время суток (`WeatherManager`): цвета, солнце, тени, туман, облака,
     /// звёзды. Фон кадра — цвет тумана (`SetFrameClearColor`).
+    /// Соотношение сторон кадра (ширина к высоте) — для угла обзора камеры (`Drive::camera_fov`).
+    pub fn aspect(&self) -> f32 {
+        self.size.0 as f32 / self.size.1.max(1) as f32
+    }
+
     pub fn set_look(&mut self, look: &Look) {
         self.water.weather(look.water_waves, look.water_seconds);
         self.globals.sun = look.sun.extend(0.0).into();

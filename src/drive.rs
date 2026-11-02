@@ -1989,6 +1989,10 @@ pub struct Drive {
     /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
     /// дожидаясь выезда из города. В сети — всегда (решение пользователя 27.10.2026).
     pub day_cycle: bool,
+    /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
+    pub fov: f32,
+    /// Угол обзора катсцены по горизонтали — `fov` из `config.cfg` (`m_fov` вида игры у оригинала, общий для всех камер).
+    cine_fov: f32,
     /// Сеть, пожелания #34 (`Settings::coop_teleport`, `coop_triggers`): гость — вставать к хосту на сюжетных моментах;
     /// хост — триггеры локаций замечают машины гостей (выезд гостя и прочее «от лица въехавшего»).
     pub coop_teleport: bool,
@@ -2562,6 +2566,8 @@ impl Drive {
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
             day_cycle: true,
+            fov: game.config_f32("fov", 90.0),
+            cine_fov: game.config_f32("fov", 90.0),
             coop_teleport: true,
             coop_triggers: true,
             node_moves: Vec::new(),
@@ -3827,6 +3833,12 @@ impl Drive {
     /// Машина игрока едет по внешнему пути (`bIsMovingAlongExternalPath`): клавиши её не ведут.
     pub fn player_on_ext_path(&self) -> bool {
         self.entities.first().copied().flatten().is_some_and(|id| self.ext_paths.contains_key(&id))
+    }
+
+    /// Угол обзора камеры по вертикали для `Camera::fov`: у камеры катсцены — `fov` оригинала, у камеры игрока — опция
+    /// (решение пользователя 02.11.2026, issue #67: катсцены она не трогает).
+    pub fn camera_fov(&self, aspect: f32) -> f32 {
+        crate::camera::Camera::fov_y_from_x(if self.cine_owned { self.cine_fov } else { self.fov }, aspect)
     }
 
     /// Идёт катсцена (`GS_CINEMATIC`): клавиши игры не действуют.
