@@ -101,6 +101,8 @@ pub struct WaterPass {
     surface_pipeline: wgpu::RenderPipeline,
     surf_pipeline: wgpu::RenderPipeline,
     surface: Option<(wgpu::Buffer, u32)>,
+    /// Вода за краем карты (`beyond_edge`) — тем же конвейером, что поверхность.
+    beyond: Option<(wgpu::Buffer, u32)>,
     shores: Option<(wgpu::Buffer, u32)>,
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -108,8 +110,8 @@ pub struct WaterPass {
     waves: Waves,
     seconds: f32,
     cells: Vec<Vec3>,
-    /// Середины всех тайлов с водой — отбор камерой (`visible`).
-    tiles: Vec<Vec3>,
+    /// Середины и полуразмеры всех кусков воды (тайлы и продление за краем) — отбор камерой (`screen_rect`).
+    tiles: Vec<(Vec3, glam::Vec2)>,
     // Для пересборки привязок при смене отражения или преломления (`rebind`).
     big: wgpu::TextureView,
     small: wgpu::TextureView,
@@ -283,6 +285,11 @@ impl WaterPass {
                 (vertices.len() / 6) as u32,
             )
         });
+        let beyond = beyond_edge(&level.water, |x, z| level.terrain.height(x, z));
+        let beyond_vertices = beyond_mesh(&beyond, level.water.side as f32 * TILE);
+        if !beyond.is_empty() {
+            println!("вода за краем карты: {} кусков", beyond.len());
+        }
         let waves = xml::load(&game.root.join("data/weather.xml"))
             .ok()
             .and_then(|r| {
@@ -296,6 +303,8 @@ impl WaterPass {
             surface_pipeline,
             surf_pipeline,
             surface: super::water_mesh(device, level),
+            beyond: (!beyond_vertices.is_empty())
+                .then(|| (vertex_buffer(device, &beyond_vertices), (beyond_vertices.len() / 3) as u32)),
             shores,
             buffer,
             bind: surface_bind,
@@ -323,8 +332,12 @@ impl WaterPass {
                 .map(|(i, &q)| {
                     let x = (i % level.water.side) as f32 * TILE + TILE * 0.5;
                     let z = (i / level.water.side) as f32 * TILE + TILE * 0.5;
-                    Vec3::new(x, q as f32 * WATER_STEP, z)
+                    (Vec3::new(x, q as f32 * WATER_STEP, z), glam::Vec2::splat(TILE * 0.5))
                 })
+                .chain(beyond.iter().map(|&[x0, z0, x1, z1, y]| {
+                    let half = glam::Vec2::new(x1 - x0, z1 - z0) * 0.5;
+                    (Vec3::new(x0 + half.x, y, z0 + half.y), half)
+                }))
                 .collect(),
             big,
             small,
@@ -362,17 +375,17 @@ impl WaterPass {
     /// не глубже `far` (как отбор клеток моделей). `None` — воды в кадре нет.
     pub fn screen_rect(&self, view_proj: Mat4, at: Vec3, forward: Vec3, far: f32, size: (u32, u32)) -> Option<[u32; 4]> {
         let planes = side_planes(view_proj);
-        // Полудиагональ тайла плюс запас на волны.
-        let radius = TILE * 0.75;
         let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
         let mut any = false;
-        for &c in &self.tiles {
+        for &(c, half) in &self.tiles {
+            // Полудиагональ куска плюс запас на волны.
+            let radius = half.length() * 1.06;
             if !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -radius) || (c - at).dot(forward) - radius > far {
                 continue;
             }
             any = true;
             for corner in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let p = view_proj * c.extend(1.0) + view_proj * Vec3::new(corner.0 * TILE * 0.5, 0.0, corner.1 * TILE * 0.5).extend(0.0);
+                let p = view_proj * c.extend(1.0) + view_proj * Vec3::new(corner.0 * half.x, 0.0, corner.1 * half.y).extend(0.0);
                 if p.w <= 0.1 {
                     // Тайл у камеры или за ней — весь кадр.
                     return Some([0, 0, size.0, size.1]);
@@ -491,6 +504,12 @@ impl WaterPass {
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.draw(0..*count, 0..1);
         }
+        if let Some((vertices, count)) = &self.beyond {
+            pass.set_pipeline(&self.surface_pipeline);
+            pass.set_bind_group(1, &self.bind, &[]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
         if let Some((vertices, count)) = &self.shores {
             pass.set_pipeline(&self.surf_pipeline);
             pass.set_vertex_buffer(0, vertices.slice(..));
@@ -586,7 +605,17 @@ fn read_shores(bytes: &[u8]) -> Result<Vec<Vec<Vec3>>> {
     Ok(lines)
 }
 
+/// Оба конца отрезка — в 12 м от одного края карты.
+fn along_edge(a: Vec3, b: Vec3, size: f32) -> bool {
+    const NEAR: f32 = 12.0;
+    (a.x < NEAR && b.x < NEAR)
+        || (a.z < NEAR && b.z < NEAR)
+        || (a.x > size - NEAR && b.x > size - NEAR)
+        || (a.z > size - NEAR && b.z > size - NEAR)
+}
+
 fn shore_vertices(level: &Level, lines: &[Vec<Vec3>]) -> Vec<f32> {
+    let size = level.water.side as f32 * TILE;
     let mut out = Vec::new();
     for line in lines.iter().filter(|l| l.len() >= 2) {
         let closed = line[0].distance(*line.last().unwrap()) < 0.1;
@@ -626,9 +655,252 @@ fn shore_vertices(level: &Level, lines: &[Vec<Vec3>]) -> Vec<f32> {
             }
             pairs[last] = pair;
         }
-        for p in pairs.windows(2) {
+        for (k, p) in pairs.windows(2).enumerate() {
+            // Берег вдоль самого края карты — кромка рельефа, срезанная при отрисовке (`drawn_heights`): за ней
+            // море продолжается (#71), прибой там висел бы светлой нитью на горизонте.
+            if along_edge(line[k], line[k + 1], size) {
+                continue;
+            }
             for v in [p[0].0, p[0].1, p[1].0, p[1].0, p[0].1, p[1].1] {
                 out.extend_from_slice(&v);
+            }
+        }
+    }
+    out
+}
+
+/// Полоса подряд идущих клеток воды у края, с которой сторона — море, а не устье реки.
+const SEA_RUN: usize = 16;
+/// Ряды продления от края, м: мельче у карты, крупнее вдали. Последний — дальность камеры (`Camera::far`).
+const REACH: [f32; 7] = [0.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0];
+/// Длина куска продления вдоль края, м.
+const ALONG: f32 = 512.0;
+
+/// Вода за краем карты (#71, у оригинала нет — море там обрывается в пустоту): прямоугольники
+/// `[x0, z0, x1, z1, y]` на уровне моря. Сторона продлевается, если у неё есть морская полоса
+/// (`SEA_RUN`), — целиком, вместе с сушей выше уровня воды: иначе за горой у края остаётся клин
+/// пустоты над горизонтом. Не продлевается сухая низина ниже уровня — вода висела бы полкой над ней.
+/// Угол за картой достаётся одной стороне, чтобы полупрозрачная вода не легла дважды.
+pub(super) fn beyond_edge(water: &crate::level::Water, height: impl Fn(f32, f32) -> f32) -> Vec<[f32; 5]> {
+    let n = water.side;
+    if n == 0 {
+        return Vec::new();
+    }
+    let size = n as f32 * TILE;
+    let at = |row: usize, col: usize| water.levels[row * n + col];
+    // Стороны: клетки края по возрастанию координаты вдоль, идёт ли край вдоль x, где он (0 или size), куда наружу.
+    let sides: [(Vec<u16>, bool, f32, f32); 4] = [
+        ((0..n).map(|c| at(0, c)).collect(), true, 0.0, -1.0),
+        ((0..n).map(|c| at(n - 1, c)).collect(), true, size, 1.0),
+        ((0..n).map(|r| at(r, 0)).collect(), false, 0.0, -1.0),
+        ((0..n).map(|r| at(r, n - 1)).collect(), false, size, 1.0),
+    ];
+    // Уровень у карты один (`water.raw` всех карт игры); берём самый частый на краю.
+    let mut counts = std::collections::BTreeMap::new();
+    for q in sides.iter().flat_map(|s| s.0.iter()).filter(|&&q| q > 0) {
+        *counts.entry(*q).or_insert(0usize) += 1;
+    }
+    let Some((&q, _)) = counts.iter().max_by_key(|(_, &c)| c) else {
+        return Vec::new();
+    };
+    let y = q as f32 * WATER_STEP;
+    let far = *REACH.last().unwrap();
+    let edge = size - 0.01;
+    // Углы за картой: (низ вдоль x, низ вдоль z) — занят ли.
+    let mut corners = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (cells, along_x, line, out_sign) in &sides {
+        let run = cells.split(|&c| c == 0).map(<[u16]>::len).max().unwrap_or(0);
+        if run < SEA_RUN {
+            continue;
+        }
+        let keep: Vec<bool> = (0..n)
+            .map(|i| {
+                if cells[i] > 0 {
+                    return true;
+                }
+                let a = i as f32 * TILE;
+                let mean = [0.0, 0.5, 1.0]
+                    .iter()
+                    .map(|t| {
+                        let s = (a + t * TILE).min(edge);
+                        let l = line.min(edge);
+                        if *along_x { height(s, l) } else { height(l, s) }
+                    })
+                    .sum::<f32>()
+                    / 3.0;
+                mean >= y
+            })
+            .collect();
+        // Отрезки вдоль края.
+        let mut spans = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if !keep[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n && keep[i] {
+                i += 1;
+            }
+            let mut a = start as f32 * TILE;
+            let mut b = i as f32 * TILE;
+            // Угол — (у x = 0?, у z = 0?) по концу стороны и её краю.
+            let corner = |low: bool| if *along_x { (low, *line == 0.0) } else { (*line == 0.0, low) };
+            if start == 0 && corners.insert(corner(true)) {
+                a = -far;
+            }
+            if i == n && corners.insert(corner(false)) {
+                b = size + far;
+            }
+            spans.push((a, b));
+        }
+        for (a, b) in spans {
+            let mut s = a;
+            while s < b {
+                // Кусок не переходит угол карты: прилегающие к ней режутся по тайлам (`beyond_mesh`).
+                let mut e = (s + ALONG).min(b);
+                for cut in [0.0, size] {
+                    if s < cut && cut < e {
+                        e = cut;
+                    }
+                }
+                for r in REACH.windows(2) {
+                    let (c0, c1) = (line + out_sign * r[0], line + out_sign * r[1]);
+                    let (c0, c1) = (c0.min(c1), c0.max(c1));
+                    out.push(if *along_x { [s, c0, e, c1, y] } else { [c0, s, c1, e, y] });
+                }
+                s = e;
+            }
+        }
+    }
+    out
+}
+
+/// Высоты сетки рельефа для отрисовки (`terrain_mesh`): крайняя вершина над водой, у которой соседняя вершина внутрь
+/// карты под водой, опущена до соседней — кромка в клетку шириной торчала из моря полоской (r1m4 у выезда в r3m1,
+/// r3m3, r2m2, r1m2; решение пользователя 02.11.2026, #71). Физика и высоты игры — по данным.
+pub(super) fn drawn_heights(level: &Level) -> Vec<f32> {
+    let terrain = &level.terrain;
+    let n = terrain.n;
+    let mut out = terrain.heights.clone();
+    if n < 3 {
+        return out;
+    }
+    let last = n - 1;
+    let step = |v: usize| if v == 0 { 1 } else if v == last { last - 1 } else { v };
+    for i in 0..n {
+        for (col, row) in [(i, 0), (i, last), (0, i), (last, i)] {
+            // Соседняя вершина на шаг внутрь карты (у угла — по диагонали).
+            let (c, r) = (step(col), step(row));
+            let inner = terrain.at(c, r);
+            let water = level.water.level_at(c as f32 * crate::level::CELL, r as f32 * crate::level::CELL);
+            if water > 0.0 && inner < water && terrain.at(col, row) > water {
+                out[row * n + col] = inner;
+            }
+        }
+    }
+    out
+}
+
+/// Кольца дна за краем рельефа, м от него: у края — шагом сетки высот, дальше растут до конца воды за краем.
+const SEABED_RINGS: [f32; 11] = [8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8200.0];
+/// На каком расстоянии от края суша за ним уходит под воду, м.
+const SEABED_DROP: f32 = 96.0;
+
+/// Дно под водой за краем карты (#71): без него сквозь полупрозрачную воду видно небо, а пологий взгляд у края
+/// уходит за конец рельефа раньше дна — светлая полоса. Одна сетка вокруг рельефа: вдоль сторон вершины через
+/// клетку высот, как крайний ряд `terrain_mesh` (без Т-стыков), наружу — кольца `SEABED_RINGS`. Высота — крайний ряд
+/// рельефа; суша и мель уходят за `SEABED_DROP` вниз до обычной глубины моря у края, чтобы за горой у края не
+/// тянулось плато. Клетка есть только под водой за краем (`beyond_edge`). Рисует шейдер земли: цвет — крайний ряд.
+/// Вершины `[x, y, z]` и индексы треугольников с обходом `terrain_mesh`, номера — от `base`.
+pub(super) fn seabed_beyond(level: &Level, heights: &[f32], pieces: &[[f32; 5]], base: u32) -> (Vec<f32>, Vec<u32>) {
+    let terrain = &level.terrain;
+    let at = |col: usize, row: usize| heights[row * terrain.n + col];
+    let (Some(first), true) = (pieces.first(), terrain.n > 1) else {
+        return (Vec::new(), Vec::new());
+    };
+    let water = first[4];
+    let size = level.water.side as f32 * TILE;
+    let end = (terrain.n - 1) as f32 * crate::level::CELL;
+    // Обычная глубина моря у края — середина глубин крайних вершин под водой.
+    let last = terrain.n - 1;
+    let mut depths: Vec<f32> = (0..terrain.n)
+        .flat_map(|i| [at(i, 0), at(i, last), at(0, i), at(last, i)])
+        .filter(|&h| h < water)
+        .map(|h| water - h)
+        .collect();
+    depths.sort_by(f32::total_cmp);
+    let floor = water - depths.get(depths.len() / 2).copied().unwrap_or(10.0).max(2.0);
+    let mut lines: Vec<f32> = SEABED_RINGS.iter().rev().map(|r| -r).collect();
+    lines.extend((0..terrain.n).map(|i| i as f32 * crate::level::CELL));
+    lines.extend(SEABED_RINGS.iter().map(|r| end + r));
+    let k = lines.len();
+    let height = |x: f32, z: f32| {
+        let col = ((x.clamp(0.0, end) / crate::level::CELL).round() as usize).min(last);
+        let row = ((z.clamp(0.0, end) / crate::level::CELL).round() as usize).min(last);
+        let edge = at(col, row);
+        let d = glam::Vec2::new((-x).max(x - end).max(0.0), (-z).max(z - end).max(0.0)).length();
+        let t = (d / SEABED_DROP).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        edge + (edge.min(floor) - edge) * t
+    };
+    // Под водой за краем: точка, вынесенная за край воды карты, попадает в кусок воды за краем.
+    let covered = |x: f32, z: f32| {
+        let push = |v: f32| if v < 0.0 { v.min(-1.0) } else if v > end { v.max(size + 1.0) } else { v };
+        let (x, z) = (push(x), push(z));
+        pieces.iter().any(|p| x >= p[0] && x <= p[2] && z >= p[1] && z <= p[3])
+    };
+    let mut index = std::collections::HashMap::new();
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut vertex = |i: usize, j: usize, vertices: &mut Vec<f32>| -> u32 {
+        *index.entry((i, j)).or_insert_with(|| {
+            let (x, z) = (lines[i], lines[j]);
+            vertices.extend_from_slice(&[x, height(x, z), z]);
+            base + (vertices.len() / 3 - 1) as u32
+        })
+    };
+    for j in 0..k - 1 {
+        for i in 0..k - 1 {
+            let (x0, x1, z0, z1) = (lines[i], lines[i + 1], lines[j], lines[j + 1]);
+            let inside = x0 >= 0.0 && x1 <= end && z0 >= 0.0 && z1 <= end;
+            if inside || !covered((x0 + x1) * 0.5, (z0 + z1) * 0.5) {
+                continue;
+            }
+            let a = vertex(i, j, &mut vertices);
+            let b = vertex(i + 1, j, &mut vertices);
+            let c = vertex(i, j + 1, &mut vertices);
+            let d = vertex(i + 1, j + 1, &mut vertices);
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    (vertices, indices)
+}
+
+/// Сетка воды за краем без щелей: одна решётка вокруг карты — вдоль сторон через тайл, как у тайлов воды карты,
+/// наружу — ряды `REACH`; клетка — если её середина в куске воды за краем. Т-стык издали даёт щели в точку, а
+/// перекрытие — двойную полупрозрачную воду.
+fn beyond_mesh(pieces: &[[f32; 5]], size: f32) -> Vec<f32> {
+    let Some(first) = pieces.first() else {
+        return Vec::new();
+    };
+    let y = first[4];
+    let mut lines: Vec<f32> = REACH[1..].iter().rev().map(|r| -r).collect();
+    lines.extend((0..=(size / TILE) as usize).map(|i| i as f32 * TILE));
+    lines.extend(REACH[1..].iter().map(|r| size + r));
+    let mut out = Vec::new();
+    for j in 0..lines.len() - 1 {
+        for i in 0..lines.len() - 1 {
+            let (x0, x1, z0, z1) = (lines[i], lines[i + 1], lines[j], lines[j + 1]);
+            let (cx, cz) = ((x0 + x1) * 0.5, (z0 + z1) * 0.5);
+            let inside = cx > 0.0 && cx < size && cz > 0.0 && cz < size;
+            if inside || !pieces.iter().any(|p| cx >= p[0] && cx <= p[2] && cz >= p[1] && cz <= p[3]) {
+                continue;
+            }
+            for (x, z) in [(x0, z0), (x0, z1), (x1, z0), (x1, z0), (x0, z1), (x1, z1)] {
+                out.extend_from_slice(&[x, y, z]);
             }
         }
     }
@@ -692,5 +964,73 @@ mod tests {
         let mut broken = bytes;
         broken.truncate(broken.len() / 2);
         assert!(read_shores(&broken).is_err());
+    }
+
+    /// Карта 64×64 тайла: на юге море (20 клеток подряд), за ним суша выше воды и сухая низина; на севере — устье реки.
+    fn edge_map() -> (crate::level::Water, impl Fn(f32, f32) -> f32) {
+        let side = 64;
+        let mut levels = vec![0u16; side * side];
+        for c in 10..30 {
+            levels[c] = 100;
+        }
+        for c in 40..45 {
+            levels[(side - 1) * side + c] = 100;
+        }
+        let y = 100.0 * WATER_STEP;
+        // Суша выше воды везде, кроме сухой низины южного края x 1600..1760.
+        let height = move |x: f32, z: f32| if z < 1.0 && (1600.0..1760.0).contains(&x) { y - 3.0 } else { y + 5.0 };
+        (crate::level::Water { side, levels }, height)
+    }
+
+    #[test]
+    fn sea_extends_whole_side_but_not_rivers_or_low_land() {
+        let (water, height) = edge_map();
+        let size = 64.0 * TILE;
+        let pieces = beyond_edge(&water, height);
+        assert!(!pieces.is_empty());
+        let covered = |x: f32, z: f32| pieces.iter().any(|p| x >= p[0] && x <= p[2] && z >= p[1] && z <= p[3]);
+        // Море на юге и суша за ним — до угла карты и дальше, без клина пустоты.
+        assert!(covered(500.0, -100.0));
+        assert!(covered(100.0, -100.0) && covered(-100.0, -100.0));
+        assert!(covered(1900.0, -4000.0));
+        // Сухая низина ниже уровня — без воды за ней; устье реки на севере не продлевается.
+        assert!(!covered(1650.0, -100.0));
+        assert!(!covered(1360.0, size + 100.0));
+        // Только снаружи карты, и куски не перекрываются (полупрозрачная вода легла бы дважды).
+        for (i, a) in pieces.iter().enumerate() {
+            assert!(a[2] <= 0.0 || a[0] >= size || a[3] <= 0.0 || a[1] >= size, "кусок внутри карты: {a:?}");
+            for b in &pieces[i + 1..] {
+                let overlap = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+                assert!(!overlap, "{a:?} и {b:?} перекрываются");
+            }
+        }
+    }
+
+    #[test]
+    fn beyond_mesh_meets_map_tiles_without_t_junctions() {
+        let (water, height) = edge_map();
+        let size = 64.0 * TILE;
+        let pieces = beyond_edge(&water, height);
+        let vertices = beyond_mesh(&pieces, size);
+        assert!(!vertices.is_empty());
+        let points: Vec<Vec3> = vertices.chunks_exact(3).map(|v| Vec3::new(v[0], v[1], v[2])).collect();
+        // На краю карты — вершина на каждой границе тайла, как у тайлов воды карты.
+        for c in 10..=30 {
+            let x = c as f32 * TILE;
+            assert!(points.iter().any(|p| p.x == x && p.z == 0.0), "нет вершины x={x}");
+        }
+        // Ни один треугольник не заходит внутрь карты.
+        for tri in points.chunks_exact(3) {
+            let c = (tri[0] + tri[1] + tri[2]) / 3.0;
+            assert!(!(c.x > 0.0 && c.x < size && c.z > 0.0 && c.z < size));
+        }
+    }
+
+    #[test]
+    fn shore_along_map_edge_is_skipped() {
+        let size = 2048.0;
+        assert!(along_edge(Vec3::new(100.0, 0.0, 3.0), Vec3::new(140.0, 0.0, 5.0), size));
+        assert!(along_edge(Vec3::new(size - 2.0, 0.0, 100.0), Vec3::new(size - 4.0, 0.0, 130.0), size));
+        assert!(!along_edge(Vec3::new(100.0, 0.0, 3.0), Vec3::new(140.0, 0.0, 40.0), size));
     }
 }

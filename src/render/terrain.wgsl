@@ -65,9 +65,30 @@ fn ground_with_lights(color: vec3<f32>, tile: vec3<f32>, world: vec3<f32>, lit: 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let tile = tile_color(in.world);
-    let color = tile * ground_light(in.world) * shade(sun_visibility(in.world));
+    // Лайтмап — не ближе полутора текселей к краю (#71): крайний тексель в данных тёмный, у края карты сквозь воду шла
+    // тёмная нить, а склон дна за горой у края (`water::seabed_beyond`) выходил чёрной каймой. За краем с удалением —
+    // размытый мип: иначе цвет каждого столбца края тянется наружу полосой.
+    let edge = g.params.x - CELL;
+    let inset = 1.5 * g.params.x / f32(textureDimensions(lightmap).x);
+    let inner = clamp(in.world.xz, vec2<f32>(inset), vec2<f32>(edge - inset));
+    var light = ground_light(vec3<f32>(inner.x, in.world.y, inner.y));
+    let away = length(max(max(-in.world.xz, in.world.xz - vec2<f32>(edge)), vec2<f32>(0.0)));
+    if (away > 0.0) {
+        light = mix(light, ground_light_level(inner, 5.0), smoothstep(0.0, 96.0, away));
+    }
+    let color = tile * light * shade(sun_visibility(in.world));
     if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
     return vec4<f32>(ground_with_lights(color, tile, in.world, in.world), 1.0);
+}
+
+// `ground_light` с выбранным мипом лайтмапа.
+fn ground_light_level(xz: vec2<f32>, level: f32) -> vec3<f32> {
+    let uv = vec2<f32>(xz.x / g.params.x, 1.0 - xz.y / g.params.x);
+    let c = textureSampleLevel(lightmap, lightmap_sampler, uv, level).rgb;
+    if (g.blend.x >= 1.0) {
+        return c * 2.0;
+    }
+    return mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, level).rgb, c, g.blend.x) * 2.0;
 }
 
 // Высота нарисованного рельефа в точке — по тем же треугольникам, что и сетка ландшафта (`terrain_mesh`:

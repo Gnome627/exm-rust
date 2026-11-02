@@ -3716,10 +3716,11 @@ fn sky_dome_mesh(w: f32, height: f32) -> (Vec<SkyVertex>, Vec<u16>) {
 
 fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Buffer, u32) {
     let n = level.terrain.n;
+    let heights = water::drawn_heights(level);
     let mut vertices = Vec::with_capacity(n * n * 3);
     for row in 0..n {
         for col in 0..n {
-            vertices.extend_from_slice(&[col as f32 * CELL, level.terrain.at(col, row), row as f32 * CELL]);
+            vertices.extend_from_slice(&[col as f32 * CELL, heights[row * n + col], row as f32 * CELL]);
         }
     }
     let mut indices: Vec<u32> = Vec::with_capacity((n - 1) * (n - 1) * 6);
@@ -3731,6 +3732,11 @@ fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Bu
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
+    // Дно под водой за краем карты (#71).
+    let pieces = water::beyond_edge(&level.water, |x, z| level.terrain.height(x, z));
+    let (more, more_indices) = water::seabed_beyond(level, &heights, &pieces, (vertices.len() / 3) as u32);
+    vertices.extend_from_slice(&more);
+    indices.extend_from_slice(&more_indices);
     (vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32)
 }
 
