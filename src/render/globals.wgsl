@@ -221,6 +221,11 @@ fn cascade_at(depth: f32) -> i32 {
     return index;
 }
 
+// Сдвиг глубины при сравнении с картой теней — в текселях каскада (в метрах вдоль солнца), а не долей глубины каскада:
+// прежние 0,0006 глубины — это 0,3 м в ближнем каскаде и около метра в дальнем, и стена у самого свеса крыши выходила
+// из его тени (№142). От ряби на освещённых гранях — сдвиг точки по нормали (`model.wgsl`) и наклонный сдвиг прохода теней.
+const SHADOW_BIAS_TEXELS: f32 = 0.5;
+
 // Доля солнечного света в точке: 1 — на солнце, 0 — в тени. Каскад выбирается по глубине,
 // край тени размывается выборкой 3x3.
 fn sun_visibility(world: vec3<f32>) -> f32 {
@@ -233,11 +238,14 @@ fn sun_visibility(world: vec3<f32>) -> f32 {
     let p = g.shadow_vp[index] * vec4<f32>(world, 1.0);
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     let texel = 1.0 / g.splits[1].w;
+    // Строка глубины матрицы каскада — 1 / его глубину в метрах.
+    let m = g.shadow_vp[index];
+    let bias = SHADOW_BIAS_TEXELS * g.sun_texel[index / 4][index % 4] * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
     var sum = 0.0;
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
             let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, index, p.z - 0.0006);
+            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, index, p.z - bias);
         }
     }
     // К дальней границе тени плавно сходят на нет.
