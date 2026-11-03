@@ -2027,7 +2027,9 @@ engine/target/release/exm-rust.exe r1m1 --skip-intro --car 3025 1425 55 --drive 
 - **Невидимые стены** (`5dfbb3e`): `player_passmap.bin` → коробки 16×50×16 по запретным клеткам, только для машины
   игрока, только вбок, без урона (`CollideVehicleAndPassCell`).
 - **Ломаемые объекты на земле** (`201f0f6`): садятся при постановке лучом с 5 м над записанной высотой
-  (`BreakableObject::SetPositionSelf`; не с 3000 м, как `GetHeightWithCollisions`, — иначе садились на кроны).
+  (`BreakableObject::SetPositionSelf`; не с 3000 м, как `GetHeightWithCollisions`, — иначе садились на кроны). Другие
+  ломаемые луч не видит (`TraceLine` с `dontCollideWithDynamic` берёт только статику и поселения): записанные в одну
+  точку совпадают, а не встают столбиком (№131).
 - **Подсказка въезда в город** не повторяется после выезда (`enter_town` помнит локацию въезда).
 - **Ход машин в сейве** (issue #1, alpha 0.0.0.35): `Runtime` машины — `LinearVelocity`/`AngularVelocity`
   (`PhysicObj::SaveRuntimeValues`, только квадрат больше 0,01), `CurrentGear`, `EngineRPM`; у колёс — узел
