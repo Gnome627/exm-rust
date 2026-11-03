@@ -13,7 +13,7 @@ use glam::{Mat4, Vec3};
 /// Пределы ползунка силы, проценты (`Settings::deform_power`).
 pub const POWER_MIN: u32 = 10;
 pub const POWER_MAX: u32 = 100;
-pub const POWER_DEFAULT: u32 = 100;
+pub const POWER_DEFAULT: u32 = 50;
 
 /// Вмятин на части не больше: новая сверх того сливается с ближайшей.
 const MAX_DENTS: usize = 24;

@@ -237,7 +237,7 @@ pub struct GarageView {
 }
 
 /// Подпись детали или машины прилавка, за которую идёт сделка у другого игрока (сеть).
-pub const BUSY: &str = "занята";
+pub const BUSY: &str = "net.garage_busy";
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
 const GARAGE_BUTTONS: [(&str, Option<&str>); 10] = [
@@ -475,7 +475,7 @@ impl GarageView {
         let busy = self.busy.get(&room.cur).filter(|_| cur.is_some());
         if let Some(p) = room.price {
             ui.wnds[p].caption = match busy {
-                Some(nick) => format!("{BUSY}: {nick}"),
+                Some(nick) => format!("{}: {nick}", crate::strings::tr(BUSY)),
                 None => cur.map_or(String::new(), |_| crate::shop::object_sell_price(game, world, building, room.cur).to_string()),
             };
         }
@@ -875,7 +875,7 @@ impl GarageView {
             // Сеть: за деталь идёт сделка у другого игрока — его ник у имени, купить нельзя.
             let busy = self.busy.get(&row.obj);
             if let (Some(nick), Some(&(_, w))) = (busy, row.vals.iter().find(|(n, _)| *n == "wndName")) {
-                ui.wnds[w].caption = format!("{} ({BUSY}: {nick})", ui.wnds[w].caption);
+                ui.wnds[w].caption = format!("{} ({}: {nick})", ui.wnds[w].caption, crate::strings::tr(BUSY));
             }
             if let Some(b) = row.buy {
                 if busy.is_some() {

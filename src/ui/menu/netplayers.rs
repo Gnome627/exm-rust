@@ -55,7 +55,7 @@ impl Menu {
         let frame_w = self.ui.pane_bar_used("PaneMenu", 0);
         let base_x = frame_w + 18.0;
         // Ширина — как у меню, а подпись флажка шире — по ней.
-        let (check, text, on) = if self.net_guest { ("checkCoopTeleport", "Телепортироваться к хосту", self.settings.coop_teleport) } else { ("checkCoopTriggers", "Активация триггеров гостями", self.settings.coop_triggers) };
+        let (check, text, on) = if self.net_guest { ("checkCoopTeleport", tr("netplayers.teleport"), self.settings.coop_teleport) } else { ("checkCoopTriggers", tr("netplayers.triggers"), self.settings.coop_triggers) };
         let width = GAME_MENU_W.max(base_x * 2.0 + BOX + 10.0 + self.ui.measure(text, 0, 0, 0.0).0 + 8.0);
         self.ui.wnds[nw].bounds.w = width;
         let base_w = width - base_x * 2.0;
@@ -73,7 +73,7 @@ impl Menu {
             m.ui.move_first(nw, id);
         };
         // Заголовок и черта.
-        let title = "Игроки".to_string();
+        let title = tr("netplayers.title").to_string();
         let (tw, th) = self.ui.measure(&title, 0, 0, 0.0);
         let mut y = frame_w + 24.0;
         label(self, title, (width - tw) * 0.5, y, nw);
@@ -99,7 +99,7 @@ impl Menu {
             let top = i as f32 * ROW_STEP;
             self.avatar_portrait(&avatar, Rect::new(0.0, top, FACE, FACE), list);
             let gray = if on { "" } else { "@ff8f8f8f" };
-            let status = if on { "в игре" } else { "отключён" };
+            let status = tr(if on { "netplayers.in_game" } else { "netplayers.off" });
             let (_, th) = self.ui.measure(&nick, 0, 0, 0.0);
             let text_y = top + (FACE - th * 2.0 - 4.0) * 0.5;
             let (a, _) = label(self, format!("{gray}{nick}"), FACE + 10.0, text_y, list);

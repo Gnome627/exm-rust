@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.154";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.155";
 
 mod camera;
 mod cinematic;
@@ -48,6 +48,7 @@ mod zones;
 mod save;
 mod script;
 mod settings;
+mod strings;
 mod shop;
 mod squad;
 mod stats;
@@ -356,10 +357,10 @@ fn open_net(args: &Args) -> Result<Option<sim::Net>> {
 /// и ждёт `Welcome` до 5 с (окно на это время стоит), играет на карте хоста. Ошибка — текст для окна меню. Прежнюю
 /// сессию вызывающий закрывает до этого (`close_net`): иначе порт хоста занят ею же.
 fn open_coop(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::Net, String), String> {
-    let id = net::NetId::parse(&c.id).ok_or_else(|| format!("Идентификатор {}: нужны 4 символа A-Z0-9.", c.id))?;
+    let id = net::NetId::parse(&c.id).ok_or_else(|| strings::trf("newgame.err_bad_id", &[("id", &c.id)]))?;
     if c.host {
         let map = first_level(game);
-        let mut s = net::Session::host(c.port, &c.password, &c.nick, id).map_err(|e| format!("Не удалось создать игру: {e:#}."))?;
+        let mut s = net::Session::host(c.port, &c.password, &c.nick, id).map_err(|e| strings::trf("newgame.err_host", &[("e", &format!("{e:#}"))]))?;
         s.set_map(&map);
         s.set_avatar(&c.avatar);
         println!("сеть: хост на порту {}, игрок {} ({id}), карта {map}", s.local_port(), s.nick());
@@ -401,9 +402,9 @@ fn open_host(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::
 
 /// Гость: подключиться без ожидания — дальше `sim::Join::tick` каждый кадр.
 fn open_join(c: &ui::menu::CoopStart) -> std::result::Result<sim::Join, String> {
-    let id = net::NetId::parse(&c.id).ok_or_else(|| format!("Идентификатор {}: нужны 4 символа A-Z0-9.", c.id))?;
+    let id = net::NetId::parse(&c.id).ok_or_else(|| strings::trf("newgame.err_bad_id", &[("id", &c.id)]))?;
     let addr = format!("{}:{}", c.addr, c.port);
-    let s = net::Session::join_as(&addr, &c.password, &c.nick, id, &c.avatar).map_err(|e| format!("Не удалось подключиться: {e:#}."))?;
+    let s = net::Session::join_as(&addr, &c.password, &c.nick, id, &c.avatar).map_err(|e| strings::trf("newgame.err_join", &[("e", &format!("{e:#}"))]))?;
     println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
     Ok(sim::Join::new(sim::Net::new(s)))
 }
@@ -435,7 +436,7 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
     };
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
     let anims = drive.part_anims(renderer);
-    drive.save_game(game, &dir, "Сетевая игра", cam, None, &anims)?;
+    drive.save_game(game, &dir, strings::tr("menu.net_save"), cam, None, &anims)?;
     if net.session.is_host() {
         let mut s = netsave::Session::load(root).unwrap_or_default();
         s.password = net.session.password().to_string();
@@ -560,6 +561,8 @@ fn main() -> Result<()> {
     let started = Instant::now();
     let game = Game::open(Game::locate(args.game.as_deref())?)?;
     crash_log(&game.root);
+    // Строки движка: `exm-rust_strings.xml` в корне игры (нет — выгрузить, есть — брать его).
+    strings::init(&game.root);
     // Настройки игрока: сложность и прочее — сразу (`PP_DIFFICULTY_LEVEL` профиля).
     let settings = settings::Settings::load(&game);
     game.difficulty.set(settings.difficulty);
@@ -1810,7 +1813,7 @@ impl App {
                 // `LoadMapFromConsole`: карта заново, скрипты заново.
                 ConsoleAct::Map(name) => {
                     if !self.game.root.join("data/maps").join(&name).is_dir() {
-                        self.console.print(&format!("Нет карты {name}\n"));
+                        self.console.print(&format!("{}\n", strings::trf("console.no_map", &[("name", &name)])));
                         continue;
                     }
                     if let Some(m) = self.menu.as_mut() {
@@ -1823,12 +1826,12 @@ impl App {
                 // `LoadMap(…, isContinuousMap)`: переезд с машиной и делами, без локации — на старт карты.
                 ConsoleAct::NextMap(name) => {
                     if !self.game.root.join("data/maps").join(&name).is_dir() {
-                        self.console.print(&format!("Нет карты {name}\n"));
+                        self.console.print(&format!("{}\n", strings::trf("console.no_map", &[("name", &name)])));
                         continue;
                     }
                     match self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()) {
                         Some(script) => script.shared.borrow_mut().passage = Some(script::Passage { map: name, location: String::new(), angle: -1, immediate: true, fading: 0.0, initiator: None }),
-                        None => self.console.print("Скрипты не загружены\n"),
+                        None => self.console.print(&format!("{}\n", strings::tr("console.no_scripts"))),
                     }
                 }
                 // `LoadSavedGame`: папка сейва — путь или имя папки в сейвах профиля.
@@ -1836,7 +1839,7 @@ impl App {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone()).unwrap_or_else(|| "default".into());
                     let dir = if std::path::Path::new(&name).is_dir() { PathBuf::from(&name) } else { save::own_dir(&self.game.root, &profile, self.net.is_some()).join(&name) };
                     if !dir.is_dir() {
-                        self.console.print(&format!("Нет сейва {}\n", dir.display()));
+                        self.console.print(&format!("{}\n", strings::trf("console.no_save", &[("path", &dir.display())])));
                         continue;
                     }
                     if let Some(m) = self.menu.as_mut() {
@@ -1853,7 +1856,7 @@ impl App {
                     if let Some(st) = self.state.as_mut() {
                         if let Some(d) = st.drive.as_ref() {
                             match save_now(&self.game, &self.game.root, profile.as_deref(), net, d, &mut st.renderer, &st.camera, &name, &name) {
-                                Ok(dir) => self.console.print(&format!("Сохранено в {}\n", dir.display())),
+                                Ok(dir) => self.console.print(&format!("{}\n", strings::trf("console.saved", &[("path", &dir.display())]))),
                                 Err(e) => self.console.print(&format!("Сейв не записан: {e:#}\n")),
                             }
                         }
@@ -3695,7 +3698,7 @@ fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, dr
                     c.print(&format!("{e}\n"));
                 }
             }
-            None => c.print("Скрипты не загружены\n"),
+            None => c.print(&format!("{}\n", strings::tr("console.no_scripts"))),
         }
         return None;
     }
@@ -3765,7 +3768,7 @@ fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, dr
                     c.print(&format!("{e}\n"));
                 }
             }
-            (Some(_), None) => c.print("Скрипты не загружены\n"),
+            (Some(_), None) => c.print(&format!("{}\n", strings::tr("console.no_scripts"))),
             _ => c.print("Usage: /conScript <filename>\n"),
         },
         "quit" | "exit" => return Some(ConsoleAct::Quit),

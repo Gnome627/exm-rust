@@ -21,6 +21,7 @@ use crate::net;
 use crate::physics;
 use crate::render::Renderer;
 use crate::script::Message;
+use crate::strings::{tr, trf};
 use crate::vehicle;
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{HashMap, VecDeque};
@@ -362,17 +363,17 @@ impl Drive {
             n.now = now;
         }
         match event {
-            net::Event::Joined(p) => self.net_message(format!("К вашему путешествию присоединился {}", p.nick)),
+            net::Event::Joined(p) => self.net_message(trf("net.joined", &[("nick", &p.nick)])),
             net::Event::Ask { seq, text, buttons } => self.net_ask_in(seq, text, buttons),
             net::Event::Answer(from, seq, r) => self.net_answer_in(from, seq, r),
             net::Event::PassCancel(from) => self.net_pass_cancel_by(from),
             net::Event::Connected { .. } => {}
             net::Event::Left(p) => {
-                self.net_message(format!("{} отключился", p.nick));
+                self.net_message(trf("net.left", &[("nick", &p.nick)]));
                 self.drop_ghost(p.id);
             }
             net::Event::Disconnected(why) => {
-                self.net_message(format!("Связь с хостом потеряна: {why}"));
+                self.net_message(trf("net.lost", &[("why", &why)]));
                 for g in &mut self.ghosts {
                     g.gone = true;
                 }
@@ -380,7 +381,7 @@ impl Drive {
                     n.cine = None;
                 }
             }
-            net::Event::Rejected(text) => self.net_message(format!("Хост отказал: {text}")),
+            net::Event::Rejected(text) => self.net_message(trf("net.rejected", &[("text", &text)])),
             net::Event::PassWait(p) => self.net_pass_event(p),
             net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
@@ -708,7 +709,7 @@ impl Drive {
         let scroll_msg = msg(c.scroll_msg);
         let mut text = message.as_ref().map(|m| m.1.text.clone()).or_else(|| (scroll_msg.is_none() && !c.text.is_empty()).then(|| c.text.clone()));
         if role.skip_asked.is_some_and(|at| role.now - at < SKIP_HINT) && scroll_msg.is_none() {
-            let hint = "Пропустить катсцену может только хост";
+            let hint = tr("net.skip_host_only");
             text = Some(match text {
                 Some(t) if !t.is_empty() => format!("{t}\n\n({hint})"),
                 _ => hint.to_string(),
@@ -832,7 +833,7 @@ impl Drive {
         self.physics.pin_car(&self.player.car, dead);
         if dead {
             println!("сеть: хост погиб — ждём загрузки");
-            self.net_message("Хост погиб — ждём, пока он загрузит игру.".into());
+            self.net_message(tr("net.host_dead").into());
         }
     }
 

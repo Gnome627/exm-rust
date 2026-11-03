@@ -11,6 +11,7 @@
 
 use super::Drive;
 use crate::net;
+use crate::strings::{tr, trf};
 use glam::Vec3;
 
 /// Круг сбора у выезда, м.
@@ -89,7 +90,7 @@ impl Drive {
         if by_guest && host_in && !role.pass_pinned {
             self.pin_own(true);
             self.net.as_mut().unwrap().pass_pinned = true;
-            self.net_message("Вы у выезда — ждём остальных.".into());
+            self.net_message(tr("net.at_exit").into());
         }
         let role = self.net.as_mut().unwrap();
         let hint = now - role.pass_hint >= HINT_EVERY;
@@ -103,14 +104,14 @@ impl Drive {
         if count >= total && host_in {
             pass.go = true;
             println!("сеть: все у выезда — едем на {}", pass.map);
-            self.net_message("Все в сборе — едем.".into());
+            self.net_message(tr("net.all_here").into());
             return true;
         }
         if hint {
             let text = match (&init, host_in) {
-                (Some((_, nick, _)), false) => format!("{nick} начал переезд — подъезжайте к нему (до него {host_dist:.0} м)."),
-                (Some(_), true) => format!("Ждём игроков у выезда: {count} из {total} в сборе."),
-                (None, _) => format!("Ждём игроков у выезда: {count} из {total} в сборе. Esc — отменить переезд."),
+                (Some((_, nick, _)), false) => trf("net.follow", &[("nick", &nick), ("d", &format!("{host_dist:.0}"))]),
+                (Some(_), true) => trf("net.waiting", &[("n", &count), ("total", &total)]),
+                (None, _) => trf("net.waiting_cancel", &[("n", &count), ("total", &total)]),
             };
             self.net_message(text);
         }
@@ -126,7 +127,7 @@ impl Drive {
                 if pinned {
                     self.pin_own(false);
                 }
-                self.net_message("Переезд отменён.".into());
+                self.net_message(tr("net.pass_cancelled").into());
             }
             return;
         }
@@ -153,7 +154,7 @@ impl Drive {
             if mine {
                 role.pass_cancel_out = true;
                 println!("сеть: отменяю свой переезд");
-                self.net_message("Переезд отменён.".into());
+                self.net_message(tr("net.pass_cancelled").into());
             }
             return mine;
         }
@@ -183,7 +184,7 @@ impl Drive {
         role.pass_pinned = false;
         self.pin_own(false);
         println!("сеть: переезд отменён");
-        self.net_message("Переезд отменён.".into());
+        self.net_message(tr("net.pass_cancelled").into());
     }
 
     /// Хост уезжает (экран стемнел): ожидание с `go` для гостей — и для сюжетного переезда, который не ждал.
@@ -218,7 +219,7 @@ impl Drive {
             self.pin_own(true);
             self.net.as_mut().unwrap().pass_pinned = true;
             if !pass.go {
-                self.net_message("Вы у выезда — ждём остальных.".into());
+                self.net_message(tr("net.at_exit").into());
             }
         }
         let role = self.net.as_mut().unwrap();
@@ -230,10 +231,10 @@ impl Drive {
             let mine = pass.initiator == Some(role.me);
             let by = pass.initiator.filter(|_| !mine).and_then(|id| self.ghosts.iter().find(|g| g.id == id && g.key == 0)).map(|g| g.nick.clone());
             let text = match (mine, by, role.pass_pinned) {
-                (true, _, _) => Some(format!("Вы начали переезд — ждём остальных ({} в сборе). Esc — отменить.", pass.ready.len())),
+                (true, _, _) => Some(trf("net.started", &[("n", &pass.ready.len())])),
                 (false, _, true) => None,
-                (false, Some(nick), false) => Some(format!("{nick} начал переезд — подъезжайте к нему (до него {dist:.0} м).")),
-                (false, None, false) => Some(format!("Хост ждёт у выезда — подъезжайте к нему (до него {dist:.0} м).")),
+                (false, Some(nick), false) => Some(trf("net.follow", &[("nick", &nick), ("d", &format!("{dist:.0}"))])),
+                (false, None, false) => Some(trf("net.host_waits", &[("d", &format!("{dist:.0}"))])),
             };
             if let Some(t) = text {
                 self.net_message(t);

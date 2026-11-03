@@ -2377,7 +2377,7 @@ impl Inventory {
                     match crate::netshop::key_of(&sh.world, obj).filter(|_| sh.net_shop.on) {
                         Some(key) if sh.net_shop.mine() != Some(&key) => match sh.net_shop.lock(Some(key.clone())) {
                             Err(nick) => {
-                                self.message = Some(format!("Сейчас этим занят игрок {nick}."));
+                                self.message = Some(crate::strings::trf("net.busy", &[("nick", &nick)]));
                                 return;
                             }
                             Ok(()) if !sh.net_shop.host => {
@@ -2484,15 +2484,15 @@ impl Inventory {
             } else if sold {
                 self.pending_buy = None;
                 script.shared.borrow_mut().net_shop.sold = false;
-                self.message = Some(if key.counter == crate::netshop::WARES { "Этот товар уже раскупили." } else { "Этот предмет уже купил другой игрок." }.into());
+                self.message = Some(crate::strings::tr(if key.counter == crate::netshop::WARES { "net.sold_out" } else { "net.bought" }).into());
             } else if let Some(nick) = denied {
                 self.pending_buy = None;
                 script.shared.borrow_mut().net_shop.denied = None;
-                self.message = Some(format!("Сейчас этим занят игрок {nick}."));
+                self.message = Some(crate::strings::trf("net.busy", &[("nick", &nick)]));
             } else if asked.elapsed().as_secs_f32() > 3.0 {
                 self.pending_buy = None;
                 let _ = script.shared.borrow_mut().net_shop.lock(None);
-                self.message = Some("Хост не ответил — попробуйте ещё раз.".into());
+                self.message = Some(crate::strings::tr("net.no_reply").into());
             }
         }
         if self.trade.is_none() && self.trade_key.is_some() {
@@ -2644,7 +2644,7 @@ impl Inventory {
             st.held_by(key)
         };
         if let Some(nick) = held {
-            self.message = Some(format!("Сейчас этим занят игрок {nick}."));
+            self.message = Some(crate::strings::trf("net.busy", &[("nick", &nick)]));
             return false;
         }
         if st.host {
