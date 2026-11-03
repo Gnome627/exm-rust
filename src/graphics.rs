@@ -44,6 +44,17 @@ pub enum Lights {
     Improved,
 }
 
+/// Туман (№124, решение пользователя 03.11.2026; у оригинала — только линейный).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fog {
+    /// Как у оригинала: линейный по глубине вдоль взгляда от начала до конца тумана погоды (`VertexFog`).
+    Original,
+    /// Объёмный: по расстоянию, гуще в низинах (плотность падает с высотой над средней высотой рельефа карты) и
+    /// светлее в сторону солнца (рассеяние вперёд). Конец тумана погоды — тот же: дальше него всё в тумане, как и
+    /// у оригинала (отсечение кадра по нему не меняется).
+    Volumetric,
+}
+
 /// Значения опции «Сглаживание» по порядку: выборок на точку (1 — выкл). У оригинала — `r_multiSamplesNum` до 8.
 pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
@@ -88,11 +99,23 @@ pub struct Graphics {
     pub fps: u32,
     pub bg_on: bool,
     pub bg_fps: u32,
+    pub fog: Fog,
+    /// Дальность детальных теней, м ([`SHADOW_DIST_MIN`]…[`SHADOW_DIST_MAX`]): до неё солнечные тени — каскадами не
+    /// крупнее ближнего (`render::cascade_splits`); дальше — один каскад до конца теней. Меньшее — как до опции.
+    pub shadow_distance: u32,
 }
 
-/// Пределы силы Ground Ambient, %; строка окна — флажок и ползунок, как у лучей (пользователь 02.11.2026).
+/// Пределы силы Ground Ambient, %; строка окна — флажок и ползунок, как у лучей (пользователь 02.11.2026). До 200% —
+/// №124 (пользователь 03.11.2026); 100 — сила до ползунка, она и по умолчанию.
 pub const AMBIENT_MIN: u32 = 10;
-pub const AMBIENT_MAX: u32 = 100;
+pub const AMBIENT_MAX: u32 = 200;
+pub const AMBIENT_DEFAULT: u32 = 100;
+
+/// Пределы дальности детальных теней, м (№124, пользователь 03.11.2026: «максимум — 500 м»); шаг ползунка — 10 м.
+/// 40 — ближний каскад до опции, тени как раньше.
+pub const SHADOW_DIST_MIN: u32 = 40;
+pub const SHADOW_DIST_MAX: u32 = 500;
+pub const SHADOW_DIST_STEP: u32 = 10;
 
 /// Пределы силы сумеречных лучей, %; 100 — сила 0.0.0.127, по умолчанию в 1,8 раза слабее (пользователь 02.11.2026).
 pub const GOD_RAYS_MIN: u32 = 10;
@@ -108,7 +131,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { water_improved: false, god_rays: false, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Original, lighting_power: AMBIENT_MAX, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60 }
+        Graphics { water_improved: false, god_rays: false, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Original, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60, fog: Fog::Original, shadow_distance: SHADOW_DIST_MIN }
     }
 }
 
@@ -177,6 +200,14 @@ pub const CHOICES: &[Choice] = &[
         allowed: always,
     },
     Choice { key: "exm_water", label: "Вода", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
+    Choice {
+        key: "exm_fog",
+        label: "Туман",
+        values: &["Оригинальный", "Объёмный"],
+        get: |g| (g.fog == Fog::Volumetric) as usize,
+        set: |g, i| g.fog = if i == 1 { Fog::Volumetric } else { Fog::Original },
+        allowed: always,
+    },
 ];
 
 impl Graphics {
@@ -218,9 +249,10 @@ impl Graphics {
             "exm_lighting_power" => self.lighting_power = n.unwrap_or(self.lighting_power).clamp(AMBIENT_MIN, AMBIENT_MAX),
             "exm_god_rays" => self.god_rays = n.unwrap_or(0) != 0,
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
+            "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") {
+        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -239,6 +271,7 @@ impl Graphics {
         s += &format!("\n\texm_fps_on=\"{}\"\n\texm_fps=\"{}\"\n\texm_bg_on=\"{}\"\n\texm_bg_fps=\"{}\"", self.fps_on as u8, self.fps, self.bg_on as u8, self.bg_fps);
         s += &format!("\n\texm_lighting=\"{}\"\n\texm_lighting_power=\"{}\"", (self.lighting == Lighting::Enhanced) as u8, self.lighting_power);
         s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
+        s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
         s
     }
 
@@ -253,6 +286,12 @@ impl Graphics {
             }
         }
     }
+}
+
+/// Дальность детальных теней в пределах опции, кратная шагу ползунка.
+pub fn shadow_distance(m: u32) -> u32 {
+    let step = SHADOW_DIST_STEP;
+    ((m.clamp(SHADOW_DIST_MIN, SHADOW_DIST_MAX) + step / 2) / step * step).clamp(SHADOW_DIST_MIN, SHADOW_DIST_MAX)
 }
 
 #[cfg(test)]
@@ -273,6 +312,22 @@ mod tests {
         }
         assert_eq!(back, g);
         assert!((Graphics::default().gamma() - 1.0).abs() < 1e-6);
+    }
+
+    /// Каскады по дальности детальных теней (№124): наименьшая — каскады до опции; на всём ползунке — не больше пяти,
+    /// по возрастанию, конец теней прежний, детальные растут не больше чем в ~2,3 раза и доходят до выбранной дальности.
+    #[test]
+    fn shadow_cascades_follow_distance() {
+        assert_eq!(crate::render::cascade_splits(SHADOW_DIST_MIN as f32), [40.0, 150.0, 520.0]);
+        let mut prev = Vec::new();
+        for d in (SHADOW_DIST_MIN..=SHADOW_DIST_MAX).step_by(SHADOW_DIST_STEP as usize) {
+            let v = crate::render::cascade_splits(d as f32);
+            assert!(v.len() <= 5 && v.windows(2).all(|w| w[0] < w[1]) && *v.last().unwrap() == 520.0, "{d}: {v:?}");
+            let detail = v.iter().position(|&f| f >= d as f32).unwrap();
+            assert!(v[..=detail].windows(2).all(|w| w[1] / w[0] <= 2.32), "{d}: {v:?}");
+            assert_ne!(v, prev, "{d}: ползунок ничего не меняет");
+            prev = v;
+        }
     }
 
     #[test]
@@ -306,12 +361,16 @@ mod tests {
         }
         assert_eq!((back.fps_on, back.fps, back.bg_on, back.bg_fps), (true, 120, false, 60));
         (g.god_rays, g.god_rays_power) = (true, 30);
-        (g.lighting, g.lighting_power) = (Lighting::Enhanced, 40);
+        (g.lighting, g.lighting_power) = (Lighting::Enhanced, 180);
+        (g.fog, g.shadow_distance) = (Fog::Volumetric, 300);
         for line in g.attrs().lines().filter(|l| l.contains('=')) {
             let (k, v) = line.trim().split_once('=').unwrap();
             back.apply_param(k, v.trim_matches('"'));
         }
         assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
-        assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 40));
+        assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 180));
+        assert_eq!((back.fog, back.shadow_distance), (Fog::Volumetric, 300));
+        // Дальность теней — в пределах и по шагу ползунка.
+        assert_eq!((shadow_distance(0), shadow_distance(123), shadow_distance(126), shadow_distance(9000)), (40, 120, 130, 500));
     }
 }
