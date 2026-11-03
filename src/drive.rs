@@ -3856,6 +3856,13 @@ impl Drive {
         }
     }
 
+    /// Реплика голосом группировки игрока об объекте той же группировки — молчит: у оригинала герой кричит «Смерть
+    /// бандитам!» и прочее на сюжетную машину белонга игрока (`RadioManager` говорит голосом группы по белонгу
+    /// говорящего). Отступление — решение пользователя 03.11.2026 (#80).
+    fn radio_own(&self, speaker: i32, about: i32) -> bool {
+        speaker == self.player.belong && about == self.player.belong
+    }
+
     fn near_radio(&self, i: usize) -> bool {
         self.radio_near.get(i).copied().unwrap_or(false)
     }
@@ -3875,7 +3882,7 @@ impl Drive {
                 if self.tolerance(me, b) <= game::ENEMY {
                     self.radio_msg(crate::radio::RM_NOTICE, me, "neutral_first_see_other");
                     self.radio_msg(crate::radio::RM_NOTICE, b, "enemy_first_see_other");
-                } else {
+                } else if !self.radio_own(b, b) {
                     self.radio_msg(crate::radio::RM_NOTICE, b, "neutral_first_see_other");
                 }
             }
@@ -3899,8 +3906,13 @@ impl Drive {
     fn radio_died(&mut self, i: usize) {
         let (me, dead) = (self.player.belong, self.others[i].belong);
         let own = if self.tolerance(me, dead) > game::ENEMY { "neutral_self_died" } else { "enemy_self_died" };
-        self.radio_msg(crate::radio::RM_OBJECT_DIE, dead, own);
+        if !self.radio_own(dead, dead) {
+            self.radio_msg(crate::radio::RM_OBJECT_DIE, dead, own);
+        }
         for w in self.radio_witnesses(i) {
+            if self.radio_own(w, dead) {
+                continue;
+            }
             let witness_neutral = self.tolerance(me, w) > game::ENEMY;
             let dead_neutral = self.tolerance(dead, w) > game::ENEMY;
             let msg = match (witness_neutral, dead_neutral) {
@@ -3915,7 +3927,7 @@ impl Drive {
 
     /// `RadioManager::_OnPartBroken`: у машины рядом разбилась часть — её группа; свидетели-враги — от её же группировки.
     fn radio_part_broken(&mut self, i: usize) {
-        if !self.near_radio(i) {
+        if !self.near_radio(i) || self.radio_own(self.others[i].belong, self.others[i].belong) {
             return;
         }
         let (me, broken) = (self.player.belong, self.others[i].belong);
