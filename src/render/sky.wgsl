@@ -36,6 +36,9 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let c = max(dot(normalize(dir), s), 0.0);
+    // У горизонта солнце гаснет: ночное «солнце» погоды лежит на горизонте, а в переходе к утру и к ночи диск встаёт
+    // и садится (issue #72) — не проступает сквозь звёзды.
+    let rise = smoothstep(0.0, 0.12, s.y);
     let disc = smoothstep(0.99975, 0.99988, c);
     let glow = pow(c, 900.0) * 0.8 + pow(c, 60.0) * 0.18;
     let hi = max(max(tex.r, tex.g), tex.b);
@@ -43,7 +46,7 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
     // Пороги сняты с кадров r1m1: ясное небо — насыщенность ~0,55, дождевые тучи и белые облака — 0,2 и ниже.
     let cloud = 1.0 - smoothstep(0.2, 0.45, saturation);
     // Сила солнца от рендера: 1, в ненастье 0,35.
-    let strength = (disc * (1.0 - cloud * 0.92) + glow * (1.0 - cloud * 0.7)) * g.options.y;
+    let strength = (disc * (1.0 - cloud * 0.92) + glow * (1.0 - cloud * 0.7)) * g.options.y * rise;
     // Цвет света погоды, доведённый до яркости 1: на закате — тёплый, днём — почти белый.
     let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
     return vec4<f32>(mix(tint, vec3<f32>(1.0), disc * 0.6) * strength, clamp(strength, 0.0, 1.0));
@@ -71,5 +74,7 @@ fn vs_stars(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2
 
 @fragment
 fn fs_stars(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, in.alpha * g.blend.y);
+    // Звёзды — за солнцем: диск и ореол их закрывают (облака купола здесь не известны — как в ясном небе).
+    let s = sun(in.dir, vec3<f32>(0.0, 0.0, 1.0));
+    return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, in.alpha * g.blend.y * (1.0 - s.a));
 }
