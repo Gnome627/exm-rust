@@ -1140,6 +1140,10 @@ impl MaterialFactory<'_> {
             } else {
                 self.textures.cube.clone()
             };
+            // Без отсечения задних граней — только трава (`PushCull(M3DCULL_NONE)` у травы оригинала). Модели оригинал
+            // рисует с `M3DCULL_CCW` и при альфа-тесте (`serveranimatedmodel.cpp`): краны и вышки сделаны парой
+            // совпадающих плоскостей с противоположными нормалями, и без отсечения они дрались за глубину (№130).
+            let two_sided = matches!(shading, Shading::Ground { .. });
             let (cutout, flags, extra) = match shading {
                 Shading::Lit if skinned => (false, [0.0; 4], [0.0, 1.0, 0.0, 0.0]),
                 Shading::Lit => {
@@ -1153,7 +1157,7 @@ impl MaterialFactory<'_> {
             };
             MaterialGpu {
                 bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade }),
-                two_sided: cutout,
+                two_sided,
             }
         }
     }
