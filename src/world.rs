@@ -253,6 +253,11 @@ impl GameTime {
         [(r / Self::HOUR) as i32, (r % Self::HOUR / Self::MINUTE) as i32, day as i32, month as i32, year as i32]
     }
 
+    /// Секунды от начала суток с долями (плавная смена времени суток, №121).
+    pub fn day_seconds(&self) -> f32 {
+        (self.ms % Self::YEAR % Self::MONTH % Self::DAY) as f32 / 1000.0
+    }
+
     /// `asAIParam24Hour`: час, минута, секунда.
     pub fn hms(&self) -> [i32; 3] {
         let r = self.ms % Self::YEAR % Self::MONTH % Self::DAY;
