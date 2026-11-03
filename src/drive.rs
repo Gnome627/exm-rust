@@ -6073,6 +6073,7 @@ impl Drive {
                 Command::SetRotation(id, r) if self.net_remote_move(id, None, Some(r)) => {}
                 Command::SetPositionOnGround(id, p) if self.entities.iter().any(|e| *e == Some(id)) => {
                     let n = self.entities.iter().position(|e| *e == Some(id)).unwrap_or(0);
+                    let p = if n != 0 { self.free_of_cars(n, p) } else { p };
                     self.put_on_ground(level, n, p);
                 }
                 Command::SetPosition(id, _) | Command::SetRotation(id, _) if self.entities.iter().any(|e| *e == Some(id)) => {
@@ -6669,6 +6670,25 @@ impl Drive {
     /// на кольцах шагом в радиус, до 100 м; `taken` — шары уже поставленных машин.
     fn valid_position(&self, pos: Vec3, radius: f32, obstacles: &[(Vec3, f32)]) -> Option<Vec3> {
         Self::free_position(pos, radius, |p| obstacles.iter().all(|&(c, r)| c.distance(p) >= r + radius))
+    }
+
+    /// Машина скрипта (`SetGamePositionOnGround`, не игрок) не встаёт в другую машину: место, занятое шаром
+    /// `IntersectionRadius` другой машины (кроме своего прицепа), сдвигается в свободное (`GetValidPosition`, сравнение
+    /// по плоскости). Решение пользователя 04.11.2026 (#85): у оригинала `GetHeightWithCollisions` видит только статику,
+    /// и r1m4 `trFreeExtremistLeader_Take` ставил молоковоз лидера в первую машину охраны — две `TeamCreate` в одну точку.
+    fn free_of_cars(&self, n: usize, pos: Vec3) -> Vec3 {
+        let Some(u) = self.unit_by_link(n) else { return pos };
+        let body = u.car.body();
+        let taken: Vec<(Vec3, f32)> = std::iter::once(&self.player)
+            .chain(self.others.iter())
+            .filter(|o| !o.gone && o.car.body() != body && o.car.towed_by() != Some(body))
+            .map(|o| (self.physics.body_transform(o.car.body()).w_axis.truncate().with_y(pos.y), o.radius))
+            .collect();
+        let free = self.valid_position(pos, u.radius, &taken).unwrap_or(pos);
+        if free != pos {
+            println!("машина скрипта: место {:.0} {:.0} занято машиной, ставлю в {:.0} {:.0}", pos.x, pos.z, free.x, free.z);
+        }
+        free
     }
 
     /// `GetValidPosition` по препятствиям оригинала (`IsSphereValid`): у статики шар проверяется и против её коробки;
