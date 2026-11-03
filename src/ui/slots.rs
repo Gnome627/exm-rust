@@ -286,7 +286,8 @@ impl Slots {
 /// иначе 0 и 0), каждая — в четверть круга со сдвигом на 45°; сектор шире круга — все четыре; в
 /// конце левая и правая меняются местами (окно смотрит на машину сверху).
 fn gun_edges(game: &Game, world: &World, parent_proto: &str, resource: &str, lps: &[String]) -> Vec<u8> {
-    let model = game.prototype_model(parent_proto).and_then(|m| game.model_file(m)).and_then(|f| crate::formats::gam::Model::load(&f).ok());
+    // Модель — из кэша окон (`ui::model::load`): раскладка гнёзд идёт при каждом обновлении панели.
+    let model = game.prototype_model(parent_proto).and_then(super::model::load);
     let gun = world.items.resources.kind_of(resource, "GUN");
     let quadrant = |a: f32| (((a + 2.356_194_5) * 0.636_619_75) as i32).rem_euclid(4) as u8;
     let to_2pi = |a: f32| a.rem_euclid(TAU);

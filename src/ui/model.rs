@@ -52,6 +52,34 @@ pub fn register(game: &Game) {
     }
 }
 
+/// Модели, которые уже разбираются фоном (`prefetch`).
+static PENDING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Разобрать модели окон заранее, в потоке чтения (`render::loader`): окно возьмёт готовую из кэша, а не прочитает её
+/// в кадре (первое открытие бара — три модели людей, наведение на предмет — его модель). Только в окне: снимок ждёт.
+pub fn prefetch(models: impl IntoIterator<Item = String>) {
+    if !crate::render::loader::is_async() {
+        return;
+    }
+    for model in models {
+        let key = model.to_ascii_lowercase();
+        let cached = MODELS.lock().ok().is_some_and(|mut m| m.get_or_insert_with(HashMap::new).contains_key(&key));
+        if cached {
+            continue;
+        }
+        let Some(file) = FILES.lock().ok().and_then(|f| f.as_ref()?.get(&key).cloned()) else { continue };
+        if !PENDING.lock().ok().is_some_and(|mut p| p.get_or_insert_with(Default::default).insert(key.clone())) {
+            continue;
+        }
+        crate::render::loader::spawn(move || {
+            let m = gam::Model::load(&file).ok().map(Arc::new);
+            if let Ok(mut c) = MODELS.lock() {
+                c.get_or_insert_with(HashMap::new).entry(key).or_insert(m);
+            }
+        });
+    }
+}
+
 pub fn load(model: &str) -> Option<Arc<gam::Model>> {
     let key = model.to_ascii_lowercase();
     if let Some(m) = MODELS.lock().ok()?.get_or_insert_with(HashMap::new).get(&key) {
@@ -415,7 +443,7 @@ impl ModelWnd {
             hi = hi.max(b);
             nodes.push((model.to_string(), Mat4::IDENTITY));
             let barrel = format!("{model}Gun");
-            let lp = game.model_file(model).and_then(|f| gam::Model::load(&f).ok()).and_then(|m| m.load_point("LP_GUN")).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            let lp = load(model).and_then(|m| m.load_point("LP_GUN")).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
             if let Some(((ba, bb), _)) = bounds(&barrel) {
                 lo = lo.min(ba + lp);
                 hi = hi.max(bb + lp);

@@ -181,7 +181,9 @@ impl UiPass {
                 self.textures.insert(path.clone(), Some(pair(&tex)));
                 continue;
             }
-            let bind = match dds::load(path) {
+            // Фоном (`loader`): пока текстура читается, её спрайты не рисуются.
+            let std::task::Poll::Ready(loaded) = crate::perf::disk(crate::perf::Disk::Ui, || super::loader::texture(path)) else { continue };
+            let bind = match loaded {
                 Ok(tex) => Some(pair(&tex)),
                 Err(e) => {
                     eprintln!("интерфейс: {}: {e:#}", path.display());

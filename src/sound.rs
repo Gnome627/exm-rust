@@ -454,6 +454,7 @@ impl Sound {
         let loader = self.loader.get_or_insert_with(|| {
             let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, Arc<Slot>)>();
             let _ = std::thread::Builder::new().name("звук: чтение".into()).spawn(move || {
+                crate::perf::quiet_thread();
                 for (path, slot) in rx {
                     let p = crate::perf::disk(crate::perf::Disk::Sound, || load_pcm(&path));
                     if p.is_none() {

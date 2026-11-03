@@ -1043,7 +1043,7 @@ impl Ui {
     /// Загрузить заготовку окна (первый `Node` файла с детьми) под `parent`.
     pub fn load(&mut self, game: &Game, file: &str, parent: usize) -> Option<usize> {
         let path = game_path(game, file)?;
-        let doc = match xml::load(&path) {
+        let doc = match crate::perf::disk(crate::perf::Disk::Ui, || xml::load(&path)) {
             Ok(d) => d,
             Err(e) => {
                 println!("интерфейс: {}: {e:#}", path.display());
@@ -1617,7 +1617,8 @@ impl Ui {
         if let Some(s) = self.texture_sizes.borrow().get(path) {
             return *s;
         }
-        let size = crate::formats::dds::load(path).map(|t| (t.width as f32, t.height as f32)).unwrap_or((1.0, 1.0));
+        // Только заголовок файла: целиком текстуру читает (фоном) проход интерфейса.
+        let size = crate::formats::dds::dims(path).map(|(w, h)| (w as f32, h as f32)).unwrap_or((1.0, 1.0));
         self.texture_sizes.borrow_mut().insert(path.clone(), size);
         size
     }

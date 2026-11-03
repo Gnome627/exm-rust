@@ -8,6 +8,7 @@ pub mod film;
 pub mod gputime;
 mod grade;
 pub mod lights;
+pub mod loader;
 pub mod water;
 mod planar;
 mod refraction;
@@ -1848,7 +1849,7 @@ impl Renderer {
             let mut keep_own = HashMap::new();
             for (n, it) in v.items.iter().enumerate() {
                 let key = (it.model.to_ascii_lowercase(), it.skin, it.cfg);
-                if self.cached(game, &key).is_none() {
+                if !self.model_ready(game, &key) || self.cached(game, &key).is_none() {
                     continue;
                 }
                 let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1983,12 +1984,42 @@ impl Renderer {
         }
     }
 
+    /// Окно с моделью при фоновой загрузке (`loader`): модель и текстуры её скина сперва читаются в потоках, а окно
+    /// до тех пор рисуется без неё — иначе первое открытие бара читало модели людей и их текстуры в кадре.
+    fn model_ready(&self, game: &Game, key: &ModelKey) -> bool {
+        if self.dynamic_cache.contains_key(key) || !loader::is_async() {
+            return true;
+        }
+        let Some(file) = game.model_file(&key.0) else { return true };
+        if !loader::prefetch_model(&file) {
+            return false;
+        }
+        let paths = loader::with_model(&file, |m| {
+            let skin = if key.1 == SKIN_WRECK { game.wreck_skin(&key.0, m.skins.len()) } else { key.1 };
+            let skin = m.skins.get(skin.min(m.skins.len().saturating_sub(1)));
+            skin.map(|s| s.iter().flat_map(|mat| mat.textures.iter().map(|t| game.texture_path(&m.dir, &t.file))).collect::<Vec<_>>()).unwrap_or_default()
+        });
+        // Не прочиталась — пусть `cached` попробует сам (и промолчит, как раньше).
+        let Some(paths) = paths else { return true };
+        let mut ready = true;
+        for p in paths {
+            let key = TextureCache::key(&p);
+            if !self.textures.map.contains_key(&key) && !self.textures.cubes.contains_key(&key) {
+                ready &= loader::prefetch_texture(&key);
+            }
+        }
+        ready
+    }
+
     /// Модель и скин — в кэш подвижных (с диска читается один раз).
     fn cached(&mut self, game: &Game, key: &ModelKey) -> Option<()> {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
             let file = game.model_file(model_id)?;
-            let mut model = crate::perf::disk(crate::perf::Disk::Model, || gam::Model::load(&file)).ok()?;
+            let mut model = match loader::take_model(&file) {
+                Some(m) => m.ok()?,
+                None => gam::Model::load(&file).ok()?,
+            };
             submarine_clip_speed(model_id, &mut model);
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
@@ -3655,14 +3686,19 @@ struct TextureCache {
 }
 
 impl TextureCache {
+    /// Ключ кэша: путь строчными (у фонового чтения — тот же).
+    fn key(path: &Path) -> PathBuf {
+        PathBuf::from(path.to_string_lossy().to_ascii_lowercase())
+    }
+
     /// Текстура и признак «в ней есть осмысленная альфа».
     /// Кубическая карта (`texCUBE`); файл не кубический или не читается — чёрная.
     fn get_cube(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, stats: &mut Stats) -> wgpu::TextureView {
-        let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+        let key = Self::key(path);
         if let Some(found) = self.cubes.get(&key) {
             return found.clone();
         }
-        let view = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
+        let view = match loader::take_texture(&key).unwrap_or_else(|| dds::load(path)) {
             Ok(tex) if tex.faces == 6 => upload_texture(device, queue, &tex),
             Ok(_) => self.cube.clone(),
             Err(_) => {
@@ -3675,11 +3711,11 @@ impl TextureCache {
     }
 
     fn get(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, stats: &mut Stats) -> (wgpu::TextureView, bool) {
-        let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+        let key = Self::key(path);
         if let Some(found) = self.map.get(&key) {
             return found.clone();
         }
-        let entry = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
+        let entry = match loader::take_texture(&key).unwrap_or_else(|| dds::load(path)) {
             Ok(tex) => {
                 let has_alpha = tex.has_alpha();
                 (upload_texture(device, queue, &tex), has_alpha)

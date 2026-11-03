@@ -82,6 +82,11 @@ pub struct ShopView {
 }
 
 impl ShopView {
+    /// Прототипы товаров в списке (модели окон для них читаются заранее — `Inventory::prefetch_models`).
+    pub fn ware_prototypes(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().filter_map(|r| r.proto.as_deref())
+    }
+
     /// Собрать окно из `WorkshopWnd.xml` (`SaleWnd::GameDataSetup`, `CreateTabItem`,
     /// `WareWnd::CreateFromPattern`, `WareItem::LoadPattern`) — отцепленным.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<ShopView> {
