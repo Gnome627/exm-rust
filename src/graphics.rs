@@ -79,7 +79,7 @@ pub struct Graphics {
     pub god_rays: bool,
     pub god_rays_power: u32,
     pub lighting: Lighting,
-    /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; 100 — по умолчанию): доля земли в общем свете моделей.
+    /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; по умолчанию — [`AMBIENT_DEFAULT`]): доля земли в общем свете моделей.
     pub lighting_power: u32,
     pub reflections: Reflections,
     pub lights: Lights,
@@ -106,21 +106,23 @@ pub struct Graphics {
 }
 
 /// Пределы силы Ground Ambient, %; строка окна — флажок и ползунок, как у лучей (пользователь 02.11.2026). До 200% —
-/// №124 (пользователь 03.11.2026); 100 — по умолчанию, общий свет моделей наполовину от земли, 200 — целиком (№126).
+/// №124 (пользователь 03.11.2026); 100 — общий свет моделей наполовину от земли, 200 — целиком (№126); по умолчанию — 125 (№132).
 pub const AMBIENT_MIN: u32 = 10;
 pub const AMBIENT_MAX: u32 = 200;
-pub const AMBIENT_DEFAULT: u32 = 100;
+pub const AMBIENT_DEFAULT: u32 = 125;
 
 /// Пределы дальности детальных теней, м (№124, пользователь 03.11.2026: «максимум — 100 м»); шаг ползунка — 10 м.
 /// 40 — ближний каскад до опции, тени как раньше.
 pub const SHADOW_DIST_MIN: u32 = 40;
 pub const SHADOW_DIST_MAX: u32 = 100;
 pub const SHADOW_DIST_STEP: u32 = 10;
+/// По умолчанию (№132, настройки пользователя).
+pub const SHADOW_DIST_DEFAULT: u32 = 80;
 
-/// Пределы силы сумеречных лучей, %; 100 — сила 0.0.0.127, по умолчанию в 1,8 раза слабее (пользователь 02.11.2026).
+/// Пределы силы сумеречных лучей, %; 100 — сила 0.0.0.127, по умолчанию в 2 раза слабее (пользователь 02.11.2026, 50 — №132).
 pub const GOD_RAYS_MIN: u32 = 10;
 pub const GOD_RAYS_MAX: u32 = 100;
-pub const GOD_RAYS_DEFAULT: u32 = 55;
+pub const GOD_RAYS_DEFAULT: u32 = 50;
 
 /// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора.
 pub const FPS_MIN: u32 = 60;
@@ -131,20 +133,26 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        Graphics { water_improved: false, god_rays: false, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Original, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, lights: Lights::Original, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: false, bg_fps: 60, fog: Fog::Original, shadow_distance: SHADOW_DIST_MIN }
+        // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132).
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT }
     }
 }
 
 /// Опция списком в окне видео.
 pub struct Choice {
-    /// Ключ в `exm_profile/config.xml`.
+    /// Ключ в `exm_profile/config.xml`; он же — номер подписи в строках движка (`strings.rs`), а `ключ.номер` — значения.
     pub key: &'static str,
-    pub label: &'static str,
+    /// Значения по-русски (как в `strings::STRINGS`); окно показывает [`value_name`].
     pub values: &'static [&'static str],
     pub get: fn(&Graphics) -> usize,
     pub set: fn(&mut Graphics, usize),
     /// Значение доступно на этом компьютере (MSAA 8× умеет не всякая видеокарта); недоступные окно не показывает.
     pub allowed: fn(usize) -> bool,
+}
+
+/// Подпись значения опции в окне — из строк движка.
+pub fn value_name(c: &Choice, i: usize) -> String {
+    crate::strings::tr(&format!("{}.{i}", c.key)).to_string()
 }
 
 impl Choice {
@@ -159,10 +167,10 @@ fn always(_: usize) -> bool {
 }
 
 pub const CHOICES: &[Choice] = &[
-    Choice { key: "exm_sun", label: "Солнце", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
+    Choice { key: "exm_sun", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
     Choice {
         key: "exm_reflections",
-        label: "Отражения",
+       
         values: &["Cubemap", "Небо", "SSR"],
         get: |g| g.reflections as usize,
         set: |g, i| {
@@ -176,7 +184,7 @@ pub const CHOICES: &[Choice] = &[
     },
     Choice {
         key: "exm_lights",
-        label: "Источники света",
+       
         values: &["Оригинальные", "Улучшенные"],
         get: |g| (g.lights == Lights::Improved) as usize,
         set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
@@ -184,25 +192,25 @@ pub const CHOICES: &[Choice] = &[
     },
     Choice {
         key: "exm_antialiasing",
-        label: "Сглаживание",
+       
         values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x"],
         get: |g| SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2),
         set: |g, i| g.antialiasing = SAMPLE_COUNTS[i.min(SAMPLE_COUNTS.len() - 1)],
         allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
     },
-    Choice { key: "exm_bloom", label: "Блум", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
+    Choice { key: "exm_bloom", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
     Choice {
         key: "exm_filtering",
-        label: "Фильтрация текстур",
+       
         values: &["Билинейная", "Трилинейная", "Анизотропная 2x", "Анизотропная 4x", "Анизотропная 8x", "Анизотропная 16x"],
         get: |g| (g.filtering as usize).min(FILTERING.len() - 1),
         set: |g, i| g.filtering = i.min(FILTERING.len() - 1) as u32,
         allowed: always,
     },
-    Choice { key: "exm_water", label: "Вода", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
+    Choice { key: "exm_water", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
     Choice {
         key: "exm_fog",
-        label: "Туман",
+       
         values: &["Оригинальный", "Объёмный"],
         get: |g| (g.fog == Fog::Volumetric) as usize,
         set: |g, i| g.fog = if i == 1 { Fog::Volumetric } else { Fog::Original },

@@ -258,7 +258,7 @@ impl Net {
             for (_, k) in refused.iter().filter(|(id, k)| *id == st.me && k.counter == crate::netchest::CHESTS) {
                 if crate::netchest::refused(&mut sh.world, &mut sh.net_chest, k.x) {
                     println!("сеть {now:.1} с: ящик {}: {} уже забрал другой игрок", k.building, k.proto);
-                    sh.messages.push(crate::script::Message { important: false, by_id: false, text: "Этот предмет уже забрал другой игрок.".into(), params: Vec::new() });
+                    sh.messages.push(crate::script::Message { important: false, by_id: false, text: crate::strings::tr("net.chest_taken").into(), params: Vec::new() });
                 }
             }
             let st = &mut sh.net_shop;
@@ -446,10 +446,10 @@ impl Join {
         }
         let waited = self.since.elapsed();
         match self.net.session.state() {
-            net::State::Rejected => JoinStep::Failed(format!("Хост отказал: {}", self.net.rejected().unwrap_or_default())),
-            net::State::Closed => JoinStep::Failed("Связь с хостом потеряна.".into()),
-            net::State::Connecting if waited > JOIN_WAIT => JoinStep::Failed("Хост не отвечает.".into()),
-            net::State::Connecting => JoinStep::Wait("Подключение к хосту…".into()),
+            net::State::Rejected => JoinStep::Failed(crate::strings::trf("net.rejected", &[("text", &self.net.rejected().unwrap_or_default())])),
+            net::State::Closed => JoinStep::Failed(crate::strings::tr("net.closed").into()),
+            net::State::Connecting if waited > JOIN_WAIT => JoinStep::Failed(crate::strings::tr("net.no_answer").into()),
+            net::State::Connecting => JoinStep::Wait(crate::strings::tr("net.connecting").into()),
             net::State::Connected => {
                 if !self.asked {
                     self.asked = true;
@@ -462,12 +462,12 @@ impl Join {
                             (self.got, self.since) = (got, Instant::now());
                         }
                         if self.since.elapsed() > SNAP_STALL {
-                            return JoinStep::Failed("Хост перестал присылать мир.".into());
+                            return JoinStep::Failed(crate::strings::tr("net.world_stalled").into());
                         }
-                        JoinStep::Wait(format!("Загрузка мира хоста: {}%", got * 100 / total.max(1)))
+                        JoinStep::Wait(crate::strings::trf("net.world_loading", &[("p", &(got * 100 / total.max(1)))]))
                     }
-                    None if waited > SNAP_STALL => JoinStep::Failed("Хост не прислал мир.".into()),
-                    None => JoinStep::Wait("Хост сохраняет мир…".into()),
+                    None if waited > SNAP_STALL => JoinStep::Failed(crate::strings::tr("net.world_missing").into()),
+                    None => JoinStep::Wait(crate::strings::tr("net.world_saving").into()),
                 }
             }
         }

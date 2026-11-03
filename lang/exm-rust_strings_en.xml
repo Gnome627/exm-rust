@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- exm-rust engine strings, English. To use: put next to exm-rust.exe as exm-rust_strings.xml. Edit value only, keep id. -->
+<strings>
+	<string id="exm_sun" value="Sun" />
+	<string id="exm_sun.0" value="Off" />
+	<string id="exm_sun.1" value="On" />
+	<string id="exm_reflections" value="Reflections" />
+	<string id="exm_reflections.0" value="Cubemap" />
+	<string id="exm_reflections.1" value="Sky" />
+	<string id="exm_reflections.2" value="SSR" />
+	<string id="exm_lights" value="Light sources" />
+	<string id="exm_lights.0" value="Original" />
+	<string id="exm_lights.1" value="Enhanced" />
+	<string id="exm_antialiasing" value="Anti-aliasing" />
+	<string id="exm_antialiasing.0" value="Off" />
+	<string id="exm_antialiasing.1" value="MSAA 2x" />
+	<string id="exm_antialiasing.2" value="MSAA 4x" />
+	<string id="exm_antialiasing.3" value="MSAA 8x" />
+	<string id="exm_bloom" value="Bloom" />
+	<string id="exm_bloom.0" value="Off" />
+	<string id="exm_bloom.1" value="Low" />
+	<string id="exm_bloom.2" value="High" />
+	<string id="exm_filtering" value="Texture filtering" />
+	<string id="exm_filtering.0" value="Bilinear" />
+	<string id="exm_filtering.1" value="Trilinear" />
+	<string id="exm_filtering.2" value="Anisotropic 2x" />
+	<string id="exm_filtering.3" value="Anisotropic 4x" />
+	<string id="exm_filtering.4" value="Anisotropic 8x" />
+	<string id="exm_filtering.5" value="Anisotropic 16x" />
+	<string id="exm_water" value="Water" />
+	<string id="exm_water.0" value="Original" />
+	<string id="exm_water.1" value="Enhanced" />
+	<string id="exm_fog" value="Fog" />
+	<string id="exm_fog.0" value="Original" />
+	<string id="exm_fog.1" value="Volumetric" />
+	<string id="gfx.ambient" value="Ground Ambient" />
+	<string id="gfx.god_rays" value="God rays" />
+	<string id="gfx.shadow_dist" value="Detailed shadows" />
+	<string id="gfx.fps_limit" value="FPS limit" />
+	<string id="gfx.fps_bg" value="In background" />
+	<string id="gfx.metres" value=" m" />
+	<string id="gfx.fullscreen" value="Fullscreen" />
+	<string id="gfx.brightness" value="Brightness" />
+	<string id="game.day_cycle" value="Dynamic time of day" />
+	<string id="game.day_smooth" value="Continuous time of day" />
+	<string id="game.deform" value="Vehicle deformation: {v}%" />
+	<string id="game.fov" value="Field of view: {v}°" />
+	<string id="menu.respawn" value="Respawn" />
+	<string id="menu.respawn_in" value="Respawn (in {s} s)" />
+	<string id="menu.respawn_ask" value="Respawn next to the host? All your resources will be lost: vehicle, cargo and money. New vehicle: Bug01 and 100 coins." />
+	<string id="menu.net_mark" value="[Net] " />
+	<string id="menu.net_save" value="Network game" />
+	<string id="newgame.title" value="New game" />
+	<string id="newgame.mode" value="Game mode" />
+	<string id="newgame.single" value="Single player" />
+	<string id="newgame.host" value="Co-op: host" />
+	<string id="newgame.join" value="Co-op: join" />
+	<string id="newgame.nick" value="Nickname" />
+	<string id="newgame.addr" value="Host address (IP)" />
+	<string id="newgame.port" value="Port" />
+	<string id="newgame.password" value="Password" />
+	<string id="newgame.id" value="Player ID" />
+	<string id="newgame.first" value="first time" />
+	<string id="newgame.net_save" value="Network save" />
+	<string id="newgame.resume" value="continue" />
+	<string id="newgame.avatar" value="Avatar" />
+	<string id="newgame.avatar_pick" value="Choose…" />
+	<string id="newgame.avatar_change" value="{model} — change" />
+	<string id="newgame.start" value="Start" />
+	<string id="newgame.err_nick" value="Enter a nickname." />
+	<string id="newgame.err_addr" value="Enter the host address (IP)." />
+	<string id="newgame.err_port" value="Port must be a number from 1 to 65535." />
+	<string id="newgame.err_host_password" value="Set a session password: a host cannot be created without it." />
+	<string id="newgame.err_password" value="Enter the session password." />
+	<string id="newgame.err_no_id" value="Enter your player ID or tick “first time”." />
+	<string id="newgame.err_id" value="Player ID must be exactly 4 characters: Latin letters and digits." />
+	<string id="newgame.err_bad_id" value="Player ID {id}: 4 characters A-Z0-9 required." />
+	<string id="newgame.err_host" value="Could not create the game: {e}." />
+	<string id="newgame.err_join" value="Could not connect: {e}." />
+	<string id="newgame.wait_cancel" value="{text} (OK — cancel)" />
+	<string id="avatar.title" value="Avatar" />
+	<string id="avatar.model" value="Model" />
+	<string id="avatar.look" value="Look" />
+	<string id="avatar.skin" value="Skin" />
+	<string id="avatar.random" value="Random" />
+	<string id="avatar.done" value="Done" />
+	<string id="avatar.of" value="{n} of {total}" />
+	<string id="avatar.of_total" value="of {total}" />
+	<string id="avatar.mask" value="Mask: {m}" />
+	<string id="avatar.man" value="Man ({region})" />
+	<string id="avatar.woman" value="Woman ({region})" />
+	<string id="netplayers.title" value="Players" />
+	<string id="netplayers.teleport" value="Teleport to host" />
+	<string id="netplayers.triggers" value="Guests activate triggers" />
+	<string id="netplayers.in_game" value="in game" />
+	<string id="netplayers.off" value="disconnected" />
+	<string id="net.connecting" value="Connecting to host…" />
+	<string id="net.rejected" value="Host refused: {text}" />
+	<string id="net.closed" value="Connection to host lost." />
+	<string id="net.no_answer" value="Host does not respond." />
+	<string id="net.world_loading" value="Loading host world: {p}%" />
+	<string id="net.world_stalled" value="Host stopped sending the world." />
+	<string id="net.world_missing" value="Host did not send the world." />
+	<string id="net.world_saving" value="Host is saving the world…" />
+	<string id="net.joined" value="{nick} has joined your journey" />
+	<string id="net.left" value="{nick} disconnected" />
+	<string id="net.lost" value="Connection to host lost: {why}" />
+	<string id="net.skip_host_only" value="Only the host can skip the cutscene" />
+	<string id="net.host_dead" value="The host died — waiting for them to load the game." />
+	<string id="net.at_exit" value="You are at the exit — waiting for the others." />
+	<string id="net.all_here" value="Everyone is here — let's go." />
+	<string id="net.follow" value="{nick} started travelling — drive to them ({d} m away)." />
+	<string id="net.host_waits" value="The host is waiting at the exit — drive to them ({d} m away)." />
+	<string id="net.waiting" value="Waiting for players at the exit: {n} of {total} here." />
+	<string id="net.waiting_cancel" value="Waiting for players at the exit: {n} of {total} here. Esc — cancel travel." />
+	<string id="net.started" value="You started travelling — waiting for the others ({n} here). Esc — cancel." />
+	<string id="net.pass_cancelled" value="Travel cancelled." />
+	<string id="net.chest_taken" value="Another player has already taken this item." />
+	<string id="net.sold_out" value="This item is already sold out." />
+	<string id="net.bought" value="Another player has already bought this item." />
+	<string id="net.busy" value="Player {nick} is using this right now." />
+	<string id="net.no_reply" value="The host did not reply — try again." />
+	<string id="net.garage_busy" value="busy" />
+	<string id="bar.waits_hero" value="This character is waiting for the Hero" />
+	<string id="console.no_map" value="No map {name}" />
+	<string id="console.no_scripts" value="Scripts are not loaded" />
+	<string id="console.no_save" value="No save {path}" />
+	<string id="console.saved" value="Saved to {path}" />
+</strings>

@@ -49,11 +49,11 @@ pub fn models(game: &Game) -> Vec<String> {
 /// Подпись модели в списке: «Мужчина (r1)», «Женщина (r2)», «Маска: lisa».
 pub fn title(model: &str) -> String {
     if let Some(m) = model.strip_prefix("mask_") {
-        return format!("Маска: {m}");
+        return trf("avatar.mask", &[("m", &m)]);
     }
     match model.split_once('_') {
-        Some((region, "man")) => format!("Мужчина ({region})"),
-        Some((region, "woman")) => format!("Женщина ({region})"),
+        Some((region, "man")) => trf("avatar.man", &[("region", &region)]),
+        Some((region, "woman")) => trf("avatar.woman", &[("region", &region)]),
         _ => model.to_string(),
     }
 }
@@ -114,7 +114,7 @@ impl Menu {
             m.register(game, id);
             id
         };
-        copy(self, title_pat, "", "Аватар", Rect::new(left, y0 + 32.0, inner, 70.0));
+        copy(self, title_pat, "", tr("avatar.title"), Rect::new(left, y0 + 32.0, inner, 70.0));
         let view = portrait.map(|p| {
             let id = copy(self, p, "wndAvatarView", "", Rect::new(cx - 170.0, y0 + 112.0, 340.0, 320.0));
             // Поясной кадр образца, как портреты в баре: анфас, не вращается. Модель вдвое дальше и вдвое крупнее —
@@ -131,10 +131,10 @@ impl Menu {
             m.ui.wnds[id].format = format;
             id
         });
-        lbl(self, "Модель", Rect::new(left, rows[0], field_x - left - 16.0, 36.0), text::TF_RIGHT);
+        lbl(self, tr("avatar.model"), Rect::new(left, rows[0], field_x - left - 16.0, 36.0), text::TF_RIGHT);
         let model_cb = Some(copy(self, cb, "cbAvatarModel", "", Rect::new(field_x, rows[0], FIELD_W, 51.0)));
         // Облик: поле номера (образец — поле имени нового профиля) и «из N».
-        lbl(self, "Облик", Rect::new(left, rows[1], field_x - left - 16.0, 51.0), text::TF_RIGHT);
+        lbl(self, tr("avatar.look"), Rect::new(left, rows[1], field_x - left - 16.0, 51.0), text::TF_RIGHT);
         let cfg_edit = self.new_profile_wnd.and_then(|w| self.ui.find(w, "editName")).map(|e| {
             let mut c = self.ui.wnds[e].clone();
             (c.children, c.name, c.caption, c.bounds) = (Vec::new(), "editAvatarCfg".into(), String::new(), Rect::new(field_x, rows[1], 120.0, 51.0));
@@ -146,7 +146,7 @@ impl Menu {
         let cfg_lbl = lbl(self, "", Rect::new(field_x + 136.0, rows[1], FIELD_W - 136.0, 51.0), text::TF_LEFT);
         // Скин: ◄ номер из скольких ► (скинов мало).
         let y = rows[2];
-        lbl(self, "Скин", Rect::new(left, y, field_x - left - 16.0, 51.0), text::TF_RIGHT);
+        lbl(self, tr("avatar.skin"), Rect::new(left, y, field_x - left - 16.0, 51.0), text::TF_RIGHT);
         for (name, caption, x) in [("btnSkinPrev", "<", field_x), ("btnSkinNext", ">", field_x + FIELD_W - 60.0)] {
             let b = copy(self, btn, name, "", Rect::new(x, y + 3.0, 60.0, 45.0));
             if let Some(wd) = self.widgets.get_mut(&b) {
@@ -159,7 +159,7 @@ impl Menu {
             copy(self, s, "", "", Rect::new(left, y0 + 102.0, inner, 3.0));
         }
         let (bw, by) = (self.ui.wnds[btn].bounds.w, y0 + 656.0);
-        for (name, caption, x) in [("btnAvatarRandom", "Случайно", cx - 10.0 - bw), ("btnAvatarOk", "Готово", cx + 10.0)] {
+        for (name, caption, x) in [("btnAvatarRandom", tr("avatar.random"), cx - 10.0 - bw), ("btnAvatarOk", tr("avatar.done"), cx + 10.0)] {
             let b = copy(self, btn, name, "", Rect::new(x, by, bw, 45.0));
             self.ui.wnds[b].tip.clear();
             if let Some(wd) = self.widgets.get_mut(&b) {
@@ -215,10 +215,10 @@ impl Menu {
         }
         self.set_combo(cb, names, sel);
         if let Some(l) = skin_lbl {
-            self.ui.wnds[l].caption = format!("{} из {skins}", a.skin + 1);
+            self.ui.wnds[l].caption = trf("avatar.of", &[("n", &(a.skin + 1)), ("total", &skins)]);
         }
         if let Some(l) = cfg_lbl {
-            self.ui.wnds[l].caption = format!("из {cfgs}");
+            self.ui.wnds[l].caption = trf("avatar.of_total", &[("total", &cfgs)]);
         }
         // Поле облика — номером, если в нём не он же (набираемое руками не трогается).
         if self.edit_text(cfg_edit).trim().parse::<usize>().ok() != Some(a.cfg + 1) {

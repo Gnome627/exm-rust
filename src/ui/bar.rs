@@ -32,7 +32,7 @@ struct NpcButton {
 }
 
 /// Пометка под именем человека, с которым гостю говорить нельзя (`MULTYPLAYER-TODO.md`, «NPC и квесты»).
-pub const WAITS_HERO: &str = "Персонаж ожидает Героя";
+pub const WAITS_HERO: &str = "bar.waits_hero";
 /// Такой человек приглушён: портрет темнее, имя и пометка серые.
 const MUTED_PORTRAIT: u32 = 0xFF60_6060;
 const MUTED_TEXT: u32 = 0xFF80_8080;
@@ -151,7 +151,7 @@ impl BarView {
                 let mut note = ui.wnds[name].clone();
                 note.class = "Wnd".into();
                 note.style = (note.style | WS_NOFRAME) & !WS_DISABLE;
-                note.caption = WAITS_HERO.into();
+                note.caption = crate::strings::tr(WAITS_HERO).into();
                 note.format = text::TF_CENTER;
                 note.bounds.y += note.bounds.h + 2.0;
                 note.client_edges = [0.0; 4];
@@ -161,7 +161,7 @@ impl BarView {
             }
             self.buttons.push(NpcButton { npc, wnd, name, portrait, caption, waits_hero });
         }
-        let names: Vec<String> = self.buttons.iter().map(|b| if b.waits_hero { format!("{} ({WAITS_HERO})", b.caption) } else { b.caption.clone() }).collect();
+        let names: Vec<String> = self.buttons.iter().map(|b| if b.waits_hero { format!("{} ({})", b.caption, crate::strings::tr(WAITS_HERO)) } else { b.caption.clone() }).collect();
         println!("бар: люди {names:?}");
     }
 
