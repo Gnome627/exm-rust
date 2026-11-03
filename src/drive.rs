@@ -11168,6 +11168,13 @@ impl Drive {
     }
 
     pub fn zoom_camera(&mut self, steps: f32) {
+        // Свободная камера: колесо — скорость полёта, ×1,25 за щелчок (#84, просьба тестировщика; у оригинала колесо
+        // и в полёте меняет только дальность камеры следования, а скорость — `camSpeed` консолью).
+        if self.camera_mode == CameraMode::Fly {
+            self.fly_speed = (self.fly_speed * 1.25f32.powf(steps)).clamp(1.0, 5000.0);
+            println!("камера: скорость полёта {:.0} м/с", self.fly_speed);
+            return;
+        }
         self.desired = (self.desired - steps * 2.0).clamp(3.0, self.player.camera.1);
     }
 
