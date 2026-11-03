@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod ao;
+mod ripples;
 mod contour;
 mod godrays;
 pub mod film;
@@ -1852,7 +1853,9 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
+        // Габариты видимого — след на воде (`ripples.rs`).
+        let bounds = model.visible_bounds().map_or([Vec3::from(model.bbox_min), Vec3::from(model.bbox_max)], |(a, b)| [Vec3::from(a), Vec3::from(b)]);
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds });
         self.dynamic_keys.push((key, radius));
         self.dynamic_world.push(Mat4::IDENTITY);
         self.dynamic_effects.push(Default::default());
@@ -2274,6 +2277,11 @@ impl Renderer {
     /// Разовый эффект в мире (`PhysicBody::CreateEffectNode`, `CreateEffectTTLed`): частицы заготовки; без времени жизни
     /// узел уходит сам, когда опустеет.
     pub fn spawn_effect(&mut self, game: &Game, effect: &str, at: Mat4, ttl: Option<f32>) {
+        // Снаряд ушёл в воду (`CollideShellAndWater`) — ямка в ряби улучшенной воды (`ripples.rs`); у пуль мельче.
+        if effect.contains("WATERSPLASH") {
+            let small = effect.contains("MACHINEGUN") || effect.contains("BULLET");
+            self.water.ripples.splash(at.w_axis.truncate(), if small { 0.3 } else { 0.9 }, if small { 0.08 } else { 0.3 });
+        }
         let Some(p) = self.effects_lib.prefab(effect) else { return };
         let ids = p.particle_ids(self.next_effect as u32).to_vec();
         self.next_effect += 1;
@@ -2656,7 +2664,7 @@ impl Renderer {
             let old = std::mem::replace(c, Mat4::from_scale(Vec3::ZERO).to_cols_array());
             self.lights.moved(&old, c, radius);
         }
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
         // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
         // не уходит (её не отпускают).
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
@@ -3325,6 +3333,15 @@ impl Renderer {
             .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
             .flatten();
         let refract = refract_rect.is_some();
+        // Рябь от объектов в улучшенной воде (`ripples.rs`): показанные подвижные модели — с габаритами.
+        let bodies = self
+            .dynamic
+            .iter()
+            .zip(&self.dynamic_world)
+            .enumerate()
+            .filter(|(_, (m, _))| m.instance_count == 1)
+            .map(|(i, (m, w))| (i, *w, m.bounds));
+        self.water.ripple_frame(&self.queue, camera, bodies, refract);
         self.water.prepare(&self.queue, self.graphics.water_improved, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
@@ -3426,6 +3443,7 @@ impl Renderer {
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.water.ripples.encode(&mut encoder);
         if let Some(t) = self.gpu_timer.as_mut() {
             t.begin_frame();
             t.mark(&mut encoder, "начало");
