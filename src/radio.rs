@@ -96,7 +96,9 @@ impl Radio {
             self.channel = None;
         }
         let (sound, kind) = self.queue.pop_front()?;
-        if self.now_ms - self.last[kind as usize] < 10000.0 || !normal {
+        // Ползунок «Количество реплик в бою» на нуле — радио молчит (решение пользователя 03.11.2026, #83): у оригинала
+        // вероятность 0 всё равно пропускает выпавший 0 (`rand() % 100 > 0`) — каждая сотая реплика звучала.
+        if self.now_ms - self.last[kind as usize] < 10000.0 || !normal || coeff <= 0.0 {
             return None;
         }
         let (probability, count) = {
@@ -132,5 +134,16 @@ mod tests {
         assert!(file.exists() && !text.is_empty());
         r.message(1002, RM_NOTICE, "enemy_first_see_other");
         assert!(r.next(5.0, false, true, 1.0).is_none());
+    }
+
+    /// #83: «частота реплик» 0 — ни одной реплики, даже когда `rand() % 100` выпадает 0.
+    #[test]
+    fn zero_coeff_is_silent() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut r = Radio::new(&game);
+        for i in 0..1000 {
+            r.message(1002, RM_NOTICE, "enemy_first_see_other");
+            assert!(r.next(11.0, false, true, 0.0).is_none(), "реплика на шаге {i}");
+        }
     }
 }
