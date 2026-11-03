@@ -4127,6 +4127,12 @@ impl Drive {
         self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.state == crate::cinematic::State::ExitFadeIn)
     }
 
+    /// Видна панель затемнения катсцены (`IW_WND_CINEMA_FADE_PANEL`): пока она видна, окна импульсов не получают
+    /// (`TruxxUiManager::HandleImpulse`), хотя повторный пропуск в затемнении выхода уже вернул режим игры.
+    pub fn cinema_fade_shown(&self) -> bool {
+        self.cinema_view().fade.is_some()
+    }
+
     /// Пора меню гибели (`OnGameModeChanged`: из катсцены в игру при погибшем игроке): игрок погиб, облёт остова
     /// (`PlayerDead`) позван и кончился.
     pub fn death_menu_due(&self) -> bool {
