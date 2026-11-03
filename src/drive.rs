@@ -4066,9 +4066,24 @@ impl Drive {
         });
         let ground = self.physics.ground_for_vehicle(pos.x, pos.z).unwrap_or_else(|| level.terrain.height(pos.x, pos.z));
         let body = unit.car.body();
-        // Метр запаса на опускание: у Rapier начальное проникновение колёс в наклонный пол
-        // раскачивает длинную машину, а с безопасной высоты она садится штатно (issue #45).
-        self.physics.place_car(body, Vec3::new(pos.x, ground + hover + 1.0, pos.z), rot);
+        // Высота — как у оригинала (колесо + 0,1 м над опорой в точке), без прежнего метра запаса (issue #45): он ронял
+        // машину в катсценах, а тягач с прицепом гремел о землю (решение пользователя 03.11.2026, #78). Опора по правилу
+        // слоёв (`smartCollideWithTowns`) бывает ниже пола города (начало выезда из Сели — рельеф в 2,3 м под площадкой):
+        // ODE оригинала колёса из пола выталкивает мягко, а Rapier раскачивал Белаз до сотен км/ч. Колесо, ушедшее бы в
+        // пол (луч от верха колеса вниз), поднимает машину ровно на свою глубину.
+        let at = Vec3::new(pos.x, ground + hover, pos.z);
+        let turn = rot.unwrap_or_else(|| Quat::from_mat4(&place));
+        let lift = unit
+            .car
+            .wheel_bottoms_and_radii()
+            .into_iter()
+            .filter_map(|(b, r)| {
+                let bottom = at + turn * b;
+                let top = bottom + Vec3::Y * (2.0 * r);
+                self.physics.ray_distance(&unit.car, top, -Vec3::Y, 2.0 * r).map(|d| 2.0 * r - d)
+            })
+            .fold(0.0f32, f32::max);
+        self.physics.place_car(body, at + Vec3::Y * lift, rot);
     }
 
     /// Машина игрока едет по внешнему пути (`bIsMovingAlongExternalPath`): клавиши её не ведут.
@@ -5797,6 +5812,18 @@ impl Drive {
         let sh = &mut *sh;
         for id in std::mem::take(&mut sh.world.random_skins) {
             random_skin(game, &mut sh.world, &mut sh.rand, id, &[]);
+        }
+        // `SetSkin(машина:GetSkin())`, пока скин машины ждал выбора, — её выбранный скин (`World::skin_peek`).
+        sh.world.skin_peek = None;
+        for (o, src) in std::mem::take(&mut sh.world.skin_follow) {
+            let skin = sh.world.get(src).map_or(0, |e| e.skin);
+            let skin = match sh.world.skin_cache.parts(o) {
+                Some(parts) => crate::skins::set(&sh.world.skin_cache, parts, skin),
+                None => skin,
+            };
+            if let Some(e) = sh.world.get_mut(o) {
+                e.skin = skin;
+            }
         }
         let to_load = sh.world.skins_to_load.clone();
         for (n, id) in self.entities.iter().enumerate() {

@@ -1068,11 +1068,25 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 // Скин (`PhysicObj::GetSkin`, `SetSkin`; `Vehicle::SetRandomSkin`). Машину, про модели частей
                 // которой бой ещё не знает (только что создана), случайным скином наделит бой в своём шаге.
-                "GetSkin" => f!(move |lua, _: Variadic<Value>| Ok(shared(lua).borrow().world.get(id).map_or(0, |e| e.skin))),
+                "GetSkin" => f!(move |lua, _: Variadic<Value>| {
+                    let s = shared(lua);
+                    let w = &mut s.borrow_mut().world;
+                    let skin = w.get(id).map_or(0, |e| e.skin);
+                    if w.random_skins.contains(&id) {
+                        w.skin_peek = Some((id, skin));
+                    }
+                    Ok(skin)
+                }),
                 "SetSkin" => f!(move |lua, (_, skin): (Value, i32)| {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     let w = &mut sh.world;
+                    w.skin_follow.retain(|&(o, _)| o != id);
+                    if let Some((src, peeked)) = w.skin_peek.take() {
+                        if peeked == skin && src != id && w.random_skins.contains(&src) {
+                            w.skin_follow.push((id, src));
+                        }
+                    }
                     let skin = match w.skin_cache.parts(id) {
                         Some(parts) => crate::skins::set(&w.skin_cache, parts, skin),
                         None => skin,
