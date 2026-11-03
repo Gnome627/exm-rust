@@ -63,6 +63,13 @@ fn caustics(p: vec2<f32>, t: f32) -> f32 {
 // со смещением по наклону волн; свет гаснет по Беру — Ламберту отдельно по каналам на пути луча в воде и солнца до
 // дна; погасшее заменяет цвет толщи. У кромки толща стремится к нулю — вода сходит на нет без шва.
 fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, deep: vec3<f32>, env: vec3<f32>, spec: vec3<f32>, t: f32) -> vec3<f32> {
+    // Вода целиком в тумане — цвет тумана (дно под ней тоже в тумане). Куски за концом тумана кадр под воду не копирует
+    // (`WaterPass::screen_rect`): там пусто — чёрный цвет и глубина 0, и далёкая вода за краем карты с высоты ложилась
+    // чёрной полосой без тумана (№123).
+    let haze = fog_amount(world);
+    if (haze >= 1.0) {
+        return g.fog.rgb;
+    }
     let size = vec2<f32>(textureDimensions(refraction_depth));
     let to = world - g.camera.xyz;
     let dist = max(length(to), 0.001);
@@ -100,7 +107,6 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     let keep = transmit * (1.0 - f);
     // Дно в кадре уже в тумане своей глубины — туман поверхности ложится только на свою долю.
     let rest = deep * (1.0 - transmit) * (1.0 - f) + env * f + spec * edge;
-    let haze = fog_amount(world);
     var color = bottom * keep + rest * (1.0 - haze) + g.fog.rgb * haze * (1.0 - keep);
     // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
     let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
