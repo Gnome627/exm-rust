@@ -431,6 +431,25 @@ impl Audio {
         }
     }
 
+    /// Щелчки передач (№135, у оригинала молчат): звук эффекта `GearShiftSound` — в группе мотора `ENGINE` (затухание и
+    /// громкость эффектов — как у мотора) с усилением ×4 на 100% опции. В `sounds.xml` у `S_GEAR_SHIFT01` группы нет (общая
+    /// 3D, множитель 100 против 150 у мотора), а пик файла 2905 против 16–31 тысяч у `*_engine_noise_high`: без этого щелчок
+    /// на 20–25 дБ тише мотора и не слышен.
+    pub fn gear_shifts(&mut self, shifts: Vec<(String, Vec3)>, percent: u32) {
+        if self.mute_world {
+            return;
+        }
+        let group = self.sound.group("ENGINE").unwrap_or(crate::sound::GROUP_3D);
+        let gain = 4.0 * percent as f32 / 100.0;
+        for (effect, at) in shifts {
+            let Some(p) = self.effects.prefab(&effect) else { continue };
+            let ids: Vec<String> = p.sounds(0).iter().map(|s| s.id.clone()).collect();
+            for id in ids {
+                self.sound.play_gained(&id, group, Some(at), gain);
+            }
+        }
+    }
+
     /// `Vehicle::PlaySoundOnRechargeWeapon`: `S_RECHARGE_WEAPON` двумерно, если прежний уже отзвучал.
     pub fn recharge(&mut self) {
         if self.recharge.is_some_and(|c| self.sound.is_playing(c)) {

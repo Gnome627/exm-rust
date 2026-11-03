@@ -492,6 +492,15 @@ impl Sound {
         self.play_file(&file, item.group, at, looped)
     }
 
+    /// Разовый звук `sounds.xml` в чужой группе и с усилением (может быть больше 1) — для своих звуков движка, которых
+    /// оригинал не играет и громкость которых в данных не подобрана (щелчок передач, №135).
+    pub fn play_gained(&mut self, id: &str, group: usize, at: Option<Vec3>, gain: f32) -> Option<u64> {
+        let item = self.items.get(&id.to_ascii_lowercase())?.clone();
+        let ch = self.play_file(item.files.first()?, group, at, false)?;
+        self.with(ch, |v| v.volume = gain.max(0.0));
+        Some(ch)
+    }
+
     pub fn set_position(&self, ch: u64, at: Vec3) {
         self.with(ch, |v| v.at = Some(at));
     }
