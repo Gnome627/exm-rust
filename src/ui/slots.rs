@@ -298,7 +298,9 @@ fn gun_edges(game: &Game, world: &World, parent_proto: &str, resource: &str, lps
             edges.push(e);
         }
     };
-    for lp in lps {
+    // `NO_LP` — не кость модели: `GetBoneBounds(-1)` оригинала по исходнику не установлен, окно
+    // гнезда спецоружия рисуется без сектора, как до чтения `NO_LP`.
+    for lp in lps.iter().filter(|lp| *lp != crate::generator::NO_LP) {
         let (left, right) = match (&model, gun) {
             (Some(m), true) => {
                 let (min, max) = m.load_point_limits(lp);

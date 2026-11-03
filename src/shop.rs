@@ -861,6 +861,26 @@ mod tests {
         assert!(town_buys_for(&game, &world, shop, "potato") > 0);
     }
 
+    /// Гнездо спецоружия без `lpName` требует у кузова точку `NO_LP`: на Жуке с `bugCargo01` мины
+    /// не встают (значок «не подходит»), с `bugCargo02` — встают; на Круизёре гнезда нет вовсе.
+    #[test]
+    fn special_weapon_needs_basket_no_lp() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let dir = game.root.join("data/maps/r1m1");
+        let mut world = World::load(&game, &dir, "r1m1", 4096.0);
+        let mine = world.create("minePusher");
+        let gun = world.create("hornet01");
+        let mut parts = crate::generator::default_parts(&game, "r1m1_bug01");
+        assert_eq!(parts.get("BASKET").map(String::as_str), Some("bugCargo01"));
+        assert!(!fits_vehicle(&game, &world, mine, "r1m1_bug01", &parts));
+        assert!(fits_vehicle(&game, &world, gun, "r1m1_bug01", &parts));
+        parts.insert("BASKET".into(), "bugCargo02".into());
+        assert!(fits_vehicle(&game, &world, mine, "r1m1_bug01", &parts));
+        let cruiser = crate::generator::default_parts(&game, "Cruiser01");
+        assert!(!fits_vehicle(&game, &world, mine, "Cruiser01", &cruiser));
+    }
+
     /// Прилавок орудий Южного: три гаджета из сцены, орудия генератора `gunTownSouthGenerator` до
     /// 15 предметов, гаджеты — после орудий (сортировка по типу ресурса); на части орудий —
     /// аффиксы `townaffixGenerator`, и цена у них своя.
