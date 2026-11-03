@@ -44,6 +44,9 @@ pub struct Settings {
     /// «Динамическая смена времени суток» вкладки «Игра» (своё, у оригинала нет; `EXM_DAY_CYCLE`): время суток
     /// сменяется само и плавно по игровому времени, а не ступенью при выезде из города. По умолчанию включена.
     pub day_cycle: bool,
+    /// «Плавная смена времени суток» под ней (issue #72, решение пользователя 03.11.2026; `EXM_DAY_SMOOTH`): переход
+    /// растянут на весь цикл — сутки меняются всегда. Действует только при динамической смене; по умолчанию выключена.
+    pub day_smooth: bool,
     /// Угол обзора камеры игрока по горизонтали, градусы (`exm_fov` в `config.xml`, issue #67, решение пользователя
     /// 02.11.2026: ползунок вкладки «Игра», катсцены не трогает). По умолчанию — `fov` из `config.cfg`, как у оригинала.
     pub fov: f32,
@@ -164,6 +167,7 @@ impl Settings {
             help_shown: Default::default(),
             ware_full: false,
             day_cycle: true,
+            day_smooth: false,
             fov: num("fov", 90.0),
             deform: true,
             deform_power: crate::deform::POWER_DEFAULT,
@@ -192,6 +196,7 @@ impl Settings {
         self.help_shown.clear();
         self.ware_full = false;
         self.day_cycle = true;
+        self.day_smooth = false;
         (self.coop_teleport, self.coop_triggers) = (true, true);
         (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(game, profile)) {
@@ -225,6 +230,7 @@ impl Settings {
             "PP_AUTOHELP_ENABLED" => self.autohelp = b,
             "PP_WARELIST_MODE" => self.ware_full = v == "0",
             "EXM_DAY_CYCLE" => self.day_cycle = b,
+            "EXM_DAY_SMOOTH" => self.day_smooth = b,
             "exm_fov" => self.fov = f.unwrap_or(self.fov),
             "exm_deform" => self.deform = b,
             "exm_deform_power" => self.deform_power = f.map_or(self.deform_power, |x| x.max(0.0) as u32),
@@ -300,7 +306,7 @@ impl Settings {
         let d = own_dir(root, profile);
         std::fs::create_dir_all(&d)?;
         let mut shown: String = self.help_shown.iter().map(|h| format!("\n\tPP_{h}=\"1\"")).collect();
-        shown += &format!("\n\tEXM_DAY_CYCLE=\"{}\"", self.day_cycle as u8);
+        shown += &format!("\n\tEXM_DAY_CYCLE=\"{}\"\n\tEXM_DAY_SMOOTH=\"{}\"", self.day_cycle as u8, self.day_smooth as u8);
         shown += &format!("\n\tEXM_COOP_TELEPORT=\"{}\"\n\tEXM_COOP_TRIGGERS=\"{}\"", self.coop_teleport as u8, self.coop_triggers as u8);
         shown += &format!("\n\tEXM_COOP_MODE=\"{}\"\n\tEXM_COOP_AVATAR=\"{}\"", self.coop_mode, self.coop_avatar.replace('"', ""));
         for (i, v) in self.coop.iter().enumerate() {

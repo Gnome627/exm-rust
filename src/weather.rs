@@ -13,6 +13,12 @@
 //! В одиночной — так же при опции «Динамическая смена времени суток» (`Settings::day_cycle`, по умолчанию включена);
 //! выключена — как у оригинала. Фонари в плавной смене зажигаются в её начале, гаснут в конце (`lamps`).
 //!
+//! «Плавная смена времени суток» (issue #72, решение пользователя 03.11.2026; флажок под динамической сменой,
+//! `Settings::day_smooth`) растягивает переход на весь цикл (`set_smooth`): опоры — середины периодов суток, между
+//! соседними опорами цвета, солнце, тени, звёзды, фонари, лайтмап и облака смешиваются по игровым часам — сутки
+//! меняются всегда. Внутри периода его собственный вид преобладает (доля ≥ 0,5), и метка `day_time` (сообщения,
+//! фары, постэффект) с картинкой не спорит.
+//!
 //! Погода карты — случайная из тех, что есть и в `weather.xml`, и в её `weatherdetail.xml`;
 //! гроза (`WeatherThunderstorm`) время от времени вспыхивает молнией: цвета на миг белеют и за
 //! `m_thunderWorktime` мс возвращаются. Ветер раз в `windChangeVelTime` секунд меняет силу, раз в
@@ -278,6 +284,15 @@ impl Sun {
 /// Сколько секунд идёт плавная смена времени суток в сети.
 pub const FADE_SECONDS: f32 = 30.0;
 
+/// Смена времени суток на весь цикл (issue #72): соседние опоры (время суток `a` → `b`, погода `kind`) и доля `b`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Smooth {
+    pub kind: usize,
+    pub a: usize,
+    pub b: usize,
+    pub t: f32,
+}
+
 /// Плавная смена времени суток: то, что было видно в её начале, и доля нового (0…1).
 struct Fade {
     colors: [Vec3; 7],
@@ -311,6 +326,8 @@ pub struct Weather {
     pub screen_width: u32,
     /// Идёт плавная смена времени суток (только в сети).
     fade: Option<Fade>,
+    /// Смена на весь цикл (issue #72): пока она есть, вид — смесь соседних опор, а `fade` не заводится.
+    smooth: Option<Smooth>,
     /// Время суток взято из сейва (`load_state`): при плавной смене первый шаг ставит время суток по часам сразу, без
     /// перехода и сообщения (№54).
     pub from_save: bool,
@@ -344,7 +361,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, from_save: false };
+        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false };
         w.set_active(current);
         Some(w)
     }
@@ -430,6 +447,11 @@ impl Weather {
         if next == self.day_time {
             return false;
         }
+        if self.smooth.is_some() {
+            // Вид идёт по часам сам (`set_smooth`), меняется только метка.
+            self.day_time = next;
+            return true;
+        }
         let colors = std::array::from_fn(|i| self.base_color(i));
         let shadow = match self.shadow() {
             (true, s) => s,
@@ -442,14 +464,76 @@ impl Weather {
         true
     }
 
-    /// Доля нового времени суток в плавной смене (1 — смены нет): ею рендер смешивает лайтмап и облака с прежними.
+    /// Доля нового времени суток в плавной смене (1 — смены нет): ею рендер смешивает лайтмап и облака с прежними
+    /// (в смене на весь цикл — опоры `b` с опорой `a`).
     pub fn fade(&self) -> f32 {
+        if let Some(s) = self.smooth {
+            return s.t;
+        }
         self.fade.as_ref().map_or(1.0, |f| f.t)
+    }
+
+    /// Смена на весь цикл, если она идёт: соседние опоры и доля (рендер ставит по ним лайтмапы и облака).
+    pub fn smooth(&self) -> Option<Smooth> {
+        self.smooth
+    }
+
+    /// Смена на весь цикл (issue #72): `Some(часы)` — вид на эти часы, `None` — выключить. Выключение не прыгает: от
+    /// того, что видно, идёт обычный переход к метке (`fade`), лайтмап и облака метки рендер подмешивает (`stale`).
+    pub fn set_smooth(&mut self, time: Option<[i32; 5]>) {
+        match time {
+            Some(time) => {
+                let (a, b, t) = self.smooth_keys(time);
+                self.smooth = Some(Smooth { kind: self.current, a, b, t });
+                self.fade = None;
+            }
+            None => {
+                if self.smooth.is_none() {
+                    return;
+                }
+                let colors = std::array::from_fn(|i| self.base_color(i));
+                let fade = Fade { colors, sun: self.sun_dir(), shadow: self.shadow().1, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 };
+                self.smooth = None;
+                self.fade = Some(fade);
+                self.stale = true;
+            }
+        }
+        self.update_colors();
+    }
+
+    /// Опоры смены на весь цикл — середины периодов (восход, день, закат, ночь — ночь через полночь): между какими
+    /// временами суток часы и доля второго. Периоды разной длины, поэтому доля кусочная: от опоры до границы периодов
+    /// 0…0,5, от границы до следующей опоры 0,5…1 — на границе (смена метки `day_time`) виды поровну.
+    fn smooth_keys(&self, time: [i32; 5]) -> (usize, usize, f32) {
+        const DAY_SECONDS: f32 = 86400.0;
+        let secs = (time[2] + 60 * time[1] + 3600 * time[0]) as f32;
+        let t = &self.times;
+        let span = |from: f32, to: f32| (to - from).rem_euclid(DAY_SECONDS);
+        let half: [f32; 4] = std::array::from_fn(|i| span(t[i], t[(i + 1) % 4]) / 2.0);
+        for a in 0..4 {
+            let b = (a + 1) % 4;
+            let mid = t[a] + half[a];
+            let gone = span(mid, secs);
+            if gone < half[a] + half[b] {
+                let share = if gone < half[a] { gone / half[a].max(1.0) * 0.5 } else { 0.5 + (gone - half[a]) / half[b].max(1.0) * 0.5 };
+                return (a, b, share);
+            }
+        }
+        (self.day_time, self.day_time, 1.0)
+    }
+
+    /// Смешать по смене на весь цикл: значение опоры `a` с опорой `b`.
+    fn mix(&self, of: impl Fn(usize) -> f32) -> Option<f32> {
+        self.smooth.map(|s| of(s.a) + (of(s.b) - of(s.a)) * s.t)
     }
 
     /// Цвет погоды без вспышки молнии, с плавной сменой времени суток.
     fn base_color(&self, item: usize) -> Vec3 {
-        let c = self.kinds[self.current].colors[item][self.day_time];
+        let colors = &self.kinds[self.current].colors[item];
+        if let Some(s) = self.smooth {
+            return colors[s.a].lerp(colors[s.b], s.t);
+        }
+        let c = colors[self.day_time];
         self.fade.as_ref().map_or(c, |f| f.colors[item].lerp(c, f.t))
     }
 
@@ -509,6 +593,10 @@ impl Weather {
     }
 
     pub fn sun_dir(&self) -> Vec3 {
+        if let Some(s) = self.smooth {
+            let (a, b) = (self.sun.direction(s.a), self.sun.direction(s.b));
+            return a.lerp(b, s.t).normalize_or(b);
+        }
         let dir = self.sun.direction(self.day_time);
         self.fade.as_ref().map_or(dir, |f| f.sun.lerp(dir, f.t).normalize_or(dir))
     }
@@ -517,6 +605,9 @@ impl Weather {
     /// у `r1m2_rain` в `weather.xml` ночью `ShadowVisibility="1"`, а ночное солнце лежит на горизонте, и тени
     /// тянулись через весь кадр. В плавной смене невидимые тени — это сила 0: они проявляются и гаснут.
     pub fn shadow(&self) -> (bool, f32) {
+        if let Some(s) = self.mix(|d| self.shadow_at(d)) {
+            return (s > 0.0, s);
+        }
         let k = self.kind();
         let visible = k.shadow_visible[self.day_time] && self.day_time != NIGHT;
         let transparency = k.shadow_transparency[self.day_time];
@@ -533,19 +624,34 @@ impl Weather {
     /// фонари — вместе с ним; в плавной смене они зажигаются в её начале (смеркается сразу) и гаснут в конце (пока
     /// светает) — сила теней доходит до нуля только к концу перехода, и фонари полминуты не горели в темноте (№52).
     pub fn lamps(&self) -> bool {
+        if self.smooth.is_some() {
+            return self.lamp_glow() > 0.0;
+        }
         self.shadows_hidden() || self.fade.as_ref().is_some_and(|f| f.shadow <= 0.0)
     }
 
     /// Погода на время суток не показывает теней (ночь, ненастье с `ShadowVisibility="0"`).
     fn shadows_hidden(&self) -> bool {
+        self.hidden_at(self.day_time)
+    }
+
+    fn hidden_at(&self, day_time: usize) -> bool {
         let k = self.kind();
-        !(k.shadow_visible[self.day_time] && self.day_time != NIGHT)
+        !(k.shadow_visible[day_time] && day_time != NIGHT)
+    }
+
+    /// Сила теней времени суток без перехода (невидимые — 0).
+    fn shadow_at(&self, day_time: usize) -> f32 {
+        if self.hidden_at(day_time) { 0.0 } else { self.kind().shadow_transparency[day_time] }
     }
 
     /// Насколько тени гасят солнечный свет моделей (0…1). Вне смены — 1: у оригинала тень на модели — это просто нет
     /// солнца. В плавной смене тени проявляются и гаснут вместе с силой теней земли (`shadow`); без этой доли модели в
     /// первый же кадр перехода к утру теряли солнце в тени целиком, и тени появлялись разом (№55).
     pub fn shadow_presence(&self) -> f32 {
+        if let Some(v) = self.mix(|d| if self.hidden_at(d) { 0.0 } else { 1.0 }) {
+            return v;
+        }
         let s = if self.shadows_hidden() { 0.0 } else { 1.0 };
         self.fade.as_ref().map_or(s, |f| f.presence + (s - f.presence) * f.t)
     }
@@ -553,23 +659,37 @@ impl Weather {
     /// Накал фонарей (0…1): у оригинала они зажигаются и гаснут ступенью; в плавной смене их свет разгорается за
     /// переход к темноте и меркнет за переход к свету, а сами фонари горят, пока накал не дошёл до нуля (`lamps`, №55).
     pub fn lamp_glow(&self) -> f32 {
+        if let Some(v) = self.mix(|d| if self.hidden_at(d) { 1.0 } else { 0.0 }) {
+            return v;
+        }
         let s = if self.shadows_hidden() { 1.0 } else { 0.0 };
         self.fade.as_ref().map_or(s, |f| f.glow + (s - f.glow) * f.t)
     }
 
     /// Звёзды ночью (0…1): в плавной смене они проявляются и гаснут.
     pub fn stars_alpha(&self) -> f32 {
+        if let Some(v) = self.mix(|d| if d == NIGHT { 1.0 } else { 0.0 }) {
+            return v;
+        }
         let s = if self.day_time == NIGHT { 1.0 } else { 0.0 };
         self.fade.as_ref().map_or(s, |f| f.stars + (s - f.stars) * f.t)
     }
 
     pub fn lightmap(&self, level_dir: &Path) -> Option<PathBuf> {
-        let name = &self.kind().lightmaps[self.day_time];
+        self.lightmap_at(level_dir, self.day_time)
+    }
+
+    pub fn lightmap_at(&self, level_dir: &Path, day_time: usize) -> Option<PathBuf> {
+        let name = &self.kind().lightmaps[day_time];
         Some(level_dir.join(name)).filter(|p| !name.is_empty() && p.is_file())
     }
 
     pub fn clouds(&self, game: &Game) -> Option<PathBuf> {
-        let name = &self.kind().clouds[self.day_time];
+        self.clouds_at(game, self.day_time)
+    }
+
+    pub fn clouds_at(&self, game: &Game, day_time: usize) -> Option<PathBuf> {
+        let name = &self.kind().clouds[day_time];
         Some(game.root.join("data/weathertexs").join(name)).filter(|p| !name.is_empty() && p.is_file())
     }
 
@@ -647,5 +767,60 @@ mod tests {
         assert!(w.fade_day_time([23, 30, 10, 9, 2234]));
         assert!(w.shadow().0 && w.lamps());
         assert_eq!((w.shadow_presence(), w.lamp_glow()), (1.0, 0.0));
+    }
+
+    /// Смена на весь цикл (issue #72): опоры — середины периодов, вид идёт по часам без скачков (и через границы
+    /// периодов, и через полночь), в периоде преобладает его время суток; выключение — переходом от видимого.
+    #[test]
+    fn day_time_spans_whole_cycle() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
+        let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
+        let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).expect("погода r1m1");
+        w.set_calm();
+        let at = |h: i32, m: i32| [h, m, 0, 9, 2234];
+        // Середины: восход 8:30, день 15:30, закат 21:30, ночь 2:30 (5:30, 11:30, 19:30, 23:30 — границы).
+        w.set_smooth(Some(at(8, 30)));
+        assert_eq!(w.smooth().map(|s| (s.a, s.b, s.t)), Some((SUNRISE, DAY, 0.0)));
+        assert_eq!(w.color(SKY), w.kind().colors[SKY][SUNRISE] / 255.0);
+        w.set_smooth(Some(at(12, 0)));
+        let s = w.smooth().unwrap();
+        assert_eq!((s.a, s.b), (SUNRISE, DAY));
+        // 11:30 — граница: поровну; 12:00 — полчаса из четырёх второй половины.
+        assert!((s.t - (0.5 + 0.5 / 8.0)).abs() < 1e-4, "{}", s.t);
+        w.set_smooth(Some(at(4, 0)));
+        let s = w.smooth().unwrap();
+        assert_eq!((s.a, s.b), (NIGHT, SUNRISE));
+        assert!((s.t - 0.25).abs() < 1e-4);
+        w.set_smooth(Some(at(23, 59)));
+        assert_eq!(w.smooth().map(|s| (s.a, s.b)), Some((SUNSET, NIGHT)));
+        // Минута за минутой сутки целиком: цвета и солнце без скачков, своё время суток преобладает.
+        let mut prev: Option<(Vec3, Vec3)> = None;
+        for minute in 0..24 * 60 + 1 {
+            let time = at(minute / 60 % 24, minute % 60);
+            w.set_smooth(Some(time));
+            w.fade_day_time(time);
+            let s = w.smooth().unwrap();
+            let own = if s.t < 0.5 { s.a } else { s.b };
+            assert!(own == w.day_time || (s.t - 0.5).abs() < 0.01, "{time:?}: метка {} при {:?}", w.day_time, s);
+            let now = (w.color(SKY), w.sun_dir());
+            if let Some((c, d)) = prev {
+                assert!((now.0 - c).length() < 0.01 && (now.1 - d).length() < 0.02, "скачок в {time:?}");
+            }
+            prev = Some(now);
+        }
+        // Ночью — звёзды и фонари, солнце на горизонте; к утру солнце поднимается.
+        w.set_smooth(Some(at(2, 30)));
+        assert_eq!((w.stars_alpha(), w.lamp_glow()), (1.0, 1.0));
+        assert!(w.lamps() && !w.shadow().0 && w.sun_dir().y.abs() < 1e-5);
+        w.set_smooth(Some(at(5, 30)));
+        assert!((w.stars_alpha() - 0.5).abs() < 1e-4 && w.sun_dir().y > 0.1);
+        // Выключение: от видимого — обычный переход к метке, без скачка.
+        let seen = w.color(SKY);
+        w.fade_day_time(at(5, 30));
+        w.set_smooth(None);
+        assert!(w.smooth().is_none() && w.fade() == 0.0);
+        assert!((w.color(SKY) - seen).length() < 1e-5);
     }
 }

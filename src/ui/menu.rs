@@ -1242,30 +1242,49 @@ impl Menu {
         }
     }
 
-    /// Своя строка вкладки «Игра» под «Автоподсказками» — флажок «Динамическая смена времени суток» (у оригинала нет):
-    /// копии флажка, его тиснения и подписи на шаг строк ниже (шаг — от «Реплик в бою» до «Автоподсказок»).
+    /// Свои строки вкладки «Игра» под «Автоподсказками» — флажки «Динамическая смена времени суток» и под ней «Плавная
+    /// смена времени суток» (issue #72; у оригинала нет): копии флажка, его тиснения и подписи на шаг и два шага строк
+    /// ниже (шаг — от «Реплик в бою» до «Автоподсказок»).
     fn add_day_cycle_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let dy = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
-        // Флажок — раньше тиснения, как в `gameoptionswnd.xml`: первый ребёнок рисуется сверху, а тиснение поверх
-        // непрозрачного флажка легло бы на него светлым квадратом (issue #25).
-        for (from, name) in [("checkAutoHelp", "checkDayCycle"), ("emboss_checkAutoHelp", "emboss_checkDayCycle"), ("lblAutoHelp", "lblDayCycle")] {
-            let Some(src) = self.ui.find(page, from) else { continue };
-            let mut w = self.ui.wnds[src].clone();
-            (w.name, w.children) = (name.into(), Vec::new());
-            w.bounds.y += dy;
-            if name == "lblDayCycle" {
-                w.caption = "Динамическая смена времени суток".into();
+        for (row, caption, k) in [("DayCycle", "Динамическая смена времени суток", 1.0), ("DaySmooth", "Плавная смена времени суток", 2.0)] {
+            // Флажок — раньше тиснения, как в `gameoptionswnd.xml`: первый ребёнок рисуется сверху, а тиснение поверх
+            // непрозрачного флажка легло бы на него светлым квадратом (issue #25).
+            for (from, prefix) in [("checkAutoHelp", "check"), ("emboss_checkAutoHelp", "emboss_check"), ("lblAutoHelp", "lbl")] {
+                let Some(src) = self.ui.find(page, from) else { continue };
+                let mut w = self.ui.wnds[src].clone();
+                (w.name, w.children) = (format!("{prefix}{row}"), Vec::new());
+                w.bounds.y += dy * k;
+                if prefix == "lbl" {
+                    w.caption = caption.into();
+                }
+                self.ui.add(w, page);
             }
-            self.ui.add(w, page);
+        }
+    }
+
+    /// Флажки смены суток по настройкам: «Плавная» выключена, пока не включена динамическая (как «В фоне» у
+    /// ограничителя кадров).
+    fn update_day_rows(&mut self) {
+        let s = &self.settings;
+        let (cycle, smooth) = (s.day_cycle, s.day_smooth);
+        self.set_check(self.page_child(3, "checkDayCycle"), cycle);
+        self.set_check(self.page_child(3, "checkDaySmooth"), smooth);
+        if let Some(w) = self.page_child(3, "checkDaySmooth") {
+            if cycle {
+                self.ui.wnds[w].style &= !WS_DISABLE;
+            } else {
+                self.ui.wnds[w].style |= WS_DISABLE;
+            }
         }
     }
 
     /// Своя строка вкладки «Игра» под «сменой суток» — ползунок угла обзора камеры игрока (issue #67, у оригинала нет):
-    /// копии строки «Реплик в бою» (ползунок, кнопки, подпись) на три шага строк ниже, подпись — с числом.
+    /// копии строки «Реплик в бою» (ползунок, кнопки, подпись) на четыре шага строк ниже, подпись — с числом.
     fn add_fov_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
-        let dy = (self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y) * 3.0;
+        let dy = (self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y) * 4.0;
         for (from, name) in [("sliderNumReplies", "sliderFov"), ("btnNumRepliesPrev", "btnFovPrev"), ("btnNumRepliesNext", "btnFovNext"), ("lblNumReplies", "lblFov")] {
             let Some(src) = self.ui.find(page, from) else { continue };
             let mut w = self.ui.wnds[src].clone();
@@ -1277,11 +1296,11 @@ impl Menu {
 
     /// Своя строка вкладки «Игра» под углом обзора — «Деформация машин» (`deform.rs`, решение пользователя 02.11.2026, у
     /// оригинала нет): флажок и ползунок силы, как строки «Графики» (`add_fps_rows`): флажок — копия «Автоподсказок»,
-    /// кнопки и ползунок — копии «Реплик в бою», сдвинутые вправо на ширину флажка; на четыре шага строк ниже «Реплик».
+    /// кнопки и ползунок — копии «Реплик в бою», сдвинутые вправо на ширину флажка; на пять шагов строк ниже «Реплик».
     fn add_deform_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let step = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
-        let y = self.ui.wnds[replies].bounds.y + step * 4.0;
+        let y = self.ui.wnds[replies].bounds.y + step * 5.0;
         // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: флажок — раньше тиснения (первый ребёнок рисуется сверху).
         let parts = [
             ("checkAutoHelp", "checkDeform", 867.0, 45.0),
@@ -1687,7 +1706,7 @@ impl Menu {
                 self.set_combo(self.page_child(3, "cbGameDifficulty"), names, s.difficulty);
                 self.set_slider(self.page_child(3, "sliderNumReplies"), 0, 100, (s.replies * 100.0).round() as i32);
                 self.set_check(self.page_child(3, "checkAutoHelp"), s.autohelp);
-                self.set_check(self.page_child(3, "checkDayCycle"), s.day_cycle);
+                self.update_day_rows();
                 self.update_fov_row();
                 self.update_deform_row();
             }
@@ -2267,7 +2286,11 @@ impl Menu {
             "checkMouseFlipY" => self.settings.flip_y = on,
             "checkMouseFlipX" => self.settings.flip_x = on,
             "checkAutoHelp" => self.settings.autohelp = on,
-            "checkDayCycle" => self.settings.day_cycle = on,
+            "checkDayCycle" => {
+                self.settings.day_cycle = on;
+                self.update_day_rows();
+            }
+            "checkDaySmooth" => self.settings.day_smooth = on,
             "checkDeform" => self.settings.deform = on,
             "checkCoopTeleport" => self.settings.coop_teleport = on,
             "checkCoopTriggers" => self.settings.coop_triggers = on,
@@ -4165,9 +4188,23 @@ mod tests {
         assert_eq!(m.ui.wnds[label].caption, "Динамическая смена времени суток");
         assert!(matches!(m.widgets[&check].kind, Kind::Check(true)), "по умолчанию включена");
         m.take_acts();
+        // «Плавная смена» (issue #72) — строкой ниже, по умолчанию выключена; щелчок — в настройки.
+        let smooth = m.page_child(3, "checkDaySmooth").expect("нет checkDaySmooth");
+        assert!(m.ui.screen_rect(smooth).y > m.ui.screen_rect(check).y + 10.0, "строка ниже динамической");
+        assert_eq!(m.ui.wnds[m.page_child(3, "lblDaySmooth").unwrap()].caption, "Плавная смена времени суток");
+        assert!(matches!(m.widgets[&smooth].kind, Kind::Check(false)));
+        click(&mut m, &game, smooth);
+        assert!(m.settings.day_smooth);
+        m.take_acts();
         click(&mut m, &game, check);
         assert!(!m.settings.day_cycle);
         assert_eq!(m.take_acts(), vec![Act::Settings]);
+        // Динамическая выключена — плавная недоступна и щелчка не берёт.
+        assert!(m.ui.wnds[smooth].style & WS_DISABLE != 0);
+        click(&mut m, &game, smooth);
+        assert!(m.settings.day_smooth, "выключенный флажок не меняется");
+        click(&mut m, &game, check);
+        assert!(m.ui.wnds[smooth].style & WS_DISABLE == 0);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

@@ -143,6 +143,8 @@ pub enum Ask {
     /// без `Reload` (идущие удары не гаснут), а переменные её первой модели кадр показывает переходом от прежних
     /// значений за столько миллисекунд.
     Glide(String, u32),
+    /// Смена времени суток на весь цикл (issue #72): доля идущего перехода `Glide` задана часами игры, а не временем.
+    GlideAt(f32),
 }
 
 /// Проходы в плавном переходе: флажок прохода, доли сведения с «пустым» значением (проход не меняет кадр) и форма.
@@ -160,6 +162,8 @@ struct Glide {
     from: Vec<(usize, f32)>,
     start: u32,
     duration: u32,
+    /// Доля, заданная извне (`Ask::GlideAt`): переход идёт по ней и сам не кончается.
+    at: Option<f32>,
 }
 
 /// Блум кадра (`post_downsample`, `post_blur` ×4, `post_composite`).
@@ -392,6 +396,13 @@ impl PostEffects {
                 true
             }
             Ask::Glide(name, ms) => self.glide_to(name, *ms),
+            Ask::GlideAt(t) => match self.glide.as_mut() {
+                Some(g) => {
+                    g.at = Some(t.clamp(0.0, 1.0));
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -402,7 +413,7 @@ impl PostEffects {
         if !self.add(name, 0.0, 0) {
             return false;
         }
-        self.glide = Some(Glide { from, start: self.now, duration: ms.max(1) });
+        self.glide = Some(Glide { from, start: self.now, duration: ms.max(1), at: None });
         true
     }
 
@@ -410,7 +421,7 @@ impl PostEffects {
     fn shown(&self, vi: usize) -> f32 {
         let v = self.vars[vi][VALUE];
         let Some(g) = self.glide.as_ref() else { return v };
-        let t = (self.now.wrapping_sub(g.start) as f32 / g.duration as f32).min(1.0);
+        let t = g.at.unwrap_or_else(|| (self.now.wrapping_sub(g.start) as f32 / g.duration as f32).min(1.0));
         let from = |i: usize| g.from.iter().find(|(j, _)| *j == i).map_or(self.vars[i][VALUE], |&(_, f)| f);
         let to = |i: usize| self.vars[i][VALUE];
         let (mut a, mut b) = (from(vi), v);
@@ -666,7 +677,7 @@ impl PostEffects {
             }
         }
         // Плавный переход к новой погоде: кадр видит смешанные значения, сами переменные — новые.
-        if self.glide.as_ref().is_some_and(|g| now.wrapping_sub(g.start) >= g.duration) {
+        if self.glide.as_ref().is_some_and(|g| g.at.is_none() && now.wrapping_sub(g.start) >= g.duration) {
             self.glide = None;
         }
         let real: Vec<(usize, f32)> = self.glide.as_ref().map(|g| g.from.iter().map(|&(vi, _)| (vi, self.vars[vi][VALUE])).collect()).unwrap_or_default();
@@ -973,6 +984,30 @@ mod tests {
 
     /// №54: переход от выключенного блума и сепии (после `Reload`, как у сейва r3m2 под утро: ночи у погоды нет) к восходу
     /// r3m2 (порог 0, сила 0) — на всём пути сила блума 0 и порог восхода, а цвет сепии — восхода с растущей долей.
+    #[test]
+    /// Смена суток на весь цикл (issue #72): переход идёт по доле часов (`GlideAt`), а не по времени, и сам не кончается.
+    #[test]
+    fn weather_glide_at_follows_clock() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let mut pe = PostEffects::load(&root);
+        pe.set_clock(0);
+        for a in weather("wNight_r1m1") {
+            pe.ask(&a);
+        }
+        let night = pe.frame(10, true).sepia.expect("сепия ночи");
+        pe.set_clock(1000);
+        assert!(pe.ask(&Ask::Glide("wDay_r1m1".into(), u32::MAX)));
+        assert!(pe.ask(&Ask::GlideAt(0.0)));
+        let start = pe.frame(9_000_000, true).sepia.expect("сепия");
+        assert!((start.1 - night.1).abs() < 1e-6, "время перехода не двигает");
+        assert!(pe.ask(&Ask::GlideAt(0.5)));
+        let half = pe.frame(9_000_016, true).sepia.expect("сепия");
+        assert!((half.1 - (night.1 + 0.08) / 2.0).abs() < 1e-3, "{} {}", half.1, night.1);
+        assert!(pe.ask(&Ask::GlideAt(1.0)));
+        let day = pe.frame(9_000_032, true).sepia.expect("сепия");
+        assert!((day.1 - 0.08).abs() < 1e-6);
+    }
+
     #[test]
     fn weather_glide_from_off_pass() {
         let root = crate::game::Game::locate(None).expect("папка игры");

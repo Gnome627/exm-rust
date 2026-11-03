@@ -2168,6 +2168,13 @@ pub struct Drive {
     /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
     /// дожидаясь выезда из города. В сети — всегда (решение пользователя 27.10.2026).
     pub day_cycle: bool,
+    /// Опция «Плавная смена времени суток» (`Settings::day_smooth`, issue #72): при динамической смене переход растянут
+    /// на весь цикл (`Weather::set_smooth`), в одиночной игре и в сети.
+    pub day_smooth: bool,
+    /// Смена на весь цикл: опоры, чьи лайтмапы и облака стоят в рендере, и опоры с долей, что ушли в постэффекты
+    /// (`None` — после `Reload` погоды поставить заново).
+    smooth_drawn: Option<(usize, usize, usize)>,
+    smooth_posted: Option<((usize, usize, usize), f32)>,
     /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
     pub fov: f32,
     /// Опция «Деформация машин» (`Settings::deform`, `deform.rs`): сила вмятин, 0 — выключена.
@@ -2748,6 +2755,9 @@ impl Drive {
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
             day_cycle: true,
+            day_smooth: false,
+            smooth_drawn: None,
+            smooth_posted: None,
             deform: crate::deform::POWER_DEFAULT as f32 / 100.0,
             fov: game.config_f32("fov", 90.0),
             cine_fov: game.config_f32("fov", 90.0),
@@ -3416,6 +3426,7 @@ impl Drive {
             if let Some(w) = self.weather.as_mut() {
                 let changed = w.update_day_time(sh.world.time.list());
                 self.post_asks.extend(w.post_asks());
+                self.smooth_posted = None;
                 if changed {
                     let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
                     println!("сообщение: {text}");
@@ -6711,6 +6722,7 @@ impl Drive {
             w.set_active(i);
             w.update_day_time(sh.world.time.list());
             self.post_asks.extend(w.post_asks());
+            self.smooth_posted = None;
             println!("погода хоста: {}", w.kind().name);
         }
         for ask in std::mem::take(&mut sh.weather) {
@@ -6720,6 +6732,7 @@ impl Drive {
             let before = w.day_time;
             w.update_day_time(sh.world.time.list());
             self.post_asks.extend(w.post_asks());
+            self.smooth_posted = None;
             if w.stale || before != w.day_time {
                 println!("погода: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
             }
@@ -6741,20 +6754,48 @@ impl Drive {
             // восходной тонировкой до следующей смены суток, №75). В городе — плёнка, погоду вернёт выезд.
             if self.in_town.is_none() {
                 self.post_asks.extend(w.post_asks());
+                self.smooth_posted = None;
             }
             if changed {
                 println!("погода после загрузки: {} ({}), {}", w.kind().name, w.kind().class, ["восход", "день", "закат", "ночь"][w.day_time]);
             }
         }
+        // «Плавная смена времени суток» (issue #72): вид по часам между серединами периодов, переход на весь цикл.
+        // Флажок доступен только при включённой динамической (в сети она идёт и без флажка — тогда смена обычная).
+        w.set_smooth((self.day_cycle && self.day_smooth).then(|| sh.world.time.list()));
         if dynamic && w.fade_day_time(sh.world.time.list()) {
             // Постэффекты погоды — тоже переходом; в городе их не трогать (там плёнка города), при выезде погода
-            // перезапускает их сама (`leave_town`).
-            if self.in_town.is_none() {
+            // перезапускает их сама (`leave_town`). В смене на весь цикл они идут по доле опор (ниже).
+            if self.in_town.is_none() && w.smooth().is_none() {
                 self.post_asks.push(crate::posteffects::weather_glide(&w.kind().post_effects[w.day_time], weather::FADE_SECONDS));
             }
             let text = ["fm_sunrise", "fm_day", "fm_sunset", "fm_night"][w.day_time];
             println!("t={:.1} с: погода: плавно к {}, часы {:?}, сообщение {text}", self.clock, ["восходу", "дню", "закату", "ночи"][w.day_time], sh.world.time.hms());
             sh.messages.push(Message { important: false, by_id: true, text: text.into(), params: Vec::new() });
+        }
+        // Смена на весь цикл: постэффект опоры `a` переходом к опоре `b` по доле часов (`Ask::GlideAt`). Следующая пара
+        // начинается с того, что видно (`b` прежней — это `a` новой); иначе — заново от `a`. Доля уходит шагами 0,002
+        // (за период — меньше секунды настоящего времени на шаг), чтобы не слать просьбу каждый шаг.
+        if let Some(s) = w.smooth().filter(|_| self.in_town.is_none()) {
+            use crate::posteffects::Ask;
+            let key = (s.kind, s.a, s.b);
+            let names = &w.kind().post_effects;
+            match self.smooth_posted {
+                Some((k, t)) if k == key => {
+                    if (s.t - t).abs() >= 0.002 {
+                        self.post_asks.push(Ask::GlideAt(s.t));
+                        self.smooth_posted = Some((key, s.t));
+                    }
+                }
+                posted => {
+                    if !posted.is_some_and(|((k, _, b), _)| k == s.kind && b == s.a) {
+                        self.post_asks.extend(crate::posteffects::weather(&names[s.a]));
+                    }
+                    self.post_asks.push(Ask::Glide(names[s.b].clone(), u32::MAX));
+                    self.post_asks.push(Ask::GlideAt(s.t));
+                    self.smooth_posted = Some((key, s.t));
+                }
+            }
         }
         w.frame(physics::STEP, (self.clock * 1000.0) as i64, &mut sh.rand);
     }
@@ -6762,7 +6803,38 @@ impl Drive {
     /// Погода — рендереру: свет и туман каждый кадр, лайтмап, облака и звёзды — когда сменились.
     fn sync_weather(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         let Some(w) = self.weather.as_mut() else { return };
-        if std::mem::take(&mut w.stale) {
+        let stale = std::mem::take(&mut w.stale);
+        if let Some(s) = w.smooth() {
+            // Смена на весь цикл (issue #72): лайтмап и облака опоры `a` — прежние, опоры `b` — новые, их смешивает
+            // доля. Следующая пара сдвигает `b` в прежние; иначе (загрузка, другая погода, скачок часов) — обе заново.
+            let key = (s.kind, s.a, s.b);
+            if self.smooth_drawn != Some(key) {
+                let next = self.smooth_drawn.is_some_and(|(k, _, b)| k == s.kind && b == s.a);
+                let dome = self.sky_dome_base / w.kind().sky_dome_factor;
+                if !next {
+                    if let Some(path) = w.lightmap_at(&level.dir, s.a) {
+                        renderer.set_lightmap(&path);
+                    }
+                    if let Some(path) = w.clouds_at(game, s.a) {
+                        renderer.set_clouds(&path, dome, false);
+                    }
+                }
+                if let Some(path) = w.lightmap_at(&level.dir, s.b) {
+                    renderer.fade_lightmap(&path);
+                }
+                if let Some(path) = w.clouds_at(game, s.b) {
+                    renderer.set_clouds(&path, dome, true);
+                }
+                self.smooth_drawn = Some(key);
+            }
+        } else {
+            self.smooth_drawn = None;
+        }
+        if stale && w.smooth().is_some() {
+            if let Some(path) = w.stars(game) {
+                renderer.set_stars(&path);
+            }
+        } else if stale {
             // Плавная смена времени суток (сеть): прежние лайтмап и облака остаются для смешивания.
             let fading = w.fade() < 1.0;
             if let Some(path) = w.lightmap(&level.dir) {
