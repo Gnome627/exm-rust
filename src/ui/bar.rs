@@ -414,7 +414,7 @@ fn measure(ui: &Ui, font: i32, wrap: bool, s: &str, width: f32) -> f32 {
 }
 
 /// Полное имя человека (`Server::GetFullNameByObjID`): своё имя объекта или имя прототипа.
-fn full_name(ui: &Ui, world: &World, obj: i32) -> String {
+pub(super) fn full_name(ui: &Ui, world: &World, obj: i32) -> String {
     let Some(e) = world.get(obj) else { return "Model Unknown".into() };
     if let Some(n) = ui.object_names.get(&e.name.to_ascii_lowercase()).filter(|n| !n.is_empty()) {
         return n.clone();
