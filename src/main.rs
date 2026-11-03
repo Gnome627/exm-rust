@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.161";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.162";
 
 mod camera;
 mod cinematic;
@@ -3300,14 +3300,16 @@ enum ImpulseAsk {
 ///
 /// Окнам — только нажатие и только без модального окна, а при модальном — его верхнему окну: панели снаряжения и города
 /// её импульсы (`MotherPanel::GameDataUpdate`), справка — всегда. При модальном окне импульс гасится молча
-/// (`ResetImpulseWithoutNotification`), игра его не видит. В катсцене без модального окна окна пропускают импульс к игре.
+/// (`ResetImpulseWithoutNotification`), игра его не видит. В катсцене и пока видно её затемнение (`IsWindowVisible(19)`)
+/// без модального окна окна пропускают импульс к игре: иначе Esc, второй раз пропускающий катсцену в затемнении выхода,
+/// открывал меню игры (№140).
 fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Game, level: &Level, drive: &mut Drive, hud: &mut ui::hud::Hud, menu_open: bool) -> ImpulseAsk {
     let name = ev.name();
     let msgbox = hud.msgbox_open() || drive.modal() || hud.help_open();
     let panel = hud.inventory_open();
     let modal = menu_open || msgbox || panel;
     let mut ask = ImpulseAsk::None;
-    if !(drive.in_cinematic() && !modal) {
+    if !((drive.in_cinematic() || drive.cinema_fade_shown()) && !modal) {
         if ev.state {
             // Верхнее модальное окно — панель (не окно сообщения и не меню поверх неё).
             let to_panel = !modal || (panel && !msgbox && !menu_open);
