@@ -1441,8 +1441,9 @@ impl Menu {
         }
     }
 
-    /// Строка «Звук переключения передач» вкладки «Звук» под «Громкостью речи» (№135, у оригинала нет): флажок — копия
-    /// флажка вкладки «Игра», подпись — копия подписи громкости речи; шаг — от «Музыки» до «Эффектов».
+    /// Строка «Звук переключения передач» вкладки «Звук» под «Громкостью речи» (№135, у оригинала нет): флажок и ползунок
+    /// громкости, как «Деформация машин»: флажок — копия флажка вкладки «Игра», кнопки, ползунок и подпись — копии строки
+    /// громкости речи, сдвинутые вправо на ширину флажка; шаг — от «Музыки» до «Эффектов».
     fn add_gear_sound_row(&mut self, sound: usize, game_page: usize) {
         let (Some(music), Some(fx), Some(speech)) = (self.ui.find(sound, "lblMusicVolume"), self.ui.find(sound, "lblEffectsVolume"), self.ui.find(sound, "lblSpeakVolume")) else { return };
         let y = self.ui.wnds[speech].bounds.y + (self.ui.wnds[fx].bounds.y - self.ui.wnds[music].bounds.y);
@@ -1450,6 +1451,9 @@ impl Menu {
         let parts = [
             (game_page, "checkAutoHelp", "checkGearSound", 867.0, 45.0),
             (game_page, "emboss_checkAutoHelp", "emboss_checkGearSound", 867.0, 45.0),
+            (sound, "btnSpeakVolumePrev", "btnGearSoundPrev", 912.0, 45.0),
+            (sound, "sliderSpeakVolume", "sliderGearSound", 957.0, 210.0),
+            (sound, "btnSpeakVolumeNext", "btnGearSoundNext", 1167.0, 45.0),
             (sound, "lblSpeakVolume", "lblGearSound", -1.0, -1.0),
         ];
         for (page, from, name, x, w) in parts {
@@ -1459,10 +1463,19 @@ impl Menu {
             wnd.bounds.y = y;
             if x >= 0.0 {
                 (wnd.bounds.x, wnd.bounds.w) = (x, w);
-            } else {
-                wnd.caption = tr("sound.gear_shift").into();
             }
             self.ui.add(wnd, sound);
+        }
+    }
+
+    /// Флажок, ползунок и подпись щелчка передач по настройкам.
+    fn update_gear_sound_row(&mut self) {
+        let (min, max) = (crate::settings::GEAR_VOLUME_MIN as i32, crate::settings::GEAR_VOLUME_MAX as i32);
+        let v = (self.settings.gear_sound_volume as i32).clamp(min, max);
+        self.set_check(self.page_child(1, "checkGearSound"), self.settings.gear_sound);
+        self.set_slider(self.page_child(1, "sliderGearSound"), min, max, v);
+        if let Some(l) = self.page_child(1, "lblGearSound") {
+            self.ui.wnds[l].caption = trf("sound.gear_volume", &[("v", &v)]);
         }
     }
 
@@ -1747,7 +1760,7 @@ impl Menu {
                 self.set_slider(self.page_child(1, "sliderMusicVolume"), 0, 100, s.music);
                 self.set_slider(self.page_child(1, "sliderEffectsVolume"), 0, 100, s.effects);
                 self.set_slider(self.page_child(1, "sliderSpeakVolume"), 0, 100, s.speech);
-                self.set_check(self.page_child(1, "checkGearSound"), s.gear_sound);
+                self.update_gear_sound_row();
             }
             2 => {
                 let (lo, hi) = (self.sens_range.0, self.sens_range.1);
@@ -2323,7 +2336,11 @@ impl Menu {
             "sliderShadowDist" => s.graphics.shadow_distance = crate::graphics::shadow_distance(v.max(0) as u32),
             "sliderFov" => s.fov = v as f32,
             "sliderDeform" => s.deform_power = v.max(0) as u32,
+            "sliderGearSound" => s.gear_sound_volume = v.max(0) as u32,
             _ => return,
+        }
+        if name == "sliderGearSound" {
+            self.update_gear_sound_row();
         }
         if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" || name == "sliderShadowDist" {
             self.update_fps_rows();
@@ -3467,6 +3484,8 @@ impl Menu {
             "btnFovNext" => self.step_slider(game, "sliderFov", 3, 1),
             "btnDeformPrev" => self.step_slider(game, "sliderDeform", 3, -5),
             "btnDeformNext" => self.step_slider(game, "sliderDeform", 3, 5),
+            "btnGearSoundPrev" => self.step_slider(game, "sliderGearSound", 1, -10),
+            "btnGearSoundNext" => self.step_slider(game, "sliderGearSound", 1, 10),
             "btnFpsLimitPrev" => self.step_slider(game, "sliderFpsLimit", 0, -1),
             "btnFpsLimitNext" => self.step_slider(game, "sliderFpsLimit", 0, 1),
             "btnFpsBgPrev" => self.step_slider(game, "sliderFpsBg", 0, -1),

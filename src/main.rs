@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.157";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.158";
 
 mod camera;
 mod cinematic;
@@ -1083,6 +1083,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     for e in std::mem::take(&mut drive.fight_events) {
                         println!("t={:.1} с: музыка боя — {}", i as f32 * physics::STEP, ["езда", "тревога", "бой"].get(e as usize).unwrap_or(&"?"));
                     }
+                    // Щелчки передач (№135): звука в прогоне нет — `EXM_DEBUG_GEAR=1` печатает их.
+                    for (name, at) in drive.gear_sounds() {
+                        if std::env::var_os("EXM_DEBUG_GEAR").is_some() {
+                            println!("t={:.2} с: передача — {name} в {:.0} {:.0} {:.0}", i as f32 * physics::STEP, at.x, at.y, at.z);
+                        }
+                    }
                     hud.close_modals(&drive);
                     let t1 = Instant::now();
                     // Лучи свечений идут к камере: в прогоне кадр рисуется только в конце, место камеры — каждый шаг.
@@ -2115,8 +2121,8 @@ impl App {
             audio.engines(drive.engine_sounds());
             // Щелчки передач — опцией (№135, у оригинала молчат); забираются всегда.
             let gears = drive.gear_sounds();
-            if self.menu.as_ref().is_some_and(|m| m.settings.gear_sound) {
-                audio.once(gears);
+            if let Some(s) = self.menu.as_ref().map(|m| &m.settings).filter(|s| s.gear_sound) {
+                audio.gear_shifts(gears, s.gear_sound_volume);
             }
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             if state.free || in_menu {
