@@ -78,6 +78,10 @@ pub struct Graphics {
     /// ([`GOD_RAYS_MIN`]…[`GOD_RAYS_MAX`]; строка окна видео — как у ограничителя кадров, под «Солнцем»).
     pub god_rays: bool,
     pub god_rays_power: u32,
+    /// SSAO (№143, у оригинала нет; `render/ao.rs`): стыки, ниши, земля под машиной — флажок и сила в
+    /// процентах ([`AO_MIN`]…[`AO_MAX`]; строка окна видео — под Ground Ambient).
+    pub ao: bool,
+    pub ao_power: u32,
     pub lighting: Lighting,
     /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; по умолчанию — [`AMBIENT_DEFAULT`]): доля земли в общем свете моделей.
     pub lighting_power: u32,
@@ -124,6 +128,11 @@ pub const GOD_RAYS_MIN: u32 = 10;
 pub const GOD_RAYS_MAX: u32 = 100;
 pub const GOD_RAYS_DEFAULT: u32 = 50;
 
+/// Пределы силы SSAO, % (№143); 100 — общий свет в самом глубоком стыке гаснет на `ao::DARKEN`.
+pub const AO_MIN: u32 = 10;
+pub const AO_MAX: u32 = 200;
+pub const AO_DEFAULT: u32 = 100;
+
 /// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора.
 pub const FPS_MIN: u32 = 60;
 
@@ -134,7 +143,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT }
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, ao: true, ao_power: AO_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT }
     }
 }
 
@@ -257,10 +266,12 @@ impl Graphics {
             "exm_lighting_power" => self.lighting_power = n.unwrap_or(self.lighting_power).clamp(AMBIENT_MIN, AMBIENT_MAX),
             "exm_god_rays" => self.god_rays = n.unwrap_or(0) != 0,
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
+            "exm_ao" => self.ao = n.unwrap_or(0) != 0,
+            "exm_ao_power" => self.ao_power = n.unwrap_or(self.ao_power).clamp(AO_MIN, AO_MAX),
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" {
+        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_ao") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -279,6 +290,7 @@ impl Graphics {
         s += &format!("\n\texm_fps_on=\"{}\"\n\texm_fps=\"{}\"\n\texm_bg_on=\"{}\"\n\texm_bg_fps=\"{}\"", self.fps_on as u8, self.fps, self.bg_on as u8, self.bg_fps);
         s += &format!("\n\texm_lighting=\"{}\"\n\texm_lighting_power=\"{}\"", (self.lighting == Lighting::Enhanced) as u8, self.lighting_power);
         s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
+        s += &format!("\n\texm_ao=\"{}\"\n\texm_ao_power=\"{}\"", self.ao as u8, self.ao_power);
         s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
         s
     }
@@ -371,6 +383,7 @@ mod tests {
         (g.god_rays, g.god_rays_power) = (true, 30);
         (g.lighting, g.lighting_power) = (Lighting::Enhanced, 180);
         (g.fog, g.shadow_distance) = (Fog::Volumetric, 80);
+        (g.ao, g.ao_power) = (false, 150);
         for line in g.attrs().lines().filter(|l| l.contains('=')) {
             let (k, v) = line.trim().split_once('=').unwrap();
             back.apply_param(k, v.trim_matches('"'));
@@ -378,6 +391,7 @@ mod tests {
         assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
         assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 180));
         assert_eq!((back.fog, back.shadow_distance), (Fog::Volumetric, 80));
+        assert_eq!((back.ao, back.ao_power), (false, 150));
         // Дальность теней — в пределах и по шагу ползунка.
         assert_eq!((shadow_distance(0), shadow_distance(63), shadow_distance(66), shadow_distance(9000)), (40, 60, 70, 100));
     }

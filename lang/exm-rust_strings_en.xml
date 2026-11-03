@@ -35,6 +35,7 @@
 	<string id="exm_fog.1" value="Volumetric" />
 	<string id="gfx.ambient" value="Ground Ambient" />
 	<string id="gfx.god_rays" value="God rays" />
+	<string id="gfx.ao" value="SSAO" />
 	<string id="gfx.shadow_dist" value="Detailed shadows" />
 	<string id="gfx.fps_limit" value="FPS limit" />
 	<string id="gfx.fps_bg" value="In background" />

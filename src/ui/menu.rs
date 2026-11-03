@@ -172,8 +172,8 @@ const GFX_SLOTS: [(&str, &str, &str); 8] = [
 /// Ground Ambient — первой (где был список «Освещение»), сумеречные лучи — под «Солнцем», ограничитель — под
 /// последней опцией. Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой). Дальность
 /// детальных теней (№124) — без флажка (`NO_CHECK`), под лучами.
-const INLINE_ROWS: [(&str, &str); 3] = [("Ambient", ""), ("GodRays", "exm_sun"), ("ShadowDist", "exm_sun")];
-const CHECK_ROWS: [&str; 5] = ["Ambient", "GodRays", "ShadowDist", "FpsLimit", "FpsBg"];
+const INLINE_ROWS: [(&str, &str); 4] = [("Ambient", ""), ("Ao", ""), ("GodRays", "exm_sun"), ("ShadowDist", "exm_sun")];
+const CHECK_ROWS: [&str; 6] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg"];
 /// Строки `CHECK_ROWS` только с ползунком.
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
 
@@ -1365,7 +1365,7 @@ impl Menu {
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ao")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1498,6 +1498,7 @@ impl Menu {
         let ambient = g.lighting == crate::graphics::Lighting::Enhanced;
         let rows = [
             ("Ambient", tr("gfx.ambient"), ambient, g.lighting_power, true, (amb_min, amb_max), "%"),
+            ("Ao", tr("gfx.ao"), g.ao, g.ao_power, true, (crate::graphics::AO_MIN as i32, crate::graphics::AO_MAX as i32), "%"),
             ("GodRays", tr("gfx.god_rays"), g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
             ("ShadowDist", tr("gfx.shadow_dist"), true, g.shadow_distance, true, (sh_min, sh_max), tr("gfx.metres")),
             ("FpsLimit", tr("gfx.fps_limit"), g.fps_on, g.fps, true, (min, max), ""),
@@ -2334,6 +2335,7 @@ impl Menu {
             "sliderFpsLimit" => s.graphics.fps = v.max(0) as u32,
             "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
             "sliderGodRays" => s.graphics.god_rays_power = v.max(0) as u32,
+            "sliderAo" => s.graphics.ao_power = v.max(0) as u32,
             "sliderAmbient" => s.graphics.lighting_power = v.max(0) as u32,
             "sliderShadowDist" => s.graphics.shadow_distance = crate::graphics::shadow_distance(v.max(0) as u32),
             "sliderFov" => s.fov = v as f32,
@@ -2344,7 +2346,7 @@ impl Menu {
         if name == "sliderGearSound" {
             self.update_gear_sound_row();
         }
-        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" || name == "sliderShadowDist" {
+        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" || name == "sliderAo" || name == "sliderShadowDist" {
             self.update_fps_rows();
         }
         if name == "sliderFov" {
@@ -2376,6 +2378,7 @@ impl Menu {
             }
             "checkFpsBg" => self.settings.graphics.bg_on = on,
             "checkGodRays" => self.settings.graphics.god_rays = on,
+            "checkAo" => self.settings.graphics.ao = on,
             "checkAmbient" => self.settings.graphics.lighting = if on { crate::graphics::Lighting::Enhanced } else { crate::graphics::Lighting::Original },
             // `r_fullScreen` — своим флажком (issue #68), режим меняется сразу.
             "checkFullScreen" => {
@@ -3495,6 +3498,8 @@ impl Menu {
             "btnFpsBgNext" => self.step_slider(game, "sliderFpsBg", 0, 1),
             "btnGodRaysPrev" => self.step_slider(game, "sliderGodRays", 0, -5),
             "btnGodRaysNext" => self.step_slider(game, "sliderGodRays", 0, 5),
+            "btnAoPrev" => self.step_slider(game, "sliderAo", 0, -10),
+            "btnAoNext" => self.step_slider(game, "sliderAo", 0, 10),
             "btnAmbientPrev" => self.step_slider(game, "sliderAmbient", 0, -5),
             "btnAmbientNext" => self.step_slider(game, "sliderAmbient", 0, 5),
             "btnShadowDistPrev" => self.step_slider(game, "sliderShadowDist", 0, -(crate::graphics::SHADOW_DIST_STEP as i32)),
@@ -4215,10 +4220,11 @@ mod tests {
         click(&mut m, &game, w);
         let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
         let bar = m.video_bar_rect().expect("полоса видна");
-        // Строк 16 (с полным экраном, дальностью теней, туманом и ограничителем кадров), не все влезают: полоса включена,
-        // последняя спрятана; «Применить» и черта над ним убраны (issue #68). Одиннадцатая — «Блум» (место `cbFiltration`).
+        // Строк 17 (с полным экраном, затенением углов, дальностью теней, туманом и ограничителем кадров), не все влезают:
+        // полоса включена, последняя спрятана; «Применить» и черта над ним убраны (issue #68). Одиннадцатая — опция места
+        // `cbShadows`, «Блум» (место `cbFiltration`) с №143 — двенадцатая, за краем.
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "cbFiltration") && !visible(&m, "checkFpsBg"));
+        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "cbShadows") && !visible(&m, "cbFiltration") && !visible(&m, "checkFpsBg"));
         assert!(!visible(&m, "btnApply") && !visible(&m, "wndLine2"));
         // Низ области под четвёртой строкой: влезают разрешение, полный экран, яркость, Ground Ambient.
         let full_y = m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y;
@@ -4231,7 +4237,8 @@ mod tests {
         m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         assert!(!visible(&m, "cbResolution"));
         assert_eq!(m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y, res_y);
-        assert!(visible(&m, "cbGraphicQuality") && !visible(&m, "checkGodRays"));
+        // Щелчок колеса — строка вниз: въезжает SSAO (№143), первая опция таблицы — следующей.
+        assert!(visible(&m, "checkAo") && !visible(&m, "cbGraphicQuality") && !visible(&m, "checkGodRays"));
         // Раскладка страницы заново (смена опции) держит прокрутку и места строк.
         m.update_page(0);
         assert!(!visible(&m, "cbResolution"));

@@ -2,6 +2,7 @@
 //!
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
+mod ao;
 mod contour;
 mod godrays;
 pub mod film;
@@ -628,6 +629,8 @@ pub struct Renderer {
     ssr_camera: Option<(Mat4, Vec3, Vec3)>,
     /// Сумеречные лучи (опция «Сумеречные лучи»): марш по каскадам теней в половину кадра и сложение с кадром.
     god_rays: godrays::GodRays,
+    /// SSAO (опция «SSAO», №143): в половину кадра по глубине, умножением цели сцены.
+    ao: ao::AoPass,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
     contours: Vec<(usize, Vec<ContourNode>)>,
@@ -1563,6 +1566,7 @@ impl Renderer {
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
         let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
         let god_rays = godrays::GodRays::new(&device, format, &globals_layout, samples);
+        let ao = ao::AoPass::new(&device, format, &globals_layout, samples);
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
@@ -1679,6 +1683,7 @@ impl Renderer {
             ssr,
             ssr_camera: None,
             god_rays,
+            ao,
             contour,
             contours: Vec::new(),
             last_view: None,
@@ -3138,6 +3143,7 @@ impl Renderer {
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
         self.god_rays = godrays::GodRays::new(device, self.format, &self.globals_layout, samples);
+        self.ao = ao::AoPass::new(device, self.format, &self.globals_layout, samples);
         self.refraction = refraction::Refraction::new(device, samples);
         self.water.rebind(device, &self.water_reflection.view, &self.refraction);
         self.rebuild_globals_bind();
@@ -3414,6 +3420,9 @@ impl Renderer {
         let post_on = post_frame.any();
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let grade_on = (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
+        // SSAO (№143): малый кадр под размер кадра или 1×1 без опции.
+        let ao_power = self.graphics.ao.then(|| self.graphics.ao_power.clamp(crate::graphics::AO_MIN, crate::graphics::AO_MAX) as f32 * 0.01);
+        self.ao.ensure(&self.device, ao_power.map(|_| self.size));
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -3514,11 +3523,14 @@ impl Renderer {
             } else {
                 target
             };
+            // Делится только ради SSAO (без преломления воды) — сводить первую часть незачем (№143: ~0,25 мс
+            // видеокарты на 2K MSAA 4x), цель MSAA хранится, её сведёт конец сцены.
+            let first_resolve = !(ao_power.is_some() && refract_rect.is_none());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: self.color.as_ref().unwrap_or(out),
-                    resolve_target: self.color.as_ref().map(|_| out),
+                    resolve_target: self.color.as_ref().filter(|_| first_resolve).map(|_| out),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -3636,11 +3648,20 @@ impl Renderer {
                 t.mark_pass(&mut pass, "обрывы и полотно дорог");
             }
 
-            if let Some(rect) = refract_rect {
+            if refract_rect.is_some() || ao_power.is_some() {
                 // Непрозрачное сведено в `out` — оно и глубина уходят под воду, потом сцена продолжается поверх.
+                // SSAO — тут же, до воды и частиц: их затенять нельзя, а дно под водой — уже с ним.
                 drop(pass);
                 let vp = camera.view_proj(aspect);
-                self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
+                if let Some(strength) = ao_power {
+                    // Сводить цель MSAA — только преломлению воды (оно читает `out`); иначе её сведёт конец сцены.
+                    let ao_target = self.color.as_ref().unwrap_or(out);
+                    let resolve = self.color.as_ref().filter(|_| refract_rect.is_some()).map(|_| out);
+                    self.ao.draw(&self.device, &self.queue, &mut encoder, ao_target, resolve, &self.depth, &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), self.size, strength);
+                }
+                if let Some(rect) = refract_rect {
+                    self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
+                }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene over water"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3658,7 +3679,12 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.globals_bind, &[]);
                 if let Some(t) = self.gpu_timer.as_mut() {
-                    t.mark_pass(&mut pass, "преломление воды");
+                    let label = match (ao_power.is_some(), refract_rect.is_some()) {
+                        (true, true) => "SSAO и преломление воды",
+                        (true, false) => "SSAO",
+                        _ => "преломление воды",
+                    };
+                    t.mark_pass(&mut pass, label);
                 }
             }
             self.water.draw(&mut pass);
