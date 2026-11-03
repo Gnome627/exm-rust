@@ -1084,21 +1084,15 @@ impl MaterialFactory<'_> {
                 }
                 _ => self.textures.flat.clone(),
             };
-            // Своей кубической карты нет, а отражение шейдер берёт (колёса Белаза): у оригинала `CUBE_MAP_0` пуст —
-            // в мире отражение чёрное (небо и SSR — по опции). В окне модели мастерской — общая `lobbycube.dds`
-            // (`AnimatedModel::SetCubeMapTexName`, карты своего `CUBEMAP` не задают; решение пользователя 27.10.2026:
-            // шина не уходит в чёрное).
-            let shared_cube = shade[1] > 0.0 && mat.texture(gam::TEX_CUBE).is_none();
-            let cube = match (shade[1] > 0.0, mat.texture(gam::TEX_CUBE)) {
-                (true, Some(f)) => {
-                    let p = self.game.texture_path(&model.dir, f);
-                    self.textures.get_cube(self.device, self.queue, &p, stats)
-                }
-                (true, None) => {
-                    let p = self.game.root.join("data/models/textures/lobbycube.dds");
-                    self.textures.get_cube(self.device, self.queue, &p, stats)
-                }
-                _ => self.textures.cube.clone(),
+            // Кубическая карта — всегда карты уровня (#70): у оригинала любой слой `CUBEMAP` модели получает
+            // `AnimatedModel::SetCubeMapTexName` (ключ `CUBEMAP` в `.ssl`, `lobbycube_r1m1.dds`…), имя из `.gam` не
+            // читается. Материал без своего слоя (колёса Белаза) берёт то, что осталось в `CUBE_MAP_0` эффекта от
+            // прежней модели того же шейдера, — ту же карту уровня. Прежде у таких было чёрное отражение.
+            let cube = if shade[1] > 0.0 {
+                let p = self.textures.level_cube.clone();
+                self.textures.get_cube(self.device, self.queue, &p, stats)
+            } else {
+                self.textures.cube.clone()
             };
             let (cutout, flags, extra) = match shading {
                 Shading::Lit if skinned => (false, [0.0; 4], [0.0, 1.0, 0.0, 0.0]),
@@ -1107,7 +1101,7 @@ impl MaterialFactory<'_> {
                     // её под блеск (семейства bump/specular кладут туда gloss).
                     let cutout = has_alpha && !shader.contains("bump") && !shader.contains("spec");
                     let unlit = shader.contains("nolights");
-                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, shared_cube as u8 as f32, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
+                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, 0.0, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
                 }
                 Shading::Ground { distance } => (true, [1.0, 0.0, 0.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
@@ -1357,7 +1351,9 @@ impl Renderer {
         let flat = upload_texture(&device, &queue, &dds::Texture::from_rgba(1, 1, vec![128, 128, 255, 255]));
         let black = dds::Texture { width: 1, height: 1, format: dds::Format::Rgba8, faces: 6, mips: vec![vec![0, 0, 0, 255]; 6] };
         let cube = upload_texture(&device, &queue, &black);
-        let mut textures = TextureCache { map: HashMap::new(), white, flat, cube, cubes: HashMap::new() };
+        // `Level::Load`: ключ `CUBEMAP` уровня, пусто — `lobbycube.dds`.
+        let level_cube = game.resolve(level.keys.get("CUBEMAP").map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("data/models/textures/lobbycube.dds"));
+        let mut textures = TextureCache { map: HashMap::new(), white, flat, cube, cubes: HashMap::new(), level_cube };
         // Логотипы группировок (`MeshMaterialManager::Init`): модель скинов-логотипов и группировка → логотип.
         let logos = gam::Model::load(&game.root.join("data/models/Logos/Logos.gam")).ok().map(std::sync::Arc::new);
         let belong_path = game.config_str("pathToBelongsToLogos").unwrap_or("data\\models\\BelongsToLogos.xml").replace('\\', "/");
@@ -3583,6 +3579,34 @@ impl Renderer {
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "вода");
             }
+            if ssr_on {
+                // Сведённый кадр до плёнки и яркости — в историю следующего кадра, но до трассеров, частиц и обводки
+                // (#70): они глубину не пишут, и в истории дым выхлопа стоял на глубине того, что за ним, — отражение
+                // на машинах мерцало с каждой новой частицей. Проход сцены делится, как у преломления воды.
+                drop(pass);
+                let vp = camera.view_proj(aspect);
+                self.ssr.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward());
+                self.ssr_camera = Some((vp, camera.pos, camera.forward()));
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene after ssr"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: self.color.as_ref().unwrap_or(out),
+                        resolve_target: self.color.as_ref().map(|_| out),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(0, &self.globals_bind, &[]);
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark_pass(&mut pass, "история SSR");
+                }
+            }
             if !tracer_vertices.is_empty() {
                 pass.set_pipeline(&self.tracer_pipeline);
                 pass.set_vertex_buffer(0, self.tracer_buffer.slice(..));
@@ -3607,16 +3631,7 @@ impl Renderer {
             let label = if t.inside_passes { "сведение MSAA" } else { "сцена" };
             t.mark(&mut encoder, label);
         }
-        if ssr_on {
-            // Сведённый кадр до плёнки и яркости — в историю следующего кадра.
-            let vp = camera.view_proj(aspect);
-            let scene = if post_on { &self.post_pass.scene } else { &self.grade.scene };
-            self.ssr.draw(&self.device, &self.queue, &mut encoder, scene, &self.depth, vp.inverse(), camera.pos, camera.forward());
-            self.ssr_camera = Some((vp, camera.pos, camera.forward()));
-            if let Some(t) = self.gpu_timer.as_mut() {
-                t.mark(&mut encoder, "история SSR");
-            }
-        } else {
+        if !ssr_on {
             self.ssr_camera = None;
         }
         // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
@@ -3683,6 +3698,8 @@ struct TextureCache {
     flat: wgpu::TextureView,
     cube: wgpu::TextureView,
     cubes: HashMap<PathBuf, wgpu::TextureView>,
+    /// Кубическая карта уровня (`CUBEMAP` в `.ssl`, по умолчанию `lobbycube.dds`) — всем отражающим материалам.
+    level_cube: PathBuf,
 }
 
 impl TextureCache {
