@@ -480,6 +480,12 @@ pub struct World {
     /// Машины, которым скрипт просит случайный скин (`SetRandomSkin`, `CreateNewObject` машины): выбирает бой,
     /// ему нужны модели частей.
     pub random_skins: Vec<i32>,
+    /// `GetSkin` машины из `random_skins`: её номер и отданный скин. У оригинала случайный скин выбран уже при создании
+    /// (`CreateObject` → `SetRandomSkin`), у нас — в шаге боя; `SetSkin` тем же числом (`trailer:SetSkin(veh:GetSkin())`,
+    /// нефтевоз Кефа r4m1, #78) ставит в `skin_follow`: объекту — скин, который бой выберет машине.
+    pub skin_peek: Option<(i32, i32)>,
+    /// Кто какой машине повторяет скин, когда бой его выберет (объект, машина).
+    pub skin_follow: Vec<(i32, i32)>,
     /// Скины моделей частей машин, которые знает бой (`skins::SkinCache`).
     pub skin_cache: crate::skins::SkinCache,
     /// Группы оружия машины игрока (`WeaponGroupManager`).

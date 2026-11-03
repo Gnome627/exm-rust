@@ -557,6 +557,11 @@ impl Car {
         Some(self.wheel_props[i].0 - self.wheels[i].0.w_axis.y + 0.1)
     }
 
+    /// Низ каждого колеса, что стоит на машине, в осях корпуса, и его радиус.
+    pub fn wheel_bottoms_and_radii(&self) -> Vec<(Vec3, f32)> {
+        (0..self.wheel_props.len()).filter(|&i| self.wheel_props[i].2).map(|i| (self.wheels[i].0.w_axis.truncate() - Vec3::Y * self.wheel_props[i].0, self.wheel_props[i].0)).collect()
+    }
+
     pub fn body(&self) -> RigidBodyHandle {
         self.body
     }
@@ -2390,7 +2395,12 @@ impl Physics {
                 brake = 1.0;
             }
         }
-        if rough_sign(throttle) == 0.0 && velocity.norm() < 0.5 {
+        // Прицеп, пока его тянут, на ручник не встаёт. У оригинала встаёт (`_KeepThrottle`: стоял — ручник, а
+        // `SetThrottle(0)` прицепа его не снимает), и прицеп всю дорогу «тормозит на ходу» — стоп-сигналы и дым
+        // `_BRAKE` (`AT_MOVE2`); момента у него нет, так что ручник ничего не держит. Решение пользователя 03.11.2026, #78.
+        if towed {
+            car.handbrake = false;
+        } else if rough_sign(throttle) == 0.0 && velocity.norm() < 0.5 {
             car.handbrake = true;
         }
         if car.handbrake {
@@ -3114,6 +3124,29 @@ mod tests {
         physics.control(&mut car, Input { handbrake: true, ..Input::default() }, true);
         physics.control(&mut car, Input::default(), true);
         assert!(car.handbrake, "без педалей ручник остаётся включён, как в оригинале");
+    }
+
+    /// #78: прицеп на сцепке стоя на ручник не встаёт и не «тормозит на ходу» (решение пользователя); отцепленный —
+    /// как любая стоящая машина без педалей.
+    #[test]
+    fn towed_trailer_never_handbrakes() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let level = Level::load(&game, "r1m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        let tractor_spec = crate::vehicle::build(&game, "Molokovoz01").expect("тягач");
+        let trailer_spec = crate::vehicle::build(&game, "MolokovozTrailer").expect("прицеп");
+        let at = Vec3::new(3000.0, level.terrain.height(3000.0, 1400.0) + 50.0, 1400.0);
+        let tractor = physics.add_car(&tractor_spec, at, Quat::IDENTITY);
+        let mut trailer = physics.add_car(&trailer_spec, at - Vec3::Z * 10.0, Quat::IDENTITY);
+        physics.attach_trailer(&tractor, &mut trailer, tractor_spec.hitch_basket.unwrap_or(Vec3::ZERO), trailer_spec.hitch_chassis.unwrap_or(Vec3::ZERO), true);
+        for _ in 0..3 {
+            physics.control(&mut trailer, Input::default(), false);
+            assert!(!trailer.handbrake && trailer.brake == 0.0, "прицеп на сцепке на ручнике");
+        }
+        physics.detach_trailer(&mut trailer);
+        physics.control(&mut trailer, Input::default(), false);
+        assert!(trailer.handbrake, "отцепленный прицеп стоя встаёт на ручник");
     }
 
     /// Машина ИИ срывает ломаемый объект, как и игрок (`CollideVehicleAndBreakableObject` — для любой машины): на `r1m1`
