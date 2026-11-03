@@ -72,15 +72,10 @@ const MARCH: &str = r#"
 // и так).
 fn air_lit(p: vec3<f32>) -> f32 {
     let depth = dot(p - g.camera.xyz, g.forward.xyz);
-    if (depth >= g.splits.z) {
+    if (depth >= g.splits[1].z) {
         return 1.0;
     }
-    var index = 0;
-    if (depth > g.splits.y) {
-        index = 2;
-    } else if (depth > g.splits.x) {
-        index = 1;
-    }
+    let index = cascade_at(depth);
     let q = g.shadow_vp[index] * vec4<f32>(p, 1.0);
     let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
     return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);

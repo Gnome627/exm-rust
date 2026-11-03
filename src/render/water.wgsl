@@ -45,11 +45,6 @@ fn scene_depth(px: vec2<f32>) -> f32 {
     return textureLoad(refraction_depth, clamp(vec2<i32>(px), vec2<i32>(0), last), 0).r;
 }
 
-// Доля тумана в точке — как `apply_fog`.
-fn fog_amount(world: vec3<f32>) -> f32 {
-    let depth = dot(world - g.camera.xyz, g.forward.xyz);
-    return clamp((depth - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
-}
 
 // Каустики: две бегущие навстречу выборки карты мелких волн; где их наклоны гасят друг друга, волны
 // фокусируют солнце — светлые жилки. Плотность сетки — масштаб узора, не физика.
@@ -68,7 +63,7 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     // чёрной полосой без тумана (№123).
     let haze = fog_amount(world);
     if (haze >= 1.0) {
-        return g.fog.rgb;
+        return fog_color(world);
     }
     let size = vec2<f32>(textureDimensions(refraction_depth));
     let to = world - g.camera.xyz;
@@ -107,7 +102,7 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     let keep = transmit * (1.0 - f);
     // Дно в кадре уже в тумане своей глубины — туман поверхности ложится только на свою долю.
     let rest = deep * (1.0 - transmit) * (1.0 - f) + env * f + spec * edge;
-    var color = bottom * keep + rest * (1.0 - haze) + g.fog.rgb * haze * (1.0 - keep);
+    var color = bottom * keep + rest * (1.0 - haze) + fog_color(world) * haze * (1.0 - keep);
     // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
     let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
     let ripple = textureSample(small_wave, wave_sampler, world.xz * 0.45 + vec2<f32>(t * 0.05, -t * 0.03)).rg;

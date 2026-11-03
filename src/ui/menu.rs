@@ -155,7 +155,8 @@ const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-const GFX_SLOTS: [(&str, &str, &str); 7] = [
+/// Восьмое место («Туман», №124) — копия строки сглаживания (`add_fps_rows`): в разметке оригинала списков семь.
+const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -163,13 +164,17 @@ const GFX_SLOTS: [(&str, &str, &str); 7] = [
     ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
+    ("cbFog", "lblFog", "emboss_cbFog"),
 ];
 
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026):
 /// Ground Ambient — первой (где был список «Освещение»), сумеречные лучи — под «Солнцем», ограничитель — под
-/// последней опцией. Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой).
-const INLINE_ROWS: [(&str, &str); 2] = [("Ambient", ""), ("GodRays", "exm_sun")];
-const CHECK_ROWS: [&str; 4] = ["Ambient", "GodRays", "FpsLimit", "FpsBg"];
+/// последней опцией. Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой). Дальность
+/// детальных теней (№124) — без флажка (`NO_CHECK`), под лучами.
+const INLINE_ROWS: [(&str, &str); 3] = [("Ambient", ""), ("GodRays", "exm_sun"), ("ShadowDist", "exm_sun")];
+const CHECK_ROWS: [&str; 5] = ["Ambient", "GodRays", "ShadowDist", "FpsLimit", "FpsBg"];
+/// Строки `CHECK_ROWS` только с ползунком.
+const NO_CHECK: [&str; 1] = ["ShadowDist"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -1346,7 +1351,7 @@ impl Menu {
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
-        for (row, label) in [("Ambient", "Ground Ambient"), ("GodRays", "Сумеречные лучи"), ("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
+        for (row, label) in [("Ambient", "Ground Ambient"), ("GodRays", "Сумеречные лучи"), ("ShadowDist", "Детальные тени"), ("FpsLimit", "Огран. FPS"), ("FpsBg", "В фоне")] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1358,6 +1363,9 @@ impl Menu {
                 (video, "lblGamma", format!("lbl{row}"), -1.0, -1.0),
             ];
             for (page, from, name, x, w) in parts {
+                if NO_CHECK.contains(&row) && from.contains("check") {
+                    continue;
+                }
                 let Some(s) = src(self, page, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
                 (wnd.name, wnd.children) = (name, Vec::new());
@@ -1369,6 +1377,13 @@ impl Menu {
                 }
                 self.ui.add(wnd, video);
             }
+        }
+        // Восьмое место списка опций (`GFX_SLOTS`): копия строки сглаживания, место ставит `update_page`.
+        for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
+            let Some(s) = src(self, video, from) else { continue };
+            let mut wnd = self.ui.wnds[s].clone();
+            (wnd.name, wnd.children) = (from.replace("Antialiasing", "Fog"), Vec::new());
+            self.ui.add(wnd, video);
         }
     }
 
@@ -1427,10 +1442,12 @@ impl Menu {
         let min = crate::graphics::FPS_MIN as i32;
         let (rays_min, rays_max) = (crate::graphics::GOD_RAYS_MIN as i32, crate::graphics::GOD_RAYS_MAX as i32);
         let (amb_min, amb_max) = (crate::graphics::AMBIENT_MIN as i32, crate::graphics::AMBIENT_MAX as i32);
+        let (sh_min, sh_max) = (crate::graphics::SHADOW_DIST_MIN as i32, crate::graphics::SHADOW_DIST_MAX as i32);
         let ambient = g.lighting == crate::graphics::Lighting::Enhanced;
         let rows = [
             ("Ambient", "Ground Ambient", ambient, g.lighting_power, true, (amb_min, amb_max), "%"),
             ("GodRays", "Сумеречные лучи", g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
+            ("ShadowDist", "Детальные тени", true, g.shadow_distance, true, (sh_min, sh_max), " м"),
             ("FpsLimit", "Огран. FPS", g.fps_on, g.fps, true, (min, max), ""),
             ("FpsBg", "В фоне", g.bg_on, g.bg_fps, g.fps_on, (min, max), ""),
         ];
@@ -2265,11 +2282,12 @@ impl Menu {
             "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
             "sliderGodRays" => s.graphics.god_rays_power = v.max(0) as u32,
             "sliderAmbient" => s.graphics.lighting_power = v.max(0) as u32,
+            "sliderShadowDist" => s.graphics.shadow_distance = crate::graphics::shadow_distance(v.max(0) as u32),
             "sliderFov" => s.fov = v as f32,
             "sliderDeform" => s.deform_power = v.max(0) as u32,
             _ => return,
         }
-        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" {
+        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" || name == "sliderShadowDist" {
             self.update_fps_rows();
         }
         if name == "sliderFov" {
@@ -3374,6 +3392,8 @@ impl Menu {
             "btnGodRaysNext" => self.step_slider(game, "sliderGodRays", 0, 5),
             "btnAmbientPrev" => self.step_slider(game, "sliderAmbient", 0, -5),
             "btnAmbientNext" => self.step_slider(game, "sliderAmbient", 0, 5),
+            "btnShadowDistPrev" => self.step_slider(game, "sliderShadowDist", 0, -(crate::graphics::SHADOW_DIST_STEP as i32)),
+            "btnShadowDistNext" => self.step_slider(game, "sliderShadowDist", 0, crate::graphics::SHADOW_DIST_STEP as i32),
             "btnGammaPrev" => self.step_slider(game, "sliderGamma", 0, -1),
             "btnGammaNext" => self.step_slider(game, "sliderGamma", 0, 1),
             "btnMusicVolumePrev" => self.step_slider(game, "sliderMusicVolume", 1, -1),
@@ -4052,10 +4072,10 @@ mod tests {
         click(&mut m, &game, w);
         let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
         let bar = m.video_bar_rect().expect("полоса видна");
-        // Строк 12 (с полным экраном и ограничителем кадров), не все влезают: полоса включена, последняя спрятана;
-        // «Применить» и черта над ним убраны (issue #68).
+        // Строк 16 (с полным экраном, дальностью теней, туманом и ограничителем кадров), не все влезают: полоса включена,
+        // последняя спрятана; «Применить» и черта над ним убраны (issue #68). Одиннадцатая — «Блум» (место `cbFiltration`).
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "cbBlum") && !visible(&m, "checkFpsBg"));
+        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "cbFiltration") && !visible(&m, "checkFpsBg"));
         assert!(!visible(&m, "btnApply") && !visible(&m, "wndLine2"));
         // Низ области под четвёртой строкой: влезают разрешение, полный экран, яркость, Ground Ambient.
         let full_y = m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y;
@@ -4154,7 +4174,7 @@ mod tests {
         m.on_check(check, true);
         assert_eq!(m.settings.graphics.lighting, crate::graphics::Lighting::Enhanced);
         m.step_slider(&game, "sliderAmbient", 0, -5);
-        assert_eq!(m.settings.graphics.lighting_power, crate::graphics::AMBIENT_MAX - 5);
+        assert_eq!(m.settings.graphics.lighting_power, crate::graphics::AMBIENT_DEFAULT - 5);
         m.take_acts();
         let cb = m.page_child(0, "cbGraphicQuality").unwrap();
         m.on_combo(cb, 0);

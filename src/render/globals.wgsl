@@ -11,9 +11,10 @@ struct Globals {
     sky: vec4<f32>,
     // x — сторона мира, y — сторона сетки тайлов, z и w — начало и конец тумана
     params: vec4<f32>,
-    // x, y, z — дальние границы каскадов теней по глубине, w — сторона карты теней
-    splits: vec4<f32>,
-    shadow_vp: array<mat4x4<f32>, 3>,
+    // Дальние границы каскадов теней по глубине: [0] — каскады 0–3, [1] — x каскад 4, y — сколько каскадов, z — конец
+    // теней, w — сторона карты теней (опция «Дальность детальных теней», `render::cascade_splits`).
+    splits: array<vec4<f32>, 2>,
+    shadow_vp: array<mat4x4<f32>, 5>,
     // Погода: x — сдвиг облаков, y — сила тени (`ShadowTransparency` / 128), z — тени есть (1)
     // или нет (0), w — окно с моделью интерфейса (1: альфа 1, `ModelWnd`).
     weather: vec4<f32>,
@@ -32,10 +33,12 @@ struct Globals {
     // от камеры (`FadeEnd`).
     lights: vec4<f32>,
     // Сторона текселя каскадов солнечных теней, м: тени источников размываются так же (`light_visibility`).
-    sun_texel: vec4<f32>,
+    sun_texel: array<vec4<f32>, 2>,
     // Плавная смена времени суток (`weather.rs`, сеть): x — доля нового лайтмапа и облаков (1 — прежние не нужны),
     // y — сила звёзд, z — насколько тени гасят солнце моделей (1 вне смены).
     blend: vec4<f32>,
+    // Туман (`graphics::Fog`): x — объёмный (1), y — высота, у которой он гуще всего, z — сила рассеяния к солнцу.
+    fog_opts: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -206,22 +209,30 @@ fn sky_env(r: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return mix(g.fog.rgb, ground, smoothstep(0.0, 0.25, -r.y));
 }
 
+// Каскад солнечных теней на глубине вдоль взгляда: первый, чья дальняя граница не ближе точки.
+fn cascade_at(depth: f32) -> i32 {
+    let count = i32(g.splits[1].y);
+    var index = 0;
+    for (var i = 0; i < count - 1; i = i + 1) {
+        if (depth > g.splits[i / 4][i % 4]) {
+            index = i + 1;
+        }
+    }
+    return index;
+}
+
 // Доля солнечного света в точке: 1 — на солнце, 0 — в тени. Каскад выбирается по глубине,
 // край тени размывается выборкой 3x3.
 fn sun_visibility(world: vec3<f32>) -> f32 {
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
-    if (depth >= g.splits.z || g.weather.z < 0.5) {
+    let end = g.splits[1].z;
+    if (depth >= end || g.weather.z < 0.5) {
         return 1.0;
     }
-    var index = 0;
-    if (depth > g.splits.y) {
-        index = 2;
-    } else if (depth > g.splits.x) {
-        index = 1;
-    }
+    let index = cascade_at(depth);
     let p = g.shadow_vp[index] * vec4<f32>(world, 1.0);
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    let texel = 1.0 / g.splits.w;
+    let texel = 1.0 / g.splits[1].w;
     var sum = 0.0;
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
@@ -230,7 +241,7 @@ fn sun_visibility(world: vec3<f32>) -> f32 {
         }
     }
     // К дальней границе тени плавно сходят на нет.
-    return mix(sum / 9.0, 1.0, smoothstep(g.splits.z * 0.8, g.splits.z, depth));
+    return mix(sum / 9.0, 1.0, smoothstep(end * 0.8, end, depth));
 }
 
 // Во сколько раз тень темнее света — как тени на земле у оригинала (`lsdetailedshadows.fx`):
@@ -239,11 +250,51 @@ fn shade(visibility: f32) -> vec3<f32> {
     return vec3<f32>(1.0 - (1.0 - visibility) * g.weather.y);
 }
 
-// Туман линейный по глубине вдоль взгляда, как VertexFog оригинала.
-fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+// Объёмный туман (`graphics::Fog::Volumetric`): высота, на которой его плотность падает в e раз, м, и плотность у
+// средней высоты рельефа на всю длину тумана погоды (на ней дымка — 1 − e^−плотность).
+const FOG_HEIGHT: f32 = 60.0;
+const FOG_DENSITY: f32 = 1.2;
+
+// Доля тумана в точке. Оригинальный — линейный по глубине вдоль взгляда, как VertexFog оригинала. Объёмный — по
+// расстоянию (не меняется с поворотом камеры): дымка по средней плотности воздуха на луче (плотность падает с
+// высотой — в низинах гуще, с горы даль чище) поверх линейного по расстоянию в квадрате. К концу тумана погоды оба —
+// 1 (расстояние не меньше глубины): кадр отсекает дальше него.
+fn fog_amount(world: vec3<f32>) -> f32 {
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
-    let t = clamp((depth - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
-    return mix(color, g.fog.rgb, t);
+    let span = g.params.w - g.params.z;
+    if (g.fog_opts.x < 0.5) {
+        return clamp((depth - g.params.z) / span, 0.0, 1.0);
+    }
+    let dist = length(world - g.camera.xyz);
+    let range = clamp((dist - g.params.z) / span, 0.0, 1.0);
+    let hc = max(g.camera.y - g.fog_opts.y, -FOG_HEIGHT);
+    let hp = max(world.y - g.fog_opts.y, -FOG_HEIGHT);
+    var density = exp(-hc / FOG_HEIGHT);
+    if (abs(hp - hc) > 0.1) {
+        density = FOG_HEIGHT * (exp(-hc / FOG_HEIGHT) - exp(-hp / FOG_HEIGHT)) / (hp - hc);
+    }
+    let haze = 1.0 - exp(-dist / max(g.params.w, 1.0) * density * FOG_DENSITY);
+    return 1.0 - (1.0 - range * range) * (1.0 - haze);
+}
+
+// Цвет тумана в направлении `dir` от камеры: у объёмного в сторону солнца он светлеет до цвета его света (рассеяние
+// вперёд — широкое пятно и узкий ореол), как солнце сквозь дымку.
+fn fog_color_dir(dir: vec3<f32>) -> vec3<f32> {
+    if (g.fog_opts.x < 0.5 || g.fog_opts.z <= 0.0) {
+        return g.fog.rgb;
+    }
+    let c = max(dot(normalize(dir), normalize(g.sun.xyz)), 0.0);
+    let m = (pow(c, 8.0) * 0.6 + pow(c, 48.0) * 0.4) * g.fog_opts.z;
+    let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
+    return mix(g.fog.rgb, tint, 0.4 * m);
+}
+
+fn fog_color(world: vec3<f32>) -> vec3<f32> {
+    return fog_color_dir(world - g.camera.xyz);
+}
+
+fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    return mix(color, fog_color(world), fog_amount(world));
 }
 
 // Свет от земли вокруг модели — улучшенное освещение (`graphics.rs`): лайтмап × 2, четыре выборки на 2,5 м
@@ -276,14 +327,8 @@ fn ground_light(world: vec3<f32>) -> vec3<f32> {
 
 // Сторона текселя солнечной тени в точке, м: каскад — по глубине, как в `sun_visibility`.
 fn sun_texel_at(world: vec3<f32>) -> f32 {
-    let depth = dot(world - g.camera.xyz, g.forward.xyz);
-    if (depth > g.splits.y) {
-        return g.sun_texel.z;
-    }
-    if (depth > g.splits.x) {
-        return g.sun_texel.y;
-    }
-    return g.sun_texel.x;
+    let i = cascade_at(dot(world - g.camera.xyz, g.forward.xyz));
+    return g.sun_texel[i / 4][i % 4];
 }
 
 // Доля света источника `i` в точке по его карте теней (1 — освещена, без карты — 1): у фонаря грань кубической карты —

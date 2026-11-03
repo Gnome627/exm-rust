@@ -42,9 +42,44 @@ const SKY_GRID: usize = 20;
 /// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
 pub const RENDER_PARTS: usize = 6;
 pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка"];
-const CASCADES: usize = 3;
+/// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
+const CASCADES: usize = 5;
 const SHADOW_SIZE: u32 = 2048;
-const SHADOW_SPLITS: [f32; CASCADES] = [40.0, 150.0, 520.0];
+/// Каскады до опции (№124): ближний до 40 м, средний до 150, дальний — до конца теней 520 м.
+const SHADOW_SPLITS: [f32; 3] = [40.0, 150.0, 520.0];
+/// Во сколько раз каскад детальных теней может быть дальше предыдущего: тексель каскада растёт с его дальней
+/// границей, пиксель на экране — с ближней, и на стыке тень не крупнее ~3,5 пикселя (у прежнего среднего каскада на
+/// 40 м — ~6).
+const DETAIL_RATIO: f32 = 2.2;
+
+/// Дальние границы каскадов по глубине для дальности детальных теней `detail`, м: ближний каскад — 40 м, до `detail` —
+/// каскады с ростом не больше [`DETAIL_RATIO`] поровну (в логарифме), дальше — до конца теней 520 м каскадом 150 м (если
+/// он не короче полутора `detail`) и последним. Если до конца теней не больше 4% сверх `detail` (500 м), детальные идут до него.
+/// 40 м — ровно каскады до опции.
+pub fn cascade_splits(detail: f32) -> Vec<f32> {
+    let (near, end) = (SHADOW_SPLITS[0], SHADOW_SPLITS[2]);
+    let mut detail = detail.clamp(near, end);
+    if end <= detail * 1.04 {
+        detail = end;
+    }
+    let tail = (SHADOW_SPLITS[1] >= detail * 1.5) as i32 + (detail < end) as i32;
+    // Каскадов не больше `CASCADES`: у самой большой дальности перед хвостом шаг детальных — до ~2,31.
+    let n = (((detail / near).ln() / DETAIL_RATIO.ln()).ceil().max(0.0) as i32).min(CASCADES as i32 - 1 - tail);
+    let mut v = vec![near];
+    for k in 1..=n {
+        v.push(near * (detail / near).powf(k as f32 / n as f32));
+    }
+    if let Some(last) = v.last_mut() {
+        *last = detail;
+    }
+    if SHADOW_SPLITS[1] >= detail * 1.5 {
+        v.push(SHADOW_SPLITS[1]);
+    }
+    if detail < end {
+        v.push(end);
+    }
+    v
+}
 /// Насколько карта теней отодвинута к солнцу: всё, что ближе, тень отбросит.
 const SHADOW_PULLBACK: f32 = 400.0;
 
@@ -60,7 +95,9 @@ struct Globals {
     fog: [f32; 4],
     sky: [f32; 4],
     params: [f32; 4],
-    splits: [f32; 4],
+    /// Дальние границы каскадов по глубине: `[0]` — каскады 0–3, `[1]` — x каскад 4, y — сколько каскадов, z — конец
+    /// теней (граница последнего), w — сторона карты теней.
+    splits: [[f32; 4]; 2],
     shadow_vp: [[[f32; 4]; 4]; CASCADES],
     weather: [f32; 4],
     /// Опции графики (`graphics.rs`): x — улучшенное освещение, y — сила солнца на небе.
@@ -77,11 +114,14 @@ struct Globals {
     /// Источники света (`lights.rs`): x — сколько их в буфере, y — опция (1 оригинальные, 2 улучшенные), z — конец
     /// затухания от камеры.
     lights: [f32; 4],
-    /// Сторона текселя каскадов солнечных теней, м (x, y, z — ближний, средний, дальний).
-    sun_texel: [f32; 4],
+    /// Сторона текселя каскадов солнечных теней, м, по порядку каскадов (`[0]` — 0–3, `[1].x` — 4).
+    sun_texel: [[f32; 4]; 2],
     /// Плавная смена времени суток (`weather.rs`, сеть): x — доля нового лайтмапа и облаков (1 — прежние не нужны),
     /// y — сила звёзд.
     blend: [f32; 4],
+    /// Туман (`graphics::Fog`, №124): x — объёмный (1), y — высота, у которой он гуще всего (средняя высота рельефа),
+    /// z — сила рассеяния к солнцу (0 — ночь, нет теней).
+    fog_opts: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -445,6 +485,8 @@ pub struct Renderer {
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
     shadows_drawn: bool,
+    /// Дальние границы каскадов кадра (`cascade_splits` по опции); сменились — все каскады рисуются заново.
+    cascade_far: Vec<f32>,
     /// Замер видеокарты по частям кадра (`EXM_GPU_TIMES`).
     pub gpu_timer: Option<gputime::GpuTimer>,
     /// Анимации кадра с начала работы, мс: ход частиц, позы и вершины моделей (замер).
@@ -1131,7 +1173,7 @@ impl Renderer {
             fog: light.fog.extend(1.0).into(),
             sky: light.sky.extend(1.0).into(),
             params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
-            splits: [SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], SHADOW_SIZE as f32],
+            splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], SHADOW_SIZE as f32]],
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
             // Без погоды — тени как днём у `Weather_Clear` (23 / 128).
             weather: [0.0, 23.0 / 128.0, 1.0, 0.0],
@@ -1142,8 +1184,9 @@ impl Renderer {
             prev_camera: [0.0; 4],
             prev_forward: [0.0, 0.0, 1.0, 0.0],
             lights: [0.0, 1.0, lights::FADE_END, 0.0],
-            sun_texel: [0.05; 4],
+            sun_texel: [[0.05; 4]; 2],
             blend: [1.0, 0.0, 1.0, 0.0],
+            fog_opts: [0.0, level.terrain.heights.iter().sum::<f32>() / level.terrain.heights.len().max(1) as f32, 0.0, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1523,6 +1566,7 @@ impl Renderer {
             frame_no: 0,
             cascade_cam: [None; CASCADES],
             shadows_drawn: false,
+            cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
@@ -3143,7 +3187,7 @@ impl Renderer {
 
     /// Матрицы «мир -> карта теней» для каждого каскада: куб вокруг своего куска пирамиды
     /// видимости, смотрящий вдоль солнечных лучей.
-    fn cascades(&self, camera: &Camera, aspect: f32) -> [Mat4; CASCADES] {
+    fn cascades(&self, camera: &Camera, aspect: f32) -> Vec<Mat4> {
         let forward = camera.forward();
         let right = camera.right();
         let up = forward.cross(right);
@@ -3154,9 +3198,9 @@ impl Renderer {
         let light_right = axis.cross(dir).normalize();
         let light_up = dir.cross(light_right);
 
-        let mut result = [Mat4::IDENTITY; CASCADES];
+        let mut result = vec![Mat4::IDENTITY; self.cascade_far.len()];
         let mut near = 1.0;
-        for (i, &far) in SHADOW_SPLITS.iter().enumerate() {
+        for (i, &far) in self.cascade_far.iter().enumerate() {
             let mut corners = [Vec3::ZERO; 8];
             for (k, corner) in corners.iter_mut().enumerate() {
                 let d = if k < 4 { near } else { far };
@@ -3279,15 +3323,25 @@ impl Renderer {
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
         // 7 мс), а их запись стоила процессору и видеокарте почти половину теней. Камера прыгнула (катсцена, телепорт),
         // солнце сменилось или тени только что включились — перерисовываются все.
+        let far = cascade_splits(self.graphics.shadow_distance as f32);
+        if far != self.cascade_far {
+            self.cascade_far = far;
+            self.shadows_drawn = false;
+            for (i, f) in self.cascade_far.iter().enumerate() {
+                self.globals.splits[i / 4][i % 4] = *f;
+            }
+            self.globals.splits[1][1] = self.cascade_far.len() as f32;
+            self.globals.splits[1][2] = *self.cascade_far.last().unwrap();
+        }
         let cascades = self.cascades(camera, aspect);
         // Сторона текселя каждого каскада в метрах (у ортогональной матрицы строка x — 1/радиус): по ней тени источников
         // света размываются так же, как солнечные (`light_visibility`), и считается она каждый кадр — ночью тоже.
         for (i, c) in cascades.iter().enumerate() {
-            self.globals.sun_texel[i] = 2.0 / (c.row(0).truncate().length().max(1e-6) * SHADOW_SIZE as f32);
+            self.globals.sun_texel[i / 4][i % 4] = 2.0 / (c.row(0).truncate().length().max(1e-6) * SHADOW_SIZE as f32);
         }
         self.frame_no += 1;
         let fwd_now = camera.forward();
-        let mut redraw = [false; CASCADES];
+        let mut redraw = vec![false; cascades.len()];
         for (i, cascade) in cascades.iter().enumerate() {
             let due = i == 0 || self.frame_no % 2 == (i % 2) as u64;
             // Солнце — с допуском (~0,3°): в плавной смене времени суток оно движется каждый шаг (№121), а каскады и
@@ -3334,6 +3388,12 @@ impl Renderer {
         // x — сила Ground Ambient (0 — выключен, 1 — 100%).
         let ambient = if self.graphics.lighting == crate::graphics::Lighting::Enhanced { self.graphics.lighting_power.clamp(crate::graphics::AMBIENT_MIN, crate::graphics::AMBIENT_MAX) as f32 * 0.01 } else { 0.0 };
         self.globals.options = [ambient, sun, self.graphics.reflections as u8 as f32, 0.0];
+        // Объёмный туман (№124): свет солнца в нём — как у лучей: нет теней погоды (ночь) или солнце под горизонтом —
+        // нет, в ненастье втрое слабее, у горизонта гаснет.
+        let sun_dir = self.sun_dir.normalize_or_zero();
+        let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * if self.inclement { 0.35 } else { 1.0 } } else { 0.0 };
+        self.globals.fog_opts[0] = (self.graphics.fog == crate::graphics::Fog::Volumetric) as u8 as f32;
+        self.globals.fog_opts[2] = scatter;
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let improved = self.graphics.lights == crate::graphics::Lights::Improved;
@@ -3382,7 +3442,7 @@ impl Renderer {
             let mut thin_set = false;
             // Сначала обычные, потом тонкие (провода) — своим конвейером. В дальнем каскаде провода нет: тексель там
             // 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
-            for (thin, model) in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow && !m.thin_shadow).map(|m| (false, m)).chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < CASCADES).map(|m| (true, m))) {
+            for (thin, model) in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow && !m.thin_shadow).map(|m| (false, m)).chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, m))) {
                 if thin != thin_set {
                     pass.set_pipeline(if thin { &self.shadow_thin_pipeline } else { &self.shadow_pipeline });
                     thin_set = thin;

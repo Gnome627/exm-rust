@@ -200,7 +200,8 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
             // (24.10.2026: «слишком жёлтый»); доли — при ползунке на 100% (`options.x` — сила опции).
             let t = ground_tint(in.world, vn);
             let hue = t / max(dot(t, vec3<f32>(0.299, 0.587, 0.114)), 0.05);
-            ambient_light = ambient_light * mix(vec3<f32>(1.0), t, 0.7 * g.options.x);
+            // Сила больше 100% (до 200%, №124) уводит смесь за цвет земли — тёмная земля не делает свет отрицательным.
+            ambient_light = max(ambient_light * mix(vec3<f32>(1.0), t, 0.7 * g.options.x), vec3<f32>(0.0));
             sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.3 * g.options.x);
         }
         light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));

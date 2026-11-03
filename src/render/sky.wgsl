@@ -56,7 +56,13 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let tex = mix(textureSample(clouds_prev, clouds_sampler, in.uv).rgb, textureSample(clouds, clouds_sampler, in.uv).rgb, g.blend.x);
     let s = sun(in.dir, tex);
-    return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, max(in.alpha, s.a));
+    let a = max(in.alpha, s.a);
+    if (g.fog_opts.x > 0.5) {
+        // Объёмный туман светлее к солнцу, а фон кадра — ровный цвет тумана: край купола растворяется в цвете тумана
+        // своего направления, иначе у горизонта шов с далёкой землёй.
+        return vec4<f32>(mix(fog_color_dir(in.dir), tex * g.sky.rgb * 2.0 + s.rgb, a), 1.0);
+    }
+    return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, a);
 }
 
 // Звёзды ночью — поверх облаков, по неподвижным координатам, цвет текстуры как есть; в плавной смене времени
