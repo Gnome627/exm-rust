@@ -37,6 +37,36 @@ fn vs(in: VsIn) -> VsOut {
     return out;
 }
 
+// Тексель карты в координатах отсечения (2 / размер карты) — ставит конвейер.
+override TEXEL: f32 = 0.0;
+
+struct VsThinIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(4) m0: vec4<f32>,
+    @location(5) m1: vec4<f32>,
+    @location(6) m2: vec4<f32>,
+    @location(7) m3: vec4<f32>,
+};
+
+// Тонкая модель (провод) тоньше текселя: растеризация брала бы её пунктиром или теряла. Каждая вершина сдвигается в
+// плоскости карты по своей нормали на полтекселя — тень не уже текселя при любой толщине и любом каскаде. Спрятанный
+// экземпляр (масштаб 0) остаётся точкой: нормали у него нет.
+@vertex
+fn vs_thin(in: VsThinIn) -> VsOut {
+    let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    var out: VsOut;
+    out.clip = cascade.view_proj * (m * vec4<f32>(in.pos, 1.0));
+    let n = (cascade.view_proj * (m * vec4<f32>(in.normal, 0.0))).xy;
+    let len = length(n);
+    if (len > 1e-6) {
+        out.clip = vec4<f32>(out.clip.xy + n / len * (TEXEL * 0.5) * out.clip.w, out.clip.zw);
+    }
+    out.uv = in.uv;
+    return out;
+}
+
 @fragment
 fn fs(in: VsOut) {
     if (material.flags.x > 0.5 && textureSample(albedo, albedo_sampler, in.uv).a < 0.39) {
