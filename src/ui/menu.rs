@@ -795,6 +795,10 @@ impl Menu {
                 menu.ui.move_first(w, m);
                 let mut v = super::model::ModelWnd::item(&menu.ui, m);
                 v.rotate = false;
+                // `m_bAutosized` у оригинала включён, но сдвиг по габаритам считается только при показе окна
+                // (`OnBeforeAddToWndStation`), а титры начинаются с перерыва без модели (`StartShowingPages`), и
+                // `SetModelByName` сдвиг не трогает: модели всегда стоят в `ModelTranslation` образца (#75).
+                v.autosized = false;
                 v
             });
             let text = menu.ui.find(w, "wndText");
