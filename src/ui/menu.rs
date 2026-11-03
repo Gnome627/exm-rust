@@ -493,8 +493,8 @@ const COOP_FIELDS: [(&str, &str, u8); 5] = [
 ];
 
 /// Окно «Новая игра» движка (решение пользователя 26.10.2026): оригинальное `RequestDifficultyWnd` шире, с «Отменой»
-/// (у оригинала открытое окно не закрыть ничем, кроме «Выбрать») и выбором режима; ниже — поля кооператива, выключенные
-/// в одиночной игре. Достраивается кодом (`build_new_game`) из образцов других окон игры.
+/// (у оригинала открытое окно не закрыть ничем, кроме «Выбрать») и выбором режима; ниже — поля кооператива, в одиночной
+/// игре спрятанные, а рамка ужата (пользователь 03.11.2026). Достраивается кодом (`build_new_game`) из образцов других окон игры.
 struct NewGameForm {
     mode: Option<usize>,
     /// Поля ввода по `COOP_FIELDS` и подписи: подпись, чьё включение она повторяет, обычный цвет, цвет выключенной.
@@ -507,6 +507,14 @@ struct NewGameForm {
     resume: Option<usize>,
     /// Кнопка «Аватар» (окно выбора; подпись — модель).
     avatar_btn: Option<usize>,
+    /// Раскладка по режиму (`layout_new_game`): окно, рамка и её место со всеми строками, строки кооператива (в одиночной
+    /// игре вынуты из окна), окна выше и ниже них с местами со всеми строками, высота строк кооператива.
+    parent: usize,
+    frame: (usize, Rect),
+    coop: Vec<usize>,
+    above: Vec<(usize, Rect)>,
+    below: Vec<(usize, Rect)>,
+    cut: f32,
 }
 
 /// `WS_EDIT_QUICK_ERASE_ON_ACTIVATION`: при активации поле выделяет текст, первая буква его заменяет.
@@ -3141,7 +3149,7 @@ impl Menu {
             let value = if i == 0 { self.profile.clone().unwrap_or_default() } else { default.to_string() };
             self.set_edit(Some(id), value);
             fields[i] = Some(id);
-            add_label(self, text, label_rect(y), text::TF_RIGHT, Some(id));
+            add_label(self, tr(text), label_rect(y), text::TF_RIGHT, Some(id));
             if let (true, Some(c)) = (is_id, check) {
                 let mut w = self.ui.wnds[c].clone();
                 (w.name, w.children) = ("checkCoopFirst".into(), Vec::new());
@@ -3205,7 +3213,25 @@ impl Menu {
         // Первый ребёнок — сверху: новые окна встали в конец, под рамку; рамку — снова вниз.
         self.ui.wnds[d].children.retain(|&c| c != frame);
         self.ui.wnds[d].children.push(frame);
-        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn), resume, avatar_btn });
+        // Строки кооператива — поля, флажки, кнопка аватара и их подписи; прочие окна в рамке выше или ниже них.
+        let mut coop: Vec<usize> = fields.iter().flatten().copied().chain(first).chain(resume).chain(avatar_btn).collect();
+        coop.extend(labels.iter().filter(|l| l.1.is_some()).map(|l| l.0));
+        let (coop_top, bottom) = (row_y(2), y0 + h);
+        let (mut above, mut below) = (Vec::new(), Vec::new());
+        for &c in &self.ui.wnds[d].children {
+            let r = self.ui.wnds[c].bounds;
+            if c == frame || coop.contains(&c) {
+                continue;
+            }
+            if r.y >= y0 && r.y < coop_top {
+                above.push((c, r));
+            } else if r.y >= coop_top && r.y < bottom {
+                below.push((c, r));
+            }
+        }
+        let cut = (rows - 2) as f32 * ROW;
+        let frame = (frame, self.ui.wnds[frame].bounds);
+        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn), resume, avatar_btn, parent: d, frame, coop, above, below, cut });
         self.update_new_game();
     }
 
@@ -3217,10 +3243,36 @@ impl Menu {
         }
     }
 
-    /// Поля кооператива — по режиму: в одиночной игре выключены все, у хоста нет адреса и идентификатора, у
+    /// Строки кооператива по режиму: в одиночной игре они вынуты из окна, рамка ужата на их высоту вокруг той же середины.
+    fn layout_new_game(&mut self, single: bool) {
+        let Some(f) = self.new_game.as_ref() else { return };
+        let (d, (frame, base), cut) = (f.parent, f.frame, if single { f.cut } else { 0.0 });
+        let dy = (cut * 0.5).round();
+        let moves: Vec<(usize, Rect)> = f.above.iter().map(|&(w, r)| (w, Rect { y: r.y + dy, ..r })).chain(f.below.iter().map(|&(w, r)| (w, Rect { y: r.y + dy - cut, ..r }))).collect();
+        let coop = f.coop.clone();
+        self.ui.wnds[frame].bounds = Rect { y: base.y + dy, h: base.h - cut, ..base };
+        for (w, r) in moves {
+            self.ui.wnds[w].bounds = r;
+        }
+        for w in coop {
+            match (single, self.ui.wnds[w].parent) {
+                (true, Some(_)) => self.ui.detach(w),
+                (false, None) => {
+                    // Обратно — перед рамкой: она последний ребёнок и рисуется под всеми.
+                    self.ui.wnds[w].parent = Some(d);
+                    let at = self.ui.wnds[d].children.iter().position(|&c| c == frame).unwrap_or(self.ui.wnds[d].children.len());
+                    self.ui.wnds[d].children.insert(at, w);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Поля кооператива — по режиму: в одиночной игре спрятаны и выключены все, у хоста нет адреса и идентификатора, у
     /// присоединяющегося идентификатор выключен, пока стоит «впервые».
     fn update_new_game(&mut self) {
         let mode = self.new_game_mode();
+        self.layout_new_game(mode == 0);
         let Some(f) = self.new_game.as_ref() else { return };
         let first = f.first.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
         let mut on: Vec<(usize, bool)> = Vec::new();
@@ -3908,14 +3960,23 @@ mod tests {
         let w = find(&m, Top::Main, "itemNewGame");
         click(&mut m, &game, w);
         let disabled = |m: &Menu, name: &str| m.ui.wnds[find(m, Top::Difficulty, name)].style & WS_DISABLE != 0;
-        // Одиночная: поля выключены.
-        assert!(disabled(&m, "editCoop0") && disabled(&m, "editCoop1") && !disabled(&m, "btnChose"));
+        // Одиночная: строк кооператива в окне нет, рамка ниже, «Начать» выше.
+        let shown = |m: &Menu, name: &str| m.wnd_of(Top::Difficulty).and_then(|t| m.ui.find(t, name)).is_some();
+        let frame_h = |m: &Menu| m.ui.wnds[find(m, Top::Difficulty, "wndMainFrame")].bounds.h;
+        let start_y = |m: &Menu| m.ui.screen_rect(find(m, Top::Difficulty, "btnChose")).y;
+        assert!(!shown(&m, "editCoop0") && !shown(&m, "checkCoopResume") && !shown(&m, "btnAvatar") && !disabled(&m, "btnChose"));
+        let (single_h, single_y) = (frame_h(&m), start_y(&m));
         let mode = find(&m, Top::Difficulty, "cbGameMode");
-        for (sel, nick, ip, id) in [(1, false, true, true), (2, false, false, true), (0, true, true, true)] {
+        for (sel, nick, ip, id) in [(1, false, true, true), (2, false, false, true)] {
             m.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), sel);
             m.on_combo(mode, sel);
             assert_eq!((disabled(&m, "editCoop0"), disabled(&m, "editCoop1"), disabled(&m, "editCoop4"), disabled(&m, "btnChose")), (nick, ip, id, false), "режим {sel}");
+            assert!(frame_h(&m) > single_h + 300.0 && start_y(&m) > single_y + 150.0, "режим {sel}");
         }
+        m.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), 0);
+        m.on_combo(mode, 0);
+        assert!(!shown(&m, "editCoop0") && !shown(&m, "checkCoopFirst"));
+        assert_eq!((frame_h(&m), start_y(&m)), (single_h, single_y));
         // «Присоединиться» без «впервые» — идентификатор включён; Tab идёт по включённым полям сверху вниз.
         m.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), 2);
         m.on_combo(mode, 2);
