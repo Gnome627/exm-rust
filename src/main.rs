@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.160";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.161";
 
 mod camera;
 mod cinematic;
@@ -3533,7 +3533,8 @@ fn print_journal(drive: &Drive, hud: &ui::hud::Hud) {
         // Динамические квесты (поручения городов): вид, наниматель, цель, награда, состояние.
         for q in ctx.world.dynamic.quests.values() {
             let hunt = if q.kind == dynquests::Type::Hunt && q.time_passed >= 0.0 { format!(", охота {:.0} с, убито {}", q.time_passed, q.frags) } else { String::new() };
-            println!("  поручение {} {}: {} -> {}, награда {}, {:?}{hunt}", q.id, q.kind.suffix(), q.hirer_name, q.target_name, q.reward, q.status);
+            let info = if q.status == dynquests::Status::Processing { if j.dynamic.contains_key(&q.id) { ", в журнале" } else { ", НЕТ в журнале" } } else { "" };
+            println!("  поручение {} {}: {} -> {}, награда {}, {:?}{hunt}{info}", q.id, q.kind.suffix(), q.hirer_name, q.target_name, q.reward, q.status);
         }
         for np in j.points.values() {
             let at = j.point_coordinate(ctx, np).map_or("нет места".to_string(), |p| format!("{:.0} {:.0} {:.0}", p.x, p.y, p.z));

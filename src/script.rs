@@ -2932,6 +2932,16 @@ impl Script {
                     rs.scan_radius = r.attr_f32("ScanRadius").or(rs.scan_radius);
                 }
             }
+            // Описания идущих поручений: оригинал заводит их по первой просьбе (`GetQuestInfoForDynamicQuest` — метка
+            // опрашивает каждый кадр), а у нас — по событию «пошло», которого после загрузки нет: журнал терял
+            // поручение, метка — цель (#86).
+            let sh = &mut *sh;
+            let going: Vec<i32> = sh.world.dynamic.quests.values().filter(|q| q.status == crate::dynquests::Status::Processing).map(|q| q.id).collect();
+            for id in going {
+                if let Some(q) = sh.world.dynamic.quests.get(&id) {
+                    sh.journal.dynamic_info(q, &sh.world, &mut sh.rand);
+                }
+            }
         }
         self.saved_maps = l.visited.iter().cloned().collect();
         self.pump_journal();
