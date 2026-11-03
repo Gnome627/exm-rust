@@ -1049,6 +1049,9 @@ impl Inventory {
         if self.talking {
             return false;
         }
+        if !self.open {
+            self.prefetch_models(drive, game);
+        }
         // Бар и второе здание (`TAB_BAR`, `TAB_ADDITIONAL_BUILDING`): только в городе, где здание есть (`OnBar`,
         // `OnAdditionalBuilding`); открытое — снова площадь (`OnTown`).
         if matches!(tab, "Bar" | "AdditionalBuilding") {
@@ -1117,7 +1120,9 @@ impl Inventory {
             // Режим списка — из профиля (`WareWnd::OnCurProfileChanged`).
             s.full = script.shared.borrow().help.ware_full;
             s.setup(ui, game, &script.shared.borrow().world, b, &t.name);
+            super::model::prefetch(s.ware_prototypes().filter_map(|p| game.prototype_model(p)).map(str::to_string).collect::<Vec<_>>());
         }
+        self.prefetch_models(drive, game);
         self.refresh(ui, drive, game);
     }
 
@@ -1186,6 +1191,7 @@ impl Inventory {
         self.other_bar = town.other_bar;
         self.vehicle = drive.player_entity();
         self.held = None;
+        self.prefetch_models(drive, game);
         self.attach_panel(ui);
         self.set_view(ui, None);
         // `UpdateTabButtonsOnEnterTown`: бар и второе здание — если они есть.
@@ -1298,6 +1304,39 @@ impl Inventory {
         }
         self.cur_tab = Some("Inventory");
         self.update_tab_tips(ui, None);
+    }
+
+    /// Модели окон (`ui::model`), которые панель вот-вот покажет, — фоном заранее: люди баров города, предметы прилавков,
+    /// груз и части машины игрока (у орудий — и ствол). Иначе первое открытие бара и первое наведение на предмет
+    /// разбирали модель в кадре (на холодном диске — десятки мс).
+    fn prefetch_models(&self, drive: &Drive, game: &Game) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let sh = script.shared.borrow();
+        let w = &sh.world;
+        let mut models: Vec<String> = Vec::new();
+        if self.town.is_some() {
+            for b in [self.bar_building, self.other_bar].into_iter().flatten() {
+                models.extend(w.bar_npcs(b).iter().filter_map(|n| w.npcs.get(n)).map(|n| n.model.clone()));
+            }
+        }
+        let player = drive.player_entity();
+        let mut owners: Vec<i32> = player.into_iter().collect();
+        if self.town.is_some() {
+            for b in [self.shop_building, self.workshop_building].into_iter().flatten() {
+                owners.extend(crate::world::Counter::ALL.iter().filter_map(|&c| w.counter(b, c)));
+            }
+        }
+        let mut protos: Vec<&str> = owners.iter().filter_map(|o| w.repos.get(o)).flat_map(|r| r.items.iter()).filter_map(|it| w.get(it.obj)).map(|e| e.prototype.as_str()).collect();
+        if let Some(v) = player {
+            protos.extend(w.parts_of(v).values().filter_map(|&p| w.get(p)).map(|e| e.prototype.as_str()));
+        }
+        for p in protos {
+            if let Some(m) = game.prototype_model(p) {
+                models.push(m.to_string());
+                models.push(format!("{m}Gun"));
+            }
+        }
+        super::model::prefetch(models);
     }
 
     /// Подсказки кнопок вкладок (`MotherPanelTabButton::UpdateTooltip`): в городе у вкладки здания — полное имя здания

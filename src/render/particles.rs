@@ -137,7 +137,7 @@ impl ParticlePass {
         if self.textures.contains_key(path) {
             return;
         }
-        let bind = match crate::perf::disk(crate::perf::Disk::Texture, || dds::load(path)) {
+        let bind = match dds::load(path) {
             Ok(t) => Some(Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &t))),
             Err(e) => {
                 eprintln!("частицы: {}: {e:#}", path.display());

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.134";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.135";
 
 mod camera;
 mod cinematic;
@@ -603,6 +603,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
     let started = Instant::now();
     let mut renderer = Renderer::new(device, queue, format, width, height, game, &level, args.fog)?;
+    // Кадры прогона (`EXM_FRAMES`) читают файлы фоном, как окно; кадр снимка ждёт их (`loader::set_async(false)` ниже).
+    render::loader::set_async(std::env::var_os("EXM_FRAMES").is_some());
     if let Some(g) = &args.gfx {
         settings.graphics.apply_str(g);
     }
@@ -735,6 +737,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
                     drive.input.fire_groups = [drive.input.firing; crate::weapongroups::GROUPS];
                     let mode = if !menu.in_game { 2 } else { usize::from(drive.in_cinematic()) };
+                    // `EXM_FRAMES`: сколько заняли нажатия, щелчки и окна шага (в окне это часть «игры» кадра).
+                    let events_t = Instant::now();
                     for (_, name) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
                         println!("t={now:.1} с: нажат {name}");
                         // Клавиша `KEY_…`: сначала окну, которое её ждёт (меню, справка, окно сообщения, панель), иначе —
@@ -868,6 +872,14 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             menu.mouse(game, *x, *y, action, -1.0);
                         } else {
                             hud.inventory_mouse(&drive, game, *x, *y, action, -1.0);
+                        }
+                    }
+                    if std::env::var_os("EXM_FRAMES").is_some() {
+                        let ms = events_t.elapsed().as_secs_f64() * 1000.0;
+                        let long = std::env::var("EXM_LONG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
+                        if ms > long {
+                            let (disk_ms, disk) = perf::take();
+                            println!("t={now:.2} с: долгие события и окна {ms:.1} мс (с диска {disk_ms:.1} мс: {disk})");
                         }
                     }
                     for (_, dir) in args.save_to.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
@@ -1127,6 +1139,37 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         let parts: Vec<String> = parts.iter().map(|(ms, n)| format!("{n} {ms:.1}")).collect();
                         println!("t={now:.2} с: долгий шаг {whole:.1} мс (игра {:.1} [{}], синхронизация {:.1}; с диска {disk_ms:.1} мс: {disk})", (t1 - t0).as_secs_f64() * 1000.0, parts.join(", "), t1.elapsed().as_secs_f64() * 1000.0);
                     }
+                    // `EXM_FRAMES=1`: после каждого шага — кадр, как в окне (интерфейс, подсказка, окна с моделью, отрисовка);
+                    // долгий кадр (дольше `EXM_LONG_MS`, по умолчанию 8 мс) — строка по частям. Так ловятся первые загрузки
+                    // интерфейса (вкладка, окно, наведение), которых прогон без кадров не видит.
+                    if std::env::var_os("EXM_FRAMES").is_some() {
+                        let t = Instant::now();
+                        if args.cam.is_none() {
+                            let (pos, target_at) = drive.chase(0.0, &level);
+                            camera.pos = pos;
+                            camera.look_at(target_at);
+                        }
+                        hud.update(&drive, game, &level);
+                        let t_update = t.elapsed().as_secs_f64() * 1000.0;
+                        renderer.ui.sprites = if menu.open() || !menu.in_game { menu.sprites() } else { hud.sprites() };
+                        let t_sprites = t.elapsed().as_secs_f64() * 1000.0;
+                        let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };
+                        let mouse = args.mouse.iter().filter(|(at, ..)| *at <= now).last().map(|&(_, x, y, _)| (x, y));
+                        ui.overlay(mouse, args.size.0 as f32, &mut renderer.ui.sprites);
+                        let views = ui.model_views(&renderer.ui.sprites);
+                        let t_views = t.elapsed().as_secs_f64() * 1000.0;
+                        renderer.set_model_views(game, views);
+                        renderer.graphics = menu.settings.graphics;
+                        let t_ui = t.elapsed().as_secs_f64() * 1000.0;
+                        renderer.render(&target.create_view(&Default::default()), &camera);
+                        let t_draw = t.elapsed().as_secs_f64() * 1000.0;
+                        let _ = renderer.device.poll(wgpu::Maintain::Wait);
+                        let (disk_ms, disk) = perf::take();
+                        let long = std::env::var("EXM_LONG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
+                        if t_draw > long {
+                            println!("t={now:.2} с: долгий кадр {t_draw:.1} мс (окна {t_update:.1}, спрайты {:.1}, курсор и подсказка {:.1}, модели окон {:.1}, отрисовка {:.1}, видеокарта {:.1}; с диска {disk_ms:.1} мс: {disk})", t_sprites - t_update, t_views - t_sprites, t_ui - t_views, t_draw - t_ui, t.elapsed().as_secs_f64() * 1000.0 - t_draw);
+                        }
+                    }
                 }
                 let n = (steps + 1) as f64;
                 println!("шаг: физика и игра {:.2} мс, синхронизация с рендером {:.2} мс", step_time / n * 1000.0, sync_time / n * 1000.0);
@@ -1225,6 +1268,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     camera.look_at(target);
                     (camera.up, camera.zoom, camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(renderer.aspect()));
                 }
+                render::loader::set_async(false);
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
                 print_journal(&drive, &hud);
@@ -2859,6 +2903,9 @@ impl App {
                         let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
                         post_frame(&mut state.renderer, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         state.renderer.render(&view, &state.camera);
+                        // Первый кадр после запуска и загрузок ждал свои картинки; дальше текстуры интерфейса и модели окон
+                        // читаются фоном (`render::loader`) — первое открытие окна не ждёт диска.
+                        render::loader::set_async(true);
                         let draw = drawing.elapsed().as_secs_f64();
                         self.meter.2 += draw;
                         // Работа кадра без ожидания монитора; долгий кадр — строка в `exm_perf.log` с разбивкой.
@@ -3037,6 +3084,9 @@ const LOAD_STAGES: i32 = 5;
 /// Загрузка под заставкой карты `map` (`StartSplashing(num)`, ход — `loading::put` → `ShowSplash`): `load` грузит
 /// карту рендером окна, а заставка рисуется своим проходом мимо него.
 fn splash_load<R>(game: &Game, state: &mut State, map: &str, num: i32, load: impl FnOnce(&mut Renderer) -> R) -> R {
+    // Заставку рисуют редко и между долгими стадиями загрузки: её картинки ждём, а не читаем фоном. Первый кадр после
+    // загрузки тоже ждёт (интерфейс карты целиком), фоновое чтение кадр окна включает после себя.
+    render::loader::set_async(false);
     let main_menu = map.eq_ignore_ascii_case(&main_menu_level(game));
     let Some(splash) = ui::splash::Splash::new(game, map, num, main_menu) else { return load(&mut state.renderer) };
     let (device, queue) = (state.renderer.device.clone(), state.renderer.queue.clone());

@@ -189,6 +189,10 @@ pub struct Model {
 
 impl Model {
     pub fn load(path: &Path) -> Result<Self> {
+        crate::perf::file(crate::perf::Disk::Model, path, || Self::load_now(path))
+    }
+
+    fn load_now(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
         let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
         Self::parse(&bytes, dir).with_context(|| format!("модель {}", path.display()))

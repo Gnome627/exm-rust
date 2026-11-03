@@ -25,6 +25,10 @@ pub struct Texture {
 }
 
 pub fn load(path: &Path) -> Result<Texture> {
+    crate::perf::file(crate::perf::Disk::Texture, path, || load_now(path))
+}
+
+fn load_now(path: &Path) -> Result<Texture> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
     if bytes.starts_with(b"DDS ") {
         parse_dds(&bytes).with_context(|| format!("DDS {}", path.display()))
@@ -42,6 +46,28 @@ pub fn load(path: &Path) -> Result<Texture> {
             .into_rgba8();
         Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))
     }
+}
+
+/// Размеры текстуры по заголовку файла (DDS, TGA, BMP), без чтения картинки; иной формат — чтением целиком.
+pub fn dims(path: &Path) -> Option<(u32, u32)> {
+    crate::perf::file(crate::perf::Disk::Texture, path, || {
+        use std::io::Read;
+        let mut head = [0u8; 32];
+        let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+        let head = &head[..n];
+        let u16_at = |o: usize| head.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
+        if head.starts_with(b"DDS ") && n >= 20 {
+            return Some((u32_at(head, 16), u32_at(head, 12)));
+        }
+        if head.starts_with(b"BM") && n >= 26 {
+            return Some((u32_at(head, 18), (u32_at(head, 22) as i32).unsigned_abs()));
+        }
+        let tga = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga"));
+        if tga && n >= 16 {
+            return Some((u16_at(12)?, u16_at(14)?));
+        }
+        load_now(path).ok().map(|t| (t.width, t.height))
+    })
 }
 
 /// D3DX оригинала сохраняет четвёртый байт 32-битных BI_RGB как альфу (`rock2.bmp`, #46).
@@ -278,6 +304,32 @@ mod tests {
             bytes.truncate(85);
             assert!(parse_bmp(&bytes).is_err(), "обрезанный BMP не принимается");
         }
+    }
+
+    /// Размеры по заголовку (`dims`, `Ui::texture_size`) — те же, что у прочитанной текстуры, у всех картинок интерфейса.
+    #[test]
+    fn header_dims_match_loaded() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let mut stack = vec![root.join("data/if"), root.join("data/cursors")];
+        let mut checked = 0;
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                if !matches!(ext.as_str(), "dds" | "tga" | "bmp") {
+                    continue;
+                }
+                if let Ok(t) = load(&p) {
+                    assert_eq!(dims(&p), Some((t.width, t.height)), "{}", p.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 500, "проверено {checked}");
     }
 
     #[test]
