@@ -294,6 +294,8 @@ pub struct Snapshot<'a> {
     pub radar: (f32, [bool; 4]),
     /// Камера: место, рыск и тангаж (радианы).
     pub camera: (Vec3, f32, f32),
+    /// Дальность камеры следования, к которой она идёт (`CMiracle3d::Player::m_desiredDistance`).
+    pub desired_distance: f32,
     /// Ломаемые объекты по имени (нижним регистром): состояние (0 стоит, 1 сорван, 2 убран) и поза сорванного.
     pub breakables: HashMap<String, (u8, Option<(Vec3, glam::Quat)>)>,
     /// Оборванные провода на ломаемом объекте (`m_connectedRopes`): имя нижним регистром -> номера кукол.
@@ -1092,7 +1094,7 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
     let yaw = -yaw;
     app.add(Element::new("Camera")).set("WorldOrigin", fmt_vec(pos)).set("RotYaw", format!("{yaw:.3}")).set("RotPitch", format!("{pitch:.3}")).set("RotRoll", "0.000").set("FovX", "160.000").set("FovY", "90.000");
     app.add(Element::new("Cinematic"));
-    app.add(Element::new("Player")).set("CameraMode", 2);
+    app.add(Element::new("Player")).set("CameraMode", 2).set("DesiredDistance", format!("{:.3}", s.desired_distance));
     g.children.push(time_node("GameTime", s.world.time.ms, s.world.time.ms0));
     if let Some((w, dt)) = &s.weather {
         g.add(Element::new("WeatherState")).set("WeatherName", w).set("DayTime", dt);
@@ -1123,6 +1125,8 @@ pub struct Loaded {
     pub visited: Vec<(String, Element)>,
     /// Камера (`Application/Camera`): рыск и тангаж движка, радианы.
     pub camera: Option<(f32, f32)>,
+    /// Дальность камеры следования (`Application/Player`, `DesiredDistance`).
+    pub desired_distance: Option<f32>,
     /// Статистика (`<Statistics>`).
     pub stats: crate::stats::Statistics,
 }
@@ -1151,7 +1155,8 @@ pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
         }
     }
     let camera = g.child("Application").and_then(|a| a.child("Camera")).and_then(|c| Some((-c.attr_f32("RotYaw")?, c.attr_f32("RotPitch").unwrap_or(0.0))));
-    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited, camera, stats: g.child("Statistics").map(crate::stats::Statistics::load_xml).unwrap_or_default() })
+    let desired_distance = g.child("Application").and_then(|a| a.child("Player")).and_then(|p| p.attr_f32("DesiredDistance"));
+    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited, camera, desired_distance, stats: g.child("Statistics").map(crate::stats::Statistics::load_xml).unwrap_or_default() })
 }
 
 #[cfg(test)]
@@ -1168,5 +1173,6 @@ mod tests {
         assert_eq!(l.map, si.level);
         assert!(l.scene.children_named("Object").count() > 100);
         assert!(l.quests.as_ref().is_some_and(|q| q.children_named("quest").count() > 10));
+        assert!(l.desired_distance.is_some_and(|d| d > 0.0), "дальность камеры (`DesiredDistance`)");
     }
 }
