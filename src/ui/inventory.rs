@@ -2281,8 +2281,24 @@ impl Inventory {
             self.refresh(ui, drive, game);
             return;
         }
+        // `ShopWnd::OnDDDrop`: брошенное на видимую вкладку магазина, которая его не берёт, достаётся первой невидимой,
+        // которая возьмёт, и магазин переключается на неё — орудие на окне товаров уходит на прилавок орудий (issue #69).
+        let over_wares = self.in_shop() && self.shop.as_ref().is_some_and(|s| s.over_wares(ui, self.mouse.0, self.mouse.1));
+        let to_counter = over_wares && self.counter_owner.is_some() && self.counter_takes(drive, h.item.obj);
         // Из гнезда — на склад (`ItemWnd::GiveUpItem`): на клетку кузова или «земли», или на прилавок —
         // продажа.
+        if let (Some(slot), true, Some(c), Some(b), Some(script)) = (h.slot.clone(), to_counter, self.counter_owner, self.shop_building, drive.script.as_ref()) {
+            self.select_shop_tab(ui, drive, game, super::shop::Tab::Guns);
+            let mut sh = script.shared.borrow_mut();
+            let who = sh.world.host();
+            if crate::garage::sell_from_slot(game, &mut sh.world, who, b, c, h.from, &slot) {
+                drop(sh);
+                self.twinkle(TwinkleOf::Item(h.item.obj));
+            }
+            self.refresh(ui, drive, game);
+            self.update_bunches(ui, drive, game);
+            return;
+        }
         if let Some(slot) = h.slot.clone() {
             let target = self.grid_at(ui, self.mouse.0, self.mouse.1).map(|(o, _, _)| o);
             let place = target.and_then(|o| self.grid_mut(o).and_then(|g| g.bunch).filter(|(_, s)| *s == Bunch::Suitable).map(|(b, _)| (o, (b.x0, b.y0))));
@@ -2305,14 +2321,28 @@ impl Inventory {
             self.update_bunches(ui, drive, game);
             return;
         }
-        // Брошен на окно товаров — продажа (`WareWnd::AddItem`); не товар окно не берёт.
-        if self.in_shop() && Some(h.from) == self.vehicle && self.shop.as_ref().is_some_and(|s| s.over_wares(ui, self.mouse.0, self.mouse.1)) {
-            self.sell(ui, drive, game, h.item.obj);
+        // Брошен на окно товаров — продажа (`WareWnd::AddItem`); не товар окно не берёт — его берёт прилавок орудий.
+        if over_wares && Some(h.from) == self.vehicle {
+            if to_counter {
+                self.select_shop_tab(ui, drive, game, super::shop::Tab::Guns);
+                self.sell_to_counter(ui, drive, game, h.item.obj);
+            } else {
+                self.sell(ui, drive, game, h.item.obj);
+            }
             return;
         }
         let target = self.grid_at(ui, self.mouse.0, self.mouse.1).map(|(o, _, _)| o);
         let place = target.and_then(|o| self.grid_mut(o).and_then(|g| g.bunch).filter(|(_, s)| *s == Bunch::Suitable).map(|(b, _)| (o, (b.x0, b.y0))));
         let counter = self.counter_owner.filter(|_| self.counter_shown());
+        // Товар на прилавке орудий: прилавок его не берёт, берёт окно товаров (`OnDDDrop`).
+        if counter.is_some() && target == counter && Some(h.from) == self.vehicle {
+            let goods = drive.script.as_ref().is_some_and(|s| crate::shop::is_goods(&s.shared.borrow().world, h.item.obj));
+            if goods && !self.counter_takes(drive, h.item.obj) && self.shop.as_ref().is_some_and(|s| s.tab_index(super::shop::Tab::Goods).is_some()) {
+                self.select_shop_tab(ui, drive, game, super::shop::Tab::Goods);
+                self.sell(ui, drive, game, h.item.obj);
+                return;
+            }
+        }
         match place {
             // На прилавок — продажа (`GiveUpItem` кузова, `AddItem` прилавка).
             Some((to, _)) if Some(to) == counter => self.sell_to_counter(ui, drive, game, h.item.obj),

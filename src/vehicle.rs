@@ -63,7 +63,7 @@ impl Part {
 }
 
 /// Как орудие стреляет.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GunKind {
     /// Пуля-луч (`BulletLauncher`): пулемёты, дробовики, пушки.
     Bullet,
@@ -77,7 +77,14 @@ pub enum GunKind {
     Thunderbolt,
     /// Дымовая завеса (`LocationPusher` со снарядом `SmokeScreenLocation`): ставит облако позади машины (`smoke.rs`).
     Smoke,
-    /// Остальное (мины, масло, ускоритель) — наводится, но пока не стреляет.
+    /// Минный укладчик (`MinePusher`): мина ложится позади машины (`Flight::Mine`).
+    Mine,
+    /// Масло и гвозди (`LocationPusher` со снарядом `EngineOilLocation`, `NailLocation`): зона позади машины (`traps.rs`).
+    Oil,
+    Nails,
+    /// Турбоускоритель (`TurboAccelerationPusher`): разгон своей машины.
+    Turbo,
+    /// Остальное — наводится, но не стреляет.
     Idle,
 }
 
@@ -443,7 +450,14 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         "Mortar" | "MortarVolleyLauncher" => Some(GunKind::Mortar),
         "PlasmaBunchLauncher" => Some(GunKind::Plasma),
         "ThunderboltLauncher" => Some(GunKind::Thunderbolt),
-        "LocationPusher" if game.prototype_attr(proto, "BulletPrototype").and_then(|s| game.prototype_attr(s, "Class")) == Some("SmokeScreenLocation") => Some(GunKind::Smoke),
+        "LocationPusher" => match game.prototype_attr(proto, "BulletPrototype").and_then(|s| game.prototype_attr(s, "Class")) {
+            Some("SmokeScreenLocation") => Some(GunKind::Smoke),
+            Some("EngineOilLocation") => Some(GunKind::Oil),
+            Some("NailLocation") => Some(GunKind::Nails),
+            _ => Some(GunKind::Idle),
+        },
+        "MinePusher" => Some(GunKind::Mine),
+        "TurboAccelerationPusher" => Some(GunKind::Turbo),
         _ if barrel_model.is_some() => Some(GunKind::Idle),
         _ => None,
     }
@@ -558,7 +572,8 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             Some("ENERGY") => ENERGY,
             Some("WATER") => WATER,
             _ => match kind {
-                GunKind::Rocket { .. } | GunKind::Mortar => BLAST,
+                // `MinePusherPrototypeInfo`: `m_damageType = DAMAGE_BLAST`.
+                GunKind::Rocket { .. } | GunKind::Mortar | GunKind::Mine => BLAST,
                 GunKind::Plasma | GunKind::Thunderbolt => ENERGY,
                 _ => PIERCING,
             },
@@ -637,4 +652,27 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         spec.max_speed = speed;
     }
     Ok(Some((index, model, local)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Спецоружие в гнезде `BASKET_SPECIAL_WEAPON` Жука (кузов `bugCargo02`) стреляет своим видом (issue #69): мины, масло, гвозди,
+    /// турбо и дым — по классу орудия и классу его снаряда.
+    #[test]
+    fn special_weapons_have_their_kinds() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        for (proto, kind) in [("minePusher", GunKind::Mine), ("engineOilPusher", GunKind::Oil), ("nailsPusher", GunKind::Nails), ("someTurboAccelerationPusher", GunKind::Turbo), ("Smoke", GunKind::Smoke)] {
+            let spec = build_with(&game, "r1m1_bug01", &[("BASKET".to_string(), "bugCargo02".to_string()), ("BASKET_SPECIAL_WEAPON".to_string(), proto.to_string())]).expect("Bug");
+            let gun = spec.guns.iter().find(|g| g.slot == "BASKET_SPECIAL_WEAPON").unwrap_or_else(|| panic!("{proto} не встал: {:?}", spec.guns.iter().map(|g| (&g.slot, &g.prototype)).collect::<Vec<_>>()));
+            assert_eq!(gun.kind, kind, "{proto}");
+            if kind == GunKind::Mine {
+                assert_eq!(gun.damage_type, BLAST);
+                assert!(gun.shell.blast.is_some(), "волна мины");
+                assert_eq!(gun.shell.model.as_deref(), Some("mine02"));
+            }
+        }
+    }
 }
