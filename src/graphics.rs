@@ -111,10 +111,10 @@ pub const AMBIENT_MIN: u32 = 10;
 pub const AMBIENT_MAX: u32 = 200;
 pub const AMBIENT_DEFAULT: u32 = 100;
 
-/// Пределы дальности детальных теней, м (№124, пользователь 03.11.2026: «максимум — 500 м»); шаг ползунка — 10 м.
+/// Пределы дальности детальных теней, м (№124, пользователь 03.11.2026: «максимум — 100 м»); шаг ползунка — 10 м.
 /// 40 — ближний каскад до опции, тени как раньше.
 pub const SHADOW_DIST_MIN: u32 = 40;
-pub const SHADOW_DIST_MAX: u32 = 500;
+pub const SHADOW_DIST_MAX: u32 = 100;
 pub const SHADOW_DIST_STEP: u32 = 10;
 
 /// Пределы силы сумеречных лучей, %; 100 — сила 0.0.0.127, по умолчанию в 1,8 раза слабее (пользователь 02.11.2026).
@@ -362,15 +362,15 @@ mod tests {
         assert_eq!((back.fps_on, back.fps, back.bg_on, back.bg_fps), (true, 120, false, 60));
         (g.god_rays, g.god_rays_power) = (true, 30);
         (g.lighting, g.lighting_power) = (Lighting::Enhanced, 180);
-        (g.fog, g.shadow_distance) = (Fog::Volumetric, 300);
+        (g.fog, g.shadow_distance) = (Fog::Volumetric, 80);
         for line in g.attrs().lines().filter(|l| l.contains('=')) {
             let (k, v) = line.trim().split_once('=').unwrap();
             back.apply_param(k, v.trim_matches('"'));
         }
         assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
         assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 180));
-        assert_eq!((back.fog, back.shadow_distance), (Fog::Volumetric, 300));
+        assert_eq!((back.fog, back.shadow_distance), (Fog::Volumetric, 80));
         // Дальность теней — в пределах и по шагу ползунка.
-        assert_eq!((shadow_distance(0), shadow_distance(123), shadow_distance(126), shadow_distance(9000)), (40, 120, 130, 500));
+        assert_eq!((shadow_distance(0), shadow_distance(63), shadow_distance(66), shadow_distance(9000)), (40, 60, 70, 100));
     }
 }
