@@ -507,6 +507,8 @@ struct NewGameForm {
     resume: Option<usize>,
     /// Кнопка «Аватар» (окно выбора; подпись — модель).
     avatar_btn: Option<usize>,
+    /// Черта образца, вынутая из окна (пользователь 04.11.2026): по ней черты рисует окно аватара.
+    separator: Option<usize>,
     /// Раскладка по режиму (`layout_new_game`): окно, рамка и её место со всеми строками, строки кооператива (в одиночной
     /// игре вынуты из окна), окна выше и ниже них с местами со всеми строками, высота строк кооператива.
     parent: usize,
@@ -3150,11 +3152,12 @@ impl Menu {
             self.ui.wnds[l].bounds = Rect::new(left, y0 + 32.0, inner, 70.0);
             self.ui.wnds[l].caption = tr("newgame.title").into();
         }
+        // Черты образца над строками и над кнопками в этом окне лишние (пользователь 04.11.2026) — вынуты из окна.
+        // Первая — образец черты окна аватара (`build_avatar`).
         let sep_y = row_y(rows) + 6.0;
-        for (name, y) in [("wndSeparator1", y0 + 102.0), ("wndSeparator2", sep_y)] {
-            if let Some(s) = find(self, name) {
-                self.ui.wnds[s].bounds = Rect::new(left, y, inner, 3.0);
-            }
+        let separator = find(self, "wndSeparator1");
+        for s in [separator, find(self, "wndSeparator2")].into_iter().flatten() {
+            self.ui.detach(s);
         }
         // Подписи строк — по образцу, прижаты вправо к своему полю.
         let mut labels = Vec::new();
@@ -3278,7 +3281,7 @@ impl Menu {
         }
         let cut = (rows - 2) as f32 * ROW;
         let frame = (frame, self.ui.wnds[frame].bounds);
-        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn), resume, avatar_btn, parent: d, frame, coop, above, below, cut });
+        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn), resume, avatar_btn, separator, parent: d, frame, coop, above, below, cut });
         self.update_new_game();
     }
 
