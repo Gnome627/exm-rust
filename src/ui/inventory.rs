@@ -502,6 +502,8 @@ impl Inventory {
             ui.wnds[w].style |= super::WS_NOFRAME;
             let field = (!matches!(tab, "Bar" | "AdditionalBuilding")).then(|| mode_icons(ui, tab, "InField"));
             let town = (!matches!(tab, "Questlog" | "Map" | "Journal")).then(|| mode_icons(ui, tab, "InTown"));
+            // `UpdateTooltip` в пути: строка `TabBtn_<вкладка>`.
+            ui.wnds[w].tip = ui.string(&format!("TabBtn_{tab}"));
             tabs.push(TabButton { wnd: w, tab, field, town });
         }
         // Деньги игрока (`PlayerMoneyWnd`) — отдельное окно, панель берёт его к себе.
@@ -1201,6 +1203,9 @@ impl Inventory {
                 ui.detach(tab.wnd);
             }
         }
+        if let Some(s) = drive.script.as_ref() {
+            self.update_tab_tips(ui, Some(&s.shared.borrow().world));
+        }
         if let Some(l) = self.town_name {
             ui.wnds[l].caption = ui.object_names.get(&town.name.to_ascii_lowercase()).cloned().unwrap_or_default();
         }
@@ -1292,6 +1297,25 @@ impl Inventory {
             ui.detach(t.wnd);
         }
         self.cur_tab = Some("Inventory");
+        self.update_tab_tips(ui, None);
+    }
+
+    /// Подсказки кнопок вкладок (`MotherPanelTabButton::UpdateTooltip`): в городе у вкладки здания — полное имя здания
+    /// (`GetFullNameByObjID`), иначе строка `TabBtn_<вкладка>`. `world` — `None` вне города.
+    fn update_tab_tips(&self, ui: &mut Ui, world: Option<&crate::world::World>) {
+        for tab in &self.tabs {
+            let building = world.filter(|_| self.town.is_some()).and_then(|w| {
+                let b = match tab.tab {
+                    "Inventory" => self.shop_building,
+                    "Characteristic" => self.workshop_building,
+                    "Bar" => self.bar_building,
+                    "AdditionalBuilding" => self.other_bar,
+                    _ => None,
+                }?;
+                Some(super::bar::full_name(ui, w, b))
+            });
+            ui.wnds[tab.wnd].tip = building.unwrap_or_else(|| ui.string(&format!("TabBtn_{}", tab.tab)));
+        }
     }
 
     /// Панель модели предмета (`VideoWnd`): предмет склада или гнезда под курсором (`ItemWnd::ShowVideoWnd` →
