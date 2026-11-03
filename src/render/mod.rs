@@ -3290,7 +3290,9 @@ impl Renderer {
         let mut redraw = [false; CASCADES];
         for (i, cascade) in cascades.iter().enumerate() {
             let due = i == 0 || self.frame_no % 2 == (i % 2) as u64;
-            let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > 2.0 || f.dot(fwd_now) < 0.995 || s != self.sun_dir);
+            // Солнце — с допуском (~0,3°): в плавной смене времени суток оно движется каждый шаг (№121), а каскады и
+            // так перерисовываются через кадр.
+            let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > 2.0 || f.dot(fwd_now) < 0.995 || s.dot(self.sun_dir) < 0.99999);
             redraw[i] = self.shadows_on && (due || jumped || !self.shadows_drawn);
             if redraw[i] {
                 self.globals.shadow_vp[i] = cascade.to_cols_array_2d();

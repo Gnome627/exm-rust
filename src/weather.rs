@@ -478,12 +478,13 @@ impl Weather {
         self.smooth
     }
 
-    /// Смена на весь цикл (issue #72): `Some(часы)` — вид на эти часы, `None` — выключить. Выключение не прыгает: от
-    /// того, что видно, идёт обычный переход к метке (`fade`), лайтмап и облака метки рендер подмешивает (`stale`).
-    pub fn set_smooth(&mut self, time: Option<[i32; 5]>) {
-        match time {
-            Some(time) => {
-                let (a, b, t) = self.smooth_keys(time);
+    /// Смена на весь цикл (issue #72): `Some(секунды суток)` — вид на это время (`GameTime::day_seconds`, с долями
+    /// секунды: по минутам солнце шло рывками, №121), `None` — выключить. Выключение не прыгает: от того, что видно,
+    /// идёт обычный переход к метке (`fade`), лайтмап и облака метки рендер подмешивает (`stale`).
+    pub fn set_smooth(&mut self, secs: Option<f32>) {
+        match secs {
+            Some(secs) => {
+                let (a, b, t) = self.smooth_keys(secs);
                 self.smooth = Some(Smooth { kind: self.current, a, b, t });
                 self.fade = None;
             }
@@ -504,9 +505,8 @@ impl Weather {
     /// Опоры смены на весь цикл — середины периодов (восход, день, закат, ночь — ночь через полночь): между какими
     /// временами суток часы и доля второго. Периоды разной длины, поэтому доля кусочная: от опоры до границы периодов
     /// 0…0,5, от границы до следующей опоры 0,5…1 — на границе (смена метки `day_time`) виды поровну.
-    fn smooth_keys(&self, time: [i32; 5]) -> (usize, usize, f32) {
+    fn smooth_keys(&self, secs: f32) -> (usize, usize, f32) {
         const DAY_SECONDS: f32 = 86400.0;
-        let secs = (time[2] + 60 * time[1] + 3600 * time[0]) as f32;
         let t = &self.times;
         let span = |from: f32, to: f32| (to - from).rem_euclid(DAY_SECONDS);
         let half: [f32; 4] = std::array::from_fn(|i| span(t[i], t[(i + 1) % 4]) / 2.0);
@@ -594,11 +594,38 @@ impl Weather {
 
     pub fn sun_dir(&self) -> Vec3 {
         if let Some(s) = self.smooth {
-            let (a, b) = (self.sun.direction(s.a), self.sun.direction(s.b));
-            return a.lerp(b, s.t).normalize_or(b);
+            return self.smooth_sun(s);
         }
         let dir = self.sun.direction(self.day_time);
         self.fade.as_ref().map_or(dir, |f| f.sun.lerp(dir, f.t).normalize_or(dir))
+    }
+
+    /// Солнце смены на весь цикл (№121): высота идёт по дуге от опоры к опоре только вперёд — на закате солнце
+    /// заходит за противоположный горизонт и к ночной опоре приходит снизу (ночью у оригинала оно на горизонте
+    /// по азимуту). Смесь векторов опор вела его от заката назад через зенит, и в полночь оно стояло высоко в небе.
+    /// Под горизонтом свет идёт по горизонту (модели не освещаются снизу), а неба солнце не касается.
+    fn smooth_sun(&self, s: Smooth) -> Vec3 {
+        let asc = |d: usize| self.sun.ascention.get(d).copied().unwrap_or(0.0);
+        let (from, to) = (asc(s.a), if s.b == NIGHT { 360.0 } else { asc(s.b) });
+        let to = if s.a == NIGHT { to } else { to.max(from) };
+        let deg = from + (to - from) * s.t;
+        if deg <= 180.0 {
+            let rad = deg.to_radians();
+            let az = self.sun.azimuth.to_radians();
+            return Vec3::new(az.cos() * rad.cos(), rad.sin(), az.sin() * rad.cos()).normalize();
+        }
+        let az = (self.sun.azimuth + deg).to_radians();
+        Vec3::new(az.cos(), 0.0, az.sin())
+    }
+
+    /// Доля теней у горизонта в смене на весь цикл: тени гаснут, пока солнце садится, и проявляются, пока встаёт
+    /// (№121) — иначе от лежащего на горизонте света они тянулись бы через весь кадр. Вне смены — 1.
+    fn horizon(&self) -> f32 {
+        if self.smooth.is_none() {
+            return 1.0;
+        }
+        let y = (self.sun_dir().y / 0.12).clamp(0.0, 1.0);
+        y * y * (3.0 - 2.0 * y)
     }
 
     /// Видны ли тени и их прозрачность. Ночью теней нет при любой погоде — явное правило движка (тени у нас свои):
@@ -606,6 +633,7 @@ impl Weather {
     /// тянулись через весь кадр. В плавной смене невидимые тени — это сила 0: они проявляются и гаснут.
     pub fn shadow(&self) -> (bool, f32) {
         if let Some(s) = self.mix(|d| self.shadow_at(d)) {
+            let s = s * self.horizon();
             return (s > 0.0, s);
         }
         let k = self.kind();
@@ -650,7 +678,7 @@ impl Weather {
     /// первый же кадр перехода к утру теряли солнце в тени целиком, и тени появлялись разом (№55).
     pub fn shadow_presence(&self) -> f32 {
         if let Some(v) = self.mix(|d| if self.hidden_at(d) { 0.0 } else { 1.0 }) {
-            return v;
+            return v * self.horizon();
         }
         let s = if self.shadows_hidden() { 0.0 } else { 1.0 };
         self.fade.as_ref().map_or(s, |f| f.presence + (s - f.presence) * f.t)
@@ -780,26 +808,27 @@ mod tests {
         let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).expect("погода r1m1");
         w.set_calm();
         let at = |h: i32, m: i32| [h, m, 0, 9, 2234];
+        let secs = |h: i32, m: i32| (h * 3600 + m * 60) as f32;
         // Середины: восход 8:30, день 15:30, закат 21:30, ночь 2:30 (5:30, 11:30, 19:30, 23:30 — границы).
-        w.set_smooth(Some(at(8, 30)));
+        w.set_smooth(Some(secs(8, 30)));
         assert_eq!(w.smooth().map(|s| (s.a, s.b, s.t)), Some((SUNRISE, DAY, 0.0)));
         assert_eq!(w.color(SKY), w.kind().colors[SKY][SUNRISE] / 255.0);
-        w.set_smooth(Some(at(12, 0)));
+        w.set_smooth(Some(secs(12, 0)));
         let s = w.smooth().unwrap();
         assert_eq!((s.a, s.b), (SUNRISE, DAY));
         // 11:30 — граница: поровну; 12:00 — полчаса из четырёх второй половины.
         assert!((s.t - (0.5 + 0.5 / 8.0)).abs() < 1e-4, "{}", s.t);
-        w.set_smooth(Some(at(4, 0)));
+        w.set_smooth(Some(secs(4, 0)));
         let s = w.smooth().unwrap();
         assert_eq!((s.a, s.b), (NIGHT, SUNRISE));
         assert!((s.t - 0.25).abs() < 1e-4);
-        w.set_smooth(Some(at(23, 59)));
+        w.set_smooth(Some(secs(23, 59)));
         assert_eq!(w.smooth().map(|s| (s.a, s.b)), Some((SUNSET, NIGHT)));
         // Минута за минутой сутки целиком: цвета и солнце без скачков, своё время суток преобладает.
         let mut prev: Option<(Vec3, Vec3)> = None;
         for minute in 0..24 * 60 + 1 {
             let time = at(minute / 60 % 24, minute % 60);
-            w.set_smooth(Some(time));
+            w.set_smooth(Some(secs(time[0], time[1])));
             w.fade_day_time(time);
             let s = w.smooth().unwrap();
             let own = if s.t < 0.5 { s.a } else { s.b };
@@ -811,11 +840,28 @@ mod tests {
             prev = Some(now);
         }
         // Ночью — звёзды и фонари, солнце на горизонте; к утру солнце поднимается.
-        w.set_smooth(Some(at(2, 30)));
+        w.set_smooth(Some(secs(2, 30)));
         assert_eq!((w.stars_alpha(), w.lamp_glow()), (1.0, 1.0));
         assert!(w.lamps() && !w.shadow().0 && w.sun_dir().y.abs() < 1e-5);
-        w.set_smooth(Some(at(5, 30)));
+        w.set_smooth(Some(secs(5, 30)));
         assert!((w.stars_alpha() - 0.5).abs() < 1e-4 && w.sun_dir().y > 0.1);
+        // После заката солнце садится и до ночи не встаёт (№121: смесь векторов вела его назад через зенит), тени
+        // гаснут с ним.
+        w.set_smooth(Some(secs(21, 30)));
+        let mut prev = w.sun_dir().y;
+        for minute in 1..5 * 60 {
+            w.set_smooth(Some(secs(21, 30) + minute as f32 * 60.0));
+            let y = w.sun_dir().y;
+            assert!(y <= prev + 1e-6, "солнце встаёт ночью: {minute} мин после 21:30");
+            prev = y;
+        }
+        w.set_smooth(Some(secs(0, 0)));
+        assert!(w.sun_dir().y <= 0.0 && !w.shadow().0 && w.shadow_presence() == 0.0);
+        // Внутри минуты солнце тоже идёт (по минутам оно шло рывками).
+        w.set_smooth(Some(secs(22, 12)));
+        let a = w.sun_dir();
+        w.set_smooth(Some(secs(22, 12) + 30.0));
+        assert!(w.sun_dir() != a);
         // Выключение: от видимого — обычный переход к метке, без скачка.
         let seen = w.color(SKY);
         w.fade_day_time(at(5, 30));
