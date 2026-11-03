@@ -489,6 +489,10 @@ pub struct Car {
     /// Обороты за 10 последних шагов и их среднее (`m_recentEngineRpms`, `m_averageEngineRpm`): по нему звук мотора.
     recent_rpm: std::collections::VecDeque<f32>,
     pub avg_rpm: f32,
+    /// Слышимая передача (опция «Звук переключения передач», №135): сглаженная передача и та, на которой щёлкнули;
+    /// сколько щелчков накопилось с прошлого `take_gear_shifts`.
+    heard_gear: (f32, usize),
+    gear_shifts: u32,
     handbrake: bool,
     /// Тормоз последнего хода (`m_brake` после `_KeepThrottle`): по нему кабина и кузов берут действие езды.
     pub brake: f32,
@@ -569,6 +573,22 @@ impl Car {
     /// Тело тягача, если это прицеп на сцепке (`Vehicle::IsTrailer` + родитель).
     pub fn towed_by(&self) -> Option<RigidBodyHandle> {
         self.towed_by
+    }
+
+    /// Щелчок передачи (опция «Звук переключения передач», решение пользователя 03.11.2026, №135): `GearShiftSound`
+    /// шасси оригинал читает, но не играет. Автомат оригинала при разгоне дрожит между двумя передачами каждый шаг
+    /// (`_KeepGearBox`, «Принятые решения»), и щелчок на каждую смену — трещотка: слышна сглаженная передача
+    /// (за 0,3 с), а щелчок — когда она ушла от прежней слышимой больше чем на 0,7 (прогоны r1m1/r1m2/r2m1:
+    /// 2–7 щелчков за 25 с разгона против 11–296 смен).
+    fn hear_gear(&mut self) {
+        if heard_shift(&mut self.heard_gear, self.gear) {
+            self.gear_shifts += 1;
+        }
+    }
+
+    /// Щелчки передач с прошлого вызова (`hear_gear`).
+    pub fn take_gear_shifts(&mut self) -> u32 {
+        std::mem::take(&mut self.gear_shifts)
     }
 
     /// Часть машины, которой принадлежит коллайдер, если он её.
@@ -1336,6 +1356,7 @@ impl Physics {
         }
         if let Some(g) = m.gear {
             car.gear = g.min(GEAR_RATIOS.len() - 1);
+            car.heard_gear = (car.gear as f32, car.gear);
         }
         if let Some(r) = m.rpm {
             car.rpm = r;
@@ -1365,6 +1386,7 @@ impl Physics {
             self.forget_pose(wb);
         }
         car.gear = m.gear;
+        car.heard_gear = (m.gear as f32, m.gear);
         car.rpm = m.rpm;
         car.avg_rpm = m.avg_rpm;
         car.recent_rpm = m.recent_rpm.clone();
@@ -2064,6 +2086,8 @@ impl Physics {
             rpm: 0.0,
             recent_rpm: std::collections::VecDeque::new(),
             avg_rpm: 0.0,
+            heard_gear: (0.0, 0),
+            gear_shifts: 0,
             handbrake: false,
             brake: 0.0,
             on_ground: 0,
@@ -2419,6 +2443,7 @@ impl Physics {
         if car.rpm > e.high_shift && car.gear < GEAR_RATIOS.len() - 1 {
             car.gear += 1;
         }
+        car.hear_gear();
         let target_rpm = if throttle > 0.000_001 {
             e.max_rpm
         } else if throttle < -0.000_001 {
@@ -2871,9 +2896,38 @@ format!("коллайдеров {}, тел {}, пар {} (с телами на �
     }
 }
 
+/// Шаг слышимой передачи (`Car::hear_gear`): сглаженная передача `(среднее, слышимая)` за 0,3 с; щелчок — когда среднее
+/// ушло от слышимой больше чем на 0,7.
+fn heard_shift((avg, heard): &mut (f32, usize), gear: usize) -> bool {
+    *avg += (gear as f32 - *avg) * (1.0 - (-STEP / 0.3).exp());
+    if *avg > *heard as f32 + 0.7 {
+        *heard += 1;
+    } else if *avg < *heard as f32 - 0.7 && *heard > 0 {
+        *heard -= 1;
+    } else {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Дрожь автомата между двумя передачами каждый шаг не щёлкает; передача, державшаяся 0,5 с, — один щелчок, и
+    /// возврат — ещё один.
+    #[test]
+    fn gear_dither_is_silent() {
+        let mut s = (0.0, 0);
+        let clicks = (0..600).filter(|i| heard_shift(&mut s, i % 2)).count();
+        assert_eq!(clicks, 0, "дрожь 0↔1");
+        let clicks = (0..30).filter(|_| heard_shift(&mut s, 1)).count();
+        assert_eq!((clicks, s.1), (1, 1), "держится первая");
+        let clicks = (0..60).filter(|i| heard_shift(&mut s, 1 + i % 2)).count();
+        assert_eq!(clicks, 0, "дрожь 1↔2");
+        let clicks = (0..60).filter(|_| heard_shift(&mut s, 0)).count();
+        assert_eq!((clicks, s.1), (1, 0), "обратно на нейтраль");
+    }
 
     /// Руль в покое стоит ровно в нуле, доходит до цели и не перелетает её.
     #[test]

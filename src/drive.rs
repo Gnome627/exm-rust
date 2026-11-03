@@ -570,6 +570,8 @@ pub struct Unit {
     blown: usize,
     /// Звук мотора — заготовка `EngineHighSound` кабины (`m_engineHighSoundNode` на шасси).
     engine_sound: Option<String>,
+    /// Щелчок передачи — заготовка `GearShiftSound` шасси (`Chassis::m_gearShiftSoundName`; оригинал не играет, №135).
+    gear_sound: Option<String>,
     /// Когда был последний эффект удара (`m_timeFromLastCollisionEffect`), секунды прогона.
     last_fx: f64,
     /// Часть сменила вариант разбитости (`GE_PART_BROKEN`) — для радио.
@@ -832,6 +834,7 @@ impl Unit {
             look_dirty: true,
             part_effects: Vec::new(),
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+            gear_sound: spec.parts.iter().find(|p| p.role == Role::Chassis).and_then(|p| game.prototype_attr(&p.prototype, "GearShiftSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
             prototype: spec.prototype.clone(),
             camera: (spec.camera_height, spec.camera_max_dist),
@@ -3726,6 +3729,22 @@ impl Drive {
             let pitch = if rpm <= 500.0 { 0.5 } else { (rpm - 500.0) * 0.0002 + 0.5 };
             let at = self.physics.car_transform(&u.car).w_axis.truncate();
             out.push((i as u64, name.clone(), at, pitch));
+        }
+        out
+    }
+
+    /// Щелчки передач машин с прошлого вызова (`Car::hear_gear`): заготовка `GearShiftSound` шасси и место шасси — те же
+    /// машины, что звучат мотором. Забирает щелчки всегда, и при выключенной опции: включённая не выдаст старых разом.
+    pub fn gear_sounds(&mut self) -> Vec<(String, Vec3)> {
+        let mut out = Vec::new();
+        let in_town = self.in_town.is_some();
+        for (i, u) in std::iter::once(&mut self.player).chain(&mut self.others).enumerate() {
+            let shifts = u.car.take_gear_shifts();
+            let Some(name) = u.gear_sound.as_ref().filter(|_| shifts > 0) else { continue };
+            if u.dead || u.gone || (i == 0 && in_town) {
+                continue;
+            }
+            out.push((name.clone(), self.physics.car_transform(&u.car).w_axis.truncate()));
         }
         out
     }

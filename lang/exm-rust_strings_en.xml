@@ -44,6 +44,7 @@
 	<string id="game.day_cycle" value="Dynamic time of day" />
 	<string id="game.day_smooth" value="Continuous time of day" />
 	<string id="game.deform" value="Vehicle deformation: {v}%" />
+	<string id="sound.gear_shift" value="Gear shift sound" />
 	<string id="game.fov" value="Field of view: {v}°" />
 	<string id="menu.respawn" value="Respawn" />
 	<string id="menu.respawn_in" value="Respawn (in {s} s)" />

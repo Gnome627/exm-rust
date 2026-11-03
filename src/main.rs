@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.156";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.157";
 
 mod camera;
 mod cinematic;
@@ -2113,6 +2113,11 @@ impl App {
             audio.once(drive.take_effects().into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
             audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
+            // Щелчки передач — опцией (№135, у оригинала молчат); забираются всегда.
+            let gears = drive.gear_sounds();
+            if self.menu.as_ref().is_some_and(|m| m.settings.gear_sound) {
+                audio.once(gears);
+            }
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             if state.free || in_menu {
                 drive.horn_held = false;
