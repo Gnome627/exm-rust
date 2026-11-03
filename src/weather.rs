@@ -13,7 +13,7 @@
 //! В одиночной — так же при опции «Динамическая смена времени суток» (`Settings::day_cycle`, по умолчанию включена);
 //! выключена — как у оригинала. Фонари в плавной смене зажигаются в её начале, гаснут в конце (`lamps`).
 //!
-//! «Плавная смена времени суток» (issue #72, решение пользователя 03.11.2026; флажок под динамической сменой,
+//! «Постоянная смена времени суток» (issue #72, решение пользователя 03.11.2026; флажок под динамической сменой,
 //! `Settings::day_smooth`) растягивает переход на весь цикл (`set_smooth`): опоры — середины периодов суток, между
 //! соседними опорами цвета, солнце, тени, звёзды, фонари, лайтмап и облака смешиваются по игровым часам — сутки
 //! меняются всегда. Внутри периода его собственный вид преобладает (доля ≥ 0,5), и метка `day_time` (сообщения,
@@ -478,9 +478,16 @@ impl Weather {
         self.smooth
     }
 
+    /// Вид сразу на метку времени суток, без перехода: лайтмап, облака и звёзды метки — заново (смена настроек, №122).
+    pub fn settle(&mut self) {
+        self.fade = None;
+        self.stale = true;
+        self.update_colors();
+    }
+
     /// Смена на весь цикл (issue #72): `Some(секунды суток)` — вид на это время (`GameTime::day_seconds`, с долями
-    /// секунды: по минутам солнце шло рывками, №121), `None` — выключить. Выключение не прыгает: от того, что видно,
-    /// идёт обычный переход к метке (`fade`), лайтмап и облака метки рендер подмешивает (`stale`).
+    /// секунды: по минутам солнце шло рывками, №121), `None` — выключить. Выключить её может только смена настроек, и
+    /// вид сразу встаёт на метку (решение пользователя 03.11.2026, №122: раньше шёл переход `fade` полминуты).
     pub fn set_smooth(&mut self, secs: Option<f32>) {
         match secs {
             Some(secs) => {
@@ -492,11 +499,8 @@ impl Weather {
                 if self.smooth.is_none() {
                     return;
                 }
-                let colors = std::array::from_fn(|i| self.base_color(i));
-                let fade = Fade { colors, sun: self.sun_dir(), shadow: self.shadow().1, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 };
                 self.smooth = None;
-                self.fade = Some(fade);
-                self.stale = true;
+                self.settle();
             }
         }
         self.update_colors();
@@ -862,11 +866,12 @@ mod tests {
         let a = w.sun_dir();
         w.set_smooth(Some(secs(22, 12) + 30.0));
         assert!(w.sun_dir() != a);
-        // Выключение: от видимого — обычный переход к метке, без скачка.
-        let seen = w.color(SKY);
-        w.fade_day_time(at(5, 30));
+        // Выключение (смена настроек, №122): сразу вид метки, без перехода.
+        w.set_smooth(Some(secs(2, 30)));
+        w.fade_day_time(at(2, 30));
         w.set_smooth(None);
-        assert!(w.smooth().is_none() && w.fade() == 0.0);
-        assert!((w.color(SKY) - seen).length() < 1e-5);
+        assert!(w.smooth().is_none() && w.fade() == 1.0 && w.stale);
+        assert_eq!(w.color(SKY), w.kind().colors[SKY][NIGHT] / 255.0);
+        assert_eq!(w.sun_dir(), w.sun.direction(NIGHT));
     }
 }

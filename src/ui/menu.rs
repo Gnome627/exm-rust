@@ -1242,13 +1242,13 @@ impl Menu {
         }
     }
 
-    /// Свои строки вкладки «Игра» под «Автоподсказками» — флажки «Динамическая смена времени суток» и под ней «Плавная
+    /// Свои строки вкладки «Игра» под «Автоподсказками» — флажки «Динамическая смена времени суток» и под ней «Постоянная
     /// смена времени суток» (issue #72; у оригинала нет): копии флажка, его тиснения и подписи на шаг и два шага строк
     /// ниже (шаг — от «Реплик в бою» до «Автоподсказок»).
     fn add_day_cycle_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let dy = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
-        for (row, caption, k) in [("DayCycle", "Динамическая смена времени суток", 1.0), ("DaySmooth", "Плавная смена времени суток", 2.0)] {
+        for (row, caption, k) in [("DayCycle", "Динамическая смена времени суток", 1.0), ("DaySmooth", "Постоянная смена времени суток", 2.0)] {
             // Флажок — раньше тиснения, как в `gameoptionswnd.xml`: первый ребёнок рисуется сверху, а тиснение поверх
             // непрозрачного флажка легло бы на него светлым квадратом (issue #25).
             for (from, prefix) in [("checkAutoHelp", "check"), ("emboss_checkAutoHelp", "emboss_check"), ("lblAutoHelp", "lbl")] {
@@ -4188,10 +4188,10 @@ mod tests {
         assert_eq!(m.ui.wnds[label].caption, "Динамическая смена времени суток");
         assert!(matches!(m.widgets[&check].kind, Kind::Check(true)), "по умолчанию включена");
         m.take_acts();
-        // «Плавная смена» (issue #72) — строкой ниже, по умолчанию выключена; щелчок — в настройки.
+        // «Постоянная смена» (issue #72) — строкой ниже, по умолчанию выключена; щелчок — в настройки.
         let smooth = m.page_child(3, "checkDaySmooth").expect("нет checkDaySmooth");
         assert!(m.ui.screen_rect(smooth).y > m.ui.screen_rect(check).y + 10.0, "строка ниже динамической");
-        assert_eq!(m.ui.wnds[m.page_child(3, "lblDaySmooth").unwrap()].caption, "Плавная смена времени суток");
+        assert_eq!(m.ui.wnds[m.page_child(3, "lblDaySmooth").unwrap()].caption, "Постоянная смена времени суток");
         assert!(matches!(m.widgets[&smooth].kind, Kind::Check(false)));
         click(&mut m, &game, smooth);
         assert!(m.settings.day_smooth);
