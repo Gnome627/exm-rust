@@ -193,16 +193,14 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         // В плавной смене времени суток тень на модели проявляется вместе с тенью земли (`blend.z`, №55).
         lum = max(dot(n, g.sun.xyz), 0.0) * mix(1.0, visibility, g.blend.z);
         var ambient_light = g.ambient.rgb;
-        var sun_light = g.diffuse.rgb;
+        let sun_light = g.diffuse.rgb;
         if (g.options.x > 0.0 && g.weather.w < 0.5) {
-            // Ground Ambient: общий свет — на 70% от земли вокруг (запечённые тени и цвет лайтмапа), у солнечного —
-            // только оттенок земли на 30%: его тень уже даёт карта теней. Силы снижены по просьбе пользователя
-            // (24.10.2026: «слишком жёлтый»); доли — при ползунке на 100% (`options.x` — сила опции).
+            // Ground Ambient: общий свет — от земли вокруг (запечённые тени и цвет лайтмапа): на 100% (`options.x` —
+            // сила опции) наполовину, на 200% — целиком, но не дальше цвета земли. Прямой солнечный свет землёй не
+            // красится — он падает сверху, его тень даёт карта теней. До №126 солнце брало оттенок земли, а доля
+            // общего света на 200% (1,4) уходила за цвет земли — модели желтели целиком, как под светофильтром.
             let t = ground_tint(in.world, vn);
-            let hue = t / max(dot(t, vec3<f32>(0.299, 0.587, 0.114)), 0.05);
-            // Сила больше 100% (до 200%, №124) уводит смесь за цвет земли — тёмная земля не делает свет отрицательным.
-            ambient_light = max(ambient_light * mix(vec3<f32>(1.0), t, 0.7 * g.options.x), vec3<f32>(0.0));
-            sun_light = sun_light * mix(vec3<f32>(1.0), hue, 0.3 * g.options.x);
+            ambient_light = ambient_light * mix(vec3<f32>(1.0), t, min(0.5 * g.options.x, 1.0));
         }
         light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {

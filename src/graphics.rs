@@ -79,7 +79,7 @@ pub struct Graphics {
     pub god_rays: bool,
     pub god_rays_power: u32,
     pub lighting: Lighting,
-    /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; 100 — как до ползунка): доли земли в свете моделей.
+    /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; 100 — по умолчанию): доля земли в общем свете моделей.
     pub lighting_power: u32,
     pub reflections: Reflections,
     pub lights: Lights,
@@ -106,7 +106,7 @@ pub struct Graphics {
 }
 
 /// Пределы силы Ground Ambient, %; строка окна — флажок и ползунок, как у лучей (пользователь 02.11.2026). До 200% —
-/// №124 (пользователь 03.11.2026); 100 — сила до ползунка, она и по умолчанию.
+/// №124 (пользователь 03.11.2026); 100 — по умолчанию, общий свет моделей наполовину от земли, 200 — целиком (№126).
 pub const AMBIENT_MIN: u32 = 10;
 pub const AMBIENT_MAX: u32 = 200;
 pub const AMBIENT_DEFAULT: u32 = 100;
