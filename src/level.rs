@@ -100,8 +100,8 @@ pub struct Placement {
     pub solid: bool,
     /// Ломаемый объект сцены: дерево, забор, столб, бочка.
     pub breakable: Option<Breakable>,
-    /// Отбрасывает ли тень (провода — нет: они тоньше текселя карты теней).
-    pub casts_shadow: bool,
+    /// Тонкий (провод): тоньше текселя карты теней, тень — расширенной до текселя (`shadow.wgsl`, `vs_thin`).
+    pub thin_shadow: bool,
     /// Часть составной цели (турели): номер в `Level::targets`.
     pub owner: Option<usize>,
     /// Имя объекта сцены, который поставил эту модель (ломаемым — для сейва).
@@ -741,7 +741,7 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
             let scale = node.attr_floats("scale").filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2])).unwrap_or(Vec3::ONE);
             if game.model_file(id).is_some() {
                 let num = |k: &str| node.attr(k).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner: None, object: String::new(), loose: false, prototype: String::new(), belong: -1, skin: num("skin"), cfg: num("cfg") });
+                out.push(Placement { model: id.to_ascii_lowercase(), pos, rot, scale, solid: true, breakable: None, thin_shadow: false, owner: None, object: String::new(), loose: false, prototype: String::new(), belong: -1, skin: num("skin"), cfg: num("cfg") });
             }
         }
     }
@@ -862,7 +862,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
             // примитивами. У большинства городов постройки стоят в `world.xml`, а Минин (`minintown`) и заправки — одной
             // моделью прототипа, и без этого были проходимы насквозь.
             let solid = class == "Town";
-            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid, breakable: breakable_of(game, proto), casts_shadow: true, owner: None, object: name.to_string(), loose: false, prototype: proto.to_string(), belong, skin: 0, cfg: 0 });
+            out.push(Placement { model: model.to_ascii_lowercase(), pos, rot, scale: Vec3::ONE, solid, breakable: breakable_of(game, proto), thin_shadow: false, owner: None, object: name.to_string(), loose: false, prototype: proto.to_string(), belong, skin: 0, cfg: 0 });
         }
         return;
     }
@@ -889,7 +889,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
                 let owner = Some(targets.len() - 1);
                 for part in spec.parts {
                     let (scale, rot, pos) = (base * part.local).to_scale_rotation_translation();
-                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, casts_shadow: true, owner, object: String::new(), loose: false, prototype: String::new(), belong: -1, skin: 0, cfg: 0 });
+                    out.push(Placement { model: part.model, pos, rot, scale, solid: true, breakable: None, thin_shadow: false, owner, object: String::new(), loose: false, prototype: String::new(), belong: -1, skin: 0, cfg: 0 });
                 }
             }
             Err(e) => eprintln!("объект {proto}: {e:#}"),
@@ -959,7 +959,7 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
                     scale: Vec3::splat(info.attr_f32("Scale").unwrap_or(1.0)),
                     solid: true,
                     breakable: None,
-                    casts_shadow: true,
+                    thin_shadow: false,
                     owner: None,
                     object: String::new(),
                     loose: false,
@@ -1021,7 +1021,7 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>, wi
             scale: Vec3::new(1.0, 1.0, stretch),
             solid: false,
             breakable: None,
-            casts_shadow: false,
+            thin_shadow: true,
             owner: None,
             object: String::new(),
             loose: false,

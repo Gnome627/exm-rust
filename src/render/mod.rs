@@ -315,6 +315,8 @@ struct ModelGpu {
     instances: wgpu::Buffer,
     instance_count: u32,
     casts_shadow: bool,
+    /// Тонкая (провода): в карту теней солнца — проходом `shadow_thin_pipeline`, расширенной до текселя.
+    thin_shadow: bool,
     /// Экземпляры по клеткам земли — для отсечения невидимого; пусто — рисовать все всегда.
     chunks: Vec<Chunk>,
     /// Анимация модели (у подвижной — своя, со своими буферами вершин двигающихся мешей).
@@ -463,6 +465,8 @@ pub struct Renderer {
     globals_bind: wgpu::BindGroup,
     sun_dir: Vec3,
     shadow_pipeline: wgpu::RenderPipeline,
+    /// Тени тонких моделей (провода) в каскады солнца: каждая грань раздвинута на полтекселя (`vs_thin`).
+    shadow_thin_pipeline: wgpu::RenderPipeline,
     /// Слои карты теней и привязки с матрицей каскада.
     shadow_layers: Vec<wgpu::TextureView>,
     cascade_buffers: Vec<wgpu::Buffer>,
@@ -1312,7 +1316,7 @@ impl Renderer {
                 texture_entry(6, wgpu::TextureViewDimension::Cube, float),
             ],
         });
-        let shadow_pipeline = {
+        let (shadow_pipeline, shadow_thin_pipeline) = {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("shadow"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
@@ -1322,10 +1326,12 @@ impl Renderer {
                 bind_group_layouts: &[&cascade_layout, &material_layout],
                 push_constant_ranges: &[],
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("shadow"),
+            // Тексель карты теней в координатах отсечения каскада (орто, −1…1 на `SHADOW_SIZE`) — расширение тонких.
+            let constants: HashMap<String, f64> = [("TEXEL".to_string(), 2.0 / SHADOW_SIZE as f64)].into_iter().collect();
+            let pipeline = |label, entry| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &MODEL_BUFFERS, compilation_options: Default::default() },
+                vertex: wgpu::VertexState { module: &module, entry_point: Some(entry), buffers: &MODEL_BUFFERS, compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } },
                 fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[], compilation_options: Default::default() }),
                 // Без отсечения граней: листва и тонкие стенки отбрасывают тень обеими сторонами.
                 primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
@@ -1340,7 +1346,8 @@ impl Renderer {
                 multisample: Default::default(),
                 multiview: None,
                 cache: None,
-            })
+            });
+            (pipeline("shadow", "vs"), pipeline("shadow thin", "vs_thin"))
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
@@ -1375,7 +1382,7 @@ impl Renderer {
         // встаёт в `STAND1`, а действие задаёт свои скин и конфигурацию, если они у него есть).
         type StaticKey<'a> = (&'a str, usize, usize);
         let mut by_model: HashMap<StaticKey, Vec<[f32; 16]>> = HashMap::new();
-        let shadowless: std::collections::HashSet<&str> = level.placements.iter().filter(|p| !p.casts_shadow).map(|p| p.model.as_str()).collect();
+        let thin: std::collections::HashSet<&str> = level.placements.iter().filter(|p| p.thin_shadow).map(|p| p.model.as_str()).collect();
         let mut placement_keys = Vec::with_capacity(level.placements.len());
         for p in &level.placements {
             let m = Mat4::from_scale_rotation_translation(p.scale, p.rot, p.pos);
@@ -1423,7 +1430,7 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: !shadowless.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: true, thin_shadow: thin.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
                     static_keys.push((id.0.to_string(), id.1, id.2));
                 }
                 Err(e) => stats.failed_models.push(format!("{}: {e}", id.0)),
@@ -1451,6 +1458,7 @@ impl Renderer {
                                 instances: vertex_buffer(&device, &sorted),
                                 instance_count: kind.instances.len() as u32,
                                 casts_shadow: false,
+                                thin_shadow: false,
                                 chunks,
                                 anim: None,
                                 cpu: sorted,
@@ -1529,6 +1537,7 @@ impl Renderer {
             globals_bind,
             sun_dir: light.sun_dir,
             shadow_pipeline,
+            shadow_thin_pipeline,
             shadow_layers,
             cascade_buffers,
             cascade_binds,
@@ -1790,7 +1799,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, chunks, anim, cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
         self.dynamic_keys.push((key, radius));
         self.dynamic_world.push(Mat4::IDENTITY);
         self.dynamic_effects.push(Default::default());
@@ -2582,7 +2591,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        let casts_shadow = src.casts_shadow;
+        let (casts_shadow, thin_shadow) = (src.casts_shadow, src.thin_shadow);
         // Где экземпляр стоит сейчас: эффекты действия рождаются ниже, до `set_placement` этого кадра, — с единичной
         // матрицей первая вспышка выходила в начале координат мира.
         let at = src.cpu.get(inst as usize).map(Mat4::from_cols_array).or_else(|| self.placement_last.get(&placement).copied()).unwrap_or(Mat4::IDENTITY);
@@ -2594,7 +2603,7 @@ impl Renderer {
             let old = std::mem::replace(c, Mat4::from_scale(Vec3::ZERO).to_cols_array());
             self.lights.moved(&old, c, radius);
         }
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: [Vec3::ZERO; 2] });
         // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
         // не уходит (её не отпускают).
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
@@ -3367,7 +3376,14 @@ impl Renderer {
             });
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, bind, &[]);
-            for model in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow) {
+            let mut thin_set = false;
+            // Сначала обычные, потом тонкие (провода) — своим конвейером. В дальнем каскаде провода нет: тексель там
+            // 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
+            for (thin, model) in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow && !m.thin_shadow).map(|m| (false, m)).chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < CASCADES).map(|m| (true, m))) {
+                if thin != thin_set {
+                    pass.set_pipeline(if thin { &self.shadow_thin_pipeline } else { &self.shadow_pipeline });
+                    thin_set = thin;
+                }
                 let ranges = visible_ranges(model, &planes, None);
                 if ranges.is_empty() {
                     continue;
@@ -3382,6 +3398,9 @@ impl Renderer {
                         self.shadow_draws += 1;
                     }
                 }
+            }
+            if thin_set {
+                pass.set_pipeline(&self.shadow_pipeline);
             }
             pass.set_vertex_buffer(1, self.identity.slice(..));
             for batch in &self.cliffs {
