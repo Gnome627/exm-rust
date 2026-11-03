@@ -1,5 +1,5 @@
 // Вода: плоские квадраты по тайлам 32x32 на своём уровне. Пока без волн и отражений.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var big_wave: texture_2d<f32>;
 @group(1) @binding(2) var small_wave: texture_2d<f32>;
@@ -9,6 +9,17 @@ struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, sur
 // Кадр непрозрачной сцены и его глубина вдоль взгляда (`refraction.rs`) — улучшенный режим с преломлением (clock.y = 2).
 @group(1) @binding(6) var refraction_color: texture_2d<f32>;
 @group(1) @binding(7) var refraction_depth: texture_2d<f32>;
+// Рябь от объектов (`ripples.rs`, №144): высота, dh/dx, dh/dz по сетке вокруг камеры; место — w.ripple.
+@group(1) @binding(8) var ripple_map: texture_2d<f32>;
+
+// Рябь в точке: высота и наклоны; вне сетки и у её края — ноль.
+fn ripple_at(xz: vec2<f32>) -> vec3<f32> {
+    if (w.ripple.w < 0.5) { return vec3<f32>(0.0); }
+    let uv = (xz - w.ripple.xy) * w.ripple.z;
+    let edge = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    if (edge <= 0.0) { return vec3<f32>(0.0); }
+    return textureSampleLevel(ripple_map, wave_sampler, uv, 0.0).rgb * edge;
+}
 
 fn water_depth(world: vec3<f32>) -> f32 {
     let last = vec2<i32>(textureDimensions(ground_height)) - vec2<i32>(1);
@@ -57,7 +68,8 @@ fn caustics(p: vec2<f32>, t: f32) -> f32 {
 // Улучшенная вода с преломлением (решение пользователя 02.11.2026). Дно (всё непрозрачное под водой) берётся из кадра
 // со смещением по наклону волн; свет гаснет по Беру — Ламберту отдельно по каналам на пути луча в воде и солнца до
 // дна; погасшее заменяет цвет толщи. У кромки толща стремится к нулю — вода сходит на нет без шва.
-fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, deep: vec3<f32>, env: vec3<f32>, spec: vec3<f32>, t: f32) -> vec3<f32> {
+// `wake` — рябь от объектов (`ripple_at`): высота и наклоны.
+fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, deep: vec3<f32>, env: vec3<f32>, spec: vec3<f32>, t: f32, wake: vec3<f32>) -> vec3<f32> {
     // Вода целиком в тумане — цвет тумана (дно под ней тоже в тумане). Куски за концом тумана кадр под воду не копирует
     // (`WaterPass::screen_rect`): там пусто — чёрный цвет и глубина 0, и далёкая вода за краем карты с высоты ложилась
     // чёрной полосой без тумана (№123).
@@ -72,8 +84,10 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     let along = max(dot(dir, g.forward.xyz), 0.05);
     let surface = dot(to, g.forward.xyz);
     let base = max(0.0, (scene_depth(px) - surface) / along);
-    // Смещение дна по наклону поверхности: растёт с толщей (у кромки дно на месте), до 4 м.
-    let moved = g.view_proj * vec4<f32>(world + vec3<f32>(normal.x, 0.0, normal.z) * min(base, 4.0) * 0.5, 1.0);
+    // Смещение дна по наклону поверхности: растёт с толщей (у кромки дно на месте), до 4 м. Рябь от объектов
+    // гнёт дно и на мелком: волны от колёс на броде видны сквозь тонкий слой.
+    let bend = vec3<f32>(normal.x, 0.0, normal.z) * min(base, 4.0) * 0.5 - vec3<f32>(wake.y, 0.0, wake.z) * 0.6 * smoothstep(0.0, 0.15, base);
+    let moved = g.view_proj * vec4<f32>(world + bend, 1.0);
     var at = (moved.xy / moved.w * vec2<f32>(0.5, -0.5) + 0.5) * size;
     var depth = scene_depth(at);
     // Смещение попало на то, что над водой (корпус, столб) — без смещения, иначе оно «затекает» в воду.
@@ -106,7 +120,9 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
     let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
     let ripple = textureSample(small_wave, wave_sampler, world.xz * 0.45 + vec2<f32>(t * 0.05, -t * 0.03)).rg;
-    let foam = object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6;
+    // Взбитая вода за машиной: где рябь от объектов круче всего, рваная пена по той же текстуре.
+    let churn = smoothstep(0.12, 0.45, length(wake.yz)) * smoothstep(0.2, 0.7, ripple.y) * 0.55;
+    let foam = max(object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6, churn);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
     color = mix(color, apply_fog(light * 0.92, world), foam);
     return color;
@@ -194,7 +210,9 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let original_slope = (ns * w.heights.x - nb * w.heights.y) * 0.25;
     // На мелководье затухают крупные волны; близкая рябь мельче, вдали не мерцает.
     let improved_slope = (original_slope * 0.65 + detail * w.heights.x * 0.035 * close) * smoothstep(0.0, 1.5, depth);
-    let slope = select(original_slope, improved_slope, w.clock.y > 0.5);
+    // Наклон ряби от объектов — нормаль высот (−dh/dx, −dh/dz).
+    let ripple = select(vec3<f32>(0.0), ripple_at(in.world.xz), w.clock.y > 0.5);
+    let slope = select(original_slope, improved_slope, w.clock.y > 0.5) - ripple.yz;
     let normal = normalize(vec3<f32>(slope.x, 1.0, slope.y));
     let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(view, normal), 0.0, 1.0), 5.0);
     let deep = vec3<f32>(0.10, 0.20, 0.22) * min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb);
@@ -226,7 +244,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         if (max(spec.r, max(spec.g, spec.b)) > 0.002 && g.weather.z > 0.5) {
             lit = spec * sun_visibility(in.world);
         }
-        return vec4<f32>(refracted(in.clip.xy, in.world, normal, fresnel, deep, env, lit, t), 1.0);
+        return vec4<f32>(refracted(in.clip.xy, in.world, normal, fresnel, deep, env, lit, t, ripple), 1.0);
     }
     let color = mix(deep, env, fresnel) + spec;
     // Улучшенный режим (решение пользователя 29.10.2026): поглощение света толщей воды.

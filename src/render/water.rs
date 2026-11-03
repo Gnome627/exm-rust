@@ -49,6 +49,8 @@ struct Params {
     sizes: [f32; 4],
     // scale, shift, непрозрачность, запас
     surf: [f32; 4],
+    // Рябь от объектов (`ripples.rs`): угол сетки (x, z), 1 / размер сетки, есть ли рябь.
+    ripple: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +120,8 @@ pub struct WaterPass {
     sampler: wgpu::Sampler,
     surf_sampler: wgpu::Sampler,
     heights: wgpu::TextureView,
+    /// Рябь улучшенной воды от объектов (№144).
+    pub ripples: super::ripples::RipplePass,
 }
 
 const SURF_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
@@ -172,6 +176,11 @@ impl WaterPass {
                     7,
                     wgpu::TextureViewDimension::D2,
                     wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture_entry(
+                    8,
+                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureSampleType::Float { filterable: true },
                 ),
             ],
         });
@@ -230,8 +239,9 @@ impl WaterPass {
         });
         let buffer = params_buffer(device);
         let heights = super::height_texture(device, queue, level);
+        let ripples = super::ripples::RipplePass::new(device, &level.water);
         let surface_bind = bind(
-            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction,
+            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction, &ripples.view,
         );
         let beach = xml::load(&level.dir.join(key("BEACHSETS", "Beachsets.xml")))
             .or_else(|_| xml::load(&game.root.join("data/Beachsets.xml")));
@@ -253,6 +263,7 @@ impl WaterPass {
                     &heights,
                     reflection,
                     refraction,
+                    &ripples.view,
                 );
                 layers.push(Layer {
                     buffer,
@@ -344,6 +355,7 @@ impl WaterPass {
             sampler,
             surf_sampler,
             heights,
+            ripples,
         }
     }
 
@@ -356,12 +368,12 @@ impl WaterPass {
     ) {
         self.bind = bind(
             device, &self.layout, &self.buffer, &self.big, &self.small, &self.sampler, &self.heights,
-            reflection, refraction,
+            reflection, refraction, &self.ripples.view,
         );
         for layer in &mut self.layers {
             layer.bind = bind(
                 device, &self.layout, &layer.buffer, &layer.texture, &layer.texture, &self.surf_sampler,
-                &self.heights, reflection, refraction,
+                &self.heights, reflection, refraction, &self.ripples.view,
             );
         }
     }
@@ -454,6 +466,18 @@ impl WaterPass {
         self.seconds = seconds;
     }
 
+    /// Шаги ряби от объектов (`ripples.rs`) по часам воды: `bodies` — показанные подвижные, `on` — улучшенная вода в
+    /// кадре.
+    pub fn ripple_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        bodies: impl Iterator<Item = (usize, Mat4, [Vec3; 2])>,
+        on: bool,
+    ) {
+        self.ripples.frame(queue, self.seconds, camera.pos, camera.forward(), bodies, on);
+    }
+
     /// Для карт с разными уровнями воды отражается ближайший видимый водоём, остальные используют SSR/небо.
     pub fn plane(&self, camera: &Camera) -> Option<f32> {
         let forward = camera.forward();
@@ -485,6 +509,7 @@ impl WaterPass {
             ],
             sizes: [w.sizes[0], w.sizes[1], w.course.cos(), w.course.sin()],
             surf: [1.0, 0.0, 192.0 / 255.0, 0.0],
+            ripple: if improved { self.ripples.params() } else { [0.0; 4] },
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
         // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.
@@ -539,6 +564,7 @@ fn bind(
     heights: &wgpu::TextureView,
     reflection: &wgpu::TextureView,
     refraction: &super::refraction::Refraction,
+    ripples: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("вода"),
@@ -575,6 +601,10 @@ fn bind(
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: wgpu::BindingResource::TextureView(&refraction.depth),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(ripples),
             },
         ],
     })
