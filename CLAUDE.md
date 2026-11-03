@@ -56,7 +56,7 @@
 - Задачу доводить целиком, без хвостов «не сделано»; пропускать только то, чего нет и в оригинале, и говорить об этом.
 - Код читать дёшево: MCP `emagent` — `code_outline`/`code_symbol`/`code_refs`/`code_orig`/`doc_section`, данные игры —
   `grep`/`read_file`/`show`. Не Read целых файлов, не `sed`/`grep`/`cat` в оболочке. Оболочка — для `cargo`, прогонов
-  exe, git и `python engine/tools/retruxx.py fn|where`. Правки — Edit. Пользователь напоминал об этом много раз.
+  exe и git. Правки — Edit. Пользователь напоминал об этом много раз.
 - Окно движка и оригинальную игру не открывать без просьбы: любой запуск exe — **только с `--shot`** (без него exe
   открывается на весь экран у пользователя, даже с `--drive`).
 - В `retruxxextra/` (клон приватного `DeusExMachinaOrg/retruxxextra`) **ничего не коммитить**; во временные папки не
@@ -368,9 +368,8 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 корне игры (рядом с `engine/` и `data/`; корень — не git-репозиторий, в `engine` и `emagent` клон не входит). Смотреть
 всегда оттуда, во временную папку не клонировать (решение пользователя 24.10.2026); освежить — `git -C retruxxextra pull`.
 
-Функции оттуда вынимать скриптом, а не читать файлы кусками с запасом (экономит контекст):
-`python engine/tools/retruxx.py fn Vehicle::_CalcSteeringForce` — тело функции,
-`... where m_repulsiveCoeff` — строки с именем (клон берётся из корня игры сам; `--root`/`RETRUXX` — только для другого).
+Функции оттуда находить инструментом Grep по `retruxxextra/` (`Vehicle::_CalcSteeringForce`, `m_repulsiveCoeff`) и
+читать только найденное место (Read со строки), а не файлы кусками с запасом (скрипт `tools/retruxx.py` убран 03.11.2026).
 
 Где что искать: `lib/engine/skelmodel.cpp` (формат `.gam`), `lib/engine/landscape/roads/`
 (дороги), `lib/engine/weather/` (небо, погода), `lib/game/view32.cpp` (камера, ввод),
