@@ -3660,6 +3660,32 @@ impl Menu {
         }
         self.avatar_frame();
         self.respawn_frame(game);
+        if self.options.is_some() {
+            self.slider_ends();
+        }
+    }
+
+    /// `Update…PrevNextButtonsState` вкладок настроек (#81): «−» гаснет на минимуме ползунка, «+» — на максимуме
+    /// (`EnableWindow(notch > GetMin())`), рисунок — `bgDisable` рамки `PaneBtnSlider…`. Кнопки `btnXPrev`/`btnXNext`
+    /// ползунка `sliderX`; выключенная строка (флажок снят — `update_…_rows`) гасит их вместе с ползунком.
+    fn slider_ends(&mut self) {
+        let sliders: Vec<(usize, i32, i32, i32)> = self.widgets.iter()
+            .filter_map(|(&id, w)| match w.kind { Kind::Slider { min, max, cur } => Some((id, min, max, cur)), _ => None })
+            .collect();
+        for (id, min, max, cur) in sliders {
+            let Some(row) = self.ui.wnds[id].name.strip_prefix("slider").map(str::to_string) else { continue };
+            let Some(parent) = self.ui.wnds[id].parent else { continue };
+            let on = self.ui.wnds[id].style & WS_DISABLE == 0;
+            for (suffix, enabled) in [("Prev", on && cur > min), ("Next", on && cur < max)] {
+                if let Some(b) = self.ui.find(parent, &format!("btn{row}{suffix}")) {
+                    if enabled {
+                        self.ui.wnds[b].style &= !WS_DISABLE;
+                    } else {
+                        self.ui.wnds[b].style |= WS_DISABLE;
+                    }
+                }
+            }
+        }
     }
 
     /// Обратный отсчёт «Возродиться (через N с)»: раз в секунду меню гибели раскладывается заново, по истечении пункт
@@ -4303,6 +4329,31 @@ mod tests {
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.antialiasing, 4);
         assert_eq!(m.take_acts(), vec![Act::Settings; 4]);
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    /// #81: «−» гаснет на минимуме, «+» — на максимуме (`UpdateNumRepliesPrevNextButtonsState`).
+    #[test]
+    fn slider_buttons_dim_at_ends() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let w = find(&m, Top::Options, "tabBtnGame");
+        click(&mut m, &game, w);
+        let [slider, prev, next] = ["sliderNumReplies", "btnNumRepliesPrev", "btnNumRepliesNext"].map(|n| m.page_child(3, n).unwrap_or_else(|| panic!("нет {n}")));
+        let off = |m: &Menu, b: usize| m.ui.wnds[b].style & WS_DISABLE != 0;
+        for (v, dims) in [(0, (true, false)), (50, (false, false)), (100, (false, true))] {
+            m.set_slider(Some(slider), 0, 100, v);
+            m.frame(&game, 0.0);
+            assert_eq!((off(&m, prev), off(&m, next)), dims, "значение {v}");
+        }
+        // Выключенный ползунок гасит обе.
+        m.ui.wnds[slider].style |= WS_DISABLE;
+        m.set_slider(Some(slider), 0, 100, 50);
+        m.frame(&game, 0.0);
+        assert!(off(&m, prev) && off(&m, next));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
