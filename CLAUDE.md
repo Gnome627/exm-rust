@@ -88,6 +88,10 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- #77, 03.11.2026 (№116): узел `Application` сейва — `CMiracle3d::SaveToXml`; в его `Player` оригинал пишет
+  `DesiredDistance` (дальность камеры следования, `Drive::desired`). Загрузка ставит только её (`set_desired_distance`),
+  нынешняя `rho` доезжает сама. Новое состояние камеры для сейва — в этот же узел, как у оригинала.
+
 - №115, 03.11.2026: гнездо без `lpName` (`BASKET_SPECIAL_WEAPON`) у оригинала требует точку `NO_LP`
   (`ComplexPhysicObjPartDescription::LoadFromXML`), и её даёт кузов в `LoadPoints` (`bugCargo02` — есть,
   `bugCargo01` — нет). `generator::slots` кладёт `NO_LP` в `Slot::lps`; всё, что ищет по `lps` кости модели,

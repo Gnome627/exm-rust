@@ -4161,6 +4161,7 @@ mod tests {
                 levels: &sh.levels,
                 radar: (500.0, [false; 4]),
                 camera: (glam::Vec3::ZERO, 0.0, 0.0),
+                desired_distance: 25.0,
                 rope_links: HashMap::new(),
                 breakables: HashMap::new(),
                 recollections: Vec::new(),

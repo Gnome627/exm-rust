@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.138";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.139";
 
 mod camera;
 mod cinematic;
@@ -3167,6 +3167,9 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     if let Some((yaw, pitch)) = saved.camera {
         drive.orbit_yaw = yaw.to_degrees().rem_euclid(360.0);
         drive.orbit_pitch = pitch.to_degrees();
+    }
+    if let Some(d) = saved.desired_distance {
+        drive.set_desired_distance(d);
     }
     drive.sync(game, &level, renderer);
     println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);

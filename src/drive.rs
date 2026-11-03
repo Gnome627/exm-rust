@@ -5421,6 +5421,7 @@ impl Drive {
             levels: &sh.levels,
             radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
             camera,
+            desired_distance: self.desired,
             rope_links: self.rope_links.clone(),
             zones: self.zones.iter().map(|z| (z.name.clone(), z.runtime())).collect(),
             inside: self.inside.clone(),
@@ -10806,6 +10807,12 @@ impl Drive {
 
     pub fn zoom_camera(&mut self, steps: f32) {
         self.desired = (self.desired - steps * 2.0).clamp(3.0, self.player.camera.1);
+    }
+
+    /// Дальность из сейва (`CMiracle3d::Player::LoadFromXml`): у оригинала она — только та, к которой камера идёт;
+    /// нынешняя доезжает до неё сама, предел машины прижимает обе (`UpdateCameraPosition`).
+    pub fn set_desired_distance(&mut self, d: f32) {
+        self.desired = d;
     }
 
     /// Камера не за машиной: прицел — по её же лучу взгляда.
