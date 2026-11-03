@@ -92,7 +92,8 @@ impl Menu {
         let Some((d, cb)) = self.difficulty else { return };
         let find = |m: &Menu, n: &str| m.ui.find(d, n);
         let (Some(frame), Some(btn), Some(title_pat)) = (find(self, "wndMainFrame"), find(self, "btnChose"), find(self, "lbl")) else { return };
-        let (sep, emboss) = (find(self, "wndSeparator1"), find(self, "emboss_btnChose"));
+        let sep = self.new_game.as_ref().and_then(|f| f.separator).or_else(|| find(self, "wndSeparator1"));
+        let emboss = find(self, "emboss_btnChose");
         let label = self.new_game.as_ref().and_then(|f| f.labels.first().map(|l| l.0));
         let portrait = self.credits.as_ref().and_then(|c| c.portrait.as_ref()).map(|p| p.wnd);
         let mut root = self.ui.wnds[d].clone();
