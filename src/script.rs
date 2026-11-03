@@ -160,6 +160,9 @@ pub struct Shared {
     pub conditional_closing: Vec<(String, String)>,
     /// `Location::m_timeOut`: сколько ещё до следующего `GE_OBJECT_IN_LOCATION` локации (по номеру объекта), с.
     pub location_timeouts: HashMap<i32, f32>,
+    /// `Location::m_timeForNextCheck` и `m_numFramesPassed`: сколько ещё до проверки въезда и выезда (с) и сколько
+    /// кадров локация проверялась.
+    pub location_checks: HashMap<i32, (f32, u32)>,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
     /// `PlayVideo(файл)`: ролик окну.
@@ -2646,6 +2649,7 @@ impl Script {
             terrain: None,
             conditional_closing: Default::default(),
             location_timeouts: Default::default(),
+            location_checks: Default::default(),
             time_scale: 1.0,
             video: None,
             effects: Vec::new(),
@@ -3681,6 +3685,17 @@ impl Script {
                     *timeout = looking;
                     true
                 };
+                // `Location::Update`: въезд и выезд — не каждый шаг, а раз в 0,3–0,7 с (`m_timeForNextCheck`, `rand()`) и в
+                // первые два кадра. Проверка каждый шаг ловила въезд на самой кромке: скрипт выезда останавливал там
+                // машину, и откат на сантиметры давал «выехал — въехал» и второе «Покинуть локацию?» на затемнении (#79).
+                let (next, frames) = sh.location_checks.entry(loc).or_insert((0.0, 0));
+                *frames += 1;
+                *next = (*next - dt).max(0.0);
+                let check = *next == 0.0 || *frames <= 2;
+                if check {
+                    let r = sh.rand.unit();
+                    sh.location_checks.get_mut(&loc).unwrap().0 = r * 0.399_999_98 + 0.300_000_01;
+                }
                 // `Location::_MustCheckObject`: локация с группировкой замечает только машины, чья
                 // группировка ей «своя»; у локаций войск (`_enter`, `_defend`, `_attack`, `_deploy`,
                 // `_caravan` в имени — `_InternalPostLoad`) годится любое отношение. Иначе выезд с
@@ -3694,8 +3709,8 @@ impl Script {
                     }
                     // `Location::_CheckIncomingOutgoingObjects`: пересечение двух сфер через
                     // `IntersectionManager`, а не попадание центра машины в локацию (фальстарт r4m1).
-                    let now_in = at.distance(center) <= radius + intersection_radius;
                     let was_in = inside.contains(&(loc, who));
+                    let now_in = if check { at.distance(center) <= radius + intersection_radius } else { was_in };
                     let list = location_events.entry(loc).or_default();
                     if now_in && !was_in {
                         list.push(("GE_OBJECT_ENTERS_LOCATION", who));
@@ -4089,13 +4104,58 @@ mod tests {
         (game, script, inside, old)
     }
 
+    /// #79: машина на кромке выезда, «Да», на шаг выехала и вернулась — локация замечает въезд раз в 0,3–0,7 с, как
+    /// `Location::Update`, и второго «Покинуть локацию?» на затемнении нет.
+    #[test]
+    fn exit_question_is_not_repeated_by_edge_flicker() {
+        let (_game, mut script) = r1m1();
+        let mut inside = HashSet::new();
+        script.exec("TakeQuest('d_FindBenInSouth_Quest') CompleteQuest('d_FindBenInSouth_Quest')");
+        {
+            // В игре это делает Drive, поставив машину игрока в физический мир.
+            let mut sh = script.shared.borrow_mut();
+            let v = sh.world.player_vehicle().unwrap();
+            sh.world.entities[v as usize].kind = Kind::Vehicle(Some(0));
+        }
+        let (center, radius) = {
+            let sh = script.shared.borrow();
+            let loc = sh.world.get(sh.world.find("ToR1M2").unwrap()).unwrap();
+            (loc.pos, loc.radius)
+        };
+        let at = |dz: f32| format!("GetPlayerVehicle():SetPosition(CVector({}, {}, {}))", center.x, center.y, center.z + radius + dz);
+        script.exec(&at(30.0));
+        settle(&mut script, &mut inside);
+        script.exec(&at(-1.0));
+        settle(&mut script, &mut inside);
+        assert_eq!(script.shared.borrow().report.fired.get("triggerExitToMap12"), Some(&1));
+        assert!(script.waiting(), "окно 8801 ждёт ответа");
+        script.answer(1);
+        assert!(script.shared.borrow().passage.is_some());
+        for _ in 0..20 {
+            script.exec(&at(30.0));
+            script.update(0.02, &[], &mut inside);
+            script.exec(&at(-1.0));
+            for _ in 0..5 {
+                script.update(0.02, &[], &mut inside);
+            }
+        }
+        assert_eq!(script.shared.borrow().report.fired.get("triggerExitToMap12"), Some(&1), "второе окно выезда");
+    }
+
+    /// Шаги по 0,02 с, пока каждая локация не проверит въезд и выезд (`m_timeForNextCheck` — до 0,7 с).
+    fn settle(script: &mut Script, inside: &mut HashSet<(i32, i32)>) {
+        for _ in 0..40 {
+            script.update(0.02, &[], inside);
+        }
+    }
+
     #[test]
     fn race_false_start_returns_personal_vehicle() {
         let (_game, mut script, mut inside, old) = race();
         script.exec("GetPlayerVehicle():SetPosition(getPos('RaceStart8_loc') + CVector(0,3,0))");
-        script.update(0.02, &[], &mut inside);
+        settle(&mut script, &mut inside);
         script.exec("GetPlayerVehicle():SetPosition(getPos('RaceStart8_loc') + CVector(0,3,20))");
-        script.update(0.02, &[], &mut inside);
+        settle(&mut script, &mut inside);
         assert_eq!(script.shared.borrow().report.fired.get("trFalseStar"), Some(&1));
         script.update(0.2, &[], &mut inside);
         script.shared.borrow_mut().cine.events.push(crate::cinematic::Event::End);
@@ -4112,7 +4172,7 @@ mod tests {
             getObj('FormulaCar1'):SetPosition(getPos('FormulaPath01_loc')); \
             getObj('FormulaCar2'):SetPosition(getPos('FormulaPath01_loc'))");
         script.shared.borrow_mut().world.commands.clear();
-        script.update(0.02, &[], &mut inside);
+        settle(&mut script, &mut inside);
         let sh = script.shared.borrow();
         for name in ["FormulaCar1", "FormulaCar2"] {
             let id = sh.world.find(name).unwrap();
@@ -4129,7 +4189,7 @@ mod tests {
         for lap in 1..=2 {
             for point in [2, 3, 4, 5, 6, 7, 8, 1] {
                 script.exec(&format!("GetPlayerVehicle():SetPosition(getPos('CheckPoint{point}_loc'))"));
-                script.update(0.02, &[], &mut inside);
+                settle(&mut script, &mut inside);
             }
             let n: i32 = script.lua.load("return GetVar('LapCount0').AsInt").eval().unwrap();
             assert_eq!(n, lap);
