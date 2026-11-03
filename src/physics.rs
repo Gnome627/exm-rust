@@ -255,6 +255,9 @@ pub struct Physics {
     car_wheels: HashMap<RigidBodyHandle, Vec<Option<WheelBody>>>,
     /// Оси колёс в мире на этом шаге — обработчику контакта колеса.
     wheel_axles: HashMap<ColliderHandle, Vector3<f32>>,
+    /// Сцепление колёс не как у грунта на этом шаге: масло (`GetOnOilMode` — нет сцепления нигде) и множитель
+    /// турбоускорения на грунте рельефа. Колёса с обычным сцеплением здесь не лежат.
+    wheel_grip: HashMap<ColliderHandle, (bool, f32)>,
     /// Пространство машины по телу (корпус, колёса, прицеп): внутри него столкновений нет.
     spaces: HashMap<RigidBodyHandle, RigidBodyHandle>,
     /// Прицеп по телу тягача (`m_trailerObjId`): прицеп — ребёнок тягача и переезжает вместе с ним.
@@ -351,6 +354,7 @@ struct Hooks<'a> {
     flyers: &'a HashSet<RigidBodyHandle>,
     /// Оси колёс в мире на этом шаге (`Wheel::GetDirection`) по коллайдеру колеса.
     wheel_axles: &'a HashMap<ColliderHandle, Vector3<f32>>,
+    wheel_grip: &'a HashMap<ColliderHandle, (bool, f32)>,
     terrain: Option<ColliderHandle>,
     soil: &'a [(f32, f32)],
     soil_side: usize,
@@ -426,10 +430,16 @@ impl PhysicsHooks for Hooks<'_> {
         }
         let dir = dir.normalize();
         let on_land = Some(other) == self.terrain && self.soil_side > 0;
+        // `CollideWheelAndLandscape`, `CollideWheelAndAsphalt`: в масле `mu = mu2 = 0` на любой опоре, турбо умножает
+        // только сцепление с грунтом.
+        let wheel = if self.wheel_axles.contains_key(&c.collider1) { c.collider1 } else { c.collider2 };
+        let (oil, turbo) = self.wheel_grip.get(&wheel).copied().unwrap_or((false, 1.0));
         for sc in c.solver_contacts.iter_mut() {
-            let mu = if on_land {
+            let mu = if oil {
+                0.0
+            } else if on_land {
                 let (col, row) = ((sc.point.x / self.soil_cell + 0.5) as usize, (sc.point.z / self.soil_cell + 0.5) as usize);
-                self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).map_or(1.0, |s| s.0)
+                self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).map_or(1.0, |s| s.0) * turbo
             } else {
                 1.0
             };
@@ -499,6 +509,13 @@ pub struct Car {
     /// Машина другого игрока по сети: руль владельца. Мотора нет — колёса катятся сами, корпус ведёт поток поз
     /// (`drive_remote`).
     pub remote: Option<f32>,
+    /// Турбоускорение (`m_turboThrottleTime`, `m_turboThrottleValue`): пока время не вышло, момент, предельная
+    /// скорость и обороты — × значение, сцепление с грунтом — × значение² (`TurboAccelerationPusher`).
+    pub turbo: (f32, f32),
+    /// В луже масла (`GetOnOilMode`): у колёс нет сцепления.
+    pub on_oil: bool,
+    /// На гвоздях (`GetStoppageMode`): каждый шаг скорость корпуса и колёс обнуляется.
+    pub stopped: bool,
 }
 
 impl Car {
@@ -592,6 +609,7 @@ impl Physics {
             render_alpha: None,
             car_wheels: HashMap::new(),
             wheel_axles: HashMap::new(),
+            wheel_grip: HashMap::new(),
             spaces: HashMap::new(),
             tows: HashMap::new(),
             colliders,
@@ -1109,6 +1127,7 @@ impl Physics {
         let gone = self.car_wheels.get_mut(&car.body).and_then(|ws| ws.get_mut(wheel)).and_then(Option::take);
         if let Some(w) = gone {
             self.wheel_axles.remove(&w.collider);
+            self.wheel_grip.remove(&w.collider);
             self.remove_body(w.body);
         }
         if let Some(p) = car.wheel_props.get_mut(wheel) {
@@ -1130,6 +1149,7 @@ impl Physics {
     fn remove_wheels(&mut self, chassis: RigidBodyHandle) {
         for w in self.car_wheels.remove(&chassis).unwrap_or_default().into_iter().flatten() {
             self.wheel_axles.remove(&w.collider);
+            self.wheel_grip.remove(&w.collider);
             self.spaces.remove(&w.body);
             self.remove_body(w.body);
         }
@@ -2062,6 +2082,9 @@ impl Physics {
             cruise: spec.max_speed / 3.6,
             forced_torque: None,
             remote: None,
+            turbo: (0.0, 1.0),
+            on_oil: false,
+            stopped: false,
         }
     }
 
@@ -2379,7 +2402,10 @@ impl Physics {
 
         // `_KeepGearBox`: момент по педали, отсечка на предельной скорости, автомат по оборотам.
         let mut torque = car.forced_torque.unwrap_or(e.max_torque) * real_throttle.abs();
-        let top = if piloted {
+        car.turbo.0 = (car.turbo.0 - STEP).max(0.0);
+        let turbo = if car.turbo.0 > 0.0 { car.turbo.1 } else { 1.0 };
+        torque *= turbo;
+        let top = turbo * if piloted {
             car.cruise
         } else if player && car.fuel <= 0.0 && e.max_fuel > 0.0 {
             car.top_speed.min(NO_FUEL_SPEED)
@@ -2401,7 +2427,7 @@ impl Physics {
             -4000.0
         } else {
             0.0
-        };
+        } * turbo;
         let driven = present.len().max(1) as f32;
 
         // `_KeepSteer`: колёса доворачиваются со скоростью руля, к середине — быстрее.
@@ -2440,6 +2466,13 @@ impl Physics {
             }
             // Ось колеса в мире (`Wheel::GetDirection`): ось X корпуса, повёрнутая рулём.
             self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), car.steer * steering) * Vector3::x()));
+            // Сцепление турбо: значение, а больше 1 — его квадрат (порог времени `0.0000099999997` оригинала).
+            let grip = if car.turbo.0 > 0.000_01 { if car.turbo.1 <= 1.0 { car.turbo.1 } else { car.turbo.1 * car.turbo.1 } } else { 1.0 };
+            if car.on_oil || grip != 1.0 {
+                self.wheel_grip.insert(collider, (car.on_oil, grip));
+            } else {
+                self.wheel_grip.remove(&collider);
+            }
             let mut touching = false;
             for pair in self.narrow.contact_pairs_with(collider).filter(|p| p.has_any_active_contact) {
                 touching = true;
@@ -2477,6 +2510,22 @@ impl Physics {
         if player && !car.dead && e.max_fuel > 0.0 {
             car.fuel = (car.fuel - car.game_mass * car.rpm.abs() * e.fuel_consumption * STEP * 0.000_001).max(0.0);
         }
+        // Гвозди (`Vehicle::Update`, `m_stoppageMode`): в конце хода — `SetLinearVelocity(0)` (корпус и колёса) и
+        // `SetAngularVelocity(0)`; за шаг физики мотор успевает чуть сдвинуть машину — она ползёт.
+        if car.stopped {
+            self.stop_body(car.body);
+        }
+    }
+
+    /// Скорость корпуса и колёс в ноль (`Vehicle::SetLinearVelocity(ZeroVector)` передаёт её колёсам), вращение — у
+    /// корпуса.
+    fn stop_body(&mut self, chassis: RigidBodyHandle) {
+        for wb in self.wheel_bodies(chassis) {
+            self.bodies[wb].set_linvel(Vector3::zeros(), true);
+        }
+        let body = &mut self.bodies[chassis];
+        body.set_linvel(Vector3::zeros(), true);
+        body.set_angvel(Vector3::zeros(), true);
     }
 
     /// Деревья запросов по нынешнему миру: подвижное — всегда, неподвижное — когда сменился неподвижный мир (или
@@ -2551,7 +2600,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player },
             &(),
         );
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).

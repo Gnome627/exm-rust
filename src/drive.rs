@@ -2035,6 +2035,8 @@ enum Flight {
     Mortar { from: Vec3, velocity: Vec3 },
     /// Плазма: прямо, с разгоном.
     Plasma,
+    /// Мина (`Mine::Update`): падает сама до земли, лежит на половине `Size.z` прототипа над ней; `age` — `m_TL`.
+    Mine { armed: bool, y_velocity: f32, rest: f32 },
 }
 
 /// Летящий снаряд.
@@ -2318,6 +2320,10 @@ pub struct Drive {
     smoke: Vec<crate::smoke::Cloud>,
     smoked: Vec<bool>,
     smoked_turrets: Vec<bool>,
+    /// Лужи масла и россыпи гвоздей (`traps.rs`).
+    traps: Vec<crate::traps::Zone>,
+    /// Тихие копии эффекта выпуска, накрывающие зону (`traps::spots`): только частицы, звук — у эффекта оригинала.
+    quiet_effects: Vec<(String, Mat4)>,
     seed: u32,
     pub shots: u32,
     pub hits: u32,
@@ -2750,6 +2756,8 @@ impl Drive {
             smoke: Vec::new(),
             smoked: Vec::new(),
             smoked_turrets: Vec::new(),
+            traps: Vec::new(),
+            quiet_effects: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
             placed_lamps: HashMap::new(),
@@ -3730,6 +3738,9 @@ impl Drive {
         for (name, at) in &self.effects[from..] {
             renderer.spawn_effect(game, name, *at, None);
         }
+        for (name, at) in self.quiet_effects.drain(..) {
+            renderer.spawn_effect(game, &name, at, None);
+        }
         if self.collect_effects {
             self.effects_spawned = self.effects.len();
         } else {
@@ -4668,6 +4679,28 @@ impl Drive {
                     }
                 }
                 GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from),
+                GunKind::Oil | GunKind::Nails => self.launch_trap(game, level, who, kind, &spec.shell.prototype, from, belong),
+                GunKind::Mine => {
+                    // `MinePusher::_LaunchShells`: позади машины на полдлины и метр, без скорости, смотрит по стволу.
+                    let at = self.unit(who).map_or(from, |u| {
+                        let m = self.physics.car_transform(&u.car);
+                        m.w_axis.truncate() - m.z_axis.truncate().normalize_or(Vec3::Z) * (u.size.z * 0.5 + 1.0)
+                    });
+                    // NOTE оригинала: лежит на половине `Size.z` (длины), а не высоты.
+                    let rest = game.prototype_attr(&spec.shell.prototype, "Size").and_then(|s| s.split_whitespace().nth(2)?.parse::<f32>().ok()).unwrap_or(0.0) * 0.5;
+                    let ttl = game.prototype_f32(&spec.shell.prototype, "TTL").unwrap_or(100.0);
+                    let mut mine = flying(Flight::Mine { armed: false, y_velocity: 0.0, rest }, 0.0, ttl);
+                    mine.pos = at;
+                    self.projectiles.push(mine);
+                }
+                GunKind::Turbo => {
+                    // `TurboAccelerationPusher::_LaunchShells`: время и сила разгона — машине, на которой стоит.
+                    let time = game.prototype_f32(&spec.prototype, "AccelerationTime").unwrap_or(0.0);
+                    let value = game.prototype_f32(&spec.prototype, "AccelerationValue").unwrap_or(1.0);
+                    if let Some(u) = self.unit_mut(who) {
+                        u.car.turbo = (time, value);
+                    }
+                }
                 GunKind::Idle => {}
             }
         }
@@ -4706,6 +4739,117 @@ impl Drive {
         }
         let seed = &mut self.seed;
         self.smoke.push(crate::smoke::Cloud::new(center, look, activate, ttl, ground, &mut || uniform(seed)));
+    }
+
+    /// Выстрел масла или гвоздей (`LocationPusher::_LaunchShells`): зона позади машины в `радиус + полдлины + 4` от её
+    /// середины (радиус — свой, `traps.rs`), эффект выпуска оригинала в её середине и тихие копии по всей зоне; у турели —
+    /// у орудия.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_trap(&mut self, game: &Game, level: &Level, who: Who, kind: GunKind, shell: &str, muzzle: Vec3, belong: i32) {
+        let kind = if kind == GunKind::Oil { crate::traps::Kind::Oil } else { crate::traps::Kind::Nails };
+        let activate = game.prototype_f32(shell, "ActivateTime").unwrap_or(0.0);
+        let ttl = game.prototype_f32(shell, "TTL").unwrap_or(10.0);
+        let mut zone = crate::traps::Zone::new(kind, muzzle, belong, activate, ttl);
+        let place = match self.unit(who) {
+            Some(u) => {
+                let m = self.physics.car_transform(&u.car);
+                let dir = m.z_axis.truncate().normalize_or(Vec3::Z);
+                let at = m.w_axis.truncate() - dir * (zone.radius + u.size.z * 0.5 + 4.0);
+                Mat4::from_rotation_translation(Quat::from_mat4(&m), at)
+            }
+            None => Mat4::from_translation(muzzle),
+        };
+        let at = place.w_axis.truncate();
+        let ground = |x: f32, z: f32| self.physics.ground_for_vehicle(x, z).unwrap_or_else(|| level.terrain.height(x, z));
+        zone.center = Vec3::new(at.x, ground(at.x, at.z), at.z);
+        if let Some(effect) = game.prototype_attr(shell, "Effect").map(str::trim).filter(|e| !e.is_empty()) {
+            let spot = game.prototype_f32(shell, "LookRadius").unwrap_or(zone.radius);
+            let rot = Quat::from_mat4(&place);
+            let mut quiet = Vec::new();
+            // Выпуск поверх живой зоны того же вида (машина стоит, гашетка зажата) копий не добавляет: зона уже
+            // накрыта, а частиц было бы в разы больше.
+            let covered = self.traps.iter().any(|z| z.kind == kind && z.center.distance(zone.center) < spot);
+            for d in crate::traps::spots(zone.radius, spot).into_iter().filter(|_| !covered) {
+                let (x, z) = (zone.center.x + d.x, zone.center.z + d.y);
+                quiet.push((effect.to_string(), Mat4::from_rotation_translation(rot, Vec3::new(x, ground(x, z), z))));
+            }
+            self.effects.push((effect.to_string(), Mat4::from_rotation_translation(rot, zone.center)));
+            self.quiet_effects.extend(quiet);
+        }
+        if debug_smoke() {
+            println!("  ловушка {kind:?}: у {:.0} {:.0} {:.0}, радиус {}, включится через {activate} с, проживёт {ttl} с", zone.center.x, zone.center.y, zone.center.z, zone.radius);
+        }
+        self.traps.push(zone);
+    }
+
+    /// Зоны масла и гвоздей за шаг и кто в них (`OnObjectIn`/`OnObjectOut`): масло — все машины, гвозди — машины не той
+    /// группировки, что их бросила (решение пользователя 03.11.2026).
+    fn step_traps(&mut self) {
+        for z in &mut self.traps {
+            z.update(physics::STEP);
+        }
+        self.traps.retain(|z| z.alive());
+        let traps = &self.traps;
+        let physics = &self.physics;
+        let mark = |u: &mut Unit| {
+            let p = physics.car_transform(&u.car).w_axis.truncate();
+            let live = !u.dead && !u.gone && !u.hidden;
+            u.car.on_oil = live && traps.iter().any(|z| z.kind == crate::traps::Kind::Oil && z.covers(p, u.radius));
+            u.car.stopped = live && traps.iter().any(|z| z.kind == crate::traps::Kind::Nails && z.belong != u.belong && z.covers(p, u.radius));
+        };
+        mark(&mut self.player);
+        self.others.iter_mut().for_each(mark);
+        if debug_smoke() && !self.traps.is_empty() && self.clock.fract() < physics::STEP as f64 {
+            let held: Vec<String> = std::iter::once(&self.player).chain(&self.others).enumerate().filter(|(_, u)| u.car.on_oil || u.car.stopped).map(|(i, u)| {
+                let who = if i == 0 { "игрок".to_string() } else { format!("№{}", i - 1) };
+                format!("{who}{} {:.0} км/ч", if u.car.stopped { " на гвоздях" } else { " в масле" }, self.physics.car_velocity(&u.car).length() * 3.6)
+            }).collect();
+            println!("  ловушки {:.0} с: {}, попались: {}", self.clock, self.traps.len(), if held.is_empty() { "никто".to_string() } else { held.join(", ") });
+        }
+    }
+
+    /// Мина взорвалась у машины `victim` (`ProcessShellAndBody`): эффект попадания по машине, волны снаряда и орудия,
+    /// урон орудия — чужой группировке.
+    fn detonate_mine(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, victim: Who) {
+        let e = self.explosion_type(game, shot.gun);
+        self.effect(&format!("ET_PS_{e}VEHICLEEXPLOSION"), at);
+        for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
+            self.waves.push(Wave { at, blast, attacker: Some(shot.who), gun: Some(shot.gun) });
+        }
+        if debug_smoke() {
+            println!("  мина у {:.0} {:.0} {:.0} взорвалась у {victim:?}", at.x, at.y, at.z);
+        }
+        if self.belong(victim, level) == shot.belong {
+            return;
+        }
+        if shot.who == Who::Player {
+            self.hits += 1;
+            self.hit_kinds[3] += 1;
+        }
+        if victim == Who::Player {
+            self.met_gun(Some(shot.gun));
+            if matches!(shot.who, Who::Turret(_) | Who::Other(_)) {
+                self.enemy_hits += 1;
+            }
+        }
+        let way = (self.center(victim, level) - at).normalize_or(Vec3::Y);
+        self.hurt_unit(game, level, victim, 0, shot.damage, shot.kind, Some(shot.who), Agent::Shell, false, Some((at, way, -way, None)));
+        if shot.kind == BLAST {
+            self.dent_unit(victim, 0, at, way, crate::deform::shell(self.deform), false);
+        }
+    }
+
+    /// Ближайшая к мине живая машина чужой группировки ближе `traps::MINE_TRIGGER`.
+    fn mine_victim(&self, at: Vec3, belong: i32) -> Option<Who> {
+        std::iter::once(Who::Player)
+            .chain((0..self.others.len()).map(Who::Other))
+            .filter_map(|w| {
+                let u = self.unit(w).filter(|u| self.alive(w) && !u.gone && u.belong != belong)?;
+                Some((self.physics.car_transform(&u.car).w_axis.truncate().distance(at), w))
+            })
+            .filter(|(d, _)| *d < crate::traps::MINE_TRIGGER)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, w)| w)
     }
 
     /// Облака завесы за шаг и кто в них (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): машины ИИ (не игрок, как
@@ -4761,6 +4905,10 @@ impl Drive {
         let from = gun.fire_point(owner);
         if from.distance(point) > gun.spec.firing_range || !self.line_clear(who, &target.into_iter().collect::<Vec<_>>(), from, point) {
             return false;
+        }
+        // Спецоружие наводить не надо (`isLookAtPoint` у `LocationPusher`, `MinePusher`, `TurboAccelerationPusher` — «да»).
+        if matches!(gun.spec.kind, GunKind::Smoke | GunKind::Oil | GunKind::Nails | GunKind::Mine | GunKind::Turbo) {
+            return true;
         }
         let base = gun.barrel(owner).w_axis.truncate();
         gun.fire_dir(owner).cross((point - base).normalize_or_zero()).length() < 0.02
@@ -4876,6 +5024,37 @@ impl Drive {
                     }
                     p.speed = (p.speed + p.acceleration * dt).min(p.max_speed);
                     next = p.pos + p.dir * p.speed * dt;
+                }
+                Flight::Mine { armed, y_velocity, rest } => {
+                    // Взвод (`msActivation` → `msWaiting`) — `traps::MINE_ARM` (решение пользователя 03.11.2026), конец
+                    // жизни — волна самой мины.
+                    if !*armed {
+                        if p.age > crate::traps::MINE_ARM {
+                            p.age = 0.0;
+                            *armed = true;
+                        }
+                    } else if p.age > p.fly_time {
+                        if let Some(blast) = p.shot.shell_blast {
+                            self.waves.push(Wave { at: p.pos, blast, attacker: Some(p.shot.who), gun: Some(p.shot.gun) });
+                        }
+                        self.retire(p);
+                        return false;
+                    }
+                    *y_velocity -= GRAVITY * dt;
+                    p.pos.y += *y_velocity * dt;
+                    let ground = self.physics.ground_for_vehicle(p.pos.x, p.pos.z).unwrap_or_else(|| level.terrain.height(p.pos.x, p.pos.z));
+                    if ground + *rest > p.pos.y {
+                        p.pos.y = ground + *rest;
+                        *y_velocity = 0.0;
+                    }
+                    if *armed {
+                        if let Some(victim) = self.mine_victim(p.pos, p.shot.belong) {
+                            self.detonate_mine(game, level, p.shot, p.pos, victim);
+                            self.retire(p);
+                            return false;
+                        }
+                    }
+                    return true;
                 }
             }
             if burnt_out {
@@ -7085,6 +7264,7 @@ impl Drive {
             s.2 -= physics::STEP;
         }
         self.step_smoke();
+        self.step_traps();
         self.notice_enemies();
         self.update_fight();
         self.radio_subscribe();
