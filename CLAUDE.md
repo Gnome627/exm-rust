@@ -88,6 +88,11 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- №115, 03.11.2026: гнездо без `lpName` (`BASKET_SPECIAL_WEAPON`) у оригинала требует точку `NO_LP`
+  (`ComplexPhysicObjPartDescription::LoadFromXML`), и её даёт кузов в `LoadPoints` (`bugCargo02` — есть,
+  `bugCargo01` — нет). `generator::slots` кладёт `NO_LP` в `Slot::lps`; всё, что ищет по `lps` кости модели,
+  должно её пропускать (`gun_edges`). Разделители `lpName` — `"(), ;\t"`, как `Tokenize`.
+
 - #70, 03.11.2026 (№114): кубическая карта моделей у оригинала — одна на уровень (`CUBEMAP` в `.ssl`,
   `AnimatedModel::SetCubeMapTexName` подменяет любой слой `CUBEMAP` `.gam`); `TextureCache::level_cube`. История SSR
   снимается посреди прохода сцены (после воды, до трассеров, частиц, обводки): новое прозрачное без записи глубины

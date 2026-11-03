@@ -133,11 +133,19 @@ pub struct Catalog {
     wares: Vec<PartInfo>,
 }
 
+/// Точка крепления гнезда без `lpName` (`ComplexPhysicObjPartDescription::LoadFromXML`): её должна
+/// дать часть-родитель в `LoadPoints` — так кузов решает, есть ли у него гнездо спецоружия
+/// (`bugCargo02` — `"NO_LP"`, у `bugCargo01` её нет).
+pub const NO_LP: &str = "NO_LP";
+
 /// Гнёзда прототипа машины по порядку обхода дерева.
 pub fn slots(game: &Game, vehicle: &str) -> Vec<Slot> {
     fn walk(el: &xml::Element, parent: Option<usize>, out: &mut Vec<Slot>) {
         let Some(id) = el.attr("id") else { return };
-        let lps = el.attr("lpName").unwrap_or("").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let mut lps: Vec<String> = el.attr("lpName").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        if lps.is_empty() {
+            lps.push(NO_LP.to_string());
+        }
         out.push(Slot { id: id.to_string(), parent, resource: el.attr("partResourceType").unwrap_or("").to_string(), lps });
         let me = out.len() - 1;
         for c in el.children_named("PartDescription") {
