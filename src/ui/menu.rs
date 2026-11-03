@@ -764,6 +764,9 @@ impl Menu {
             menu.add_fov_row(p);
             menu.add_deform_row(p);
         }
+        if let (Some(sound), Some(game_page)) = (pages[1], pages[3]) {
+            menu.add_gear_sound_row(sound, game_page);
+        }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
             menu.add_fullscreen_row(video, game_page);
             menu.add_fps_rows(video, game_page);
@@ -1438,6 +1441,31 @@ impl Menu {
         }
     }
 
+    /// Строка «Звук переключения передач» вкладки «Звук» под «Громкостью речи» (№135, у оригинала нет): флажок — копия
+    /// флажка вкладки «Игра», подпись — копия подписи громкости речи; шаг — от «Музыки» до «Эффектов».
+    fn add_gear_sound_row(&mut self, sound: usize, game_page: usize) {
+        let (Some(music), Some(fx), Some(speech)) = (self.ui.find(sound, "lblMusicVolume"), self.ui.find(sound, "lblEffectsVolume"), self.ui.find(sound, "lblSpeakVolume")) else { return };
+        let y = self.ui.wnds[speech].bounds.y + (self.ui.wnds[fx].bounds.y - self.ui.wnds[music].bounds.y);
+        // Как в `add_fps_rows`: тиснение — под флажком.
+        let parts = [
+            (game_page, "checkAutoHelp", "checkGearSound", 867.0, 45.0),
+            (game_page, "emboss_checkAutoHelp", "emboss_checkGearSound", 867.0, 45.0),
+            (sound, "lblSpeakVolume", "lblGearSound", -1.0, -1.0),
+        ];
+        for (page, from, name, x, w) in parts {
+            let Some(s) = self.ui.find(page, from) else { continue };
+            let mut wnd = self.ui.wnds[s].clone();
+            (wnd.name, wnd.children) = (name.into(), Vec::new());
+            wnd.bounds.y = y;
+            if x >= 0.0 {
+                (wnd.bounds.x, wnd.bounds.w) = (x, w);
+            } else {
+                wnd.caption = tr("sound.gear_shift").into();
+            }
+            self.ui.add(wnd, sound);
+        }
+    }
+
     /// Предел ползунков ограничителя: частота монитора (не меньше `FPS_MIN`).
     pub fn set_refresh_rate(&mut self, hz: u32) {
         self.refresh_hz = hz.max(crate::graphics::FPS_MIN);
@@ -1719,6 +1747,7 @@ impl Menu {
                 self.set_slider(self.page_child(1, "sliderMusicVolume"), 0, 100, s.music);
                 self.set_slider(self.page_child(1, "sliderEffectsVolume"), 0, 100, s.effects);
                 self.set_slider(self.page_child(1, "sliderSpeakVolume"), 0, 100, s.speech);
+                self.set_check(self.page_child(1, "checkGearSound"), s.gear_sound);
             }
             2 => {
                 let (lo, hi) = (self.sens_range.0, self.sens_range.1);
@@ -2319,6 +2348,7 @@ impl Menu {
             }
             "checkDaySmooth" => self.settings.day_smooth = on,
             "checkDeform" => self.settings.deform = on,
+            "checkGearSound" => self.settings.gear_sound = on,
             "checkCoopTeleport" => self.settings.coop_teleport = on,
             "checkCoopTriggers" => self.settings.coop_triggers = on,
             "checkFpsLimit" => {

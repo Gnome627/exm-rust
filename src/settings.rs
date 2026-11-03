@@ -54,6 +54,9 @@ pub struct Settings {
     /// вмятин в процентах (`exm_deform`, `exm_deform_power` в `config.xml`). По умолчанию включена на половину силы (№132).
     pub deform: bool,
     pub deform_power: u32,
+    /// «Звук переключения передач» вкладки «Звук» (`exm_gear_sound` в `config.xml`, решение пользователя 03.11.2026, №135):
+    /// щелчок `GearShiftSound` шасси, который оригинал читает, но не играет. По умолчанию выключен, как у оригинала.
+    pub gear_sound: bool,
     /// Сетевая игра (пожелания #34, `EXM_COOP_TELEPORT`, `EXM_COOP_TRIGGERS`): гость встаёт к хосту на сюжетных
     /// моментах; у хоста триггеры локаций замечают машины гостей. По умолчанию — оба включены.
     pub coop_teleport: bool,
@@ -171,6 +174,7 @@ impl Settings {
             fov: num("fov", 90.0),
             deform: true,
             deform_power: crate::deform::POWER_DEFAULT,
+            gear_sound: false,
             coop_teleport: true,
             coop_triggers: true,
             coop_mode: 0,
@@ -234,6 +238,7 @@ impl Settings {
             "exm_fov" => self.fov = f.unwrap_or(self.fov),
             "exm_deform" => self.deform = b,
             "exm_deform_power" => self.deform_power = f.map_or(self.deform_power, |x| x.max(0.0) as u32),
+            "exm_gear_sound" => self.gear_sound = b,
             "EXM_COOP_TELEPORT" => self.coop_teleport = b,
             "EXM_COOP_TRIGGERS" => self.coop_triggers = b,
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
@@ -282,7 +287,7 @@ impl Settings {
         let d = dir(root);
         std::fs::create_dir_all(&d)?;
         let config = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\texm_fov=\"{}\"\n\texm_deform=\"{}\"\n\texm_deform_power=\"{}\"{} />\n",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<config\n\tr_width=\"{}\"\n\tr_height=\"{}\"\n\tr_fullScreen=\"{}\"\n\tmus_Volume=\"{}\"\n\tsnd_3dVolume=\"{}\"\n\tsnd_2dVolume=\"{}\"\n\texm_fov=\"{}\"\n\texm_deform=\"{}\"\n\texm_deform_power=\"{}\"\n\texm_gear_sound=\"{}\"{} />\n",
             self.width,
             self.height,
             self.fullscreen,
@@ -292,6 +297,7 @@ impl Settings {
             self.fov,
             self.deform as u8,
             self.deform_power,
+            self.gear_sound as u8,
             self.graphics.attrs()
         );
         std::fs::write(d.join("config.xml"), config)?;
