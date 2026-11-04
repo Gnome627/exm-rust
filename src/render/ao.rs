@@ -10,6 +10,11 @@
 //! точке считает ту же долю общего света (нормаль из глубины, каскад солнечных теней), а освещённая солнцем грань
 //! темнеет мало. Дальше [`FADE_START`]…[`FADE_END`] м и в тумане затенение сходит на нет: туман поверх уже положен.
 //!
+//! Полотно дорог (№150) глубину сцены не пишет (смешивается), и у колеса на дороге затенение находило землю на
+//! 0,2–0,4 м ниже полотна — пятно ложилось «под дорогу». Полотно рисуется в свою половинную глубину ([`ROAD_DEPTH`]):
+//! точка затенения — ближайшее из сцены и полотна (колесо затеняет полотно), а выборки соседей — только сцена, без
+//! полотна (решение пользователя 04.11.2026: затенение от самих дорог — контур по краю полотна, его быть не должно).
+//!
 //! Проходы: глубина сцены сжимается в половинный кадр глубины вдоль взгляда (`R32Float`, одна выборка на точку —
 //! выборки затенения из многовыборочной глубины 2K стоили 1,1 мс видеокарты), затенение по ней (место точки — луч
 //! камеры × глубина, без матрицы), размытие 4×4, сведение в полный кадр.
@@ -22,7 +27,10 @@
 /// Половинный кадр: r — тьма (доля общего света, которую гасит стык), g — глубина вдоль взгляда (небо — [`SKY_DEPTH`]).
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// Половинная глубина вдоль взгляда.
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// Половинная глубина вдоль взгляда: r — с полотном дорог (точка затенения), g — без него (выборки соседей).
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+/// Глубина полотна дорог в половину кадра (`fs_road_depth` в `model.wgsl`).
+const ROAD_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SKY_DEPTH: f32 = 30000.0;
 /// Радиус выборок, м: стыки стены с землёй, колёса и днище машины, ниши окон.
 const RADIUS: f32 = 1.2;
@@ -72,16 +80,23 @@ fn depth_weight(x: f32, y: f32) -> f32 {
 const DOWNSAMPLE: &str = r#"
 @group(0) @binding(0) var depth: DEPTH_TYPE;
 @group(0) @binding(1) var<uniform> a: Ao;
+@group(0) @binding(2) var road: texture_depth_2d;
+
+fn along(uv: vec2<f32>, d: f32) -> f32 {
+    if (d >= 1.0) {
+        return SKY;
+    }
+    return dot(unproject(uv, d) - a.camera.xyz, a.forward.xyz);
+}
 
 @fragment
 fn fs_depth(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(pos.xy) * 2;
-    let d = textureLoad(depth, px, 0);
-    if (d >= 1.0) {
-        return vec4<f32>(SKY, 0.0, 0.0, 0.0);
-    }
-    let p = unproject((vec2<f32>(px) + 0.5) / vec2<f32>(a.rx.w, a.uy.w), d);
-    return vec4<f32>(dot(p - a.camera.xyz, a.forward.xyz), 0.0, 0.0, 0.0);
+    let c = vec2<i32>(pos.xy);
+    let px = c * 2;
+    let scene = along((vec2<f32>(px) + 0.5) / vec2<f32>(a.rx.w, a.uy.w), textureLoad(depth, px, 0));
+    // Полотно не проверяется глубиной сцены: что перед ним (колесо, дом), то и ближе.
+    let lane = along(pos.xy / vec2<f32>(textureDimensions(road)), textureLoad(road, c, 0));
+    return vec4<f32>(min(scene, lane), scene, 0.0, 0.0);
 }
 "#;
 
@@ -91,9 +106,10 @@ const MAIN: &str = r#"
 @group(1) @binding(1) var<uniform> a: Ao;
 
 // Точка мира половинного кадра (середина — точка полного кадра, с которой снята глубина).
-fn world_at(c: vec2<i32>) -> vec3<f32> {
+// `ch` — 0: поверхность с полотном дорог, 1: без него.
+fn world_at(c: vec2<i32>, ch: i32) -> vec3<f32> {
     let cc = clamp(c, vec2<i32>(0), vec2<i32>(textureDimensions(lin)) - 1);
-    let ld = textureLoad(lin, cc, 0).r;
+    let ld = textureLoad(lin, cc, 0)[ch];
     let uv = (vec2<f32>(cc) * 2.0 + 0.5) / vec2<f32>(a.rx.w, a.uy.w);
     let ray = a.center.xyz + a.rx.xyz * (uv.x * 2.0 - 1.0) + a.uy.xyz * (1.0 - uv.y * 2.0);
     return a.camera.xyz + ray * ld;
@@ -110,12 +126,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (ld >= SKY || fade <= 0.0) {
         return vec4<f32>(0.0, ld, 0.0, 0.0);
     }
-    let p = world_at(c);
-    // Нормаль из глубины: с каждой оси — сосед с меньшим перепадом (на краю предмета не берётся фон за ним).
-    let l = world_at(c - vec2<i32>(1, 0)) - p;
-    let r = world_at(c + vec2<i32>(1, 0)) - p;
-    let u = world_at(c - vec2<i32>(0, 1)) - p;
-    let dn = world_at(c + vec2<i32>(0, 1)) - p;
+    let p = world_at(c, 0);
+    // Нормаль из глубины: с каждой оси — сосед с меньшим перепадом (на краю предмета не берётся фон за ним). Глубина —
+    // без полотна дорог: оно лежит по рельефу, а ступенька его кромки наклоняла нормаль, и земля рядом «нависала».
+    let q = world_at(c, 1);
+    let l = world_at(c - vec2<i32>(1, 0), 1) - q;
+    let r = world_at(c + vec2<i32>(1, 0), 1) - q;
+    let u = world_at(c - vec2<i32>(0, 1), 1) - q;
+    let dn = world_at(c + vec2<i32>(0, 1), 1) - q;
     let dx = select(-l, r, dot(r, r) < dot(l, l));
     let dy = select(-u, dn, dot(dn, dn) < dot(u, u));
     var n = normalize(cross(dx, dy));
@@ -137,7 +155,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let t = (f32(i) + fract(k * 7.0 + 0.5)) / f32(SAMPLES);
         let angle = turn + f32(i) * 2.3999632;
         let off = vec2<f32>(cos(angle), sin(angle)) * max(rp * t, 1.0);
-        let s = world_at(c + vec2<i32>(round(off)));
+        // Соседи — без полотна дорог: оно само не затеняет (ступенька в 0,2–0,4 м над землёй давала контур дороги).
+        let s = world_at(c + vec2<i32>(round(off)), 1);
         let v = s - p;
         let dist = length(v);
         let falloff = clamp(1.0 - dist * dist / (radius * radius), 0.0, 1.0);
@@ -226,6 +245,8 @@ struct Params {
 pub struct AoPass {
     /// Половинная глубина, малый кадр и он же размытый (без опции — 1×1).
     depth: wgpu::TextureView,
+    /// Глубина полотна дорог в половину кадра.
+    road: wgpu::TextureView,
     view: wgpu::TextureView,
     blurred: wgpu::TextureView,
     size: (u32, u32),
@@ -288,7 +309,7 @@ impl AoPass {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
         let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst SAMPLES: u32 = {SAMPLES}u;\n");
-        let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao depth"), entries: &[depth_entry(0, samples), params_entry(1)] });
+        let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao depth"), entries: &[depth_entry(0, samples), params_entry(1), depth_entry(2, 1)] });
         let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao"), entries: &[float_entry(0), params_entry(1)] });
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao composite"), entries: &[float_entry(0), depth_entry(1, samples), params_entry(2)] });
         let module = |label, source: String| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
@@ -332,6 +353,7 @@ impl AoPass {
         let one = (1, 1);
         AoPass {
             depth: small_texture(device, one, DEPTH),
+            road: small_texture(device, one, ROAD_DEPTH),
             view: small_texture(device, one, FORMAT),
             blurred: small_texture(device, one, FORMAT),
             size: one,
@@ -352,6 +374,7 @@ impl AoPass {
         if size != self.size {
             self.size = size;
             self.depth = small_texture(device, size, DEPTH);
+            self.road = small_texture(device, size, ROAD_DEPTH);
             (self.view, self.blurred) = (small_texture(device, size, FORMAT), small_texture(device, size, FORMAT));
         }
     }
@@ -368,6 +391,7 @@ impl AoPass {
         resolve: Option<&wgpu::TextureView>,
         depth: &wgpu::TextureView,
         globals: &wgpu::BindGroup,
+        (road_pipeline, roads, identity): (&wgpu::RenderPipeline, &[super::BatchGpu], &wgpu::Buffer),
         inv_view_proj: glam::Mat4,
         camera: glam::Vec3,
         forward: glam::Vec3,
@@ -399,7 +423,7 @@ impl AoPass {
         let downsample_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ao depth"),
             layout: &self.downsample_layout,
-            entries: &[entry(0, wgpu::BindingResource::TextureView(depth)), entry(1, self.params.as_entire_binding())],
+            entries: &[entry(0, wgpu::BindingResource::TextureView(depth)), entry(1, self.params.as_entire_binding()), entry(2, wgpu::BindingResource::TextureView(&self.road))],
         });
         let main_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ao"),
@@ -414,6 +438,29 @@ impl AoPass {
             })
         };
         let (blur_bind, composite_bind) = (bind("ao blur", &self.view), bind("ao composite", &self.blurred));
+        {
+            // Полотно дорог — в свою глубину (те же конвейер дорог и экземпляры, что в сцене).
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ao roads"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.road,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(road_pipeline);
+            pass.set_bind_group(0, globals, &[]);
+            pass.set_vertex_buffer(1, identity.slice(..));
+            for batch in roads {
+                pass.set_bind_group(1, &batch.bind_group.group, &[]);
+                pass.set_vertex_buffer(0, batch.vertices.slice(..));
+                pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..batch.index_count, 0, 0..1);
+            }
+        }
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         for (label, target, resolve_target, load, pipeline, binds) in [
             ("ao depth", &self.depth, None, clear, &self.downsample, &[&downsample_bind][..]),

@@ -619,6 +619,8 @@ pub struct Renderer {
     grass: Vec<ModelGpu>,
     road_pipeline: wgpu::RenderPipeline,
     road_underlay_pipeline: wgpu::RenderPipeline,
+    /// Глубина полотна для SSAO (№150, `ao.rs`).
+    road_depth_pipeline: wgpu::RenderPipeline,
     roads: Vec<BatchGpu>,
     cliffs: Vec<BatchGpu>,
     /// Единичная матрица для геометрии, которая уже стоит в мировых координатах.
@@ -926,11 +928,18 @@ struct PipelineSpec<'a> {
     underlay: bool,
     /// Шейдер моделей (`override A2C` в `model.wgsl`): `Some(true)` — альфа-тест покрытием выборок, если кадр с MSAA.
     coverage: Option<bool>,
+    /// Только глубина полотна дороги для SSAO (`fs_road_depth` в `model.wgsl`, `ao.rs`, №150): без цели цвета.
+    road_depth: bool,
 }
 
 fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, spec: PipelineSpec) -> wgpu::RenderPipeline {
     let a2c = spec.coverage == Some(true) && samples > 1;
     let constants: HashMap<String, f64> = spec.coverage.map(|_| ("A2C".to_string(), a2c as u8 as f64)).into_iter().collect();
+    let color = [Some(wgpu::ColorTargetState {
+        format,
+        blend: spec.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
     let options = wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(spec.label),
@@ -952,12 +961,8 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: Some(if spec.underlay { "fs_road" } else { "fs" }),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: spec.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            entry_point: Some(if spec.underlay { "fs_road" } else if spec.road_depth { "fs_road_depth" } else { "fs" }),
+            targets: if spec.road_depth { &[] } else { &color },
             compilation_options: options,
         }),
         primitive: wgpu::PrimitiveState {
@@ -968,7 +973,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: !spec.blend && !spec.underlay,
+            depth_write_enabled: spec.road_depth || (!spec.blend && !spec.underlay),
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: Default::default(),
             bias: if spec.bias { wgpu::DepthBiasState { constant: -8, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() },
@@ -1009,6 +1014,7 @@ struct ScenePipelines {
     model_two_sided: wgpu::RenderPipeline,
     road: wgpu::RenderPipeline,
     road_underlay: wgpu::RenderPipeline,
+    road_depth: wgpu::RenderPipeline,
     tracer: wgpu::RenderPipeline,
 }
 
@@ -1022,7 +1028,7 @@ struct SceneLayouts<'a> {
 
 fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
-        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
+        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None, road_depth: false }
     }
     let stars_source = include_str!("sky.wgsl").replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
     let model_layouts = [l.globals, l.material];
@@ -1041,6 +1047,8 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
             underlay: true,
             ..spec("road underlay", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
         }),
+        // Половинная глубина полотна для SSAO — одна выборка при любом сглаживании.
+        road_depth: pipeline(device, format, 1, PipelineSpec { road_depth: true, ..model_spec(true, true) }),
         tracer: pipeline(device, format, samples, spec("tracer", include_str!("tracer.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
 }
@@ -1456,7 +1464,7 @@ impl Renderer {
             });
             (pipeline("shadow", "vs"), pipeline("shadow thin", "vs_thin"), depth)
         };
-        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, road_depth: road_depth_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
 
         let filtering = crate::graphics::Graphics::default().filtering;
@@ -1705,6 +1713,7 @@ impl Renderer {
             },
             road_pipeline,
             road_underlay_pipeline,
+            road_depth_pipeline,
             roads: road_batches,
             cliffs: cliff_batches,
             identity,
@@ -3203,7 +3212,7 @@ impl Renderer {
         let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout });
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
-        (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
+        (self.road_pipeline, self.road_underlay_pipeline, self.road_depth_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.road_depth, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
         self.water.set_samples(device, self.format, &self.globals_layout, samples);
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
@@ -3747,7 +3756,7 @@ impl Renderer {
                     // Сводить цель MSAA — только преломлению воды (оно читает `out`); иначе её сведёт конец сцены.
                     let ao_target = self.color.as_ref().unwrap_or(out);
                     let resolve = self.color.as_ref().filter(|_| refract_rect.is_some()).map(|_| out);
-                    self.ao.draw(&self.device, &self.queue, &mut encoder, ao_target, resolve, &self.depth, &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), self.size, strength);
+                    self.ao.draw(&self.device, &self.queue, &mut encoder, ao_target, resolve, &self.depth, &self.globals_bind, (&self.road_depth_pipeline, &self.roads, &self.identity), vp.inverse(), camera.pos, camera.forward(), self.size, strength);
                 }
                 if let Some(rect) = refract_rect {
                     self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
