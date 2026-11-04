@@ -58,6 +58,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("gfx.fps_bg", "В фоне"),
     ("gfx.metres", " м"),
     ("gfx.fullscreen", "Полный экран"),
+    ("gfx.vsync", "Верт. синхронизация"),
     ("gfx.brightness", "Яркость"),
     // Вкладка «Игра».
     ("game.day_cycle", "Динамическая смена времени суток"),

@@ -41,6 +41,7 @@
 	<string id="gfx.fps_bg" value="In background" />
 	<string id="gfx.metres" value=" m" />
 	<string id="gfx.fullscreen" value="Fullscreen" />
+	<string id="gfx.vsync" value="VSync" />
 	<string id="gfx.brightness" value="Brightness" />
 	<string id="game.day_cycle" value="Dynamic time of day" />
 	<string id="game.day_smooth" value="Continuous time of day" />

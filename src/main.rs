@@ -1637,7 +1637,7 @@ impl App {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: self.menu.as_ref().map_or(wgpu::PresentMode::AutoVsync, |m| m.settings.graphics.present_mode()),
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -2873,6 +2873,11 @@ impl App {
                     state.window.request_redraw();
                     self.forget_input_after_load();
                     return;
+                }
+                // Вертикальная синхронизация (№146) меняется сразу: поверхность — с новым режимом показа.
+                if let Some(mode) = self.menu.as_ref().map(|m| m.settings.graphics.present_mode()).filter(|&m| m != state.config.present_mode) {
+                    state.config.present_mode = mode;
+                    state.surface.configure(&state.renderer.device, &state.config);
                 }
                 match state.surface.get_current_texture() {
                     Ok(frame) => {
