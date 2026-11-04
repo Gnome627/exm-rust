@@ -435,7 +435,33 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// Диапазоны экземпляров модели, чьи клетки видны (соседние склеены); у модели без клеток — все.
 /// `eye` — камера, направление взгляда и глубина, дальше которой всё тонет в тумане (туман
 /// считается по глубине вдоль взгляда, а не по расстоянию).
-fn visible_ranges(model: &ModelGpu, planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
+/// Группа моделей прохода сцены: сначала односторонние материалы, потом двусторонние (`pipelines` — в том же порядке);
+/// `visible` — видимые экземпляры каждой модели группы.
+fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>]) {
+    for (two_sided, pipeline) in [false, true].into_iter().zip(pipelines) {
+        pass.set_pipeline(pipeline);
+        for (model, ranges) in group.iter().zip(visible) {
+            if ranges.is_empty() {
+                continue;
+            }
+            pass.set_vertex_buffer(1, model.instances.slice(..));
+            for mesh in &model.meshes {
+                let material = &model.materials[mesh.material];
+                if material.two_sided != two_sided {
+                    continue;
+                }
+                pass.set_bind_group(1, &material.bind_group.group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
+                for r in ranges {
+                    pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                }
+            }
+        }
+    }
+}
+
+fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
     if model.instance_count == 0 {
         return Vec::new();
     }
@@ -3602,28 +3628,14 @@ impl Renderer {
                 (&self.dynamic, self.models.len(), "подвижные модели"),
                 (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
             ];
+            // С SSAO трава — после него (#90): в глубине для затенения её травинки дают случайные стыки, и пятна тьмы
+            // ползали по траве; сама она тоже не затеняется.
+            let grass_after_ao = ao_power.is_some();
             for (group, first, label) in groups {
-                for two_sided in [false, true] {
-                    pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
-                    for (model, ranges) in group.iter().zip(&visible[first..]) {
-                        if ranges.is_empty() {
-                            continue;
-                        }
-                        pass.set_vertex_buffer(1, model.instances.slice(..));
-                        for mesh in &model.meshes {
-                            let material = &model.materials[mesh.material];
-                            if material.two_sided != two_sided {
-                                continue;
-                            }
-                            pass.set_bind_group(1, &material.bind_group.group, &[]);
-                            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                            for r in ranges {
-                                pass.draw_indexed(0..mesh.index_count, 0, r.clone());
-                            }
-                        }
-                    }
+                if grass_after_ao && first == self.models.len() + self.dynamic.len() {
+                    continue;
                 }
+                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
@@ -3703,6 +3715,13 @@ impl Renderer {
                         _ => "преломление воды",
                     };
                     t.mark_pass(&mut pass, label);
+                }
+                if grass_after_ao {
+                    let first = self.models.len() + self.dynamic.len();
+                    draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], &self.grass, &visible[first..]);
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark_pass(&mut pass, "трава");
+                    }
                 }
             }
             self.water.draw(&mut pass);
