@@ -271,6 +271,8 @@ impl Animated {
 struct MaterialGpu {
     bind_group: MaterialBind,
     two_sided: bool,
+    /// Альфа-тест (`flags.x` материала): в проходе теней — конвейером с выборкой текстуры, прочие — только глубиной.
+    cutout: bool,
 }
 
 /// Группа привязок материала и то, из чего она собрана: при смене фильтрации текстур (`graphics::FILTERING`) её
@@ -512,6 +514,11 @@ pub struct Renderer {
     /// на прошлом кадре.
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
+    /// Сколько кадров каскад не перерисовывался (№146).
+    cascade_age: [u8; CASCADES],
+    /// В этом кадре был шаг мира (ставит вызывающий перед `render`, кадр его сбрасывает): положенные по очереди
+    /// средний и дальние каскады откладываются на кадр без шага — кадр с шагом и так дороже на шаг (№146).
+    pub stepped: bool,
     shadows_drawn: bool,
     /// Дальние границы каскадов кадра (`cascade_splits` по опции); сменились — все каскады рисуются заново.
     cascade_far: Vec<f32>,
@@ -537,6 +544,8 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     /// Тени тонких моделей (провода) в каскады солнца: каждая грань раздвинута на полтекселя (`vs_thin`).
     shadow_thin_pipeline: wgpu::RenderPipeline,
+    /// Тени непрозрачных мешей в каскады солнца — только глубина (№146).
+    shadow_depth_pipeline: wgpu::RenderPipeline,
     /// Слои карты теней и привязки с матрицей каскада.
     shadow_layers: Vec<wgpu::TextureView>,
     cascade_buffers: Vec<wgpu::Buffer>,
@@ -1188,6 +1197,7 @@ impl MaterialFactory<'_> {
             MaterialGpu {
                 bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade }),
                 two_sided,
+                cutout,
             }
         }
     }
@@ -1393,7 +1403,7 @@ impl Renderer {
                 texture_entry(6, wgpu::TextureViewDimension::Cube, float),
             ],
         });
-        let (shadow_pipeline, shadow_thin_pipeline) = {
+        let (shadow_pipeline, shadow_thin_pipeline, shadow_depth_pipeline) = {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("shadow"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
@@ -1424,7 +1434,27 @@ impl Renderer {
                 multiview: None,
                 cache: None,
             });
-            (pipeline("shadow", "vs"), pipeline("shadow thin", "vs_thin"))
+            // Непрозрачные (№146) — только глубина: без фрагментного шейдера и без материала — ни выборки текстуры на
+            // видеокарте, ни смены группы материала на каждый меш у процессора.
+            let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow depth"), bind_group_layouts: &[&cascade_layout], push_constant_ranges: &[] });
+            let depth = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow depth"),
+                layout: Some(&depth_layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &MODEL_BUFFERS, compilation_options: Default::default() },
+                fragment: None,
+                primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.5, clamp: 0.0 },
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            (pipeline("shadow", "vs"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
@@ -1600,6 +1630,8 @@ impl Renderer {
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
+            cascade_age: [0; CASCADES],
+            stepped: false,
             shadows_drawn: false,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
@@ -1617,6 +1649,7 @@ impl Renderer {
             sun_dir: light.sun_dir,
             shadow_pipeline,
             shadow_thin_pipeline,
+            shadow_depth_pipeline,
             shadow_layers,
             cascade_buffers,
             cascade_binds,
@@ -3375,7 +3408,8 @@ impl Renderer {
         // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
         // 7 мс), а их запись стоила процессору и видеокарте почти половину теней. Камера прыгнула (катсцена, телепорт),
-        // солнце сменилось или тени только что включились — перерисовываются все.
+        // солнце сменилось или тени только что включились — перерисовываются все. В кадре с шагом мира очередной каскад
+        // ждёт кадра без шага, но не больше двух кадров (№146): так шаг и запись теней реже сходятся в одном кадре.
         let far = cascade_splits(self.graphics.shadow_distance as f32);
         if far != self.cascade_far {
             self.cascade_far = far;
@@ -3395,8 +3429,11 @@ impl Renderer {
         self.frame_no += 1;
         let fwd_now = camera.forward();
         let mut redraw = vec![false; cascades.len()];
+        let stepped = std::mem::take(&mut self.stepped);
         for (i, cascade) in cascades.iter().enumerate() {
-            let due = i == 0 || self.frame_no % 2 == (i % 2) as u64;
+            let age = self.cascade_age[i];
+            // Очередной в кадре с шагом пропущен — к следующему кадру ему два кадра, и он рисуется там.
+            let due = i == 0 || age >= 2 || (!stepped && self.frame_no % 2 == (i % 2) as u64);
             // Солнце — с допуском (~0,3°): в плавной смене времени суток оно движется каждый шаг (№121), а каскады и
             // так перерисовываются через кадр.
             let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > 2.0 || f.dot(fwd_now) < 0.995 || s.dot(self.sun_dir) < 0.99999);
@@ -3406,6 +3443,7 @@ impl Renderer {
                 self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&cascade.to_cols_array()));
                 self.cascade_cam[i] = Some((camera.pos, fwd_now, self.sun_dir));
             }
+            self.cascade_age[i] = if redraw[i] { 0 } else { age.saturating_add(1) };
         }
         self.shadows_drawn = self.shadows_on;
         // Солнца нет ночью (погода показывает звёзды, а свет «солнца» у неё — луна на горизонте; диск гаснет у горизонта
@@ -3494,34 +3532,56 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, bind, &[]);
-            let mut thin_set = false;
-            // Сначала обычные, потом тонкие (провода) — своим конвейером. В дальнем каскаде провода нет: тексель там
-            // 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
-            for (thin, model) in self.models.iter().chain(&self.dynamic).filter(|m| m.casts_shadow && !m.thin_shadow).map(|m| (false, m)).chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, m))) {
-                if thin != thin_set {
-                    pass.set_pipeline(if thin { &self.shadow_thin_pipeline } else { &self.shadow_pipeline });
-                    thin_set = thin;
-                }
-                let ranges = visible_ranges(model, &planes, None);
-                if ranges.is_empty() {
-                    continue;
-                }
-                pass.set_vertex_buffer(1, model.instances.slice(..));
-                for mesh in &model.meshes {
-                    pass.set_bind_group(1, &model.materials[mesh.material].bind_group.group, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                    for r in &ranges {
-                        pass.draw_indexed(0..mesh.index_count, 0, r.clone());
-                        self.shadow_draws += 1;
+            // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
+            // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
+            let shown: Vec<(bool, &ModelGpu, Vec<std::ops::Range<u32>>)> = self
+                .models
+                .iter()
+                .chain(&self.dynamic)
+                .filter(|m| m.casts_shadow && !m.thin_shadow)
+                .map(|m| (false, m))
+                .chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, m)))
+                .map(|(thin, m)| (thin, m, visible_ranges(m, &planes, None)))
+                .filter(|(_, _, r)| !r.is_empty())
+                .collect();
+            // Три захода (№146): непрозрачные меши — только глубиной, без материала; вырезные — с альфа-тестом, материал
+            // ставится при смене; тонкие — своим конвейером. Глубина от порядка не зависит — карта та же.
+            for stage in 0..3 {
+                pass.set_pipeline(match stage {
+                    0 => &self.shadow_depth_pipeline,
+                    1 => &self.shadow_pipeline,
+                    _ => &self.shadow_thin_pipeline,
+                });
+                for (thin, model, ranges) in &shown {
+                    if *thin != (stage == 2) {
+                        continue;
+                    }
+                    let mut instances_set = false;
+                    let mut material = usize::MAX;
+                    for mesh in &model.meshes {
+                        let cutout = model.materials[mesh.material].cutout;
+                        if stage < 2 && cutout != (stage == 1) {
+                            continue;
+                        }
+                        if !instances_set {
+                            pass.set_vertex_buffer(1, model.instances.slice(..));
+                            instances_set = true;
+                        }
+                        if stage != 0 && mesh.material != material {
+                            pass.set_bind_group(1, &model.materials[mesh.material].bind_group.group, &[]);
+                            material = mesh.material;
+                        }
+                        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
+                        for r in ranges {
+                            pass.draw_indexed(0..mesh.index_count, 0, r.clone());
+                        }
+                        self.shadow_draws += ranges.len() as u64;
                     }
                 }
             }
-            if thin_set {
-                pass.set_pipeline(&self.shadow_pipeline);
-            }
+            pass.set_pipeline(&self.shadow_pipeline);
             pass.set_vertex_buffer(1, self.identity.slice(..));
             for batch in &self.cliffs {
                 pass.set_bind_group(1, &batch.bind_group.group, &[]);

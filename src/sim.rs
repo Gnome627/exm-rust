@@ -598,10 +598,14 @@ pub fn step(drive: &mut Drive, mut net: Option<&mut Net>, pedals: physics::Input
     after_step(drive, net, level);
 }
 
-/// Шаги мира, пока накопленного времени `pending` хватает на шаг; остаток остаётся в `pending`.
-pub fn advance(drive: &mut Drive, mut net: Option<&mut Net>, pending: &mut f32, pedals: physics::Input, game: &Game, level: &Level) {
+/// Шаги мира, пока накопленного времени `pending` хватает на шаг; остаток остаётся в `pending`. Сколько шагов
+/// сделано — рендеру (`Renderer::stepped`, №146: в кадре с шагом он откладывает дальние каскады теней).
+pub fn advance(drive: &mut Drive, mut net: Option<&mut Net>, pending: &mut f32, pedals: physics::Input, game: &Game, level: &Level) -> u32 {
+    let mut steps = 0;
     while *pending >= physics::STEP {
         step(drive, net.as_deref_mut(), pedals, game, level);
         *pending -= physics::STEP;
+        steps += 1;
     }
+    steps
 }

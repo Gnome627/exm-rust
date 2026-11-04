@@ -97,8 +97,12 @@ pub struct Graphics {
     pub brightness: f32,
     /// Фильтрация текстур мира (issue #23): номер в [`FILTERING`] — билинейная, трилинейная, анизотропная 2×–16×.
     pub filtering: u32,
+    /// Вертикальная синхронизация (№146): включена — кадр ждёт монитор (`AutoVsync`), выключена — без ожидания
+    /// (`AutoNoVsync`), частоту держит только ограничитель кадров.
+    pub vsync: bool,
     /// Ограничитель кадров окна (issue #26): включён ли и до скольких кадров в секунду; «В фоне» — свой предел, пока
-    /// окно не в фокусе (действует, только когда включён основной). Шаг мира (физика) от него не зависит.
+    /// окно не в фокусе (№146: действует и без основного — в игре без предела, в фоне с ним). Шаг мира (физика) от
+    /// него не зависит.
     pub fps_on: bool,
     pub fps: u32,
     pub bg_on: bool,
@@ -133,8 +137,10 @@ pub const AO_MIN: u32 = 10;
 pub const AO_MAX: u32 = 200;
 pub const AO_DEFAULT: u32 = 100;
 
-/// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора.
+/// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора, а без вертикальной
+/// синхронизации — [`FPS_MAX_FREE`] (№146: предел выше монитора имеет смысл, только когда кадр его не ждёт).
 pub const FPS_MIN: u32 = 60;
+pub const FPS_MAX_FREE: u32 = 500;
 
 /// Значения опции «Фильтрация текстур»: размытие между мипами (трилинейная) и наибольшая анизотропия. У оригинала —
 /// трилинейная без анизотропии; до опции движок рисовал анизотропной 8× — она и по умолчанию.
@@ -143,7 +149,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, ao: true, ao_power: AO_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT }
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, ao: true, ao_power: AO_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT }
     }
 }
 
@@ -239,13 +245,18 @@ impl Graphics {
         supported_samples().iter().copied().filter(|&n| n <= self.antialiasing).max().unwrap_or(1)
     }
 
-    /// Предел кадров в секунду для окна в фокусе или в фоне; `None` — без ограничения.
+    /// Предел кадров в секунду для окна в фокусе или в фоне; `None` — без ограничения. «В фоне» действует сама по
+    /// себе (№146), а выключенная — фон держит основной предел.
     pub fn frame_cap(&self, focused: bool) -> Option<u32> {
-        match (self.fps_on, focused || !self.bg_on) {
-            (false, _) => None,
-            (true, true) => Some(self.fps.max(FPS_MIN)),
-            (true, false) => Some(self.bg_fps.max(FPS_MIN)),
+        if !focused && self.bg_on {
+            return Some(self.bg_fps.max(FPS_MIN));
         }
+        self.fps_on.then(|| self.fps.max(FPS_MIN))
+    }
+
+    /// Режим показа кадра поверхности по опции «Вертикальная синхронизация».
+    pub fn present_mode(&self) -> wgpu::PresentMode {
+        if self.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync }
     }
 
     /// Одна запись настроек; `false` — ключ не графики.
@@ -258,6 +269,7 @@ impl Graphics {
         }
         let n = v.trim().parse::<u32>().ok();
         match key {
+            "exm_vsync" => self.vsync = n.unwrap_or(1) != 0,
             "exm_fps_on" => self.fps_on = n.unwrap_or(0) != 0,
             "exm_fps" => self.fps = n.unwrap_or(self.fps).max(FPS_MIN),
             "exm_bg_on" => self.bg_on = n.unwrap_or(0) != 0,
@@ -271,7 +283,7 @@ impl Graphics {
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_ao") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" {
+        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_ao") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -287,6 +299,7 @@ impl Graphics {
         for c in CHOICES {
             s += &format!("\n\t{}=\"{}\"", c.key, (c.get)(self));
         }
+        s += &format!("\n\texm_vsync=\"{}\"", self.vsync as u8);
         s += &format!("\n\texm_fps_on=\"{}\"\n\texm_fps=\"{}\"\n\texm_bg_on=\"{}\"\n\texm_bg_fps=\"{}\"", self.fps_on as u8, self.fps, self.bg_on as u8, self.bg_fps);
         s += &format!("\n\texm_lighting=\"{}\"\n\texm_lighting_power=\"{}\"", (self.lighting == Lighting::Enhanced) as u8, self.lighting_power);
         s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
@@ -360,14 +373,16 @@ mod tests {
         assert_eq!((aa.get)(&Graphics::default()), 2);
     }
 
-    /// Ограничитель кадров (issue #26): выключен — без предела; «В фоне» — только при включённом основном и вне
-    /// фокуса; пределы не ниже 60; запись и чтение настроек.
+    /// Ограничитель кадров (issue #26): выключен — без предела; «В фоне» — вне фокуса, и без основного (№146);
+    /// пределы не ниже 60; запись и чтение настроек.
     #[test]
     fn frame_cap_rules() {
         let mut g = Graphics::default();
-        assert_eq!(g.frame_cap(true), None);
+        g.bg_on = false;
+        assert_eq!((g.frame_cap(true), g.frame_cap(false)), (None, None));
         g.bg_on = true;
-        assert_eq!(g.frame_cap(false), None);
+        g.bg_fps = 75;
+        assert_eq!((g.frame_cap(true), g.frame_cap(false)), (None, Some(75)));
         g.fps_on = true;
         (g.fps, g.bg_fps) = (120, 30);
         assert_eq!(g.frame_cap(true), Some(120));
@@ -380,6 +395,13 @@ mod tests {
             back.apply_param(k, v.trim_matches('"'));
         }
         assert_eq!((back.fps_on, back.fps, back.bg_on, back.bg_fps), (true, 120, false, 60));
+        assert!(back.vsync);
+        g.vsync = false;
+        for line in g.attrs().lines().filter(|l| l.contains('=')) {
+            let (k, v) = line.trim().split_once('=').unwrap();
+            back.apply_param(k, v.trim_matches('"'));
+        }
+        assert!(!back.vsync && back.present_mode() == wgpu::PresentMode::AutoNoVsync);
         (g.god_rays, g.god_rays_power) = (true, 30);
         (g.lighting, g.lighting_power) = (Lighting::Enhanced, 180);
         (g.fog, g.shadow_distance) = (Fog::Volumetric, 80);
