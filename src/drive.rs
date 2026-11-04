@@ -2090,11 +2090,18 @@ struct Wave {
     gun: Option<usize>,
 }
 
+/// Тип брызг воды (`m_SplashType` 2000 у `CollideWheelAndWater`).
+const WATER_SPLASH_TYPE: &str = "2000";
+/// Брызги частей корпуса в `Drive::splashes` — номерами с этого, после колёс.
+const WATER_PART: usize = 1000;
+
 /// Брызги колеса: эффект, тип поверхности (у оригинала `m_SplashType`: дорога — 1000), место, узел рендера.
 struct Splash {
     effect: String,
     surface: Option<String>,
     at: Vec3,
+    /// Поворот узла: у брызг воды — колеса или машины (`SetRotation`), у прочих — без поворота.
+    turn: glam::Quat,
     key: Option<u64>,
     made: bool,
 }
@@ -3812,7 +3819,7 @@ impl Drive {
             renderer.move_node(key, m);
         }
         for s in self.splashes.values_mut() {
-            let at = Mat4::from_translation(s.at);
+            let at = Mat4::from_rotation_translation(s.turn, s.at);
             match s.key {
                 Some(key) => renderer.move_node(key, at),
                 None => s.key = Some(renderer.start_node(game, &s.effect, at)),
@@ -4441,7 +4448,7 @@ impl Drive {
     ///
     /// Скользящее колесо оставляет и след (`TraceSkid`): на первом шаге скольжения полоса заводится, дальше каждый шаг —
     /// сечение в точке касания, поднятой по нормали на десятую радиуса (не выше 0,1).
-    fn wheel_splashes(&mut self, game: &Game) {
+    fn wheel_splashes(&mut self, game: &Game, level: &Level) {
         let skid = game.config_f32("skidDeltaSpeed", 5.0);
         let min_dist = game.config_f32("skidMinDist", 2.0);
         let opaque = game.config_str("skidOpaque").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(127).clamp(0, 255) as u8;
@@ -4457,6 +4464,7 @@ impl Drive {
             .filter(|u| !u.dead && !u.hidden)
             .map(|u| (u.car.body(), u.car.brake > u.car.self_braking() + 0.000_1, self.physics.wheel_touches(&u.car)))
             .collect();
+        let wet = self.water_splashes(level);
         for (body, braking, touches) in cars {
             for t in touches {
                 let id = (body, t.wheel);
@@ -4476,12 +4484,17 @@ impl Drive {
                         let splash = self.physics.splash_at(t.point.x, t.point.z);
                         (Some(splash.to_string()), format!("ET_PS_{}{splash}SPLASH{brake}", t.effect_type))
                     };
+                    // Колесо в воде держит брызги воды (`CollideWheelAndWater`): у оригинала оба коллайдера сменяли бы
+                    // эффект друг друга каждый шаг, порядок их вызова не задан — вода главнее (отступление).
+                    if wet.contains(&id) {
+                        continue;
+                    }
                     if self.splashes.get(&id).is_some_and(|s| s.surface != surface) {
                         if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
                             self.splash_free.push(key);
                         }
                     }
-                    let s = self.splashes.entry(id).or_insert(Splash { effect, surface, at: t.point, key: None, made: true });
+                    let s = self.splashes.entry(id).or_insert(Splash { effect, surface, at: t.point, turn: glam::Quat::IDENTITY, key: None, made: true });
                     s.at = t.point;
                     s.made = true;
                     let timer = self.wheel_hit_timer.entry(id).or_insert(f32::MAX);
@@ -4498,6 +4511,63 @@ impl Drive {
                 self.splash_free.push(key);
             }
         }
+    }
+
+    /// Брызги в воде за шаг: колесо (`CollideWheelAndWater`) и часть корпуса (`CollideVehicleAndWater`), пересекающие
+    /// поверхность воды (у оригинала вода — плоские треугольники на её уровне: касание — только пока тело пересекает
+    /// поверхность), при скорости колеса или машины от 1 м/с держат `ET_PS_WATERSPLASH` в точке касания (над серединой
+    /// колеса или коробки части на уровне воды) с поворотом колеса или машины. Возвращает колёса с брызгами воды.
+    fn water_splashes(&mut self, level: &Level) -> std::collections::HashSet<(physics::RigidBodyHandle, usize)> {
+        let mut wet = std::collections::HashSet::new();
+        let mut made = Vec::new();
+        for u in std::iter::once(&self.player).chain(self.others.iter()).filter(|u| !u.dead && !u.hidden) {
+            let body = u.car.body();
+            for (i, pose, velocity, radius) in self.physics.wheel_poses(&u.car) {
+                let p = pose.w_axis.truncate();
+                let surface = level.water.level_at(p.x, p.z);
+                if surface > 0.0 && p.y - radius < surface && p.y + radius > surface && velocity.length() >= 1.0 {
+                    let (_, turn, _) = pose.to_scale_rotation_translation();
+                    wet.insert((body, i));
+                    made.push(((body, i), Vec3::new(p.x, surface, p.z), turn));
+                }
+            }
+            if self.physics.car_velocity(&u.car).length() < 1.0 {
+                continue;
+            }
+            let m = self.physics.car_transform(&u.car);
+            let (_, turn, _) = m.to_scale_rotation_translation();
+            let mut parts = Vec::new();
+            for (_, part, center, half) in self.physics.car_boxes(&u.car) {
+                if parts.contains(&part) {
+                    continue;
+                }
+                let mid = m.transform_point3(center);
+                let reach = m.x_axis.y.abs() * half.x + m.y_axis.y.abs() * half.y + m.z_axis.y.abs() * half.z;
+                let surface = level.water.level_at(mid.x, mid.z);
+                if surface > 0.0 && mid.y - reach < surface && mid.y + reach > surface {
+                    parts.push(part);
+                    // Части — номера после колёс, чтобы не делить брызги с колесом того же номера.
+                    made.push(((body, WATER_PART + part), Vec3::new(mid.x, surface, mid.z), turn));
+                }
+            }
+        }
+        for (id, at, turn) in made {
+            if self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() != Some(WATER_SPLASH_TYPE)) {
+                if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
+                    self.splash_free.push(key);
+                }
+            }
+            let s = self.splashes.entry(id).or_insert(Splash {
+                effect: "ET_PS_WATERSPLASH".into(),
+                surface: Some(WATER_SPLASH_TYPE.into()),
+                at,
+                turn,
+                key: None,
+                made: true,
+            });
+            (s.at, s.turn, s.made) = (at, turn, true);
+        }
+        wet
     }
 
     /// Трассер от `from` до `to` (мир): у машины начало — в осях её корпуса `owner`, чтобы ехало с ней; конец
@@ -7416,7 +7486,7 @@ impl Drive {
         let input = self.player_input(self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut [(&mut self.player.car, input)], &mut parked);
-        self.wheel_splashes(game);
+        self.wheel_splashes(game, level);
         lap(1, &mut self.prof);
         self.tracers.retain_mut(|t| {
             t.2 -= physics::STEP;
