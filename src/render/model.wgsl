@@ -87,19 +87,6 @@ fn vs(in: VsIn) -> VsOut {
     return out;
 }
 
-// Глубина полотна дороги для SSAO (№150, `ao.rs`): только там, где полотно закрывает землю хотя бы наполовину. Альфа —
-// как у полотна в `fs` (×2, деталь `road_detail.fx` множит и её).
-@fragment
-fn fs_road_depth(in: VsOut) {
-    var a = textureSample(albedo, albedo_sampler, in.uv).a * 2.0;
-    if (material.extra.w > 0.5 && material.extra.w <= 1.5) {
-        a = a * textureSampleGrad(detail, albedo_sampler, fract(in.uv1), dpdx(in.uv1), dpdy(in.uv1)).a * 2.0;
-    }
-    if (a < 0.5) {
-        discard;
-    }
-}
-
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление

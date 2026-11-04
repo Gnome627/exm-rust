@@ -46,7 +46,6 @@ impl Planar {
                     bias: false,
                     underlay: false,
                     coverage,
-                    road_depth: false,
                 },
             )
         };

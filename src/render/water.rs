@@ -441,7 +441,6 @@ impl WaterPass {
                     bias: false,
                     underlay: false,
                     coverage: None,
-                    road_depth: false,
                 },
             )
         };

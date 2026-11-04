@@ -2,7 +2,6 @@
 //!
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
-mod ao;
 mod ripples;
 mod contour;
 mod godrays;
@@ -438,9 +437,8 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// `eye` — камера, направление взгляда и глубина, дальше которой всё тонет в тумане (туман
 /// считается по глубине вдоль взгляда, а не по расстоянию).
 /// Группа моделей прохода сцены: сначала односторонние материалы, потом двусторонние (`pipelines` — в том же порядке);
-/// `visible` — видимые экземпляры каждой модели группы; `cutout` — только меши с альфа-тестом (`Some(true)`), только без
-/// него (`Some(false)`) или все (`None`): с SSAO листва рисуется после него (№154).
-fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>], cutout: Option<bool>) {
+/// `visible` — видимые экземпляры каждой модели группы.
+fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>]) {
     for (two_sided, pipeline) in [false, true].into_iter().zip(pipelines) {
         pass.set_pipeline(pipeline);
         for (model, ranges) in group.iter().zip(visible) {
@@ -450,7 +448,7 @@ fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2]
             pass.set_vertex_buffer(1, model.instances.slice(..));
             for mesh in &model.meshes {
                 let material = &model.materials[mesh.material];
-                if material.two_sided != two_sided || cutout.is_some_and(|c| c != material.cutout) {
+                if material.two_sided != two_sided {
                     continue;
                 }
                 pass.set_bind_group(1, &material.bind_group.group, &[]);
@@ -620,8 +618,6 @@ pub struct Renderer {
     grass: Vec<ModelGpu>,
     road_pipeline: wgpu::RenderPipeline,
     road_underlay_pipeline: wgpu::RenderPipeline,
-    /// Глубина полотна для SSAO (№150, `ao.rs`).
-    road_depth_pipeline: wgpu::RenderPipeline,
     roads: Vec<BatchGpu>,
     cliffs: Vec<BatchGpu>,
     /// Единичная матрица для геометрии, которая уже стоит в мировых координатах.
@@ -668,8 +664,6 @@ pub struct Renderer {
     ssr_camera: Option<(Mat4, Vec3, Vec3)>,
     /// Сумеречные лучи (опция «Сумеречные лучи»): марш по каскадам теней в половину кадра и сложение с кадром.
     god_rays: godrays::GodRays,
-    /// SSAO (опция «SSAO», №143): в половину кадра по глубине, умножением цели сцены.
-    ao: ao::AoPass,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
     contours: Vec<(usize, Vec<ContourNode>)>,
@@ -929,8 +923,6 @@ struct PipelineSpec<'a> {
     underlay: bool,
     /// Шейдер моделей (`override A2C` в `model.wgsl`): `Some(true)` — альфа-тест покрытием выборок, если кадр с MSAA.
     coverage: Option<bool>,
-    /// Только глубина полотна дороги для SSAO (`fs_road_depth` в `model.wgsl`, `ao.rs`, №150): без цели цвета.
-    road_depth: bool,
 }
 
 fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, spec: PipelineSpec) -> wgpu::RenderPipeline {
@@ -962,8 +954,8 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: Some(if spec.underlay { "fs_road" } else if spec.road_depth { "fs_road_depth" } else { "fs" }),
-            targets: if spec.road_depth { &[] } else { &color },
+            entry_point: Some(if spec.underlay { "fs_road" } else { "fs" }),
+            targets: &color,
             compilation_options: options,
         }),
         primitive: wgpu::PrimitiveState {
@@ -974,7 +966,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: spec.road_depth || (!spec.blend && !spec.underlay),
+            depth_write_enabled: !spec.blend && !spec.underlay,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: Default::default(),
             bias: if spec.bias { wgpu::DepthBiasState { constant: -8, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() },
@@ -1015,7 +1007,6 @@ struct ScenePipelines {
     model_two_sided: wgpu::RenderPipeline,
     road: wgpu::RenderPipeline,
     road_underlay: wgpu::RenderPipeline,
-    road_depth: wgpu::RenderPipeline,
     tracer: wgpu::RenderPipeline,
 }
 
@@ -1029,7 +1020,7 @@ struct SceneLayouts<'a> {
 
 fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
-        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None, road_depth: false }
+        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
     }
     let stars_source = include_str!("sky.wgsl").replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
     let model_layouts = [l.globals, l.material];
@@ -1048,8 +1039,6 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
             underlay: true,
             ..spec("road underlay", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
         }),
-        // Половинная глубина полотна для SSAO — одна выборка при любом сглаживании.
-        road_depth: pipeline(device, format, 1, PipelineSpec { road_depth: true, ..model_spec(true, true) }),
         tracer: pipeline(device, format, samples, spec("tracer", include_str!("tracer.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
 }
@@ -1465,7 +1454,7 @@ impl Renderer {
             });
             (pipeline("shadow", "vs"), pipeline("shadow thin", "vs_thin"), depth)
         };
-        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, road_depth: road_depth_pipeline, tracer: tracer_pipeline } =
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
 
         let filtering = crate::graphics::Graphics::default().filtering;
@@ -1632,7 +1621,6 @@ impl Renderer {
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
         let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
         let god_rays = godrays::GodRays::new(&device, format, &globals_layout, samples);
-        let ao = ao::AoPass::new(&device, format, &globals_layout, samples);
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
@@ -1714,7 +1702,6 @@ impl Renderer {
             },
             road_pipeline,
             road_underlay_pipeline,
-            road_depth_pipeline,
             roads: road_batches,
             cliffs: cliff_batches,
             identity,
@@ -1753,7 +1740,6 @@ impl Renderer {
             ssr,
             ssr_camera: None,
             god_rays,
-            ao,
             contour,
             contours: Vec::new(),
             last_view: None,
@@ -3213,14 +3199,13 @@ impl Renderer {
         let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout });
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
-        (self.road_pipeline, self.road_underlay_pipeline, self.road_depth_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.road_depth, p.tracer);
+        (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
         self.water.set_samples(device, self.format, &self.globals_layout, samples);
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
         self.god_rays = godrays::GodRays::new(device, self.format, &self.globals_layout, samples);
-        self.ao = ao::AoPass::new(device, self.format, &self.globals_layout, samples);
         self.refraction = refraction::Refraction::new(device, samples);
         self.water.rebind(device, &self.water_reflection.view, &self.refraction);
         self.rebuild_globals_bind();
@@ -3511,9 +3496,6 @@ impl Renderer {
         let post_on = post_frame.any();
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let grade_on = (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
-        // SSAO (№143): малый кадр под размер кадра или 1×1 без опции.
-        let ao_power = self.graphics.ao.then(|| self.graphics.ao_power.clamp(crate::graphics::AO_MIN, crate::graphics::AO_MAX) as f32 * 0.01);
-        self.ao.ensure(&self.device, ao_power.map(|_| self.size));
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -3637,14 +3619,11 @@ impl Renderer {
             } else {
                 target
             };
-            // Делится только ради SSAO (без преломления воды) — сводить первую часть незачем (№143: ~0,25 мс
-            // видеокарты на 2K MSAA 4x), цель MSAA хранится, её сведёт конец сцены.
-            let first_resolve = !(ao_power.is_some() && refract_rect.is_none());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: self.color.as_ref().unwrap_or(out),
-                    resolve_target: self.color.as_ref().filter(|_| first_resolve).map(|_| out),
+                    resolve_target: self.color.as_ref().map(|_| out),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -3698,15 +3677,8 @@ impl Renderer {
                 (&self.dynamic, self.models.len(), "подвижные модели"),
                 (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
             ];
-            // С SSAO трава — после него (#90): в глубине для затенения её травинки дают случайные стыки, и пятна тьмы
-            // ползали по траве; сама она тоже не затеняется. Так же и меши с альфа-тестом (листва крон и кустов, решётки,
-            // №154): точка половинной глубины — то лист, то фон за ним, и на ходу затенение крон рябило.
-            let grass_after_ao = ao_power.is_some();
             for (group, first, label) in groups {
-                if grass_after_ao && first == self.models.len() + self.dynamic.len() {
-                    continue;
-                }
-                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..], grass_after_ao.then_some(false));
+                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
@@ -3749,20 +3721,11 @@ impl Renderer {
                 t.mark_pass(&mut pass, "обрывы и полотно дорог");
             }
 
-            if refract_rect.is_some() || ao_power.is_some() {
+            if let Some(rect) = refract_rect {
                 // Непрозрачное сведено в `out` — оно и глубина уходят под воду, потом сцена продолжается поверх.
-                // SSAO — тут же, до воды и частиц: их затенять нельзя, а дно под водой — уже с ним.
                 drop(pass);
                 let vp = camera.view_proj(aspect);
-                if let Some(strength) = ao_power {
-                    // Сводить цель MSAA — только преломлению воды (оно читает `out`); иначе её сведёт конец сцены.
-                    let ao_target = self.color.as_ref().unwrap_or(out);
-                    let resolve = self.color.as_ref().filter(|_| refract_rect.is_some()).map(|_| out);
-                    self.ao.draw(&self.device, &self.queue, &mut encoder, ao_target, resolve, &self.depth, &self.globals_bind, (&self.road_depth_pipeline, &self.roads, &self.identity), &self.terrain_views[2], vp.inverse(), camera.pos, camera.forward(), self.size, strength);
-                }
-                if let Some(rect) = refract_rect {
-                    self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
-                }
+                self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene over water"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3780,26 +3743,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.globals_bind, &[]);
                 if let Some(t) = self.gpu_timer.as_mut() {
-                    let label = match (ao_power.is_some(), refract_rect.is_some()) {
-                        (true, true) => "SSAO и преломление воды",
-                        (true, false) => "SSAO",
-                        _ => "преломление воды",
-                    };
-                    t.mark_pass(&mut pass, label);
-                }
-                if grass_after_ao {
-                    let models: [(&[ModelGpu], usize); 2] = [(&self.models, 0), (&self.dynamic, self.models.len())];
-                    for (group, first) in models {
-                        draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..], Some(true));
-                    }
-                    if let Some(t) = self.gpu_timer.as_mut() {
-                        t.mark_pass(&mut pass, "листва");
-                    }
-                    let first = self.models.len() + self.dynamic.len();
-                    draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], &self.grass, &visible[first..], None);
-                    if let Some(t) = self.gpu_timer.as_mut() {
-                        t.mark_pass(&mut pass, "трава");
-                    }
+                    t.mark_pass(&mut pass, "преломление воды");
                 }
             }
             self.water.draw(&mut pass);
