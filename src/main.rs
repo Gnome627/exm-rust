@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.171";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.172";
 
 mod camera;
 mod cinematic;
@@ -1162,7 +1162,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         }
                         hud.update(&drive, game, &level);
                         let t_update = t.elapsed().as_secs_f64() * 1000.0;
-                        renderer.ui.sprites = ui_sprites(&menu, Some(&hud));
+                        renderer.ui.sprites = ui_sprites(&menu, Some(&hud), Some(&drive));
                         let t_sprites = t.elapsed().as_secs_f64() * 1000.0;
                         let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };
                         let mouse = args.mouse.iter().filter(|(at, ..)| *at <= now).last().map(|&(_, x, y, _)| (x, y));
@@ -1283,7 +1283,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
                 print_journal(&drive, &hud);
-                renderer.ui.sprites = ui_sprites(&menu, Some(&hud));
+                renderer.ui.sprites = ui_sprites(&menu, Some(&hud), Some(&drive));
                 let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };
                 let mouse = args.mouse.iter().last().map(|&(_, x, y, _)| (x, y));
                 ui.overlay(mouse, args.size.0 as f32, &mut renderer.ui.sprites);
@@ -2891,7 +2891,7 @@ impl App {
                         }
                         let hud = state.hud.as_ref().filter(|_| state.drive.is_some());
                         match self.menu.as_ref() {
-                            Some(menu) if hud.is_some() || menu.open() || !menu.in_game => state.renderer.ui.sprites = ui_sprites(menu, hud),
+                            Some(menu) if hud.is_some() || menu.open() || !menu.in_game => state.renderer.ui.sprites = ui_sprites(menu, hud, state.drive.as_ref()),
                             None if hud.is_some() => state.renderer.ui.sprites = hud.map(|h| h.sprites()).unwrap_or_default(),
                             _ => {}
                         }
@@ -3100,12 +3100,16 @@ fn scripts_report(game: &Game, level: &Level, seconds: f32) -> Result<()> {
 /// Затемнение катсцены и тогда над всем: у оригинала `MainMenuUI` и `CinemaFadePanel` — окна одной станции, и затемнение
 /// встаёт первым ребёнком (`AttachToScreenCinematicRelated`). Скрипт главного меню начинает облёт с чёрного (`Fly` с
 /// затемнением и `UpdateCinematic(1)`) — без этого был виден кадр камеры за машиной и резкая смена камеры (#92).
-fn ui_sprites(menu: &ui::menu::Menu, hud: Option<&ui::hud::Hud>) -> Vec<ui::Sprite> {
+/// Пока главное меню ждёт облёта (`Drive::menu_intro_pending`), экран чёрный целиком.
+fn ui_sprites(menu: &ui::menu::Menu, hud: Option<&ui::hud::Hud>, drive: Option<&Drive>) -> Vec<ui::Sprite> {
     if !(menu.open() || !menu.in_game) {
         return hud.map(|h| h.sprites()).unwrap_or_default();
     }
     let mut out = menu.sprites();
     out.extend(hud.and_then(|h| h.cinema_fade()));
+    if !menu.in_game && drive.is_some_and(|d| d.menu_intro_pending()) {
+        out.push(ui::Sprite { texture: None, rect: ui::Rect::new(0.0, 0.0, menu.ui.width, menu.ui.height), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFF00_0000, quad: None });
+    }
     out
 }
 
