@@ -4,7 +4,8 @@
 //! Экранное (по глубине кадра), в половину кадра: из точки поверхности (место и нормаль — из глубины) [`SAMPLES`]
 //! выборок в круге радиусом [`RADIUS`] м на экране отвечают, насколько соседняя поверхность нависает над точкой
 //! (`max(n·v/|v| − порог, 0)`, со спадом к краю радиуса — дальняя стена за предметом стыка не даёт). Поворот круга —
-//! по клетке 4×4 точек, размытие 4×4 по глубине его ровно усредняет (шума на кадрах нет, TAA не нужен).
+//! по клетке 4×4 точек, размытие 4×4 по глубине его ровно усредняет; каждый кадр поворот сдвигается, и накопление
+//! по кадрам (№158, [`TEMPORAL`]) собирает новые направления.
 //!
 //! Гасится только **общий** свет: у моделей свет — `ambient + diffuse·(n·солнце)·тень` (`model.wgsl`), и проход в
 //! точке считает ту же долю общего света (нормаль из глубины, каскад солнечных теней), а освещённая солнцем грань
@@ -17,7 +18,9 @@
 //!
 //! Проходы: глубина сцены сжимается в половинный кадр глубины вдоль взгляда (`R32Float`, одна выборка на точку —
 //! выборки затенения из многовыборочной глубины 2K стоили 1,1 мс видеокарты), затенение по ней (место точки — луч
-//! камеры × глубина, без матрицы), размытие 4×4, сведение в полный кадр.
+//! камеры × глубина, без матрицы), размытие 4×4, накопление по кадрам (история — два малых кадра попеременно,
+//! перенос камерой прошлого кадра, проверка глубиной, зажим по соседям 5×5), сведение в полный кадр. На ходу
+//! половинная глубина берёт то предмет, то фон за ним — без накопления затенение краёв мерцало.
 //!
 //! Рисуется посреди прохода сцены — после непрозрачного (модели, трава, земля, обрывы, дороги), до воды, трассеров,
 //! частиц и обводки: их затенять нельзя, глубину они не пишут. Сведение — умножением цели (`цель·(1 − тьма)`); с MSAA
@@ -54,8 +57,12 @@ struct Ao {
     center: vec4<f32>,
     rx: vec4<f32>,
     uy: vec4<f32>,
-    // x — сила (`DARKEN` × ползунок), y и z — начало и конец спада по глубине.
+    // x — сила (`DARKEN` × ползунок), y и z — начало и конец спада по глубине, w — поворот выборок кадра (доля круга).
     amount: vec4<f32>,
+    // Камера прошлого кадра (история, №158): w места — история есть.
+    prev_view_proj: mat4x4<f32>,
+    prev_camera: vec4<f32>,
+    prev_forward: vec4<f32>,
 };
 
 @vertex
@@ -170,7 +177,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, ld, 0.0, 0.0);
     }
     let cell = vec2<u32>(pos.xy) % 4u;
-    let k = BAYER[cell.x + cell.y * 4u] / 16.0;
+    // Поворот клетки сдвигается каждый кадр (`amount.w`): накопление истории собирает новые направления.
+    let k = fract(BAYER[cell.x + cell.y * 4u] / 16.0 + a.amount.w);
     let turn = k * 6.2831853;
     // Рельеф сам себя не затеняет (№157): изломы его треугольников (клетка 8 м) из глубины выглядят стыками, и
     // затенение рисовало по земле контуры сетки. Землю затеняют только предметы на ней.
@@ -198,6 +206,70 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let amb = dot(g.ambient.rgb, w);
     let share = amb / max(amb + dot(g.diffuse.rgb, w) * lit, 1e-3);
     return vec4<f32>(ao * share * fade * (1.0 - fog_amount(p)), ld, 0.0, 0.0);
+}
+"#;
+
+/// Накопление по кадрам (№158): точка малого кадра переносится камерой прошлого кадра в историю, история берётся там,
+/// где глубина совпала (иначе — открывшееся место, только новый кадр), зажимается в пределы новых значений той же
+/// поверхности в клетке 4×4 (след уехавшей машины не тянется) и смешивается с новым кадром долей `BLEND`.
+const TEMPORAL: &str = r#"
+@group(0) @binding(0) var raw: texture_2d<f32>;
+@group(0) @binding(1) var history: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> a: Ao;
+
+@fragment
+fn fs_temporal(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(pos.xy);
+    let last = vec2<i32>(textureDimensions(raw)) - 1;
+    let cur = textureLoad(raw, c, 0).rg;
+    let ld = cur.g;
+    if (ld >= SKY || a.prev_camera.w < 0.5) {
+        return vec4<f32>(cur, 0.0, 0.0);
+    }
+    var lo = cur.r;
+    var hi = cur.r;
+    for (var y = -2; y <= 2; y = y + 1) {
+        for (var x = -2; x <= 2; x = x + 1) {
+            let s = textureLoad(raw, clamp(c + vec2<i32>(x, y), vec2<i32>(0), last), 0).rg;
+            if (depth_weight(s.g, ld) > 0.5) {
+                lo = min(lo, s.r);
+                hi = max(hi, s.r);
+            }
+        }
+    }
+    let full = vec2<f32>(a.rx.w, a.uy.w);
+    let uv = (vec2<f32>(c) * 2.0 + 0.5) / full;
+    let p = a.camera.xyz + (a.center.xyz + a.rx.xyz * (uv.x * 2.0 - 1.0) + a.uy.xyz * (1.0 - uv.y * 2.0)) * ld;
+    let clip = a.prev_view_proj * vec4<f32>(p, 1.0);
+    if (clip.w <= 1e-4) {
+        return vec4<f32>(cur, 0.0, 0.0);
+    }
+    let puv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    let expect = dot(p - a.prev_camera.xyz, a.prev_forward.xyz);
+    // Точка малого кадра `c` — точка полного `2c` (её середина — `2c + 0,5`).
+    let q = (puv * full - 0.5) / 2.0;
+    let base = vec2<i32>(floor(q));
+    let f = q - floor(q);
+    var sum = 0.0;
+    var weight = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let t = base + o;
+        if (any(t < vec2<i32>(0)) || any(t > last)) {
+            continue;
+        }
+        let h = textureLoad(history, t, 0).rg;
+        let b = select(1.0 - f, f, vec2<bool>(o == vec2<i32>(1)));
+        let dw = depth_weight(h.g, expect);
+        let w = b.x * b.y * select(0.0, dw, dw > 0.3);
+        sum = sum + h.r * w;
+        weight = weight + w;
+    }
+    if (weight < 0.3) {
+        return vec4<f32>(cur, 0.0, 0.0);
+    }
+    let old = clamp(sum / weight, lo - 0.03, hi + 0.03);
+    return vec4<f32>(mix(old, cur.r, BLEND), ld, 0.0, 0.0);
 }
 "#;
 
@@ -269,7 +341,15 @@ struct Params {
     rx: [f32; 4],
     uy: [f32; 4],
     amount: [f32; 4],
+    prev_view_proj: [[f32; 4]; 4],
+    prev_camera: [f32; 4],
+    prev_forward: [f32; 4],
 }
+
+/// Доля нового кадра в накоплении (№158): ~0,15 — история примерно за 6–7 кадров, на 60 к/с — десятые доли секунды.
+const BLEND: f32 = 0.15;
+/// Сдвиг поворота выборок за кадр, доля круга (золотое сечение: кадры подряд не повторяют направлений).
+const JITTER: f32 = 0.381_966;
 
 pub struct AoPass {
     /// Половинная глубина, малый кадр и он же размытый (без опции — 1×1).
@@ -278,6 +358,15 @@ pub struct AoPass {
     road: wgpu::TextureView,
     view: wgpu::TextureView,
     blurred: wgpu::TextureView,
+    /// История накопления (№158): два кадра попеременно, `current` — куда пишет этот кадр.
+    history: [wgpu::TextureView; 2],
+    current: usize,
+    /// Камера прошлого кадра с затенением (`None` — истории нет: первый кадр, смена размера, опция была выключена).
+    prev: Option<(glam::Mat4, glam::Vec3, glam::Vec3)>,
+    /// Кадров с начала истории — сдвиг поворота выборок.
+    frame: u32,
+    temporal: wgpu::RenderPipeline,
+    temporal_layout: wgpu::BindGroupLayout,
     size: (u32, u32),
     downsample: wgpu::RenderPipeline,
     main: wgpu::RenderPipeline,
@@ -337,7 +426,8 @@ impl AoPass {
     /// в многовыборочную цель. Группа 0 затенения — данные кадра (`globals_layout`).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst SAMPLES: u32 = {SAMPLES}u;\n");
+        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst SAMPLES: u32 = {SAMPLES}u;\nconst BLEND: f32 = {BLEND};\n");
+        let temporal_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao temporal"), entries: &[float_entry(0), float_entry(1), params_entry(2)] });
         let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao depth"), entries: &[depth_entry(0, samples), params_entry(1), depth_entry(2, 1)] });
         let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao"), entries: &[float_entry(0), params_entry(1), float_entry(2)] });
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao composite"), entries: &[float_entry(0), depth_entry(1, samples), params_entry(2)] });
@@ -362,6 +452,8 @@ impl AoPass {
         let small = wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL };
         let downsample = pipeline("ao depth", &downsample_module, "fs_depth", &[&downsample_layout], wgpu::ColorTargetState { format: DEPTH, blend: None, write_mask: wgpu::ColorWrites::ALL }, 1);
         let main = pipeline("ao", &main_module, "fs", &[globals_layout, &main_layout], small.clone(), 1);
+        let temporal_module = module("ao temporal", format!("{consts}{TEMPORAL}{COMMON}"));
+        let temporal = pipeline("ao temporal", &temporal_module, "fs_temporal", &[&temporal_layout], small.clone(), 1);
         let blur = pipeline("ao blur", &composite_module, "fs_blur", &[&composite_layout], small, 1);
         // `цель · затенение`; альфа цели не трогается.
         let color = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
@@ -385,6 +477,12 @@ impl AoPass {
             road: small_texture(device, one, ROAD_DEPTH),
             view: small_texture(device, one, FORMAT),
             blurred: small_texture(device, one, FORMAT),
+            history: [small_texture(device, one, FORMAT), small_texture(device, one, FORMAT)],
+            current: 0,
+            prev: None,
+            frame: 0,
+            temporal,
+            temporal_layout,
             size: one,
             downsample,
             main,
@@ -405,6 +503,12 @@ impl AoPass {
             self.depth = small_texture(device, size, DEPTH);
             self.road = small_texture(device, size, ROAD_DEPTH);
             (self.view, self.blurred) = (small_texture(device, size, FORMAT), small_texture(device, size, FORMAT));
+            self.history = [small_texture(device, size, FORMAT), small_texture(device, size, FORMAT)];
+            (self.prev, self.frame) = (None, 0);
+        }
+        if frame.is_none() {
+            // Кадр без затенения рвёт историю: включённая снова опция начнёт с нового кадра.
+            (self.prev, self.frame) = (None, 0);
         }
     }
 
@@ -412,7 +516,7 @@ impl AoPass {
     /// глубина сцены, `globals` — группа 0 кадра, `frame` — размер кадра, `strength` — сила (1 — ползунок на 100%).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -443,8 +547,12 @@ impl AoPass {
             center: center.extend(RADIUS).into(),
             rx: rx.extend(frame.0 as f32).into(),
             uy: uy.extend(frame.1 as f32).into(),
-            amount: [DARKEN * strength, FADE_START, FADE_END, 0.0],
+            amount: [DARKEN * strength, FADE_START, FADE_END, (self.frame as f32 * JITTER).fract()],
+            prev_view_proj: self.prev.map_or(glam::Mat4::IDENTITY, |p| p.0).to_cols_array_2d(),
+            prev_camera: self.prev.map_or([0.0; 4], |p| p.1.extend(1.0).into()),
+            prev_forward: self.prev.map_or([0.0; 4], |p| p.2.extend(0.0).into()),
         };
+        let (last, current) = (&self.history[1 - self.current], &self.history[self.current]);
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         fn entry<'a>(binding: u32, resource: wgpu::BindingResource<'a>) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry { binding, resource }
@@ -467,7 +575,12 @@ impl AoPass {
                 entries: &[entry(0, wgpu::BindingResource::TextureView(dark)), entry(1, wgpu::BindingResource::TextureView(depth)), entry(2, self.params.as_entire_binding())],
             })
         };
-        let (blur_bind, composite_bind) = (bind("ao blur", &self.view), bind("ao composite", &self.blurred));
+        let (blur_bind, composite_bind) = (bind("ao blur", &self.view), bind("ao composite", current));
+        let temporal_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ao temporal"),
+            layout: &self.temporal_layout,
+            entries: &[entry(0, wgpu::BindingResource::TextureView(&self.blurred)), entry(1, wgpu::BindingResource::TextureView(last)), entry(2, self.params.as_entire_binding())],
+        });
         {
             // Полотно дорог — в свою глубину (те же конвейер дорог и экземпляры, что в сцене).
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -496,6 +609,7 @@ impl AoPass {
             ("ao depth", &self.depth, None, clear, &self.downsample, &[&downsample_bind][..]),
             ("ao", &self.view, None, clear, &self.main, &[globals, &main_bind][..]),
             ("ao blur", &self.blurred, None, clear, &self.blur, &[&blur_bind][..]),
+            ("ao temporal", current, None, clear, &self.temporal, &[&temporal_bind][..]),
             ("ao composite", target, resolve, wgpu::LoadOp::Load, &self.composite, &[&composite_bind][..]),
         ] {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -511,5 +625,8 @@ impl AoPass {
             }
             pass.draw(0..3, 0..1);
         }
+        self.prev = Some((inv_view_proj.inverse(), camera, forward));
+        self.current = 1 - self.current;
+        self.frame = self.frame.wrapping_add(1);
     }
 }
