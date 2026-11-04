@@ -3682,7 +3682,10 @@ impl Script {
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             // Локации видят машины и платформу-босса (`m_targetClasses`: `Vehicle`, `Boss02`).
             let remote_off = !sh.remote_triggers;
-            let movers: Vec<(i32, Vec3, i32, f32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(Some(_))) && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).filter(|e| !(remote_off && sh.world.remote.contains(&e.id))).map(|e| (e.id, e.pos, e.belong, sh.world.intersection_radii.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or(0.0))).collect();
+            // Машина скрипта (`CreateVehicleEx`) для локаций есть сразу, ещё до сборки боем (`Kind::Vehicle(None)` до `sync`):
+            // окно делает за кадр несколько шагов и `sync` после них, и иначе первые кадры локаций (`m_numFramesPassed <= 2`)
+            // проходили без неё — облёт главного меню начинался через 0,3–0,7 с (№149). Машины на прилавке (`holder`) — не в мире.
+            let movers: Vec<(i32, Vec3, i32, f32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(_)) && e.holder.is_none() && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).filter(|e| !(remote_off && sh.world.remote.contains(&e.id))).map(|e| (e.id, e.pos, e.belong, sh.world.intersection_radii.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or(0.0))).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
             // Неактивная локация (`Active`, свойство 53) никого не проверяет (`Location::Update`): ни событий, ни переезда.
             let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).filter(|l| !sh.world.inactive.contains(l)).collect();
