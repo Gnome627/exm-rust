@@ -52,7 +52,7 @@ English variant with every release: download `exm-rust_strings_en.xml` and save 
 - **Maxim Alexandrovich** — просто big thanks, крутой мужик и сделал самые зачатки мультиплеера.
 
 - **Mindflower** ([mindflower](https://github.com/mindflower)) — огромная благодарность за воссозданный с нуля движок Ex Machina на C++, используемый в exm-rust как справочник для сверки с логикой оригинала. ([retruxx](https://github.com/mindflower/retruxx))
-- **DEMTeam** ([DeusExMachinaTeam](https://github.com/DeusExMachinaTeam)), а именно **Seel**, **ThePlain**, **nebrosarth**, **__nEmPoBu4__**, **Павлик RPG** и всем-всем-всем — большая любовь за Community Remaster. ([retruxx](https://github.com/mindflower/retruxx))
+- **DEMTeam** ([DeusExMachinaTeam](https://github.com/DeusExMachinaTeam)), а именно **Seel**, **ThePlain**, **nebrosarth**, **__nEmPoBu4__**, **Павлик RPG** и всем-всем-всем — большая любовь за Community Remaster.
 
 Авторами оригинальной игры являются Targem Games и Buka Entertainment. Данные игры в репозиторий не входят. Для запуска необходима лицензионная копия и (в текущей версии) установленный на неё Community Remaster.
 
