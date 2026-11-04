@@ -2090,6 +2090,41 @@ struct Wave {
     gun: Option<usize>,
 }
 
+/// Где луч `from + dir·t` (t до `max`) впервые входит в воду сверху. Вода у оригинала — квадраты тайлов 32 м на уровне
+/// воды тайла (`GeomObjectWater`, `Landscape::LoadWaterMap`): луч идёт по тайлам и ищет переход уровня внутри тайла.
+fn water_entry(water: &crate::level::Water, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+    if dir.y >= 0.0 || max <= 0.0 {
+        return None;
+    }
+    let tile = crate::level::TILE;
+    let flat = Vec3::new(dir.x, 0.0, dir.z);
+    let mut t = 0.0f32;
+    for _ in 0..256 {
+        let p = from + dir * t;
+        let inside = p + flat.normalize_or_zero() * 0.001;
+        let (cx, cz) = ((inside.x / tile).floor(), (inside.z / tile).floor());
+        let exit = |c: f32, p: f32, d: f32| {
+            if d > 1e-6 {
+                ((c + 1.0) * tile - p) / d
+            } else if d < -1e-6 {
+                (c * tile - p) / d
+            } else {
+                f32::INFINITY
+            }
+        };
+        let end = (t + exit(cx, p.x, dir.x).min(exit(cz, p.z, dir.z)).max(0.001)).min(max);
+        let level = water.level_at(inside.x, inside.z);
+        if level > 0.0 && p.y >= level && from.y + dir.y * end < level {
+            return Some(t + (p.y - level) / -dir.y);
+        }
+        if end >= max {
+            return None;
+        }
+        t = end;
+    }
+    None
+}
+
 /// Тип брызг воды (`m_SplashType` 2000 у `CollideWheelAndWater`).
 const WATER_SPLASH_TYPE: &str = "2000";
 /// Брызги частей корпуса в `Drive::splashes` — номерами с этого, после колёс.
@@ -4758,7 +4793,14 @@ impl Drive {
                 GunKind::Bullet => {
                     for _ in 0..spec.pellets {
                         let way = deviate(dir, spec.grouping_angle, &mut self.seed);
-                        let hit = self.ray(who, from, way, spec.firing_range);
+                        let mut hit = self.ray(who, from, way, spec.firing_range);
+                        // Вода — первая на пути луча (`TraceLine` пули с водой, `CollideShellAndWater`): всплеск, пуля гаснет.
+                        let wet = water_entry(&level.water, from, way, hit.map_or(spec.firing_range, |h| h.0));
+                        if let Some(t) = wet {
+                            hit = None;
+                            let name = format!("ET_PS_{}WATERSPLASH", self.explosion_type(game, shot.gun));
+                            self.effect(&name, from + way * t);
+                        }
                         // `BulletLauncher::_LaunchShells`: счёт до трассера — по пуле, только у орудия с его эффектом.
                         let traced = spec.tracer.as_ref().is_some_and(|(_, range)| {
                             let gun = self.gun_mut(who, index);
@@ -4771,7 +4813,7 @@ impl Drive {
                         });
                         if let Some((effect, _)) = spec.tracer.as_ref().filter(|_| traced) {
                             let end = from + way * spec.firing_range;
-                            let at = hit.map_or(end, |h| from + way * h.0);
+                            let at = wet.map(|t| from + way * t).or(hit.map(|h| from + way * h.0)).unwrap_or(end);
                             self.push_tracer_fx(who, index, owner, effect, from, way, end, at);
                         }
                         if let Some((distance, what)) = hit {
@@ -5211,7 +5253,15 @@ impl Drive {
             let step = next - p.pos;
             let length = step.length();
             if length > 0.0001 {
-                if let Some((distance, what)) = self.ray(p.shot.who, p.pos, step / length, length) {
+                // Вода на пути шага раньше попадания (`CollideShellAndWater`): всплеск, снаряд гаснет.
+                let hit = self.ray(p.shot.who, p.pos, step / length, length);
+                if let Some(t) = water_entry(&level.water, p.pos, step / length, hit.as_ref().map_or(length, |h| h.0)) {
+                    let name = format!("ET_PS_{}WATERSPLASH", self.explosion_type(game, p.shot.gun));
+                    self.effect(&name, p.pos + step / length * t);
+                    self.retire(p);
+                    return false;
+                }
+                if let Some((distance, what)) = hit {
                     let at = p.pos + step / length * distance;
                     self.shell_hit(game, level, p.shot, at, step / length, what);
                     self.retire(p);
@@ -12063,6 +12113,32 @@ mod bolt_tests {
             assert!((*p - base).abs().max_element() <= 2.0, "{p:?}");
         }
         assert_eq!(bolt_points(a, b, 0, &mut seed), vec![a, b]);
+    }
+}
+
+#[cfg(test)]
+mod water_entry_tests {
+    use super::*;
+
+    #[test]
+    fn bullet_ray_stops_at_water_surface() {
+        // Вода на 10 м только в тайле (1, 0): 32…64 м по x.
+        let mut levels = vec![0u16; 16];
+        levels[1] = (10.0 / crate::level::WATER_STEP).round() as u16;
+        let water = crate::level::Water { side: 4, levels };
+        let level = water.level_at(40.0, 10.0);
+        // Сверху вниз под углом: входит в воду во втором тайле, на уровне воды.
+        let dir = Vec3::new(1.0, -0.2, 0.0).normalize();
+        let from = Vec3::new(20.0, level + 6.0, 10.0);
+        let t = water_entry(&water, from, dir, 100.0).unwrap();
+        let at = from + dir * t;
+        assert!((at.y - level).abs() < 1e-3 && at.x > 32.0 && at.x < 64.0, "{at:?}");
+        // Попадание раньше воды — воды нет; луч вверх и над тайлом без воды — тоже.
+        assert!(water_entry(&water, from, dir, t - 0.5).is_none());
+        assert!(water_entry(&water, from, -dir, 100.0).is_none());
+        assert!(water_entry(&water, Vec3::new(20.0, level + 1.0, 10.0), Vec3::new(-1.0, -0.5, 0.0).normalize(), 30.0).is_none());
+        // Над водой в первом тайле уже ниже уровня, но воды там нет: вход — на краю тайла с водой не сверху — не вход.
+        assert!(water_entry(&water, Vec3::new(20.0, level - 1.0, 10.0), Vec3::new(1.0, -0.01, 0.0).normalize(), 40.0).is_none());
     }
 }
 
