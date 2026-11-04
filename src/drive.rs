@@ -117,8 +117,6 @@ const GRAVITY: f32 = 9.81;
 /// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
 const CAMERA_DISTANCE: f32 = 25.0;
 const CAMERA_DISTANCE_SPEED: f32 = 20.0;
-/// Ближе этого к преграде и к воде камера не подходит.
-const CAMERA_RADIUS: f32 = 0.6;
 /// Градусов поворота камеры на единицу движения мыши (0.003 рад в оригинале).
 pub const MOUSE_SENSITIVITY: f32 = 0.172;
 
@@ -2524,6 +2522,9 @@ pub struct Drive {
     fight_sent: u8,
     /// Скорость свободной камеры, м/с (`camSpeed` из `config.cfg`; консоль меняет её на ходу).
     pub fly_speed: f32,
+    /// Радиус шара камеры следования (`camcolradius` из `config.cfg`, по умолчанию 2): ближе к преграде, чем его
+    /// пускает шар, и ниже `радиус + 0,1` над водой камера не встаёт (`CMiracle3d::CollideCamera`).
+    camera_radius: f32,
     pub orbit_yaw: f32,
     pub orbit_pitch: f32,
     /// Режим камеры (`m_player.m_cameraMode`): за машиной, с бампера, свободная; у бамперной —
@@ -2881,6 +2882,7 @@ impl Drive {
             god: false,
             fade_before_map: game.config_f32("fadingTimeBeforeNextMap", 2.0),
             fly_speed: game.config_f32("camSpeed", 200.0),
+            camera_radius: game.config_f32("camcolradius", 2.0),
         })
     }
 
@@ -11417,6 +11419,47 @@ impl Drive {
         None
     }
 
+    /// Камера следования упирается в преграды (`CMiracle3d::CollideCamera`): сперва поднимается над водой на
+    /// `радиус + 0,1`, потом двоичным поиском между точкой взгляда и желаемым местом ищется самое дальнее, где луч к
+    /// точке взгляда ничего не задевает и шар камеры (радиус `camcolradius`, центр на `радиус − 0,1` ближе к точке
+    /// взгляда) ни во что не входит; до 21 пробы, конец — шаг меньше 1 см. Найденное расстояние становится нынешней
+    /// дальностью (`m_gameCameraRho`) — после преграды камера отъезжает обратно со скоростью колеса, а не скачком.
+    fn collide_camera(&mut self, level: &Level, aim: Vec3, mut pos: Vec3) -> Vec3 {
+        let radius = self.camera_radius;
+        let water = level.water.level_at(pos.x, pos.z) + radius + 0.1;
+        if water > pos.y {
+            pos.y = water;
+        }
+        let dist = (pos - aim).length();
+        if dist < 1e-4 {
+            self.rho = 0.0;
+            return pos;
+        }
+        let back = (pos - aim) / dist;
+        // Луч от точки взгляда один на все пробы: проба на расстоянии `d` заслонена, если он упёрся ближе.
+        let ray = self.physics.camera_ray(&self.player.car, aim, back, dist);
+        let blocked = |d: f32| ray.is_some_and(|hit| hit < d) || self.physics.camera_sphere_blocked(&self.player.car, aim + back * (d - (radius - 0.1)), radius);
+        let (mut alt, mut left, mut right) = (dist, 0.0f32, dist);
+        let mut at = alt;
+        for _ in 0..=20 {
+            at = alt;
+            if blocked(alt) {
+                right = alt;
+                alt = (left + alt) * 0.5;
+            } else {
+                left = alt;
+                alt = (right + alt) * 0.5;
+                if (at - alt).abs() <= 0.01 {
+                    break;
+                }
+            }
+        }
+        self.rho = at;
+        // Совсем вплотную к точке взгляда направление взгляда не определено: не ближе 10 см.
+        aim + back * at.max(0.1)
+    }
+
+    /// Камера игры: в городе, с бампера, свободная или за машиной.
     /// Камера игры: в городе, с бампера, свободная или за машиной.
     fn game_camera(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
         let car = self.physics.car_transform(&self.player.car).w_axis.truncate();
@@ -11463,15 +11506,7 @@ impl Drive {
         let step = CAMERA_DISTANCE_SPEED * dt;
         self.rho += (self.desired - self.rho).clamp(-step, step);
         let back = -render::look_dir(self.orbit_yaw, self.orbit_pitch);
-        let clear = match self.physics.ray_distance(&self.player.car, target, back, self.rho + CAMERA_RADIUS) {
-            Some(hit) => (hit - CAMERA_RADIUS).max(0.5),
-            None => self.rho,
-        };
-        let mut pos = target + back * clear;
-        let water = level.water.level_at(pos.x, pos.z);
-        if water > 0.0 {
-            pos.y = pos.y.max(water + CAMERA_RADIUS + 0.1);
-        }
+        let pos = self.collide_camera(level, target, target + back * self.rho);
         // Прицел — то, во что упирается луч взгляда камеры; в небе — точка вдалеке.
         let reach = self.physics.ray_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
         self.aim = target - back * reach;
