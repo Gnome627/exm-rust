@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.181";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.182";
 
 mod camera;
 mod cinematic;
@@ -722,6 +722,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         drive.orbit_yaw = yaw;
                         drive.orbit_pitch = pitch;
                     }
+                    // `EXM_LOOK_SPIN=град/с`: камера плавно поворачивается по рыску, как мышью (кадры подряд при повороте).
+                    if let Some(spin) = std::env::var("EXM_LOOK_SPIN").ok().and_then(|v| v.parse::<f32>().ok()) {
+                        drive.orbit_yaw = (look.map_or(0.0, |l| l.0) + spin * now).rem_euclid(360.0);
+                    }
                     if let Some((_, name)) = args.aim_at.as_ref().filter(|(at, _)| now >= *at) {
                         if let Some(target) = drive.entity_center(&game, name) {
                             let d = target - chase_cam;
@@ -1159,6 +1163,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             let (pos, target_at) = drive.chase(0.0, &level);
                             camera.pos = pos;
                             camera.look_at(target_at);
+                            // Как окно: угол обзора, крен и увеличение — от боя (иначе кадры шли с углом по умолчанию, а снимок — с углом
+                            // игрока: кадры подряд с последним не сходились).
+                            (camera.up, camera.zoom, camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(renderer.aspect()));
                         }
                         hud.update(&drive, game, &level);
                         let t_update = t.elapsed().as_secs_f64() * 1000.0;
@@ -1327,6 +1334,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         lap(1, &mut f);
                         renderer.animate((dt * 1000.0) as u32);
                         lap(2, &mut f);
+                        if let Some(spin) = std::env::var("EXM_LOOK_SPIN").ok().and_then(|v| v.parse::<f32>().ok()) {
+                            drive.orbit_yaw = (drive.orbit_yaw + spin * dt).rem_euclid(360.0);
+                        }
                         let (pos, target_at) = drive.chase(dt, &level);
                         camera.pos = pos;
                         camera.look_at(target_at);
@@ -1335,6 +1345,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
                         lap(3, &mut f);
                         renderer.render(&view, &camera);
+                        // `EXM_BENCH_DUMP=папка`: каждый кадр стенда — в PNG (кадры подряд как в окне: мерцание, №158).
+                        if let Ok(dir) = std::env::var("EXM_BENCH_DUMP") {
+                            save_target(&renderer, &target, width, height, &std::path::Path::new(&dir).join(format!("{k:04}.png")))?;
+                        }
                         lap(4, &mut f);
                         let _ = renderer.device.poll(wgpu::Maintain::Wait);
                         lap(5, &mut f);
@@ -1448,6 +1462,13 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
         renderer.video_sprites();
         renderer.render(&target.create_view(&Default::default()), &camera);
     }
+    save_target(&renderer, &target, width, height, path)?;
+    println!("снимок: {}", path.display());
+    Ok(())
+}
+
+/// Цель кадра в PNG (снимок `--shot`, кадры стенда `EXM_BENCH_DUMP`).
+fn save_target(renderer: &render::Renderer, target: &wgpu::Texture, width: u32, height: u32, path: &std::path::Path) -> Result<()> {
     // Строки в буфере выровнены на 256 байт.
     let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1475,7 +1496,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
         pixels.extend_from_slice(&line[..(width * 4) as usize]);
     }
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)?;
-    println!("снимок: {}", path.display());
     Ok(())
 }
 
