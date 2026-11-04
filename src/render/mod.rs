@@ -514,6 +514,11 @@ pub struct Renderer {
     /// на прошлом кадре.
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
+    /// Сколько кадров каскад не перерисовывался (№146).
+    cascade_age: [u8; CASCADES],
+    /// В этом кадре был шаг мира (ставит вызывающий перед `render`, кадр его сбрасывает): положенные по очереди
+    /// средний и дальние каскады откладываются на кадр без шага — кадр с шагом и так дороже на шаг (№146).
+    pub stepped: bool,
     shadows_drawn: bool,
     /// Дальние границы каскадов кадра (`cascade_splits` по опции); сменились — все каскады рисуются заново.
     cascade_far: Vec<f32>,
@@ -1625,6 +1630,8 @@ impl Renderer {
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
+            cascade_age: [0; CASCADES],
+            stepped: false,
             shadows_drawn: false,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
@@ -3401,7 +3408,8 @@ impl Renderer {
         // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
         // 7 мс), а их запись стоила процессору и видеокарте почти половину теней. Камера прыгнула (катсцена, телепорт),
-        // солнце сменилось или тени только что включились — перерисовываются все.
+        // солнце сменилось или тени только что включились — перерисовываются все. В кадре с шагом мира очередной каскад
+        // ждёт кадра без шага, но не больше двух кадров (№146): так шаг и запись теней реже сходятся в одном кадре.
         let far = cascade_splits(self.graphics.shadow_distance as f32);
         if far != self.cascade_far {
             self.cascade_far = far;
@@ -3421,8 +3429,11 @@ impl Renderer {
         self.frame_no += 1;
         let fwd_now = camera.forward();
         let mut redraw = vec![false; cascades.len()];
+        let stepped = std::mem::take(&mut self.stepped);
         for (i, cascade) in cascades.iter().enumerate() {
-            let due = i == 0 || self.frame_no % 2 == (i % 2) as u64;
+            let age = self.cascade_age[i];
+            // Очередной в кадре с шагом пропущен — к следующему кадру ему два кадра, и он рисуется там.
+            let due = i == 0 || age >= 2 || (!stepped && self.frame_no % 2 == (i % 2) as u64);
             // Солнце — с допуском (~0,3°): в плавной смене времени суток оно движется каждый шаг (№121), а каскады и
             // так перерисовываются через кадр.
             let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > 2.0 || f.dot(fwd_now) < 0.995 || s.dot(self.sun_dir) < 0.99999);
@@ -3432,6 +3443,7 @@ impl Renderer {
                 self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&cascade.to_cols_array()));
                 self.cascade_cam[i] = Some((camera.pos, fwd_now, self.sun_dir));
             }
+            self.cascade_age[i] = if redraw[i] { 0 } else { age.saturating_add(1) };
         }
         self.shadows_drawn = self.shadows_on;
         // Солнца нет ночью (погода показывает звёзды, а свет «солнца» у неё — луна на горизонте; диск гаснет у горизонта

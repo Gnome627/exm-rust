@@ -1321,7 +1321,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             t = now;
                         };
                         pending += dt;
-                        sim::advance(&mut drive, net.as_mut(), &mut pending, input, game, &level);
+                        renderer.stepped = sim::advance(&mut drive, net.as_mut(), &mut pending, input, game, &level) > 0;
                         drive.physics.render_alpha = Some(pending / physics::STEP);
                         lap(0, &mut f);
                         drive.sync(game, &level, &mut renderer);
@@ -2373,7 +2373,7 @@ impl App {
                 drive.deform = deform_power(&m.settings);
                 (drive.coop_teleport, drive.coop_triggers) = (m.settings.coop_teleport, m.settings.coop_triggers);
             }
-            sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level);
+            state.renderer.stepped = sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level) > 0;
             self.parts[1] += t.elapsed().as_secs_f64();
             // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
             if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused && !net_live {
@@ -2772,6 +2772,9 @@ impl App {
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
+                // Части кадра до него — долгий кадр в `exm_perf.log` пишет, что в нём выросло (№146).
+                let parts_before = self.parts;
+                let prof_before = self.state.as_ref().and_then(|s| s.drive.as_ref()).map(|d| d.prof);
                 let dt = (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
                 if self.video_frame(dt) {
@@ -2936,7 +2939,13 @@ impl App {
                         let (disk_ms, disk) = perf::take();
                         self.worst_frame = self.worst_frame.max(work);
                         if work > LONG_FRAME_MS {
-                            perf_log(&self.game.root, &format!("{:8.1} с   долгий кадр {work:.1} мс (игра {game_ms:.1}, отрисовка {:.1}; с диска {disk_ms:.1} мс: {disk})", self.started.elapsed().as_secs_f64(), draw * 1000.0));
+                            // Части игры этого кадра и шаги мира по частям (`PROF_NAMES`) — то, что больше 1 мс.
+                            let p: Vec<String> = ["сеть", "мир", "синхронизация", "звук", "меню"].iter().zip(self.parts.iter().zip(parts_before)).map(|(n, (a, b))| format!("{n} {:.1}", (a - b) * 1000.0)).collect();
+                            let steps: Vec<String> = match (state.drive.as_ref(), prof_before) {
+                                (Some(d), Some(was)) => drive::PROF_NAMES.iter().zip(d.prof.iter().zip(was)).map(|(n, (a, b))| (n, (a - b) * 1000.0)).filter(|(_, ms)| *ms >= 1.0).map(|(n, ms)| format!("{n} {ms:.1}")).collect(),
+                                _ => Vec::new(),
+                            };
+                            perf_log(&self.game.root, &format!("{:8.1} с   долгий кадр {work:.1} мс (игра {game_ms:.1} [{}; шаги: {}], отрисовка {:.1}; с диска {disk_ms:.1} мс: {disk})", self.started.elapsed().as_secs_f64(), p.join(", "), steps.join(", "), draw * 1000.0));
                         }
                         frame.present();
                     }

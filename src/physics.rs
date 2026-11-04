@@ -2830,7 +2830,9 @@ impl Physics {
         let with_big = pairs.iter().filter(|p| big(p.collider1) || big(p.collider2)).count();
         let fixed = |h: ColliderHandle| self.colliders.get(h).and_then(|c| c.parent()).map_or(true, |b| !self.bodies[b].is_dynamic());
         let static_static = pairs.iter().filter(|p| fixed(p.collider1) && fixed(p.collider2)).count();
-format!("коллайдеров {}, тел {}, пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
+        // Неспящие подвижные — то, что решает шаг rapier (№146); машины не засыпают, как у оригинала (автоотключения нет).
+        let awake = self.bodies.iter().filter(|(_, b)| b.is_dynamic() && !b.is_sleeping()).count();
+format!("коллайдеров {}, тел {} (неспящих подвижных {awake}), пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
     }
 
     pub fn broken_count(&self) -> usize {
