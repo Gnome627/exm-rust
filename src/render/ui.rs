@@ -41,6 +41,20 @@ pub fn unregister_memory_texture(path: &std::path::Path) {
     }
 }
 
+/// Файл текстуры `path` переписан (снимок сейва): проход забудет прочитанное и прочтёт заново. Иначе окна сейвов меню
+/// паузы показывали прежний снимок перезаписанного сейва — до новой карты (новый проход), №148.
+pub fn forget_file_texture(path: &std::path::Path) {
+    if let Ok(mut r) = REMOVED.lock() {
+        r.push(path.to_path_buf());
+    }
+}
+
+/// Один и тот же файл: пути списка сейвов и записи собираются по-разному (регистр, разделители).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    a == b || norm(a) == norm(b)
+}
+
 fn memory_texture(path: &std::path::Path) -> Option<std::sync::Arc<dds::Texture>> {
     MEMORY.lock().ok()?.as_ref()?.get(path).cloned()
 }
@@ -165,7 +179,7 @@ impl UiPass {
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Ok(mut r) = REMOVED.lock() {
             for p in r.drain(..) {
-                self.textures.remove(&p);
+                self.textures.retain(|k, _| !same_file(k, &p));
             }
         }
         for s in &self.sprites {

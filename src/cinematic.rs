@@ -639,6 +639,8 @@ pub struct Cinematic {
     pub cursor_shown: bool,
     pub panel_shown: bool,
     pub fade_shown: bool,
+    /// Катсцена на этой карте уже начиналась (`CinematicInit`).
+    pub started: bool,
     fade_panel_period: f32,
     pub panel: Panel,
     pub events: Vec<Event>,
@@ -672,6 +674,7 @@ impl Cinematic {
             cursor_shown: true,
             panel_shown: false,
             fade_shown: false,
+            started: false,
             fade_panel_period: fade_period,
             panel,
             events: Vec::new(),
@@ -941,6 +944,7 @@ impl Cinematic {
     /// `CinematicInit` (`OnChangeMode` с импульсом 2): катсцена на сервере, режим катсцены, ход —
     /// с затемнения входа, затемнение на экране.
     fn init(&mut self) {
+        self.started = true;
         self.in_cinematic = true;
         self.cursor_shown = false;
         self.mode = Mode::Cinematic;

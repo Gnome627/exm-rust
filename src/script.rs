@@ -163,6 +163,9 @@ pub struct Shared {
     /// `Location::m_timeForNextCheck` и `m_numFramesPassed`: сколько ещё до проверки въезда и выезда (с) и сколько
     /// кадров локация проверялась.
     pub location_checks: HashMap<i32, (f32, u32)>,
+    /// Шагов скриптов со временем (`dt > 0`) с начала карты: главное меню держит экран чёрным, пока скрипт не успел
+    /// начать облёт (`Drive::menu_intro_pending`).
+    pub world_steps: u32,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
     /// `PlayVideo(файл)`: ролик окну.
@@ -2664,6 +2667,7 @@ impl Script {
             conditional_closing: Default::default(),
             location_timeouts: Default::default(),
             location_checks: Default::default(),
+            world_steps: 0,
             time_scale: 1.0,
             video: None,
             effects: Vec::new(),
@@ -3558,6 +3562,9 @@ impl Script {
         // Окно сообщения триггера держит игру (`DoModal` с паузой), пока игрок не ответит.
         if self.waiting.is_some() {
             return;
+        }
+        if dt > 0.0 {
+            self.shared.borrow_mut().world_steps += 1;
         }
         // Сроки взятых квестов (`QuestStateManager::Update` из `ObjContainer::Update`).
         self.quests.update(&LuaEnv(&self.lua));
