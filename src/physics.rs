@@ -962,6 +962,40 @@ impl Physics {
             .map(|(_, toi)| toi)
     }
 
+    /// Что заслоняет камеру следования (`CMiracle3d::CollideCamera`): луч от точки взгляда назад (`TraceLine` с
+    /// `dontCollideWithDynamic = false` — и чужие машины) и шар камеры (`CollideGeom`). Обе проверки не видят машину
+    /// игрока (корпус, колёса, прицеп — её пространство), мелочь и обломки (`GROUP_2`, `dontCollideWithLittle`),
+    /// снаряды, датчики и невидимые стены `player_passmap`.
+    fn camera_skip(&self, car: &Car, c: &Collider) -> bool {
+        c.is_sensor()
+            || c.parent().is_some_and(|b| {
+                let space = self.spaces.get(&b).copied().unwrap_or(b);
+                b == car.body || space == car.body || self.flyers.contains(&b) || Some(b) == self.pass_body
+            })
+    }
+
+    /// Расстояние от точки взгляда камеры до первой преграды на луче (см. `camera_skip`).
+    pub fn camera_ray(&self, car: &Car, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        let wanted = |_: ColliderHandle, c: &Collider| !self.camera_skip(car, c);
+        let groups = InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2));
+        self.q_cast_ray(&ray, max, true, QueryFilter::default().groups(groups).predicate(&wanted)).map(|(_, toi)| toi)
+    }
+
+    /// Задевает ли шар камеры что-нибудь (см. `camera_skip`).
+    pub fn camera_sphere_blocked(&self, car: &Car, center: Vec3, radius: f32) -> bool {
+        let at = Isometry3::translation(center.x, center.y, center.z);
+        let wanted = |_: ColliderHandle, c: &Collider| !self.camera_skip(car, c);
+        let groups = InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2));
+        let mut blocked = false;
+        self.q_intersections_with_shape(&at, &Ball::new(radius), QueryFilter::default().groups(groups).predicate(&wanted), |collider| {
+            // Убранный ломаемый объект (сбит и исчез) камеру не держит.
+            blocked = self.breakable_colliders.get(&collider).is_none_or(|&i| !self.breakables[i].removed);
+            !blocked
+        });
+        blocked
+    }
+
     /// Первая неподвижная преграда на луче (рельеф, дороги, постройки): подвижные тела — машины,
     /// обломки, сорванные объекты — луч не замечает (`InfoCone::TraceTo`).
     /// Земля под машиной (`GetHeightWithCollisions(x, z, forVehicle = true)` → `TraceLine` с `smartCollideWithTowns`):
