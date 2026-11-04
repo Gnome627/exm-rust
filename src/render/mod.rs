@@ -438,8 +438,9 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// `eye` — камера, направление взгляда и глубина, дальше которой всё тонет в тумане (туман
 /// считается по глубине вдоль взгляда, а не по расстоянию).
 /// Группа моделей прохода сцены: сначала односторонние материалы, потом двусторонние (`pipelines` — в том же порядке);
-/// `visible` — видимые экземпляры каждой модели группы.
-fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>]) {
+/// `visible` — видимые экземпляры каждой модели группы; `cutout` — только меши с альфа-тестом (`Some(true)`), только без
+/// него (`Some(false)`) или все (`None`): с SSAO листва рисуется после него (№154).
+fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>], cutout: Option<bool>) {
     for (two_sided, pipeline) in [false, true].into_iter().zip(pipelines) {
         pass.set_pipeline(pipeline);
         for (model, ranges) in group.iter().zip(visible) {
@@ -449,7 +450,7 @@ fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2]
             pass.set_vertex_buffer(1, model.instances.slice(..));
             for mesh in &model.meshes {
                 let material = &model.materials[mesh.material];
-                if material.two_sided != two_sided {
+                if material.two_sided != two_sided || cutout.is_some_and(|c| c != material.cutout) {
                     continue;
                 }
                 pass.set_bind_group(1, &material.bind_group.group, &[]);
@@ -3698,13 +3699,14 @@ impl Renderer {
                 (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
             ];
             // С SSAO трава — после него (#90): в глубине для затенения её травинки дают случайные стыки, и пятна тьмы
-            // ползали по траве; сама она тоже не затеняется.
+            // ползали по траве; сама она тоже не затеняется. Так же и меши с альфа-тестом (листва крон и кустов, решётки,
+            // №154): точка половинной глубины — то лист, то фон за ним, и на ходу затенение крон рябило.
             let grass_after_ao = ao_power.is_some();
             for (group, first, label) in groups {
                 if grass_after_ao && first == self.models.len() + self.dynamic.len() {
                     continue;
                 }
-                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
+                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..], grass_after_ao.then_some(false));
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
@@ -3786,8 +3788,15 @@ impl Renderer {
                     t.mark_pass(&mut pass, label);
                 }
                 if grass_after_ao {
+                    let models: [(&[ModelGpu], usize); 2] = [(&self.models, 0), (&self.dynamic, self.models.len())];
+                    for (group, first) in models {
+                        draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..], Some(true));
+                    }
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark_pass(&mut pass, "листва");
+                    }
                     let first = self.models.len() + self.dynamic.len();
-                    draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], &self.grass, &visible[first..]);
+                    draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], &self.grass, &visible[first..], None);
                     if let Some(t) = self.gpu_timer.as_mut() {
                         t.mark_pass(&mut pass, "трава");
                     }
