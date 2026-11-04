@@ -337,6 +337,10 @@ impl Gun {
                 None => self.shells = self.spec.charge_size,
             }
             self.charging = None;
+            // Отступление от оригинала (решение пользователя 04.11.2026): первый выстрел перезаряженной обоймы темпа
+            // не ждёт. У однозарядных (Шторм: `FiringRate` 20 — 3 с, `RechargingTime` 3) темп и перезарядка отсчитываются
+            // от одного выстрела и равны, и у оригинала гаджет на перезарядку их не ускорял — упирался в темп.
+            self.since_shot = self.since_shot.max(60.0 / self.spec.firing_rate.max(1e-3));
         }
     }
 
@@ -12212,6 +12216,36 @@ mod reload_gadget_tests {
         apply_part_props(&game, &mut spec, &w, &w.parts_of(v));
         for (gun, base) in spec.guns.iter().filter(|g| g.slot == "BASKET_SIDE_GUN_0").zip(before) {
             assert!((gun.recharging_time - base * 0.8).abs() < 0.001);
+        }
+    }
+
+    /// Шторм (темп 20 в минуту — 3 с, обойма 1, перезарядка 3 с) с гаджетом на −20% перезарядки стреляет раз в 2,4 с,
+    /// а не по темпу (решение пользователя 04.11.2026); без гаджета — как прежде, раз в 3 с.
+    #[test]
+    fn first_shot_after_reload_ignores_firing_rate() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "storm01".into())]).unwrap();
+        let storm = spec.guns.iter().find(|g| g.prototype == "storm01").unwrap_or_else(|| panic!("{:?}", spec.guns.iter().map(|g| (&g.slot, &g.prototype)).collect::<Vec<_>>()));
+        assert_eq!((storm.charge_size, storm.firing_rate, storm.recharging_time), (1, 20.0, 3.0));
+        let shots = |recharge: f32| {
+            let mut g = storm.clone();
+            g.recharging_time = recharge;
+            let mut gun = Gun::new(&g, 0, 0);
+            let mut at = Vec::new();
+            for i in 0..(10.0 / physics::STEP) as usize {
+                gun.step();
+                if gun.can_fire(true) && gun.fire(Mat4::IDENTITY).is_some() {
+                    at.push(i as f32 * physics::STEP);
+                }
+            }
+            at
+        };
+        let gaps = |at: Vec<f32>| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        for gap in gaps(shots(2.4)) {
+            assert!((gap - 2.4).abs() < 0.05, "{gap}");
+        }
+        for gap in gaps(shots(3.0)) {
+            assert!((gap - 3.0).abs() < 0.05, "{gap}");
         }
     }
 }
