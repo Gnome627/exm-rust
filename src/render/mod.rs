@@ -3758,7 +3758,7 @@ impl Renderer {
                     // Сводить цель MSAA — только преломлению воды (оно читает `out`); иначе её сведёт конец сцены.
                     let ao_target = self.color.as_ref().unwrap_or(out);
                     let resolve = self.color.as_ref().filter(|_| refract_rect.is_some()).map(|_| out);
-                    self.ao.draw(&self.device, &self.queue, &mut encoder, ao_target, resolve, &self.depth, &self.globals_bind, (&self.road_depth_pipeline, &self.roads, &self.identity), vp.inverse(), camera.pos, camera.forward(), self.size, strength);
+                    self.ao.draw(&self.device, &self.queue, &mut encoder, ao_target, resolve, &self.depth, &self.globals_bind, (&self.road_depth_pipeline, &self.roads, &self.identity), &self.terrain_views[2], vp.inverse(), camera.pos, camera.forward(), self.size, strength);
                 }
                 if let Some(rect) = refract_rect {
                     self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);

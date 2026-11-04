@@ -104,6 +104,28 @@ fn fs_depth(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 const MAIN: &str = r#"
 @group(1) @binding(0) var lin: texture_2d<f32>;
 @group(1) @binding(1) var<uniform> a: Ao;
+@group(1) @binding(2) var heights: texture_2d<f32>;
+
+// Высота нарисованного рельефа — как `ground_height` в `terrain.wgsl` (те же треугольники, что `terrain_mesh`).
+fn ground_height(xz: vec2<f32>) -> f32 {
+    let n = i32(textureDimensions(heights).x);
+    let p = clamp(xz / 8.0, vec2<f32>(0.0), vec2<f32>(f32(n - 1)));
+    let c = min(vec2<i32>(floor(p)), vec2<i32>(n - 2));
+    let f = p - vec2<f32>(c);
+    let h00 = textureLoad(heights, c, 0).r;
+    let h10 = textureLoad(heights, c + vec2<i32>(1, 0), 0).r;
+    let h01 = textureLoad(heights, c + vec2<i32>(0, 1), 0).r;
+    let h11 = textureLoad(heights, c + vec2<i32>(1, 1), 0).r;
+    if (f.x + f.y <= 1.0) {
+        return h00 + (h10 - h00) * f.x + (h01 - h00) * f.y;
+    }
+    return h11 + (h01 - h11) * (1.0 - f.x) + (h10 - h11) * (1.0 - f.y);
+}
+
+// Точка лежит на рельефе (допуск растёт с глубиной `ld`: точность восстановленной точки падает вдали).
+fn on_ground(p: vec3<f32>, ld: f32) -> bool {
+    return abs(p.y - ground_height(p.xz)) < 0.1 + ld * 0.002;
+}
 
 // Точка мира половинного кадра (середина — точка полного кадра, с которой снята глубина).
 // `ch` — 0: поверхность с полотном дорог, 1: без него.
@@ -150,13 +172,20 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let cell = vec2<u32>(pos.xy) % 4u;
     let k = BAYER[cell.x + cell.y * 4u] / 16.0;
     let turn = k * 6.2831853;
+    // Рельеф сам себя не затеняет (№157): изломы его треугольников (клетка 8 м) из глубины выглядят стыками, и
+    // затенение рисовало по земле контуры сетки. Землю затеняют только предметы на ней.
+    let ground = on_ground(p, ld);
     var occ = 0.0;
     for (var i = 0u; i < SAMPLES; i = i + 1u) {
         let t = (f32(i) + fract(k * 7.0 + 0.5)) / f32(SAMPLES);
         let angle = turn + f32(i) * 2.3999632;
         let off = vec2<f32>(cos(angle), sin(angle)) * max(rp * t, 1.0);
         // Соседи — без полотна дорог: оно само не затеняет (ступенька в 0,2–0,4 м над землёй давала контур дороги).
-        let s = world_at(c + vec2<i32>(round(off)), 1);
+        let sc = c + vec2<i32>(round(off));
+        let s = world_at(sc, 1);
+        if (ground && on_ground(s, textureLoad(lin, clamp(sc, vec2<i32>(0), vec2<i32>(textureDimensions(lin)) - 1), 0).g)) {
+            continue;
+        }
         let v = s - p;
         let dist = length(v);
         let falloff = clamp(1.0 - dist * dist / (radius * radius), 0.0, 1.0);
@@ -310,7 +339,7 @@ impl AoPass {
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
         let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst SAMPLES: u32 = {SAMPLES}u;\n");
         let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao depth"), entries: &[depth_entry(0, samples), params_entry(1), depth_entry(2, 1)] });
-        let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao"), entries: &[float_entry(0), params_entry(1)] });
+        let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao"), entries: &[float_entry(0), params_entry(1), float_entry(2)] });
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao composite"), entries: &[float_entry(0), depth_entry(1, samples), params_entry(2)] });
         let module = |label, source: String| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let downsample_module = module("ao depth", format!("{consts}{}{COMMON}", DOWNSAMPLE.replace("DEPTH_TYPE", depth_type)));
@@ -392,6 +421,7 @@ impl AoPass {
         depth: &wgpu::TextureView,
         globals: &wgpu::BindGroup,
         (road_pipeline, roads, identity): (&wgpu::RenderPipeline, &[super::BatchGpu], &wgpu::Buffer),
+        heights: &wgpu::TextureView,
         inv_view_proj: glam::Mat4,
         camera: glam::Vec3,
         forward: glam::Vec3,
@@ -428,7 +458,7 @@ impl AoPass {
         let main_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ao"),
             layout: &self.main_layout,
-            entries: &[entry(0, wgpu::BindingResource::TextureView(&self.depth)), entry(1, self.params.as_entire_binding())],
+            entries: &[entry(0, wgpu::BindingResource::TextureView(&self.depth)), entry(1, self.params.as_entire_binding()), entry(2, wgpu::BindingResource::TextureView(heights))],
         });
         let bind = |label, dark: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
