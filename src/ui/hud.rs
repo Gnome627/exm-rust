@@ -1503,6 +1503,11 @@ impl Hud {
     }
 
     /// Спрайты кадра.
+    /// Затемнение катсцены (`CinemaFadePanel`), пока оно на экране.
+    pub fn cinema_fade(&self) -> Option<Sprite> {
+        self.cinema.as_ref().and_then(|c| c.fade_sprite(&self.ui))
+    }
+
     pub fn sprites(&self) -> Vec<Sprite> {
         let speed = self.speedometer.as_ref().map(|s| (s.wnd, s.pointer.clone(), s.at, s.angle));
         let panel = self.inventory.as_ref().filter(|i| i.open && self.fade_under_panel).map(|i| i.panel_wnd());
