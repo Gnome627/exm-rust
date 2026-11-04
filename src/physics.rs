@@ -1299,6 +1299,20 @@ impl Physics {
         out
     }
 
+    /// Колёса машины в мире: номер, поза тела колеса (с вращением обода — `Wheel::GetRotation`), скорость, радиус.
+    pub fn wheel_poses(&self, car: &Car) -> Vec<(usize, Mat4, Vec3, f32)> {
+        let Some(ws) = self.car_wheels.get(&car.body) else { return Vec::new() };
+        ws.iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                let b = self.bodies.get(w.as_ref()?.body)?;
+                let (p, r, v) = (b.position().translation, b.position().rotation, b.linvel());
+                let m = Mat4::from_rotation_translation(glam::Quat::from_xyzw(r.i, r.j, r.k, r.w), Vec3::new(p.x, p.y, p.z));
+                Some((i, m, Vec3::new(v.x, v.y, v.z), car.wheel_props.get(i).map_or(0.5, |p| p.0)))
+            })
+            .collect()
+    }
+
     /// Ход машины: скорости корпуса, колёса (поза относительно корпуса — сжатие подвески — и скорости), коробка
     /// передач. Пересборка (`rebuild_player`) переносит его на новое тело: у оригинала смена части (`SetPartByName`)
     /// тела не пересоздаёт, и машина едет дальше, как ехала.

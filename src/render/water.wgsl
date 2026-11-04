@@ -18,7 +18,8 @@ fn ripple_at(xz: vec2<f32>) -> vec3<f32> {
     let uv = (xz - w.ripple.xy) * w.ripple.z;
     let edge = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
     if (edge <= 0.0) { return vec3<f32>(0.0); }
-    return textureSampleLevel(ripple_map, wave_sampler, uv, 0.0).rgb * edge;
+    // Наклоны — в 3 раза круче высот: волны 5 м/с длинные, и при честной высоте их наклон тонул в фоновой ряби.
+    return textureSampleLevel(ripple_map, wave_sampler, uv, 0.0).rgb * vec3<f32>(1.0, 3.0, 3.0) * edge;
 }
 
 fn water_depth(world: vec3<f32>) -> f32 {
@@ -120,9 +121,7 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
     let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
     let ripple = textureSample(small_wave, wave_sampler, world.xz * 0.45 + vec2<f32>(t * 0.05, -t * 0.03)).rg;
-    // Взбитая вода за машиной: где рябь от объектов круче всего, рваная пена по той же текстуре.
-    let churn = smoothstep(0.12, 0.45, length(wake.yz)) * smoothstep(0.2, 0.7, ripple.y) * 0.55;
-    let foam = max(object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6, churn);
+    let foam = object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6;
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
     color = mix(color, apply_fog(light * 0.92, world), foam);
     return color;

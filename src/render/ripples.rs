@@ -22,10 +22,11 @@ pub const CELLS: u32 = 512;
 pub const CELL: f32 = 0.25;
 /// Шаг симуляции, с.
 const STEP: f32 = 1.0 / 60.0;
-/// Скорость волн, м/с: рябь от машины — волны длиной в метр и меньше.
-const SPEED: f32 = 1.6;
+/// Скорость волн, м/с: с медленными (1,6) след не расходился от пути и лежал «блинчиками»; с 5 м/с за машиной на
+/// 80 км/ч — клин ~13°.
+const SPEED: f32 = 5.0;
 /// Затухание за шаг: кильватер гаснет за несколько секунд.
-const DAMP: f32 = 0.985;
+const DAMP: f32 = 0.99;
 /// Предел шагов за кадр: долгий кадр не догоняется (как шаги физики).
 const MAX_STEPS: usize = 4;
 /// Наибольшая глубина вытеснения, м: глубже вода над моделью не расходится.
@@ -35,7 +36,7 @@ const MAX_SOURCES: usize = 48;
 /// Скачок модели дальше этого за кадр — телепорт (перестановка скриптом, переезд), не движение.
 const JUMP: f32 = 6.0;
 /// Сила вытеснения: доля разницы вытеснения, что уходит в высоту воды.
-const PUSH: f32 = 1.0;
+const PUSH: f32 = 0.6;
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// Текстура показа: высота, наклоны по x и z.
@@ -43,11 +44,12 @@ pub const SHOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 const SHADER: &str = r#"
 struct Sim {
-    // сдвиг чтения в клетках (x, z), число возмущений, доля разницы вытеснения на этот шаг
+    // сдвиг чтения в клетках (x, z), число возмущений, запас
     info: vec4<f32>,
     // (c·dt/dx)², затухание, размер клетки, сила вытеснения
     consts: vec4<f32>,
-    // угол сетки в мире (x, z)
+    // угол сетки в мире (x, z); доли кадра начала и конца шага — источник идёт от прошлого места к нынешнему
+    // по шагам, а не прыжком на первом
     origin: vec4<f32>,
     // на возмущение три вектора: нынешний след (середина x, z, ось x, z), прошлый след, (полудлина, полуширина,
     // погружение сейчас, погружение раньше)
@@ -78,6 +80,12 @@ fn footprint(p: vec2<f32>, pose: vec4<f32>, half: vec2<f32>, depth: f32) -> f32 
     return depth * k;
 }
 
+// След между прошлым и нынешним местом: доля `t` кадра.
+fn pose_at(before: vec4<f32>, now: vec4<f32>, t: f32) -> vec4<f32> {
+    let axis = mix(before.zw, now.zw, t);
+    return vec4<f32>(mix(before.xy, now.xy, t), axis / max(length(axis), 0.0001));
+}
+
 @fragment
 fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let cell = vec2<i32>(frag.xy);
@@ -94,7 +102,11 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let k = s.sources[i * 3u + 2u];
         let reach = length(k.xy) + 1.0;
         if (distance(p, now.xy) > reach && distance(p, before.xy) > reach) { continue; }
-        push = push + (footprint(p, before, k.xy, k.w) - footprint(p, now, k.xy, k.z)) * s.info.w * s.consts.w;
+        let a = pose_at(before, now, s.origin.z);
+        let b = pose_at(before, now, s.origin.w);
+        let da = mix(k.w, k.z, s.origin.z);
+        let db = mix(k.w, k.z, s.origin.w);
+        push = push + (footprint(p, a, k.xy, da) - footprint(p, b, k.xy, db)) * s.consts.w;
     }
     // Вытеснение сдвигает поверхность, а не её скорость: и нынешнюю высоту, и прошлую. Только в нынешнюю — схема
     // считала бы его толчком, и поверхность за шагом шаг уходила бы ещё на столько же (бугор по всему пути).
@@ -400,11 +412,15 @@ impl RipplePass {
         };
         for (i, (_, n, b)) in sources.iter().enumerate() {
             sim.sources[i * 3] = [n.center.x, n.center.y, n.axis.x, n.axis.y];
-            sim.sources[i * 3 + 1] = [b.center.x, b.center.y, b.axis.x, b.axis.y];
+            // Ось следа без знака: прошлую — в ту же сторону, что нынешняя, иначе середина шага её перевернёт.
+            let back = if n.axis.dot(b.axis) < 0.0 { -b.axis } else { b.axis };
+            sim.sources[i * 3 + 1] = [b.center.x, b.center.y, back.x, back.y];
             sim.sources[i * 3 + 2] = [n.half.x.max(b.half.x), n.half.y.max(b.half.y), n.depth, b.depth];
         }
         for step in 0..steps {
-            sim.info = [shift.x as f32, shift.y as f32, sources.len() as f32, 1.0 / steps as f32];
+            sim.info = [shift.x as f32, shift.y as f32, sources.len() as f32, 0.0];
+            sim.origin[2] = step as f32 / steps as f32;
+            sim.origin[3] = (step + 1) as f32 / steps as f32;
             shift = IVec2::ZERO;
             queue.write_buffer(&self.slots[step].0, 0, bytemuck::bytes_of(&sim));
         }
