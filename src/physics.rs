@@ -984,8 +984,14 @@ impl Physics {
 
     /// Задевает ли шар камеры что-нибудь (см. `camera_skip`).
     pub fn camera_sphere_blocked(&self, car: &Car, center: Vec3, radius: f32) -> bool {
+        // Рельеф — своей проверкой по клеткам под шаром: у parry 0.17 шар против `HeightField` проецирует центр
+        // перебором всех треугольников карты (11 мс на пробу, до 21 пробы за кадр — №153). Итог тот же: ближайший
+        // треугольник ближе радиуса.
+        if self.ball_hits_terrain(center, radius) {
+            return true;
+        }
         let at = Isometry3::translation(center.x, center.y, center.z);
-        let wanted = |_: ColliderHandle, c: &Collider| !self.camera_skip(car, c);
+        let wanted = |h: ColliderHandle, c: &Collider| self.terrain != Some(h) && !self.camera_skip(car, c);
         let groups = InteractionGroups::new(Group::ALL, Group::ALL.difference(Group::GROUP_2));
         let mut blocked = false;
         self.q_intersections_with_shape(&at, &Ball::new(radius), QueryFilter::default().groups(groups).predicate(&wanted), |collider| {
@@ -994,6 +1000,19 @@ impl Physics {
             !blocked
         });
         blocked
+    }
+
+    /// Ближе ли рельеф к точке, чем `radius`: только треугольники клеток под коробкой шара.
+    fn ball_hits_terrain(&self, center: Vec3, radius: f32) -> bool {
+        let Some(c) = self.terrain.and_then(|h| self.colliders.get(h)) else { return false };
+        let Some(hf) = c.shape().as_heightfield() else { return false };
+        let local = c.position().inverse_transform_point(&Point3::new(center.x, center.y, center.z));
+        let aabb = Aabb::from_half_extents(local, Vector3::repeat(radius));
+        let mut hit = false;
+        hf.map_elements_in_local_aabb(&aabb, &mut |_, tri| {
+            hit = hit || tri.distance_to_local_point(&local, true) <= radius;
+        });
+        hit
     }
 
     /// Первая неподвижная преграда на луче (рельеф, дороги, постройки): подвижные тела — машины,
