@@ -522,7 +522,7 @@ impl LocalMapView {
     }
 
     /// `LocalChartWnd::FullUpdate`: туман дорисован, картинка, машина игрока, значки, имена, метки.
-    fn full_update(&mut self, ui: &Ui, drive: &Drive, _game: &Game) {
+    fn full_update(&mut self, ui: &mut Ui, drive: &Drive, _game: &Game) {
         let Some(script) = drive.script.as_ref() else { return };
         script.shared.borrow_mut().levels.update_bg(&self.level);
         let sh = script.shared.borrow();
@@ -610,9 +610,11 @@ impl LocalMapView {
     }
 
     /// `UpdateNavPointMarks`: метки этой карты, только пока игрок на ней.
-    fn update_nav_marks(&mut self, ui: &Ui, drive: &Drive) {
+    fn update_nav_marks(&mut self, ui: &mut Ui, drive: &Drive) {
         self.nav_marks.clear();
         self.user_location = None;
+        let chart = self.chart;
+        ui.tip_areas.retain(|a| a.0 != chart);
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
         let ctx = crate::journal::Ctx { quests: &script.quests, world: &sh.world, level: &self.current };
@@ -624,7 +626,17 @@ impl LocalMapView {
         for np in sh.journal.level_points(&self.level) {
             let Some(p) = sh.journal.point_coordinate(&ctx, np) else { continue };
             let (x, y) = world_to_chart(&client, self.north, self.size, p);
-            self.nav_marks.push(NavMark { id: np.id, kind: np.kind, rect: Rect::new(x - NAV_SIZE * 0.5, y - NAV_SIZE * 0.5, NAV_SIZE, NAV_SIZE) });
+            let rect = Rect::new(x - NAV_SIZE * 0.5, y - NAV_SIZE * 0.5, NAV_SIZE, NAV_SIZE);
+            // `NavPointMarkWnd::GetTooltipForNp`: у квеста — краткое описание (`GetBriefDiz`; у поручения — с
+            // подстановкой его данных, как в журнале), у своей метки — строка `NavPoint`.
+            let tip = match np.quest {
+                Some(q) if crate::journal::is_dynamic(q) => sh.journal.dynamic.get(&(q - crate::journal::DYNAMIC)).map(|d| ui.format(&d.info.brief, &d.params)),
+                Some(q) => script.quests.quests.list.get(q as usize).and_then(|qq| sh.journal.infos.get(&qq.name)).map(|i| i.brief.clone()),
+                None if np.kind == NavKind::UserLocation => Some(ui.string("NavPoint")),
+                None => None,
+            };
+            ui.tip_areas.push((chart, rect, tip.unwrap_or_default()));
+            self.nav_marks.push(NavMark { id: np.id, kind: np.kind, rect });
         }
         self.seen = Some((sh.levels.version, sh.journal.version));
     }
