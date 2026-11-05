@@ -107,7 +107,12 @@ pub struct Graphics {
     /// Дальность детальных теней, м ([`SHADOW_DIST_MIN`]…[`SHADOW_DIST_MAX`]): до неё солнечные тени — каскадами не
     /// крупнее ближнего (`render::cascade_splits`); дальше — один каскад до конца теней. Меньшее — как до опции.
     pub shadow_distance: u32,
+    /// Тени от облаков (№170, у оригинала нет): номер в [`CLOUD_SHADOWS`] — выкл, слабые, сильные.
+    pub cloud_shadows: u32,
 }
+
+/// Доля прямого солнца, которую снимает облако, по значениям опции «Тени от облаков» (`render/cloudshadow.rs`).
+pub const CLOUD_SHADOWS: [f32; 3] = [0.0, 0.35, 0.6];
 
 /// Пределы силы Ground Ambient, %; строка окна — флажок и ползунок, как у лучей (пользователь 02.11.2026). До 200% —
 /// №124 (пользователь 03.11.2026); 100 — общий свет моделей наполовину от земли, 200 — целиком (№126); по умолчанию — 125 (№132).
@@ -140,7 +145,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT }
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1 }
     }
 }
 
@@ -220,6 +225,13 @@ pub const CHOICES: &[Choice] = &[
         values: &["Оригинальный", "Объёмный"],
         get: |g| (g.fog == Fog::Volumetric) as usize,
         set: |g, i| g.fog = if i == 1 { Fog::Volumetric } else { Fog::Original },
+        allowed: always,
+    },
+    Choice {
+        key: "exm_cloud_shadows",
+        values: &["Выкл", "Слабые", "Сильные"],
+        get: |g| (g.cloud_shadows as usize).min(CLOUD_SHADOWS.len() - 1),
+        set: |g, i| g.cloud_shadows = i.min(CLOUD_SHADOWS.len() - 1) as u32,
         allowed: always,
     },
 ];

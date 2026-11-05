@@ -49,6 +49,10 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_fog", "Туман"),
     ("exm_fog.0", "Оригинальный"),
     ("exm_fog.1", "Объёмный"),
+    ("exm_cloud_shadows", "Тени от облаков"),
+    ("exm_cloud_shadows.0", "Выкл"),
+    ("exm_cloud_shadows.1", "Слабые"),
+    ("exm_cloud_shadows.2", "Сильные"),
     // Строки «флажок + ползунок» и прочее окна видео.
     ("gfx.ambient", "Ground Ambient"),
     ("gfx.god_rays", "Сумеречные лучи"),
