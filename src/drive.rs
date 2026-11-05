@@ -3042,6 +3042,9 @@ impl Drive {
                 return 0.0;
             }
         }
+        if agent == Agent::Wave && self.player_wave_spares(attacker, self.belong(victim, level)) {
+            return 0.0;
+        }
         if !self.net_hurt(victim, part, raw, kind, attacker, agent, hit) {
             return 0.0;
         }
@@ -4291,6 +4294,10 @@ impl Drive {
             if self.relations.borrow().value(self.belong(a, level), level.targets[target].belong) >= 3.0 {
                 return;
             }
+        }
+        // Волна «бьёт всех» (`friends`) — только у волн; своя волна игрока союзную турель не трогает (#95).
+        if friends && self.player_wave_spares(attacker, level.targets[target].belong) {
+            return;
         }
         let belong = level.targets[target].belong;
         if self.credited(attacker) && belong != self.player.belong && self.target_health[target] > 0.0 {
@@ -6456,6 +6463,13 @@ impl Drive {
     /// `GE_RELATION_CHANGED` для триггеров и поручений (провал квестов её городов), а первый город,
     /// где игрока терпят, даёт квест на мир с ней.
     fn lose_reputation(&mut self, victim: i32, share: f32, victim_id: Option<i32>) {
+        // Союзника игрока (`RS_ALLY`) урон от игрока не портит — отступление от оригинала по образцу Community
+        // Remaster (решение пользователя 05.11.2026, #95): у оригинала `DecToleranceWhenDamageFromPlayerInflicted`
+        // списывает и с союзника, и волна своих ракет (она бьёт всех) роняла Серсери (1026) в нейтралы, а там и во
+        // враги. Скрипты (`SetTolerance`, `IncTolerance`) отношения союзника меняют, как прежде.
+        if self.tolerance(victim, self.player.belong) >= game::ALLY {
+            return;
+        }
         // В катсцене урон репутацию не трогает: `Chassis::_OnHealthValueBeforeApplyModifier` и
         // `StaticAutoGun` зовут списание только при `GetCurGameMode() != GS_CINEMATIC` (r1m3: Лиса в
         // ролике кражи диска таранит машину игрока, issue #30).
@@ -6490,6 +6504,13 @@ impl Drive {
                 None => sh.world.dynamic.relation_changes.push(victim),
             }
         }
+    }
+
+    /// Волну игрока (снаряд его орудия; в сети — и другого игрока) не получают ни сам игрок, ни машины и турели
+    /// группировок, союзных ему (`RS_ALLY` и свои). Отступление от оригинала (решение пользователя 05.11.2026, #95):
+    /// у оригинала волна `BlastWave` бьёт всех, и своя ракета вплотную ранила игрока и союзников.
+    fn player_wave_spares(&self, attacker: Option<Who>, victim_belong: i32) -> bool {
+        self.credited(attacker) && self.tolerance(victim_belong, self.player.belong) >= game::ALLY
     }
 
     /// Кто это в бою: машина по номеру реестра.
