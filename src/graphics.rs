@@ -179,6 +179,15 @@ fn always(_: usize) -> bool {
 
 pub const CHOICES: &[Choice] = &[
     Choice { key: "exm_sun", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
+    // Сразу за «Солнцем»: строки «флажок + ползунок» под ним (лучи, детальные тени — `INLINE_ROWS`) встают перед этой,
+    // так что в окне она — под «Детальными тенями» (просьба пользователя 05.11.2026).
+    Choice {
+        key: "exm_cloud_shadows",
+        values: &["Выкл", "Слабые", "Сильные"],
+        get: |g| (g.cloud_shadows as usize).min(CLOUD_SHADOWS.len() - 1),
+        set: |g, i| g.cloud_shadows = i.min(CLOUD_SHADOWS.len() - 1) as u32,
+        allowed: always,
+    },
     Choice {
         key: "exm_reflections",
        
@@ -225,13 +234,6 @@ pub const CHOICES: &[Choice] = &[
         values: &["Оригинальный", "Объёмный"],
         get: |g| (g.fog == Fog::Volumetric) as usize,
         set: |g, i| g.fog = if i == 1 { Fog::Volumetric } else { Fog::Original },
-        allowed: always,
-    },
-    Choice {
-        key: "exm_cloud_shadows",
-        values: &["Выкл", "Слабые", "Сильные"],
-        get: |g| (g.cloud_shadows as usize).min(CLOUD_SHADOWS.len() - 1),
-        set: |g, i| g.cloud_shadows = i.min(CLOUD_SHADOWS.len() - 1) as u32,
         allowed: always,
     },
 ];
