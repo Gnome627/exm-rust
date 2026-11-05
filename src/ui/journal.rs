@@ -34,8 +34,7 @@ const DIZ_SPACE_Y: f32 = 10.0;
 /// Фильтр итогов (`TakSebeQuestLogWnd`: младшее слово `m_filter`).
 const FILTER_ACTIVE: u16 = 1;
 const FILTER_ALL: u16 = 7;
-/// Строка списка с флажком (`CheckButton::AuxInfo`, раскладка HD): значок, поля, цвета.
-const CHECK_ICO: f32 = 22.0;
+/// Строка списка с флажком (`CheckButton::AuxInfo`): поля, цвета; значок — `checkButtonIcoSz` раскладки.
 const CHECK_SPACE_X: f32 = 5.0;
 const CHECK_SPACE_Y: f32 = 3.0;
 const CHECK_SEL: u32 = 0xFF40_4040;
@@ -233,8 +232,8 @@ impl CheckList {
     /// `AddButtonByName` (`CheckButton::SetUp`): значок, справа текст по ширине.
     fn add(&mut self, ui: &Ui, name: &str, full: &str) -> usize {
         let w = ui.wnds[self.wnd].client().w;
-        let ico_h = CHECK_SPACE_Y + CHECK_ICO;
-        let (lines, th) = measure(ui, 0, full, w - CHECK_SPACE_X - CHECK_ICO);
+        let ico_h = CHECK_SPACE_Y + crate::ui::layout::get().check_ico;
+        let (lines, th) = measure(ui, 0, full, w - CHECK_SPACE_X - crate::ui::layout::get().check_ico);
         let h = CHECK_SPACE_Y * 2.0 + th.max(ico_h);
         self.items.push(CheckItem { name: name.to_string(), full: full.to_string(), lines, h });
         self.items.len() - 1
@@ -276,9 +275,9 @@ impl CheckList {
         let mut top = client.y - self.scroll;
         for (i, it) in self.items.iter().enumerate() {
             let sel = self.sel == Some(i);
-            let ico = Rect::new(client.x - original.x, top - original.y + CHECK_SPACE_Y, CHECK_ICO, CHECK_SPACE_Y + CHECK_ICO);
+            let ico = Rect::new(client.x - original.x, top - original.y + CHECK_SPACE_Y, crate::ui::layout::get().check_ico, CHECK_SPACE_Y + crate::ui::layout::get().check_ico);
             ui.imaged(original, &clip, &ico, 0xFFFF_FFFF, self.ico[if sel { 0 } else { 1 }].clone(), [0.0, 0.0, 1.0, 1.0], out);
-            let x = client.x + CHECK_ICO + CHECK_SPACE_X;
+            let x = client.x + crate::ui::layout::get().check_ico + CHECK_SPACE_X;
             draw_lines(ui, 0, &it.lines, (x, top + CHECK_SPACE_Y), if sel { CHECK_SEL } else { CHECK_UNSEL }, text::TF_LEFT, 0.0, &clip, out);
             top += it.h;
         }
@@ -391,7 +390,7 @@ impl QuestLogView {
 
     /// `TakSebeQuestLogWnd::GameDataSetup`.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<QuestLogView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\taksebequestlog.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "taksebequestlog.xml"), panel)?;
         let list_pat = ui.find(wnd, "lstQuests")?;
         let list_wnd = ui.from_pattern(list_pat, "QuestItemList");
         let diz_pat = ui.find(wnd, "wndQuestDiz")?;
@@ -415,7 +414,7 @@ impl QuestLogView {
             }
         }
         // Квестовые предметы (`QuestItemsWnd`, отдельное окно `IW_WND_QUEST_ITEMS`).
-        let items_wnd = ui.load(game, "data\\if\\dialogs_16_9\\questitemswnd.xml", wnd);
+        let items_wnd = ui.load(game, &crate::ui::layout::dialog(game, "questitemswnd.xml"), wnd);
         let items_list = items_wnd.and_then(|w| ui.find(w, "wndItemsList")).map(|p| CheckList::new(ui, p));
         let items_diz = items_wnd.and_then(|w| ui.find(w, "wndDiz")).map(|d| TextBox::new(ui, d));
         // Картинка предмета — `ContextModelWnd` из образца (`QuestItemsWnd::GameDataSetup`): первым ребёнком окна.
@@ -1054,7 +1053,7 @@ struct StatsView {
 
 impl StatsView {
     fn new(game: &Game, ui: &mut Ui, journal: usize) -> Option<StatsView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\statswnd.xml", journal)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "statswnd.xml"), journal)?;
         let pattern = ui.find(wnd, "statsList")?;
         let list = ui.from_pattern(pattern, "StatsList");
         ui.wnds[list].caption.clear();
@@ -1169,8 +1168,6 @@ impl StatsView {
 const REP_FRIEND: u32 = 0xFF23_781B;
 const REP_ENEMY: u32 = 0xFF9C_2621;
 const REP_PEACE_AVAILABLE: u32 = 0xFF00_FF00;
-/// Промежуток между кнопками (`reputationListSpace` раскладки `s_uiLayoutWide`).
-const REP_SPACE: f32 = 4.0;
 /// Кнопок в ряду (`AuxRPanel::NUM_SLOTS`).
 const REP_SLOTS: usize = 2;
 
@@ -1195,7 +1192,7 @@ struct ReputationView {
 
 impl ReputationView {
     fn new(game: &Game, ui: &mut Ui, journal: usize) -> Option<ReputationView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\reputationwnd.xml", journal)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "reputationwnd.xml"), journal)?;
         let pattern_list = ui.find(wnd, "reputationList")?;
         let list = ui.from_pattern(pattern_list, "ReputationList");
         ui.move_first(wnd, list);
@@ -1235,8 +1232,8 @@ impl ReputationView {
             }
             for (i, &belong) in clans.iter().enumerate() {
                 let mut w = row.clone();
-                w.bounds.x = (REP_SPACE + w.bounds.w) * (i % REP_SLOTS) as f32;
-                w.bounds.y = (REP_SPACE + w.bounds.h) * (i / REP_SLOTS) as f32;
+                w.bounds.x = (crate::ui::layout::get().reputation_list_space + w.bounds.w) * (i % REP_SLOTS) as f32;
+                w.bounds.y = (crate::ui::layout::get().reputation_list_space + w.bounds.h) * (i / REP_SLOTS) as f32;
                 let wnd = ui.add(w, self.list);
                 let clan = format!("Belong_{belong}");
                 let mut iw = ico.clone();
@@ -1291,7 +1288,7 @@ struct EncView {
 
 impl EncView {
     fn new(game: &Game, ui: &mut Ui, journal: usize) -> Option<EncView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\encyclopaediawnd.xml", journal)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "encyclopaediawnd.xml"), journal)?;
         let mut combo = super::combo::Combo::from_pattern(ui, ui.find(wnd, "comboThemes"));
         // `InitThemes`: темы по порядку, выбрана первая.
         combo.items = crate::journal::THEMES.iter().enumerate().map(|(i, t)| (i as i32, t.to_string(), ui.string(t))).collect();
@@ -1454,14 +1451,14 @@ pub struct JournalView {
 impl JournalView {
     /// `JournalWnd::GameDataSetup`: кнопки вкладок, окна вкладок (`IW_WND_HISTORY`, `IW_WND_BOOKS`).
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<JournalView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\journalwnd.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "journalwnd.xml"), panel)?;
         let buttons = JOURNAL_TABS.iter().map(|t| ui.find(wnd, &format!("btn{t}"))).collect();
-        let history = ui.load(game, "data\\if\\dialogs_16_9\\historywnd.xml", wnd).and_then(|h| {
+        let history = ui.load(game, &crate::ui::layout::dialog(game, "historywnd.xml"), wnd).and_then(|h| {
             let txt = ui.find(h, "txt")?;
             ui.detach(h);
             Some((h, TextBox::new(ui, txt)))
         });
-        let books = ui.load(game, "data\\if\\dialogs_16_9\\bookswnd.xml", wnd).and_then(|b| {
+        let books = ui.load(game, &crate::ui::layout::dialog(game, "bookswnd.xml"), wnd).and_then(|b| {
             let text = ui.find(b, "wndBookText")?;
             let list = CheckList::new(ui, ui.find(b, "bookList")?);
             ui.move_first(b, list.wnd);

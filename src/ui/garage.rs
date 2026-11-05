@@ -291,7 +291,7 @@ impl GarageView {
 
     /// Собрать окна — отцепленными от панели.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<GarageView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\garagewnd.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "garagewnd.xml"), panel)?;
         let mut buttons = Vec::new();
         for (name, tex) in GARAGE_BUTTONS {
             let Some(b) = ui.find(wnd, name) else { continue };
@@ -308,8 +308,8 @@ impl GarageView {
         // Списки кабин и кузовов: окно `CBList` и заготовка строки (`CBButton::LoadPattern`).
         let mut lists = Vec::new();
         for (kind, file) in [(TradeKind::Cabin, "cabinbutton.xml"), (TradeKind::Basket, "basketbutton.xml")] {
-            let Some(l) = ui.load(game, "data\\if\\dialogs_16_9\\cblist.xml", wnd) else { continue };
-            let Some(pattern) = ui.load(game, &format!("data\\if\\dialogs_16_9\\{file}"), l) else { continue };
+            let Some(l) = ui.load(game, &crate::ui::layout::dialog(game, "cblist.xml"), wnd) else { continue };
+            let Some(pattern) = ui.load(game, &crate::ui::layout::dialog(game, &file), l) else { continue };
             ui.detach(pattern);
             ui.detach(l);
             let (prev, next) = (ui.find(l, "btnPrev"), ui.find(l, "btnNext"));
@@ -328,7 +328,7 @@ impl GarageView {
         let left_view = super::vehicle::VehicleView::new(game, ui, panel, "characteristicwnd_left.xml", true);
         let left = left_view.as_ref().map(|v| v.wnd);
         // Сделка.
-        let trade = ui.load(game, "data\\if\\dialogs_16_9\\znayukakprodatwnd.xml", panel).map(|t| {
+        let trade = ui.load(game, &crate::ui::layout::dialog(game, "znayukakprodatwnd.xml"), panel).map(|t| {
             // Кнопки, цены и значки нижней полосы едут вместе с ней: анимации показа и скрытия в заготовке есть только у
             // её фона (`wndBottomPanel`), и без этого они стояли бы на месте, пока фон уезжает, и пропадали в конце.
             if let Some(bottom) = ui.find(t, "wndBottomPanel") {
@@ -360,7 +360,7 @@ impl GarageView {
             Showroom { wnd: w, price: f("wndPrice"), prev: f("btnPrev"), next: f("btnNext"), buy: f("btnBuy"), exit: f("btnCancel"), list: Vec::new(), cur: -1, skin_prev: f("btnSkinPrev"), skin_next: f("btnSkinNext"), shown: -1, skin: -1 }
         });
         // Окно скинов (`SkinsWnd::GameDataSetup`): листать, купить, цена.
-        let skins = ui.load(game, "data\\if\\dialogs_16_9\\skinswnd.xml", wnd).map(|w| {
+        let skins = ui.load(game, &crate::ui::layout::dialog(game, "skinswnd.xml"), wnd).map(|w| {
             let f = |n: &str| ui.find(w, n);
             let (prev, next, buy, price) = (f("btnPrev"), f("btnNext"), f("btnBuy"), f("wndPrice"));
             // Кнопки окна — рамками (`btnIsImaged="0"`): их рисует общая отрисовка окон.
@@ -372,7 +372,7 @@ impl GarageView {
         let origin = (ui.wnds[wnd].bounds.x, ui.wnds[wnd].bounds.y);
         let mut services = Vec::new();
         for (service, button) in [(Service::Refuel, "btnRefuelList"), (Service::Repair, "btnRepairList"), (Service::Recharge, "btnRechargeList")] {
-            let Some(l) = ui.load(game, "data\\if\\dialogs_16_9\\servicelist.xml", wnd) else { continue };
+            let Some(l) = ui.load(game, &crate::ui::layout::dialog(game, "servicelist.xml"), wnd) else { continue };
             let Some(pattern) = ui.find(l, "wndPattern") else { continue };
             let base = ui.wnds[pattern].bounds;
             let mut pattern_parts = [0; 11];

@@ -11,8 +11,6 @@ use crate::dialogs::Conversation;
 use crate::game::Game;
 use crate::world::World;
 
-/// Промежуток между кнопками людей (`UiLayout::npcListSpace` раскладки HD).
-const NPC_LIST_SPACE: f32 = 8.0;
 /// Промежуток между ответами игрока (`PlayerRepliesListBoxWnd::AuxInfo::m_space`).
 const REPLY_SPACE: f32 = 7.0;
 /// Цвет ответа под мышью (`PlayerReplyButton::AuxInfo::m_selectColor`).
@@ -63,7 +61,7 @@ pub struct BarView {
 impl BarView {
     /// `BarDlg::GameDataSetup` → `NpcList::CreateFromPattern` → `NpcButton::LoadPattern`.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<BarView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\bardlg.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "bardlg.xml"), panel)?;
         let list = ui.find(wnd, "wndNpcList")?;
         ui.wnds[list].class = "NpcList".into();
         let grab = |ui: &mut Ui, name: &str, anchor: Option<(f32, f32)>| -> Option<usize> {
@@ -124,7 +122,7 @@ impl BarView {
             c.retain(|&x| x != wnd);
             c.push(wnd);
             ui.wnds[wnd].bounds.y = y;
-            y += ui.wnds[wnd].bounds.h + NPC_LIST_SPACE;
+            y += ui.wnds[wnd].bounds.h + crate::ui::layout::get().npc_list_space;
             // Дети в порядке `CreateChildren` (последний рисуется первым): портрет, подложка
             // портрета, кнопка имени, подложка имени.
             let mut kids = Vec::new();
@@ -243,7 +241,7 @@ impl TalkView {
     /// `TalkWithNpcDlg::GameDataSetup`: окно разговора из заготовок (`ConversationWnd::CreateFromPattern`),
     /// деньги игрока (`PlayerMoneyWnd` окна разговора) и раскладка по панелям (`FillPanels`).
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<TalkView> {
-        let dlg = ui.load(game, "data\\if\\dialogs_16_9\\talkwithnpcdlg.xml", panel)?;
+        let dlg = ui.load(game, &crate::ui::layout::dialog(game, "talkwithnpcdlg.xml"), panel)?;
         let top = ui.find(dlg, "wndTopPanel")?;
         let bottom = ui.find(dlg, "wndBottomPanel")?;
         let conv_pat = ui.find(dlg, "wndConversation")?;
@@ -268,7 +266,7 @@ impl TalkView {
         let portrait = npc_image.map(|w| super::model::ModelWnd::npc(ui, w));
         let default_bg = npc_image.and_then(|w| ui.wnds[w].image.clone());
         let name = ui.find(dlg, "lblNpcName");
-        let money_wnd = ui.load(game, "data\\if\\dialogs_16_9\\playermoneywndinnpcdialog.xml", dlg);
+        let money_wnd = ui.load(game, &crate::ui::layout::dialog(game, "playermoneywndinnpcdialog.xml"), dlg);
         let money = money_wnd.and_then(|m| ui.find(m, "wndValue"));
         // `FillPanels`: портрет и имя — на верхнюю панель, прочее — на нижнюю, каждый первым.
         for c in ui.wnds[dlg].children.clone() {

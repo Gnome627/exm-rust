@@ -6,12 +6,21 @@
 use super::super::scroll::ScrollBar;
 use super::*;
 
-/// Портрет строки и шаг строк списка.
-const FACE: f32 = 56.0;
-const ROW_STEP: f32 = FACE + 6.0;
-/// Между окном игроков и меню.
-const GAP: f32 = 16.0;
-const BOX: f32 = 32.0;
+/// Портрет строки и шаг строк списка; окно своё (у оригинала нет) — числа в единицах HD CR, в интерфейсе оригинала
+/// ужаты (#96).
+fn face() -> f32 {
+    56.0 * crate::ui::layout::own_scale()
+}
+fn row_step() -> f32 {
+    face() + 6.0 * crate::ui::layout::own_scale()
+}
+/// Между окном игроков и меню; флажок.
+fn gap() -> f32 {
+    16.0 * crate::ui::layout::own_scale()
+}
+fn box_sz() -> f32 {
+    32.0 * crate::ui::layout::own_scale()
+}
 
 /// Окно игроков: рамка, область строк (её края режут строки при рисовании), полоса и места строк без прокрутки.
 pub(super) struct NetPlayersWnd {
@@ -23,7 +32,7 @@ pub(super) struct NetPlayersWnd {
 
 impl NetPlayersWnd {
     pub(super) fn new(ui: &mut Ui) -> NetPlayersWnd {
-        let mut w = blank("Wnd", Rect::new(0.0, 0.0, GAME_MENU_W, 630.0), WS_IS_VISIBLE | 0x4E00, "PaneMenu");
+        let mut w = blank("Wnd", Rect::new(0.0, 0.0, game_menu_w(), crate::ui::layout::get().game_menu_sz.1), WS_IS_VISIBLE | 0x4E00, "PaneMenu");
         w.parent = None;
         let wnd = ui.wnds.len();
         ui.wnds.push(w);
@@ -37,7 +46,7 @@ impl Menu {
         !self.net_players.is_empty() && self.cur == self.min && self.tree.at(&self.cur).name != "DeathMenu"
     }
 
-    /// Окно игроков заново — после раскладки меню (`gm` — её окно, уже на месте): той же высоты, слева через `GAP`.
+    /// Окно игроков заново — после раскладки меню (`gm` — её окно, уже на месте): той же высоты, слева через `gap()`.
     pub(super) fn layout_net_players(&mut self) {
         let nw = self.net.wnd;
         for c in self.ui.wnds[nw].children.clone() {
@@ -56,7 +65,7 @@ impl Menu {
         let base_x = frame_w + 18.0;
         // Ширина — как у меню, а подпись флажка шире — по ней.
         let (check, text, on) = if self.net_guest { ("checkCoopTeleport", tr("netplayers.teleport"), self.settings.coop_teleport) } else { ("checkCoopTriggers", tr("netplayers.triggers"), self.settings.coop_triggers) };
-        let width = GAME_MENU_W.max(base_x * 2.0 + BOX + 10.0 + self.ui.measure(text, 0, 0, 0.0).0 + 8.0);
+        let width = game_menu_w().max(base_x * 2.0 + box_sz() + 10.0 + self.ui.measure(text, 0, 0, 0.0).0 + 8.0);
         self.ui.wnds[nw].bounds.w = width;
         let base_w = width - base_x * 2.0;
         let line_h = self.ui.panes.get("PaneLineMenu").and_then(|p| p.frame[0]).map_or(3.0, |f| self.ui.frames[f].bar_width);
@@ -81,9 +90,9 @@ impl Menu {
         line(self, y);
         let list_top = y + line_h + 12.0;
         // Высота — как у меню, но не меньше двух строк списка; снизу — черта, флажок и поля меню.
-        let footer = 12.0 + line_h + 12.0 + BOX + frame_w + 30.0;
+        let footer = 12.0 + line_h + 12.0 + box_sz() + frame_w + 30.0;
         let g = self.ui.wnds[gm].bounds;
-        let height = g.h.max(list_top + ROW_STEP * 2.0 + footer);
+        let height = g.h.max(list_top + row_step() * 2.0 + footer);
         let list_h = height - list_top - footer;
         let list = self.ui.add(blank("Wnd", Rect::new(base_x, list_top, base_w, list_h), WS_NOFRAME | WS_IS_VISIBLE, "defaultWnd"), nw);
         self.ui.move_first(nw, list);
@@ -91,22 +100,22 @@ impl Menu {
         // Полоса — только когда строки не влезают; тогда строки уже на её ширину.
         let n = self.net_players.len() as f32;
         let pos = self.net.bar.pos();
-        self.net.bar.set_content(list_h, n * ROW_STEP - 6.0);
+        self.net.bar.set_content(list_h, n * row_step() - 6.0);
         self.net.bar.set_pos(pos);
         let row_w = if self.net.bar.enabled() { base_w - self.scroll_pane.as_ref().map_or(0.0, |p| p.width()) - 6.0 } else { base_w };
         // Строка: портрет слева, справа ник и под ним идентификатор со статусом.
         for (i, (nick, pid, on, avatar)) in self.net_players.clone().into_iter().enumerate() {
-            let top = i as f32 * ROW_STEP;
-            self.avatar_portrait(&avatar, Rect::new(0.0, top, FACE, FACE), list);
+            let top = i as f32 * row_step();
+            self.avatar_portrait(&avatar, Rect::new(0.0, top, face(), face()), list);
             let gray = if on { "" } else { "@ff8f8f8f" };
             let status = tr(if on { "netplayers.in_game" } else { "netplayers.off" });
             let (_, th) = self.ui.measure(&nick, 0, 0, 0.0);
-            let text_y = top + (FACE - th * 2.0 - 4.0) * 0.5;
-            let (a, _) = label(self, format!("{gray}{nick}"), FACE + 10.0, text_y, list);
-            let (b, _) = label(self, format!("{gray}({pid}) — {status}"), FACE + 10.0, text_y + th + 4.0, list);
+            let text_y = top + (face() - th * 2.0 - 4.0) * 0.5;
+            let (a, _) = label(self, format!("{gray}{nick}"), face() + 10.0, text_y, list);
+            let (b, _) = label(self, format!("{gray}({pid}) — {status}"), face() + 10.0, text_y + th + 4.0, list);
             for id in [a, b] {
                 let r = &mut self.ui.wnds[id].bounds;
-                r.w = r.w.min(row_w - FACE - 10.0);
+                r.w = r.w.min(row_w - face() - 10.0);
             }
         }
         // Все дети области — окна строк (с портретами); места без прокрутки — для `net_scroll_apply`.
@@ -116,16 +125,16 @@ impl Menu {
         let mut y = list_top + list_h + 12.0;
         line(self, y);
         y += line_h + 12.0;
-        let mut c = blank("CheckWnd", Rect::new(base_x, y, BOX, BOX), WS_IS_VISIBLE | WS_NOFRAME, "defaultCheckUnchecked");
+        let mut c = blank("CheckWnd", Rect::new(base_x, y, box_sz(), box_sz()), WS_IS_VISIBLE | WS_NOFRAME, "defaultCheckUnchecked");
         c.name = check.into();
         c.pane_flags = 1;
         let cid = self.ui.add(c, nw);
         self.widgets.insert(cid, Widget { kind: Kind::Check(on), caption: String::new(), images: None, id: 0 });
         let (_, th) = self.ui.measure(text, 0, 0, 0.0);
-        label(self, text.into(), base_x + BOX + 10.0, y + (BOX - th) * 0.5, nw);
+        label(self, text.into(), base_x + box_sz() + 10.0, y + (box_sz() - th) * 0.5, nw);
         // На экране: слева от меню, верх вровень с ним; рядом с меню в корне.
         let b = &mut self.ui.wnds[nw].bounds;
-        (b.x, b.y, b.h) = (g.x - GAP - width, g.y, height);
+        (b.x, b.y, b.h) = (g.x - gap() - width, g.y, height);
         let root = self.ui.root;
         let at = self.ui.wnds[root].children.iter().position(|&c| c == gm).map_or(0, |i| i + 1);
         self.ui.wnds[nw].parent = Some(root);
@@ -167,7 +176,7 @@ impl Menu {
                 was
             }
             "wheel" if list.is_some_and(|r| inside(&r, x, y)) => {
-                b.set_pos(b.pos() - steps.signum() * ROW_STEP);
+                b.set_pos(b.pos() - steps.signum() * row_step());
                 true
             }
             _ => false,
@@ -216,7 +225,7 @@ mod tests {
         m.open_game_menu(&game, "main");
         let (g, n) = (m.ui.screen_rect(m.game_wnd), m.ui.screen_rect(m.net.wnd));
         assert!(m.ui.wnds[m.net.wnd].parent.is_some(), "окно игроков показано");
-        assert!((n.x + n.w + GAP - g.x).abs() < 0.5 && (n.y - g.y).abs() < 0.5 && n.h >= g.h - 0.5, "{n:?} {g:?}");
+        assert!((n.x + n.w + gap() - g.x).abs() < 0.5 && (n.y - g.y).abs() < 0.5 && n.h >= g.h - 0.5, "{n:?} {g:?}");
         assert!(m.net_bar_rect().is_none(), "двое влезают — полосы нет");
         let id = m.widgets.keys().copied().find(|&i| m.ui.wnds[i].name == "checkCoopTriggers").expect("флажок");
         assert!(m.ui.is_under(id, m.net.wnd) && !m.ui.is_under(id, m.game_wnd));
@@ -241,7 +250,7 @@ mod tests {
         let first = m.net.rows[0].0;
         let y0 = m.ui.screen_rect(first).y;
         m.mouse(&game, list.x + 10.0, list.y + 10.0, "wheel", -1.0);
-        assert!((y0 - m.ui.screen_rect(first).y - ROW_STEP).abs() < 0.5, "колесо — на строку");
+        assert!((y0 - m.ui.screen_rect(first).y - row_step()).abs() < 0.5, "колесо — на строку");
         let pos = m.net.bar.pos();
         m.mouse(&game, bar.x + bar.w * 0.5, bar.y + bar.h - 2.0, "down", 0.0);
         m.mouse(&game, bar.x + bar.w * 0.5, bar.y + bar.h - 2.0, "up", 0.0);

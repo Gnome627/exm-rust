@@ -193,12 +193,7 @@ struct RadarItem {
     angle: f32,
 }
 
-/// Числа радара для интерфейса CR (`s_uiLayoutWide`): середина вращения, радиус, конус камеры,
-/// подсветка; радиус обзора по умолчанию (`defaultRadarScanRadius`).
-const RADAR_CENTER: f32 = 104.0;
-const RADAR_RADIUS: f32 = 79.0;
-const RADAR_CAMERA_SIGHT: (f32, f32) = (205.0, 103.0);
-const RADAR_HIGHLIGHT: (f32, f32) = (6.0, 211.0);
+/// Радиус обзора радара по умолчанию (`defaultRadarScanRadius`); прочие числа радара — `layout::UiLayout`.
 const RADAR_DEFAULT_SCAN: f32 = 500.0;
 
 const RADAR_ICONS: [&str; 24] = [
@@ -310,7 +305,7 @@ impl Radar {
                 (crate::journal::NavKind::UserLocation, false) => (21, (12.0, 12.0)),
             };
             let at = Self::to_radar(c, scan, heading, far);
-            let angle = -(RADAR_CENTER - at.0).atan2(RADAR_CENTER - at.1);
+            let angle = -(crate::ui::layout::get().radar_center - at.0).atan2(crate::ui::layout::get().radar_center - at.1);
             self.nav_points.push(RadarItem { texture: self.icons[ico].clone(), at, size, angle });
             by_kind[kind as usize] = Some(c.length());
         }
@@ -335,8 +330,8 @@ impl Radar {
         let c = if edge { c.normalize_or_zero() * scan } else { c };
         let (sn, cs) = heading.sin_cos();
         let forward = c.z * cs + c.x * sn;
-        let x = (c.x * cs - c.z * sn) / scan * RADAR_RADIUS + RADAR_CENTER;
-        let y = -forward / scan * RADAR_RADIUS + RADAR_CENTER;
+        let x = (c.x * cs - c.z * sn) / scan * crate::ui::layout::get().radar_radius + crate::ui::layout::get().radar_center;
+        let y = -forward / scan * crate::ui::layout::get().radar_radius + crate::ui::layout::get().radar_center;
         (x, y)
     }
 
@@ -351,7 +346,7 @@ impl Radar {
             .into_iter()
             .map(|(dir, ico)| {
                 let at = Self::to_radar(dir, scan, heading, true);
-                RadarItem { texture: self.icons[ico].clone(), at, size: (8.0, 16.0), angle: -(RADAR_CENTER - at.0).atan2(RADAR_CENTER - at.1) }
+                RadarItem { texture: self.icons[ico].clone(), at, size: (8.0, 16.0), angle: -(crate::ui::layout::get().radar_center - at.0).atan2(crate::ui::layout::get().radar_center - at.1) }
             })
             .collect();
         self.vehicles.clear();
@@ -385,18 +380,18 @@ impl Radar {
 
     /// `OnPaintOverChildren`: конус камеры, стороны света, машина игрока, турели, машины, подсветка.
     fn sprites(&self, ui: &Ui, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
-        let (hw, hh) = (RADAR_CAMERA_SIGHT.0 * 0.5, RADAR_CAMERA_SIGHT.1 * 0.5);
-        out.push(rotated_about(self.camera_sight.clone(), (RADAR_CENTER + original.x, RADAR_CENTER + original.y - hh), (hw, hh), 0xFFFF_FFFF, self.camera_angle, (0.0, hh)));
+        let (hw, hh) = (crate::ui::layout::get().radar_camera_sight.0 * 0.5, crate::ui::layout::get().radar_camera_sight.1 * 0.5);
+        out.push(rotated_about(self.camera_sight.clone(), (crate::ui::layout::get().radar_center + original.x, crate::ui::layout::get().radar_center + original.y - hh), (hw, hh), 0xFFFF_FFFF, self.camera_angle, (0.0, hh)));
         for item in &self.worldsides {
             out.push(rotated(item.texture.clone(), (item.at.0 + original.x, item.at.1 + original.y), (item.size.0 * 0.5, item.size.1 * 0.5), 0xFFFF_FFFF, item.angle));
         }
-        let me = Rect::new(RADAR_CENTER - 8.0, RADAR_CENTER - 8.0, 16.0, 16.0);
+        let me = Rect::new(crate::ui::layout::get().radar_center - 8.0, crate::ui::layout::get().radar_center - 8.0, 16.0, 16.0);
         ui.imaged(original, clipped, &me, 0xFFFF_FFFF, self.player_vehicle.clone(), [0.0, 0.0, 1.0, 1.0], out);
         let nav = if self.nav_allowed { &self.nav_points[..] } else { &[] };
         for item in self.turrets.iter().chain(&self.vehicles).chain(nav) {
             out.push(rotated(item.texture.clone(), (item.at.0 + original.x, item.at.1 + original.y), (item.size.0 * 0.5, item.size.1 * 0.5), 0xFFFF_FFFF, item.angle));
         }
-        let hl = Rect::new(RADAR_HIGHLIGHT.0, RADAR_HIGHLIGHT.0, RADAR_HIGHLIGHT.1, RADAR_HIGHLIGHT.1);
+        let hl = Rect::new(crate::ui::layout::get().radar_highlight.0, crate::ui::layout::get().radar_highlight.0, crate::ui::layout::get().radar_highlight.1, crate::ui::layout::get().radar_highlight.1);
         ui.imaged(original, clipped, &hl, 0xFFFF_FFFF, self.highlight.clone(), [0.0, 0.0, 1.0, 1.0], out);
     }
 }
@@ -1091,9 +1086,7 @@ struct Cursor {
     sectors: Vec<(usize, bool)>,
 }
 
-/// Числа кольца для интерфейса CR (`s_uiLayoutWide`): размер сектора, радиус, число секторов.
-const CAPTURING_SIZE: (f32, f32) = (45.0, 22.0);
-const CAPTURING_RADIUS: f32 = 82.0;
+/// Число секторов кольца захвата; размер сектора и радиус — `layout::UiLayout`.
 const CAPTURING_SECTORS: usize = 12;
 
 impl Cursor {
@@ -1112,9 +1105,9 @@ impl Cursor {
         let (cx, cy) = (original.x + original.w * 0.5, original.y + original.h * 0.5);
         for &(i, transparent) in &self.sectors {
             let angle = i as f32 / CAPTURING_SECTORS as f32 * std::f32::consts::TAU;
-            let at = (cx + CAPTURING_RADIUS * angle.sin(), cy - CAPTURING_RADIUS * angle.cos());
+            let at = (cx + crate::ui::layout::get().capturing_radius * angle.sin(), cy - crate::ui::layout::get().capturing_radius * angle.cos());
             let color = if transparent { 0x80FF_FFFF } else { 0xFFFF_FFFF };
-            out.push(rotated(self.texture.clone(), at, (CAPTURING_SIZE.0 * 0.5, CAPTURING_SIZE.1 * 0.5), color, angle));
+            out.push(rotated(self.texture.clone(), at, (crate::ui::layout::get().capturing_sz.0 * 0.5, crate::ui::layout::get().capturing_sz.1 * 0.5), color, angle));
         }
     }
 }
@@ -1143,10 +1136,6 @@ pub(super) fn rotated_about(texture: Option<PathBuf>, at: (f32, f32), half: (f32
     }
 }
 
-/// Числа стрелки для интерфейса CR (`s_uiLayoutWide`): размер, центр, радиус.
-const SPEED_POINTER_SIZE: (f32, f32) = (10.0, 103.0);
-const SPEED_POINTER_CENTER: (f32, f32) = (100.0, 104.0);
-const SPEED_POINTER_RADIUS: f32 = 44.0;
 
 pub struct Hud {
     pub ui: Ui,
@@ -1205,7 +1194,7 @@ pub struct Hud {
 
 impl Hud {
     pub fn new(game: &Game, level: &str) -> Self {
-        let mut ui = Ui::new(game, level, 1920.0, 1080.0);
+        let mut ui = { let (w, h) = crate::ui::layout::space(); Ui::new(game, level, w, h) };
         let list = game.config_str("pathToUiWindows").map(str::to_string).unwrap_or_else(|| "data\\if\\dialogs_16_9\\uiwindows.xml".into());
         let mut files: HashMap<String, String> = HashMap::new();
         match super::game_path(game, &list).map(|p| xml::load(&p)) {
@@ -1493,7 +1482,7 @@ impl Hud {
         }
         let (sn, cs) = angle.sin_cos();
         s.angle = angle;
-        s.at = (SPEED_POINTER_CENTER.0 + SPEED_POINTER_RADIUS * sn, SPEED_POINTER_CENTER.1 - SPEED_POINTER_RADIUS * cs);
+        s.at = (crate::ui::layout::get().speed_pointer_center.0 + crate::ui::layout::get().speed_pointer_radius * sn, crate::ui::layout::get().speed_pointer_center.1 - crate::ui::layout::get().speed_pointer_radius * cs);
         if !st.alive {
             s.number.clear(ui);
         } else {
@@ -1525,7 +1514,7 @@ impl Hud {
             // под детьми, повёрнута вокруг своей середины.
             if let Some((wnd, tex, at, angle)) = &speed {
                 if *wnd == id && self.ui.wnds[id].style & WS_IS_VISIBLE != 0 {
-                    let half = (SPEED_POINTER_SIZE.0 * 0.5, SPEED_POINTER_SIZE.1 * 0.5);
+                    let half = (crate::ui::layout::get().speed_pointer_sz.0 * 0.5, crate::ui::layout::get().speed_pointer_sz.1 * 0.5);
                     out.push(rotated(tex.clone(), (at.0 + original.x, at.1 + original.y), half, 0xFFFF_FFFF, *angle));
                 }
             }

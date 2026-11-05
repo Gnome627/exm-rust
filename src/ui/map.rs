@@ -46,14 +46,11 @@ const NAV_SIZE: f32 = 16.0;
 const NAME_PANE: &str = "PaneSmallTitle";
 const NAME_SPACE: (f32, f32) = (2.0, 0.0);
 const NAME_COLOR: u32 = 0xFF40_4040;
-/// Строка цен (`MapSellItem::AuxInfo`, раскладка HD) и сколько строк из живых цен.
-const SELL_ITEM_H: f32 = 56.0;
-const SELL_ICO: f32 = 53.0;
+/// Строка цен (`MapSellItem::AuxInfo`; высота и значок — `mapSellItemH`, `mapSellItemIcoSz` раскладки) и сколько строк из живых цен.
 const SELL_TEXT: u32 = 0xFF40_4040;
 const SELL_LINE_PANE: &str = "PaneLineMinimap";
 const SELL_MAX: usize = 10;
 /// Список запомненных городов (`SaveSellList`, `SaveSellButton`): промежутки, панели, цвет.
-const SAVE_LIST_SPACE: f32 = 12.0;
 const SAVE_BTN_SPACE: f32 = 3.0;
 const SAVE_TEXT: u32 = 0xFF40_4040;
 const PANE_BTN: &str = "PaneBtnGray1";
@@ -321,7 +318,7 @@ impl LocalMapView {
     /// `LocalMapWnd::GameDataSetup` с окнами из образцов: карта, сведения, список запомненных
     /// городов, выбор карты (поверх), рамка карты (под всем).
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<LocalMapView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\localmapwnd.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "localmapwnd.xml"), panel)?;
         let find = |ui: &Ui, n: &str| ui.find(wnd, n);
         let mut images = HashMap::new();
         let mut captions = HashMap::new();
@@ -376,8 +373,8 @@ impl LocalMapView {
             grab(ui, wnd, s, "emboss_btnPrev");
             if let (Some(n), Some(p)) = (save_next, save_prev) {
                 let (nb, pb) = (ui.wnds[n].bounds, ui.wnds[p].bounds);
-                let x0 = nb.w + SAVE_LIST_SPACE + nb.x;
-                save_bounds = Rect::new(x0, 0.0, (pb.x - SAVE_LIST_SPACE) - x0, ui.wnds[s].bounds.h);
+                let x0 = nb.w + crate::ui::layout::get().save_sell_list_space + nb.x;
+                save_bounds = Rect::new(x0, 0.0, (pb.x - crate::ui::layout::get().save_sell_list_space) - x0, ui.wnds[s].bounds.h);
             }
             for b in [save_next, save_prev].into_iter().flatten() {
                 ui.wnds[b].style |= WS_NOFRAME;
@@ -834,7 +831,7 @@ impl LocalMapView {
                 break;
             }
             self.save_buttons[i].x = x;
-            right = x - SAVE_LIST_SPACE;
+            right = x - crate::ui::layout::get().save_sell_list_space;
             self.save_last = Some(i);
         }
     }
@@ -1212,18 +1209,18 @@ impl LocalMapView {
         let bar = ui.pane_bar_used(SELL_LINE_PANE, 0);
         let clip = clipped.intersect(&Rect::new(original.x + c.x, original.y + c.y, c.w, c.h));
         for (i, it) in self.sell_items.iter().enumerate() {
-            let top = c.y + i as f32 * SELL_ITEM_H;
-            let ico = Rect::new(c.x + (col - SELL_ICO) * 0.5, top + (SELL_ITEM_H - SELL_ICO) * 0.5, SELL_ICO, SELL_ICO);
+            let top = c.y + i as f32 * crate::ui::layout::get().map_sell_item_h;
+            let ico = Rect::new(c.x + (col - crate::ui::layout::get().map_sell_ico) * 0.5, top + (crate::ui::layout::get().map_sell_item_h - crate::ui::layout::get().map_sell_ico) * 0.5, crate::ui::layout::get().map_sell_ico, crate::ui::layout::get().map_sell_ico);
             ui.imaged(original, &clip, &ico, 0xFFFF_FFFF, it.icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
             for (x, v) in [(col, it.sell), (col * 2.0, it.buy)] {
                 let s = if v < 0 { "-".to_string() } else { v.to_string() };
-                let r = Rect::new(c.x + x, top, if x == col { col } else { c.w - x }, SELL_ITEM_H);
+                let r = Rect::new(c.x + x, top, if x == col { col } else { c.w - x }, crate::ui::layout::get().map_sell_item_h);
                 let t = temp_wnd(w, &s, r, 3904, [0.0; 4], "defaultWnd", SELL_TEXT);
                 let at = Rect::new(original.x + r.x, original.y + r.y, r.w, r.h);
                 ui.draw_wnd_text(&t, &at, &clip.intersect(&at), out);
             }
             if !it.last {
-                let line = Rect::new(c.x, top + SELL_ITEM_H - bar, c.w, bar);
+                let line = Rect::new(c.x, top + crate::ui::layout::get().map_sell_item_h - bar, c.w, bar);
                 ui.paint_pane(SELL_LINE_PANE, 7, &line, ui.resolve(0), original, &clip, out);
             }
         }
@@ -1335,7 +1332,7 @@ pub struct GlobalMapView {
 impl GlobalMapView {
     /// `GlobalMapWnd::GameDataSetup`: образцы значков карт спрятаны, окно переходов — над картой.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<GlobalMapView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\globalmapwnd.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "globalmapwnd.xml"), panel)?;
         for c in ui.wnds[wnd].children.clone() {
             if ui.wnds[c].name.contains("_ico") {
                 ui.show(c, false);

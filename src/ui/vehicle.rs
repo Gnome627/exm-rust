@@ -130,7 +130,7 @@ impl VehicleView {
     /// (`IW_WND_*_CHARACTERISTICS_*`, `IW_WND_WEAPON_INFO_LIST_IN_CHAR_WND_*`), окно кабины и кузова внутри
     /// `wndCBCharacteristics`; у окна машины игрока — окно повреждений (`IW_WND_DAMAGEINFO_IN_CHARACTERISTIC_WND_*`).
     pub fn new(game: &Game, ui: &mut Ui, panel: usize, file: &str, player: bool) -> Option<VehicleView> {
-        let wnd = ui.load(game, &format!("data\\if\\dialogs_16_9\\{file}"), panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, &file), panel)?;
         let name = ui.find(wnd, "lblName");
         let model = ui.find(wnd, "wndTruckPicture").map(|p| {
             let m = ui.from_pattern(p, "ComplexModelWnd");
@@ -141,12 +141,12 @@ impl VehicleView {
             ui.wnds[t].style |= WS_NOFRAME;
         }
         // Вкладка характеристик машины.
-        let vchar = ui.load(game, "data\\if\\dialogs_16_9\\vehiclecharacteristicswnd.xml", wnd);
+        let vchar = ui.load(game, &crate::ui::layout::dialog(game, "vehiclecharacteristicswnd.xml"), wnd);
         let vals = vchar.map_or(Vec::new(), |v| VCHAR_VALUES.iter().filter_map(|&n| Some((n, ui.find(v, n)?))).collect());
         // Кабина и кузов: окна внутри `wndCBCharacteristics`, само оно — вкладка (`RemoveChild` из окна машины).
         let cb = ui.find(wnd, "wndCBCharacteristics");
         let cb_view = |ui: &mut Ui, file: &str, slot: &'static str| -> Option<CbView> {
-            let w = ui.load(game, &format!("data\\if\\dialogs_16_9\\{file}"), cb?)?;
+            let w = ui.load(game, &crate::ui::layout::dialog(game, &file), cb?)?;
             let vals = CB_VALUES.iter().filter_map(|&n| Some((n, ui.find(w, n)?))).collect();
             let ico = ui.find(w, "wndCBIco");
             Some(CbView { vals, name: ui.find(w, "wndCBName"), ico, slot })
@@ -154,7 +154,7 @@ impl VehicleView {
         let cabin = cb_view(ui, "cabincharacteristicswnd.xml", "CABIN");
         let basket = cb_view(ui, "basketcharacteristicswnd.xml", "BASKET");
         // Группы оружия (`WeaponSlotList::GameDataSetup`: заготовки строки и кнопок вынимаются).
-        let slots = ui.load(game, "data\\if\\dialogs_16_9\\weaponinfolistincharwnd.xml", wnd).map(|w| {
+        let slots = ui.load(game, &crate::ui::layout::dialog(game, "weaponinfolistincharwnd.xml"), wnd).map(|w| {
             let take = |ui: &mut Ui, name: &str, row: Option<usize>| -> Option<usize> {
                 let c = ui.find(w, name)?;
                 ui.detach(c);
@@ -181,7 +181,7 @@ impl VehicleView {
             SlotList { wnd: w, pattern, rows: Vec::new(), shown: String::new() }
         });
         let damage = if player {
-            ui.load(game, "data\\if\\dialogs_16_9\\damageinfoincharacteristicwnd.xml", wnd).map(|d| super::hud::DamageInfo::setup(ui, d))
+            ui.load(game, &crate::ui::layout::dialog(game, "damageinfoincharacteristicwnd.xml"), wnd).map(|d| super::hud::DamageInfo::setup(ui, d))
         } else {
             None
         };

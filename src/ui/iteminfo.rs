@@ -72,8 +72,6 @@ const COLOR_RED: u32 = 0xFF90_4040;
 const EDGE: f32 = 15.0;
 const Y_SPACE: f32 = 10.0;
 const TITLE_Y_SPACE: f32 = 15.0;
-/// Наибольшая ширина строки (`infoItemMaxStringW` раскладки HD).
-const MAX_STRING_W: f32 = 500.0;
 /// Флаги панели окна (`m_paneFlags` по умолчанию: фон, полосы, углы).
 const PANE_FLAGS: i32 = 7;
 
@@ -462,7 +460,7 @@ pub fn layout(ui: &Ui, rows: &[Row], mouse: (f32, f32), cursor_h: f32) -> Option
     if rows.is_empty() {
         return None;
     }
-    let sizes: Vec<(f32, f32)> = rows.iter().map(|r| if r.text.is_empty() { (0.0, 0.0) } else { ui.measure(&r.text, font(r.flags), 1, MAX_STRING_W) }).collect();
+    let sizes: Vec<(f32, f32)> = rows.iter().map(|r| if r.text.is_empty() { (0.0, 0.0) } else { ui.measure(&r.text, font(r.flags), 1, crate::ui::layout::get().info_item_max_w) }).collect();
     // Все строки — во всю ширину: столбец один, ширина — по самой широкой строке.
     let mut h = EDGE * 2.0;
     let mut tops = Vec::new();
@@ -507,8 +505,8 @@ pub fn paint(ui: &Ui, rows: &[Row], mouse: (f32, f32), cursor_h: f32, out: &mut 
         };
         let y = (rc.h - size.1) * 0.5 + rc.y;
         // Текст обрезан шириной `infoItemMaxStringW` от своего начала.
-        let clip = Rect::new(rc.x, wnd.y, (wnd.x + wnd.w - rc.x).min(MAX_STRING_W), wnd.h).intersect(&full);
-        for l in super::text::wrap(f, &format!("@{color:08x}{}", r.text), rc.x, y, MAX_STRING_W) {
+        let clip = Rect::new(rc.x, wnd.y, (wnd.x + wnd.w - rc.x).min(crate::ui::layout::get().info_item_max_w), wnd.h).intersect(&full);
+        for l in super::text::wrap(f, &format!("@{color:08x}{}", r.text), rc.x, y, crate::ui::layout::get().info_item_max_w) {
             super::text::draw_line(f, &l, super::text::TF_LEFT, &clip, out);
         }
     }

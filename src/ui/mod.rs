@@ -1,6 +1,7 @@
 //! Интерфейс (`m3d::ui` оригинала: `Wnd`, `WndStation`, `GfxServer`). Окна — дерево из XML-заготовок
 //! (`<Prefabs><Node name class org …>`), координаты ребёнка — от родителя, всё в пространстве
-//! интерфейса 1920×1080 (интерфейс CR, `dialogs_16_9`), которое растягивается на экран. Рисуется
+//! интерфейса (`layout`: 1920×1080 у CR из `dialogs_16_9`, 1024×768 у оригинала из `dialogs`), которое
+//! растягивается на экран. Рисуется
 //! как `WndStation::DispatchPaint`: окно, потом его дети с последнего к первому (первый — сверху),
 //! обрезанные по родителю. Фон окна — `backimage`, у `ImageWnd` — `image`; цвет окна, меньший
 //! 0xFF при нулевой альфе, — номер цвета схемы (`uiSchema2.xml`).
@@ -17,6 +18,7 @@ pub mod hud;
 pub mod inventory;
 pub mod iteminfo;
 pub mod journal;
+pub mod layout;
 pub mod map;
 pub mod menu;
 pub mod model;

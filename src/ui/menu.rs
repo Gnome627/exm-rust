@@ -149,10 +149,6 @@ struct Credits {
     ambient: Option<u64>,
 }
 
-/// Стрелка титров для интерфейса 1920×1080 (`s_uiLayoutWide`): размер, ось на текстуре, ось на экране.
-const CREDITS_POINTER_SIZE: (f32, f32) = (45.0, 360.0);
-const CREDITS_POINTER_AXIS: f32 = 181.0;
-const CREDITS_POINTER_SCREEN: (f32, f32) = (262.0, 408.0);
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
@@ -232,10 +228,10 @@ const IMPULSES_FOR_EDIT: [&str; 29] = [
 /// Чужую привязку этих импульсов можно забрать без вопросов (`IsFreelyReplaceable`).
 const FREELY_REPLACEABLE: [&str; 4] = ["IM_FWD", "IM_BK", "IM_LEFT", "IM_RIGHT"];
 
-/// Размеры меню в игре для интерфейса 1920×1080 (`s_uiLayoutWide`): окно, логотип, высота пункта.
-const GAME_MENU_W: f32 = 420.0;
-const GAME_MENU_LOGO: Rect = Rect { x: 118.0, y: 8.0, w: 295.0, h: 72.0 };
-const GAME_MENU_ITEM_H: f32 = 42.0;
+/// Ширина меню в игре (`gameMenuSz.x` раскладки).
+fn game_menu_w() -> f32 {
+    crate::ui::layout::get().game_menu_sz.0
+}
 /// Полоса прокрутки (`ScrollWnd` с панелью `scrollPaneName` из `Scrolls` в `frames.xml`): ширина
 /// полосы, размер бегунка и кнопок, картинка бегунка, панели полосы и кнопок.
 pub(super) struct ScrollPane {
@@ -283,8 +279,7 @@ impl ScrollPane {
     }
 }
 
-/// Высота строки раскладки клавиш (`bindKeysItemH`) и доля подписи импульса (`m_impWPerc`).
-const BIND_ITEM_H: f32 = 45.0;
+/// Доля подписи импульса в строке раскладки клавиш (`m_impWPerc`); высота строки — `bindKeysItemH` раскладки.
 const BIND_LABEL_PERC: f32 = 48.8;
 
 const TEXT_GRAY: u32 = 0xFF40_4040;
@@ -651,7 +646,7 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
 
 impl Menu {
     pub fn new(game: &Game, settings: Settings, bindings: Bindings) -> Menu {
-        let mut ui = Ui::new(game, "mainmenu", 1920.0, 1080.0);
+        let mut ui = { let (w, h) = crate::ui::layout::space(); Ui::new(game, "mainmenu", w, h) };
         let list = game.config_str("pathToUiWindows").map(str::to_string).unwrap_or_else(|| "data\\if\\dialogs_16_9\\uiwindows.xml".into());
         let mut files: HashMap<String, String> = HashMap::new();
         if let Some(doc) = super::game_path(game, &list).and_then(|p| crate::formats::xml::load(&p).ok()) {
@@ -683,7 +678,7 @@ impl Menu {
         let new_profile_alone = load(&mut ui, "IW_WND_NEW_PROFILE_ALONE");
         let load_wnd = load(&mut ui, "LoadWnd");
         // Меню в игре строится кодом (`CreateGameMenuWnd`): окно с панелью `PaneMenu`.
-        let mut gm = blank("GameMenuWnd", Rect::new(0.0, 0.0, GAME_MENU_W, 630.0), WS_IS_VISIBLE | 0x4E00, "PaneMenu");
+        let mut gm = blank("GameMenuWnd", Rect::new(0.0, 0.0, game_menu_w(), crate::ui::layout::get().game_menu_sz.1), WS_IS_VISIBLE | 0x4E00, "PaneMenu");
         gm.parent = None;
         let game_wnd = ui.wnds.len();
         ui.wnds.push(gm);
@@ -1123,7 +1118,7 @@ impl Menu {
             self.widgets.remove(&c);
             self.ui.detach(c);
         }
-        let mut logo = blank("ImageWnd", GAME_MENU_LOGO, WS_IS_VISIBLE, "defaultWnd");
+        let mut logo = blank("ImageWnd", { let l = crate::ui::layout::get(); Rect::new(l.game_menu_logo_x0, 8.0, l.game_menu_logo_sz.0, l.game_menu_logo_sz.1) }, WS_IS_VISIBLE, "defaultWnd");
         logo.image = self.ui.icon("ExMachinaLogo");
         logo.color = 0xFFFF_FFFF;
         self.ui.add(logo, gm);
@@ -1137,7 +1132,7 @@ impl Menu {
             if !item.visible {
                 continue;
             }
-            let (mut x0, mut w, mut h) = (base_x, base_w, GAME_MENU_ITEM_H);
+            let (mut x0, mut w, mut h) = (base_x, base_w, crate::ui::layout::get().game_menu_item_h);
             let caption = match item.name {
                 "" => String::new(),
                 RESPAWN => match self.respawn_at {
@@ -1217,8 +1212,9 @@ impl Menu {
         }
         let b = &mut self.ui.wnds[gm].bounds;
         b.h = bottom;
-        b.x = (1920.0 - b.w) * 0.5;
-        b.y = (1080.0 - b.h) * 0.5;
+        let (sw, sh) = crate::ui::layout::space();
+        b.x = (sw - b.w) * 0.5;
+        b.y = (sh - b.h) * 0.5;
         self.layout_net_players();
         let _ = game;
     }
@@ -1258,6 +1254,16 @@ impl Menu {
         if let Some(t) = tab {
             self.update_page(t);
         }
+    }
+
+    /// Места своей строки «флажок + ползунок» по строке-образцу ползунка оригинала (`prev` — кнопка «−», `slider`):
+    /// флажок встаёт на место «−» шириной кнопки, «−» и ползунок сдвигаются вправо на неё, ползунок ужат на неё же,
+    /// «+» — на своём месте. Порядок: флажок, «−», ползунок, «+» (x, ширина). В HD CR это 867/912/957 (210)/1167,
+    /// в интерфейсе оригинала — 446/478/510 (149)/659 (#96: числа не зашиты, раскладка берётся из окон).
+    fn slider_row_places(&self, page: usize, prev: &str, slider: &str, next: &str) -> [(f32, f32); 4] {
+        let rect = |name: &str| self.ui.find(page, name).map(|w| self.ui.wnds[w].bounds);
+        let (Some(p), Some(s), Some(n)) = (rect(prev), rect(slider), rect(next)) else { return [(0.0, 0.0); 4] };
+        [(p.x, p.w), (p.x + p.w, p.w), (s.x + p.w, s.w - p.w), (n.x, n.w)]
     }
 
     /// Свои строки вкладки «Игра» под «Автоподсказками» — флажки «Динамическая смена времени суток» и под ней «Постоянная
@@ -1319,16 +1325,17 @@ impl Menu {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let step = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
         let y = self.ui.wnds[replies].bounds.y + step * 5.0;
+        let [c, p, s, n] = self.slider_row_places(page, "btnNumRepliesPrev", "sliderNumReplies", "btnNumRepliesNext");
         // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: флажок — раньше тиснения (первый ребёнок рисуется сверху).
         let parts = [
-            ("checkAutoHelp", "checkDeform", 867.0, 45.0),
-            ("emboss_checkAutoHelp", "emboss_checkDeform", 867.0, 45.0),
-            ("btnNumRepliesPrev", "btnDeformPrev", 912.0, 45.0),
-            ("sliderNumReplies", "sliderDeform", 957.0, 210.0),
-            ("btnNumRepliesNext", "btnDeformNext", 1167.0, 45.0),
-            ("lblNumReplies", "lblDeform", -1.0, -1.0),
+            ("checkAutoHelp", "checkDeform", c),
+            ("emboss_checkAutoHelp", "emboss_checkDeform", c),
+            ("btnNumRepliesPrev", "btnDeformPrev", p),
+            ("sliderNumReplies", "sliderDeform", s),
+            ("btnNumRepliesNext", "btnDeformNext", n),
+            ("lblNumReplies", "lblDeform", (-1.0, -1.0)),
         ];
-        for (from, name, x, w) in parts {
+        for (from, name, (x, w)) in parts {
             let Some(src) = self.ui.find(page, from) else { continue };
             let mut wnd = self.ui.wnds[src].clone();
             (wnd.name, wnd.children) = (name.into(), Vec::new());
@@ -1364,18 +1371,19 @@ impl Menu {
     /// и ползунок с кнопками (копии яркости), подпись — с числом. Места строк ставит `update_page`.
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
+        let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
         for (row, label) in [("Ambient", tr("gfx.ambient")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
-                (game_page, "checkAutoHelp", format!("check{row}"), 867.0, 45.0),
-                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), 867.0, 45.0),
-                (video, "btnGammaPrev", format!("btn{row}Prev"), 912.0, 45.0),
-                (video, "sliderGamma", format!("slider{row}"), 957.0, 210.0),
-                (video, "btnGammaNext", format!("btn{row}Next"), 1167.0, 45.0),
-                (video, "lblGamma", format!("lbl{row}"), -1.0, -1.0),
+                (game_page, "checkAutoHelp", format!("check{row}"), c),
+                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), c),
+                (video, "btnGammaPrev", format!("btn{row}Prev"), p),
+                (video, "sliderGamma", format!("slider{row}"), s),
+                (video, "btnGammaNext", format!("btn{row}Next"), n),
+                (video, "lblGamma", format!("lbl{row}"), (-1.0, -1.0)),
             ];
-            for (page, from, name, x, w) in parts {
+            for (page, from, name, (x, w)) in parts {
                 if NO_CHECK.contains(&row) && from.contains("check") {
                     continue;
                 }
@@ -1424,13 +1432,14 @@ impl Menu {
             }
         }
         // Как в `add_fps_rows`: тиснение — под флажком.
+        let [c, ..] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
         for (row, y, caption) in [("FullScreen", row_y, tr("gfx.fullscreen")), ("VSync", row_y + step, tr("gfx.vsync"))] {
             let parts = [
-                (game_page, "checkAutoHelp", format!("check{row}"), 867.0, 45.0),
-                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), 867.0, 45.0),
-                (video, "lblGamma", format!("lbl{row}"), -1.0, -1.0),
+                (game_page, "checkAutoHelp", format!("check{row}"), c),
+                (game_page, "emboss_checkAutoHelp", format!("emboss_check{row}"), c),
+                (video, "lblGamma", format!("lbl{row}"), (-1.0, -1.0)),
             ];
-            for (page, from, name, x, w) in parts {
+            for (page, from, name, (x, w)) in parts {
                 let Some(s) = self.ui.find(page, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
                 (wnd.name, wnd.children) = (name, Vec::new());
@@ -1452,15 +1461,16 @@ impl Menu {
         let (Some(music), Some(fx), Some(speech)) = (self.ui.find(sound, "lblMusicVolume"), self.ui.find(sound, "lblEffectsVolume"), self.ui.find(sound, "lblSpeakVolume")) else { return };
         let y = self.ui.wnds[speech].bounds.y + (self.ui.wnds[fx].bounds.y - self.ui.wnds[music].bounds.y);
         // Как в `add_fps_rows`: тиснение — под флажком.
+        let [c, p, s, n] = self.slider_row_places(sound, "btnSpeakVolumePrev", "sliderSpeakVolume", "btnSpeakVolumeNext");
         let parts = [
-            (game_page, "checkAutoHelp", "checkGearSound", 867.0, 45.0),
-            (game_page, "emboss_checkAutoHelp", "emboss_checkGearSound", 867.0, 45.0),
-            (sound, "btnSpeakVolumePrev", "btnGearSoundPrev", 912.0, 45.0),
-            (sound, "sliderSpeakVolume", "sliderGearSound", 957.0, 210.0),
-            (sound, "btnSpeakVolumeNext", "btnGearSoundNext", 1167.0, 45.0),
-            (sound, "lblSpeakVolume", "lblGearSound", -1.0, -1.0),
+            (game_page, "checkAutoHelp", "checkGearSound", c),
+            (game_page, "emboss_checkAutoHelp", "emboss_checkGearSound", c),
+            (sound, "btnSpeakVolumePrev", "btnGearSoundPrev", p),
+            (sound, "sliderSpeakVolume", "sliderGearSound", s),
+            (sound, "btnSpeakVolumeNext", "btnGearSoundNext", n),
+            (sound, "lblSpeakVolume", "lblGearSound", (-1.0, -1.0)),
         ];
-        for (page, from, name, x, w) in parts {
+        for (page, from, name, (x, w)) in parts {
             let Some(s) = self.ui.find(page, from) else { continue };
             let mut wnd = self.ui.wnds[s].clone();
             (wnd.name, wnd.children) = (name.into(), Vec::new());
@@ -1803,21 +1813,21 @@ impl Menu {
         let mut rows = Vec::new();
         for (i, &imp) in IMPULSES_FOR_EDIT.iter().enumerate() {
             let mut row = Vec::new();
-            let mut bg = blank("Wnd", Rect::new(0.0, 0.0, width, BIND_ITEM_H), 0x300, "defaultWnd");
+            let mut bg = blank("Wnd", Rect::new(0.0, 0.0, width, crate::ui::layout::get().bind_item_h), 0x300, "defaultWnd");
             bg.pane_flags = 0;
             if i % 2 == 1 {
                 bg.back = stripe.clone();
                 bg.color = 0xFFFF_FFFF;
             }
             row.push(self.ui.add(bg, list));
-            let mut label = blank("Wnd", Rect::new(0.0, 0.0, label_w, BIND_ITEM_H), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0x800, "defaultWnd");
+            let mut label = blank("Wnd", Rect::new(0.0, 0.0, label_w, crate::ui::layout::get().bind_item_h), WS_NOFRAME | 0x100 | WS_IS_VISIBLE | 0x800, "defaultWnd");
             label.caption = self.ui.string(imp);
             label.font = 1;
             let l = self.ui.add(label, list);
             self.ui.move_first(list, l);
             row.push(l);
             for set in 0..2 {
-                let mut b = blank("ButtonWnd", Rect::new(label_w + set as f32 * btn_w, 0.0, btn_w, BIND_ITEM_H), 0x43E00 | WS_NOFRAME, "defaultBtn");
+                let mut b = blank("ButtonWnd", Rect::new(label_w + set as f32 * btn_w, 0.0, btn_w, crate::ui::layout::get().bind_item_h), 0x43E00 | WS_NOFRAME, "defaultBtn");
                 b.format = text::TF_CENTER;
                 b.font = 1;
                 let id = self.ui.add(b, list);
@@ -1838,7 +1848,7 @@ impl Menu {
         let Some(o) = self.options.as_ref() else { return };
         let (rows, scroll) = (o.rows.clone(), o.scroll);
         for (i, row) in rows.iter().enumerate() {
-            let y = i as f32 * BIND_ITEM_H - scroll;
+            let y = i as f32 * crate::ui::layout::get().bind_item_h - scroll;
             for &w in row {
                 self.ui.wnds[w].bounds.y = y;
             }
@@ -1865,7 +1875,7 @@ impl Menu {
 
     /// Наибольшая прокрутка списка раскладки.
     fn scroll_max(&self, list: usize) -> f32 {
-        (IMPULSES_FOR_EDIT.len() as f32 * BIND_ITEM_H - self.ui.wnds[list].bounds.h).max(0.0)
+        (IMPULSES_FOR_EDIT.len() as f32 * crate::ui::layout::get().bind_item_h - self.ui.wnds[list].bounds.h).max(0.0)
     }
 
     fn scroll_to(&mut self, pos: f32) {
@@ -1900,9 +1910,9 @@ impl Menu {
         let pos = self.options.as_ref().map_or(0.0, |o| o.scroll);
         let page = self.ui.wnds[l].bounds.h;
         if inside(&prev, x, y) {
-            self.scroll_to(pos - BIND_ITEM_H);
+            self.scroll_to(pos - crate::ui::layout::get().bind_item_h);
         } else if inside(&next, x, y) {
-            self.scroll_to(pos + BIND_ITEM_H);
+            self.scroll_to(pos + crate::ui::layout::get().bind_item_h);
         } else if inside(&thumb, x, y) {
             self.scroll_drag = Some(y - thumb.y);
         } else if inside(&body, x, y) {
@@ -2148,7 +2158,7 @@ impl Menu {
         (self.widgets.contains_key(&id) && inside(&r, x, y) && w.style & WS_DISABLE == 0).then_some(id)
     }
 
-    /// Мышь (координаты интерфейса 1920×1080): `move`, `down`, `up`, `wheel`.
+    /// Мышь (координаты пространства интерфейса): `move`, `down`, `up`, `wheel`.
     pub fn mouse(&mut self, game: &Game, x: f32, y: f32, action: &str, steps: f32) {
         self.mouse = (x, y);
         // Мышь видит только верхнее окно (окно сообщения, иначе верхнее окно меню) — как модальные окна оригинала.
@@ -2227,7 +2237,7 @@ impl Menu {
                 }
                 if let Some(l) = self.bind_list() {
                     if inside(&self.ui.screen_rect(l), x, y) {
-                        self.scroll_to(self.options.as_ref().map_or(0.0, |o| o.scroll) - steps * BIND_ITEM_H);
+                        self.scroll_to(self.options.as_ref().map_or(0.0, |o| o.scroll) - steps * crate::ui::layout::get().bind_item_h);
                     }
                 }
             }
@@ -3147,26 +3157,31 @@ impl Menu {
     fn build_new_game(&mut self, game: &Game, d: usize, edit: Option<usize>, check: Option<usize>, label: Option<usize>) {
         let find = |m: &Menu, n: &str| m.ui.find(d, n);
         let (Some(frame), Some(cb), Some(btn)) = (find(self, "wndMainFrame"), find(self, "cbDifficultyLevels"), find(self, "btnChose")) else { return };
-        const W: f32 = 680.0;
-        const ROW: f32 = 58.0;
-        const FIELD_W: f32 = 334.0;
+        // Своё окно (у оригинала нет): числа — в единицах HD CR, в интерфейсе оригинала ужаты (#96).
+        let sc = |v: f32| v * crate::ui::layout::own_scale();
+        #[allow(non_snake_case)]
+        let W: f32 = sc(680.0);
+        #[allow(non_snake_case)]
+        let ROW: f32 = sc(58.0);
+        #[allow(non_snake_case)]
+        let FIELD_W: f32 = sc(334.0);
         // Строки: сложность, режим, поля кооператива, сетевое сохранение хоста, аватар.
         let rows = 2 + COOP_FIELDS.len() + 2;
-        let h = 120.0 + rows as f32 * ROW + 74.0 + 31.0;
+        let h = sc(120.0) + rows as f32 * ROW + sc(74.0) + sc(31.0);
         let f = self.ui.wnds[frame].bounds;
         let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
         let (x0, y0) = ((cx - W * 0.5).round(), (cy - h * 0.5).round());
-        let (left, inner) = (x0 + 50.0, W - 100.0);
+        let (left, inner) = (x0 + sc(50.0), W - sc(100.0));
         let field_x = left + inner - FIELD_W;
-        let row_y = |i: usize| y0 + 120.0 + i as f32 * ROW;
+        let row_y = |i: usize| y0 + sc(120.0) + i as f32 * ROW;
         self.ui.wnds[frame].bounds = Rect::new(x0, y0, W, h);
         if let Some(l) = find(self, "lbl") {
-            self.ui.wnds[l].bounds = Rect::new(left, y0 + 32.0, inner, 70.0);
+            self.ui.wnds[l].bounds = Rect::new(left, y0 + sc(32.0), inner, sc(70.0));
             self.ui.wnds[l].caption = tr("newgame.title").into();
         }
         // Черты образца над строками и над кнопками в этом окне лишние (пользователь 04.11.2026) — вынуты из окна.
         // Первая — образец черты окна аватара (`build_avatar`).
-        let sep_y = row_y(rows) + 6.0;
+        let sep_y = row_y(rows) + sc(6.0);
         let separator = find(self, "wndSeparator1");
         for s in [separator, find(self, "wndSeparator2")].into_iter().flatten() {
             self.ui.detach(s);
@@ -3184,14 +3199,14 @@ impl Menu {
             Some(id)
         };
         // У списка подпись выбранного — верхние `selTextFixedHeight` (36) окна, у поля — всё окно.
-        let label_rect = |y: f32| Rect::new(left, y, field_x - left - 16.0, 51.0);
-        let combo_label = |y: f32| Rect::new(left, y, field_x - left - 16.0, 36.0);
+        let label_rect = |y: f32| Rect::new(left, y, field_x - left - sc(16.0), sc(51.0));
+        let combo_label = |y: f32| Rect::new(left, y, field_x - left - sc(16.0), sc(36.0));
         let difficulty = self.ui.string("GameDifficulty");
         add_label(self, &difficulty, combo_label(row_y(0)), text::TF_RIGHT, None);
-        self.ui.wnds[cb].bounds = Rect::new(field_x, row_y(0), FIELD_W, 51.0);
+        self.ui.wnds[cb].bounds = Rect::new(field_x, row_y(0), FIELD_W, sc(51.0));
         add_label(self, tr("newgame.mode"), combo_label(row_y(1)), text::TF_RIGHT, None);
         let mut mode = self.ui.wnds[cb].clone();
-        (mode.name, mode.bounds, mode.children) = ("cbGameMode".into(), Rect::new(field_x, row_y(1), FIELD_W, 51.0), Vec::new());
+        (mode.name, mode.bounds, mode.children) = ("cbGameMode".into(), Rect::new(field_x, row_y(1), FIELD_W, sc(51.0)), Vec::new());
         let mode = self.ui.add(mode, d);
         self.register(game, mode);
         self.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), 0);
@@ -3204,7 +3219,7 @@ impl Menu {
             let mut w = self.ui.wnds[e].clone();
             let is_id = i == COOP_FIELDS.len() - 1;
             (w.name, w.children) = (format!("editCoop{i}"), Vec::new());
-            w.bounds = Rect::new(field_x, y, if is_id { 120.0 } else { FIELD_W }, 51.0);
+            w.bounds = Rect::new(field_x, y, if is_id { sc(120.0) } else { FIELD_W }, sc(51.0));
             w.style &= !WS_EDIT_QUICK_ERASE;
             let id = self.ui.add(w, d);
             self.register(game, id);
@@ -3215,12 +3230,12 @@ impl Menu {
             if let (true, Some(c)) = (is_id, check) {
                 let mut w = self.ui.wnds[c].clone();
                 (w.name, w.children) = ("checkCoopFirst".into(), Vec::new());
-                w.bounds = Rect::new(field_x + 136.0, y + 9.5, 32.0, 32.0);
+                w.bounds = Rect::new(field_x + sc(136.0), y + sc(9.5), sc(32.0), sc(32.0));
                 w.attrs.insert("isChecked".into(), "1".into());
                 let id = self.ui.add(w, d);
                 self.register(game, id);
                 first = Some(id);
-                add_label(self, tr("newgame.first"), Rect::new(field_x + 176.0, y, FIELD_W - 176.0, 51.0), text::TF_LEFT, Some(id));
+                add_label(self, tr("newgame.first"), Rect::new(field_x + sc(176.0), y, FIELD_W - sc(176.0), sc(51.0)), text::TF_LEFT, Some(id));
             }
         }
         // Сетевое сохранение хоста: флажок «продолжить» (`exm_net/host`).
@@ -3229,27 +3244,27 @@ impl Menu {
             let y = row_y(2 + COOP_FIELDS.len());
             let mut w = self.ui.wnds[c].clone();
             (w.name, w.children) = ("checkCoopResume".into(), Vec::new());
-            w.bounds = Rect::new(field_x, y + 9.5, 32.0, 32.0);
+            w.bounds = Rect::new(field_x, y + sc(9.5), sc(32.0), sc(32.0));
             w.attrs.insert("isChecked".into(), "0".into());
             let id = self.ui.add(w, d);
             self.register(game, id);
             resume = Some(id);
             add_label(self, tr("newgame.net_save"), label_rect(y), text::TF_RIGHT, Some(id));
-            add_label(self, tr("newgame.resume"), Rect::new(field_x + 40.0, y, FIELD_W - 40.0, 51.0), text::TF_LEFT, Some(id));
+            add_label(self, tr("newgame.resume"), Rect::new(field_x + sc(40.0), y, FIELD_W - sc(40.0), sc(51.0)), text::TF_LEFT, Some(id));
         }
         // Аватар: кнопка открывает окно выбора (`avatar.rs`).
         let avatar_btn = {
             let y = row_y(3 + COOP_FIELDS.len());
             let mut b = self.ui.wnds[btn].clone();
             (b.name, b.caption, b.tip, b.children) = ("btnAvatar".into(), String::new(), String::new(), Vec::new());
-            b.bounds = Rect::new(field_x, y + 3.0, FIELD_W, 45.0);
+            b.bounds = Rect::new(field_x, y + sc(3.0), FIELD_W, sc(45.0));
             let id = self.ui.add(b, d);
             self.register(game, id);
             add_label(self, tr("newgame.avatar"), label_rect(y), text::TF_RIGHT, Some(id));
             Some(id)
         };
         // «Начать» (бывшее «Выбрать») и «Отмена» рядом под второй чертой; рамки-тиснения — по образцу у «Выбрать».
-        let btn_y = sep_y + 15.0;
+        let btn_y = sep_y + sc(15.0);
         let emboss = find(self, "emboss_btnChose");
         let bw = self.ui.wnds[btn].bounds.w;
         let mut cancel = self.ui.wnds[btn].clone();
@@ -3260,16 +3275,16 @@ impl Menu {
             wd.caption = tr("newgame.start").into();
         }
         self.ui.wnds[btn].tip.clear();
-        for (b, x) in [(btn, cx - 10.0 - bw), (cancel, cx + 10.0)] {
-            self.ui.wnds[b].bounds = Rect::new(x, btn_y, bw, 45.0);
+        for (b, x) in [(btn, cx - sc(10.0) - bw), (cancel, cx + sc(10.0))] {
+            self.ui.wnds[b].bounds = Rect::new(x, btn_y, bw, sc(45.0));
         }
         if let Some(e) = emboss {
             let mut copy = self.ui.wnds[e].clone();
             copy.children.clear();
-            copy.bounds.x = cx + 10.0 - 2.0;
-            copy.bounds.y = btn_y - 3.0;
-            self.ui.wnds[e].bounds.x = cx - 10.0 - bw - 2.0;
-            self.ui.wnds[e].bounds.y = btn_y - 3.0;
+            copy.bounds.x = cx + sc(10.0) - sc(2.0);
+            copy.bounds.y = btn_y - sc(3.0);
+            self.ui.wnds[e].bounds.x = cx - sc(10.0) - bw - sc(2.0);
+            self.ui.wnds[e].bounds.y = btn_y - sc(3.0);
             self.ui.add(copy, d);
         }
         // Первый ребёнок — сверху: новые окна встали в конец, под рамку; рамку — снова вниз.
@@ -3819,9 +3834,9 @@ impl Menu {
         };
         // Середина спрайта — ось, сдвинутая на `-axis` по повёрнутой вертикали.
         let (sn, cs) = angle.sin_cos();
-        let off = -CREDITS_POINTER_AXIS;
-        let at = (CREDITS_POINTER_SCREEN.0 - sn * off, CREDITS_POINTER_SCREEN.1 + cs * off);
-        out.push(super::hud::rotated_about(c.pointer.clone(), at, (CREDITS_POINTER_SIZE.0 * 0.5, CREDITS_POINTER_SIZE.1 * 0.5), 0xFFFF_FFFF, angle, (0.0, 0.0)));
+        let off = -crate::ui::layout::get().credits_pointer_axis;
+        let at = (crate::ui::layout::get().credits_pointer_screen.0 - sn * off, crate::ui::layout::get().credits_pointer_screen.1 + cs * off);
+        out.push(super::hud::rotated_about(c.pointer.clone(), at, (crate::ui::layout::get().credits_pointer_sz.0 * 0.5, crate::ui::layout::get().credits_pointer_sz.1 * 0.5), 0xFFFF_FFFF, angle, (0.0, 0.0)));
     }
 
     // ---------------------------------------------------------------- рисование
@@ -4520,7 +4535,7 @@ mod tests {
         // У «Атаки группы 2» другая клавиша — правая кнопка свободна и уходит тормозу.
         // Десятая строка скрыта за краем списка — сначала пролистать к ней.
         let fire1 = m.options.as_ref().unwrap().rows[9][2];
-        m.scroll_to(BIND_ITEM_H * 3.0);
+        m.scroll_to(crate::ui::layout::get().bind_item_h * 3.0);
         click(&mut m, &game, fire1);
         m.key(&game, KeyCode::KeyT, true);
         m.scroll_to(0.0);
@@ -4531,11 +4546,11 @@ mod tests {
         let list = m.bind_list().expect("список");
         let r = m.ui.screen_rect(list);
         m.mouse(&game, r.x + 50.0, r.y + 50.0, "wheel", -2.0);
-        assert_eq!(m.options.as_ref().unwrap().scroll, BIND_ITEM_H * 2.0);
+        assert_eq!(m.options.as_ref().unwrap().scroll, crate::ui::layout::get().bind_item_h * 2.0);
         let [_, _, _, next] = m.scroll_rects(list).expect("полоса");
         m.mouse(&game, next.x + 5.0, next.y + 5.0, "down", 0.0);
         m.mouse(&game, next.x + 5.0, next.y + 5.0, "up", 0.0);
-        assert_eq!(m.options.as_ref().unwrap().scroll, BIND_ITEM_H * 3.0);
+        assert_eq!(m.options.as_ref().unwrap().scroll, crate::ui::layout::get().bind_item_h * 3.0);
     }
 
     #[test]

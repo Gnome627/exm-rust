@@ -15,9 +15,6 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::PathBuf;
 
-/// Точки орудий кабины в раскладке HD (`UiLayout::cabinFirstGunOrigin`, `cabinSecondGunOrigin`).
-const CABIN_FIRST_GUN: (f32, f32) = (736.0, 98.0);
-const CABIN_SECOND_GUN: (f32, f32) = (370.0, 158.0);
 
 /// Состояние гнезда (`SlotState`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,7 +126,7 @@ impl Slots {
         let mut want: Vec<(usize, String, (f32, f32))> = Vec::new();
         if let Some(c) = cabin {
             for (s, first) in crate::garage::cabin_gun_slots(game, world, v) {
-                want.push((c, s.id, if first { CABIN_FIRST_GUN } else { CABIN_SECOND_GUN }));
+                want.push((c, s.id, if first { crate::ui::layout::get().cabin_first_gun } else { crate::ui::layout::get().cabin_second_gun }));
             }
         }
         if let Some(b) = basket {

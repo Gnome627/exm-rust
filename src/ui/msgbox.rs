@@ -27,7 +27,7 @@ impl MsgBox {
     /// Создать и показать поверх всего (`CreateMsgBox` + `ShowWindow`).
     pub fn show(ui: &mut Ui, game: &Game, title: &str, msg: &str, flags: u32) -> Option<MsgBox> {
         let root = ui.root;
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\msgbox.xml", root)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "msgbox.xml"), root)?;
         // Окно — первым ребёнком корня: рисуется поверх всех.
         ui.wnds[root].children.retain(|&c| c != wnd);
         ui.wnds[root].children.insert(0, wnd);
