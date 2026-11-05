@@ -15,11 +15,16 @@ pub struct Game {
     looks: HashMap<String, Vec<(usize, i32, i32)>>,
     /// Число скинов модели (`AnimatedModel::GetNumSkins`): файл читается один раз.
     skin_counts: std::sync::Mutex<HashMap<String, usize>>,
-    /// Имя прототипа (в нижнем регистре) -> его описание из `gamedata/gameobjects`.
+    /// Имя прототипа (как в данных) -> его описание из `gamedata/gameobjects`. Оригинал ищет имя с учётом
+    /// регистра (`m_prototypeNamesToIds` — `map<CStr>`): машина `Tank01` и пушка `tank01` — разные прототипы.
     prototypes: HashMap<String, xml::Element>,
-    /// Имена прототипов (в нижнем регистре) по их номерам: в порядке загрузки из `gameobjects.xml`
+    /// Запасной путь: имя в нижнем регистре -> имя из данных (первое по загрузке), если точного нет — ссылки
+    /// данных и скриптов с другим регистром, которые движок понимал раньше.
+    lower_names: HashMap<String, String>,
+    /// Имена прототипов (как в данных) по их номерам: в порядке загрузки из `gameobjects.xml`
     /// с вложенными по `<Folder File=…>` (`PrototypeManager::_LoadFromFolder`).
     order: Vec<String>,
+    /// Номер по имени; ключи — имена из данных и (запасной путь) их нижний регистр.
     order_ids: HashMap<String, usize>,
     /// Имя общей текстуры (в нижнем регистре) -> путь от корня игры, из `ModelTextures.xml`.
     textures: HashMap<String, String>,
@@ -158,8 +163,20 @@ impl Game {
         let config = read_config(&root);
         // Раскладка интерфейса — оригинала или HD CR (#96).
         crate::ui::layout::choose(&config);
-        let order_ids = order.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
-        Ok(Self { root, models, looks, skin_counts: Default::default(), prototypes, order, order_ids, textures, relations, difficulty, death, article_period, config })
+        let mut order_ids: HashMap<String, usize> = order.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        for (i, n) in order.iter().enumerate() {
+            order_ids.entry(n.to_ascii_lowercase()).or_insert(i);
+        }
+        let mut lower_names = HashMap::new();
+        for n in &order {
+            lower_names.entry(n.to_ascii_lowercase()).or_insert_with(|| n.clone());
+        }
+        let mut rest: Vec<&String> = prototypes.keys().collect();
+        rest.sort();
+        for n in rest {
+            lower_names.entry(n.to_ascii_lowercase()).or_insert_with(|| n.clone());
+        }
+        Ok(Self { root, models, looks, skin_counts: Default::default(), prototypes, lower_names, order, order_ids, textures, relations, difficulty, death, article_period, config })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
@@ -215,8 +232,7 @@ impl Game {
 
     /// Номер прототипа (`GetPrototypeId`) и прототипы по номерам.
     pub fn prototype_id(&self, name: &str) -> Option<usize> {
-        let name = name.to_ascii_lowercase();
-        self.order_ids.get(&name).copied()
+        self.order_ids.get(name).or_else(|| self.order_ids.get(&name.to_ascii_lowercase())).copied()
     }
 
     pub fn prototype_order(&self) -> &[String] {
@@ -224,7 +240,7 @@ impl Game {
     }
 
     pub fn prototype(&self, name: &str) -> Option<&xml::Element> {
-        self.prototypes.get(&name.to_ascii_lowercase())
+        self.prototypes.get(name).or_else(|| self.prototypes.get(self.lower_names.get(&name.to_ascii_lowercase())?))
     }
 
     /// Прототип и его предки по `ParentPrototype`, от самого прототипа к корню.
@@ -620,7 +636,8 @@ fn prototype_order(path: &Path, out: &mut Vec<String>) {
                     _ => walk(child, dir, out),
                 }
             } else if let Some(name) = child.attr("Name") {
-                let name = name.to_ascii_lowercase();
+                // Как в данных: с учётом регистра (`Tank01` и `tank01` — два прототипа).
+                let name = name.to_string();
                 if !out.contains(&name) {
                     out.push(name);
                 }
@@ -659,7 +676,7 @@ fn gameobject_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn collect_prototypes(el: &xml::Element, out: &mut HashMap<String, xml::Element>) {
     if el.name.eq_ignore_ascii_case("Prototype") {
         if let Some(name) = el.attr("Name") {
-            out.entry(name.to_ascii_lowercase()).or_insert_with(|| el.clone());
+            out.entry(name.to_string()).or_insert_with(|| el.clone());
         }
     }
     for child in &el.children {

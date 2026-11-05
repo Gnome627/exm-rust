@@ -91,6 +91,14 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- №165/166, 05.11.2026: имена прототипов — **с учётом регистра**, как `m_prototypeNamesToIds` оригинала: машина
+  `Tank01` и пушка `tank01` — разные прототипы (без регистра танк не собирался). `Game::prototype`/`prototype_id`,
+  каталог склада и `World::prototype_id` ищут точное имя, нижний регистр — только запасной путь. Новая таблица по
+  именам прототипов — с тем же правилом (`repository::by_name`/`lower_aliases`), а не `to_ascii_lowercase` в ключе.
+  Опустевшая команда (`RemoveWhenChildrenDead`) уходит из контейнера (`World::erase`, `Team::_TeamUpdate` → `Remove`):
+  скрипты ждут `getObj(команда) == nil` (база безумцев r4m2 — волны `trActivateArmyDie`). Прогон — AGENT_NOTES.md,
+  «База безумцев r4m2 и Tank01».
+
 - №162, 05.11.2026 (мод Ex Machina Revision на оригинале, `D:\SteamLibrary\steamapps\common\Ex Machina Revision`):
   коробки корпуса машины — только у частей с мешами (`vehicle.rs`, как `_InitModelMeshes`); модель без мешей (`point` =
   `ammo\plasma01.gam`, рамка ±10000 наизнанку) давала корпус на всю карту — машину выбрасывало на 10 км, шаг физики 30 мс.

@@ -2809,6 +2809,34 @@ exm r1m1 --skip-intro --car 3025 1425 235 --drive 40 --throttle 0.35 \
 «Новой игры», снаряжения — байт в байт прежние (A/B со сборкой master), разница в езде и мастерской — частицы выхлопа и
 плёнка паузы (та же разница у master с собой).
 
+## База безумцев r4m2 и Tank01 (05.11.2026, №165, №166)
+
+Волны базы — `trActivateArmyDie` (`r4m2/triggers.xml`): раз в гибель команды (`trMBArmy01Die` по `GE_OBJECT_DIE`
+`MBArmy01…04`) скрипт заводит заново каждую команду, для которой `getObj("MBArmy0N") == nil`, и считает их в
+`CountArmyKill`; с 6 — `trHelpers1` → ролик `cinHelpersFirst`. Две причины софтлока:
+
+- Опустевшая команда у нас только помечалась мёртвой, а `GetEntityByName` с №61 находит и погибших — волна не
+  заводилась никогда, счёт стоял на 4. У оригинала `Team::_TeamUpdate` при `m_bRemoveWhenChildrenDead` зовёт
+  `Remove()`: команда уходит из контейнера. Теперь `kill_unit` делает `World::erase` команды (имя свободно).
+- `Tank01` не собирался: `Game` искал прототипы без учёта регистра, и машина `Tank01` (`vehicles.xml`) совпадала с
+  пушкой `tank01` (`bigguns.xml`) — «нет MainPartDescription». В волне с танком команда держала несобранную машину,
+  которую нельзя убить. У оригинала `m_prototypeNamesToIds` — `map<CStr>`, сравнение с учётом регистра. Теперь ключи
+  `Game::prototypes`, `order`, `order_ids`, каталога склада (`repository::Catalog`) и `World::prototype_id` — имена
+  из данных; нижний регистр — запасной путь, если точного имени нет (`Game::lower_names`, `lower_aliases`): ссылки
+  данных с другим регистром работают как прежде. В данных CR столкновение одно (сверка скриптом по `gameobjects/`).
+  Энциклопедия (`Catalog::enc`) по-прежнему по нижнему регистру — первое по номерам (пушка), как до правки.
+
+Устройство танка: шасси `tankChassis` — корпус с 6 колёсами, на нём в одной точке `LP_GIANT01` кабина `tankCab01`
+(модель `cub`) и пушка `tank01` (`TANK_GUN`), пулемёт `specter01` — `LP_SML01`. Тест
+`tank_vehicle_and_tank_gun_are_distinct`.
+
+Прогон цепочки без сюжета (машины игрока в сцене r4m2 нет — переезд скриптом):
+`r1m1 --skip-intro --lua-at 1 'PassToMap("r4m2","FromR4M1",-1)' --lua-at 8 'TActivate("trActivateArmyDie")' --lua-at 11 "$KILL" --lua-at 15 "$KILL" --drive 20`
+с `EXM_DEBUG_TRIGGERS=1`, где `KILL` — `for i=1,4 do local t=getObj("MBArmy0"..i) if t then for j=0,5 do local
+v=t:GetVehicle(j) if v then v:SetHealth(0) end end end end`. До правки: одна волна, счёт 4; после — счёт 8,
+`trHelpers1`, `cinHelpersFirst`. Сейв, записанный в застрявшем состоянии (команд нет, `trMBArmy01Die` ждёт), правило
+оригинала не спасёт — только консолью `TActivate("trActivateArmyDie")`.
+
 ## Бой: что сделано и как (этап 1)
 
 Справочник — `lib/server/objects/` в retruxxextra; всё ниже живёт в `src/drive.rs`, числа — из

@@ -3211,6 +3211,10 @@ impl Drive {
                     if empty && remove {
                         let name = t.name.clone();
                         sh.world.entities[team as usize].alive = false;
+                        // `Team::_TeamUpdate` → `Remove()`: команда уходит из контейнера, её имя свободно — `getObj`
+                        // скрипта отдаёт nil (база безумцев r4m2: `trActivateArmyDie` заводит волну по `getObj(…) == nil`;
+                        // погибшая, но найденная команда держала её вечно — софтлок, №165).
+                        sh.world.erase(team);
                         if !name.is_empty() {
                             self.dead_names.push(name);
                         }

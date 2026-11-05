@@ -2273,7 +2273,8 @@ impl World {
 
     /// Номер прототипа по имени (`GetPrototypeId`); неизвестный заводится.
     pub fn prototype_id(&mut self, name: &str) -> i32 {
-        match self.prototypes.iter().position(|p| p.eq_ignore_ascii_case(name)) {
+        // С учётом регистра, как `m_prototypeNamesToIds` (`Tank01` — машина, `tank01` — пушка); без регистра — запасной путь.
+        match self.prototypes.iter().position(|p| p == name).or_else(|| self.prototypes.iter().position(|p| p.eq_ignore_ascii_case(name))) {
             Some(i) => i as i32,
             None => {
                 self.prototypes.push(name.to_string());

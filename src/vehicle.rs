@@ -664,6 +664,25 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
 mod tests {
     use super::*;
 
+    /// Имена прототипов — с учётом регистра, как `m_prototypeNamesToIds` (№166): машина `Tank01` (`vehicles.xml`) и
+    /// пушка `tank01` (`bigguns.xml`) — разные прототипы. Без регистра машина находила пушку и не собиралась
+    /// («нет MainPartDescription»): танки волн базы безумцев r4m2 не появлялись.
+    #[test]
+    fn tank_vehicle_and_tank_gun_are_distinct() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        assert_eq!(game.prototype_attr("Tank01", "Class"), Some("Vehicle"));
+        assert_eq!(game.prototype_attr("tank01", "Class"), Some("BulletLauncher"));
+        assert_ne!(game.prototype_id("Tank01"), game.prototype_id("tank01"));
+        // Запасной путь: имя в другом регистре находит прототип, как раньше.
+        assert!(game.prototype("BUGCHASSIS").is_some());
+        let spec = build(&game, "Tank01").expect("Tank01");
+        let mut guns: Vec<&str> = spec.guns.iter().map(|g| g.prototype.as_str()).collect();
+        guns.sort();
+        assert_eq!(guns, ["specter01", "tank01"]);
+        assert_eq!(spec.wheels.len(), 6);
+    }
+
     /// Спецоружие в гнезде `BASKET_SPECIAL_WEAPON` Жука (кузов `bugCargo02`) стреляет своим видом (issue #69): мины, масло, гвозди,
     /// турбо и дым — по классу орудия и классу его снаряда.
     #[test]

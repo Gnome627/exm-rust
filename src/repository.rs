@@ -394,6 +394,26 @@ const PHYSICAL: &[&str] = &[
     "Wheel", "VehiclePart",
 ];
 
+/// Значение по имени прототипа: точное имя, иначе нижний регистр (`lower_aliases`).
+fn by_name<'a, V>(map: &'a HashMap<String, V>, name: &str) -> Option<&'a V> {
+    map.get(name).or_else(|| map.get(&name.to_ascii_lowercase()))
+}
+
+/// Добавить к таблице по именам прототипов ключи в нижнем регистре, которых ещё нет: точное имя
+/// (`tank01` — пушка) не перекрывается псевдонимом другого (`Tank01` — машина). Из нескольких
+/// кандидатов на псевдоним — первый по имени, чтобы не зависеть от порядка `HashMap`.
+fn lower_aliases<V: Clone>(map: &mut HashMap<String, V>) {
+    let mut names: Vec<String> = map.keys().filter(|k| k.to_ascii_lowercase() != **k).cloned().collect();
+    names.sort();
+    for n in names {
+        let lower = n.to_ascii_lowercase();
+        if !map.contains_key(&lower) {
+            let v = map[&n].clone();
+            map.insert(lower, v);
+        }
+    }
+}
+
 impl Catalog {
     /// Размер типа ресурса гнезда в клетках (`Resource::GetGeomSize`).
     pub fn slot_geom(&self, slot: &str) -> Option<(i32, i32)> {
@@ -407,7 +427,7 @@ impl Catalog {
 
     /// Половинки составного орудия: имя части и прототип; у прочих прототипов — пусто.
     pub fn compound_parts(&self, prototype: &str) -> &[(String, String)] {
-        self.compounds.get(&prototype.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
+        by_name(&self.compounds, prototype).map_or(&[], Vec::as_slice)
     }
 
     pub fn load(game: &Game) -> Self {
@@ -445,7 +465,8 @@ impl Catalog {
             let own = chain.first();
             let abstract_ = own.and_then(|p| p.attr("Abstract")).is_some_and(flag);
             let parent = own.and_then(|p| p.attr("ParentPrototype")).unwrap_or("").to_ascii_lowercase();
-            c.enc.insert(name.to_ascii_lowercase(), (visible, abstract_, parent));
+            // `Tank01` и `tank01` дают один ключ: первый по номерам, как до учёта регистра.
+            c.enc.entry(name.to_ascii_lowercase()).or_insert((visible, abstract_, parent));
             // Имя — как записано в данных (`Name` прототипа), порядок — номера прототипов.
             c.order.push(own.and_then(|p| p.attr("Name")).unwrap_or(name).to_string());
         }
@@ -458,7 +479,7 @@ impl Catalog {
             }
         }
         for name in game.prototype_names() {
-            let key = name.to_ascii_lowercase();
+            let key = name.to_string();
             let class = game.prototype_attr(name, "Class").unwrap_or("");
             if let Some(r) = game.prototype_attr(name, "ResourceType") {
                 c.resource.insert(key.clone(), r.trim().to_ascii_lowercase());
@@ -499,7 +520,7 @@ impl Catalog {
                 .flat_map(|p| p.children_named("Part").chain(p.children_named("Parts").flat_map(|ps| ps.children_named("Part"))))
                 .filter_map(|p| Some((p.attr("id")?.to_string(), p.attr("Prototype")?.to_string())))
                 .collect();
-            let key = name.to_ascii_lowercase();
+            let key = name.to_string();
             let durability: f32 = parts.iter().filter_map(|(_, p)| c.durability_of(p)).sum();
             if durability > 0.0 {
                 c.durability.insert(key.clone(), durability);
@@ -507,13 +528,20 @@ impl Catalog {
             c.mass.insert(key.clone(), parts.iter().map(|(_, p)| game.prototype_f32(p, "Mass").unwrap_or(0.0)).sum());
             c.compounds.insert(key, parts);
         }
+        // Ключи — имена из данных (с учётом регистра, как у оригинала); нижний регистр — запасной путь.
+        lower_aliases(&mut c.resource);
+        lower_aliases(&mut c.mass);
+        lower_aliases(&mut c.durability);
+        lower_aliases(&mut c.baskets);
+        lower_aliases(&mut c.vehicle_basket);
+        lower_aliases(&mut c.compounds);
         c
     }
 
     /// Размер предмета прототипа в клетках (размер его типа ресурса; без типа — 0×0, такой предмет
     /// никуда не кладётся).
     pub fn size_of(&self, prototype: &str) -> (i32, i32) {
-        self.resource.get(&prototype.to_ascii_lowercase()).and_then(|r| self.geom.get(r)).copied().unwrap_or((0, 0))
+        by_name(&self.resource, prototype).and_then(|r| self.geom.get(r)).copied().unwrap_or((0, 0))
     }
 
     /// Размер типа ресурса в клетках (`Resource::GetGeomSize`).
@@ -523,26 +551,26 @@ impl Catalog {
 
     /// Масса предмета для массы склада.
     pub fn mass_of(&self, prototype: &str) -> f32 {
-        self.mass.get(&prototype.to_ascii_lowercase()).copied().unwrap_or(0.0)
+        by_name(&self.mass, prototype).copied().unwrap_or(0.0)
     }
 
     /// Прочность нового предмета прототипа.
     pub fn durability_of(&self, prototype: &str) -> Option<f32> {
-        self.durability.get(&prototype.to_ascii_lowercase()).copied()
+        by_name(&self.durability, prototype).copied()
     }
 
     /// Тип ресурса прототипа (в нижнем регистре).
     pub fn resource_of(&self, prototype: &str) -> Option<&str> {
-        self.resource.get(&prototype.to_ascii_lowercase()).map(String::as_str)
+        by_name(&self.resource, prototype).map(String::as_str)
     }
 
     /// Кузов прототипа машины по умолчанию.
     pub fn vehicle_basket(&self, vehicle: &str) -> Option<&str> {
-        self.vehicle_basket.get(&vehicle.to_ascii_lowercase()).map(String::as_str)
+        by_name(&self.vehicle_basket, vehicle).map(String::as_str)
     }
 
     pub fn basket(&self, basket: &str) -> Option<&Basket> {
-        self.baskets.get(&basket.to_ascii_lowercase())
+        by_name(&self.baskets, basket)
     }
 
     /// Место орудия кузова с рамкой в клетку (`BasketPrototypeInfo::GetSlotBounds(…, true)`), в
