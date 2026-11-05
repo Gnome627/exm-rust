@@ -2,6 +2,9 @@
 // (листва, заборы) прозрачные точки тени не отбрасывают.
 struct Cascade {
     view_proj: mat4x4<f32>,
+    // Изгиб деревьев (№171, `Globals::wind`): x, y — на метр высоты, w — качать (1; у теней источников света 0 — их
+    // кэш статики держал бы дерево в одном положении).
+    wind: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> cascade: Cascade;
 
@@ -33,6 +36,21 @@ fn vs(in: VsIn) -> VsOut {
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var out: VsOut;
     out.clip = cascade.view_proj * (m * vec4<f32>(in.pos, 1.0));
+    out.uv = in.uv;
+    return out;
+}
+
+// Конвейер с материалом: дерево (`flags.z` = 1) гнётся, как в `model.wgsl` (`tree_bend`), — тень идёт за кроной.
+// Траву солнечные каскады не рисуют, а тени света не качаются (`cascade.wind.w`).
+@vertex
+fn vs_mat(in: VsIn) -> VsOut {
+    let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    var p = in.pos;
+    if (cascade.wind.w > 0.5 && material.flags.z > 0.5 && material.flags.z < 1.5 && p.y >= 0.0) {
+        p = vec3<f32>(p.x + cascade.wind.x * p.y, p.y, p.z + cascade.wind.y * p.y);
+    }
+    var out: VsOut;
+    out.clip = cascade.view_proj * (m * vec4<f32>(p, 1.0));
     out.uv = in.uv;
     return out;
 }

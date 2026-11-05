@@ -73,8 +73,12 @@ pub fn load(game: &Game, path: &Path, terrain: &Terrain, roads: &[RoadBatch]) ->
                 if on_road.contains(pos.x, pos.z) {
                     continue;
                 }
+                let slope = slope_at(terrain, pos);
+                if too_steep(slope) {
+                    continue;
+                }
                 if let Some(k) = kinds.get_mut(kind) {
-                    let m = slope_shear(terrain, pos) * Mat4::from_scale_rotation_translation(Vec3::splat(size), Quat::from_rotation_y(dx.atan2(dz)), Vec3::ZERO);
+                    let m = slope_shear(pos, slope) * Mat4::from_scale_rotation_translation(Vec3::splat(size), Quat::from_rotation_y(dx.atan2(dz)), Vec3::ZERO);
                     k.instances.push(m.to_cols_array());
                 }
             }
@@ -84,12 +88,26 @@ pub fn load(game: &Game, path: &Path, terrain: &Terrain, roads: &[RoadBatch]) ->
     Ok(kinds)
 }
 
-/// Перенос в точку и сдвиг по склону: `y += gx·x + gz·z`, где (gx, gz) — уклон рельефа под кустиком.
-fn slope_shear(terrain: &Terrain, pos: Vec3) -> Mat4 {
+/// Уклон рельефа под кустиком (gx, gz) — средний по плечу `SLOPE_STEP`.
+fn slope_at(terrain: &Terrain, pos: Vec3) -> Vec2 {
     let h = |x: f32, z: f32| terrain.surface(x, z);
     let gx = (h(pos.x + SLOPE_STEP, pos.z) - h(pos.x - SLOPE_STEP, pos.z)) / (2.0 * SLOPE_STEP);
     let gz = (h(pos.x, pos.z + SLOPE_STEP) - h(pos.x, pos.z - SLOPE_STEP)) / (2.0 * SLOPE_STEP);
-    Mat4::from_cols(Vec4::new(1.0, gx, 0.0, 0.0), Vec4::Y, Vec4::new(0.0, gz, 1.0, 0.0), pos.extend(1.0))
+    Vec2::new(gx, gz)
+}
+
+/// Самый пологий склон, на котором трава уже не ставится, градусы. Отступление от оригинала (решение пользователя
+/// 06.11.2026, №172): кустики `grass.xml` стоят и на обрывах, а там отвесные стебли на крутой плоскости выглядят плохо.
+const MAX_SLOPE_DEG: f32 = 54.0;
+
+/// Склон под кустиком не круче `MAX_SLOPE_DEG`? Угол — по тому же среднему уклону, по которому кладётся основание.
+fn too_steep(slope: Vec2) -> bool {
+    slope.length() >= MAX_SLOPE_DEG.to_radians().tan()
+}
+
+/// Перенос в точку и сдвиг по склону: `y += gx·x + gz·z`, где (gx, gz) — уклон рельефа под кустиком.
+fn slope_shear(pos: Vec3, slope: Vec2) -> Mat4 {
+    Mat4::from_cols(Vec4::new(1.0, slope.x, 0.0, 0.0), Vec4::Y, Vec4::new(0.0, slope.y, 1.0, 0.0), pos.extend(1.0))
 }
 
 /// Треугольники полотна дорог в плане, разложенные по клеткам.
@@ -144,11 +162,26 @@ mod tests {
         let heights = (0..n * n).map(|i| 0.5 * ((i % n) as f32 * 8.0) + 0.25 * ((i / n) as f32 * 8.0)).collect();
         let terrain = Terrain { n, heights };
         let pos = Vec3::new(100.0, terrain.surface(100.0, 100.0), 100.0);
-        let m = slope_shear(&terrain, pos);
+        let m = slope_shear(pos, slope_at(&terrain, pos));
         let edge = m.transform_point3(Vec3::new(1.5, 0.0, -1.0));
         assert!((edge.y - terrain.surface(edge.x, edge.z)).abs() < 1e-3);
         let up = m.transform_vector3(Vec3::Y);
         assert_eq!(up, Vec3::Y);
+    }
+
+    #[test]
+    fn no_grass_on_slopes_of_54_degrees_and_more() {
+        // Склон по x с тангенсом 1,30 (52,4°) — трава есть, 1,40 (54,5°) — нет; уклон по двум осям складывается.
+        let at = |gx: f32, gz: f32| {
+            let n = 32;
+            let heights = (0..n * n).map(|i| gx * ((i % n) as f32 * 8.0) + gz * ((i / n) as f32 * 8.0)).collect();
+            let terrain = Terrain { n, heights };
+            too_steep(slope_at(&terrain, Vec3::new(100.0, 0.0, 100.0)))
+        };
+        assert!(!at(1.30, 0.0));
+        assert!(at(1.40, 0.0));
+        assert!(at(1.0, 1.0)); // √2 = 1,41 — 54,7°
+        assert!(!at(0.0, 0.0));
     }
 
     #[test]
