@@ -212,6 +212,8 @@ pub struct Wnd {
 /// показанное окно подсказки (рамка, строки текста).
 struct Tooltip {
     wnd: usize,
+    /// Часть окна из `Ui::tip_areas` (у оригинала — своё дочернее окно с подсказкой, у нас рисунок окна).
+    area: Option<usize>,
     timer: f32,
     shown: Option<(Rect, Vec<text::Line>)>,
 }
@@ -415,6 +417,10 @@ pub struct Ui {
     pub modal: Option<usize>,
     /// Подсказка под курсором (`Wnd::OnTick`, `CreateTooltipWnd`).
     tooltip: Option<Tooltip>,
+    /// Подсказки частей окна, которые у оригинала — свои дочерние окна с `PROP_WND_TOOLTIP`, а у нас рисуются самим
+    /// окном (метки квестов на карте — `NavPointMarkWnd`): окно, прямоугольник от его левого верхнего угла, текст.
+    /// Ставит владелец рисунка; курсор над частью — подсказка части вместо подсказки окна.
+    pub tip_areas: Vec<(usize, Rect, String)>,
     /// Курсор интерфейса (`data\\cursors\\default.cursor`): картинка, размер, горячая точка, аппаратный ли.
     pub cursor: Option<(PathBuf, (f32, f32), (f32, f32), bool)>,
     /// Иконки по имени (`InterfaceManager::GetIcoByName`, `uiicons.xml`).
@@ -491,7 +497,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
+        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, tip_areas: Vec::new(), cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -1205,8 +1211,16 @@ impl Ui {
         if self.tooltip.as_ref().is_some_and(|t| !self.on_screen(t.wnd)) {
             self.tooltip = None;
         }
-        if self.tooltip.as_ref().map(|t| t.wnd) != under {
-            self.tooltip = under.filter(|&w| !self.wnds[w].tip.is_empty()).map(|wnd| Tooltip { wnd, timer: 500.0, shown: None });
+        let area = under.and_then(|w| {
+            let r = self.screen_rect(w);
+            self.tip_areas.iter().position(|(o, a, t)| {
+                *o == w && !t.is_empty() && mouse.0 >= r.x + a.x && mouse.1 >= r.y + a.y && mouse.0 < r.x + a.x + a.w && mouse.1 < r.y + a.y + a.h
+            })
+        });
+        if self.tooltip.as_ref().map(|t| (t.wnd, t.area)) != under.map(|w| (w, area)) {
+            self.tooltip = under
+                .filter(|&w| area.is_some() || !self.wnds[w].tip.is_empty())
+                .map(|wnd| Tooltip { wnd, area, timer: 500.0, shown: None });
         }
         let Some(t) = self.tooltip.as_mut() else { return };
         if t.timer < 0.0 {
@@ -1221,7 +1235,10 @@ impl Ui {
             t.timer = -1.0;
             return;
         }
-        let tip = self.wnds[t.wnd].tip.clone();
+        let tip = match t.area {
+            Some(a) => self.tip_areas.get(a).map(|a| a.2.clone()).unwrap_or_default(),
+            None => self.wnds[t.wnd].tip.clone(),
+        };
         let text = self.init_string(&tip);
         let Some(f) = self.fonts.get(2).or(self.fonts.first()) else { return };
         let lines = text::wrap(f, &text, 0.0, 0.0, TIP_WRAP);
