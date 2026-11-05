@@ -40,7 +40,7 @@ struct Globals {
     // Туман (`graphics::Fog`): x — объёмный (1), y — высота, у которой он гуще всего, z — сила рассеяния к солнцу.
     fog_opts: vec4<f32>,
     // Тени от облаков (`cloudshadow.rs`, №170): x — доля прямого солнца, которую снимает облако (0 — выкл), y — повторов
-    // карты облаков на метр, z — высота слоя облаков над точкой, м.
+    // текстуры неба на метр купола, z — высота купола над камерой, м, w — узор купола привязан к миру (опция включена).
     clouds: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -259,17 +259,31 @@ fn sun_visibility(world: vec3<f32>) -> f32 {
     return mix(sum / 9.0, 1.0, smoothstep(end * 0.8, end, depth));
 }
 
-// Тени от облаков (опция «Графики», №170): плотность облаков текстуры неба (`cloudshadow.rs`) — слоем на высоте
-// `clouds.z` над точкой, неподвижным в мире и плывущим, как облака купола (`weather.x`). Точка берёт облако на луче к
-// солнцу. Возвращает долю прямого солнца (1 — облака нет): её множат на видимость солнца, поэтому в тени объекта облако
-// ничего не добавляет (`shade` гасит только прямой свет). Выборки без производных.
+// Радиус кривизны купола неба, м (`ATMO_RADIUS` в `render/mod.rs`): его высота над камерой — `clouds.z − r²/радиус`.
+const SKY_ATMO_RADIUS: f32 = 20000.0;
+
+// Тени от облаков (опция «Графики», №170): плотность облаков текстуры неба (`cloudshadow.rs`) на самом куполе — узор
+// которого с опцией привязан к миру (`sky.wgsl`). Луч из точки к солнцу пересекает параболоид купола (вершина на
+// `clouds.z` над камерой) — там и берётся облако: облако, закрывшее солнце на экране, даёт тень на камеру, а
+// под камерой — и на машину. Возвращает долю прямого солнца (1 — облака нет): её множат на видимость солнца, поэтому
+// в тени объекта облако ничего не добавляет (`shade` гасит только прямой свет). Выборки без производных.
 fn cloud_light(world: vec3<f32>) -> f32 {
     if (g.clouds.x <= 0.0 || g.weather.w > 0.5) {
         return 1.0;
     }
     let s = normalize(g.sun.xyz);
-    let p = world.xz + s.xz / max(s.y, 0.2) * g.clouds.z;
-    let uv = p * g.clouds.y + vec2<f32>(g.weather.x);
+    // Точка луча `world + s·t` на куполе: s.y·t = h0 − |q + s.xz·t|²/R — квадратное уравнение по t.
+    let q = world.xz - g.camera.xz;
+    let h0 = g.camera.y + g.clouds.z - world.y;
+    let a = dot(s.xz, s.xz) / SKY_ATMO_RADIUS;
+    let b = s.y + 2.0 * dot(q, s.xz) / SKY_ATMO_RADIUS;
+    let c = dot(q, q) / SKY_ATMO_RADIUS - h0;
+    var t = -c / max(b, 1.0e-3);
+    if (a > 1.0e-7) {
+        t = (-b + sqrt(max(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
+    }
+    // Узор купола: точка купола со сдвигом `dx` от камеры — uv `dx·k + 2,5` (`sky_dome_mesh`), плюс камера·k (к миру).
+    let uv = (world.xz + s.xz * max(t, 0.0)) * g.clouds.y + vec2<f32>(2.5 + g.weather.x);
     var d = textureSampleLevel(cloud_map, cloud_sampler, uv, 0.0).r;
     if (g.blend.x < 1.0) {
         d = mix(textureSampleLevel(cloud_map_prev, cloud_sampler, uv, 0.0).r, d, g.blend.x);

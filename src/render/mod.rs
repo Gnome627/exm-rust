@@ -84,10 +84,6 @@ pub fn cascade_splits(detail: f32) -> Vec<f32> {
 }
 /// Насколько карта теней отодвинута к солнцу: всё, что ближе, тень отбросит.
 const SHADOW_PULLBACK: f32 = 400.0;
-/// Высота слоя облаков над точкой для теней от облаков, м: тень сдвинута от облака вдоль солнца на столько, сколько
-/// дал бы такой слой (купол неба оригинала ходит за камерой — своей высоты в мире у облаков нет).
-const CLOUD_HEIGHT: f32 = 600.0;
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Globals {
@@ -1246,7 +1242,8 @@ impl Renderer {
             blend: [1.0, 0.0, 1.0, 0.0],
             fog_opts: [0.0, level.terrain.heights.iter().sum::<f32>() / level.terrain.heights.len().max(1) as f32, 0.0, 0.0],
             // Купол: текстура повторяется через 0,2 его стороны (`sky_dome_mesh`: uv 0,25 на шаг сетки 0,05 стороны).
-            clouds: [0.0, 1.0 / (0.2 * sky_dome_width(level.terrain.n as f32 / 16.0)), CLOUD_HEIGHT, 0.0],
+            // Тени берутся на самом куполе (`cloud_light`): его высота над камерой — до смены погоды (`set_clouds`).
+            clouds: [0.0, 1.0 / (0.2 * sky_dome_width(level.terrain.n as f32 / 16.0)), level.sky_dome_height, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1898,6 +1895,7 @@ impl Renderer {
         };
         let prev_map = if fade { std::mem::replace(&mut self.cloud_maps.0, map.clone()) } else { map.clone() };
         self.cloud_maps = (map, prev_map);
+        self.globals.clouds[2] = dome_height;
         self.rebuild_globals_bind();
         let prev = self.clouds_view.as_ref().filter(|_| fade).unwrap_or(&view);
         let bind = sky_bind_group(&self.device, &self.sky_layout, &view, prev);
@@ -3541,6 +3539,9 @@ impl Renderer {
         let cloud_power = crate::graphics::CLOUD_SHADOWS[(self.graphics.cloud_shadows as usize).min(crate::graphics::CLOUD_SHADOWS.len() - 1)];
         let low_sun = ((sun_dir.y - 0.08) / 0.17).clamp(0.0, 1.0);
         self.globals.clouds[0] = if self.shadows_on && !self.inclement { cloud_power * low_sun * self.globals.blend[2] } else { 0.0 };
+        // С опцией узор купола привязан к миру (решение пользователя 05.11.2026) — и ночью, и в ненастье, чтобы небо не
+        // прыгало при смене погоды; без опции — как у оригинала, за камерой.
+        self.globals.clouds[3] = (cloud_power > 0.0) as u8 as f32;
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let improved = self.graphics.lights == crate::graphics::Lights::Improved;
