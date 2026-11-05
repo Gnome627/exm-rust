@@ -101,6 +101,17 @@ fn bounds(model: &str) -> Option<(Bounds, Bounds)> {
     Some((all, seen))
 }
 
+/// Габариты части машины для окна (`m_pGeoms[0]->GetAabb()` в `ComplexModelWnd::SetupForVehicle`): у модели без
+/// мешей геометрии нет, и в габариты она не входит. Её `bbox` бывает рамкой ±10000 наизнанку (`ammo\plasma01.gam` —
+/// модель `point`, кузов `fodderCargo01` мода Ex Machina Revision): окно ставило камеру за 10 км, и машина в
+/// мастерской, снаряжении и энциклопедии не рисовалась (№163). Правило — как у корпуса машины (`vehicle.rs`, №162).
+fn geom_bounds(model: &str) -> Option<Bounds> {
+    let m = load(model)?;
+    m.visible_bounds()
+        .or_else(|| (m.meshes.iter().any(|x| !x.vertices.is_empty()) && m.bbox_min.iter().zip(&m.bbox_max).all(|(a, b)| a <= b)).then_some((m.bbox_min, m.bbox_max)))
+        .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)))
+}
+
 /// Анимация модели окна (`ModelWnd::m_Animation`): ведёт её окно, рендер двигает вершины по позе.
 struct WndAnim {
     model: Arc<gam::Model>,
@@ -380,7 +391,7 @@ impl ModelWnd {
         let mut nodes: Vec<(String, usize, usize, Mat4, Option<Arc<crate::deform::Dents>>)> = Vec::new();
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         let mut embrace = |m: &str, at: Mat4| {
-            if let Some((_, (a, b))) = bounds(m) {
+            if let Some((a, b)) = geom_bounds(m) {
                 for i in 0..8 {
                     let c = Vec3::new(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z });
                     let p = at.transform_point3(c);
