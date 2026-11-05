@@ -4,11 +4,13 @@
 
 ## Описание
 
-**Ex Machina on Rust** — полная замена оригинального exe на языке Rust.
+**Ex Machina on Rust** — полная замена оригинального exe на языке Rust, совместимая с оригинальной игрой, Community Remaster/Patch и модификациями.
 
 В данный момент реализована практически полная совместимость с ресурсами Ex Machina Community Remaster.
 
 Ознакомиться с последними версиями: [Releases](https://github.com/Gnome627/exm-rust/releases).
+
+### Буду рад видеть Вашу обратную связь по багам и игровому опыту в Issues! В случае обнаружения несовместимости и багов в связке с оригинальной игрой, ComRem и любыми модификациями, пожалуйста, также пишите в ишью. ###
 
 ## Основные изменения и нововведения
 
@@ -54,7 +56,7 @@ English variant with every release: download `exm-rust_strings_en.xml` and save 
 - **Mindflower** ([mindflower](https://github.com/mindflower)) — огромная благодарность за воссозданный с нуля движок Ex Machina на C++, используемый в exm-rust как справочник для сверки с логикой оригинала. ([retruxx](https://github.com/mindflower/retruxx))
 - **DEMTeam** ([DeusExMachinaTeam](https://github.com/DeusExMachinaTeam)), а именно **Seel**, **ThePlain**, **nebrosarth**, **__nEmPoBu4__**, **Павлик RPG** и всем-всем-всем — большая любовь за Community Remaster.
 
-Авторами оригинальной игры являются Targem Games и Buka Entertainment. Данные игры в репозиторий не входят. Для запуска необходима лицензионная копия и (в текущей версии) установленный на неё Community Remaster.
+Авторами оригинальной игры являются Targem Games и Buka Entertainment. Данные игры в репозиторий не входят. Для запуска необходима лицензионная копия.
 
 ## Используемые ИИ-агенты и инструменты
 
