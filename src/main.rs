@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.183";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.184";
 
 mod camera;
 mod cinematic;
@@ -602,6 +602,7 @@ fn main() -> Result<()> {
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
 fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings, mut net: Option<sim::Net>) -> Result<()> {
     let (width, height) = args.size;
+    ui::text::set_screen_height(height);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
@@ -1402,7 +1403,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                 }
                 // Консоль поверх всего; курсор виден.
-                console.sprites(1920.0, 1080.0, 0x100, &mut renderer.ui.sprites);
+                { let (uw, uh) = crate::ui::layout::space(); console.sprites(uw, uh, 0x100, &mut renderer.ui.sprites); }
                 if !args.con.is_empty() {
                     println!("консоль:\n{}", console.dump());
                 }
@@ -1626,6 +1627,8 @@ impl App {
         }
         // Курсор — интерфейса (`default.cursor`), системный спрятан.
         window.set_cursor_visible(false);
+        // Шрифты Windows — растром под экран (#96), до сборки меню и интерфейса езды.
+        ui::text::set_screen_height(height);
         let mut menu = ui::menu::Menu::new(&self.game, settings, input::Bindings::load(&self.game));
         let mut modes: Vec<(u32, u32)> = window.current_monitor().map(|m| m.video_modes().map(|v| (v.size().width, v.size().height)).collect()).unwrap_or_default();
         modes.sort();
@@ -1783,7 +1786,7 @@ impl App {
         let Some(state) = &mut self.state else { return false };
         let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
         if let (Some(hud), Some(drive)) = (state.hud.as_mut(), state.drive.as_ref()) {
-            hud.inventory_mouse(drive, &self.game, x * 1920.0 / w, y * 1080.0 / h, action, steps);
+            hud.inventory_mouse(drive, &self.game, x * crate::ui::layout::space().0 / w, y * crate::ui::layout::space().1 / h, action, steps);
         }
         true
     }
@@ -1802,7 +1805,7 @@ impl App {
         let Some(state) = &self.state else { return false };
         let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
         if let Some(menu) = self.menu.as_mut() {
-            menu.mouse(&self.game, x * 1920.0 / w, y * 1080.0 / h, action, steps);
+            menu.mouse(&self.game, x * crate::ui::layout::space().0 / w, y * crate::ui::layout::space().1 / h, action, steps);
         }
         true
     }
@@ -2917,7 +2920,7 @@ impl App {
                         }
                         // Подсказка под курсором и курсор интерфейса (системный спрятан), пока мышь не у камеры.
                         let (w, h) = (state.config.width.max(1) as f32, state.config.height.max(1) as f32);
-                        let mouse = (self.cursor.0 * 1920.0 / w, self.cursor.1 * 1080.0 / h);
+                        let mouse = (self.cursor.0 * crate::ui::layout::space().0 / w, self.cursor.1 * crate::ui::layout::space().1 / h);
                         let dt_ms = self.ui_tick.elapsed().as_secs_f32() * 1000.0;
                         self.ui_tick = Instant::now();
                         // Спрятанный игроком интерфейс прячет и курсор (`SetCursorShow(false)`), пока не откроется окно или меню.
@@ -2941,7 +2944,7 @@ impl App {
                             state.renderer.set_model_views(&self.game, views);
                         }
                         // Консоль — поверх всего (`Application::Render`: после интерфейса).
-                        self.console.sprites(1920.0, 1080.0, self.started.elapsed().as_millis() as u64, &mut state.renderer.ui.sprites);
+                        self.console.sprites(crate::ui::layout::space().0, crate::ui::layout::space().1, self.started.elapsed().as_millis() as u64, &mut state.renderer.ui.sprites);
                         if let Some(m) = self.menu.as_ref() {
                             state.renderer.graphics = m.settings.graphics;
                         }

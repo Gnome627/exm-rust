@@ -33,9 +33,9 @@ impl Splash {
     /// У оригинала `num` подобран под его серверы (11 стадий, сейв с другой карты — 12); здесь — под число
     /// стадий своей загрузки, чтобы полоса доходила до конца с её концом.
     pub fn new(game: &Game, map: &str, num: i32, main_menu: bool) -> Option<Splash> {
-        let mut ui = Ui::new(game, map, 1920.0, 1080.0);
+        let mut ui = { let (w, h) = crate::ui::layout::space(); Ui::new(game, map, w, h) };
         let root = ui.root;
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\splashwnd.xml", root)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "splashwnd.xml"), root)?;
         if let Some(img) = ui.find(wnd, "wndImage") {
             ui.wnds[img].image = image(game, map).and_then(|s| super::game_path(game, &s));
         }

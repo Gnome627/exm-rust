@@ -159,7 +159,7 @@ impl UiPass {
         });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: (1920.0, 1080.0) }
+        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space() }
     }
 
     /// Привязка текстуры с видеокарты для спрайтов (`gpu`).

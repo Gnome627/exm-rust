@@ -156,6 +156,8 @@ impl Game {
             .and_then(|d| d.child("Articles").and_then(|a| a.attr("DefaultRegenerationTime")).and_then(|v| v.trim().parse().ok()))
             .unwrap_or(100.0);
         let config = read_config(&root);
+        // Раскладка интерфейса — оригинала или HD CR (#96).
+        crate::ui::layout::choose(&config);
         let order_ids = order.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
         Ok(Self { root, models, looks, skin_counts: Default::default(), prototypes, order, order_ids, textures, relations, difficulty, death, article_period, config })
     }

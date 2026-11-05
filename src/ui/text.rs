@@ -32,6 +32,29 @@ pub struct Font {
     pages: Vec<PathBuf>,
     size: (f32, f32),
     glyphs: HashMap<char, Glyph>,
+    /// Точек растра на единицу интерфейса (`m_heightScaled / m_heightUnscaled`): у растров `fonts.xml` — 1, у шрифтов
+    /// Windows — `raster_scale()` на миг создания; знак на экране — прямоугольник текстуры, делённый на это.
+    texels: f32,
+    /// Растр `fonts.xml`: имя (`name`), высота растра (`height`, `m_heightScaled`) и логическая (`heightVirtual`).
+    bitmap: Option<(String, f32, f32)>,
+    /// Производный растр (`bitmap_font`, `m_root` оригинала) — сделан для нынешнего масштаба растра.
+    derived: bool,
+}
+
+/// Масштаб растра шрифтов Windows (биты `f32`): во сколько раз экран выше пространства интерфейса, не меньше 1.
+static RASTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// Высота экрана, под которую растрируются шрифты Windows. Оригинал растрирует их в точках экрана
+/// (`ScaleFontHeight` → `RelToAbsSize`); у нас — в единицах интерфейса, поэтому интерфейс оригинала (1024×768) на
+/// большом экране выходил мыльным (#96). Ниже пространства интерфейса — не мельче, чем раньше (HD CR на экранах до
+/// 1080 строк — байт в байт как было). Действует на шрифты, созданные после вызова: окно зовёт до сборки меню.
+pub fn set_screen_height(height: u32) {
+    let k = (height as f32 / super::layout::space().1).max(1.0);
+    RASTER.store(k.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn raster_scale() -> f32 {
+    f32::from_bits(RASTER.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 impl Font {
@@ -41,7 +64,7 @@ impl Font {
 
     /// Размер знака на экране (`CalcGlyphSz`): его прямоугольник в текстуре.
     fn glyph_size(&self, g: &Glyph) -> (f32, f32) {
-        ((g.uv[2] - g.uv[0]) * self.size.0, (g.uv[3] - g.uv[1]) * self.size.1)
+        ((g.uv[2] - g.uv[0]) * self.size.0 / self.texels, (g.uv[3] - g.uv[1]) * self.size.1 / self.texels)
     }
 
     fn advance(&self, c: char) -> f32 {
@@ -85,6 +108,8 @@ pub fn load_fonts(game: &Game) -> Vec<Font> {
     for item in doc.children_named("Item") {
         let Some(file) = item.attr("file").and_then(|f| super::game_path(game, f)) else { continue };
         let size = crate::formats::dds::load(&file).map(|t| (t.width as f32, t.height as f32)).unwrap_or((256.0, 256.0));
+        let num = |k: &str| item.attr(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        let bitmap = Some((item.attr("name").unwrap_or("").to_string(), num("height"), num("heightVirtual")));
         let mut glyphs = HashMap::new();
         let mut pages = 1;
         for s in item.children_named("Symbol") {
@@ -101,7 +126,7 @@ pub fn load_fonts(game: &Game) -> Vec<Font> {
         // Страницы — тот же файл с номером `_NN` в конце имени.
         let name = file.to_string_lossy().to_string();
         let pages = (0..pages).map(|p| PathBuf::from(name.replace("_00.", &format!("_{p:02}.")))).collect();
-        out.push(Font { ttf: None, pages, size, glyphs });
+        out.push(Font { ttf: None, pages, size, glyphs, texels: 1.0, bitmap, derived: false });
     }
     schema_fonts(game, &mut out);
     out
@@ -110,6 +135,20 @@ pub fn load_fonts(game: &Game) -> Vec<Font> {
 /// Шрифт того же начертания, что `pattern`, другого кегля (`help::GetScaledFontId`): найденный
 /// среди созданных или новый. Шрифт без имени Windows (растровый) — сам образец.
 pub fn scaled_font(fonts: &mut Vec<Font>, pattern: usize, size: f32) -> usize {
+    // Растровый образец (`FONT_TYPE_SELFMAKING`): `GetScaledFontId` просит начертание 1, и `GetFontId` берёт производный
+    // от лучшего растра того же имени (`FindMatchFont` без строгой высоты) — как `bitmap_font`.
+    if let Some((name, _, _)) = fonts.get(pattern).and_then(|f| f.bitmap.clone()) {
+        if let Some(i) = fonts.iter().position(|f| f.derived && f.bitmap.as_ref().is_some_and(|b| b.0.eq_ignore_ascii_case(&name) && (b.2 - size).abs() <= 0.001)) {
+            return i;
+        }
+        return match bitmap_font(fonts, &name, size) {
+            Some(f) => {
+                fonts.push(f);
+                fonts.len() - 1
+            }
+            None => pattern,
+        };
+    }
     let Some((face, style, _)) = fonts.get(pattern).and_then(|f| f.ttf.clone()) else { return pattern };
     let key = (face.clone(), style, size as u32);
     if let Some(i) = fonts.iter().position(|f| f.ttf.as_ref() == Some(&key)) {
@@ -145,7 +184,15 @@ fn schema_fonts(game: &Game, fonts: &mut Vec<Font>) {
             Some(_) => 3,
         };
         let key = (face.clone(), style, size);
+        // `FontType` 1 (`FONT_TYPE_SELFMAKING`) — растр `fonts.xml` (у оригинала — `SM_Tahoma` для заголовка, окна и
+        // подсказки; у CR все четыре — Arial, тип 0).
+        let bitmap = schema.attr(&format!("{kind}FontType")).is_some_and(|t| t.trim() == "1");
+        let derived = if bitmap { bitmap_font(fonts, &face, size as f32) } else { None };
         let id = match fonts.iter().position(|f| f.ttf.as_ref() == Some(&key)) {
+            _ if derived.is_some() => {
+                fonts.extend(derived);
+                fonts.len() - 1
+            }
             Some(id) => id,
             None => match ttf(&face, size as f32, style) {
                 Some(f) => {
@@ -168,6 +215,66 @@ fn schema_fonts(game: &Game, fonts: &mut Vec<Font>) {
     }
 }
 
+/// Растровый шрифт `fonts.xml` имени `name` логического кегля `size` для нынешнего экрана (`FindMatchFont`): растр,
+/// сделанный ровно под эту высоту на экране (`size × raster_scale()`), иначе — производный (`CreateFromPrototype`) от
+/// лучшего образца: того же логического кегля, не мельче нужного и ближайшего (`IsBetterPrototype`). Производный —
+/// те же текстуры, метрики по отношению высот.
+///
+/// Отступление (#96, графика): оригинал без точного растра при начертании `normal` создаёт шрифт Windows с именем
+/// `SM_Tahoma` (`GetFontId` → `CreateFromTtf`), и Windows подставляет чужой шрифт. Растры есть только под 600, 768, 864,
+/// 960 и 1200 строк экрана — на 1080 и 1440 строках интерфейс оригинала выходил чужим шрифтом с разрядкой.
+fn bitmap_font(fonts: &[Font], name: &str, size: f32) -> Option<Font> {
+    bitmap_font_at(fonts, name, size, raster_scale())
+}
+
+/// `bitmap_font` при масштабе растра `k`.
+fn bitmap_font_at(fonts: &[Font], name: &str, size: f32, k: f32) -> Option<Font> {
+    let target = size * k;
+    let better = |cand: f32, cur: f32| -> bool {
+        // `IsBetterPrototype`: не мельче нужного, а среди равных по стороне — ближе.
+        if cand > target {
+            return target > cur || (cur > target && cur - target > cand - target);
+        }
+        target > cand && target > cur && target - cur > target - cand
+    };
+    let mut proto: Option<&Font> = None;
+    let mut same_found = false;
+    for f in fonts {
+        // Образец — только растр из `fonts.xml`: у производного метрики уже пересчитаны (оригинал берёт `m_root`).
+        let Some((n, h, hv)) = f.bitmap.as_ref().filter(|_| !f.derived) else { continue };
+        if !n.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let same = (hv - size).abs() <= 0.001;
+        if (h - target).abs() <= 0.001 {
+            proto = Some(f);
+            break;
+        }
+        if !same_found {
+            if same {
+                (proto, same_found) = (Some(f), true);
+                continue;
+            }
+        } else if !same {
+            continue;
+        }
+        match proto.and_then(|p| p.bitmap.as_ref().map(|b| b.1)) {
+            None => proto = Some(f),
+            Some(cur) if better(*h, cur) => proto = Some(f),
+            _ => {}
+        }
+    }
+    let p = proto?;
+    let ph = p.bitmap.as_ref()?.1;
+    if ph <= 0.0 {
+        return None;
+    }
+    // Точек растра образца на единицу интерфейса: знак в единицах интерфейса — его точки × size / ph.
+    let ratio = size / ph;
+    let glyphs = p.glyphs.iter().map(|(&c, g)| (c, Glyph { a: g.a * ratio, b: g.b * ratio, c: g.c * ratio, ..*g })).collect();
+    Some(Font { ttf: None, pages: p.pages.clone(), size: p.size, glyphs, texels: ph / size, bitmap: Some((name.to_string(), ph, size)), derived: true })
+}
+
 /// Шрифт Windows (`Font::CreateFromTtf`): кегль — высота × 96/72 пикселей (высота знака, не
 /// ячейки; оригинал не знает о масштабе Windows и видит 96 точек на дюйм), знаки — белым на чёрном
 /// в 24-битную картинку слева направо рядами в пиксель зазором; в текстуре все четыре канала —
@@ -176,7 +283,9 @@ fn schema_fonts(game: &Game, fonts: &mut Vec<Font>) {
 fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
     use windows_sys::Win32::Foundation::SIZE;
     use windows_sys::Win32::Graphics::Gdi::*;
-    let y = height;
+    // Растр — в точках экрана (`raster_scale`), метрики — обратно в единицы интерфейса.
+    let k = raster_scale();
+    let y = height * k;
     let tex = if y <= 19.0 {
         if y <= 13.0 {
             (256, if y <= 8.0 { 128 } else { 256 })
@@ -190,8 +299,8 @@ fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
     let name = std::ffi::CString::new(face).ok()?;
     let mut chars: Vec<char> = (0x20u8..=0xFF).filter_map(|b| encoding_rs::WINDOWS_1251.decode_without_bom_handling(&[b]).0.chars().next()).collect();
     chars.dedup();
-    let key = format!("mem:font/{face}_{style}_{height}");
-    let mut font = Font { ttf: None, pages: Vec::new(), size: (tex.0 as f32, tex.1 as f32), glyphs: HashMap::new() };
+    let key = if k == 1.0 { format!("mem:font/{face}_{style}_{height}") } else { format!("mem:font/{face}_{style}_{height}_x{k}") };
+    let mut font = Font { ttf: None, pages: Vec::new(), size: (tex.0 as f32, tex.1 as f32), glyphs: HashMap::new(), texels: k, bitmap: None, derived: false };
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         if dc.is_null() {
@@ -273,7 +382,7 @@ fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
             ExtTextOutW(dc, xa, pen_y, ETO_OPAQUE, std::ptr::null(), wide.as_ptr(), units as u32, std::ptr::null());
             let (iw, ih) = (1.0 / tex.0 as f32, 1.0 / tex.1 as f32);
             let uv = [pen_x as f32 * iw, pen_y as f32 * ih, (pen_x + width) as f32 * iw, (pen_y + sz.cy) as f32 * ih];
-            font.glyphs.insert(c, Glyph { a: abc.abcA as f32, b: width as f32 - 2.0, c: abc.abcC as f32, page: font.pages.len(), uv });
+            font.glyphs.insert(c, Glyph { a: abc.abcA as f32 / k, b: (width as f32 - 2.0) / k, c: abc.abcC as f32 / k, page: font.pages.len(), uv });
             pen_x += width + 1;
         }
         flush(page, bits, &mut font);
@@ -510,9 +619,41 @@ mod tests {
         for c in "abcd ".chars() {
             glyphs.insert(c, Glyph { a: 0.0, b: 10.0, c: 0.0, page: 0, uv: [0.0, 0.0, 0.1, 0.1] });
         }
-        let font = Font { ttf: None, pages: vec![PathBuf::new()], size: (100.0, 100.0), glyphs };
+        let font = Font { ttf: None, pages: vec![PathBuf::new()], size: (100.0, 100.0), glyphs, texels: 1.0, bitmap: None, derived: false };
         let lines = wrap(&font, "ab cd|ab", 0.0, 0.0, 45.0);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["ab ", "cd", "ab"]);
+    }
+
+    /// Растр схемы оригинала (#96): точный под высоту на экране, иначе производный от растра того же логического
+    /// кегля не мельче нужного; размер знака в единицах интерфейса не зависит от выбранного растра.
+    #[test]
+    fn bitmap_schema_font_picks_raster_for_screen() {
+        let item = |h: f32, hv: f32| {
+            let mut glyphs = HashMap::new();
+            // Знак «A» высотой в растр (h точек на текстуре 100×100), шириной 0,5·h, поля — h/12 (растут с кеглем).
+            glyphs.insert('A', Glyph { a: h / 12.0, b: h * 0.5, c: h / 12.0, page: 0, uv: [0.0, 0.0, h * 0.005, h * 0.01] });
+            Font { ttf: None, pages: vec![PathBuf::from(format!("t{h}"))], size: (100.0, 100.0), glyphs, texels: 1.0, bitmap: Some(("SM_Tahoma".into(), h, hv)), derived: false }
+        };
+        let fonts = vec![item(12.0, 12.0), item(10.0, 10.0), item(9.375, 12.0), item(15.0, 12.0), item(18.75, 12.0)];
+        let pick = |k: f32| bitmap_font_at(&fonts, "sm_tahoma", 12.0, k).unwrap();
+        // Экран 768 строк — растр 12, 960 — растр 15 (точные), 1080 — не мельче 16,875: 18,75.
+        assert_eq!(pick(1.0).pages[0], PathBuf::from("t12"));
+        assert_eq!(pick(1.25).pages[0], PathBuf::from("t15"));
+        assert_eq!(pick(1080.0 / 768.0).pages[0], PathBuf::from("t18.75"));
+        for k in [1.0, 1.25, 1080.0 / 768.0] {
+            assert!((line_height(&pick(k)) - 12.0).abs() < 1e-3, "высота строки при {k}");
+            assert!((char_width(&pick(k), 'A') - (2.0 + 6.0)).abs() < 1e-3, "ширина знака при {k}");
+        }
+        // Кегль 16 — производный от самого крупного растра (18,75 при масштабе 1 — ближайший не мельче 16).
+        let big = bitmap_font_at(&fonts, "SM_Tahoma", 16.0, 1.0).unwrap();
+        assert_eq!(big.pages[0], PathBuf::from("t18.75"));
+        assert!((line_height(&big) - 16.0).abs() < 1e-3);
+        // Производный (шрифт схемы на месте 0) образцом не служит: иначе метрики пересчитались бы дважды и знаки
+        // налезали друг на друга (кадр 2560×1440).
+        let mut with_derived = fonts.clone();
+        with_derived.insert(0, pick(1080.0 / 768.0));
+        let again = bitmap_font_at(&with_derived, "SM_Tahoma", 16.0, 1080.0 / 768.0).unwrap();
+        assert!((char_width(&again, 'A') - 16.0 / 12.0 * 8.0).abs() < 1e-3);
     }
 }

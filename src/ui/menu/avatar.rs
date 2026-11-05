@@ -100,13 +100,18 @@ impl Menu {
         (root.children, root.parent, root.name) = (Vec::new(), None, "wndAvatar".into());
         let w = self.ui.wnds.len();
         self.ui.wnds.push(root);
-        const W: f32 = 680.0;
-        const H: f32 = 752.0;
-        const FIELD_W: f32 = 334.0;
+        // Своё окно (у оригинала нет): числа — в единицах HD CR, в интерфейсе оригинала ужаты (#96).
+        let sc = |v: f32| v * crate::ui::layout::own_scale();
+        #[allow(non_snake_case)]
+        let W: f32 = sc(680.0);
+        #[allow(non_snake_case)]
+        let H: f32 = sc(752.0);
+        #[allow(non_snake_case)]
+        let FIELD_W: f32 = sc(334.0);
         let f = self.ui.wnds[frame].bounds;
         let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
         let (x0, y0) = ((cx - W * 0.5).round(), (cy - H * 0.5).round());
-        let (left, inner) = (x0 + 50.0, W - 100.0);
+        let (left, inner) = (x0 + sc(50.0), W - sc(100.0));
         let field_x = left + inner - FIELD_W;
         let copy = |m: &mut Menu, pattern: usize, name: &str, caption: &str, r: Rect| -> usize {
             let mut c = m.ui.wnds[pattern].clone();
@@ -115,9 +120,9 @@ impl Menu {
             m.register(game, id);
             id
         };
-        copy(self, title_pat, "", tr("avatar.title"), Rect::new(left, y0 + 32.0, inner, 70.0));
+        copy(self, title_pat, "", tr("avatar.title"), Rect::new(left, y0 + sc(32.0), inner, sc(70.0)));
         let view = portrait.map(|p| {
-            let id = copy(self, p, "wndAvatarView", "", Rect::new(cx - 170.0, y0 + 112.0, 340.0, 320.0));
+            let id = copy(self, p, "wndAvatarView", "", Rect::new(cx - sc(170.0), y0 + sc(112.0), sc(340.0), sc(320.0)));
             // Поясной кадр образца, как портреты в баре: анфас, не вращается. Модель вдвое дальше и вдвое крупнее —
             // кадр тот же, а ближняя плоскость отсечения относительно вдвое ближе: у масок с длинным носом он не
             // срезается.
@@ -126,48 +131,48 @@ impl Menu {
             v.scale *= 2.0;
             v
         });
-        let rows = [y0 + 446.0, y0 + 504.0, y0 + 562.0];
+        let rows = [y0 + sc(446.0), y0 + sc(504.0), y0 + sc(562.0)];
         let lbl = |m: &mut Menu, text: &str, r: Rect, format: i32| label.map(|l| {
             let id = copy(m, l, "", text, r);
             m.ui.wnds[id].format = format;
             id
         });
-        lbl(self, tr("avatar.model"), Rect::new(left, rows[0], field_x - left - 16.0, 36.0), text::TF_RIGHT);
-        let model_cb = Some(copy(self, cb, "cbAvatarModel", "", Rect::new(field_x, rows[0], FIELD_W, 51.0)));
+        lbl(self, tr("avatar.model"), Rect::new(left, rows[0], field_x - left - sc(16.0), sc(36.0)), text::TF_RIGHT);
+        let model_cb = Some(copy(self, cb, "cbAvatarModel", "", Rect::new(field_x, rows[0], FIELD_W, sc(51.0))));
         // Облик: поле номера (образец — поле имени нового профиля) и «из N».
-        lbl(self, tr("avatar.look"), Rect::new(left, rows[1], field_x - left - 16.0, 51.0), text::TF_RIGHT);
+        lbl(self, tr("avatar.look"), Rect::new(left, rows[1], field_x - left - sc(16.0), sc(51.0)), text::TF_RIGHT);
         let cfg_edit = self.new_profile_wnd.and_then(|w| self.ui.find(w, "editName")).map(|e| {
             let mut c = self.ui.wnds[e].clone();
-            (c.children, c.name, c.caption, c.bounds) = (Vec::new(), "editAvatarCfg".into(), String::new(), Rect::new(field_x, rows[1], 120.0, 51.0));
+            (c.children, c.name, c.caption, c.bounds) = (Vec::new(), "editAvatarCfg".into(), String::new(), Rect::new(field_x, rows[1], sc(120.0), sc(51.0)));
             c.style &= !super::WS_EDIT_QUICK_ERASE;
             let id = self.ui.add(c, w);
             self.register(game, id);
             id
         });
-        let cfg_lbl = lbl(self, "", Rect::new(field_x + 136.0, rows[1], FIELD_W - 136.0, 51.0), text::TF_LEFT);
+        let cfg_lbl = lbl(self, "", Rect::new(field_x + sc(136.0), rows[1], FIELD_W - sc(136.0), sc(51.0)), text::TF_LEFT);
         // Скин: ◄ номер из скольких ► (скинов мало).
         let y = rows[2];
-        lbl(self, tr("avatar.skin"), Rect::new(left, y, field_x - left - 16.0, 51.0), text::TF_RIGHT);
-        for (name, caption, x) in [("btnSkinPrev", "<", field_x), ("btnSkinNext", ">", field_x + FIELD_W - 60.0)] {
-            let b = copy(self, btn, name, "", Rect::new(x, y + 3.0, 60.0, 45.0));
+        lbl(self, tr("avatar.skin"), Rect::new(left, y, field_x - left - sc(16.0), sc(51.0)), text::TF_RIGHT);
+        for (name, caption, x) in [("btnSkinPrev", "<", field_x), ("btnSkinNext", ">", field_x + FIELD_W - sc(60.0))] {
+            let b = copy(self, btn, name, "", Rect::new(x, y + sc(3.0), sc(60.0), sc(45.0)));
             if let Some(wd) = self.widgets.get_mut(&b) {
                 wd.caption = caption.into();
             }
         }
-        let skin_lbl = lbl(self, "", Rect::new(field_x + 60.0, y, FIELD_W - 120.0, 51.0), text::TF_CENTER);
+        let skin_lbl = lbl(self, "", Rect::new(field_x + sc(60.0), y, FIELD_W - sc(120.0), sc(51.0)), text::TF_CENTER);
         if let Some(s) = sep {
-            copy(self, s, "", "", Rect::new(left, y0 + 641.0, inner, 3.0));
-            copy(self, s, "", "", Rect::new(left, y0 + 102.0, inner, 3.0));
+            copy(self, s, "", "", Rect::new(left, y0 + sc(641.0), inner, sc(3.0)));
+            copy(self, s, "", "", Rect::new(left, y0 + sc(102.0), inner, sc(3.0)));
         }
-        let (bw, by) = (self.ui.wnds[btn].bounds.w, y0 + 656.0);
-        for (name, caption, x) in [("btnAvatarRandom", tr("avatar.random"), cx - 10.0 - bw), ("btnAvatarOk", tr("avatar.done"), cx + 10.0)] {
-            let b = copy(self, btn, name, "", Rect::new(x, by, bw, 45.0));
+        let (bw, by) = (self.ui.wnds[btn].bounds.w, y0 + sc(656.0));
+        for (name, caption, x) in [("btnAvatarRandom", tr("avatar.random"), cx - sc(10.0) - bw), ("btnAvatarOk", tr("avatar.done"), cx + sc(10.0))] {
+            let b = copy(self, btn, name, "", Rect::new(x, by, bw, sc(45.0)));
             self.ui.wnds[b].tip.clear();
             if let Some(wd) = self.widgets.get_mut(&b) {
                 wd.caption = caption.into();
             }
             if let Some(e) = emboss {
-                copy(self, e, "", "", Rect::new(x - 2.0, by - 3.0, bw + 5.0, 51.0));
+                copy(self, e, "", "", Rect::new(x - sc(2.0), by - sc(3.0), bw + sc(5.0), sc(51.0)));
             }
         }
         // Рамка — последней: последний ребёнок рисуется ниже всех.

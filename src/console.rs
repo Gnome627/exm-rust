@@ -18,10 +18,6 @@ const HISTORY: usize = 32;
 const LINE_BYTES: usize = 256;
 /// Разделители слов для `Ctrl+стрелок` и дополнения имени Lua.
 const DELIMITERS: &[char] = &[' ', ',', '.', '(', ')', '\t', '|', '+', '-', '=', '/', '*'];
-/// Ячейка знака и кегль (`UiLayout` широкой раскладки CR: `consoleCharW`, `consoleCharH`, `consoleFontSize`).
-const CHAR_W: f32 = 13.0;
-const CHAR_H: f32 = 19.0;
-const FONT_SIZE: f32 = 8.0;
 /// Цвета: подложка, черта под ней, строка сборки, текст, строка ввода.
 const PANEL: u32 = 0xA000_0000;
 const EDGE: u32 = 0x70FF_FFFF;
@@ -119,12 +115,12 @@ impl Console {
             cvars: Vec::new(),
             defaults: std::collections::HashMap::new(),
             entered: Vec::new(),
-            font: text::system_font("Lucida Console", FONT_SIZE, 1),
+            font: text::system_font("Lucida Console", crate::ui::layout::get().console_font_size, 1),
             notify_font: text::system_font("Impact", 9.0, 0),
-            width: 1920.0,
-            height: 1080.0,
+            width: crate::ui::layout::space().0,
+            height: crate::ui::layout::space().1,
         };
-        c.resize(1920.0, 1080.0);
+        c.resize(c.width, c.height);
         c
     }
 
@@ -132,7 +128,7 @@ impl Console {
     fn resize(&mut self, width: f32, height: f32) {
         self.width = width;
         self.height = height;
-        let linewidth = ((width / CHAR_W) as usize).saturating_sub(2).max(1);
+        let linewidth = ((width / crate::ui::layout::get().console_char.0) as usize).saturating_sub(2).max(1);
         if linewidth == self.linewidth {
             return;
         }
@@ -493,15 +489,15 @@ impl Console {
         let Some(font) = self.font.as_ref() else { return };
         let version = crate::RELEASE;
         let vh = text::line_height(font);
-        print_fixed(font, self.width - version.chars().count() as f32 * CHAR_W, lines - vh - 3.0, version.chars(), VERSION, out);
-        let mut y = lines - 3.0 * CHAR_H;
-        let mut rows = (lines / CHAR_H) as i64 - 2;
+        print_fixed(font, self.width - version.chars().count() as f32 * crate::ui::layout::get().console_char.0, lines - vh - 3.0, version.chars(), VERSION, out);
+        let mut y = lines - 3.0 * crate::ui::layout::get().console_char.1;
+        let mut rows = (lines / crate::ui::layout::get().console_char.1) as i64 - 2;
         if self.display != self.current {
             // Прокручено назад: ряд `^` под текстом.
             for i in (0..self.linewidth).step_by(4) {
-                print_cell(font, (i + 1) as f32 * CHAR_W, y + 4.0, '^', 0xFFFF_FFFF, out);
+                print_cell(font, (i + 1) as f32 * crate::ui::layout::get().console_char.0, y + 4.0, '^', 0xFFFF_FFFF, out);
             }
-            y -= CHAR_H;
+            y -= crate::ui::layout::get().console_char.1;
             rows -= 1;
         }
         let mut row = self.display;
@@ -510,8 +506,8 @@ impl Console {
                 break;
             }
             let r = self.row(row);
-            print_fixed(font, CHAR_W, y, self.text[r..r + self.linewidth].iter().copied(), TEXT, out);
-            y -= CHAR_H;
+            print_fixed(font, crate::ui::layout::get().console_char.0, y, self.text[r..r + self.linewidth].iter().copied(), TEXT, out);
+            y -= crate::ui::layout::get().console_char.1;
             row -= 1;
         }
         // Строка ввода: прокручена так, чтобы курсор был виден; курсор `_` мигает.
@@ -524,18 +520,18 @@ impl Console {
             cell = self.linewidth - 1;
         }
         chars.truncate(self.linewidth);
-        let y = lines - 2.0 * CHAR_H;
-        print_fixed(font, CHAR_W, y, chars.into_iter(), INPUT, out);
+        let y = lines - 2.0 * crate::ui::layout::get().console_char.1;
+        print_fixed(font, crate::ui::layout::get().console_char.0, y, chars.into_iter(), INPUT, out);
         if ms & 0x100 != 0 {
-            print_cell(font, (cell + 1) as f32 * CHAR_W, y, '_', INPUT, out);
+            print_cell(font, (cell + 1) as f32 * crate::ui::layout::get().console_char.0, y, '_', INPUT, out);
         }
     }
 
     /// `RenderNotify`: последние строки поверх игры шрифтом Impact.
     fn render_notify(&self, out: &mut Vec<Sprite>) {
         let Some(font) = self.notify_font.as_ref() else { return };
-        let mut lines = (self.height * self.screen).min(CHAR_H * self.notify_lines as f32).min(self.height);
-        let rows = (lines / CHAR_H) as usize;
+        let mut lines = (self.height * self.screen).min(crate::ui::layout::get().console_char.1 * self.notify_lines as f32).min(self.height);
+        let rows = (lines / crate::ui::layout::get().console_char.1) as usize;
         let mut display = self.display;
         for _ in 0..rows {
             if display < 0 || self.current - display >= self.totallines as i64 {
@@ -543,7 +539,7 @@ impl Console {
             }
             let r = self.row(display);
             print_fixed(font, 3.0, lines, self.text[r..r + self.linewidth].iter().copied(), TEXT, out);
-            lines -= CHAR_H;
+            lines -= crate::ui::layout::get().console_char.1;
             display -= 1;
         }
     }
@@ -552,14 +548,14 @@ impl Console {
 /// `Gfx_PrintCharFixed`: знак посередине ячейки.
 fn print_cell(font: &Font, x: f32, y: f32, c: char, color: u32, out: &mut Vec<Sprite>) {
     let w = text::char_width(font, c);
-    text::draw_char(font, c, x + CHAR_W * 0.5 - w * 0.5, y, color, out);
+    text::draw_char(font, c, x + crate::ui::layout::get().console_char.0 * 0.5 - w * 0.5, y, color, out);
 }
 
 /// `Gfx_PrintFixed`: знаки по ячейкам; пробелы и управляющие только сдвигают.
 fn print_fixed(font: &Font, x: f32, y: f32, chars: impl Iterator<Item = char>, color: u32, out: &mut Vec<Sprite>) {
     for (i, c) in chars.enumerate() {
         if c > ' ' {
-            print_cell(font, x + CHAR_W * i as f32, y, c, color, out);
+            print_cell(font, x + crate::ui::layout::get().console_char.0 * i as f32, y, c, color, out);
         }
     }
 }

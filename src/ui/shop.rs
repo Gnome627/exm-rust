@@ -25,9 +25,6 @@ use std::path::PathBuf;
 /// Строк в списке не больше (`MAX_WARE_ITEMS`) и промежуток между ними (`WareList::AuxInfo::m_space`).
 const MAX_ROWS: usize = 10;
 const ROW_SPACE: f32 = 2.0;
-/// Кнопки вкладок (`saleTabBtnSz`, `saleTabBtnSpace` раскладки HD).
-const TAB_BTN: (f32, f32) = (149.0, 70.0);
-const TAB_SPACE: f32 = 17.0;
 /// Подсветка строки прототипа под мышью (`m_markByPrototypeColor`).
 const MARK_COLOR: u32 = 0x5500_7700;
 
@@ -90,7 +87,7 @@ impl ShopView {
     /// Собрать окно из `WorkshopWnd.xml` (`SaleWnd::GameDataSetup`, `CreateTabItem`,
     /// `WareWnd::CreateFromPattern`, `WareItem::LoadPattern`) — отцепленным.
     pub fn new(game: &Game, ui: &mut Ui, panel: usize) -> Option<ShopView> {
-        let wnd = ui.load(game, "data\\if\\dialogs_16_9\\workshopwnd.xml", panel)?;
+        let wnd = ui.load(game, &crate::ui::layout::dialog(game, "workshopwnd.xml"), panel)?;
         let tab = ui.find(wnd, "wndTab");
         // Заготовка сетки орудий — под `TabWnd` на то же место экрана (`CreateTabItem`).
         let gun_pattern = ui.find(wnd, "wndRepositoryTabItem");
@@ -315,7 +312,7 @@ impl ShopView {
 
     /// Кнопка вкладки в окне `TabWnd` (`GetButtonOrigin`: слева направо через промежуток).
     fn tab_rect(i: usize) -> Rect {
-        Rect::new(i as f32 * (TAB_BTN.0 + TAB_SPACE), 0.0, TAB_BTN.0, TAB_BTN.1)
+        Rect::new(i as f32 * (crate::ui::layout::get().sale_tab_btn.0 + crate::ui::layout::get().sale_tab_space), 0.0, crate::ui::layout::get().sale_tab_btn.0, crate::ui::layout::get().sale_tab_btn.1)
     }
 
     /// Кнопка вкладки под точкой экрана.

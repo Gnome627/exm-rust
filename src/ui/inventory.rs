@@ -28,8 +28,6 @@ use crate::repository::{Bounds, Item, Repository};
 use crate::world::GROUND;
 use std::path::PathBuf;
 
-/// Размер клетки склада в раскладке HD (`UiLayout::repositoryCellSz`).
-const CELL: f32 = 45.0;
 /// Сдвиг мыши, после которого нажатый предмет едет за курсором (`DragDropItemsWnd::OnMouseMove`).
 const DRAG_START: f32 = 10.0;
 
@@ -79,7 +77,7 @@ impl Grid {
         if let Some(p) = ui.wnds[wnd].parent {
             ui.move_first(p, wnd);
         }
-        Grid { wnd, max, izvrat, edges, scrollbar: if izvrat { 0.0 } else { 35.0 }, cell: CELL, scroll: 0.0, size: (1, 1), max_grid: (1, 1), offset: (0, 0), cells: Vec::new(), items: Vec::new(), bunch: None, frame: Vec::new(), badges: Default::default() }
+        Grid { wnd, max, izvrat, edges, scrollbar: if izvrat { 0.0 } else { 35.0 }, cell: crate::ui::layout::get().cell, scroll: 0.0, size: (1, 1), max_grid: (1, 1), offset: (0, 0), cells: Vec::new(), items: Vec::new(), bunch: None, frame: Vec::new(), badges: Default::default() }
     }
 
     /// Снимок склада и раскладка окна под него (`SetRepository`, `AdjustWndToCells`): новое место
@@ -100,9 +98,9 @@ impl Grid {
         // `AdjustWndToCells`: поле посередине заготовки; не влезло по ширине — клетки ужимаются
         // под ширину окна (`AdjustCellsToWnd`).
         let scroll_edge = if self.scrollbar > 0.0 { self.edges[2] } else { 0.0 };
-        let want_w = self.size.0 as f32 * CELL + self.edges[0] * 2.0 + scroll_edge + self.scrollbar;
+        let want_w = self.size.0 as f32 * crate::ui::layout::get().cell + self.edges[0] * 2.0 + scroll_edge + self.scrollbar;
         let mut b = Rect::new(0.0, 0.0, 0.0, 0.0);
-        self.cell = CELL;
+        self.cell = crate::ui::layout::get().cell;
         if self.max.w <= want_w {
             (b.x, b.w) = (self.max.x, self.max.w);
             self.cell = (self.max.w - self.edges[0] * 2.0 - (self.scrollbar + scroll_edge)) / self.size.0.max(1) as f32;
@@ -454,13 +452,13 @@ impl Inventory {
     /// Собрать окна (`MotherPanel` и её дети) — спрятанными.
     pub fn new(game: &Game, ui: &mut Ui) -> Option<Inventory> {
         let root = ui.root;
-        let panel = ui.load(game, "data\\if\\dialogs_16_9\\motherpanel.xml", root)?;
-        let inventory = ui.load(game, "data\\if\\dialogs_16_9\\inventorywnd.xml", panel);
-        let cabin = inventory.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\cabinwnd.xml", i));
-        let basket = inventory.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\basketwnd.xml", i));
-        let ground = ui.load(game, "data\\if\\dialogs_16_9\\groundwnd.xml", panel);
+        let panel = ui.load(game, &crate::ui::layout::dialog(game, "motherpanel.xml"), root)?;
+        let inventory = ui.load(game, &crate::ui::layout::dialog(game, "inventorywnd.xml"), panel);
+        let cabin = inventory.and_then(|i| ui.load(game, &crate::ui::layout::dialog(game, "cabinwnd.xml"), i));
+        let basket = inventory.and_then(|i| ui.load(game, &crate::ui::layout::dialog(game, "basketwnd.xml"), i));
+        let ground = ui.load(game, &crate::ui::layout::dialog(game, "groundwnd.xml"), panel);
         // `VideoWnd::GameDataSetup`: `wndModel` — образец `ContextModelWnd`.
-        let video = ui.load(game, "data\\if\\dialogs_16_9\\videownd.xml", panel).and_then(|v| {
+        let video = ui.load(game, &crate::ui::layout::dialog(game, "videownd.xml"), panel).and_then(|v| {
             let p = ui.find(v, "wndModel")?;
             let m = ui.from_pattern(p, "ContextModelWnd");
             ui.move_first(v, m);
@@ -491,7 +489,7 @@ impl Inventory {
         let pick_all = ground.and_then(|g| ui.find(g, "btnPickUpAll"));
         let exit = ui.find(panel, "btnExit");
         // Площадь города (`TownDlg`): картинка города, название и герб.
-        let town_dlg = ui.load(game, "data\\if\\dialogs_16_9\\towndlg.xml", panel);
+        let town_dlg = ui.load(game, &crate::ui::layout::dialog(game, "towndlg.xml"), panel);
         let town_name = town_dlg.and_then(|t| ui.find(t, "lblTownName"));
         let clan = town_dlg.and_then(|t| ui.find(t, "wndClanPicture"));
         // Кнопки вкладок (`MotherPanelTabButton::InitInfo`): картинки вместо рамки.
@@ -507,7 +505,7 @@ impl Inventory {
             tabs.push(TabButton { wnd: w, tab, field, town });
         }
         // Деньги игрока (`PlayerMoneyWnd`) — отдельное окно, панель берёт его к себе.
-        let money = ui.load(game, "data\\if\\dialogs_16_9\\playermoneywnd.xml", panel).and_then(|m| ui.find(m, "wndValue"));
+        let money = ui.load(game, &crate::ui::layout::dialog(game, "playermoneywnd.xml"), panel).and_then(|m| ui.find(m, "wndValue"));
         // `AdjustChildOrder`: рамки панели и кнопки — поверх вкладок.
         for name in ["wndTopPanel", "wndPlayerMoney", "btnExit", "wndDecor", "wndDecorBar"] {
             if let Some(w) = ui.find(panel, name).filter(|&w| ui.wnds[w].parent == Some(panel)) {
@@ -534,9 +532,9 @@ impl Inventory {
             ui.detach(t);
         }
         // Машина мастерской в сделке: такое же окно с кабиной и кузовом справа.
-        let ws_inv = ui.load(game, "data\\if\\dialogs_16_9\\inventorywnd_workshop.xml", panel);
-        let ws_cabin = ws_inv.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\cabinwnd.xml", i));
-        let ws_basket_wnd = ws_inv.and_then(|i| ui.load(game, "data\\if\\dialogs_16_9\\basketwnd.xml", i));
+        let ws_inv = ui.load(game, &crate::ui::layout::dialog(game, "inventorywnd_workshop.xml"), panel);
+        let ws_cabin = ws_inv.and_then(|i| ui.load(game, &crate::ui::layout::dialog(game, "cabinwnd.xml"), i));
+        let ws_basket_wnd = ws_inv.and_then(|i| ui.load(game, &crate::ui::layout::dialog(game, "basketwnd.xml"), i));
         for w in [ws_cabin, ws_basket_wnd].into_iter().flatten() {
             for name in ["wndDisabledBg", "wndHidePictureBg"] {
                 if let Some(x) = ui.find(w, name) {
@@ -3052,7 +3050,7 @@ impl Inventory {
             super::iteminfo::paint(ui, &self.info, self.mouse, self.cursor_h, out);
         }
         let Some(h) = self.held.as_ref().filter(|h| h.started) else { return };
-        let cell = self.grids().find(|(o, _)| *o == h.from).map_or(CELL, |(_, g)| g.cell);
+        let cell = self.grids().find(|(o, _)| *o == h.from).map_or(crate::ui::layout::get().cell, |(_, g)| g.cell);
         let (w, hh) = (h.item.size.0 as f32 * cell, h.item.size.1 as f32 * cell);
         let full = Rect::new(0.0, 0.0, ui.width, ui.height);
         ui.imaged(&full, &full, &Rect::new(self.mouse.0 - w * 0.5, self.mouse.1 - hh * 0.5, w, hh), 0xFFFF_FFFF, h.icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
