@@ -51,8 +51,7 @@ English variant with every release: download `exm-rust_strings_en.xml` and save 
 - **Дмитрий Сащенко** ([Gnome627](https://github.com/Gnome627)) — главный вайбкодер
 - **Tex** ([TheTexTF](https://github.com/TheTexTF)) — невероятно огромная помощь в тестировании и отлове багов.
 - **ICAS-14** ([ICAS-14](https://github.com/ICAS-14)) — large spasibki за помощь в тестировании мультиплеера.
-- **Maxim Alexandrovich** — просто big thanks, крутой мужик и сделал самые зачатки мультиплеера.
-
+- **Maxim Alexandrovich** ([la4zen](https://github.com/la4zen)) — просто big thanks, крутой мужик и сделал самые зачатки мультиплеера.
 - **Mindflower** ([mindflower](https://github.com/mindflower)) — огромная благодарность за воссозданный с нуля движок Ex Machina на C++, используемый в exm-rust как справочник для сверки с логикой оригинала. ([retruxx](https://github.com/mindflower/retruxx))
 - **DEMTeam** ([DeusExMachinaTeam](https://github.com/DeusExMachinaTeam)), а именно **Seel**, **ThePlain**, **nebrosarth**, **__nEmPoBu4__**, **Павлик RPG** и всем-всем-всем — большая любовь за Community Remaster.
 
