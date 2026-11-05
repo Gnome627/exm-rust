@@ -352,6 +352,8 @@ pub struct TeamState {
     pub steering: HashMap<i32, Vec3>,
     /// Команда уже вступала в бой (для лога).
     pub fought: bool,
+    /// Когда обидчик последний раз попал по машине команды (`World::clock`) — кого держать целью (№167).
+    pub hits: HashMap<i32, f64>,
 }
 
 impl TeamState {
@@ -367,6 +369,7 @@ impl TeamState {
             must_move: false,
             steering: HashMap::new(),
             fought: false,
+            hits: HashMap::new(),
         }
     }
 }

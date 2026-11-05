@@ -673,7 +673,8 @@ pub fn adjust_roles(sh: &mut Shared, team: i32, target: i32) {
         if let Some((tactic, roles)) = sh.tactics.choose(Some(&named), &facts, against, &mut sh.rand) {
             // В лог — первый бой команды (с `EXM_DEBUG_AI` — каждая смена тактики).
             let first = !std::mem::replace(&mut sh.team_state(team).fought, true);
-            if first || (std::env::var_os("EXM_DEBUG_AI").is_some() && sh.teams.get(&team).is_none_or(|t| t.tactic != Some(tactic))) {
+            let retarget = vehicles.iter().find_map(|v| sh.roles.get(v)).is_none_or(|r| r.target != target);
+            if first || (std::env::var_os("EXM_DEBUG_AI").is_some() && (retarget || sh.teams.get(&team).is_none_or(|t| t.tactic != Some(tactic)))) {
                 let names: Vec<&str> = roles.iter().map(|&r| sh.tactics.roles[r].name.as_str()).collect();
                 // Безымянные объекты (команды странников и их охрана) — по прототипу и номеру.
                 let name = |id: i32| sh.world.get(id).map_or(String::new(), |e| if e.name.is_empty() { format!("{} #{id}", e.prototype) } else { e.name.clone() });
@@ -688,6 +689,28 @@ pub fn adjust_roles(sh: &mut Shared, team: i32, target: i32) {
     for v in vehicles {
         set_attacking(sh, v, attacking);
     }
+}
+
+/// Сколько секунд команда держит цель, которая её бьёт, против попаданий других (№167).
+pub const KEEP_TARGET_S: f64 = 5.0;
+
+/// Остаться ли команде на нынешней цели, когда её бьёт `attacker` (№167, отступление по решению пользователя
+/// 05.11.2026). У оригинала каждое попадание врага — `AttackNow` → `_AdjustRoles`: роли заводятся заново против
+/// последнего обидчика. Под огнём двух машин цель менялась с каждым попаданием, башни не успевали довернуться
+/// (`isLookAtPoint` — синус 0,02), и команда не стреляла ни в кого — у оригинала так же. Теперь: попадание
+/// нынешней цели ролей не трогает, а другой обидчик забирает команду, только если нынешняя цель пропала, не враг
+/// или не била команду `KEEP_TARGET_S` секунд.
+fn keeps_target(sh: &mut Shared, team: i32, attacker: i32) -> bool {
+    let now = sh.world.clock;
+    sh.team_state(team).hits.insert(attacker, now);
+    let vehicles = sh.team_vehicles(team);
+    let Some(current) = vehicles.iter().find_map(|v| sh.roles.get(v).map(|r| r.target)) else { return false };
+    if current == attacker {
+        return true;
+    }
+    let valid = sh.world.get(current).is_some_and(|e| e.alive) && sh.world.enemies(current, team);
+    let recent = sh.team_state(team).hits.get(&current).is_some_and(|&t| now - t < KEEP_TARGET_S);
+    valid && recent
 }
 
 /// События боя за шаг: заметивший врага зовёт команду в атаку, если она ещё не в атаке
@@ -714,6 +737,9 @@ pub fn take_notices(sh: &mut Shared) {
                 // Подбитый караван решает сам (`CaravanTeam::_DoUnderAttack`, `wanderers.rs`).
                 if sh.world.get(team).is_some_and(|t| t.class == "CaravanTeam") {
                     sh.caravan_hits.push((team, attacker));
+                    continue;
+                }
+                if keeps_target(sh, team, attacker) {
                     continue;
                 }
                 adjust_roles(sh, team, attacker);
