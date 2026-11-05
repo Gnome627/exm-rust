@@ -352,6 +352,8 @@ pub struct TeamState {
     pub steering: HashMap<i32, Vec3>,
     /// Команда уже вступала в бой (для лога).
     pub fought: bool,
+    /// Когда обидчик последний раз попал по машине команды (`World::clock`) — кого держать целью (№167).
+    pub hits: HashMap<i32, f64>,
 }
 
 impl TeamState {
@@ -367,6 +369,7 @@ impl TeamState {
             must_move: false,
             steering: HashMap::new(),
             fought: false,
+            hits: HashMap::new(),
         }
     }
 }
@@ -1158,7 +1161,12 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 "GetRadius" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.radius))),
                 // `Obj::IsAlive`: не убран и не погиб (`_SetDeadStatus` при гибели). Остов машины у нас остаётся в реестре
                 // живым с нулевым здоровьем — для скриптов он мёртв (слежка r1m3: гибель беглеца проваливает квест).
-                "IsAlive" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).is_some_and(|e| e.alive && !(matches!(e.kind, Kind::Vehicle(_)) && e.health.is_some_and(|h| h.0 <= 0.0))))),
+                // Остов в реестре — живой с нулём здоровья; бессмертная с нулём остовом не стала (№169).
+                "IsAlive" => f!(move |lua, _: Value| {
+                    let s = shared(lua);
+                    let w = &s.borrow().world;
+                    Ok(w.get(id).is_some_and(|e| e.alive && !(matches!(e.kind, Kind::Vehicle(_)) && e.health.is_some_and(|h| h.0 <= 0.0) && !w.immortal.contains(&id))))
+                }),
                 "GetParent" => f!(move |lua, _: Value| {
                     let parent = shared(lua).borrow().world.get(id).and_then(|e| e.parent);
                     object(lua, parent)

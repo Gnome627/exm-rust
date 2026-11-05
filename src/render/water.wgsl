@@ -106,7 +106,7 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     let shallow = smoothstep(0.05, 0.4, below) * (1.0 - smoothstep(1.5, 6.0, below)) * max(0.0, g.sun.y) * g.weather.z;
     let focus = caustics(floor_pos.xz, t);
     if (shallow > 0.001) {
-        bottom = bottom + bottom * g.diffuse.rgb * focus * shallow * sun_visibility(floor_pos) * 0.5;
+        bottom = bottom + bottom * g.diffuse.rgb * focus * shallow * sun_visibility(floor_pos) * cloud_light(floor_pos) * 0.5;
     }
     // Мутная озёрная вода: красный гаснет за ~2 м, зелёный и синий — за 5–6.
     // Взвесь у берега (решение пользователя 02.11.2026: мелководье было прозрачным до самой кромки): даже тонкий
@@ -241,7 +241,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         // Тень (дерево, мост, машина) гасит солнечный блик.
         var lit = spec;
         if (max(spec.r, max(spec.g, spec.b)) > 0.002 && g.weather.z > 0.5) {
-            lit = spec * sun_visibility(in.world);
+            lit = spec * sun_visibility(in.world) * cloud_light(in.world);
         }
         return vec4<f32>(refracted(in.clip.xy, in.world, normal, fresnel, deep, env, lit, t, ripple), 1.0);
     }

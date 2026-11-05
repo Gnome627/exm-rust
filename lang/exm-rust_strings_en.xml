@@ -33,6 +33,10 @@
 	<string id="exm_fog" value="Fog" />
 	<string id="exm_fog.0" value="Original" />
 	<string id="exm_fog.1" value="Volumetric" />
+	<string id="exm_cloud_shadows" value="Cloud shadows" />
+	<string id="exm_cloud_shadows.0" value="Off" />
+	<string id="exm_cloud_shadows.1" value="Light" />
+	<string id="exm_cloud_shadows.2" value="Strong" />
 	<string id="gfx.ambient" value="Ground Ambient" />
 	<string id="gfx.god_rays" value="God rays" />
 	<string id="gfx.shadow_dist" value="Detailed shadows" />

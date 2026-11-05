@@ -418,11 +418,15 @@ fn ext_path_of(obj: &xml::Element) -> Option<(Vec<glam::Vec2>, usize, i32)> {
     (!points.is_empty()).then(|| (points, int("PathNum").unwrap_or(0).max(0) as usize, int("PathIndex").unwrap_or(0)))
 }
 
-/// Остов из сейва: `TimeAfterDeath` в `Runtime` (у живой машины его нет или он меньше нуля) или здоровье шасси 0.
+/// Остов из сейва: `TimeAfterDeath` в `Runtime` (у живой машины его нет или он меньше нуля) или здоровье шасси 0 —
+/// кроме бессмертной (`ImmortalMode` в `Runtime`): у оригинала `Vehicle::Update` с нулём здоровья зовёт
+/// `_EvaluateToDead` только без `m_bImmortalMode`, и такая машина после загрузки живёт с нулём (№169: LisaCar
+/// взрывалась после сейв-лоада).
 fn wreck_of(obj: &xml::Element) -> Option<(f32, usize, usize)> {
     let rt = obj.child("Runtime");
     let since = rt.and_then(|r| r.attr_f32("TimeAfterDeath")).filter(|&t| t >= 0.0);
-    let dead = since.is_some() || scene_parts(obj).1.is_some_and(|h| h <= 0.0);
+    let immortal = rt.and_then(|r| r.attr("ImmortalMode")).is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    let dead = since.is_some() || (!immortal && scene_parts(obj).1.is_some_and(|h| h <= 0.0));
     dead.then(|| {
         let int = |k: &str| rt.and_then(|r| r.attr(k)).and_then(|v| v.trim().parse::<usize>().ok());
         (since.unwrap_or(0.0), int("DeathDamage").unwrap_or(0), int("NumBlownParts").unwrap_or(0))
@@ -1072,6 +1076,18 @@ mod tests {
         assert_eq!((pos, lin, ang), (Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(-40.0, 0.0, 0.0)));
         let still = xml::parse(r#"<Object Prototype="Bug01"><Runtime Headlights="1"/></Object>"#).unwrap();
         assert!(motion_of(&still).is_none());
+    }
+    /// Машина сейва с нулём здоровья шасси — остов, а бессмертная (`ImmortalMode`) — живая (№169); записанная
+    /// гибель (`TimeAfterDeath`) — остов и у бессмертной.
+    #[test]
+    fn immortal_with_zero_health_loads_alive() {
+        let car = |rt: &str| {
+            xml::parse(&format!(r#"<Object Prototype="Sml301">{rt}<Parts><CHASSIS present="1" Prototype="sml3chassis"><Runtime Health="0"/></CHASSIS></Parts></Object>"#)).unwrap()
+        };
+        assert!(wreck_of(&car("")).is_some());
+        assert!(wreck_of(&car(r#"<Runtime ImmortalMode="0"/>"#)).is_some());
+        assert!(wreck_of(&car(r#"<Runtime ImmortalMode="1"/>"#)).is_none());
+        assert!(wreck_of(&car(r#"<Runtime ImmortalMode="1" TimeAfterDeath="3.0"/>"#)).is_some());
     }
     /// Заготовки сцены карты — только с записанными в сцену детьми (`CreateEntityForLoad` без `CreateChildren`, issue
     /// #4): у `js_brickbar57` r3m2 записан один дот — стен `Breakable_BrickWall1` из `ObjInfos` с нулевым углом нет,

@@ -152,9 +152,11 @@ struct Credits {
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-/// Восьмое место («Туман», №124) — копия строки сглаживания (`add_fps_rows`): в разметке оригинала списков семь.
-const GFX_SLOTS: [(&str, &str, &str); 8] = [
+/// Места «Тени от облаков» (№170, второе — под «Детальными тенями») и «Туман» (№124, последнее) — копии строки
+/// сглаживания (`add_fps_rows`): в разметке оригинала списков семь.
+const GFX_SLOTS: [(&str, &str, &str); 9] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
+    ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
@@ -1399,12 +1401,14 @@ impl Menu {
                 self.ui.add(wnd, video);
             }
         }
-        // Восьмое место списка опций (`GFX_SLOTS`): копия строки сглаживания, место ставит `update_page`.
-        for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
-            let Some(s) = src(self, video, from) else { continue };
-            let mut wnd = self.ui.wnds[s].clone();
-            (wnd.name, wnd.children) = (from.replace("Antialiasing", "Fog"), Vec::new());
-            self.ui.add(wnd, video);
+        // Восьмое и девятое места списка опций (`GFX_SLOTS`): копии строки сглаживания, место ставит `update_page`.
+        for slot in ["Fog", "CloudShadows"] {
+            for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
+                let Some(s) = src(self, video, from) else { continue };
+                let mut wnd = self.ui.wnds[s].clone();
+                (wnd.name, wnd.children) = (from.replace("Antialiasing", slot), Vec::new());
+                self.ui.add(wnd, video);
+            }
         }
     }
 
@@ -4230,6 +4234,8 @@ mod tests {
         // Сумеречные лучи — та же строка, сразу под «Солнцем» (просьба пользователя 02.11.2026).
         let sun = GFX_SLOTS[crate::graphics::CHOICES.iter().position(|c| c.key == "exm_sun").unwrap()].1;
         assert_eq!(y(&m, "lblGodRays"), y(&m, sun) + step);
+        // Тени от облаков — сразу под «Детальными тенями» (просьба пользователя 05.11.2026, №170).
+        assert_eq!(y(&m, "lblCloudShadows"), y(&m, "lblShadowDist") + step);
         assert_eq!(m.video_rows().iter().position(|r| r.contains(&m.page_child(0, "lblGodRays").unwrap())), m.video_rows().iter().position(|r| r.contains(&m.page_child(0, sun).unwrap())).map(|i| i + 1));
         let check = m.page_child(0, "checkGodRays").unwrap();
         m.on_check(check, true);
@@ -4255,9 +4261,9 @@ mod tests {
         let bar = m.video_bar_rect().expect("полоса видна");
         // Строк 17 (с полным экраном, синхронизацией и ограничителем под ним — №146, дальностью теней, туманом), не все
         // влезают: полоса включена, последняя спрятана; «Применить» и черта над ним убраны (issue #68). Десятая — дальность
-        // теней, одиннадцатая — отражения (место `cbWaterQuality`), дальше — за краем (SSAO убран, №159).
+        // теней, одиннадцатая — тени от облаков (№170), дальше — за краем (SSAO убран, №159).
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "checkFpsBg") && visible(&m, "sliderShadowDist") && visible(&m, "cbWaterQuality") && !visible(&m, "cbGrass") && !visible(&m, "cbFog"));
+        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "checkFpsBg") && visible(&m, "sliderShadowDist") && visible(&m, "cbCloudShadows") && !visible(&m, "cbGrass") && !visible(&m, "cbFog"));
         assert!(!visible(&m, "btnApply") && !visible(&m, "wndLine2"));
         // Низ области под четвёртой строкой: влезают разрешение, полный экран, синхронизация, ограничитель.
         let full_y = m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y;
