@@ -21,6 +21,11 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) alph
     out.clip.z = out.clip.w;
     // Облака плывут (`m_cloudsOffset` в первом наборе координат).
     out.uv = uv + vec2<f32>(g.weather.x);
+    // С тенями от облаков (№170, решение пользователя 05.11.2026) узор купола привязан к миру, а не к камере, как у
+    // оригинала: облако, закрывшее солнце на экране, — то, что даёт тень на точку под камерой (`cloud_light`).
+    if (g.clouds.w > 0.5) {
+        out.uv = out.uv + g.camera.xz * g.clouds.y;
+    }
     out.alpha = alpha;
     out.dir = pos;
     return out;
