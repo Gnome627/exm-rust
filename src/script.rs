@@ -716,6 +716,9 @@ type Rcs = Rc<RefCell<Shared>>;
 enum Handle {
     Entity(i32),
     Global(String),
+    /// Часть машины ИИ по гнезду (`Vehicle::GetCabin`/`GetBasket`/`GetChassis`): у чужих машин частей в реестре нет,
+    /// они живут в бою (№162). Машина и гнездо заглавными.
+    Part(i32, String),
 }
 
 impl UserData for Handle {
@@ -729,6 +732,7 @@ impl UserData for Handle {
             Ok(match (&*a.borrow::<Handle>()?, &*b.borrow::<Handle>()?) {
                 (Handle::Entity(x), Handle::Entity(y)) => x == y,
                 (Handle::Global(x), Handle::Global(y)) => x == y,
+                (Handle::Part(a, s), Handle::Part(b, t)) => a == b && s == t,
                 _ => false,
             })
         });
@@ -891,6 +895,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
         (Handle::Global(g), "GetLevelName") if g == "CurrentLevel" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.level_name.clone())),
         (Handle::Global(g), "GetLandSize") if g == "CurrentLevel" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.level_size / 32.0)),
 
+        (Handle::Part(vehicle, slot), _) => part_method(lua, *vehicle, slot.clone(), key),
         // Объект сцены.
         (Handle::Entity(id), _) => {
             let id = *id;
@@ -988,6 +993,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         w.adopt(id, c);
                         if w.player == Some(id) {
                             w.name_player_vehicle(c);
+                            w.ensure_default_parts(c);
                         }
                         // Ящик берёт ребёнка на склад (`Chest::AddChild`).
                         if w.get(id).is_some_and(|e| e.kind == crate::world::Kind::Chest) && w.get(c).is_some_and(|e| e.holder.is_none()) {
@@ -1171,8 +1177,20 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(v.and_then(|v| sh.world.get(v)).and_then(|e| e.health).map_or(0.0, |h| if max { h.1 } else { h.0 }))
                     })
                 },
-                "GetHealth" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).and_then(|e| e.health).map(|h| h.0))),
-                "GetMaxHealth" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).and_then(|e| e.health).map(|h| h.1))),
+                // Машина ИИ, созданная скриптом на этом шаге, в бой ещё не встала и здоровья в реестре не имеет; у оригинала
+                // оно сразу есть — `Health` шасси (`Vehicle::GetHealth` → шасси), по прототипу шасси (№162: караван мода
+                // Revision умножает `GetHealth()` новой машины).
+                "GetHealth" | "GetMaxHealth" => {
+                    let max = key == "GetMaxHealth";
+                    f!(move |lua, _: Value| {
+                        let s = shared(lua);
+                        let w = &s.borrow().world;
+                        let h = w.get(id).and_then(|e| e.health).or_else(|| {
+                            (class == "Vehicle").then(|| part_proto(w, id, "CHASSIS")).filter(|p| !p.is_empty()).and_then(|p| crate::affix::default(w, &p, crate::affix::MAX_HEALTH)).map(|d| (d.0, d.0))
+                        });
+                        Ok(h.map(|h| if max { h.1 } else { h.0 }))
+                    })
+                }
                 "SetHealth" => f!(move |lua, (_, h): (Value, f32)| {
                     shared(lua).borrow_mut().world.commands.push(Command::SetHealth(id, h));
                     Ok(())
@@ -1464,6 +1482,73 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     sh.world.commands.push(Command::PlaceToEndOfPath(id, seq));
                     Ok(())
                 }),
+                // `Vehicle::GetCabin`/`GetBasket`/`GetChassis` (`pushObject` части гнезда, нет — nil): у машины с частями в
+                // реестре (игрок, оставленная) — объект части, у машины ИИ — часть боя по гнезду (`Handle::Part`), если
+                // гнездо есть у прототипа. Караваны мода Revision правят так прочность кабины и кузова (№162).
+                "GetCabin" | "GetBasket" | "GetChassis" if class == "Vehicle" => {
+                    let slot = key[3..].to_ascii_uppercase();
+                    f!(move |lua, _: Value| {
+                        let (part, has) = {
+                            let s = shared(lua);
+                            let sh = s.borrow();
+                            let w = &sh.world;
+                            let proto = w.get(id).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
+                            let has = w.default_parts.get(&proto).is_some_and(|ps| ps.iter().any(|(s, _)| s.eq_ignore_ascii_case(&slot)));
+                            (w.part_in(id, &slot), has)
+                        };
+                        match part {
+                            Some(p) => object(lua, Some(p)),
+                            None if has => lua.create_userdata(Handle::Part(id, slot.clone())).map(Value::UserData),
+                            None => Ok(Value::Nil),
+                        }
+                    })
+                }
+                "SetSteer" if class == "Vehicle" => f!(move |lua, (_, v): (Value, Value)| {
+                    shared(lua).borrow_mut().world.commands.push(Command::Steer(id, num(&v)));
+                    Ok(())
+                }),
+                // `ComplexPhysicObj::CanPartBeAttached(гнездо)`: у предков гнезда стоят части с нужными точками крепления.
+                "CanPartBeAttached" if class == "Vehicle" => f!(move |lua, (_, slot): (Value, mlua::String)| {
+                    Ok(flag(can_part_be_attached(&shared(lua).borrow().world, id, &text(&slot.as_bytes()))))
+                }),
+                // `ComplexPhysicObj::SetNewPart(гнездо, прототип)`: новая часть вместо прежней (та убирается), если гнездо
+                // можно занять и прототип есть. Части в реестре — у машины игрока и оставленной; у машины ИИ их нет —
+                // в сводку. Главное меню мода Revision собирает так случайную витринную машину (№162).
+                "SetNewPart" if class == "Vehicle" => f!(move |lua, (_, slot, proto): (Value, mlua::String, mlua::String)| {
+                    let (slot, proto) = (text(&slot.as_bytes()), text(&proto.as_bytes()));
+                    let s = shared(lua);
+                    let mut sh = s.borrow_mut();
+                    let w = &mut sh.world;
+                    let registry = w.get(id).is_some_and(|e| e.children.iter().any(|&c| w.get(c).is_some_and(|p| p.slot.is_some())));
+                    if !can_part_be_attached(w, id, &slot) || !w.classes.contains_key(&proto.to_ascii_lowercase()) {
+                        return Ok(flag(false));
+                    }
+                    if !registry {
+                        *sh.report.missing_methods.entry("Vehicle:SetNewPart(машина ИИ)".into()).or_default() += 1;
+                        return Ok(flag(false));
+                    }
+                    let belong = w.get(id).map_or(-1, |e| e.belong);
+                    let part = w.create(&proto);
+                    if let Some(e) = w.get_mut(part) {
+                        e.belong = belong;
+                    }
+                    if let Some(old) = w.set_part(id, &slot, Some(part)) {
+                        w.remove(old);
+                    }
+                    Ok(flag(true))
+                }),
+                // `PhysicObj::GetLinearVelocity`: скорость тела машины боя; не вставшая в бой — ноль.
+                "GetLinearVelocity" if class == "Vehicle" => f!(move |lua, _: Value| {
+                    let v = shared(lua).borrow().world.velocities.get(&id).copied().unwrap_or(Vec3::ZERO);
+                    vector(lua, v)
+                }),
+                // `Vehicle::SetLinearVelocity` (`PhysicObj::SetLinearVelocity` с колёсами и прицепом).
+                "SetLinearVelocity" if class == "Vehicle" => f!(move |lua, (_, v): (Value, Value)| {
+                    if let Some(v) = read_vector(&v) {
+                        shared(lua).borrow_mut().world.commands.push(Command::Velocity(id, v));
+                    }
+                    Ok(())
+                }),
                 "SetThrottle" | "SetCustomLinearVelocity" if class == "Vehicle" => {
                     let throttle = key == "SetThrottle";
                     f!(move |lua, (_, v): (Value, Value)| {
@@ -1507,6 +1592,10 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                             ("Prototype", Some(e)) => Value::String(lua.create_string(&e.prototype)?),
                             ("Name", Some(e)) => Value::String(lua.create_string(&e.name)?),
                             ("Belong", Some(e)) => Value::Integer(e.belong as i64),
+                            // Прочность части (`VehiclePart::GetPropertyById`): объект части игрока — из свойств (№162).
+                            ("Durability" | "MaxDurability", Some(e)) if crate::affix::property_id(&e.class, &name).is_some() => {
+                                Value::Number(crate::affix::get(w, id, crate::affix::property_id(&e.class, &name).unwrap_or(0)) as f64)
+                            }
                             ("Radius", Some(e)) if location => Value::Number(e.radius as f64),
                             ("Active", Some(_)) if location => Value::Integer(!w.inactive.contains(&id) as i64),
                             ("PassageActive", Some(_)) if location => Value::Integer(!w.passage_off.contains(&id) as i64),
@@ -2189,6 +2278,81 @@ fn truthy(v: &Value) -> bool {
         Value::String(s) => !matches!(text(&s.as_bytes()).trim(), "" | "0" | "false"),
         _ => false,
     }
+}
+
+/// Метод части машины ИИ (`Handle::Part`, №162): `GetProperty` (`Prototype`, `Durability`, `MaxDurability`),
+/// `SetProperty` (`Durability`, `MaxDurability` — командой бою), `GetName`/`GetPrototypeName`. Прототип части — гнезда
+/// прототипа машины (`<Parts>`), прочность по умолчанию — прочность этого прототипа.
+fn part_method(lua: &Lua, vehicle: i32, slot: String, key: &str) -> mlua::Result<Function> {
+    match key {
+        "GetPrototypeName" | "GetName" => lua.create_function(move |lua, _: Value| Ok(part_proto(&shared(lua).borrow().world, vehicle, &slot))),
+        "GetProperty" => lua.create_function(move |lua, (_, name): (Value, mlua::String)| {
+            let name = text(&name.as_bytes());
+            let value = {
+                let s = shared(lua);
+                let w = &s.borrow().world;
+                match name.as_str() {
+                    "Prototype" => Value::String(lua.create_string(part_proto(w, vehicle, &slot))?),
+                    "Durability" => Value::Number(part_durability(w, vehicle, &slot, false) as f64),
+                    "MaxDurability" => Value::Number(part_durability(w, vehicle, &slot, true) as f64),
+                    _ => Value::Nil,
+                }
+            };
+            let make: Function = lua.globals().get("__AIParam")?;
+            make.call::<Value>(value)
+        }),
+        "SetProperty" => lua.create_function(move |lua, (_, name, value): (Value, mlua::String, Value)| {
+            let name = text(&name.as_bytes());
+            let v = num(&value);
+            let s = shared(lua);
+            let mut sh = s.borrow_mut();
+            let (cur, max) = match name.as_str() {
+                "Durability" => (Some(v), None),
+                "MaxDurability" => (None, Some(v.max(0.0))),
+                _ => {
+                    *sh.report.missing_methods.entry(format!("VehiclePart:SetProperty({name})")).or_default() += 1;
+                    return Ok(());
+                }
+            };
+            let e = sh.world.ai_part_durability.entry((vehicle, slot.clone())).or_insert((None, None));
+            if let Some(m) = max {
+                e.1 = Some(m);
+                e.0 = e.0.map(|c| c.min(m));
+            }
+            if cur.is_some() {
+                e.0 = cur;
+            }
+            sh.world.commands.push(Command::PartDurability(vehicle, slot.clone(), cur, max));
+            Ok(())
+        }),
+        _ => missing(lua, "VehiclePart", key),
+    }
+}
+
+/// `ComplexPhysicObj::CanPartBeAttached`: части машины — из реестра (игрок, оставленная), иначе — прототипа.
+fn can_part_be_attached(w: &World, vehicle: i32, slot: &str) -> bool {
+    let Some(e) = w.get(vehicle) else { return false };
+    let vp = e.prototype.to_ascii_lowercase();
+    let Some(tree) = w.slot_trees.get(&vp) else { return false };
+    let mut parts: HashMap<String, String> = e.children.iter().filter_map(|&c| w.get(c)).filter_map(|p| Some((p.slot.clone()?, p.prototype.clone()))).collect();
+    if parts.is_empty() {
+        parts = w.default_parts.get(&vp).map(|ps| ps.iter().cloned().collect()).unwrap_or_default();
+    }
+    crate::generator::can_attach_by(tree, &parts, slot, |p| w.load_points.get(&p.to_ascii_lowercase()).cloned().unwrap_or_default())
+}
+
+/// Прототип части гнезда `slot` машины ИИ: из `<Parts>` её прототипа.
+fn part_proto(w: &World, vehicle: i32, slot: &str) -> String {
+    let vp = w.get(vehicle).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
+    w.default_parts.get(&vp).and_then(|ps| ps.iter().find(|(s, _)| s.eq_ignore_ascii_case(slot)).map(|(_, p)| p.clone())).unwrap_or_default()
+}
+
+/// Прочность части машины ИИ: заданная скриптом, иначе — прочность прототипа части (наибольшая = текущая).
+fn part_durability(w: &World, vehicle: i32, slot: &str, max: bool) -> f32 {
+    let set = w.ai_part_durability.get(&(vehicle, slot.to_string())).copied().unwrap_or((None, None));
+    let base = crate::affix::default(w, &part_proto(w, vehicle, slot), crate::affix::DURABILITY).map_or(0.0, |d| d.0);
+    let m = set.1.unwrap_or(base);
+    if max { m } else { set.0.unwrap_or(m) }
 }
 
 /// Метода нет: записать в сводку и вернуть пустую функцию.

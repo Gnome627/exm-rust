@@ -1031,6 +1031,24 @@ impl Unit {
     }
 
     /// Повреждения мешей из сейва (`MpHealth<i>`, `Cfg`): здоровье групп и варианты.
+    /// Прочность частей из сейва (`level::scene_durability`): наибольшая, потом текущая; у составного орудия — поровну
+    /// половинкам (сейв пишет сумму, `CompoundVehiclePart::GetDurability`).
+    fn load_durability(&mut self, saved: &[(String, Option<f32>, Option<f32>)]) {
+        for (slot, cur, max) in saved {
+            let halves: Vec<usize> = (0..self.parts.len()).filter(|&i| self.parts[i].attached() && self.parts[i].role != Role::Detail && self.parts[i].slot.eq_ignore_ascii_case(slot)).collect();
+            let n = halves.len().max(1) as f32;
+            for i in halves {
+                let p = &mut self.parts[i];
+                if let Some(m) = max {
+                    p.max_durability = (m / n).max(0.0);
+                }
+                if let Some(c) = cur {
+                    p.durability = (c / n).clamp(0.0, p.max_durability.max(c / n));
+                }
+            }
+        }
+    }
+
     fn load_groups(&mut self, game: &Game, renderer: &mut Renderer, saved: &[SavedGroups]) {
         if saved.iter().any(|g| !g.5.is_empty()) {
             self.hull_dirty = true;
@@ -2625,6 +2643,7 @@ impl Drive {
                         unit.wreck_loaded(&mut physics, since, damage, blown, &other.absent, &other.absent_wheels);
                     }
                     unit.load_anims(&other.anims);
+                    unit.load_durability(&other.durability);
                     unit.load_groups(game, renderer, &other.groups);
                     if let Some(m) = &other.motion {
                         physics.set_saved_motion(&mut unit.car, m);
@@ -5800,7 +5819,13 @@ impl Drive {
             let parts = spec.parts.iter().filter(|p| !p.slot.is_empty() && !p.prototype.is_empty() && seen.insert(p.slot.to_ascii_uppercase())).map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
             let absent = refit.iter().filter(|(s, p)| p.is_empty() && !seen.contains(&s.to_ascii_uppercase())).map(|(s, _)| s.clone()).collect();
             let health = e.health.map_or(spec.max_health.max(1.0), |(h, _)| h);
-            Some((id, crate::save::UnitState { parts, absent, wheels: Vec::new(), health, wreck: None, gone: false }))
+            // Прочность, заданную скриптом до того, как машина встала в бой (`GetCabin():SetProperty`, №162).
+            let durability = world.ai_part_durability.iter().filter(|((v, _), _)| *v == id).filter_map(|((_, slot), &(cur, max))| {
+                let def = spec.parts.iter().find(|p| p.slot.eq_ignore_ascii_case(slot)).map_or(0.0, |p| p.durability);
+                let max = max.unwrap_or(def);
+                Some((slot.clone(), (cur.unwrap_or(max), max)))
+            }).collect();
+            Some((id, crate::save::UnitState { parts, durability, absent, wheels: Vec::new(), health, wreck: None, gone: false }))
         })
     }
 
@@ -5871,7 +5896,8 @@ impl Drive {
                     let absent = u.parts.iter().filter(|p| !p.attached() && !p.slot.is_empty() && !seen.contains(&p.slot.to_ascii_uppercase())).map(|p| p.slot.clone()).collect();
                     let wreck = u.dead.then_some((u.since_death, u.last_damage, u.blown));
                     let wheels = u.wheels.iter().map(|w| w.attached()).collect();
-                    Some((id, crate::save::UnitState { parts, absent, wheels, health: u.health, wreck, gone: u.gone }))
+                    let durability = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.role != Role::Detail).map(|p| (p.slot.to_ascii_uppercase(), slot_durability(u, &p.slot))).collect();
+                    Some((id, crate::save::UnitState { parts, durability, absent, wheels, health: u.health, wreck, gone: u.gone }))
                 })
                 .chain(self.pending_unit_parts(game, &sh.world))
                 .collect(),
@@ -6037,6 +6063,16 @@ impl Drive {
             for (n, id) in self.entities.iter().enumerate() {
                 let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
                 let place = self.physics.car_transform(&unit.car);
+                // Скорость тела для `GetLinearVelocity` скриптов (№162: караваны мода Revision меряют, не застряли ли).
+                sh.world.velocities.insert(id, self.physics.body_velocity(unit.car.body()));
+                // Живая прочность частей машин ИИ для `GetCabin():GetProperty("Durability")` (у игрока части — объекты
+                // реестра со своей прочностью); раз в секунду, как силы машин выше — до первой записи скрипт видит прочность
+                // прототипа и заданное им самим.
+                if n > 0 && (self.clock - physics::STEP as f64).floor() != self.clock.floor() {
+                    for p in unit.parts.iter().filter(|p| !p.slot.is_empty() && p.role != Role::Detail) {
+                        sh.world.ai_part_durability.insert((id, p.slot.to_ascii_uppercase()), (Some(p.durability), Some(p.max_durability)));
+                    }
+                }
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 e.pos = place.w_axis.truncate();
                 e.rot = Quat::from_mat4(&place);
@@ -6327,6 +6363,34 @@ impl Drive {
                     let immortal = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.immortal.contains(&id));
                     if let (true, false, Some(who)) = (killed, immortal, self.who_of(id)) {
                         self.kill_unit(game, who, None);
+                    }
+                }
+                // Прочность части по гнезду от скрипта (№162: караваны мода Revision — `GetCabin():SetProperty`):
+                // наибольшая — `Numeric::set` (текущая не выше), текущая — как задана.
+                Command::PartDurability(id, slot, cur, max) => {
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) {
+                        if let Some(p) = u.parts.iter_mut().find(|p| p.role != Role::Detail && p.slot.eq_ignore_ascii_case(&slot)) {
+                            if let Some(m) = max {
+                                p.max_durability = m.max(0.0);
+                                p.durability = p.durability.min(p.max_durability);
+                            }
+                            if let Some(c) = cur {
+                                p.durability = c.max(0.0);
+                            }
+                        }
+                    }
+                }
+                // `Vehicle::SetSteer` машине игрока — в педали, которые она держит в катсцене (главное меню мода Revision
+                // доворачивает витринную машину, №162); у машин ИИ руль каждый шаг ставит водитель.
+                Command::Steer(id, v) => {
+                    if self.who_of(id) == Some(Who::Player) {
+                        self.held.steer = v.clamp(-1.0, 1.0);
+                    }
+                }
+                // `Vehicle::SetLinearVelocity`: корпус, колёса и прицеп.
+                Command::Velocity(id, v) => {
+                    if let Some(body) = self.who_of(id).and_then(|w| self.unit_mut(w)).map(|u| u.car.body()) {
+                        self.physics.set_car_linvel(body, v);
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
@@ -9136,6 +9200,11 @@ impl Drive {
                     unit.shed(&mut self.physics, n, None, chassis, &mut seed);
                     continue;
                 }
+                // `MaxDurability` — свойство части, отличное от прототипа (`Obj::SaveToXML`): у машин ИИ его задают скрипты
+                // (`GetCabin():SetProperty`, №162).
+                if let Some(m) = pn.attr_f32("MaxDurability") {
+                    unit.parts[n].max_durability = m.max(0.0);
+                }
                 if let Some(d) = pn.attr_f32("Durability") {
                     unit.parts[n].durability = d;
                 }
@@ -9407,6 +9476,9 @@ impl Drive {
                 continue;
             }
             pn.set("Belong", unit.belong).set("Prototype", &p.prototype).set("Durability", format!("{:.3}", p.durability));
+            if (p.max_durability - game.prototype_f32(&p.prototype, "Durability").unwrap_or(0.0)).abs() > 0.001 {
+                pn.set("MaxDurability", format!("{:.3}", p.max_durability));
+            }
             let r = pn.add(Element::new("Runtime"));
             let Some(model) = crate::breakage::model(game, &p.model) else { continue };
             if let Some(g) = p.groups.clone().or_else(|| crate::breakage::Groups::new(game, &model, &p.prototype, p.max_durability)) {

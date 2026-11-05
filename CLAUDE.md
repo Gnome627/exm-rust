@@ -89,6 +89,17 @@ scratchpad и `--load`; лог фризов — `exm_perf.log`, падения �
 
 ## Справочник поведения
 
+- №162, 05.11.2026 (мод Ex Machina Revision на оригинале, `D:\SteamLibrary\steamapps\common\Ex Machina Revision`):
+  коробки корпуса машины — только у частей с мешами (`vehicle.rs`, как `_InitModelMeshes`); модель без мешей (`point` =
+  `ammo\plasma01.gam`, рамка ±10000 наизнанку) давала корпус на всю карту — машину выбрасывало на 10 км, шаг физики 30 мс.
+  У машин ИИ частей в реестре нет: `GetCabin`/`GetBasket`/`GetChassis` дают им `Handle::Part` (машина + гнездо),
+  прочность — `World::ai_part_durability` (бой пишет живую раз в секунду, скрипт — командой `PartDurability`), сейв —
+  `UnitState::durability` → `Durability`/`MaxDurability` гнезда, загрузка — `level::scene_durability` →
+  `Unit::load_durability`. Машине, ставшей машиной игрока из скрипта (`Player::AddChild`), части заводятся сразу
+  (`World::ensure_default_parts`), а не только при пересборке. Новый метод скрипта для частей машины ИИ — в
+  `part_method`; таблицы прототипов для скриптов без `Game` (`default_parts`, `slot_trees`, `load_points`) реестр
+  строит при загрузке. Подробности — AGENT_NOTES.md, «Мод Ex Machina Revision».
+
 - №161, 05.11.2026 (#96): движок работает и на чистом оригинале (не CR) — проверено на
   `D:\SteamLibrary\steamapps\common\Hard Truck Apocalypse` (запуск exe из этой папки, корень — текущая). Раскладка
   интерфейса — `ui/layout.rs` (`UiLayout` retruxx: `VANILLA` 1024×768 и `WIDE` 1920×1080), выбор — `cp_wideUi` из

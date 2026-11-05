@@ -517,18 +517,24 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
     });
     let index = spec.parts.len() - 1;
 
-    {
+    // Часть без мешей геометрии не имеет: у оригинала коробки столкновений части — по каждому мешу модели
+    // (`VehiclePartPrototypeInfo::_InitModelMeshes`), а у модели без мешей их нет. Её `bbox` бывает «пустой» рамкой
+    // наизнанку (±10000 у `ammo\plasma01.gam` — модели `point`, кузов `fodderCargo01` мода Ex Machina Revision): по ней
+    // корпус выходил коробкой на всю карту, машину выбрасывало на 10 км, а шаг физики рос до 30 мс (№162).
+    let bounds = model.visible_bounds().or_else(|| (model.meshes.iter().any(|m| !m.vertices.is_empty()) && model.bbox_min.iter().zip(&model.bbox_max).all(|(a, b)| a <= b)).then_some((model.bbox_min, model.bbox_max)));
+    if let Some((lo, hi)) = bounds {
         let half = (Vec3::from(model.bbox_max) - Vec3::from(model.bbox_min)) * 0.5;
         let at = local.w_axis.truncate();
         spec.parts_box = (spec.parts_box.0.min(at - half), spec.parts_box.1.max(at + half));
+        for i in 0..8 {
+            let corner = Vec3::new(if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] });
+            spec.front = spec.front.max(local.transform_point3(corner).z);
+        }
     }
-    let (lo, hi) = model.visible_bounds().unwrap_or((model.bbox_min, model.bbox_max));
-    let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
-    for i in 0..8 {
-        let corner = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
-        spec.front = spec.front.max(local.transform_point3(corner).z);
-    }
-    if kind.is_some() {
+    let (lo, hi) = bounds.map_or((Vec3::ZERO, Vec3::ZERO), |(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+    if bounds.is_none() {
+        // Ни корпуса, ни шара орудия: сталкиваться нечему.
+    } else if kind.is_some() {
         spec.gun_balls.push((index, local.transform_point3((lo + hi) * 0.5), ((hi - lo).max_element() * 0.5).clamp(0.3, 2.0)));
     } else if depth <= 1 {
         // Корпус для столкновений — габариты шасси и того, что стоит прямо на нём.

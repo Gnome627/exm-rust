@@ -260,6 +260,8 @@ pub fn journal_nodes(j: &crate::journal::Journal) -> (Element, Element, Element)
 /// частей) и исчезла ли она совсем (взрыв разметал её — объекта больше нет).
 pub struct UnitState {
     pub parts: Vec<(String, String)>,
+    /// Прочность частей по гнёздам (заглавными): текущая и наибольшая; у составного орудия — сумма половинок.
+    pub durability: HashMap<String, (f32, f32)>,
     /// Гнёзда, чьи части слетели (остов) — `present="0"`.
     pub absent: Vec<String>,
     /// Колёса по порядку: на месте ли (`Vehicle::SaveRuntimeValues` → `Wheels`).
@@ -765,6 +767,16 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             for (slot, proto) in &u.parts {
                 let pn = ps.add(Element::new(slot));
                 pn.set("present", 1).set("Belong", e.belong).set("Prototype", proto);
+                // Прочность — как свойства объекта (`write_props`): отличная от прототипа (урон, `SetProperty` скрипта).
+                if let Some(&(cur, max)) = u.durability.get(&slot.to_ascii_uppercase()) {
+                    let def = s.game.prototype_f32(proto, "Durability").unwrap_or(0.0);
+                    if (cur - max).abs() > 0.001 || (max - def).abs() > 0.001 {
+                        pn.set("Durability", format!("{cur:.3}"));
+                    }
+                    if (max - def).abs() > 0.001 {
+                        pn.set("MaxDurability", format!("{max:.3}"));
+                    }
+                }
                 if slot.eq_ignore_ascii_case("CABIN") {
                     cabin_speeds(w, id, pn);
                 }

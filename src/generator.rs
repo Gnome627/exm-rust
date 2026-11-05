@@ -188,10 +188,20 @@ fn root(game: &Game, proto: &str) -> String {
 /// Можно ли поставить часть в гнездо (`ComplexPhysicObj::CanPartBeAttached`): все предки гнезда
 /// заняты, и у каждой части-родителя есть точки крепления, которые нужны ребёнку (`LoadPoints`).
 pub fn can_attach(game: &Game, slots: &[Slot], parts: &HashMap<String, String>, slot: &str) -> bool {
+    can_attach_by(slots, parts, slot, |proto| load_points(game, proto))
+}
+
+/// Точки крепления прототипа части (`LoadPoints`, разделители `Tokenize`).
+pub fn load_points(game: &Game, proto: &str) -> Vec<String> {
+    game.prototype_attr(proto, "LoadPoints").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// `can_attach` с точками крепления из `points` (скрипты: `ComplexPhysicObj::CanPartBeAttached` без `Game`).
+pub fn can_attach_by(slots: &[Slot], parts: &HashMap<String, String>, slot: &str, points: impl Fn(&str) -> Vec<String>) -> bool {
     let Some(mut cur) = slots.iter().position(|s| s.id == slot) else { return false };
     while let Some(parent) = slots[cur].parent {
         let Some(proto) = parts.get(&slots[parent].id) else { return false };
-        let points: Vec<String> = game.prototype_attr(proto, "LoadPoints").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        let points = points(proto);
         if !slots[cur].lps.iter().all(|lp| points.iter().any(|p| p == lp)) {
             return false;
         }

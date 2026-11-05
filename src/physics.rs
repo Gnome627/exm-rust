@@ -2393,6 +2393,18 @@ impl Physics {
         }
     }
 
+    /// Скорость машины вектором (`Vehicle::SetLinearVelocity`: корпус, колёса, прицеп — тот же вызов). Вращение не
+    /// трогается.
+    pub fn set_car_linvel(&mut self, body: RigidBodyHandle, v: Vec3) {
+        let trailer = self.tows.get(&body).copied().filter(|t| self.bodies.contains(*t));
+        let all: Vec<RigidBodyHandle> = std::iter::once(body).chain(self.wheel_bodies(body)).chain(trailer.into_iter().flat_map(|t| std::iter::once(t).chain(self.wheel_bodies(t)).collect::<Vec<_>>())).collect();
+        for b in all {
+            if let Some(b) = self.bodies.get_mut(b) {
+                b.set_linvel(Vector3::new(v.x, v.y, v.z), true);
+            }
+        }
+    }
+
     /// Масса машины в единицах оригинала.
     pub fn car_mass(&self, car: &Car) -> f32 {
         car.game_mass

@@ -284,6 +284,9 @@ pub struct PlayerStart {
     /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`,
     /// `JadedEffect<i>`, декали (`LoadDecalsRuntime`).
     pub groups: Vec<crate::drive::SavedGroups>,
+    /// Прочность частей из сейва (`Durability`, `MaxDurability` узла гнезда — свойства, отличные от прототипа): гнездо,
+    /// текущая, наибольшая. У машин ИИ — урон и `SetProperty` скриптов (№162).
+    pub durability: Vec<(String, Option<f32>, Option<f32>)>,
     /// Внешний путь из сейва (`Vehicle::LoadRuntimeValues`: `IsMovingAlongExternalPath`, `PathNum`, `PathIndex` и
     /// `<Path PathPoints>`): точки, следующая точка, номер пути.
     pub path: Option<(Vec<glam::Vec2>, usize, i32)>,
@@ -312,6 +315,16 @@ pub fn scene_groups(obj: &xml::Element) -> Vec<crate::drive::SavedGroups> {
             let dents = crate::deform::read(rt);
             (!health.is_empty() || cfg != 0 || !decals.is_empty() || !dents.is_empty()).then(|| (p.name.clone(), health, cfg, jaded, decals, dents))
         })
+        .collect()
+}
+
+/// Прочность частей из сейва: гнёзда с `Durability` или `MaxDurability`.
+pub fn scene_durability(obj: &xml::Element) -> Vec<(String, Option<f32>, Option<f32>)> {
+    let Some(ps) = obj.child("Parts") else { return Vec::new() };
+    ps.children
+        .iter()
+        .map(|p| (p.name.clone(), p.attr_f32("Durability"), p.attr_f32("MaxDurability")))
+        .filter(|(_, c, m)| c.is_some() || m.is_some())
         .collect()
 }
 
@@ -776,6 +789,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         absent_wheels: Vec::new(),
         anims: scene_anims(car),
         groups: scene_groups(car),
+        durability: scene_durability(car),
         path: None,
         motion: motion_of(car),
         id: car.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
@@ -810,6 +824,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
                 id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
                 anims: scene_anims(obj),
                 groups: scene_groups(obj),
+                durability: scene_durability(obj),
                 path: ext_path_of(obj),
                 motion: motion_of(obj),
                 name: obj.attr("Name").unwrap_or("").to_string(),
