@@ -146,6 +146,7 @@ impl Planar {
             &scene.globals_layout,
             &self.globals,
             (&scene.lightmap_view, &scene.lightmap_prev),
+            (&scene.cloud_maps.0, &scene.cloud_maps.1),
             &scene.shadow_array,
             &scene.shadow_sampler,
             &scene.ssr.history,

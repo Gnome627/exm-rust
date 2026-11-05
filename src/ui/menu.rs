@@ -152,8 +152,9 @@ struct Credits {
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-/// Восьмое место («Туман», №124) — копия строки сглаживания (`add_fps_rows`): в разметке оригинала списков семь.
-const GFX_SLOTS: [(&str, &str, &str); 8] = [
+/// Восьмое место («Туман», №124) и девятое («Тени от облаков», №170) — копии строки сглаживания (`add_fps_rows`): в
+/// разметке оригинала списков семь.
+const GFX_SLOTS: [(&str, &str, &str); 9] = [
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -162,6 +163,7 @@ const GFX_SLOTS: [(&str, &str, &str); 8] = [
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbFog", "lblFog", "emboss_cbFog"),
+    ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
 ];
 
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026):
@@ -1399,12 +1401,14 @@ impl Menu {
                 self.ui.add(wnd, video);
             }
         }
-        // Восьмое место списка опций (`GFX_SLOTS`): копия строки сглаживания, место ставит `update_page`.
-        for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
-            let Some(s) = src(self, video, from) else { continue };
-            let mut wnd = self.ui.wnds[s].clone();
-            (wnd.name, wnd.children) = (from.replace("Antialiasing", "Fog"), Vec::new());
-            self.ui.add(wnd, video);
+        // Восьмое и девятое места списка опций (`GFX_SLOTS`): копии строки сглаживания, место ставит `update_page`.
+        for slot in ["Fog", "CloudShadows"] {
+            for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
+                let Some(s) = src(self, video, from) else { continue };
+                let mut wnd = self.ui.wnds[s].clone();
+                (wnd.name, wnd.children) = (from.replace("Antialiasing", slot), Vec::new());
+                self.ui.add(wnd, video);
+            }
         }
     }
 
@@ -4347,7 +4351,7 @@ mod tests {
         for _ in 0..rows {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         }
-        assert!(visible(&m, "cbFog") && !visible(&m, "checkFpsBg"));
+        assert!(visible(&m, "cbCloudShadows") && !visible(&m, "checkFpsBg"));
         for _ in 0..rows {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 1.0);
         }

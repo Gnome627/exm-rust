@@ -185,7 +185,14 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.flags.w > 0.5) {
         shadow_at = in.world;
     }
-    let visibility = sun_visibility(shadow_at);
+    // Тени от облаков (№170): лежащее на земле (полотно, трава) — с маской запечённых теней лайтмапа, как сама земля.
+    var clouds = 1.0;
+    if (material.flags.w > 0.5) {
+        clouds = cloud_light_ground(in.world, ground);
+    } else {
+        clouds = cloud_light(in.world);
+    }
+    let visibility = sun_visibility(shadow_at) * clouds;
     var light = shade(visibility);
     var lum = 0.0;
     if (material.flags.w > 0.5) {
