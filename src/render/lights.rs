@@ -331,8 +331,9 @@ impl LightPass {
         };
         let clear_pipeline = blit_pipeline("clear", &[]);
         let copy_pipeline = blit_pipeline("copy", &[&copy_layout]);
+        // Матрица грани и `Cascade::wind` `shadow.wgsl` (нули: тени света деревья не качают — кэш статики, №171).
         let face_buffers: Vec<wgpu::Buffer> = (0..LAYERS)
-            .map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light face"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
+            .map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light face"), size: 80, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
             .collect();
         let face_binds = face_buffers
             .iter()

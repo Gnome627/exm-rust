@@ -126,6 +126,9 @@ struct Globals {
     /// Тени от облаков (`cloudshadow.rs`, №170): x — доля прямого солнца, которую снимает облако (0 — выкл), y —
     /// повторов карты облаков на метр (как на куполе), z — высота слоя облаков над точкой, м.
     clouds: [f32; 4],
+    /// Качание растений (№171, `wind_term`): x, y — изгиб деревьев `m_treeBendTerm`, z — фаза качания травы (2·t),
+    /// w — дальность травы `g_grassDrawDist`.
+    wind: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -269,12 +272,23 @@ impl Animated {
     }
 }
 
+/// Качание растений (№171) по часам кадра `seconds` (у оригинала — `GetFrameStartTimeSec`, у нас те же часы, что у
+/// воды: `Look::water_seconds`, в паузе стоят). Деревья — `m_treeBendTerm` (`serveranimatedmodel.cpp`): изгиб
+/// `(sin 2t, cos 2t)·0,01` на метр высоты модели; трава — фаза `2t` (`RenderGrass`: к ней прибавляется x травинки).
+/// Фаза — по модулю 2π в f64: к часам игры в часах f32 под синусом теряет точность.
+fn wind_term(seconds: f32, grass_draw_dist: f32) -> [f32; 4] {
+    let phase = (seconds as f64 * 2.0).rem_euclid(std::f64::consts::TAU);
+    [(phase.sin() * 0.01) as f32, (phase.cos() * 0.01) as f32, phase as f32, grass_draw_dist]
+}
+
 #[derive(Clone)]
 struct MaterialGpu {
     bind_group: MaterialBind,
     two_sided: bool,
     /// Альфа-тест (`flags.x` материала): в проходе теней — конвейером с выборкой текстуры, прочие — только глубиной.
     cutout: bool,
+    /// Дерево качается (`flags.z` = 1, №171): в проходе теней — конвейером с материалом, иначе тень не пойдёт за ним.
+    sway: bool,
 }
 
 /// Группа привязок материала и то, из чего она собрана: при смене фильтрации текстур (`graphics::FILTERING`) её
@@ -1193,6 +1207,9 @@ impl MaterialFactory<'_> {
             // рисует с `M3DCULL_CCW` и при альфа-тесте (`serveranimatedmodel.cpp`): краны и вышки сделаны парой
             // совпадающих плоскостей с противоположными нормалями, и без отсечения они дрались за глубину (№130).
             let two_sided = matches!(shading, Shading::Ground { .. });
+            // Деревья качаются (№171): все эффекты растений CR (`tree.fx`, `tree_nolights.fx`, `treelight.fx`…) гнут
+            // вершины `TREE_BEND_TERM`. Флаг `flags.z` материала: 1 — дерево, 2 — трава.
+            let sway = matches!(shading, Shading::Lit) && !skinned && shader.starts_with("tree");
             let (cutout, flags, extra) = match shading {
                 Shading::Lit if skinned => (false, [0.0; 4], [0.0, 1.0, 0.0, 0.0]),
                 Shading::Lit => {
@@ -1200,14 +1217,15 @@ impl MaterialFactory<'_> {
                     // её под блеск (семейства bump/specular кладут туда gloss).
                     let cutout = has_alpha && !shader.contains("bump") && !shader.contains("spec");
                     let unlit = shader.contains("nolights");
-                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, 0.0, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
+                    (cutout, [cutout as u8 as f32, unlit as u8 as f32, sway as u8 as f32, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
                 }
-                Shading::Ground { distance } => (true, [1.0, 0.0, 0.0, 1.0], [distance, 0.0, 0.0, 0.0]),
+                Shading::Ground { distance } => (true, [1.0, 0.0, 2.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
             MaterialGpu {
                 bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade }),
                 two_sided,
                 cutout,
+                sway,
             }
         }
     }
@@ -1244,6 +1262,7 @@ impl Renderer {
             // Купол: текстура повторяется через 0,2 его стороны (`sky_dome_mesh`: uv 0,25 на шаг сетки 0,05 стороны).
             // Тени берутся на самом куполе (`cloud_light`): его высота над камерой — до смены погоды (`set_clouds`).
             clouds: [0.0, 1.0 / (0.2 * sky_dome_width(level.terrain.n as f32 / 16.0)), level.sky_dome_height, 0.0],
+            wind: wind_term(0.0, game.config_f32("g_grassDrawDist", 150.0)),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1315,7 +1334,8 @@ impl Renderer {
             .map(|_| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("cascade"),
-                    contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+                    // Матрица и изгиб деревьев (`Cascade` в `shadow.wgsl`, №171).
+                    contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array().as_slice(), &[0.0; 4]].concat()),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 })
             })
@@ -1483,7 +1503,7 @@ impl Renderer {
                 multiview: None,
                 cache: None,
             });
-            (pipeline("shadow", "vs"), pipeline("shadow thin", "vs_thin"), depth)
+            (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
@@ -1818,6 +1838,7 @@ impl Renderer {
 
     pub fn set_look(&mut self, look: &Look) {
         self.water.weather(look.water_waves, look.water_seconds);
+        self.globals.wind = wind_term(look.water_seconds, self.globals.wind[3]);
         self.globals.sun = look.sun.extend(0.0).into();
         self.globals.ambient = look.ambient.extend(1.0).into();
         self.globals.diffuse = look.diffuse.extend(1.0).into();
@@ -3488,7 +3509,9 @@ impl Renderer {
             redraw[i] = self.shadows_on && (due || jumped || !self.shadows_drawn);
             if redraw[i] {
                 self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
-                self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&cascade.to_cols_array()));
+                let wind = self.globals.wind;
+                let data = [cascade.to_cols_array().as_slice(), &[wind[0], wind[1], 0.0, 1.0]].concat();
+                self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&data));
                 self.cascade_cam[i] = Some((camera.pos, fwd_now, self.sun_dir));
             }
             self.cascade_age[i] = if redraw[i] { 0 } else { age.saturating_add(1) };
@@ -3614,8 +3637,9 @@ impl Renderer {
                     let mut instances_set = false;
                     let mut material = usize::MAX;
                     for mesh in &model.meshes {
-                        let cutout = model.materials[mesh.material].cutout;
-                        if stage < 2 && cutout != (stage == 1) {
+                        // Качающееся дерево (№171) — тоже с материалом: без него вершинам не узнать, что гнуться.
+                        let with_material = model.materials[mesh.material].cutout || model.materials[mesh.material].sway;
+                        if stage < 2 && with_material != (stage == 1) {
                             continue;
                         }
                         if !instances_set {

@@ -7,7 +7,7 @@ override A2C: bool = false;
 
 struct Material {
     diffuse: vec4<f32>,
-    // x — альфа-тест, y — без освещения (деревья), z — умножать на цвет вершины,
+    // x — альфа-тест, y — без освещения (деревья), z — качание (№171): 1 — дерево, 2 — трава,
     // w — цвет от земли (дороги, трава)
     flags: vec4<f32>,
     // x — дальность прорисовки (0 — без ограничения),
@@ -69,10 +69,42 @@ fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, c: vec3<f32>) -> vec3<f32>
     return normalize(t * inv * v.x + b * inv * v.y + n * v.z);
 }
 
+// Дерево (`tree*.fx` CR, №171): вершина выше начала модели сдвигается по x, z на изгиб × высоту — в осях модели, до
+// её матрицы, так что масштаб экземпляра растёт и изгиб. Нормали не трогаются, как у оригинала.
+fn tree_bend(p: vec3<f32>) -> vec3<f32> {
+    if (p.y >= 0.0) {
+        return vec3<f32>(p.x + g.wind.x * p.y, p.y, p.z + g.wind.y * p.y);
+    }
+    return p;
+}
+
+// Трава (`grassTest_vs11.vs`, `RenderGrass`, №171): верх травинки (v ≤ 0,3) ходит по кругу `(sin, cos)(2t + x травинки)`
+// на 0,2 её высоты, у камеры сильнее (`k = 1 − расстояние / дальность`), а дальше 3/4 дальности не качается вовсе —
+// там у оригинала травинка тает, и качание выключается скачком (повторено). Сдвиг — в осях мира после поворота, до
+// масштаба: × масштаб экземпляра (`m1` — ось Y травы, наклон склона её не тянет).
+fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at: vec3<f32>) -> vec3<f32> {
+    let draw = g.wind.w;
+    let d = distance(at, g.camera.xyz);
+    if (uv.y > 0.3 || d > 0.75 * draw || draw <= 0.0) {
+        return world;
+    }
+    let k = 1.0 - min(d, draw) / draw;
+    let phase = g.wind.z + at.x;
+    let s = vec2<f32>(sin(phase), cos(phase)) * (0.2 * max(pos.y, 0.0) * k * length(m1));
+    return vec3<f32>(world.x + s.x, world.y, world.z + s.y);
+}
+
 @vertex
 fn vs(in: VsIn) -> VsOut {
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
-    let world = m * vec4<f32>(in.pos, 1.0);
+    var pos = in.pos;
+    if (material.flags.z > 0.5 && material.flags.z < 1.5) {
+        pos = tree_bend(pos);
+    }
+    var world = m * vec4<f32>(pos, 1.0);
+    if (material.flags.z > 1.5) {
+        world = vec4<f32>(grass_sway(world.xyz, in.pos, in.uv, in.m1.xyz, in.m3.xyz), 1.0);
+    }
     var out: VsOut;
     out.clip = g.view_proj * world;
     // Дальше своей дальности экземпляр целиком выбрасывается за экран.
