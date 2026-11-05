@@ -2734,6 +2734,38 @@ exm r1m1 --skip-intro --car 3025 1425 235 --drive 40 --throttle 0.35 \
 60 (сам ограничитель выключен, предел 144), деформация 50%. Яркость, блум, угол обзора, разрешение и громкости — как
 были, из `config.cfg`. Тесты меню (`tests::menu`) ставят опции движка по умолчанию, а не из `exm_profile` корня игры.
 
+## Мод Ex Machina Revision (05.11.2026, №162)
+
+Мод на чистый оригинал (`D:\SteamLibrary\steamapps\common\Ex Machina Revision`, интерфейс 4:3 оригинала): свой
+`server.lua` на 2700 строк (караваны с наёмниками, тайники, «маятник»), старт игрока в Глухом на `FodderForSale`,
+случайная витринная машина главного меню. Проверка — как у чистого оригинала (`cd` в папку мода, `--shot`), прогоны
+пишут в корень `exm-rust_strings.xml` — удалять.
+
+Что ломалось и как сделано:
+- **Машина на 10 км, шаг 30 мс** (r1m1 с первого шага): кузов `fodderCargo01` — модель `point` (`ammo\plasma01.gam`:
+  мешей нет, рамка `bbox` ±10000 наизнанку). `vehicle.rs` без видимых мешей брал `bbox` и строил коробку корпуса на всю
+  карту. У оригинала коробки — по мешам (`VehiclePartPrototypeInfo::_InitModelMeshes`), у модели без мешей их нет: теперь
+  такая часть не даёт ни корпуса, ни «переда», ни шара орудия, ни вклада в коробку частей. На CR и оригинале — без
+  разницы в логах (A/B r1m1 бой, r1m2, r2m1, cr_suomi, главное меню).
+- **Караваны** (`trRevisionCaravans`): `corovanVehicle:GetCabin():GetProperty("Durability")`, `SetProperty("MaxDurability"/
+  "Durability")`, `GetBasket()`, `GetHealth()` машины, созданной тем же скриптом, `GetLinearVelocity()` (застрял ли).
+  Части машин ИИ — `Handle::Part` (`script.rs`, `part_method`): прототип гнезда из `World::default_parts`, прочность —
+  `World::ai_part_durability`. `GetHealth` машины, ещё не вставшей в бой, — `MaxHealth` прототипа шасси. Скорость машин —
+  `World::velocities` (пишет бой вместе с местом).
+- **Прочность частей ИИ в сейве** (давняя недоделка, не только мода): раньше не писалась вовсе, урон по частям ИИ
+  терялся при загрузке. Теперь `Durability`/`MaxDurability` гнезда, если отличны от прототипа (как `write_props`);
+  составное орудие — суммой половинок, загрузка делит поровну.
+- **Главное меню**: `AddPlayerVehicle` (`CreateNewObject` + `g_Player:AddChild`) и сразу `GetCabin`, `SetNewPart`,
+  `CanPartBeAttached`, `SetSteer`, `SetRandomSkin`. Части новой машины игрока заводятся в `Player::AddChild`
+  (`World::ensure_default_parts`); `CanPartBeAttached` — `generator::can_attach_by` по таблицам реестра (`slot_trees`,
+  `load_points`); `SetNewPart` машине ИИ (частей в реестре нет) — в сводку недостающего. `SetSteer` — руль, который
+  держит машина игрока в катсцене (`Drive::held`); у ИИ руль ставит водитель.
+- `PhysicObj::SetLinearVelocity` машины — корпус, колёса и прицеп (`Physics::set_car_linvel`).
+
+Проверено: все карты мода (mainmenu, r1m1…r4m2, r1r4) по 30 с и r1m1 2 мин — без ошибок скриптов и недостающих
+методов, шаг ~1 мс; вступление r1m1 60 с; сейв и загрузка (заданная скриптом прочность кабины ИИ 555/777 сохраняется).
+Не проверено: живое окно, звук, долгая игра с караванами.
+
 ## Чистый оригинал (05.11.2026, №161, issue #96)
 
 Установка оригинала для проверок — `D:\SteamLibrary\steamapps\common\Hard Truck Apocalypse` (пользователь поставил туда

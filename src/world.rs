@@ -130,6 +130,12 @@ pub enum Command {
     /// Модификатор свойства (`Obj::AddModifier` → `ApplyModifier` в `Update`): машине — `hp`, `maxhp`, `fuel`,
     /// `maxfuel`.
     Modify(i32, String, Modifier),
+    /// Прочность части машины ИИ по гнезду (`VehiclePart::SetProperty`: `Durability`, `MaxDurability`; №162).
+    PartDurability(i32, String, Option<f32>, Option<f32>),
+    /// `PhysicObj::SetLinearVelocity`: скорость тела, м/с.
+    Velocity(i32, Vec3),
+    /// `Vehicle::SetSteer`: руль, −1…1.
+    Steer(i32, f32),
 }
 
 /// Скорость и момент машины, заданные скриптом (`Vehicle`, `Cabin`): `None` — как у кабины и по умолчанию.
@@ -203,6 +209,7 @@ impl Command {
             Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id, _) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
+            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
             Command::LeaveTown(_) => -1,
         }
@@ -365,6 +372,19 @@ pub struct World {
     /// Что из этого вышло у машины боя (для `Get…`): предел скорости (`GetMaxSpeed`), крейсерская, момент
     /// (`GetMaxTorque`), м/с и Н·м.
     pub speed_now: HashMap<i32, (f32, f32, f32)>,
+    /// Части прототипа машины по гнёздам (`<Parts>` с наследованием, `generator::default_parts`), имя прототипа
+    /// строчными: у машины ИИ частей в реестре нет, а скрипт просит её кабину (`Vehicle::GetCabin`, №162).
+    pub default_parts: Rc<HashMap<String, Vec<(String, String)>>>,
+    /// Деревья гнёзд прототипов машин (`MainPartDescription`, `generator::slots`) и точки крепления прототипов частей
+    /// (`LoadPoints`), имена строчными: `CanPartBeAttached`/`SetNewPart` скриптов (№162).
+    pub slot_trees: Rc<HashMap<String, Vec<crate::generator::Slot>>>,
+    pub load_points: Rc<HashMap<String, Vec<String>>>,
+    /// Прочность частей машин ИИ, заданная скриптом (`VehiclePart::SetProperty("Durability"/"MaxDurability")` через
+    /// `GetCabin`/`GetBasket`/`GetChassis`): машина, гнездо (заглавными) → текущая и наибольшая. Бой получает её
+    /// командой `PartDurability`; здесь — чтобы `GetProperty` скрипта видел заданное.
+    pub ai_part_durability: HashMap<(i32, String), (Option<f32>, Option<f32>)>,
+    /// Скорость машин боя, м/с (`PhysicObj::GetLinearVelocity`): пишет бой вместе с местом.
+    pub velocities: HashMap<i32, Vec3>,
     /// Машины, которых роль отвлекает и на внешнем пути (`SetCanBeDistractedFromMoving`): там они и стреляют.
     pub distractable: std::collections::HashSet<i32>,
     /// Зоны заражения, где сейчас игрок (`InfectionZone::IsPlayerInside`): ведёт бой.
@@ -591,6 +611,17 @@ impl World {
             })
             .collect();
         w.classes = game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_attr(n, "Class").unwrap_or("").to_string())).collect();
+        w.default_parts = Rc::new(
+            game.prototype_names()
+                .filter_map(|n| {
+                    let mut parts: Vec<(String, String)> = crate::generator::default_parts(game, n).into_iter().filter(|(_, p)| !p.is_empty()).collect();
+                    parts.sort();
+                    (!parts.is_empty()).then(|| (n.to_ascii_lowercase(), parts))
+                })
+                .collect(),
+        );
+        w.slot_trees = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), crate::generator::slots(game, n))).filter(|(_, s)| !s.is_empty()).collect());
+        w.load_points = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), crate::generator::load_points(game, n))).filter(|(_, l)| !l.is_empty()).collect());
         w.intersection_radii = game.prototype_names().filter_map(|n| game.prototype_f32(n, "IntersectionRadius").map(|r| (n.to_ascii_lowercase(), r))).collect();
         w.prefab_children = game
             .prototype_names()
@@ -2165,6 +2196,28 @@ impl World {
     pub fn change_player_vehicle(&mut self, new: i32) -> Option<i32> {
         let player = self.player?;
         self.change_player_vehicle_of(player, new)
+    }
+
+    /// Части прототипа машине, у которой их в реестре нет (`ComplexPhysicObj` оригинала заводит их при создании объекта;
+    /// у нас — машине сцены при загрузке, `load_scene`). Машина, ставшая машиной игрока из скрипта (`Player::AddChild`
+    /// после `CreateNewObject`), получает их сразу: скрипт того же шага берёт её кабину и меняет части (главное меню мода
+    /// Revision: `GetCabin`, `SetNewPart`, №162). Без этого их заводил только бой при пересборке (`register_player_parts`).
+    pub fn ensure_default_parts(&mut self, vehicle: i32) {
+        let Some(e) = self.get(vehicle) else { return };
+        if !matches!(e.kind, Kind::Vehicle(_)) || e.children.iter().any(|&c| self.get(c).is_some_and(|p| p.slot.is_some())) {
+            return;
+        }
+        let (proto, belong) = (e.prototype.to_ascii_lowercase(), e.belong);
+        let defaults = self.default_parts.get(&proto).cloned().unwrap_or_default();
+        for (slot, part_proto) in defaults {
+            let part = self.create(&part_proto);
+            self.adopt(vehicle, part);
+            self.entities[part as usize].slot = Some(slot.clone());
+            self.entities[part as usize].belong = belong;
+            if slot.eq_ignore_ascii_case("BASKET") {
+                self.set_basket(vehicle, Some(&part_proto));
+            }
+        }
     }
 
     /// То же для игрока `player`: пересаживается он, а не хост, и прежнюю машину теряет он.
