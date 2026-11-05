@@ -1,6 +1,6 @@
 # Релиз для тестировщиков: пуш в master с новым номером `RELEASE` (src/main.rs) -> сборка на Windows ->
 # GitHub Release `v<номер>` с exm-rust.exe, английскими строками движка (lang/exm-rust_strings_en.xml) и списком
-# коммитов с прошлого релиза.
+# коммитов с прошлого релиза (без доски и записок агентов — только коммиты, меняющие не одни .md).
 # Номер не поднят — релиз уже есть, сборка не запускается (минуты Actions приватного репо платные, Windows x2).
 name: release
 
@@ -66,6 +66,14 @@ jobs:
             echo "English engine strings (optional): put \`exm-rust_strings_en.xml\` next to \`exm-rust.exe\` and rename it to \`exm-rust_strings.xml\`."
             echo
             echo "## Изменения"
-            if [ -n "$prev" ]; then git log --no-merges --format='- %s' "$prev..HEAD"; else git log --no-merges --format='- %s' -30; fi
+            # Только настоящие изменения (решение пользователя 05.11.2026): коммиты, где правлены одни .md
+            # (доска TASKS.md, архив, AGENT_NOTES.md, CLAUDE.md), и коммиты «Доска: …» в список не идут.
+            if [ -n "$prev" ]; then range="$prev..HEAD"; else range="-30"; fi
+            git log --no-merges --format='%H' $range | while read -r h; do
+              case "$(git log -1 --format='%s' "$h")" in Доска:*) continue ;; esac
+              if git diff-tree --no-commit-id --name-only -r "$h" | grep -qvE '\.md$'; then
+                git log -1 --format='- %s' "$h"
+              fi
+            done
           } > notes.md
           gh release create "$TAG" target/release/exm-rust.exe lang/exm-rust_strings_en.xml --title "$TITLE" --notes-file notes.md --target "$GITHUB_SHA"
