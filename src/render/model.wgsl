@@ -82,7 +82,7 @@ fn tree_bend(p: vec3<f32>) -> vec3<f32> {
 // на 0,2 её высоты, у камеры сильнее (`k = 1 − расстояние / дальность`), а дальше 3/4 дальности не качается вовсе —
 // там у оригинала травинка тает, и качание выключается скачком (повторено). Сдвиг — в осях мира после поворота, до
 // масштаба: × масштаб экземпляра (`m1` — ось Y травы, наклон склона её не тянет).
-fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at: vec3<f32>) -> vec3<f32> {
+fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at: vec3<f32>, pressed: f32) -> vec3<f32> {
     let draw = g.wind.w;
     let d = distance(at, g.camera.xyz);
     if (uv.y > 0.3 || d > 0.75 * draw || draw <= 0.0) {
@@ -90,7 +90,7 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
     }
     let k = 1.0 - min(d, draw) / draw;
     let phase = g.wind.z + at.x;
-    let s = vec2<f32>(sin(phase), cos(phase)) * (0.2 * max(pos.y, 0.0) * k * length(m1));
+    let s = vec2<f32>(sin(phase), cos(phase)) * (0.2 * max(pos.y, 0.0) * k * length(m1) * (1.0 - pressed));
     return vec3<f32>(world.x + s.x, world.y, world.z + s.y);
 }
 
@@ -103,7 +103,9 @@ fn vs(in: VsIn) -> VsOut {
     }
     var world = m * vec4<f32>(pos, 1.0);
     if (material.flags.z > 1.5) {
-        world = vec4<f32>(grass_sway(world.xyz, in.pos, in.uv, in.m1.xyz, in.m3.xyz), 1.0);
+        let pressure = grass_pressure(world.xyz - in.m1.xyz * in.pos.y);
+        let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
+        world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
     }
     var out: VsOut;
     out.clip = g.view_proj * world;

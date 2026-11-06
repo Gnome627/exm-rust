@@ -5859,6 +5859,7 @@ impl Drive {
             conditional_closing: &sh.conditional_closing,
             levels: &sh.levels,
             radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
+            boss_indicator: sh.boss_indicator,
             camera,
             desired_distance: self.desired,
             rope_links: self.rope_links.clone(),
@@ -8107,6 +8108,17 @@ impl Drive {
             unit.sync(game, &self.physics, renderer, &mut rand);
         }
         self.sync_ghosts(game, renderer);
+        // Приминание травы (№173, решение пользователя 06.11.2026): только реальные касания колёс с землёй.
+        // В том числе машины ИИ, прицепы и сетевые машины; скрытые и убранные траву не трогают.
+        let grass_contacts = std::iter::once(&self.player).chain(self.others.iter()).filter(|u| !u.hidden && !u.gone)
+            .flat_map(|u| {
+                let key = u.car.body().into_raw_parts();
+                self.physics.wheel_touches(&u.car).into_iter().filter(|t| !t.road).map(move |t| crate::render::grasspress::Contact {
+                    key: (key, t.wheel), point: t.point,
+                    direction: glam::Vec2::new(t.velocity.x, t.velocity.z), width: t.width,
+                })
+            }).collect();
+        renderer.press_grass(self.clock as f32, grass_contacts);
         for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
             self.effects.append(&mut u.part_effects);
         }

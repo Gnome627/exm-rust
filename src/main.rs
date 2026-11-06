@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.1.9";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.1.12";
 
 mod camera;
 mod cinematic;
@@ -2263,6 +2263,24 @@ impl App {
         self.video_finished(p.intro);
     }
 
+    fn focus_changed(&mut self, focused: bool) {
+        self.focused = focused;
+        if focused {
+            return;
+        }
+        self.release_input();
+        self.looking = false;
+        self.capture(false);
+        if let Some(st) = self.state.as_ref() {
+            // №174: winit на Windows делает Exclusive окном поверх остальных. Alt+Tab
+            // передаёт фокус, но без сворачивания другое окно остаётся за игрой.
+            // Режим сохраняем: при возврате Windows восстановит то же полное окно.
+            if matches!(st.window.fullscreen(), Some(winit::window::Fullscreen::Exclusive(_))) {
+                st.window.set_minimized(true);
+            }
+        }
+    }
+
     fn capture(&mut self, on: bool) {
         let Some(state) = &self.state else { return };
         if on == self.captured {
@@ -2569,7 +2587,7 @@ impl App {
                         s.window.request_redraw();
                     }
                 }
-                WindowEvent::Focused(f) => self.focused = f,
+                WindowEvent::Focused(f) => self.focus_changed(f),
                 _ => {}
             }
             return;
@@ -2699,13 +2717,7 @@ impl App {
                     }
                 }
             }
-            WindowEvent::Focused(true) => self.focused = true,
-            WindowEvent::Focused(false) => {
-                self.focused = false;
-                self.release_input();
-                self.looking = false;
-                self.capture(false);
-            }
+            WindowEvent::Focused(f) => self.focus_changed(f),
             // Щелчок в окне забирает мышь под управление камерой, как в игре; Tab отпускает.
             // Пока мышь захвачена, левая кнопка — гашетка.
             WindowEvent::CursorMoved { position, .. } => {
