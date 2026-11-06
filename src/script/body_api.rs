@@ -28,8 +28,20 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
                 }
                 Ok(Value::Nil)
             }
-            "SetUpdatingByODE" => { w.commands.push(Command::Body(id, BodyProperty::Updating(truthy(&value)))); Ok(Value::Nil) }
-            "SetMass" => { w.commands.push(Command::Body(id, BodyProperty::Mass(num(&value)))); Ok(Value::Nil) }
+            "SetUpdatingByODE" => {
+                let on = truthy(&value);
+                let changed = if on { w.ode_disabled.remove(&id) } else { w.ode_disabled.insert(id) };
+                if changed {
+                    if on { w.velocities.insert(id, Vec3::ZERO); w.angular_velocities.insert(id, Vec3::ZERO); }
+                    w.commands.push(Command::Body(id, BodyProperty::Updating(on)));
+                }
+                Ok(Value::Nil)
+            }
+            "SetMass" => {
+                let mass = num(&value);
+                if mass.is_finite() { w.body_masses.insert(id, mass); w.commands.push(Command::Body(id, BodyProperty::Mass(mass))); }
+                Ok(Value::Nil)
+            }
             _ => unreachable!(),
         }
     }).map(Some)

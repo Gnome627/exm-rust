@@ -558,6 +558,9 @@ pub struct Unit {
     pub hitch: (Option<Vec3>, Option<Vec3>),
     /// Спрятана (`Vehicle::ShowVehicle(false)`: команда замерла) — не рисуется, тело выключено, в бою её нет.
     pub hidden: bool,
+    script_hidden: bool,
+    frozen: bool,
+    script_horn: bool,
     /// Скорость и момент кабины, с которыми машина собрана (м/с, Н·м), и крейсерская скорость (`m_cruisingSpeed`).
     base_speed: f32,
     base_torque: f32,
@@ -828,6 +831,9 @@ impl Unit {
             car,
             hitch: (spec.hitch_basket, spec.hitch_chassis),
             hidden: false,
+            script_hidden: false,
+            frozen: false,
+            script_horn: false,
             base_speed: spec.max_speed / 3.6,
             base_torque: spec.engine.max_torque,
             cruising: spec.max_speed / 3.6,
@@ -2348,6 +2354,7 @@ pub struct Drive {
     path_index: i32,
     custom: std::collections::HashSet<i32>,
     throttles: HashMap<i32, f32>,
+    steers: HashMap<i32, f32>,
     /// Педали игрока, которые держит машина, пока идёт катсцена: `Controls` в ней не зовётся, и у
     /// машины остаётся последнее (`SetThrottle` скриптов его меняет).
     held: physics::Input,
@@ -2837,6 +2844,7 @@ impl Drive {
             path_index: 0,
             custom: Default::default(),
             throttles: HashMap::new(),
+            steers: HashMap::new(),
             held: physics::Input::default(),
             cine_owned: false,
             skip_intro: None,
@@ -3027,14 +3035,17 @@ impl Drive {
             }
             let frozen = guest || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
             let u = &mut self.others[i];
-            if u.hidden == frozen || u.dead {
-                continue;
-            }
-            u.hidden = frozen;
-            if frozen {
-                self.physics.disable_car(&u.car);
-            } else {
-                self.physics.enable_car(&u.car);
+            if u.dead { continue }
+            let invisible = self.entities.get(i + 1).copied().flatten().is_some_and(|id| sh.world.invisible.contains(&id));
+            let visibility_changed = u.script_hidden != invisible;
+            u.script_hidden = invisible;
+            u.hidden = frozen || invisible;
+            if u.frozen != frozen {
+                u.frozen = frozen;
+                if frozen { self.physics.disable_car(&u.car); } else { self.physics.enable_car(&u.car); }
+                if !frozen && invisible { self.physics.set_car_solid(&u.car, false); }
+            } else if visibility_changed && !frozen {
+                self.physics.set_car_solid(&u.car, !invisible);
             }
         }
     }
@@ -3874,7 +3885,7 @@ impl Drive {
     /// Гудок машины игрока (`Vehicle::SetHorn`: `HornSound` прототипа машины с петлёй на шасси), пока держится клавиша
     /// и машина едет сама (не по внешнему пути, жива, не в городе).
     pub fn horn_sound(&self, game: &Game) -> Option<(String, Vec3)> {
-        let on = self.horn_held && !self.player.dead && self.in_town.is_none() && !self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id));
+        let on = !self.player.hidden && (self.player.script_horn || (self.horn_held && !self.player.dead && self.in_town.is_none() && !self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id))));
         let name = game.prototype_attr(&self.player.prototype, "HornSound").map(str::trim).filter(|n| on && !n.is_empty())?;
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
@@ -4128,6 +4139,7 @@ impl Drive {
         }
         let cinematic = self.cinematic_mode();
         if !cinematic {
+            self.player.script_horn = false;
             self.held = keys;
         }
         if self.ext_paths.contains_key(&self.entities.first().copied().flatten().unwrap_or(-1)) {
@@ -6092,6 +6104,15 @@ impl Drive {
                 let (v, angular) = self.physics.body_velocities(body);
                 sh.world.velocities.insert(id, v);
                 sh.world.angular_velocities.insert(id, angular);
+                sh.world.body_debug.insert(id, self.physics.body_debug(body));
+            }
+            for (&placement, name) in &self.breakable_objects {
+                if let (Some(id), Some(body)) = (sh.world.find_present(name), self.physics.breakable_body(placement)) {
+                    let (v, angular) = self.physics.body_velocities(body);
+                    sh.world.velocities.insert(id, v);
+                    sh.world.angular_velocities.insert(id, angular);
+                sh.world.body_debug.insert(id, self.physics.body_debug(body));
+                }
             }
             // Силы машин (`GetSchwarz`) для наград поручений: игрока — каждый шаг, прочих — раз в
             // секунду (и сразу, пока их нет).
@@ -6109,9 +6130,14 @@ impl Drive {
                 // Скорость тела для `GetLinearVelocity` скриптов (№162: караваны мода Revision меряют, не застряли ли).
                 sh.world.velocities.insert(id, self.physics.body_velocity(unit.car.body()));
                 sh.world.angular_velocities.insert(id, self.physics.body_velocities(unit.car.body()).1);
+                sh.world.body_debug.insert(id, self.physics.body_debug(unit.car.body()));
+                if !sh.world.commands.iter().chain(self.deferred.iter()).any(|c| matches!(c, Command::Throttle(v, _) | Command::Steer(v, _) | Command::Horn(v, _) if *v == id)) {
+                    let throttle = if n == 0 { self.held.throttle } else { unit.car.pilot.map_or(0.0, |i| i.throttle) };
+                    sh.world.vehicle_controls.insert(id, (throttle, unit.car.requested_steer(), unit.script_horn || (n == 0 && self.horn_held)));
+                }
                 for (gi, g) in unit.guns.iter().enumerate() {
                     if unit.guns[..gi].iter().any(|o| o.spec.slot == g.spec.slot) { continue }
-                    if sh.world.commands.iter().any(|c| matches!(c, Command::GunState(v, slot, _, _) if *v == id && *slot == g.spec.slot)) { continue }
+                    if sh.world.commands.iter().chain(self.deferred.iter()).any(|c| matches!(c, Command::GunState(v, slot, _, _) if *v == id && *slot == g.spec.slot)) { continue }
                     let key = (id, g.spec.slot.clone());
                     let proto = sh.world.get(id).and_then(|e| sh.world.default_parts.get(&e.prototype.to_ascii_lowercase())).and_then(|ps| ps.iter().find(|(s, _)| *s == g.spec.slot)).map(|(_, p)| p.as_str()).unwrap_or("");
                     let fallback = crate::affix::default(&sh.world, proto, crate::affix::SHELLS_IN_POOL).map_or(0, |v| v.0 as u32);
@@ -6284,7 +6310,7 @@ impl Drive {
             let input = if self.ext_paths.contains_key(&id) {
                 self.ext_path_input(who)
             } else if self.custom.contains(&id) {
-                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: 0.0, handbrake: false, auto_brake: false })
+                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: self.steers.get(&id).copied().unwrap_or(0.0) / physics::FULL_STEER, handbrake: false, auto_brake: false })
             } else {
                 continue;
             };
@@ -6452,8 +6478,24 @@ impl Drive {
                     }
                 }
                 Command::Steer(id, v) => {
-                    if self.who_of(id) == Some(Who::Player) {
-                        self.held.steer = v.clamp(-1.0, 1.0);
+                    self.steers.insert(id, v);
+                    if self.who_of(id) == Some(Who::Player) { self.held.steer = v / physics::FULL_STEER; }
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) { u.car.set_script_steer(v); }
+                }
+                Command::Horn(id, on) => {
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) { u.script_horn = on; }
+                    if !on && self.entity_of(Who::Player) == Some(id) { self.horn(level); }
+                }
+                Command::Visible(id, show) => {
+                    let who = self.who_of(id);
+                    if let Some(u) = who.and_then(|w| self.unit_mut(w)) {
+                        u.script_hidden = !show;
+                        u.hidden = u.frozen || !show;
+                    }
+                    match who {
+                        Some(Who::Player) => self.physics.set_car_solid(&self.player.car, show && !self.player.frozen),
+                        Some(Who::Other(i)) => self.physics.set_car_solid(&self.others[i].car, show && !self.others[i].frozen),
+                        _ => {}
                     }
                 }
                 // `Vehicle::SetLinearVelocity`: корпус, колёса и прицеп.
@@ -6467,6 +6509,9 @@ impl Drive {
                             world::BodyProperty::Updating(on) => self.physics.set_body_updating(body, on),
                             world::BodyProperty::Mass(mass) => self.physics.set_body_game_mass(body, mass),
                         }
+                    } else if self.script.as_ref().is_some_and(|s| s.shared.borrow().world.get(id).is_some_and(|e| e.alive)) {
+                        self.deferred.retain(|c| !matches!(c, Command::Body(v, p) if *v == id && std::mem::discriminant(p) == std::mem::discriminant(&prop)));
+                        self.deferred.push(Command::Body(id, prop));
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
@@ -6810,14 +6855,15 @@ impl Drive {
             // по его команде (`FireFromWeaponCustom2`): цель — точка или середина объекта.
             let custom = id.and_then(|id| sh.world.custom_weapons.get(&id).copied().filter(|_| self.custom.contains(&id)));
             let fire = id.and_then(|id| sh.world.custom_fire.get(&id).copied());
-            if custom.is_some_and(|c| c.0 != 0) || fire.is_some_and(|f| f.0) {
+            let point_fire = id.and_then(|id| sh.world.fire_points.get(&id).copied());
+            if custom.is_some_and(|c| c.0 != 0) || fire.is_some_and(|f| f.0) || point_fire.is_some_and(|f| f.0) {
                 let target_point = |t: i32| self.who_of(t).map(|w| self.center(w, level)).or_else(|| sh.world.get(t).map(|e| e.pos));
                 let aim = match custom {
                     Some((1, p, _)) => Some(p),
                     Some((2, _, t)) => target_point(t),
-                    _ => fire.and_then(|f| target_point(f.1)),
+                    _ => point_fire.filter(|f| f.0).map(|f| f.1).or_else(|| fire.and_then(|f| target_point(f.1))),
                 };
-                let on = fire.is_some_and(|f| f.0) && aim.is_some();
+                let on = (fire.is_some_and(|f| f.0) || point_fire.is_some_and(|f| f.0)) && aim.is_some();
                 shots.push((i, chassis, aim, on, None));
                 continue;
             }
@@ -7752,7 +7798,14 @@ impl Drive {
         let drives = drives && !self.net_cine_on();
         let pointing = drives && !self.cinematic_mode();
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.input.firing && alive && drives, None);
+        let scripted = self.script.as_ref().and_then(|s| {
+            let sh = s.shared.borrow();
+            let id = self.entity_of(Who::Player)?;
+            let point = sh.world.fire_points.get(&id).copied().filter(|f| f.0);
+            let target = sh.world.custom_fire.get(&id).copied().filter(|f| f.0).and_then(|(_, t)| self.who_of(t).map(|w| self.center(w, level)).or_else(|| sh.world.get(t).map(|e| e.pos)));
+            point.map(|(_, p)| p).or(target)
+        });
+        self.work_guns(game, level, Who::Player, chassis, scripted.filter(|_| alive).or_else(|| (alive && pointing).then_some(self.aim)), alive && (scripted.is_some() || (self.input.firing && drives)), None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;
@@ -8341,6 +8394,18 @@ impl Drive {
         renderer.set_contours(self.contours(game, level));
         self.spawn_effects(game, renderer);
         lap(7, &mut self.sync_prof);
+        if let Some(script) = &self.script {
+            let mut sh = script.shared.borrow_mut();
+            for file in std::mem::take(&mut sh.dump_scene) {
+                if let Err(e) = renderer.dump_scene_graph(&file) { println!("DumpSceneGraph: {e}"); }
+            }
+            if sh.dump_sound && !self.collect_effects {
+                sh.dump_sound = false;
+                println!("********** DUMPING SOUND INFO ********************");
+                println!("********** END DUMPING SOUND INFO ****************");
+            }
+        }
+
     }
 
     /// Обводки кадра (`MainGameInterfaceWnd::UpdateContours`): захваченная ракетами цель — `ColorTargetCaptured`, объект
@@ -8372,6 +8437,8 @@ impl Drive {
         }
         out.retain(|c| !c.0.is_empty());
         out
+
+
     }
 
     /// Машина игрока для интерфейса.

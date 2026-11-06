@@ -1240,6 +1240,19 @@ impl MaterialFactory<'_> {
 }
 
 impl Renderer {
+    /// Снимок настоящих экземпляров графа рендера; модель и матрицы, включая не представленные объектом сцены.
+    pub fn dump_scene_graph(&self, file: &std::path::Path) -> std::io::Result<()> {
+        use std::fmt::Write;
+        let mut text = String::from("RendererRoot\n");
+        for (i, model) in self.models.iter().enumerate() {
+            let _ = writeln!(text, "  SgStaticModelNode #{i}: meshes={} instances={}", model.meshes.len(), model.instance_count);
+            for matrix in &model.cpu { let _ = writeln!(text, "    {:?}", matrix); }
+        }
+        for (i, model) in self.dynamic.iter().enumerate().filter(|(_, m)| m.instance_count != 0) {
+            let _ = writeln!(text, "  SgAnimatedModelNode #{i}: model={:?} transform={:?}", self.dynamic_keys.get(i).map(|k| &k.0), self.dynamic_world.get(i));
+        }
+        std::fs::write(file, text)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, width: u32, height: u32, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
         let light = level.light;

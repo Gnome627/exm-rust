@@ -2,6 +2,9 @@
 use super::*;
 
 pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Option<Function>> {
+    // RefCountedBase начинается с 0; Lua, ObjContainer и родительские списки держат сырые указатели,
+    // не IncRef. Наши игровые объекты также не используют intrusive ref_ptr.
+    if key == "GetRefCount" { return lua.create_function(|_, _: Value| Ok(0)).map(Some) }
     if key == "IsKindOf" {
         let handle = handle.clone();
         return lua.create_function(move |lua, (_, name): (Value, mlua::String)| {
@@ -23,6 +26,20 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
         }).map(Some);
     }
     if let Handle::Global(g) = handle {
+        if g == "g_ObjContainer" && key == "Dump" {
+            return lua.create_function(|lua, _: Value| { diagnostic_api::dump_objects(lua); Ok(()) }).map(Some);
+        }
+        if g == "g_ObjContainer" && key == "DumpPhysicInfo" {
+            return lua.create_function(|lua, (_, file): (Value, mlua::String)| diagnostic_api::dump_physics(lua, &file)).map(Some);
+        }
+        if g == "g_ObjContainer" && key == "MessageBox" {
+            // view32.cpp, сообщение 66550: оригинал только пишет в лог, окно не открывает.
+            return lua.create_function(|_, _: Variadic<Value>| { println!("MessageBox called"); Ok(()) }).map(Some);
+        }
+        if g == "RadarWnd" && key == "SetTest" {
+            // RadarWnd хранит поле m_test, но не читает его ни в одном проходе рисования.
+            return lua.create_function(|lua, (_, test): (Value, i32)| { shared(lua).borrow_mut().radar.test = test; Ok(()) }).map(Some);
+        }
         if g == "g_ObjContainer" && key == "size" {
             return lua.create_function(|lua, _: Value| Ok(shared(lua).borrow().world.entities.iter().filter(|e| e.alive && is_kind_of(&e.class, "Obj")).count())).map(Some);
         }
@@ -41,6 +58,23 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
     let s = shared(lua);
     let class = s.borrow().world.get(id).map(|e| e.class.clone()).unwrap_or_default();
     let f = match key {
+        "SpawnCaravanToLocation" if class == "Town" => lua.create_function(move |lua, (_, name): (Value, mlua::String)| {
+            let s = shared(lua);
+            let team = {
+                let mut sh = s.borrow_mut();
+                let name = text(&name.as_bytes());
+                let Some(location) = sh.world.find(&name).filter(|l| sh.world.get(*l).is_some_and(|e| e.kind == Kind::Location)) else {
+                    println!("Error: SpawnCaravanToLocation: location '{name}' doesn't exist.");
+                    return Ok(Value::Nil);
+                };
+                crate::dynquests::spawn_caravan(&mut sh, id, location)
+            };
+            if let Some(team) = team { attach_ai(lua, team); }
+            team.map_or(Ok(Value::Nil), |id| lua.create_userdata(Handle::Entity(id)).map(Value::UserData))
+        })?,
+        // Проверено и по hta.exe (VA 0x68B360, строка "0" и путь Server/Objects/Base/Obj.cpp):
+        // это безусловный assert оригинала, а не поиск по индексу/ID ребёнка.
+        "GetChild" => lua.create_function(|_, _: Variadic<Value>| Err::<Value, _>(mlua::Error::runtime("Obj::GetChild: assertion 0 (original VA 0x68B360)")))?,
         "GetSchwarz" => lua.create_function(move |lua, _: Value| {
             let s = shared(lua);
             let w = &s.borrow().world;
@@ -132,6 +166,10 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
             match property_id(&class, &name) {
                 Some(0) => w.set_belong(id, num(&value) as i32),
                 Some(3) => if let Value::String(v) = value { w.rename(id, &text(&v.as_bytes())); },
+                Some(6) if is_kind_of(&class, "SimplePhysicObj") => {
+                    let mass = num(&value);
+                    if mass.is_finite() { w.body_masses.insert(id, mass); w.commands.push(Command::Body(id, crate::world::BodyProperty::Mass(mass))); }
+                }
                 Some(p) if crate::affix::property_id(&class, &name) == Some(p) => {
                     crate::affix::set(w, id, p, num(&value));
                     if let Some(vehicle) = w.get(id).and_then(|e| e.parent).filter(|&v| w.get(v).is_some_and(|e| matches!(e.kind, Kind::Vehicle(_)))) {
@@ -186,7 +224,7 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
     Ok(Some(f))
 }
 
-pub(super) fn is_kind_of(class: &str, base: &str) -> bool {
+pub(crate) fn is_kind_of(class: &str, base: &str) -> bool {
     let mut current = class;
     for _ in 0..64 {
         if current == base { return true }
@@ -200,6 +238,7 @@ pub(super) fn is_kind_of(class: &str, base: &str) -> bool {
 fn property_id(class: &str, name: &str) -> Option<u8> {
     let base = [("Belong", 0), ("Prototype", 1), ("PrototypeId", 2), ("Name", 3)];
     base.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, id)| *id)
+        .or_else(|| (name.eq_ignore_ascii_case("Mass") && is_kind_of(class, "SimplePhysicObj")).then_some(6))
         .or_else(|| crate::affix::property_id(class, name))
         .or_else(|| if crate::world::kind_of_class(class) == Kind::Location {
             [("Radius", 49), ("Active", 53), ("PassageAddress", 54), ("ExitLocation", 55), ("PassageActive", 56)]
@@ -209,7 +248,7 @@ fn property_id(class: &str, name: &str) -> Option<u8> {
 
 fn property_name(class: &str, id: u8) -> Option<&'static str> {
     let name = match id {
-        0 => "Belong", 1 => "Prototype", 2 => "PrototypeId", 3 => "Name",
+        0 => "Belong", 1 => "Prototype", 2 => "PrototypeId", 3 => "Name", 6 => "Mass",
         49 => "Radius", 53 => "Active", 54 => "PassageAddress", 55 => "ExitLocation", 56 => "PassageActive",
         _ => crate::affix::property_name(id),
     };

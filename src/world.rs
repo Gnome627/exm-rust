@@ -98,6 +98,8 @@ pub enum Command {
     /// Нативы Gun: патроны и состояние перезарядки живого орудия по гнезду.
     GunState(i32, String, GunProperty, i32),
     Body(i32, BodyProperty),
+    Horn(i32, bool),
+    Visible(i32, bool),
     SetPosition(i32, Vec3),
     /// `Vehicle::SetGamePositionOnGround`: на землю под точкой, на высоту колеса, по склону.
     SetPositionOnGround(i32, Vec3),
@@ -170,6 +172,9 @@ pub struct GunRuntime {
     pub elapsed: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BodyDebug { pub mass: f32, pub enabled: bool, pub updating: bool }
+
 /// Модификатор оригинала (`ai::Modifier`): действие и число.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modifier {
@@ -226,7 +231,7 @@ impl Command {
             Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id, _) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
-            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) | Command::GunState(id, _, _, _) | Command::Body(id, _) => id,
+            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) | Command::GunState(id, _, _, _) | Command::Body(id, _) | Command::Horn(id, _) | Command::Visible(id, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
             Command::LeaveTown(_) => -1,
         }
@@ -405,6 +410,15 @@ pub struct World {
     /// Живые патроны и состояние Gun для частей машин ИИ (у игрока также отражаются в Props).
     pub gun_runtime: HashMap<(i32, String), GunRuntime>,
     pub angular_velocities: HashMap<i32, Vec3>,
+    /// Последние команды управления (газ, желаемый руль в радианах, гудок).
+    pub vehicle_controls: HashMap<i32, (f32, f32, bool)>,
+    pub invisible: std::collections::HashSet<i32>,
+    pub fire_points: HashMap<i32, (bool, Vec3)>,
+    pub body_masses: HashMap<i32, f32>,
+    pub mass_defaults: Rc<HashMap<String, f32>>,
+    pub ode_disabled: std::collections::HashSet<i32>,
+    pub initial_bindings: crate::input::Bindings,
+    pub body_debug: HashMap<i32, BodyDebug>,
     /// Машины, которых роль отвлекает и на внешнем пути (`SetCanBeDistractedFromMoving`): там они и стреляют.
     pub distractable: std::collections::HashSet<i32>,
     /// Зоны заражения, где сейчас игрок (`InfectionZone::IsPlayerInside`): ведёт бой.
@@ -543,6 +557,7 @@ pub struct Passed {
     pub repos: Vec<(i32, Repository)>,
     pub props: Vec<(i32, crate::affix::Props)>,
     pub gun_runtime: Vec<((i32, String), GunRuntime)>,
+    pub body_masses: Vec<(i32, f32)>,
     pub fuel: Vec<(i32, (f32, f32))>,
     /// Гаджеты машин по гнёздам (`Vehicle::m_gadgets`): объекты едут детьми машины, а их места — здесь; без этого на
     /// новой карте гаджеты оказывались ни в одном гнезде и пропадали.
@@ -643,6 +658,8 @@ impl World {
         );
         w.slot_trees = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), crate::generator::slots(game, n))).filter(|(_, s)| !s.is_empty()).collect());
         w.load_points = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), crate::generator::load_points(game, n))).filter(|(_, l)| !l.is_empty()).collect());
+        w.mass_defaults = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_f32(n, "Mass").unwrap_or(1.0))).collect());
+        w.initial_bindings = crate::input::Bindings::load(game);
         w.intersection_radii = game.prototype_names().filter_map(|n| game.prototype_f32(n, "IntersectionRadius").map(|r| (n.to_ascii_lowercase(), r))).collect();
         w.prefab_children = game
             .prototype_names()
@@ -749,6 +766,21 @@ impl World {
             }
             if let (Some(rt), Some(wk)) = (w.saved_walkers.remove(&id), w.walkers.get_mut(&id)) {
                 wk.load_runtime(&rt);
+            }
+        }
+        for (&id, node) in &w.src {
+            if !w.get(id).is_some_and(|e| crate::script::is_kind_of(&e.class, "SimplePhysicObj")) { continue }
+            if let Some(mass) = node.attr_f32("Mass") {
+                w.body_masses.insert(id, mass);
+                w.commands.push(Command::Body(id, BodyProperty::Mass(mass)));
+            }
+            if let Some(rt) = node.child("Runtime") {
+                for (name, angular) in [("LinearVelocity", false), ("AngularVelocity", true)] {
+                    if let Some(v) = rt.attr_floats(name).filter(|v| v.len() >= 3) {
+                        let v = Vec3::new(v[0], v[1], v[2]);
+                        w.commands.push(if angular { Command::Body(id, BodyProperty::AngularVelocity(v)) } else { Command::Velocity(id, v) });
+                    }
+                }
             }
         }
         // Gun::LoadRuntimeValues: у частей ИИ нет отдельных объектов реестра.
@@ -1404,6 +1436,7 @@ impl World {
             if let Some(v) = self.fuel.remove(&id) {
                 p.fuel.push((id, v));
             }
+            if let Some(mass) = self.body_masses.remove(&id) { p.body_masses.push((id, mass)); }
             if let Some(v) = self.gadgets.remove(&id) {
                 p.gadgets.push((id, v));
             }
@@ -1478,6 +1511,10 @@ impl World {
         self.trailers.extend(p.trailers);
         self.custom_weapons.extend(p.custom_weapons);
         self.custom_fire.extend(p.custom_fire);
+        for (id, mass) in p.body_masses {
+            self.body_masses.insert(id, mass);
+            self.commands.push(Command::Body(id, BodyProperty::Mass(mass)));
+        }
         for ((id, slot), state) in p.gun_runtime {
             for (prop, value) in [(GunProperty::Charge, state.charge as i32), (GunProperty::Pool, state.pool as i32), (GunProperty::State, state.state)] {
                 self.commands.push(Command::GunState(id, slot.clone(), prop, value));

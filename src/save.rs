@@ -842,6 +842,15 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id)) {
         n.child_or_add("Runtime").set("CruisingSpeed", format!("{cruising:.3}"));
     }
+    if let Some(mass) = w.body_masses.get(&id) { n.set("Mass", format!("{mass:.3}")); }
+    if crate::script::is_kind_of(&e.class, "SimplePhysicObj") {
+        let rt = n.child_or_add("Runtime");
+        for (name, values) in [("LinearVelocity", &w.velocities), ("AngularVelocity", &w.angular_velocities)] {
+            if let Some(v) = values.get(&id).filter(|v| v.length_squared() > 0.01) {
+                rt.set(name, format!("{:.6} {:.6} {:.6}", v.x, v.y, v.z));
+            } else { rt.attrs.retain(|(n, _)| n != name); }
+        }
+    }
     n.child_or_add("Runtime");
     n
 }

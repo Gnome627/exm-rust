@@ -13,7 +13,7 @@ use crate::vehicle::{Engine, VehicleSpec};
 /// Передаточные числа пяти передач (`Vehicle::GEAR_RATIOS`).
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 /// Руль игрока выворачивается на 45° (`view32.cpp`).
-const FULL_STEER: f32 = 0.785_398_2;
+pub const FULL_STEER: f32 = 0.785_398_2;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
 /// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
@@ -473,6 +473,8 @@ pub struct Car {
     mass: f32,
     steering_speed: f32,
     steer: f32,
+    requested_steer: f32,
+    script_steer: Option<f32>,
     /// Уничтожена: остов стоит на тормозе и не едет.
     pub dead: bool,
     engine: Engine,
@@ -548,6 +550,9 @@ impl Car {
     pub fn steer(&self) -> f32 {
         self.steer
     }
+
+    pub fn requested_steer(&self) -> f32 { self.requested_steer }
+    pub fn set_script_steer(&mut self, radians: f32) { self.script_steer = Some(radians); self.requested_steer = radians; }
 
     /// Самоторможение двигателя (`SelfBrakingCoeff`).
     pub fn self_braking(&self) -> f32 {
@@ -1892,6 +1897,11 @@ impl Physics {
         self.bodies.get(body).is_some_and(|b| b.is_enabled() && !b.is_sleeping())
     }
 
+    pub fn body_debug(&self, body: RigidBodyHandle) -> crate::world::BodyDebug {
+        let b = &self.bodies[body];
+        crate::world::BodyDebug { mass: b.mass() / MASS_SCALE, enabled: b.is_enabled(), updating: b.is_dynamic() }
+    }
+
     /// Убрать коллайдеры с тела «мир» (твёрдая модель из скрипта, ставшая обломками).
     pub fn remove_colliders(&mut self, colliders: &[ColliderHandle]) {
         for &c in colliders {
@@ -2180,6 +2190,8 @@ impl Physics {
             mass,
             steering_speed: spec.steering_speed,
             steer: 0.0,
+            requested_steer: 0.0,
+            script_steer: None,
             dead: false,
             engine: spec.engine,
             top_speed: spec.max_speed / 3.6,
@@ -2579,6 +2591,8 @@ impl Physics {
             None if live => input.steer.clamp(-1.0, 1.0) * FULL_STEER,
             None => 0.0,
         };
+        let target = car.script_steer.take().unwrap_or(target);
+        car.requested_steer = target;
         car.steer = keep_steer(car.steer, target, car.steering_speed);
 
         // Колёса: руль поворачивает рамку шарнира вокруг «вверх» корпуса; мотор (`_KeepGearBox`: у оригинала все колёса

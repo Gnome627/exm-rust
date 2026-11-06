@@ -623,6 +623,8 @@ pub struct Cinematic {
     pub cur: Item,
     folder: PathBuf,
     cur_time: f32,
+    debug: bool,
+    debug_point: i32,
     paths: HashMap<String, CameraPath>,
     consecutive: u32,
     /// Режим игры, идёт ли катсцена на сервере (`m_InCinematic`: игровое время стоит).
@@ -664,6 +666,8 @@ impl Cinematic {
             cur: Item::default(),
             folder: PathBuf::new(),
             cur_time: 0.0,
+            debug: false,
+            debug_point: -1,
             paths: HashMap::new(),
             consecutive: 0,
             mode: Mode::Game,
@@ -691,6 +695,49 @@ impl Cinematic {
     }
 
     pub fn folder(&self) -> &Path { &self.folder }
+
+    pub fn set_debug(&mut self, enabled: bool) {
+        self.debug = enabled;
+        if enabled { self.cur.kind = Kind::PlayPath; self.cur.path.calc_fly_times(1); }
+    }
+
+    pub fn set_debug_point(&mut self, point: i32) {
+        self.debug_point = (point - 1).max(0).min(self.cur.path.states.len() as i32 - 1);
+    }
+
+    /// Редактирование без защитных крайних точек, как CameraPath::_DeFix/_Fix.
+    pub fn edit_debug_point(&mut self, operation: u8) {
+        let p = &self.cur.path;
+        let mut points: Vec<_> = p.states.iter().skip(1).take(p.states.len().saturating_sub(2)).copied().collect();
+        let state = PathState { point: self.cam.pos, rot: self.cam.rot, zoom: 1.0, speed: 1.0, fly_time: 0.0 };
+        let full_time = p.full_time;
+        if operation == 0 { points.push(state); }
+        else {
+            if operation == 1 { self.debug_point += 1; }
+            let index = self.debug_point;
+            let valid = index >= 0 && (index as usize) < points.len() + (operation == 1) as usize;
+            if valid {
+                match operation {
+                    1 => points.insert(index as usize, state),
+                    2 => points[index as usize] = state,
+                    3 => { points.remove(index as usize); }
+                    _ => {}
+                }
+            } else { println!("Error: invalid point number"); }
+        }
+        self.cur.path = CameraPath::from_states(points);
+        self.cur.path.full_time = full_time;
+        self.cur.path.calc_fly_times(1);
+    }
+
+    pub fn dump_current_path(&self, file: &Path) -> anyhow::Result<()> {
+        let mut node = xml::Element::new("Path");
+        if !self.cur.path.states.is_empty() {
+            node.set("Name", &self.cur.path_name);
+            self.cur.path.save_xml(&mut node);
+        }
+        xml::save(&node, file)
+    }
 
     /// Места объектов на этот ход катсцены.
     pub fn set_objects(&mut self, objects: HashMap<i32, (Vec3, Quat)>) {
@@ -721,7 +768,7 @@ impl Cinematic {
     /// `SetPath`: путь текущего ролика; ролик выключается. Нет пути — путь пуст.
     pub fn set_path(&mut self, name: &str) -> bool {
         self.cam.zoom = 1.0;
-        self.cur.kind = Kind::Off;
+        if !self.debug { self.cur.kind = Kind::Off; }
         match self.paths.get(name) {
             Some(p) => {
                 self.cur.path_name = name.to_string();
@@ -786,7 +833,7 @@ impl Cinematic {
     /// `Stop`.
     pub fn stop(&mut self) {
         self.cam.zoom = 1.0;
-        self.cur.kind = Kind::Off;
+        if !self.debug { self.cur.kind = Kind::Off; }
     }
 
     pub fn in_play(&self) -> bool {
@@ -924,7 +971,7 @@ impl Cinematic {
             }
             Kind::Off => {}
         }
-        if self.cur_time > self.cur.path.full_time && !self.cur.wait_when_stop {
+        if self.cur_time > self.cur.path.full_time && !self.cur.wait_when_stop && !self.debug {
             self.cam.zoom = 1.0;
             self.cur.kind = Kind::Off;
         }
@@ -1211,6 +1258,34 @@ pub struct View {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_path_edits_real_points_and_roundtrips() {
+        let mut c = Cinematic::new(1.0, 0.7, Panel::default());
+        let states = (0..3).map(|x| PathState { point: Vec3::new(x as f32, 1.0, 0.0), ..Default::default() }).collect();
+        c.set_camera_states(states);
+        c.set_debug(true);
+        c.stop();
+        assert_eq!(c.cur.kind, Kind::PlayPath);
+        c.set_debug_point(2);
+        c.cam.pos = Vec3::new(10.0, 20.0, 30.0);
+        c.edit_debug_point(2);
+        assert_eq!(c.cur.path.states[2].point, c.cam.pos);
+        c.edit_debug_point(1);
+        assert_eq!(c.cur.path.states.len(), 6);
+        assert_eq!(c.cur.path.states[3].point, c.cam.pos);
+        c.edit_debug_point(3);
+        assert_eq!(c.cur.path.states.len(), 5);
+        c.edit_debug_point(0);
+        assert_eq!(c.cur.path.states.len(), 6);
+        let mut path = xml::Element::new("Path");
+        c.cur.path.save_xml(&mut path);
+        let restored = CameraPath::read(&path);
+        assert_eq!(restored.states.len(), c.cur.path.states.len());
+        assert_eq!(restored.states[2].point, c.cam.pos);
+        c.set_debug(false);
+        c.stop();
+        assert_eq!(c.cur.kind, Kind::Off);
+    }
     use super::*;
 
     fn path(points: &[(Vec3, f32)]) -> CameraPath {
