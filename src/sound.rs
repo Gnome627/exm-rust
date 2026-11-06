@@ -635,6 +635,16 @@ impl Sound {
         self.mixer.as_ref().map_or(0, |m| m.lock().unwrap().voices.len())
     }
 
+    pub fn dump_info(&self) {
+        println!("********** DUMPING SOUND INFO ********************");
+        if let Some(mixer) = self.mixer.as_ref().and_then(|m| m.lock().ok()) {
+            for v in &mixer.voices {
+                println!("channel={} group={} paused={} looped={} volume={} frequency={} position={:?} frame={}", v.id, v.group, v.paused, v.looped, v.volume, v.freq, v.at, v.pos);
+            }
+        }
+        println!("********** END DUMPING SOUND INFO ****************");
+    }
+
     /// Микшер без устройства: каналы живут, пока их не выведут (для проверок).
     #[cfg(test)]
     pub fn with_test_mixer(game: &Game) -> Sound {

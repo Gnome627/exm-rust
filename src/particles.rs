@@ -1182,6 +1182,7 @@ const GLOW_TRACE_DT: f32 = 0.5;
 
 /// Номера узлов: свои у разовых эффектов и узлов карты — с этого числа (номера точек моделей идут с 1).
 const OWN_KEYS: u64 = 1 << 56;
+pub const WORLD_KEYS: u64 = 1 << 57;
 
 impl Particles {
     /// Имена систем: `<ParticlesServer><Item id file>` из `commonservers.xml` и `servers.xml` карты (первое имя
@@ -1366,6 +1367,10 @@ impl Particles {
             }
             n.remove_if_free = true;
         }
+    }
+
+    pub fn node_is_free(&self, key: u64) -> bool {
+        self.nodes.get(&key).is_none_or(|n| n.lists.iter().all(|(_, l)| l.empty_times > 2))
     }
 
     pub fn count(&self) -> (usize, usize) {

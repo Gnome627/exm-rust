@@ -131,6 +131,8 @@ pub enum Var {
     Float(f32),
     Str(String),
     Vector(Vec3),
+    Quaternion(glam::Quat),
+    IdList(Vec<i32>),
 }
 
 /// Ход триггера (`Trigger::_SaveTriggerRuntimesToXML`) и его переменные (`m_variables`).
@@ -167,6 +169,11 @@ pub fn trigger_state(obj: &Element) -> TriggerState {
                     let f: Vec<f32> = value.split_whitespace().filter_map(|t| t.parse().ok()).collect();
                     Var::Vector(Vec3::new(f.first().copied().unwrap_or(0.0), f.get(1).copied().unwrap_or(0.0), f.get(2).copied().unwrap_or(0.0)))
                 }
+                "AIPARAM_QUATERNION" => {
+                    let f: Vec<f32> = value.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                    Var::Quaternion(glam::Quat::from_xyzw(f.first().copied().unwrap_or(0.0), f.get(1).copied().unwrap_or(0.0), f.get(2).copied().unwrap_or(0.0), f.get(3).copied().unwrap_or(0.0)))
+                }
+                "AIPARAM_ID_LIST" => Var::IdList(value.split_whitespace().filter_map(|v| v.parse().ok()).collect()),
                 _ => Var::Float(value.trim().parse().unwrap_or(0.0)),
             };
             Some((name, var))
@@ -189,6 +196,8 @@ pub fn write_trigger(t: &TriggerState, n: &mut Element) {
             Var::Float(f) => var.set("GAIParam_Type", "AIPARAM_FLOAT").set("GAIParam_Value", format!("{f:.3}")),
             Var::Str(t) => var.set("GAIParam_Type", "AIPARAM_STRING").set("GAIParam_Value", t),
             Var::Vector(p) => var.set("GAIParam_Type", "AIPARAM_VECTOR").set("GAIParam_Value", fmt_vec(*p)),
+            Var::Quaternion(q) => var.set("GAIParam_Type", "AIPARAM_QUATERNION").set("GAIParam_Value", fmt_quat(*q)),
+            Var::IdList(values) => var.set("GAIParam_Type", "AIPARAM_ID_LIST").set("GAIParam_Value", values.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")),
         };
     }
 }
@@ -783,6 +792,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
                     cabin_speeds(w, id, pn);
                 }
                 let rt = pn.add(Element::new("Runtime"));
+                if let Some(g) = w.gun_runtime.get(&(id, slot.clone())) {
+                    rt.set("ShellsInCurrentCharge", g.charge).set("ShellsInPool", g.pool)
+                        .set("ChargeState", g.state).set("CurrentReChargingTime", format!("{:.3}", g.elapsed));
+                }
                 if slot.eq_ignore_ascii_case("CHASSIS") {
                     rt.set("Health", format!("{health:.3}"));
                 }
@@ -811,8 +824,8 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
                 rt.set("ShellsInCurrentCharge", charge).set("ShellsInPool", pool);
             }
             // `Gun::SaveRuntimeValues`: `ChargeState` (1 — `csInCharging`) и `CurrentReChargingTime`.
-            if let Some(t) = w.props.get(&p).and_then(|pr| pr.charging) {
-                rt.set("ChargeState", 1).set("CurrentReChargingTime", format!("{t:.3}"));
+            if let Some((state, t)) = w.props.get(&p).and_then(|pr| pr.gun_state.or_else(|| pr.charging.map(|t| (1, t)))) {
+                rt.set("ChargeState", state).set("CurrentReChargingTime", format!("{t:.3}"));
             }
             compound_parts(w, p, &mut pn);
             ps.children.push(pn);
@@ -837,6 +850,15 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     // Крейсерская скорость (`Vehicle::SaveRuntimeValues`: `CruisingSpeed`).
     if let Some(&(_, cruising, _)) = w.speed_now.get(&id).filter(|_| matches!(e.kind, Kind::Vehicle(_)) && !s.bosses.contains_key(&id)) {
         n.child_or_add("Runtime").set("CruisingSpeed", format!("{cruising:.3}"));
+    }
+    if let Some(mass) = w.body_masses.get(&id) { n.set("Mass", format!("{mass:.3}")); }
+    if crate::script::is_kind_of(&e.class, "SimplePhysicObj") {
+        let rt = n.child_or_add("Runtime");
+        for (name, values) in [("LinearVelocity", &w.velocities), ("AngularVelocity", &w.angular_velocities)] {
+            if let Some(v) = values.get(&id).filter(|v| v.length_squared() > 0.01) {
+                rt.set(name, format!("{:.6} {:.6} {:.6}", v.x, v.y, v.z));
+            } else { rt.attrs.retain(|(n, _)| n != name); }
+        }
     }
     n.child_or_add("Runtime");
     n
@@ -1178,6 +1200,18 @@ pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trigger_value_types_roundtrip() {
+        let state = super::TriggerState { vars: vec![
+            ("vector".into(), super::Var::Vector(glam::Vec3::new(1.0, 2.0, 3.0))),
+            ("quaternion".into(), super::Var::Quaternion(glam::Quat::from_xyzw(0.0, 0.0, 0.0, 1.0))),
+            ("ids".into(), super::Var::IdList(vec![0, -1, 123])),
+        ], ..Default::default() };
+        let mut node = crate::formats::xml::Element::new("Object");
+        super::write_trigger(&state, &mut node);
+        assert_eq!(super::trigger_state(&node).vars, state.vars);
+    }
+
     use super::*;
 
     /// Сейв оригинала, если он есть у профиля игры: читается, карта и сцена на месте.

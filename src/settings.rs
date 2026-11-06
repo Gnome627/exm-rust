@@ -345,7 +345,7 @@ impl Settings {
 
 /// Свой файл движка (`config.xml`, `settings.xml`): пишется в UTF-8, а `xml::load` читает cp1251, как файлы игры —
 /// ник кооператива по-русски выходил кракозябрами.
-fn load_own(path: &Path) -> Option<xml::Element> {
+pub(crate) fn load_own(path: &Path) -> Option<xml::Element> {
     let bytes = std::fs::read(path).ok()?;
     xml::parse(&String::from_utf8_lossy(&bytes)).ok()
 }

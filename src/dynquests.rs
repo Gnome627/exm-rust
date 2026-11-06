@@ -618,6 +618,16 @@ impl Manager {
             println!("Error: targetLocation is NULL for dynamic quest {id}");
             return;
         };
+        let Some(team) = self.spawn_caravan(sh, town, location) else { return };
+        let q = self.quests.get_mut(&id).unwrap();
+        q.caravan = team;
+        q.location = location;
+        println!("динамический квест {id}: караван {team} к локации {location}");
+    }
+
+    /// Общий путь Lua и поручений: `Town::SpawnCaravanToLocation`.
+    fn spawn_caravan(&mut self, sh: &mut Shared, town: i32, location: i32) -> Option<i32> {
+        if !is_town(&sh.world, town) || !sh.world.get(location).is_some_and(|e| e.kind == Kind::Location) { return None }
         let state = self.towns.entry(town).or_default();
         let (town_name, belong, town_pos) = sh.world.get(town).map(|e| (e.name.clone(), e.belong, e.pos)).unwrap();
         let name = format!("{town_name}_Caravan{}", state.caravans);
@@ -633,10 +643,7 @@ impl Manager {
             self.caravans.push(CaravanAsk { team, belong, vehicle: state.vehicles.clone(), deploy, dest });
         }
         self.new_teams.push(team);
-        let q = self.quests.get_mut(&id).unwrap();
-        q.caravan = team;
-        q.location = location;
-        println!("динамический квест {id}: караван {team} к локации {location}");
+        Some(team)
     }
 
     /// `DynamicQuestConvoy::_Unsubscribe`.
@@ -959,6 +966,11 @@ pub fn pass_to_another_map(sh: &mut Shared) {
             m.set_status(sh, id, Status::Forgotten);
         }
     });
+}
+
+/// `DynamicQuest::Take` из скрипта реплики.
+pub fn spawn_caravan(sh: &mut Shared, town: i32, location: i32) -> Option<i32> {
+    with(sh, |m, sh| m.spawn_caravan(sh, town, location))
 }
 
 /// `DynamicQuest::Take` из скрипта реплики.

@@ -77,6 +77,8 @@ pub struct Trigger {
     pub msg_id: i32,
     /// Чем вызван (`GetCallObjName`) и счётчик (`IncCount`).
     pub call_obj: String,
+    pub call_event: String,
+    pub call_obj_id: i32,
     pub count: i32,
     /// Номера объектов, которые скрипт отметил (`AddTriggeredObjectID`, `ObjectIDs` в сейве).
     pub obj_ids: Vec<i32>,
@@ -108,6 +110,8 @@ pub struct Shared {
     /// (`SetCameraBehindPlayerVehicle`), повернуть к объекту (`SetCameraDirectionToObj`).
     pub camera_behind: bool,
     pub camera_to: Option<i32>,
+    /// `SetCameraAngle`: рыск камеры (в градусах вида оригинала).
+    pub camera_angle: Option<f32>,
     /// Корень игры: катсцена ищет файлы путей и от него.
     pub cine_root: PathBuf,
     /// Матрицы решений ИИ, их имена, реестр функций ИИ по именам и ИИ объектов.
@@ -168,6 +172,14 @@ pub struct Shared {
     pub world_steps: u32,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
+    pub time_scales: [f32; 3],
+    pub bindings: crate::input::Bindings,
+    pub bindings_changed: bool,
+    pub binding_resets: Vec<Option<String>>,
+    pub dump_scene: Vec<PathBuf>,
+    pub dump_sound: bool,
+    pub(crate) graph: node_api::Graph,
+    pub(crate) submarines: BTreeMap<i32, submarine_api::Submarine>,
     /// `PlayVideo(файл)`: ролик окну.
     pub video: Option<String>,
     /// Эффекты от скриптов (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): заготовка, место, время жизни, с.
@@ -290,6 +302,7 @@ pub struct Talk {
 /// разрешают скрипты (`SetRadarUpgrade`).
 #[derive(Clone, Debug)]
 pub struct RadarSettings {
+    pub test: i32,
     pub nav_points: bool,
     pub vehicles: bool,
     pub turrets: bool,
@@ -299,7 +312,7 @@ pub struct RadarSettings {
 
 impl Default for RadarSettings {
     fn default() -> Self {
-        RadarSettings { nav_points: true, vehicles: false, turrets: false, distances: false, scan_radius: None }
+        RadarSettings { test: 0, nav_points: true, vehicles: false, turrets: false, distances: false, scan_radius: None }
     }
 }
 
@@ -429,6 +442,10 @@ struct MatrixHandle(usize);
 
 impl UserData for MatrixHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("GetName", |lua, this, ()| Ok(shared(lua).borrow().matrices[this.0].name.clone()));
+        methods.add_method("GetClassName", |_, _, ()| Ok("DecisionMatrix"));
+        methods.add_method("GetRefCount", |_, _, ()| Ok(0));
+        methods.add_method("IsKindOf", |_, _, name: String| Ok(flag(api::is_kind_of("DecisionMatrix", &name))));
         fn with(lua: &Lua, this: &MatrixHandle, f: impl FnOnce(&mut Matrix, &mut Shared)) {
             let s = shared(lua);
             let mut sh = s.borrow_mut();
@@ -754,6 +771,11 @@ fn vector(lua: &Lua, v: Vec3) -> mlua::Result<Value> {
 
 /// Точка из вектора Lua: таблица с `x, y, z` или с `[1], [2], [3]`.
 fn read_vector(v: &Value) -> Option<Vec3> {
+    if let Value::UserData(u) = v {
+        if let Ok(v) = u.borrow::<math_api::Vector>() { return Some(v.0) }
+        if let Ok(p) = u.borrow::<math_api::AIParam>() { return read_vector(&p.0) }
+        return None
+    }
     let Value::Table(t) = v else { return None };
     let get = |k: &str, i: i64| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).ok();
     Some(Vec3::new(get("x", 1)?, get("y", 2)?, get("z", 3)?))
@@ -768,6 +790,17 @@ fn object(lua: &Lua, id: Option<i32>) -> mlua::Result<Value> {
 
 /// Метод объекта по имени. Неизвестный метод записывается в сводку и ничего не делает.
 fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
+    if let Some(f) = submarine_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = property_api::method(lua, &handle, key)? { return Ok(f) }
+    method_inherited(lua, handle, key)
+}
+
+fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
+    if let Some(f) = gun_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = body_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = vehicle_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = impulse_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = api::method(lua, &handle, key)? { return Ok(f) }
     let s = shared(lua);
     macro_rules! f {
         ($body:expr) => {
@@ -866,9 +899,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             f!(move |lua, _: Variadic<Value>| {
                 let time = shared(lua).borrow().world.time;
                 let list: Vec<i32> = if full { time.list().to_vec() } else { time.hms().to_vec() };
-                let t = lua.create_table()?;
-                t.set("AsNumList", list)?;
-                Ok(t)
+                let make: Function = lua.globals().get("__AIParam")?;
+                make.call::<Value>(lua.create_sequence_from(list)?)
             })
         }
         (Handle::Global(g), "PauseGameTime" | "UnpauseGameTime") if g == "g_ObjContainer" => {
@@ -906,6 +938,16 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             match key {
                 "GetName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.name.clone()))),
                 "GetId" => f!(move |_, _: Value| Ok(id)),
+                "GetDirection" => f!(move |lua, _: Value| {
+                    let dir = shared(lua).borrow().world.get(id).map_or(Vec3::Z, |e| e.rot * Vec3::Z);
+                    vector(lua, dir)
+                }),
+                "GetScale" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map_or(1.0, |e| e.scale))),
+                "Send" => f!(move |lua, (_, receiver, prop, modification): (Value, AnyUserData, mlua::String, mlua::String)| {
+                    let receiver = receiver.borrow::<Handle>()?.clone();
+                    let add = method(lua, receiver, "AddModifier")?;
+                    add.call::<()>((Value::Nil, prop, modification))
+                }),
                 "GetPrototypeName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.prototype.clone()))),
                 "GetClassName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.class.clone()))),
                 "GetBelong" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.belong))),
@@ -1013,9 +1055,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 // `PhysicObj::SetDirection` (`SetDirectionToObject`): носом по направлению, без крена —
                 // поворот вокруг вертикали на `atan2(x, z)`, затем вокруг X на `−asin(y)`.
                 "SetDirection" => f!(move |lua, (_, d): (Value, Value)| {
-                    let Value::Table(t) = d else { return Ok(()) };
-                    let get = |k: &str, i: i64| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).unwrap_or(0.0);
-                    let dir = Vec3::new(get("x", 1), get("y", 2), get("z", 3));
+                    let Some(dir) = read_vector(&d) else { return Ok(()) };
                     if !dir.is_finite() || dir.length() < 1e-6 {
                         return Ok(());
                     }
@@ -1029,9 +1069,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(())
                 }),
                 "SetRotation" => f!(move |lua, (_, q): (Value, Value)| {
-                    if let Value::Table(t) = q {
-                        let get = |k: &str, i: i64| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).unwrap_or(0.0);
-                        let r = Quat::from_xyzw(get("x", 1), get("y", 2), get("z", 3), get("w", 4));
+                    if matches!(q, Value::Table(_) | Value::UserData(_)) {
+                        let r = read_quat(&q);
                         // Скрипты передают и нулевой поворот — тогда остаётся прежний.
                         let Some(r) = (r.length() > 0.001 && r.is_finite()).then(|| r.normalize()) else { return Ok(()) };
                         let s = shared(lua);
@@ -1067,15 +1106,19 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(())
                 }),
                 "SetModelName" | "SetSgNode" => f!(move |lua, (_, m): (Value, mlua::String)| {
-                    if let Some(e) = shared(lua).borrow_mut().world.get_mut(id) {
+                    let s = shared(lua); let mut sh = s.borrow_mut();
+                    if let Some(e) = sh.world.get_mut(id) {
                         e.model = Some(text(&m.as_bytes()).to_ascii_lowercase());
                     }
+                    sh.world.model_changes.insert(id);
                     Ok(())
                 }),
                 "SetScale" => f!(move |lua, (_, k): (Value, f32)| {
-                    if let Some(e) = shared(lua).borrow_mut().world.get_mut(id) {
+                    let s = shared(lua); let mut sh = s.borrow_mut();
+                    if let Some(e) = sh.world.get_mut(id) {
                         e.scale = k;
                     }
+                    sh.world.model_changes.insert(id);
                     Ok(())
                 }),
                 // Скин (`PhysicObj::GetSkin`, `SetSkin`; `Vehicle::SetRandomSkin`). Машину, про модели частей
@@ -1271,7 +1314,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(())
                 }),
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
-                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = v end").set_name("SetVar").eval(),
+                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = __AICopy(v) end").set_name("SetVar").eval(),
                 "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return __AIParam(t and t[k]) end").set_name("Var").eval(),
                 // Список объектов триггера (`AddTriggeredObjectID`; номера без проверки, повтор не отсекается).
                 "AddTriggeredObjectID" | "GetTriggeredObjectAmount" | "GetTriggeredObjectID" if matches!(s.borrow().world.get(id).map(|e| e.kind), Some(Kind::Trigger(_))) => {
@@ -1378,7 +1421,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 // Склад машины (`Vehicle::AddItemsToRepository` и прочие); у игрока — склад его
                 // машины (`Player::…`). Ответ — `pushBool`: 1 или nil.
-                "AddItemsToRepository" | "RemoveItemsFromRepository" | "HasAmountOfItemsInRepository" | "CanPlaceItemsToRepository" if class == "Vehicle" || class == "Player" => {
+                "AddItemsToRepository" | "RemoveItemsFromRepository" | "HasAmountOfItemsInRepository" | "CanPlaceItemsToRepository" if api::is_kind_of(&class, "Vehicle") || class == "Player" => {
                     let key = key.to_string();
                     let player = class == "Player";
                     f!(move |lua, (_, name, amount): (Value, mlua::String, f64)| {
@@ -1396,7 +1439,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         }))
                     })
                 }
-                "AddObjectToRepository" if class == "Vehicle" => f!(move |lua, (_, obj): (Value, Option<AnyUserData>)| {
+                "AddObjectToRepository" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, obj): (Value, Option<AnyUserData>)| {
                     let obj = obj.and_then(|o| match &*o.borrow::<Handle>().ok()? {
                         Handle::Entity(e) => Some(*e),
                         _ => None,
@@ -1474,7 +1517,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 // Езда машины по внешнему пути и её управление из скриптов (`Vehicle::SetExternalPathByName`,
                 // `PlaceToEndOfPath`, `SetThrottle`, `SetCustomLinearVelocity`, `SetCustomControlEnabled`);
                 // пути нет — путь пуст. Ответ — номер пути (`m_pathIndex`).
-                "SetExternalPathByName" if class == "Vehicle" => f!(move |lua, (_, name): (Value, mlua::String)| {
+                "SetExternalPathByName" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, name): (Value, mlua::String)| {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     let path = sh.world.external_paths.get(&text(&name.as_bytes())).cloned().unwrap_or_default();
@@ -1482,7 +1525,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     sh.world.path_index += 1;
                     Ok(sh.world.path_index)
                 }),
-                "PlaceToEndOfPath" if class == "Vehicle" => f!(move |lua, _: Value| {
+                "PlaceToEndOfPath" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     // `GE_TARGET_REACHED` оригинал рассылает в миг вызова: номер события — сейчас, хоть встанет машина в бою.
@@ -1493,7 +1536,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 // `Vehicle::GetCabin`/`GetBasket`/`GetChassis` (`pushObject` части гнезда, нет — nil): у машины с частями в
                 // реестре (игрок, оставленная) — объект части, у машины ИИ — часть боя по гнезду (`Handle::Part`), если
                 // гнездо есть у прототипа. Караваны мода Revision правят так прочность кабины и кузова (№162).
-                "GetCabin" | "GetBasket" | "GetChassis" if class == "Vehicle" => {
+                "GetCabin" | "GetBasket" | "GetChassis" if api::is_kind_of(&class, "Vehicle") => {
                     let slot = key[3..].to_ascii_uppercase();
                     f!(move |lua, _: Value| {
                         let (part, has) = {
@@ -1502,7 +1545,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                             let w = &sh.world;
                             let proto = w.get(id).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
                             let has = w.default_parts.get(&proto).is_some_and(|ps| ps.iter().any(|(s, _)| s.eq_ignore_ascii_case(&slot)));
-                            (w.part_in(id, &slot), has)
+                            let registry = w.player_vehicle() == Some(id) || w.left_vehicles.contains(&id) || w.get(id).is_some_and(|e| e.children.iter().any(|&c| w.get(c).is_some_and(|p| p.slot.is_some())));
+                            (w.part_in(id, &slot), has && !registry)
                         };
                         match part {
                             Some(p) => object(lua, Some(p)),
@@ -1511,30 +1555,26 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         }
                     })
                 }
-                "SetSteer" if class == "Vehicle" => f!(move |lua, (_, v): (Value, Value)| {
+                "SetSteer" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, v): (Value, Value)| {
                     shared(lua).borrow_mut().world.commands.push(Command::Steer(id, num(&v)));
                     Ok(())
                 }),
                 // `ComplexPhysicObj::CanPartBeAttached(гнездо)`: у предков гнезда стоят части с нужными точками крепления.
-                "CanPartBeAttached" if class == "Vehicle" => f!(move |lua, (_, slot): (Value, mlua::String)| {
+                "CanPartBeAttached" if api::is_kind_of(&class, "ComplexPhysicObj") => f!(move |lua, (_, slot): (Value, mlua::String)| {
                     Ok(flag(can_part_be_attached(&shared(lua).borrow().world, id, &text(&slot.as_bytes()))))
                 }),
                 // `ComplexPhysicObj::SetNewPart(гнездо, прототип)`: новая часть вместо прежней (та убирается), если гнездо
                 // можно занять и прототип есть. Части в реестре — у машины игрока и оставленной; у машины ИИ их нет —
                 // в сводку. Главное меню мода Revision собирает так случайную витринную машину (№162).
-                "SetNewPart" if class == "Vehicle" => f!(move |lua, (_, slot, proto): (Value, mlua::String, mlua::String)| {
+                "SetNewPart" if api::is_kind_of(&class, "ComplexPhysicObj") => f!(move |lua, (_, slot, proto): (Value, mlua::String, mlua::String)| {
                     let (slot, proto) = (text(&slot.as_bytes()), text(&proto.as_bytes()));
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     let w = &mut sh.world;
-                    let registry = w.get(id).is_some_and(|e| e.children.iter().any(|&c| w.get(c).is_some_and(|p| p.slot.is_some())));
                     if !can_part_be_attached(w, id, &slot) || !w.classes.contains_key(&proto.to_ascii_lowercase()) {
                         return Ok(flag(false));
                     }
-                    if !registry {
-                        *sh.report.missing_methods.entry("Vehicle:SetNewPart(машина ИИ)".into()).or_default() += 1;
-                        return Ok(flag(false));
-                    }
+                    w.ensure_default_parts(id);
                     let belong = w.get(id).map_or(-1, |e| e.belong);
                     let part = w.create(&proto);
                     if let Some(e) = w.get_mut(part) {
@@ -1546,18 +1586,18 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     Ok(flag(true))
                 }),
                 // `PhysicObj::GetLinearVelocity`: скорость тела машины боя; не вставшая в бой — ноль.
-                "GetLinearVelocity" if class == "Vehicle" => f!(move |lua, _: Value| {
+                "GetLinearVelocity" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
                     let v = shared(lua).borrow().world.velocities.get(&id).copied().unwrap_or(Vec3::ZERO);
                     vector(lua, v)
                 }),
                 // `Vehicle::SetLinearVelocity` (`PhysicObj::SetLinearVelocity` с колёсами и прицепом).
-                "SetLinearVelocity" if class == "Vehicle" => f!(move |lua, (_, v): (Value, Value)| {
+                "SetLinearVelocity" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, v): (Value, Value)| {
                     if let Some(v) = read_vector(&v) {
                         shared(lua).borrow_mut().world.commands.push(Command::Velocity(id, v));
                     }
                     Ok(())
                 }),
-                "SetThrottle" | "SetCustomLinearVelocity" if class == "Vehicle" => {
+                "SetThrottle" | "SetCustomLinearVelocity" if api::is_kind_of(&class, "Vehicle") => {
                     let throttle = key == "SetThrottle";
                     f!(move |lua, (_, v): (Value, Value)| {
                         let v = num(&v);
@@ -1566,7 +1606,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(())
                     })
                 }
-                "SetCustomControlEnabled" if class == "Vehicle" => f!(move |lua, (_, v): (Value, Value)| {
+                "SetCustomControlEnabled" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, v): (Value, Value)| {
                     shared(lua).borrow_mut().world.commands.push(Command::CustomControl(id, truthy(&v)));
                     Ok(())
                 }),
@@ -1599,6 +1639,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         match (name.as_str(), w.get(id)) {
                             ("Prototype", Some(e)) => Value::String(lua.create_string(&e.prototype)?),
                             ("Name", Some(e)) => Value::String(lua.create_string(&e.name)?),
+                            ("Mass", Some(e)) if api::is_kind_of(&e.class, "SimplePhysicObj") => Value::Number(w.body_masses.get(&id).copied().unwrap_or_else(|| w.mass_defaults.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or(1.0)) as f64),
+                            ("PrototypeId", Some(e)) => Value::Integer(w.prototypes.iter().position(|p| *p == e.prototype).map_or(-1, |i| i as i64)),
                             ("Belong", Some(e)) => Value::Integer(e.belong as i64),
                             // Прочность части (`VehiclePart::GetPropertyById`): объект части игрока — из свойств (№162).
                             ("Durability" | "MaxDurability", Some(e)) if crate::affix::property_id(&e.class, &name).is_some() => {
@@ -1609,7 +1651,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                             ("PassageActive", Some(_)) if location => Value::Integer(!w.passage_off.contains(&id) as i64),
                             ("PassageAddress", Some(_)) if location => Value::String(lua.create_string(w.passages.get(&id).map_or("", |s| s.as_str()))?),
                             ("ExitLocation", Some(_)) if location => Value::String(lua.create_string(w.exit_locations.get(&id).map_or("", |s| s.as_str()))?),
-                            _ => Value::Nil,
+                            _ => w.get(id).and_then(|e| crate::affix::property_id(&e.class, &name)).map_or(Value::Nil, |p| Value::Number(crate::affix::get(w, id, p) as f64)),
                         }
                     };
                     let make: Function = lua.globals().get("__AIParam")?;
@@ -1675,7 +1717,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 "IsRuined" if class == "Town" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.ruined.contains(&id))),
                 // `Vehicle::setGodMode`, `setImmortalMode` и их `get…` (`asBool`: 0 — ложь).
-                "setGodMode" | "setImmortalMode" if class == "Vehicle" => {
+                "setGodMode" | "setImmortalMode" if api::is_kind_of(&class, "Vehicle") => {
                     let god = key == "setGodMode";
                     f!(move |lua, (_, on): (Value, Value)| {
                         let s = shared(lua);
@@ -1689,7 +1731,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(())
                     })
                 }
-                "getGodMode" | "getImmortalMode" if class == "Vehicle" => {
+                "getGodMode" | "getImmortalMode" if api::is_kind_of(&class, "Vehicle") => {
                     let god = key == "getGodMode";
                     f!(move |lua, _: Value| {
                         let s = shared(lua);
@@ -1786,29 +1828,30 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 // Орудия под рукой скрипта (`Vehicle::SetCustomControlWeapons`, `…TargetObj`, `…Target`) и огонь
                 // (`FireFromWeaponCustom2`).
-                "SetCustomControlWeapons" if class == "Vehicle" => f!(move |lua, (_, mode): (Value, i32)| {
+                "SetCustomControlWeapons" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, mode): (Value, i32)| {
                     let s = shared(lua);
                     let w = &mut s.borrow_mut().world;
                     w.custom_weapons.entry(id).or_insert((0, Vec3::ZERO, -1)).0 = mode;
                     Ok(())
                 }),
-                "SetCustomControlWeaponsTargetObj" if class == "Vehicle" => f!(move |lua, (_, target): (Value, i32)| {
+                "SetCustomControlWeaponsTargetObj" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, target): (Value, i32)| {
                     let s = shared(lua);
                     let w = &mut s.borrow_mut().world;
                     w.custom_weapons.entry(id).or_insert((0, Vec3::ZERO, -1)).2 = target;
                     Ok(())
                 }),
-                "SetCustomControlWeaponsTarget" if class == "Vehicle" => f!(move |lua, (_, at): (Value, Value)| {
+                "SetCustomControlWeaponsTarget" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, at): (Value, Value)| {
                     let at = read_vector(&at).unwrap_or(Vec3::ZERO);
                     let s = shared(lua);
                     let w = &mut s.borrow_mut().world;
                     w.custom_weapons.entry(id).or_insert((0, Vec3::ZERO, -1)).1 = at;
                     Ok(())
                 }),
-                "FireFromWeaponCustom2" if class == "Vehicle" => f!(move |lua, (_, on, target): (Value, Value, i32)| {
+                "FireFromWeaponCustom2" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, on, target): (Value, Value, i32)| {
                     let s = shared(lua);
                     let w = &mut s.borrow_mut().world;
                     if w.get(target).is_some() {
+                        w.fire_points.remove(&id);
                         w.custom_fire.insert(id, (truthy(&on), target));
                     }
                     Ok(())
@@ -1818,14 +1861,14 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     shared(lua).borrow_mut().world.rename(id, &text(&name.as_bytes()));
                     Ok(())
                 }),
-                "SetCanBeDistractedFromMoving" if class == "Vehicle" => f!(move |lua, (_, on): (Value, Value)| {
+                "SetCanBeDistractedFromMoving" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, on): (Value, Value)| {
                     let s = shared(lua);
                     let w = &mut s.borrow_mut().world;
                     if truthy(&on) { w.distractable.insert(id) } else { w.distractable.remove(&id) };
                     Ok(())
                 }),
                 // `Vehicle::HoldFire(мс)`, у команды — каждой её машине (`Team::HoldFire`).
-                "HoldFire" if class == "Vehicle" || is_team(&class) => f!(move |lua, (_, ms): (Value, i32)| {
+                "HoldFire" if api::is_kind_of(&class, "Vehicle") || is_team(&class) => f!(move |lua, (_, ms): (Value, i32)| {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     let vehicles = if sh.world.get(id).is_some_and(|e| is_team(&e.class)) { sh.team_vehicles(id) } else { vec![id] };
@@ -1834,12 +1877,12 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     }
                     Ok(())
                 }),
-                "TakeOffAllGuns" if class == "Vehicle" => f!(move |lua, _: Value| {
+                "TakeOffAllGuns" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
                     shared(lua).borrow_mut().world.commands.push(Command::TakeOffGuns(id));
                     Ok(())
                 }),
                 // Топливо (`Vehicle::GetFuel`, `GetMaxFuel`; у игрока — его машины).
-                "GetFuel" | "GetMaxFuel" if class == "Vehicle" || class == "Player" => {
+                "GetFuel" | "GetMaxFuel" if api::is_kind_of(&class, "Vehicle") || class == "Player" => {
                     let max = key == "GetMaxFuel";
                     f!(move |lua, _: Value| {
                         let s = shared(lua);
@@ -1863,7 +1906,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }),
                 // Скорость и момент (`Vehicle::SetCruisingSpeed` — не больше `GetMaxSpeed`, `LimitMaxSpeed`, `SetMaxSpeed`
                 // и `SetMaxTorque` — кабине, `SetForcedMaxTorque`) и их `Get…`: числа — в `World::speeds`, их накладывает бой.
-                "SetCruisingSpeed" | "LimitMaxSpeed" | "SetMaxSpeed" | "SetMaxTorque" | "SetForcedMaxTorque" if class == "Vehicle" => {
+                "SetCruisingSpeed" | "LimitMaxSpeed" | "SetMaxSpeed" | "SetMaxTorque" | "SetForcedMaxTorque" if api::is_kind_of(&class, "Vehicle") => {
                     let key = key.to_string();
                     f!(move |lua, (_, v): (Value, f32)| {
                         let s = shared(lua);
@@ -1890,7 +1933,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(())
                     })
                 }
-                "UnlimitMaxSpeed" | "ResetForcedMaxTorque" if class == "Vehicle" => {
+                "UnlimitMaxSpeed" | "ResetForcedMaxTorque" if api::is_kind_of(&class, "Vehicle") => {
                     let limit = key == "UnlimitMaxSpeed";
                     f!(move |lua, _: Value| {
                         let s = shared(lua);
@@ -1900,7 +1943,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         Ok(())
                     })
                 }
-                "GetMaxSpeed" | "GetCruisingSpeed" | "GetMaxTorque" if class == "Vehicle" => {
+                "GetMaxSpeed" | "GetCruisingSpeed" | "GetMaxTorque" if api::is_kind_of(&class, "Vehicle") => {
                     let k = match key { "GetMaxSpeed" => 0, "GetCruisingSpeed" => 1, _ => 2 };
                     f!(move |lua, _: Value| {
                         let n = shared(lua).borrow().world.speed_now.get(&id).copied().unwrap_or_default();
@@ -1909,7 +1952,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                 }
                 // Прицеп (`Vehicle::AttachTrailer`): объект `<имя>_Trailer` по прототипу, ребёнок машины; встаёт в мир
                 // боем и цепляется в точке сцепки. Второй прицеп не цепляется.
-                "AttachTrailer" if class == "Vehicle" => f!(move |lua, (_, proto): (Value, mlua::String)| {
+                "AttachTrailer" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, (_, proto): (Value, mlua::String)| {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     let w = &mut sh.world;
@@ -1933,17 +1976,17 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                     w.new_trailers.insert(t);
                     Ok(())
                 }),
-                "GetTrailer" if class == "Vehicle" => f!(move |lua, _: Value| {
+                "GetTrailer" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
                     let t = { let s = shared(lua); let w = &s.borrow().world; w.trailers.get(&id).copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)) };
                     object(lua, t)
                 }),
-                "TrailerExists" if class == "Vehicle" => f!(move |lua, _: Value| {
+                "TrailerExists" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
                     let s = shared(lua);
                     let w = &s.borrow().world;
                     Ok(w.trailers.get(&id).is_some_and(|&t| w.get(t).is_some_and(|e| e.alive)))
                 }),
                 // `Vehicle::DetachTrailer`: шарнир снят, прицеп убран (`Remove`).
-                "DetachTrailer" if class == "Vehicle" => f!(move |lua, _: Value| {
+                "DetachTrailer" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
                     let s = shared(lua);
                     let w = &mut s.borrow_mut().world;
                     if let Some(t) = w.trailers.remove(&id) {
@@ -2201,6 +2244,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
         }),
         // Журнал (`JournalWnd`): история, книги, энциклопедия.
         (Handle::Global(g), "AddHistory") if g == "Journal" => f!(move |lua, (_, id, time): (Value, mlua::String, Value)| {
+            let time = unwrap_param(time);
             // Время — `AIParam` со списком чисел: таблица `GetGameTime` (`AsNumList`) или сам список.
             let list = match &time {
                 Value::Table(t) => t.get::<Vec<i32>>("AsNumList").or_else(|_| t.sequence_values::<i32>().collect()).unwrap_or_default(),
@@ -2351,6 +2395,8 @@ fn can_part_be_attached(w: &World, vehicle: i32, slot: &str) -> bool {
 
 /// Прототип части гнезда `slot` машины ИИ: из `<Parts>` её прототипа.
 fn part_proto(w: &World, vehicle: i32, slot: &str) -> String {
+    if let Some(p) = w.part_in(vehicle, slot).and_then(|p| w.get(p)) { return p.prototype.clone() }
+    if let Some(parts) = w.live_parts.get(&vehicle) { return parts.iter().find(|(s, _)| s.eq_ignore_ascii_case(slot)).map(|(_, p)| p.clone()).unwrap_or_default() }
     let vp = w.get(vehicle).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
     w.default_parts.get(&vp).and_then(|ps| ps.iter().find(|(s, _)| s.eq_ignore_ascii_case(slot)).map(|(_, p)| p.clone())).unwrap_or_default()
 }
@@ -2387,8 +2433,18 @@ fn num(v: &Value) -> f32 {
     match v {
         Value::Integer(i) => *i as f32,
         Value::Number(n) => *n as f32,
+        Value::String(s) => {
+            let s = text(&s.as_bytes()); let s = s.trim_start();
+            (1..=s.len()).rev().filter(|&i| s.is_char_boundary(i)).find_map(|i| s[..i].parse::<f32>().ok()).unwrap_or(0.0)
+        }
+        Value::UserData(u) => u.borrow::<math_api::AIParam>().map(|p| num(&p.0)).unwrap_or(0.0),
         _ => 0.0,
     }
+}
+
+fn unwrap_param(v: Value) -> Value {
+    if let Value::UserData(u) = &v { if let Ok(p) = u.borrow::<math_api::AIParam>() { return p.0.clone() } }
+    v
 }
 
 /// Катсцена карты (`Cinematic` при загрузке уровня): затемнение и пружина камеры из `config.cfg`,
@@ -2522,6 +2578,7 @@ fn cinematic_method(lua: &Lua, key: &str) -> mlua::Result<Function> {
 
 /// Кватернион из таблицы Lua (`Quaternion`): `x, y, z, w` или `[1]…[4]`.
 fn read_quat(v: &Value) -> Quat {
+    if let Value::UserData(u) = v { return u.borrow::<math_api::Quaternion>().map(|q| q.0).unwrap_or(Quat::IDENTITY) }
     let Value::Table(t) = v else { return Quat::IDENTITY };
     let get = |k: &str, i: i64, d: f32| t.get::<f32>(k).or_else(|_| t.get::<f32>(i)).unwrap_or(d);
     Quat::from_xyzw(get("x", 1, 0.0), get("y", 2, 0.0), get("z", 3, 0.0), get("w", 4, 1.0))
@@ -2660,52 +2717,25 @@ fn install_cinematic(lua: &Lua, g: &Table) -> mlua::Result<()> {
 }
 
 /// Векторы — таблицы с полями `x, y, z`, как их читают скрипты (`pos.x`).
+pub(crate) mod api;
+mod gun_api;
+mod body_api;
+mod vehicle_api;
+mod debug_api;
+mod profile_api;
+mod impulse_api;
+mod object_api;
+mod diagnostic_api;
+pub(crate) mod node_api;
+pub(crate) mod submarine_api;
+mod property_api;
+mod factory;
+pub(crate) mod math_api;
+pub(crate) use api::is_kind_of;
+
 const PRELUDE: &str = r#"
 __TriggerVars = {}
--- Значение переменной триггера (`Trigger::Var`) — `AIParam` (`ext_AIParamGet`): `AsInt`/`AsID`, `AsFloat`,
--- `AsString`, `AsVector`, `AsNumList` (с нуля); у пустого — 0 и пустая строка.
-local AIParamMeta = { __index = function(p, k)
-    local v = rawget(p, 1)
-    if k == "AsInt" or k == "AsID" then local n = tonumber(v) or 0; return n >= 0 and math.floor(n) or math.ceil(n) end
-    if k == "AsFloat" then return tonumber(v) or 0 end
-    if k == "AsString" then if v == nil then return "" end return tostring(v) end
-    if k == "AsVector" then if type(v) == "table" then return v end return CVector(0, 0, 0) end
-    if k == "AsNumList" then
-        local t, i = {}, 0
-        for w in string.gmatch(tostring(v or ""), "%S+") do t[i] = tonumber(w) or 0; i = i + 1 end
-        return t
-    end
-    if k == "internalTag" then return 1000 end
-    return 0
-end }
-function __AIParam(v) return setmetatable({ v }, AIParamMeta) end
 function __iter(t) if type(t) == "table" then return next, t, nil end return t end
-local VectorMeta = {}
-VectorMeta.__index = VectorMeta
-VectorMeta.__add = function(a, b) return CVector(a.x + b.x, a.y + b.y, a.z + b.z) end
-VectorMeta.__sub = function(a, b) return CVector(a.x - b.x, a.y - b.y, a.z - b.z) end
-VectorMeta.__mul = function(a, b)
-    if type(a) == "number" then return CVector(b.x * a, b.y * a, b.z * a) end
-    if type(b) == "number" then return CVector(a.x * b, a.y * b, a.z * b) end
-    return a.x * b.x + a.y * b.y + a.z * b.z
-end
-VectorMeta.__unm = function(a) return CVector(-a.x, -a.y, -a.z) end
-VectorMeta.__tostring = function(a) return "(" .. a.x .. ", " .. a.y .. ", " .. a.z .. ")" end
-function VectorMeta:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
--- `CVector::normalize`: в длину 1 на месте, вектор же и возвращается (`RotationPlayerByPoints`).
-function VectorMeta:normalize()
-    local l = self:length()
-    if l > 0 then self.x, self.y, self.z = self.x / l, self.y / l, self.z / l end
-    return self
-end
-function Quaternion(x, y, z, w)
-    if type(x) == "table" then x, y, z, w = x.x or x[1], x.y or x[2], x.z or x[3], x.w or x[4] end
-    return { x = x or 0, y = y or 0, z = z or 0, w = w or 1 }
-end
-function CVector(x, y, z)
-    if type(x) == "table" then x, y, z = x.x or x[1], x.y or x[2], x.z or x[3] end
-    return setmetatable({ x = x or 0, y = y or 0, z = z or 0 }, VectorMeta)
-end
 "#;
 
 pub struct Script {
@@ -2798,6 +2828,7 @@ impl Script {
 impl Script {
     /// Lua с загруженными скриптами игры (`core.lua`, затем `server.lua`) и триггерами карты.
     pub fn new(root: &Path, world: World, map_dir: &Path) -> Result<Self> {
+        let bindings = world.initial_bindings.clone();
         let lua = Lua::new();
         let shared = Rc::new(RefCell::new(Shared {
             world,
@@ -2809,6 +2840,7 @@ impl Script {
             console: ConsoleIo::default(),
             camera_behind: false,
             camera_to: None,
+            camera_angle: None,
             cine_root: root.to_path_buf(),
             matrices: Vec::new(),
             matrix_names: HashMap::new(),
@@ -2841,6 +2873,14 @@ impl Script {
             location_checks: Default::default(),
             world_steps: 0,
             time_scale: 1.0,
+            time_scales: [0.0, 1.0, 2.0],
+            bindings,
+            bindings_changed: false,
+            binding_resets: Vec::new(),
+            dump_scene: Vec::new(),
+            dump_sound: false,
+            graph: node_api::Graph::load(root, map_dir),
+            submarines: BTreeMap::new(),
             video: None,
             effects: Vec::new(),
             radar: RadarSettings::default(),
@@ -2962,7 +3002,13 @@ impl Script {
                         Value::Integer(n) => Var::Float(n as f32),
                         Value::Boolean(b) => Var::Float(b as i32 as f32),
                         Value::String(s) => Var::Str(text(&s.as_bytes())),
-                        Value::Table(t) => Var::Vector(glam::Vec3::new(t.get("x").unwrap_or(0.0), t.get("y").unwrap_or(0.0), t.get("z").unwrap_or(0.0))),
+                        Value::Table(t) if t.contains_key("x").unwrap_or(false) => Var::Vector(glam::Vec3::new(t.get("x").unwrap_or(0.0), t.get("y").unwrap_or(0.0), t.get("z").unwrap_or(0.0))),
+                        Value::Table(t) => Var::IdList(t.sequence_values::<i32>().flatten().collect()),
+                        Value::UserData(u) => {
+                            if let Ok(v) = u.borrow::<math_api::Vector>() { Var::Vector(v.0) }
+                            else if let Ok(q) = u.borrow::<math_api::Quaternion>() { Var::Quaternion(q.0) }
+                            else { continue }
+                        }
                         _ => continue,
                     };
                     list.push((k, var));
@@ -2999,6 +3045,8 @@ impl Script {
                         Var::Float(f) => table.set(k.as_str(), *f as f64),
                         Var::Str(s) => table.set(k.as_str(), s.as_str()),
                         Var::Vector(p) => self.lua.globals().get::<Function>("CVector").and_then(|c| c.call::<Value>((p.x, p.y, p.z))).and_then(|v| table.set(k.as_str(), v)),
+                        Var::Quaternion(q) => self.lua.globals().get::<Function>("Quaternion").and_then(|c| c.call::<Value>((q.x,q.y,q.z,q.w))).and_then(|v| table.set(k.as_str(), v)),
+                        Var::IdList(values) => self.lua.create_sequence_from(values.clone()).and_then(|v| table.set(k.as_str(), v)),
                     };
                 }
                 let _ = vars.set(t.entity, table);
@@ -3159,6 +3207,8 @@ impl Script {
             let groups = std::mem::take(&mut sh.world.weapon_groups);
             let names = std::mem::take(&mut sh.world.dynamic.names);
             sh.world = world;
+            sh.submarines.clear();
+            sh.graph.change_map(&sh.cine_root, map_dir);
             sh.world.stats = stats;
             sh.world.weapon_groups = groups;
             if sh.world.dynamic.names.is_empty() {
@@ -3206,6 +3256,21 @@ impl Script {
         let lua = &self.lua;
         lua.load(PRELUDE).set_name("пролог").exec()?;
         let g = lua.globals();
+        math_api::install(lua, &g)?;
+        g.set("IMPULSES", lua.create_userdata(Handle::Global("IMPULSES".into()))?)?;
+        // `n_GetComputerName` (globalscriptfuncs.cpp): Win32 ANSI-имя, число аргументов не проверяется.
+        g.set("GetComputerName", lua.create_function(|lua, _: Variadic<Value>| {
+            #[cfg(windows)]
+            let name = {
+                let mut buffer = [0u8; 1024];
+                let mut size = buffer.len() as u32;
+                unsafe { windows_sys::Win32::System::WindowsProgramming::GetComputerNameA(buffer.as_mut_ptr(), &mut size); }
+                buffer[..buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len())].to_vec()
+            };
+            #[cfg(not(windows))]
+            let name = std::env::var("HOSTNAME").unwrap_or_default().into_bytes();
+            lua.create_string(name)
+        })?)?;
         // `math.random` / `math.randomseed` (`lmathlib.c` Lua 5.0) на общем `rand()` движка, как в оригинале: CRT один
         // на игру и засеян временем (`srand(time)`), поэтому `random(9)` главного меню каждый запуск разный. Свой
         // `rand()` Lua 5.1 из `mlua` никто не засевает — он повторял бы одно и то же. `compat.lua` берёт
@@ -3435,6 +3500,11 @@ impl Script {
             })?,
         )?;
         install_cinematic(lua, &g)?;
+        debug_api::install(lua, &g)?;
+        profile_api::install(lua, &g)?;
+        object_api::install(lua, &g)?;
+        diagnostic_api::install(lua, &g)?;
+        node_api::install(lua, &g)?;
         // Музыка: своя музыка скрипта и возврат к музыке карты — окну (`music::Music`).
         g.set(
             "PlayCustomMusic",
@@ -3523,6 +3593,33 @@ impl Script {
         })?)?;
         g.set("SetGameSpeed", lua.create_function(|lua, speed: f32| {
             shared(lua).borrow_mut().time_scale = speed;
+            Ok(())
+        })?)?;
+        g.set("GetGameSpeed", lua.create_function(|lua, _: Variadic<Value>| Ok(shared(lua).borrow().time_scale))?)?;
+        for (index, get, set) in [
+            (0, "GetMinTimescale", "SetMinTimescale"),
+            (1, "GetNormalTimescale", "SetNormalTimescale"),
+            (2, "GetMaxTimescale", "SetMaxTimescale"),
+        ] {
+            g.set(get, lua.create_function(move |lua, _: Variadic<Value>| Ok(shared(lua).borrow().time_scales[index]))?)?;
+            g.set(set, lua.create_function(move |lua, args: Variadic<Value>| {
+                if args.len() == 1 && matches!(args[0], Value::Integer(_) | Value::Number(_)) {
+                    shared(lua).borrow_mut().time_scales[index] = num(&args[0]);
+                }
+                Ok(())
+            })?)?;
+        }
+        // Эти нативы пусты и в поставленной игре (globalscriptfuncs.cpp); результатов Lua нет.
+        for name in ["StartRendering", "IsPlayingCampaign", "ResetFogOfWar", "SetSpellBookCheated", "SetCameraZoom",
+            "SetBelongColor", "MinimapAddMark", "MinimapDelMark", "VTunePause", "VTuneResume"] {
+            g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
+        }
+        // Application::setZoom пуст, getZoom всегда возвращает 1 (m3dapp.cpp, RVA 0x5AA900/0x5AA910).
+        g.set("GetCameraZoom", lua.create_function(|_, _: Variadic<Value>| Ok(1.0))?)?;
+        g.set("SetCameraAngle", lua.create_function(|lua, args: Variadic<Value>| {
+            if args.len() == 1 && matches!(args[0], Value::Integer(_) | Value::Number(_)) {
+                shared(lua).borrow_mut().camera_angle = Some(num(&args[0]));
+            }
             Ok(())
         })?)?;
         // `SetCameraPos(место, рыск, тангаж, крен)`: оригинал только проверяет аргументы.
@@ -3663,6 +3760,8 @@ impl Script {
                 fly_path: String::new(),
                 msg_id: -1,
                 call_obj: String::new(),
+                call_event: "GE_UNKNOWN".into(),
+                call_obj_id: -1,
                 count: 0,
                 obj_ids: Vec::new(),
                 since: 0,
@@ -3852,6 +3951,7 @@ impl Script {
             let events: Vec<(String, i32, u64)> = std::mem::take(&mut sh.world.events);
             // Динамические квесты (`Town::Update`, `DynamicQuest*::Update` и их события).
             let plain: Vec<(String, i32)> = events.iter().map(|(e, id, _)| (e.clone(), *id)).collect();
+            submarine_api::update(&mut sh, dt, &plain);
             crate::dynquests::update(&mut sh, dt, deaths, &plain);
             let raised: Vec<(String, String, u64)> = events.into_iter().map(|(ev, id, seq)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default(), seq)).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
@@ -3964,6 +4064,8 @@ impl Script {
                 if t.period.is_some() && clock >= t.due {
                     t.due = clock + t.period.unwrap_or(0.0) as f64;
                     fire = Some(t.name.clone());
+                    t.call_event = "GE_TIME_PERIOD".into();
+                    t.call_obj_id = t.entity;
                 }
                 for (event, obj) in &t.events {
                     let hit = match event.as_str() {
@@ -3994,6 +4096,8 @@ impl Script {
                     };
                     if hit && fire.is_none() {
                         fire = Some(obj.clone());
+                        t.call_event = event.clone();
+                        t.call_obj_id = sh.world.find_present(obj).unwrap_or(-1);
                         // Событие локации от машины другого игрока сети (а своей там нет) — скрипт от его лица.
                         if event.contains("LOCATION") {
                             let whos: Vec<i32> = sh.world.find(obj).and_then(|loc| location_events.get(&loc)).map(|l| l.iter().filter(|(k, _)| k == event).map(|(_, w)| *w).collect()).unwrap_or_default();
@@ -4229,6 +4333,402 @@ fn find_attr(e: &xml::Element, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cheats_use_computer_name_and_keep_anticheat() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            assert(type(GetComputerName()) == 'string')
+            assert(#GetComputerName() > 0)
+            assert(GetComputerName() == GetComputerName('ignored', 123))
+            local before = GetPlayerMoney()
+            anticheat = 0
+            GiveMoney(1234)
+            assert(GetPlayerMoney() == before + 1234)
+            god(1)
+            assert(GetPlayerVehicle():getGodMode())
+            god(0)
+            assert(not GetPlayerVehicle():getGodMode())
+        "#).exec().unwrap();
+        assert!(script.shared.borrow().report.errors.is_empty());
+    }
+
+    #[test]
+    fn native_timescales_and_properties() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            assert(GetMinTimescale() == 0 and GetNormalTimescale() == 1 and GetMaxTimescale() == 2)
+            SetMinTimescale(0.25) SetNormalTimescale(1.5) SetMaxTimescale(3)
+            assert(GetMinTimescale() == 0.25 and GetNormalTimescale() == 1.5 and GetMaxTimescale() == 3)
+            SetGameSpeed(0.5) assert(GetGameSpeed() == 0.5)
+            local v = GetPlayerVehicle()
+            assert(v:GetPropertyId('Belong') == 0)
+            assert(v:GetPropertyId('missing') == -1)
+            assert(v:GetPropertyById(0).AsInt == v:GetBelong())
+            assert(v:IsKindOf('Vehicle') == 1 and v:IsKindOf('ComplexPhysicObj') == 1)
+            assert(v:IsKindOf('Obj') == 1 and v:IsKindOf('Object') == 1)
+            assert(v:IsKindOf('Gun') == nil and v:IsKindOf('vehicle') == nil)
+            assert(math.abs(v:GetDirection():length() - 1) < 0.0001)
+            local cabin = v:GetCabin()
+            assert(cabin == v:GetPartByName('CABIN'))
+            local id = cabin:GetPropertyId('MaxSpeed')
+            assert(id == 23)
+            cabin:SetPropertyById(id, 25)
+            assert(cabin:GetPropertyById(id).AsFloat == 25)
+            cabin:SetPropertyById(id, __AIParam(30))
+            assert(cabin:GetPropertyById(id).AsFloat == 30)
+            local detached = v:TakeOffPart('CABIN')
+            assert(detached == cabin)
+            assert(v:GetCabin() == nil and v:GetPartByName('CABIN') == nil)
+            v:SetPartByName('CABIN', detached)
+            assert(v:GetCabin() == cabin)
+            GetCinematic():SetFolder('data/maps/r1m1')
+            assert(GetCinematic():GetFolder() == 'data/maps/r1m1/')
+            SetCameraZoom(2) assert(GetCameraZoom() == 1)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn native_trigger_events_and_repository() {
+        let (_, script) = r1m1();
+        let trigger = script.shared.borrow().triggers[0].entity;
+        script.globals().set("tested_trigger", object(&script.lua, Some(trigger)).unwrap()).unwrap();
+        let workshop = script.shared.borrow().world.counters.keys().find(|(_, c)| *c == crate::world::Counter::GunsAndGadgets).unwrap().0;
+        script.globals().set("tested_workshop", object(&script.lua, Some(workshop)).unwrap()).unwrap();
+        script.lua.load(r#"
+            local t = tested_trigger
+            t:AddEvent('GE_OBJECT_DIE', 'First')
+            t:AddEvent('GE_OBJECT_DIE', 'Second')
+            t:DelEventObj('GE_OBJECT_DIE', 'First')
+            assert(t:GetCallObjId() == -1)
+            assert(t:GetCallEvent() == 'GE_UNKNOWN')
+            local r = tested_workshop:GetRepositoryByType(3)
+            assert(r == tested_workshop:GetRepositoryByTypename('GunsAndGadgets'))
+            assert(tested_workshop:GetRepositoryByType(99) == nil)
+            assert(tested_workshop:GetRepositoryByTypename('bad') == nil)
+            assert(r:IsKindOf('GeomRepository') == 1)
+            assert(r:CanPlaceItems('hornet01', 1) == 1)
+            assert(r:AddItems('hornet01', 1) == 1)
+            assert(r:HasAmountOfItems('hornet01', 1) == 1)
+            assert(r:RemoveItems('hornet01', 1) == 1)
+        "#).exec().unwrap();
+        let sh = script.shared.borrow();
+        let t = &sh.triggers[0];
+        assert!(!t.events.iter().any(|(e, o)| e == "GE_OBJECT_DIE" && o == "First"));
+        assert!(t.events.iter().any(|(e, o)| e == "GE_OBJECT_DIE" && o == "Second"));
+    }
+
+    #[test]
+    fn gun_natives_change_runtime_not_pool_capacity() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local v = GetPlayerVehicle()
+            v:SetNewPart('CABIN_SMALL_GUN', 'hornet01')
+            local g = v:GetPartByName('CABIN_SMALL_GUN')
+            local capacity = g:GetProperty('ShellsInPool').AsInt
+            local charge = g:GetProperty('ChargeSize').AsInt
+            g:SetShellsInPool(17)
+            g:SetShellsInCurrentCharge(100000)
+            assert(g:GetShellsInPool() == 17)
+            assert(g:GetProperty('ShellsInPool').AsInt == capacity)
+            assert(g:GetShellsInCurrentCharge() == charge)
+            g:SetShellsInCurrentCharge(0)
+            assert(g:GetShellsInCurrentCharge() == 0)
+            g:SetChargeState(7) assert(g:GetChargeState() == 7)
+            g:SetChargeState(1) assert(g:GetChargeState() == 1)
+            g:SetChargeState(0) assert(g:GetChargeState() == 0)
+            local a = CreateVehicleEx('Sml301','NativeGunAI',CVector(200,300,200),1002)
+            local ag = a:GetPartByName('CABIN_SMALL_GUN')
+            assert(ag ~= nil)
+            ag:SetShellsInPool(9) ag:SetShellsInCurrentCharge(0)
+            assert(ag:GetShellsInPool() == 9 and ag:GetShellsInCurrentCharge() == 0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn native_original_export_catalog_has_class_handlers() {
+        use mlua::ObjectLike;
+        let (_, script) = r1m1();
+        for line in include_str!("script/exports.tsv").lines() {
+            let columns: Vec<_> = line.split('\t').collect();
+            if columns[0] == "GLOBAL" {
+                let value: Value = script.lua.globals().get(columns[1]).unwrap();
+                assert!(!matches!(value, Value::Nil), "global {}", columns[1]);
+                continue;
+            }
+            let (class, key) = columns[1].split_once(':').unwrap();
+            if matches!(class, "SgNode" | "Static2DPath" | "DecisionMatrix") {
+                let make: Function = script.lua.globals().get("CreateObjectByClassName").unwrap();
+                let object: AnyUserData = make.call(class).unwrap();
+                let method: Value = object.get(key).unwrap();
+                assert!(matches!(method, Value::Function(_)), "{class}:{key}");
+                continue;
+            }
+            let global = match class {
+                "AIManager" => Some("g_AIManager"), "CinemaPanel" => Some("g_CinemaPanel"),
+                "Cinematic" => Some("Cinematic"), "GameImpulse" => Some("IMPULSES"), "IConsole" => Some("console"),
+                "JournalWnd" => Some("Journal"), "Level" => Some("CurrentLevel"),
+                "MainGameInterfaceWnd" => Some("MainGameInterface"), "ObjContainer" => Some("g_ObjContainer"),
+                "QuestStateManager" => Some("g_QuestStateManager"), "RadarWnd" => Some("Radar"),
+                "ConversationWnd" | "HelpManager" | "LevelInfoManager" | "MotherPanel" | "MsgManager" | "RepliesManager" |
+                "SavesManager" | "TalkWithNpcDlg" | "TownDlg" | "WeaponGroupManager" => Some(class), _ => None,
+            };
+            let handle = if let Some(global) = global { Handle::Global(global.into()) } else {
+                let class = if class == "ComplexPhysicObj" { "Vehicle" } else { class };
+                let mut sh = script.shared.borrow_mut();
+                let kind = if class == "Trigger" { Kind::Trigger(0) } else { crate::world::kind_of_class(class) };
+                let id = sh.world.add(Entity::new("".into(), "".into(), class.into(), kind, -1, None));
+                Handle::Entity(id)
+            };
+            super::method(&script.lua, handle, key).unwrap();
+        }
+        assert!(script.shared.borrow().report.missing_methods.is_empty(), "{:?}", script.shared.borrow().report.missing_methods);
+    }
+
+    #[test]
+    fn native_math_values_match_original_operations() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local v=CVector(3,4,0)
+            assert(type(v)=='userdata' and v.internalTag==1001 and v:lengthSq()==25)
+            local n=v:normalize()
+            assert(v.x==3 and math.abs(n.x-0.6)<0.00001)
+            assert(v:dot(CVector(1,2,3))==11 and v:cross(CVector(0,0,1)).x==4)
+            assert(not pcall(function() return v*v end))
+            assert(v:zero()==v and v.x==0 and v:one()==v and v.z==1)
+            local q=Quaternion()
+            assert(type(q)=='userdata' and q.internalTag==1003 and q.w==0)
+            assert(q:Identity()==q and q.w==1)
+            assert(q:RotY(0.4)==0.4 and math.abs(q.y-math.sin(0.2))<0.00001)
+            local identity=q*q:getInversed()
+            assert(math.abs(identity.w-1)<0.00001)
+            q:FromAxisAngle(CVector(2,0,0),math.pi)
+            assert(math.abs(q.x-2)<0.00001)
+            assert(tostring(CVector(1,2,3))=='(1.000, 2.000, 3.000)')
+            local a,b=__AIParam(1),__AIParam(2)
+            assert(a:Cmp(b)==-1 and a<b and not(a<=b))
+            a.AsFloat=3
+            assert(a.AsFloat==3 and a:Cmp(b)==1 and a<=b)
+            assert(__AIParam(nil).AsInt==-1)
+            assert(__AIParam('12 34 56').AsVector.z==56)
+            local list=__AIParam({10,20,30}).AsNumList
+            assert(list[0]==10 and list[2]==30)
+            assert(type(__AIParam(CVector(1,2,3)).AsRange)=='userdata')
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn native_factory_instances_and_property_catalog() {
+        let (_, script) = r1m1();
+        let before = script.shared.borrow().radar.nav_points;
+        script.lua.load(r#"
+            local radar = GET_GLOBAL_OBJECT('Radar')
+            assert(radar:GetClassName() == 'RadarWnd' and radar:IsKindOf('Object'))
+            radar:SetTest(17)
+            local own = CreateObjectByClassName('RadarWnd')
+            assert(own:GetClassName() == 'RadarWnd')
+            own:AllowNavPoints(0)
+            local level = CreateObjectByClassName('Level')
+            assert(level:GetLevelName() == '' and level:GetLandSize() == 0)
+            local wnd = CreateObjectByClassName('ButtonWnd')
+            assert(wnd and wnd:IsKindOf('Wnd'))
+            assert(CreateObjectByClassName('Vehicle') == nil)
+            local container = CreateObjectByClassName('ObjContainer')
+            assert(container:size() == 0)
+            local proto = container:GetPrototypeId('Sml301')
+            local id = container:CreateNewObject(proto, 'LocalVehicle', -1, 1002)
+            local v = container:GetEntityByObjId(id)
+            assert(v and v:GetName() == 'LocalVehicle' and v:IsKindOf('Vehicle'))
+            v:SetProperty('DriftCoeff', 0.25)
+            assert(v:GetPropertyById(12).AsFloat == 0.25)
+            local pos = GetPlayerVehicle():GetPosition()
+            GetPlayerVehicle():SetPropertyById(4, __AIParam(CVector(pos.x+1,pos.y,pos.z)))
+            assert(GetPlayerVehicle():GetPropertyById(4).AsVector.x == pos.x+1)
+        "#).exec().unwrap();
+        let sh = script.shared.borrow();
+        assert_eq!(sh.radar.test, 17);
+        assert_eq!(sh.radar.nav_points, before);
+        assert!(sh.world.find("LocalVehicle").is_none());
+        assert!(sh.report.missing.is_empty() && sh.report.missing_methods.is_empty());
+    }
+
+    #[test]
+    fn native_scene_nodes_and_ai_parts() {
+        let (_, script) = r1m1();
+        let model = script.shared.borrow().graph.models.iter().filter(|(_, c)| *c == "SgGameUnitNode").map(|(m, _)| m.clone()).min().unwrap();
+        script.lua.globals().set("api_model", model).unwrap();
+        script.lua.load(r#"
+            local n = CreateNodeTTLed(api_model, CVector(1,2,3), Quaternion(), 250, 'ApiNode')
+            assert(n and n:IsKindOf('SgNode') and n:GetOrigin().z == 3)
+            assert(GetNodeByName('ApiNode') == n)
+            assert(RemoveNode(n) == 1 and GetNodeByName('ApiNode') == nil)
+            assert(CreateNodeTTLed('__missing', CVector(), Quaternion(), 10) == nil)
+            local a = CreateVehicleEx('Sml301', 'ApiPartsAI', CVector(100,300,100), 1002)
+            assert(a:SetNewPart('CABIN_SMALL_GUN', 'hornet01'))
+            local gun = a:GetPartByName('CABIN_SMALL_GUN')
+            assert(gun and gun:GetPrototypeName() == 'hornet01')
+            local detached = a:TakeOffPart('CABIN_SMALL_GUN')
+            assert(detached == gun and a:GetPartByName('CABIN_SMALL_GUN') == nil)
+            a:SetPartByName('CABIN_SMALL_GUN', detached)
+            assert(a:GetPartByName('CABIN_SMALL_GUN') == gun)
+        "#).exec().unwrap();
+        assert!(script.shared.borrow().report.missing_methods.is_empty());
+    }
+
+    #[test]
+    fn native_submarine_moves_opens_and_boards() {
+        let (game, script) = r1m1();
+        let id = {
+            let mut sh = script.shared.borrow_mut();
+            sh.world.classes.insert("apisubmarine".into(), "Submarine".into());
+            let mut props = submarine_api::Props::load(&game, "apisubmarine");
+            props.speed = 5.0; props.acceleration = 2.0;
+            sh.world.submarine_prototypes.insert("apisubmarine".into(), props);
+            let id = sh.world.create("ApiSubmarine"); sh.world.rename(id, "ApiSubmarine");
+            let mut node = xml::Element::new("Object");
+            node.set("PlacePosition", "0 0 0").set("PortPosition", "0 0 10").set("NextMap", "r1m2").set("NextMapLocation", "FromR1M1");
+            sh.world.src.insert(id, node); sh.cine_events.clear();
+            id
+        };
+        script.lua.load(r#"
+            local s = getObj('ApiSubmarine')
+            s:InitPosition()
+            assert(s:GetPosition().z == 0 and s:GetPropertyId('PortPosition') == 76)
+            assert(s:GetPropertyById(76).AsVector.z == 10)
+            s:StartMotionToPort()
+        "#).exec().unwrap();
+        let mut sh = script.shared.borrow_mut();
+        for _ in 0..1200 { submarine_api::update(&mut sh, 1.0/60.0, &[]); }
+        assert!((sh.world.get(id).unwrap().pos.z - 10.0).abs() < 0.001);
+        let vehicle = sh.world.player_vehicle().unwrap();
+        assert!(sh.world.commands.iter().any(|c| matches!(c, Command::ExternalPath(v, _) if *v == vehicle)));
+        submarine_api::update(&mut sh, 0.0, &[("GE_TARGET_REACHED".into(), vehicle)]);
+        assert_eq!(sh.passage.as_ref().unwrap().map, "r1m2");
+        assert!(!sh.passage.as_ref().unwrap().immediate);
+    }
+
+    #[test]
+    fn native_factory_and_town_caravan() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local p = CreateObjectByClassName('Static2DPath')
+            p:Push(3, 4) p:Push(5, 6)
+            assert(p:GetCount() == 2 and p:GetX(0) == 3 and p:GetY(1) == 6)
+            p:Remove(0)
+            assert(p:GetCount() == 1 and p:GetX(0) == 5 and p:IsKindOf('Object'))
+            local town = getObj('TheTown')
+            assert(town:SpawnCaravanToLocation('__missing_location') == nil)
+            local team = town:SpawnCaravanToLocation('TheOilVillage_enter')
+            assert(team and team:GetName() == 'TheTown_Caravan0')
+            assert(not pcall(function() town:GetChild(0) end))
+        "#).exec().unwrap();
+        let sh = script.shared.borrow();
+        let team = sh.world.find("TheTown_Caravan0").unwrap();
+        assert_eq!(sh.world.get(team).unwrap().parent, sh.world.find("TheTown"));
+        assert!(sh.ais.contains_key(&team));
+        assert!(sh.world.dynamic.caravans.iter().any(|ask| ask.team == team));
+        assert!(sh.report.missing_methods.is_empty());
+    }
+
+    #[test]
+    fn native_body_velocities_roundtrip() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local v = GetPlayerVehicle()
+            v:SetAngularVelocity(CVector(0.1, 0.2, 0.3))
+            local a = v:GetAngularVelocity()
+            assert(math.abs(a.y - 0.2) < 0.0001)
+            v:SetLinearVelocity(CVector(2, 3, 4))
+            assert(v:GetLinearVelocity().z == 4)
+            v:SetUpdatingByODE(false)
+            v:SetUpdatingByODE(true)
+        "#).exec().unwrap();
+        assert!(script.shared.borrow().report.missing_methods.is_empty());
+    }
+
+    #[test]
+    fn native_vehicle_controls_and_visibility() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local v = GetPlayerVehicle()
+            v:SetThrottle(0.7)
+            v:SetThrottle(2)
+            assert(math.abs(v:GetThrottle() - 0.7) < 0.0001)
+            v:SetSteer(1.2)
+            assert(math.abs(v:GetSteer() - 1.2) < 0.0001)
+            v:SetHorn(1) assert(v:GetHorn() == 1)
+            v:SetHorn(0) assert(v:GetHorn() == nil)
+            v:SetInvisible()
+            v:FireFromWeaponCustom(1, CVector(100, 300, 200))
+        "#).exec().unwrap();
+        {
+            let sh = script.shared.borrow();
+            let v = sh.world.player_vehicle().unwrap();
+            assert!(sh.world.invisible.contains(&v));
+            assert_eq!(sh.world.fire_points[&v], (true, Vec3::new(100.0, 300.0, 200.0)));
+        }
+        script.lua.load("GetPlayerVehicle():SetVisible(); GetPlayerVehicle():FireFromWeaponCustom(0, CVector(0,0,0))").exec().unwrap();
+        let sh = script.shared.borrow();
+        let v = sh.world.player_vehicle().unwrap();
+        assert!(!sh.world.invisible.contains(&v));
+        assert!(!sh.world.fire_points[&v].0);
+        assert!(sh.report.missing_methods.is_empty());
+    }
+
+    #[test]
+    fn legacy_profile_natives_preserve_original_types_and_persist() {
+        let (_, script) = r1m1();
+        let temp = std::env::temp_dir().join(format!("exm179-legacy-profile-{}", std::process::id()));
+        std::fs::create_dir_all(temp.join("data/profiles/Test")).unwrap();
+        std::fs::write(temp.join("data/config.cfg"), "profile=\"Test\"\n").unwrap();
+        let source = temp.join("data/profiles/Test/profile.xml");
+        let original = b"<Profile><Params><Param Id=\"PP_MOTION_BLUR_ALPHA\"><Value GAIParam_Value=\"0.25\" /></Param></Params></Profile>";
+        std::fs::write(&source, original).unwrap();
+        script.shared.borrow_mut().cine_root = temp.clone();
+        script.lua.load(r#"
+            assert(GetProfileMotionBlur() == nil and GetProfileBloom() == nil)
+            assert(GetProfileMotionBlurAlpha() == 0.25)
+            SetProfileMotionBlur(1) assert(GetProfileMotionBlur() == nil)
+            SetProfileMotionBlur(true) assert(GetProfileMotionBlur() == 1)
+            SetProfileBloom(true) assert(GetProfileBloom() == 1)
+            SetProfileMotionBlurAlpha(0.9) assert(GetProfileMotionBlurAlpha() == 0.25)
+            SetProfileMotionBlurAlpha(true) assert(GetProfileMotionBlurAlpha() == 0)
+        "#).exec().unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        profile_api::install(&script.lua, &script.globals()).unwrap();
+        script.lua.load("assert(GetProfileBloom() == 1 and GetProfileMotionBlur() == 1 and GetProfileMotionBlurAlpha() == 0)").exec().unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn native_impulses_load_bind_unbind_and_save_without_changing_data() {
+        let (_, script) = r1m1();
+        let temp = std::env::temp_dir().join(format!("exm179-bindings-{}", std::process::id()));
+        std::fs::create_dir_all(temp.join("data/profiles/Test")).unwrap();
+        std::fs::create_dir_all(temp.join("data/scripts")).unwrap();
+        std::fs::write(temp.join("data/config.cfg"), "profile=\"Test\"\n").unwrap();
+        std::fs::write(temp.join("data/profiles/Test/profile.xml"), "<Profile/>").unwrap();
+        let original = b"IMPULSES:UnbindAll()\nassert(type(GetComputerName()) == 'string')\nIMPULSES:BindKey1('GS_GAME','KEY_A','IM_CAR_LIGHTS')\n";
+        let source = temp.join("data/scripts/defaultkeybindings.lua");
+        std::fs::write(&source, original).unwrap();
+        script.shared.borrow_mut().cine_root = temp.clone();
+        script.lua.load(r#"
+            assert(IMPULSES:LoadFromDefaults() == 1)
+            assert(IMPULSES:BindKey2('GS_GAME','KEY_CONTROL','KEY_A','IM_CAR_HORN') == 1)
+            assert(IMPULSES:BindKey1('bad','KEY_A','IM_CAR_HORN') == 0)
+            assert(IMPULSES:SaveToProfile() == 1)
+            IMPULSES:UnbindAll()
+            assert(IMPULSES:LoadFromProfile() == 1)
+            assert(IMPULSES:UnbindKey1('GS_GAME','KEY_A','IM_CAR_HORN') == 1)
+            assert(IMPULSES:SaveToDefaults() == 1)
+        "#).exec().unwrap();
+        let sh = script.shared.borrow();
+        assert_eq!(sh.bindings.list.len(), 1);
+        assert_eq!(sh.bindings.list[0].impulse, "IM_CAR_LIGHTS");
+        assert!(sh.binding_resets.iter().any(|r| r.as_deref() == Some("IM_CAR_HORN")));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(temp.join("exm_profile/defaultkeybindings.lua").is_file());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
     use super::*;
     use crate::game::Game;
 

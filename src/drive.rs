@@ -31,6 +31,8 @@ mod netpass;
 mod netplace;
 mod netops;
 mod netturrets;
+mod nodes;
+mod refit;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -201,6 +203,9 @@ struct Gun {
     shells: u32,
     pool: Option<u32>,
     charging: Option<f32>,
+    /// SetChargeState допускает любое целое; таймер сохраняется и при выключенной перезарядке.
+    charge_state_override: Option<i32>,
+    saved_charge_time: f32,
     /// Из какого дула следующий выстрел; счётчик пуль до трассера; сколько ракет залпа осталось.
     muzzle: usize,
     tracer: u32,
@@ -219,8 +224,21 @@ struct Gun {
 }
 
 impl Gun {
+    fn charge_state(&self) -> i32 { self.charge_state_override.unwrap_or(self.charging.is_some() as i32) }
+
+    fn set_script_state(&mut self, prop: world::GunProperty, value: i32) {
+        match prop {
+            world::GunProperty::Charge => self.shells = (value as u32).min(self.spec.charge_size),
+            world::GunProperty::Pool => if self.pool.is_some() { self.pool = Some(value as u32); },
+            world::GunProperty::State => {
+                self.saved_charge_time = self.charging.unwrap_or(self.saved_charge_time);
+                self.charge_state_override = (!matches!(value, 0 | 1)).then_some(value);
+                self.charging = (value == 1).then_some(self.saved_charge_time);
+            }
+        }
+    }
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None, pending_elapsed: None, shift: Vec3::ZERO }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None, pending_elapsed: None, shift: Vec3::ZERO }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
@@ -327,6 +345,7 @@ impl Gun {
         self.since_shot += physics::STEP;
         let Some(time) = self.charging.as_mut() else { return };
         *time += physics::STEP;
+        self.saved_charge_time = *time;
         if *time > self.spec.recharging_time {
             match self.pool.as_mut() {
                 Some(pool) => {
@@ -353,12 +372,14 @@ impl Gun {
             return false;
         }
         self.charging = Some(0.0);
+        self.charge_state_override = None;
+        self.saved_charge_time = 0.0;
         true
     }
 
     /// Можно ли стрелять (`Gun::CanFire`); `durable` — прочность орудия не на нуле.
     fn can_fire(&self, durable: bool) -> bool {
-        self.charging.is_none() && self.shells > 0 && (self.spec.ignore_stops || self.reachable) && durable
+        self.charge_state() == 0 && self.shells > 0 && (self.spec.ignore_stops || self.reachable) && durable
     }
 
     /// Выстрел, если подошёл темп (`Gun::_DoFire`): расход обоймы и переход к следующему дулу.
@@ -374,6 +395,7 @@ impl Gun {
                 self.shells = self.spec.charge_size;
             } else if self.pool.is_none_or(|p| p > 0) {
                 self.charging = Some(0.0);
+                self.saved_charge_time = 0.0;
             }
         }
         self.since_shot = 0.0;
@@ -538,6 +560,9 @@ pub struct Unit {
     pub hitch: (Option<Vec3>, Option<Vec3>),
     /// Спрятана (`Vehicle::ShowVehicle(false)`: команда замерла) — не рисуется, тело выключено, в бою её нет.
     pub hidden: bool,
+    script_hidden: bool,
+    frozen: bool,
+    script_horn: bool,
     /// Скорость и момент кабины, с которыми машина собрана (м/с, Н·м), и крейсерская скорость (`m_cruisingSpeed`).
     base_speed: f32,
     base_torque: f32,
@@ -808,6 +833,9 @@ impl Unit {
             car,
             hitch: (spec.hitch_basket, spec.hitch_chassis),
             hidden: false,
+            script_hidden: false,
+            frozen: false,
+            script_horn: false,
             base_speed: spec.max_speed / 3.6,
             base_torque: spec.engine.max_torque,
             cruising: spec.max_speed / 3.6,
@@ -2328,6 +2356,7 @@ pub struct Drive {
     path_index: i32,
     custom: std::collections::HashSet<i32>,
     throttles: HashMap<i32, f32>,
+    steers: HashMap<i32, f32>,
     /// Педали игрока, которые держит машина, пока идёт катсцена: `Controls` в ней не зовётся, и у
     /// машины остаётся последнее (`SetThrottle` скриптов его меняет).
     held: physics::Input,
@@ -2386,6 +2415,7 @@ pub struct Drive {
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
+    script_nodes: nodes::Nodes,
     /// Фонари `LightObj` по объекту реестра (`Renderer::add_lamp`) и снятые до кадра.
     placed_lamps: HashMap<i32, u64>,
     lamps_out: Vec<u64>,
@@ -2817,6 +2847,7 @@ impl Drive {
             path_index: 0,
             custom: Default::default(),
             throttles: HashMap::new(),
+            steers: HashMap::new(),
             held: physics::Input::default(),
             cine_owned: false,
             skip_intro: None,
@@ -2855,6 +2886,7 @@ impl Drive {
             quiet_effects: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
+            script_nodes: nodes::Nodes::default(),
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
             day_cycle: true,
@@ -2986,6 +3018,15 @@ impl Drive {
         sh.world.speed_now = now;
     }
 
+    /// Тело любого PhysicObj: машина, пустышка/пешеход или сорванный ломаемый объект.
+    fn script_body(&self, id: i32) -> Option<physics::RigidBodyHandle> {
+        if let Some(body) = self.who_of(id).and_then(|who| self.unit(who)).map(|u| u.car.body()) { return Some(body) }
+        self.moving_solids.get(&id).or_else(|| self.walker_bodies.get(&id)).copied().or_else(|| {
+            let name = self.script.as_ref()?.shared.borrow().world.get(id)?.name.clone();
+            self.breakable_objects.iter().find(|(_, n)| **n == name).and_then(|(&p, _)| self.physics.breakable_body(p))
+        })
+    }
+
     /// Машины замерших команд прячутся, оттаявших — возвращаются (`Team::SetTeamFrozen` → `ShowVehicle`).
     fn sync_frozen(&mut self) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
@@ -2998,14 +3039,17 @@ impl Drive {
             }
             let frozen = guest || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
             let u = &mut self.others[i];
-            if u.hidden == frozen || u.dead {
-                continue;
-            }
-            u.hidden = frozen;
-            if frozen {
-                self.physics.disable_car(&u.car);
-            } else {
-                self.physics.enable_car(&u.car);
+            if u.dead { continue }
+            let invisible = self.entities.get(i + 1).copied().flatten().is_some_and(|id| sh.world.invisible.contains(&id));
+            let visibility_changed = u.script_hidden != invisible;
+            u.script_hidden = invisible;
+            u.hidden = frozen || invisible;
+            if u.frozen != frozen {
+                u.frozen = frozen;
+                if frozen { self.physics.disable_car(&u.car); } else { self.physics.enable_car(&u.car); }
+                if !frozen && invisible { self.physics.set_car_solid(&u.car, false); }
+            } else if visibility_changed && !frozen {
+                self.physics.set_car_solid(&u.car, !invisible);
             }
         }
     }
@@ -3845,7 +3889,7 @@ impl Drive {
     /// Гудок машины игрока (`Vehicle::SetHorn`: `HornSound` прототипа машины с петлёй на шасси), пока держится клавиша
     /// и машина едет сама (не по внешнему пути, жива, не в городе).
     pub fn horn_sound(&self, game: &Game) -> Option<(String, Vec3)> {
-        let on = self.horn_held && !self.player.dead && self.in_town.is_none() && !self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id));
+        let on = !self.player.hidden && (self.player.script_horn || (self.horn_held && !self.player.dead && self.in_town.is_none() && !self.entity_of(Who::Player).is_some_and(|id| self.ext_paths.contains_key(&id))));
         let name = game.prototype_attr(&self.player.prototype, "HornSound").map(str::trim).filter(|n| on && !n.is_empty())?;
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
@@ -4099,6 +4143,7 @@ impl Drive {
         }
         let cinematic = self.cinematic_mode();
         if !cinematic {
+            self.player.script_horn = false;
             self.held = keys;
         }
         if self.ext_paths.contains_key(&self.entities.first().copied().flatten().unwrap_or(-1)) {
@@ -6059,6 +6104,20 @@ impl Drive {
         let mut dead_vehicles = Vec::new();
         {
             let mut sh = script.shared.borrow_mut();
+            for (&id, &body) in self.moving_solids.iter().chain(self.walker_bodies.iter()) {
+                let (v, angular) = self.physics.body_velocities(body);
+                sh.world.velocities.insert(id, v);
+                sh.world.angular_velocities.insert(id, angular);
+                sh.world.body_debug.insert(id, self.physics.body_debug(body));
+            }
+            for (&placement, name) in &self.breakable_objects {
+                if let (Some(id), Some(body)) = (sh.world.find_present(name), self.physics.breakable_body(placement)) {
+                    let (v, angular) = self.physics.body_velocities(body);
+                    sh.world.velocities.insert(id, v);
+                    sh.world.angular_velocities.insert(id, angular);
+                sh.world.body_debug.insert(id, self.physics.body_debug(body));
+                }
+            }
             // Силы машин (`GetSchwarz`) для наград поручений: игрока — каждый шаг, прочих — раз в
             // секунду (и сразу, пока их нет).
             let all = sh.world.schwarz.is_empty() || (self.clock - physics::STEP as f64).floor() != self.clock.floor();
@@ -6073,7 +6132,34 @@ impl Drive {
                 let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
                 let place = self.physics.car_transform(&unit.car);
                 // Скорость тела для `GetLinearVelocity` скриптов (№162: караваны мода Revision меряют, не застряли ли).
+                if !sh.world.parts_changed.contains(&id) {
+                    let parts: std::collections::BTreeMap<_, _> = unit.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.role != Role::Detail)
+                        .map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
+                    sh.world.live_parts.insert(id, parts.into_iter().collect());
+                }
                 sh.world.velocities.insert(id, self.physics.body_velocity(unit.car.body()));
+                sh.world.angular_velocities.insert(id, self.physics.body_velocities(unit.car.body()).1);
+                sh.world.body_debug.insert(id, self.physics.body_debug(unit.car.body()));
+                if !sh.world.commands.iter().chain(self.deferred.iter()).any(|c| matches!(c, Command::Throttle(v, _) | Command::Steer(v, _) | Command::Horn(v, _) if *v == id)) {
+                    let throttle = if n == 0 { self.held.throttle } else { unit.car.pilot.map_or(0.0, |i| i.throttle) };
+                    sh.world.vehicle_controls.insert(id, (throttle, unit.car.requested_steer(), unit.script_horn || (n == 0 && self.horn_held)));
+                }
+                for (gi, g) in unit.guns.iter().enumerate() {
+                    if unit.guns[..gi].iter().any(|o| o.spec.slot == g.spec.slot) { continue }
+                    if sh.world.commands.iter().chain(self.deferred.iter()).any(|c| matches!(c, Command::GunState(v, slot, _, _) if *v == id && *slot == g.spec.slot)) { continue }
+                    let key = (id, g.spec.slot.clone());
+                    let proto = sh.world.get(id).and_then(|e| sh.world.default_parts.get(&e.prototype.to_ascii_lowercase())).and_then(|ps| ps.iter().find(|(s, _)| *s == g.spec.slot)).map(|(_, p)| p.as_str()).unwrap_or("");
+                    let fallback = crate::affix::default(&sh.world, proto, crate::affix::SHELLS_IN_POOL).map_or(0, |v| v.0 as u32);
+                    let saved_pool = sh.world.part_in(id, &g.spec.slot).and_then(|p| sh.world.props.get(&p)).and_then(|p| p.shells).map(|p| p.0);
+                    let pool = g.pool.unwrap_or_else(|| sh.world.gun_runtime.get(&key).map(|s| s.pool).or(saved_pool).unwrap_or(fallback));
+                    // Первая половинка составного орудия владеет общим скриптовым состоянием.
+                    {
+                        sh.world.gun_runtime.insert((id, g.spec.slot.clone()), world::GunRuntime {
+                            charge: g.shells, pool, state: g.charge_state(), elapsed: g.charging.unwrap_or(g.saved_charge_time),
+                        });
+                    }
+                }
+
                 // Живая прочность частей машин ИИ для `GetCabin():GetProperty("Durability")` (у игрока части — объекты
                 // реестра со своей прочностью); раз в секунду, как силы машин выше — до первой записи скрипт видит прочность
                 // прототипа и заданное им самим.
@@ -6086,7 +6172,7 @@ impl Drive {
                 e.pos = place.w_axis.truncate();
                 e.rot = Quat::from_mat4(&place);
                 // Ждущая пересборки машина игрока (сменили части, починили) берёт числа из реестра.
-                let pending = n == 0 && sh.world.parts_changed.contains(&id);
+                let pending = sh.world.parts_changed.contains(&id);
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 if !pending {
                     e.health = Some((unit.health.max(0.0), unit.max_health));
@@ -6102,7 +6188,7 @@ impl Drive {
                     deaths.push(e.name.clone());
                     dead_vehicles.push(id);
                 }
-                if n == 0 && !pending {
+                if !pending && (n == 0 || !sh.world.parts_of(id).is_empty()) {
                     store_parts(unit, &mut sh.world, id);
                     sh.world.fuel.insert(id, (unit.car.fuel, unit.car.max_fuel()));
                 }
@@ -6234,7 +6320,7 @@ impl Drive {
             let input = if self.ext_paths.contains_key(&id) {
                 self.ext_path_input(who)
             } else if self.custom.contains(&id) {
-                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: 0.0, handbrake: false, auto_brake: false })
+                self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: self.steers.get(&id).copied().unwrap_or(0.0) / physics::FULL_STEER, handbrake: false, auto_brake: false })
             } else {
                 continue;
             };
@@ -6391,15 +6477,51 @@ impl Drive {
                 }
                 // `Vehicle::SetSteer` машине игрока — в педали, которые она держит в катсцене (главное меню мода Revision
                 // доворачивает витринную машину, №162); у машин ИИ руль каждый шаг ставит водитель.
+                Command::GunState(id, slot, prop, value) => {
+                    let elapsed = self.script.as_ref().and_then(|s| s.shared.borrow().world.gun_runtime.get(&(id, slot.clone())).map(|r| r.elapsed));
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) {
+                        // Составная установка делегирует первой половинке, как CompoundGun::_GetFirstGun.
+                        if let Some(g) = u.guns.iter_mut().find(|g| g.spec.slot == slot) {
+                            if let Some(t) = elapsed.filter(|_| matches!(prop, world::GunProperty::State)) { g.saved_charge_time = t; }
+                            g.set_script_state(prop, value);
+                        }
+                    }
+                }
                 Command::Steer(id, v) => {
-                    if self.who_of(id) == Some(Who::Player) {
-                        self.held.steer = v.clamp(-1.0, 1.0);
+                    self.steers.insert(id, v);
+                    if self.who_of(id) == Some(Who::Player) { self.held.steer = v / physics::FULL_STEER; }
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) { u.car.set_script_steer(v); }
+                }
+                Command::Horn(id, on) => {
+                    if let Some(u) = self.who_of(id).and_then(|w| self.unit_mut(w)) { u.script_horn = on; }
+                    if !on && self.entity_of(Who::Player) == Some(id) { self.horn(level); }
+                }
+                Command::Visible(id, show) => {
+                    let who = self.who_of(id);
+                    if let Some(u) = who.and_then(|w| self.unit_mut(w)) {
+                        u.script_hidden = !show;
+                        u.hidden = u.frozen || !show;
+                    }
+                    match who {
+                        Some(Who::Player) => self.physics.set_car_solid(&self.player.car, show && !self.player.frozen),
+                        Some(Who::Other(i)) => self.physics.set_car_solid(&self.others[i].car, show && !self.others[i].frozen),
+                        _ => {}
                     }
                 }
                 // `Vehicle::SetLinearVelocity`: корпус, колёса и прицеп.
                 Command::Velocity(id, v) => {
-                    if let Some(body) = self.who_of(id).and_then(|w| self.unit_mut(w)).map(|u| u.car.body()) {
-                        self.physics.set_car_linvel(body, v);
+                    if let Some(body) = self.script_body(id) { self.physics.set_car_linvel(body, v); }
+                }
+                Command::Body(id, prop) => {
+                    if let Some(body) = self.script_body(id) {
+                        match prop {
+                            world::BodyProperty::AngularVelocity(v) => self.physics.set_body_angular_velocity(body, v),
+                            world::BodyProperty::Updating(on) => self.physics.set_body_updating(body, on),
+                            world::BodyProperty::Mass(mass) => self.physics.set_body_game_mass(body, mass),
+                        }
+                    } else if self.script.as_ref().is_some_and(|s| s.shared.borrow().world.get(id).is_some_and(|e| e.alive)) {
+                        self.deferred.retain(|c| !matches!(c, Command::Body(v, p) if *v == id && std::mem::discriminant(p) == std::mem::discriminant(&prop)));
+                        self.deferred.push(Command::Body(id, prop));
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
@@ -6436,6 +6558,26 @@ impl Drive {
                 }
                 // `SetThrottle` игрока — педаль, которую машина держит в катсцене (вне её педали —
                 // клавиши); газ отпускает ручной тормоз.
+                Command::HandBrake(id) => {
+                    if self.who_of(id) == Some(Who::Player) {
+                        self.held.handbrake = true;
+                    }
+                }
+                Command::Property(id, prop) => {
+                    let data = self.script.as_ref().and_then(|s| {
+                        let sh = s.shared.borrow(); let e = sh.world.get(id)?;
+                        let name = crate::script::api::property_name(&e.class, prop)?;
+                        let value = sh.world.src.get(&id)?.attr(name)?.to_string();
+                        Some((e.name.clone(), value))
+                    });
+                    if let Some((name, value)) = data {
+                        if prop == 12 {
+                            if let Some(who) = self.who_of(id) { if let Some(u) = self.unit_mut(who) { u.car.set_drift(value.parse().unwrap_or(1.0)); } }
+                        } else if prop == 14 {
+                            if let Some(team) = self.wander_teams.get_mut(&id) { team.remove_when_empty = !matches!(value.as_str(), "0" | "false"); }
+                        } else if let Some(zone) = self.zones.iter_mut().find(|z| z.name == name) { zone.set_property(prop, &value); }
+                    }
+                }
                 Command::Throttle(id, t) => match self.who_of(id) {
                     Some(Who::Player) => {
                         // `SetThrottle(t)` скрипта: без автотормоза (второй аргумент не задан).
@@ -6514,6 +6656,7 @@ impl Drive {
                 Command::NodeAction(id, action, restart) => {
                     if let Some(&h) = self.placed_models.get(&id) {
                         renderer.set_dynamic_action(game, h, action, restart);
+                        if let Some(script) = &self.script { *script.shared.borrow_mut().world.node_action_seq.entry(id).or_default() += 1; }
                     }
                 }
                 Command::NextForAnimation(id, action, next) => {
@@ -6743,14 +6886,15 @@ impl Drive {
             // по его команде (`FireFromWeaponCustom2`): цель — точка или середина объекта.
             let custom = id.and_then(|id| sh.world.custom_weapons.get(&id).copied().filter(|_| self.custom.contains(&id)));
             let fire = id.and_then(|id| sh.world.custom_fire.get(&id).copied());
-            if custom.is_some_and(|c| c.0 != 0) || fire.is_some_and(|f| f.0) {
+            let point_fire = id.and_then(|id| sh.world.fire_points.get(&id).copied());
+            if custom.is_some_and(|c| c.0 != 0) || fire.is_some_and(|f| f.0) || point_fire.is_some_and(|f| f.0) {
                 let target_point = |t: i32| self.who_of(t).map(|w| self.center(w, level)).or_else(|| sh.world.get(t).map(|e| e.pos));
                 let aim = match custom {
                     Some((1, p, _)) => Some(p),
                     Some((2, _, t)) => target_point(t),
-                    _ => fire.and_then(|f| target_point(f.1)),
+                    _ => point_fire.filter(|f| f.0).map(|f| f.1).or_else(|| fire.and_then(|f| target_point(f.1))),
                 };
-                let on = fire.is_some_and(|f| f.0) && aim.is_some();
+                let on = (fire.is_some_and(|f| f.0) || point_fire.is_some_and(|f| f.0)) && aim.is_some();
                 shots.push((i, chassis, aim, on, None));
                 continue;
             }
@@ -7427,7 +7571,7 @@ impl Drive {
                 let Some(e) = sh.world.get(id).filter(|e| e.alive) else { continue };
                 (e.prototype.clone(), e.pos, e.rot, e.belong, e.kind)
             };
-            if pos == Vec3::ZERO {
+            if pos == Vec3::ZERO && game.prototype_attr(&proto, "Class") != Some("Submarine") {
                 waiting.push(id);
                 continue;
             }
@@ -7514,6 +7658,10 @@ impl Drive {
                 // Скин пустышки — `SetSkin` скрипта (`CreateNewDummyObject(…, skin)`: Феликс 1, отец 2).
                 if let Some(handle) = renderer.add_dynamic_look(game, &model, skin, 0) {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    if game.prototype_attr(&proto, "Class") == Some("Submarine") {
+                        renderer.set_dynamic_next(handle, 0, None);
+                        renderer.set_dynamic_next(handle, 1, None);
+                    }
                     self.placed_models.insert(id, handle);
                 }
                 // Пешеход (`PhysicUnit`) без физики (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет; пули
@@ -7521,7 +7669,7 @@ impl Drive {
                 if game.prototype_attr(&proto, "Class") == Some("BreakableObject") {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.scripted_breakables.insert(id, (model.clone(), colliders));
-                } else if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
+                } else if !matches!(game.prototype_attr(&proto, "Class"), Some("PhysicUnit" | "Submarine")) {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.placed_solids.insert(id, colliders);
                     self.placed_at.insert(id, (pos, rot));
@@ -7552,11 +7700,19 @@ impl Drive {
                 }
                 continue;
             }
-            let refit = self.refits.remove(&id).unwrap_or_default();
+            let mut refit = self.refits.remove(&id).unwrap_or_default();
+            let parts = shared.borrow().world.parts_of(id);
+            if shared.borrow().world.left_vehicles.contains(&id) || !parts.is_empty() {
+                let sh = shared.borrow();
+                refit = generator::slots(game, &proto).iter().map(|s|
+                    (s.id.clone(), parts.get(&s.id).and_then(|p| sh.world.get(*p)).map_or(String::new(), |e| e.prototype.clone()))).collect();
+            }
             match vehicle::build_with(game, &proto, &refit) {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    apply_part_props(game, &mut spec, &shared.borrow().world, &parts);
                     let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
                     let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    if !parts.is_empty() { refit::restore_registry_parts(&mut unit, &shared.borrow().world, id); }
                     if std::env::var_os("EXM_DEBUG_CAR").is_some() {
                         let name = shared.borrow().world.get(id).map(|e| e.name.clone()).unwrap_or_default();
                         println!("машина {name} ({proto}) в бою: орудий {}, переоснащение {refit:?}", unit.guns.len());
@@ -7685,7 +7841,14 @@ impl Drive {
         let drives = drives && !self.net_cine_on();
         let pointing = drives && !self.cinematic_mode();
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.input.firing && alive && drives, None);
+        let scripted = self.script.as_ref().and_then(|s| {
+            let sh = s.shared.borrow();
+            let id = self.entity_of(Who::Player)?;
+            let point = sh.world.fire_points.get(&id).copied().filter(|f| f.0);
+            let target = sh.world.custom_fire.get(&id).copied().filter(|f| f.0).and_then(|(_, t)| self.who_of(t).map(|w| self.center(w, level)).or_else(|| sh.world.get(t).map(|e| e.pos)));
+            point.map(|(_, p)| p).or(target)
+        });
+        self.work_guns(game, level, Who::Player, chassis, scripted.filter(|_| alive).or_else(|| (alive && pointing).then_some(self.aim)), alive && (scripted.is_some() || (self.input.firing && drives)), None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;
@@ -8047,14 +8210,20 @@ impl Drive {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
         self.rebuild_player(game, renderer);
+        self.rebuild_other_parts(game, renderer);
         self.sync_belongs(game, renderer);
         self.sync_arms(game, renderer);
         lap(1, &mut self.sync_prof);
         self.sync_breakables(game, level, renderer);
         self.sync_composites(level, renderer);
         self.sync_ragdolls(game, level, renderer);
+        self.sync_model_changes(game, level, renderer);
         self.spawn_scripted(game, level, renderer);
         self.sync_dummy_anims(game, renderer);
+        if let Some(script) = &self.script {
+            let mut sh = script.shared.borrow_mut();
+            for (&id, &handle) in &self.placed_models { sh.world.node_actions.insert(id, renderer.dynamic_real_action(handle)); }
+        }
         for h in self.unplaced.drain(..) {
             renderer.set_dynamic(h, Mat4::from_scale(Vec3::ZERO));
             renderer.release_dynamic(h);
@@ -8274,6 +8443,19 @@ impl Drive {
         renderer.set_contours(self.contours(game, level));
         self.spawn_effects(game, renderer);
         lap(7, &mut self.sync_prof);
+        if let Some(script) = &self.script {
+            let mut sh = script.shared.borrow_mut();
+            self.script_nodes.sync(game, renderer, &mut self.physics, &mut sh);
+            for file in std::mem::take(&mut sh.dump_scene) {
+                if let Err(e) = renderer.dump_scene_graph(&file) { println!("DumpSceneGraph: {e}"); }
+            }
+            if sh.dump_sound && !self.collect_effects {
+                sh.dump_sound = false;
+                println!("********** DUMPING SOUND INFO ********************");
+                println!("********** END DUMPING SOUND INFO ****************");
+            }
+        }
+
     }
 
     /// Обводки кадра (`MainGameInterfaceWnd::UpdateContours`): захваченная ракетами цель — `ColorTargetCaptured`, объект
@@ -8305,6 +8487,8 @@ impl Drive {
         }
         out.retain(|c| !c.0.is_empty());
         out
+
+
     }
 
     /// Машина игрока для интерфейса.
@@ -11085,11 +11269,13 @@ fn store_parts(unit: &Unit, w: &mut world::World, vehicle: i32) {
             continue;
         }
         let full = g.shells == g.spec.charge_size && g.pool == g.spec.pool;
-        let shells = (!full).then(|| (g.pool.unwrap_or(0), g.shells));
+        let scripted_pool = w.props.get(&obj).and_then(|p| p.shells).map(|s| s.0);
+        let shells = (!full || scripted_pool.is_some()).then(|| (g.pool.or(scripted_pool).unwrap_or_else(|| crate::affix::default(w, &g.spec.prototype, crate::affix::SHELLS_IN_POOL).map_or(0, |v| v.0 as u32)), g.shells));
         if shells.is_some() || g.charging.is_some() || w.props.contains_key(&obj) {
             let p = w.props.entry(obj).or_default();
             p.shells = shells;
             p.charging = g.charging;
+            p.gun_state = Some((g.charge_state(), g.charging.unwrap_or(g.saved_charge_time)));
         }
     }
 }
@@ -11117,7 +11303,6 @@ impl Drive {
             if !sh.world.parts_changed.remove(&v) && v == old {
                 return;
             }
-            sh.world.parts_changed.clear();
             (v, sh.world.parts_of(v))
         };
         let sh = shared.borrow();
@@ -11131,7 +11316,6 @@ impl Drive {
         } else {
             generator::slots(game, &proto)
                 .iter()
-                .filter(|s| s.parent.is_some())
                 .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| w.get(o)).map_or(String::new(), |e| e.prototype.clone())))
                 .collect()
         };
@@ -11203,6 +11387,11 @@ impl Drive {
             // Перезарядка, застигнутая сейвом или пересборкой, идёт дальше (`Gun::LoadRuntimeValues`: `ChargeState`,
             // `CurrentReChargingTime`); без неё пустая обойма не стреляла до ручной перезарядки (issue #19).
             g.charging = props.and_then(|p| p.charging).filter(|_| g.spec.with_charging);
+            if let Some((state, elapsed)) = props.and_then(|p| p.gun_state) {
+                g.saved_charge_time = elapsed;
+                g.set_script_state(world::GunProperty::State, state);
+            }
+
         }
         // Ремонт вмятин (решение пользователя 02.11.2026, у оригинала их нет): мастерская чинит сперва здоровье машины
         // (`GarageWnd::Repair`), а удары бьют именно его — вмятина остаётся на ту долю, что осталась от недостачи
@@ -11511,11 +11700,16 @@ impl Drive {
             return Some(self.camera_at(pos, forward));
         }
         let script = self.script.as_ref()?;
-        let (owned, cam, behind, to) = {
+        let (owned, cam, behind, to, angle) = {
             let mut sh = script.shared.borrow_mut();
             let owned = sh.cine.owns_camera();
             let to = sh.camera_to.take().and_then(|id| sh.world.get(id).filter(|e| e.alive).map(|e| e.pos));
-            (owned, sh.cine.cam, std::mem::take(&mut sh.camera_behind), to)
+            let angle = sh.camera_angle.take();
+            if let Some(angle) = angle {
+                let (_, pitch, roll) = sh.cine.cam.rot.to_euler(glam::EulerRot::YXZ);
+                sh.cine.cam.rot = Quat::from_euler(glam::EulerRot::YXZ, angle.to_radians(), pitch, roll);
+            }
+            (owned, sh.cine.cam, std::mem::take(&mut sh.camera_behind), to, angle)
         };
         let (forward, up) = crate::cinematic::view_dirs(cam.rot);
         // Гость сетевой игры погиб, облёт остова кончился (решение пользователя 26.10.2026): камера остаётся там, где он
@@ -11535,6 +11729,7 @@ impl Drive {
         }
         self.camera_up = Vec3::Y;
         self.camera_zoom = 1.0;
+        if let Some(angle) = angle { self.orbit_yaw = (-angle).rem_euclid(360.0); }
         if self.camera_mode == CameraMode::Follow {
             let car = self.physics.car_transform(&self.player.car);
             if behind {
@@ -12373,6 +12568,33 @@ mod reload_gadget_tests {
         for gap in gaps(shots(3.0)) {
             assert!((gap - 3.0).abs() < 0.05, "{gap}");
         }
+    }
+
+    #[test]
+    fn lua_gun_state_controls_fire_and_reload_timer() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "hornet01".into())]).unwrap();
+        let spec = spec.guns.iter().find(|g| g.prototype == "hornet01").unwrap();
+        let mut g = Gun::new(spec, 0, 0);
+        g.set_script_state(world::GunProperty::Charge, -1);
+        assert_eq!(g.shells, spec.charge_size, "unsigned argument clamps to charge size");
+        g.set_script_state(world::GunProperty::State, 7);
+        assert!(!g.can_fire(true));
+        g.step();
+        assert_eq!(g.charge_state(), 7);
+        g.set_script_state(world::GunProperty::State, 0);
+        assert!(g.can_fire(true));
+        g.set_script_state(world::GunProperty::Charge, 0);
+        g.set_script_state(world::GunProperty::Pool, 5);
+        g.set_script_state(world::GunProperty::State, 1);
+        for _ in 0..10 { g.step(); }
+        let elapsed = g.charging.unwrap();
+        g.set_script_state(world::GunProperty::State, 0);
+        g.set_script_state(world::GunProperty::State, 1);
+        assert_eq!(g.charging, Some(elapsed), "SetChargeState does not reset CurrentReChargingTime");
+        for _ in 0..(spec.recharging_time / physics::STEP + 2.0) as usize { g.step(); }
+        assert_eq!(g.charge_state(), 0);
+        assert!(g.shells > 0 && g.can_fire(true));
     }
 }
 

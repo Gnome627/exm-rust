@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.1.15";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.1.16";
 
 mod camera;
 mod cinematic;
@@ -819,6 +819,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         }
                     }
                     // Опрос импульсов езды (гудок, фары, «выбраться», переворот, пауза).
+                    if let Some(bindings) = take_script_bindings(&drive, &mut imp) { imp.rebind(&bindings); menu.bindings = bindings; }
                     poll_impulses(&mut imp, game, &mut drive, menu.in_game && !menu.pauses(), mode);
                     // Справка профиля — скриптам из настроек (прогон профиль не пишет).
                     if let Some(sc) = drive.script.as_ref() {
@@ -2053,6 +2054,12 @@ impl App {
                 ui::menu::Act::Bindings => {
                     self.bindings = input::Bindings::load(&self.game);
                     self.imp.rebind(&self.bindings);
+                    if let Some(sh) = self.state.as_ref().and_then(|st| st.drive.as_ref()).and_then(|d| d.script.as_ref()).map(|s| s.shared.clone()) {
+                        let mut sh = sh.borrow_mut();
+                        sh.bindings = self.bindings.clone();
+                        sh.bindings_changed = false;
+                        sh.binding_resets.clear();
+                    }
                 }
                 // `MainMenuUI` (кнопка 600104): ролик `intro` из `config.cfg`.
                 ui::menu::Act::Intro => {
@@ -2133,12 +2140,19 @@ impl App {
             audio.fight(std::mem::take(&mut drive.fight_events));
             let requests = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().music)).unwrap_or_default();
             audio.script_music(requests);
+            if drive.script.as_ref().is_some_and(|s| std::mem::take(&mut s.shared.borrow_mut().dump_sound)) { audio.sound.dump_info(); }
+
             let music = drive.in_town.and_then(|t| self.game.prototype_attr(&drive.towns[t].prototype, "MusicName")).map(|m| m.trim().to_string());
             audio.town(drive.in_town, music);
             // Звуки мира: эффекты точек моделей (выстрелы), разовые эффекты боя (попадания, взрывы, удары), моторы.
             drive.collect_effects = true;
             state.renderer.collect_effects = true;
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
+            if let Some(script) = &drive.script {
+                for n in script.shared.borrow_mut().graph.nodes.values_mut() {
+                    n.sound_live = Some(n.sound_keys.iter().any(|&k| audio.node_is_playing(k)));
+                }
+            }
             audio.once(drive.take_effects().into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
             audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
@@ -2175,7 +2189,8 @@ impl App {
             }
         }
         let cam = &state.camera;
-        audio.world_sounds(&self.level.sounds, cam.pos);
+        let hidden = state.drive.as_ref().and_then(|d| d.script.as_ref()).map(|s| s.shared.borrow().graph.hidden_sounds.clone()).unwrap_or_default();
+        audio.world_sounds(&self.level.sounds, cam.pos, &hidden);
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
     }
 
@@ -2346,6 +2361,11 @@ impl App {
                 self.fire = false;
             }
             self.was_cinematic = mode == 1;
+            if let Some(bindings) = take_script_bindings(drive, &mut self.imp) {
+                self.imp.rebind(&bindings);
+                self.bindings = bindings.clone();
+                if let Some(menu) = self.menu.as_mut() { menu.bindings = bindings; }
+            }
             poll_impulses(&mut self.imp, &self.game, drive, !state.free && !in_menu, mode);
             let imp = &mut self.imp;
             let input = if state.free || in_menu || drive.player_on_ext_path() {
@@ -3416,6 +3436,16 @@ fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Gam
 
 /// Опрос импульсов езды каждый кадр (`CMiracle3d`, `view32.cpp`): гудок, переворот (`ai_turntowheels_allowed`), фары и
 /// «выбраться» (разовые: импульс гасится), пауза в `GS_GAME`. Машину на внешнем пути и в катсцене клавиши не ведут.
+fn take_script_bindings(drive: &Drive, imp: &mut input::Impulses) -> Option<input::Bindings> {
+    let script = drive.script.as_ref()?;
+    let mut sh = script.shared.borrow_mut();
+    if !std::mem::take(&mut sh.bindings_changed) { return None }
+    for reset in std::mem::take(&mut sh.binding_resets) {
+        match reset { Some(name) => imp.unbind_reset(&name), None => imp.reset_all(true) }
+    }
+    Some(sh.bindings.clone())
+}
+
 fn poll_impulses(imp: &mut input::Impulses, game: &Game, drive: &mut Drive, active: bool, mode: usize) {
     if active && mode == 0 && !drive.player_on_ext_path() {
         drive.horn_held = imp.state("IM_CAR_HORN");

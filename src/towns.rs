@@ -23,7 +23,7 @@ pub struct CinematicPath {
 impl CinematicPath {
     /// `CinematicPath::LoadFromXml`: точка ближе 0,1 к прошлой пропускается; меньше двух точек
     /// машины — путь пуст (`Town::LoadFromXML`).
-    fn read(el: Option<&xml::Element>) -> Self {
+    pub(crate) fn read(el: Option<&xml::Element>) -> Self {
         let mut p = CinematicPath::default();
         let Some(el) = el else { return p };
         for pt in el.children_named("Point") {

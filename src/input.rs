@@ -22,12 +22,32 @@ pub struct Binding {
     pub impulse: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Bindings {
     pub list: Vec<Binding>,
 }
 
 impl Bindings {
+    /// GameImpulse::HandleBinding: неизвестная часть набора пропускается; нужен хотя бы один правильный ключ.
+    pub(crate) fn native_binding(&mut self, mode: &str, keys: &[String], impulse: &str, unbind: bool) -> i32 {
+        if !MODES.contains(&mode) || impulse_id(impulse).is_none() { return 0 }
+        let ids: BTreeSet<_> = keys.iter().filter_map(|k| key_id(k)).collect();
+        if ids.is_empty() { return 0 }
+        let keys: Vec<_> = ids.into_iter().filter_map(key_id_name).map(str::to_string).collect();
+        if unbind {
+            // RVA 0x7590A0: сравнивается только префикс запрошенного набора, удаляется первое совпадение.
+            let requested: BTreeSet<_> = keys.iter().filter_map(|k| key_id(k)).collect();
+            if let Some(i) = self.list.iter().position(|b| {
+                if b.mode != mode || b.impulse != impulse { return false }
+                let stored: BTreeSet<_> = b.keys.iter().filter_map(|k| key_id(k)).collect();
+                stored.len() >= requested.len() && stored.iter().take(requested.len()).eq(requested.iter())
+            }) { self.list.remove(i); }
+        } else {
+            if let Some(i) = self.list.iter().position(|b| b.mode == mode && b.impulse != impulse && same_keys(&b.keys, &keys)) { self.list.remove(i); }
+            self.list.push(Binding { mode: mode.into(), keys, impulse: impulse.into() });
+        }
+        1
+    }
     pub fn load(game: &Game) -> Self {
         // Раскладка выбранного профиля: записанная окном настроек (`BindKeysWnd::ApplyBindings` →
         // `SaveToProfile`) лежит у движка (`exm_profile/profiles/<профиль>/keybindings.lua`, в `data` он не
@@ -42,6 +62,7 @@ impl Bindings {
             files.push(crate::settings::bindings_file(root, profile));
             files.push(crate::settings::data_bindings_file(game, profile));
         }
+        files.push(root.join("exm_profile/defaultkeybindings.lua"));
         files.push(game.root.join("data/scripts/defaultkeybindings.lua"));
         for file in files {
             if let Ok(bytes) = std::fs::read(&file) {
@@ -62,7 +83,7 @@ impl Bindings {
     /// Раскладка по умолчанию (`LoadFromDefaults`: `pathToDefaultKeyBindings`).
     pub fn defaults(game: &Game) -> Self {
         let file = game.config_str("pathToDefaultKeyBindings").map_or_else(|| game.root.join("data/scripts/defaultkeybindings.lua"), |p| game.root.join(p.replace('\\', "/")));
-        let list = std::fs::read(&file).ok().and_then(|b| run(&b).ok()).unwrap_or_default();
+        let list = std::fs::read(game.root.join("exm_profile/defaultkeybindings.lua")).or_else(|_| std::fs::read(&file)).ok().and_then(|b| run(&b).ok()).unwrap_or_default();
         Bindings { list }
     }
 
@@ -110,7 +131,7 @@ impl Bindings {
 }
 
 /// Исполнить скрипт раскладки и собрать привязки.
-fn run(bytes: &[u8]) -> mlua::Result<Vec<Binding>> {
+pub(crate) fn run(bytes: &[u8]) -> mlua::Result<Vec<Binding>> {
     let lua = Lua::new();
     let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Binding>::new()));
     let impulses = lua.create_table()?;
@@ -131,6 +152,17 @@ fn run(bytes: &[u8]) -> mlua::Result<Vec<Binding>> {
                 Ok(())
             })?,
         )?;
+    }
+    for (name, n) in [("UnbindKey1", 1usize), ("UnbindKey2", 2), ("UnbindKey3", 3)] {
+        let list = list.clone();
+        impulses.set(name, lua.create_function(move |_, args: Variadic<Value>| {
+            let v: Vec<_> = args.iter().skip(1).map(text).collect();
+            if v.len() < n + 2 { return Ok(0) }
+            let mut bindings = Bindings { list: std::mem::take(&mut *list.borrow_mut()) };
+            let ok = bindings.native_binding(&v[0], &v[1..1+n], &v[1+n], true);
+            *list.borrow_mut() = bindings.list;
+            Ok(ok)
+        })?)?;
     }
     {
         let list = list.clone();
@@ -785,6 +817,11 @@ impl Impulses {
         if let Some(s) = impulse_id(name).and_then(|id| self.states.get_mut(&id)) {
             *s = false;
         }
+    }
+
+    pub fn unbind_reset(&mut self, name: &str) {
+        self.reset(name);
+        if let Some(id) = impulse_id(name) { self.reset_after_read.insert(id, false); }
     }
 
     /// `GetImpulseStateAndReset`: прочесть и отпустить с событием.
