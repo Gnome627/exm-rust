@@ -2300,6 +2300,8 @@ pub struct Drive {
     kills: Vec<Kill>,
     projectiles: Vec<Projectile>,
     waves: Vec<Wave>,
+    /// Волны с эффектом → тряска кадра (`BlastWave::Update`), независимо от урона игроку.
+    pub shake_events: Vec<(Vec3, f32, f32)>,
     pub chests: Vec<Chest>,
     /// Модели снарядов, отлетавших своё: их место в рендере занимают следующие.
     spare: HashMap<String, Vec<usize>>,
@@ -2738,6 +2740,7 @@ impl Drive {
             kills: Vec::new(),
             projectiles: Vec::new(),
             waves: Vec::new(),
+            shake_events: Vec::new(),
             chests: Vec::new(),
             spare: HashMap::new(),
             retired: Vec::new(),
@@ -4457,6 +4460,7 @@ impl Drive {
         // `BlastWave::Update`: эффект волны (`Effect`) на первом шаге.
         if let Some(effect) = blast.proto.and_then(|p| game.prototype_order().get(p)).and_then(|p| game.prototype_attr(p, "Effect")).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
             self.effect(&effect, at);
+            self.shake_events.push((at, blast.radius, blast.damage));
         }
         // Часть — один раз на волну: у части бывает несколько коробок (подрезанный низ), колесо бьёт по шасси.
         let mut struck: Vec<(Who, usize)> = Vec::new();

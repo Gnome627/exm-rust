@@ -70,6 +70,7 @@ mod ragdoll;
 mod loading;
 mod perf;
 mod posteffects;
+mod camerashake;
 
 /// Кадр (в прогоне — шаг с синхронизацией) дольше этого — фриз: о нём отдельная строка с разбивкой. В прогоне порог
 /// задаёт `EXM_LONG_MS` (и любая загрузка с диска тогда печатается).
@@ -1113,7 +1114,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.sync(game, &level, &mut renderer);
                     // Постэффекты идут каждый шаг (кадр рисуется только в конце), часы — время прогона.
                     renderer.graphics = menu.settings.graphics;
-                    post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, (now * 1000.0) as u32);
+                    post_frame(&mut renderer, &step_camera, Some(&mut drive), menu.film(), &mut post_watch, (now * 1000.0) as u32);
                     // Анимации моделей и частицы идут временем игры и в паузе стоят. Панель города модальная
                     // (`ShowWindow(IW_DLG_MOTHER_PANEL, …, pause)` → `Pause()`, масштаб времени 0): в городе стоят
                     // и они; идут только под катсценой города.
@@ -1298,7 +1299,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
                 renderer.graphics = menu.settings.graphics;
-                post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, ((steps + 1) as f32 * physics::STEP * 1000.0) as u32);
+                post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((steps + 1) as f32 * physics::STEP * 1000.0) as u32);
                 // `EXM_BENCH=сек`: ещё столько секунд кадров как в окне на 144 Гц — шаги мира по накопленному времени,
                 // синхронизация, анимации, интерфейс, подготовка отрисовки и ожидание видеокарты; итог — среднее,
                 // 95-й процентиль и худший кадр по частям. Им меряется работа кадра без синхронизации с монитором.
@@ -1343,7 +1344,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         camera.look_at(target_at);
                         hud.update(&drive, game, &level);
                         renderer.ui.sprites = hud.sprites();
-                        post_frame(&mut renderer, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
+                        post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
                         lap(3, &mut f);
                         renderer.render(&view, &camera);
                         // `EXM_BENCH_DUMP=папка`: каждый кадр стенда — в PNG (кадры подряд как в окне: мерцание, №158).
@@ -2961,7 +2962,7 @@ impl App {
                             state.renderer.graphics = m.settings.graphics;
                         }
                         let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
-                        post_frame(&mut state.renderer, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
+                        post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         state.renderer.render(&view, &state.camera);
                         // Первый кадр после запуска и загрузок ждал свои картинки; дальше текстуры интерфейса и модели окон
                         // читаются фоном (`render::loader`) — первое открытие окна не ждёт диска.
@@ -3681,11 +3682,15 @@ struct PostWatch {
 
 /// Постэффекты кадра: просьбы боя (погода, город, гибель — в порядке вызовов), окна урона и меню игры
 /// (`OnChangeGameMenuMode`: `BWFadeIn`/`BWFadeOut`, после гибели — нет) — менеджеру, потом ход моделей к часам `now`, мс.
-fn post_frame(renderer: &mut Renderer, drive: Option<&mut Drive>, menu_film: bool, watch: &mut PostWatch, now: u32) {
+fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive>, menu_film: bool, watch: &mut PostWatch, now: u32) {
+    renderer.shake.camera_origin = camera.pos;
     let mut asks = Vec::new();
     let mut dead = false;
     let mut guest = false;
     if let Some(d) = drive {
+        for (at, radius, damage) in d.shake_events.drain(..) {
+            renderer.shake.touch(at, radius, damage, now);
+        }
         dead = d.game_over;
         guest = d.net.as_ref().is_some_and(|n| !n.host);
         asks.append(&mut d.post_asks);
@@ -3719,6 +3724,7 @@ fn post_frame(renderer: &mut Renderer, drive: Option<&mut Drive>, menu_film: boo
     let shown = debug.then(|| format!("{asks:?}"));
     let done = renderer.post_ask(now, asks);
     renderer.post_tick(now);
+    renderer.shake.update(now);
     if let Some(s) = shown {
         println!("постэффекты {:.2} с: {s} → {done:?}, идут {:?}", now as f32 / 1000.0, renderer.post.running());
     }

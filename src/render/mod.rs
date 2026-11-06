@@ -679,6 +679,7 @@ pub struct Renderer {
     /// Постэффекты (`posteffects.rs`): переменные и модели — `post`, их снимок кадра — `post_frame` (`post_tick`),
     /// рисуют `post_pass` (размытие движения, блум, лист, сепия) и плёнка `film`.
     pub post: crate::posteffects::PostEffects,
+    pub shake: crate::camerashake::Shake,
     post_frame: crate::posteffects::Frame,
     post_pass: post::PostPass,
     film: film::FilmPass,
@@ -1797,6 +1798,7 @@ impl Renderer {
             eye: Vec3::ZERO,
             attached: HashMap::new(),
             post: crate::posteffects::PostEffects::load(&game.root),
+            shake: crate::camerashake::Shake::load(game),
             post_frame: Default::default(),
             post_pass: post::PostPass::new(&device, format, width, height),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
@@ -3406,6 +3408,8 @@ impl Renderer {
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
+        let shown_camera = self.shake.camera(camera);
+        let camera = &shown_camera;
         let mut clock = std::time::Instant::now();
         self.grass_press.upload(&self.queue, camera.pos);
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
