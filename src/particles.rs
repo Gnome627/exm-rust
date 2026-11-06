@@ -1167,6 +1167,8 @@ pub struct Particles {
     systems: Vec<System>,
     by_id: HashMap<String, Option<usize>>,
     nodes: HashMap<u64, Node>,
+    /// Эффекты конкретной модели: перемещение части не должно обходить все эффекты карты.
+    children: HashMap<usize, std::collections::HashSet<u64>>,
     rng: Rng,
     next_key: u64,
     pub splinters: Vec<Splinter>,
@@ -1203,7 +1205,7 @@ impl Particles {
                 }
             }
         }
-        Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0, pixel: 0.002 }
+        Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), children: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0, pixel: 0.002 }
     }
 
     /// Все системы карты заранее (на заставке): разбор `.psys` посреди боя давал фриз на первом эффекте каждого вида.
@@ -1260,6 +1262,7 @@ impl Particles {
             self.next_key += 1;
             self.next_key
         });
+        self.remove_node(key);
         self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None, owner: None, parent: None });
         Some(key)
     }
@@ -1273,15 +1276,34 @@ impl Particles {
 
     /// Родитель узла остаётся и после `DeleteEffectNode(..., false)` оригинала.
     pub fn attach(&mut self, key: u64, handle: usize, local: Mat4) {
+        if let Some((previous, _)) = self.nodes.get(&key).and_then(|n| n.parent) {
+            self.unlink_child(previous, key);
+        }
         self.set_owner(key, handle);
         if let Some(n) = self.nodes.get_mut(&key) {
             n.parent = Some((handle, local));
+            self.children.entry(handle).or_default().insert(key);
+        }
+    }
+
+    fn unlink_child(&mut self, handle: usize, key: u64) {
+        if let Some(keys) = self.children.get_mut(&handle) {
+            keys.remove(&key);
+            if keys.is_empty() { self.children.remove(&handle); }
+        }
+    }
+
+    fn remove_node(&mut self, key: u64) {
+        if let Some((handle, _)) = self.nodes.remove(&key).and_then(|n| n.parent) {
+            self.unlink_child(handle, key);
         }
     }
 
     pub fn move_parent(&mut self, handle: usize, world: Option<Mat4>) {
-        for n in self.nodes.values_mut() {
-            if let Some((_, local)) = n.parent.filter(|(owner, _)| *owner == handle) {
+        let Some(keys) = self.children.get(&handle) else { return };
+        for key in keys {
+            if let Some(n) = self.nodes.get_mut(key) {
+                let Some((_, local)) = n.parent else { continue };
                 if let Some(world) = world {
                     n.xform = world * local;
                 } else {
@@ -1290,6 +1312,7 @@ impl Particles {
                 }
             }
         }
+        if world.is_none() { self.children.remove(&handle); }
     }
 
     /// `TraceLineManager::TraceLine` свечений (`GlowQuadPS::Render`): у видимого свечения не чаще раза в 500 мс луч от
@@ -1360,7 +1383,7 @@ impl Particles {
     /// `DeleteEffectNode`: сразу — узел пропадает; иначе `CanBeFree` (новых частиц нет) и узел уходит, когда опустеет.
     pub fn stop(&mut self, key: u64, immediate: bool) {
         if immediate {
-            self.nodes.remove(&key);
+            self.remove_node(key);
         } else if let Some(n) = self.nodes.get_mut(&key) {
             for (_, l) in &mut n.lists {
                 l.max_particles = 0;
@@ -1429,7 +1452,7 @@ impl Particles {
             }
         }
         for k in gone {
-            self.nodes.remove(&k);
+            self.remove_node(k);
         }
     }
 
@@ -1786,6 +1809,34 @@ mod tests {
             ps.update(17);
         }
         assert!(!ps.nodes.contains_key(&key), "доигравший узел удаляется");
+        assert!(!ps.children.contains_key(&7));
+    }
+
+    #[test]
+    fn effect_parent_index_tracks_reparent_replace_and_remove() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut ps = Particles::new(&game, None, None);
+        let effect = [("PS_HORNET01_FIRE_MAIN1".into(), false)];
+        let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
+        ps.attach(key, 7, Mat4::IDENTITY);
+        ps.attach(key, 8, Mat4::IDENTITY);
+        assert!(!ps.children.contains_key(&7));
+        assert_eq!(ps.children[&8].len(), 1);
+        ps.move_parent(7, Some(Mat4::from_translation(Vec3::X)));
+        assert_eq!(ps.nodes[&key].xform, Mat4::IDENTITY);
+        ps.move_parent(8, Some(Mat4::from_translation(Vec3::Y)));
+        assert_eq!(ps.nodes[&key].xform, Mat4::from_translation(Vec3::Y));
+        ps.spawn(&game, Some(key), &effect, Mat4::IDENTITY, false).unwrap();
+        assert!(!ps.children.contains_key(&8));
+        ps.attach(key, 9, Mat4::IDENTITY);
+        ps.stop(key, true);
+        assert!(!ps.children.contains_key(&9));
+        let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
+        ps.attach(key, 10, Mat4::IDENTITY);
+        ps.stop(key, false);
+        for _ in 0..600 { ps.update(17); }
+        assert!(!ps.nodes.contains_key(&key));
+        assert!(!ps.children.contains_key(&10));
     }
 
     /// Блик линзы (`PS_LENS_*`, issue #16): вблизи — свой размер, вдали — не меньше `LENS_MIN_PX` точек экрана.
