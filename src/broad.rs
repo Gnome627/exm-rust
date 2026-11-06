@@ -9,7 +9,7 @@
 //! события пар.
 
 use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
-use rapier3d::prelude::{BroadPhase, BroadPhasePairEvent, ColliderHandle, ColliderPair, ColliderSet, Real, RigidBodySet};
+use rapier3d::prelude::{BroadPhase, BroadPhasePairEvent, Collider, ColliderHandle, ColliderPair, ColliderSet, Real, RigidBodySet, RigidBodyType};
 use std::collections::{HashMap, HashSet};
 
 /// Клетка сетки неподвижных коллайдеров, м.
@@ -59,6 +59,32 @@ impl GridBroadPhase {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rapier3d::prelude::{RigidBodyBuilder, ColliderBuilder};
+    #[test]
+    fn point_cars_keep_dynamic_contacts_without_fixed_or_kinematic_pairs() {
+        let mut bodies = RigidBodySet::new();
+        let mut colliders = ColliderSet::new();
+        let fixed = bodies.insert(RigidBodyBuilder::fixed());
+        let far = bodies.insert(RigidBodyBuilder::kinematic_position_based());
+        let near = bodies.insert(RigidBodyBuilder::dynamic());
+        let handles: Vec<_> = [fixed,far,near].into_iter().map(|b| colliders.insert_with_parent(ColliderBuilder::cuboid(1.0,1.0,1.0),b,&mut bodies)).collect();
+        let mut broad = GridBroadPhase::default();
+        let mut events = Vec::new();
+        broad.update(1.0/60.0,0.0,&mut colliders,&bodies,&handles,&[],&mut events);
+        assert_eq!(broad.pairs.len(),2);
+        assert!(!broad.pairs.contains(&key(handles[0],handles[1])));
+        bodies[far].set_body_type(RigidBodyType::Dynamic,true);
+        broad.update(1.0/60.0,0.0,&mut colliders,&bodies,&handles,&[],&mut events);
+        assert_eq!(broad.pairs.len(),3);
+        bodies[far].set_body_type(RigidBodyType::KinematicPositionBased,true);
+        broad.update(1.0/60.0,0.0,&mut colliders,&bodies,&handles,&[],&mut events);
+        assert_eq!(broad.pairs.len(),2);
     }
 }
 
@@ -136,6 +162,15 @@ impl BroadPhase for GridBroadPhase {
                 }
             }
         }
+        // Дальние машины — кинематические: их геометрия остаётся для запросов, но контакт
+        // с ландшафтом и друг с другом не решается. Не передавать в narrow phase заведомо
+        // запрещённые пары (то же правило ActiveCollisionTypes, что у самого rapier).
+        current.retain(|&(a,b)| {
+            let (Some(a),Some(b)) = (colliders.get(a),colliders.get(b)) else { return false };
+            let kind = |c: &Collider| c.parent().and_then(|p| bodies.get(p)).map_or(RigidBodyType::Fixed, |b| b.body_type());
+            let (ka,kb) = (kind(a),kind(b));
+            a.active_collision_types().test(ka,kb) || b.active_collision_types().test(ka,kb)
+        });
         // Неподвижный в нескольких клетках находится несколько раз.
         current.sort_unstable_by_key(order);
         current.dedup();
