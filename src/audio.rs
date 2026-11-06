@@ -292,6 +292,10 @@ impl Audio {
     }
 
     /// События эффектов рендера (эффекты точек действий моделей: выстрелы орудий).
+    pub fn node_is_playing(&self, key: u64) -> bool {
+        self.nodes.get(&key).is_some_and(|n| n.srcs.iter().any(|s| s.ch.is_some_and(|c| self.sound.is_playing(c))))
+    }
+
     pub fn effect_events(&mut self, events: Vec<Event>) {
         for e in events {
             match e {
@@ -480,12 +484,13 @@ impl Audio {
 
     /// Источники звука обстановки карты (`world.xml`): играют, пока слушатель ближе `maxDist` их группы (дальше их не
     /// слышно); с петлёй — по кругу, без неё — один раз.
-    pub fn world_sounds(&mut self, sounds: &[(String, Vec3, bool)], listener: Vec3) {
+    pub fn world_sounds(&mut self, sounds: &[(String, Vec3, bool)], listener: Vec3, hidden: &std::collections::HashSet<usize>) {
         if self.mute_world {
             return;
         }
         for (i, (id, at, looped)) in sounds.iter().enumerate() {
             let key = WORLD_KEYS + i as u64;
+            if hidden.contains(&i) { self.stop_node(key, true); continue }
             let Some(max) = self.sound.max_dist(id) else { continue };
             let near = at.distance(listener) < max;
             let playing = self.nodes.contains_key(&key);

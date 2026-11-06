@@ -13,8 +13,16 @@ pub(super) fn profile(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let data = root.join(config.get("pathtoprofiles").map(String::as_str).unwrap_or("data/profiles").replace('\\', "/"));
     let own = root.join("exm_profile");
     let selected = std::fs::read_to_string(own.join("profile.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        .or_else(|| config.get("profile").cloned())?;
-    let source = data.join(&selected).join(config.get("profilefilename").map(String::as_str).unwrap_or("profile.xml"));
+        .or_else(|| config.get("profile").cloned());
+    let file = config.get("profilefilename").map(String::as_str).unwrap_or("profile.xml");
+    let mut all = Vec::new();
+    for (dir, marker) in [(data.clone(), file), (own.join("profiles"), "settings.xml")] {
+        all.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().join(marker).is_file()).filter_map(|e| e.file_name().into_string().ok()));
+    }
+    all.sort(); all.dedup();
+    // ProfileManager::Init: исчезнувший последний профиль заменяется первым, как у меню движка.
+    let selected = selected.filter(|p| all.contains(p)).or_else(|| all.into_iter().next())?;
+    let source = data.join(&selected).join(file);
     let folder = own.join("profiles").join(selected);
     (source.is_file() || folder.join("settings.xml").is_file()).then(|| (source, folder.join("legacy_lua.xml")))
 }

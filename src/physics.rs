@@ -540,6 +540,8 @@ impl Car {
         self.engine.max_torque = torque;
     }
 
+    pub fn set_drift(&mut self, drift: f32) { self.engine.drift = drift; }
+
     /// Наибольший бак (`maxfuel` модификатором): бак не больше него.
     pub fn set_max_fuel(&mut self, max: f32) {
         self.engine.max_fuel = max.max(0.0);

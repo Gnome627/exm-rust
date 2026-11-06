@@ -408,12 +408,13 @@ const CHUNK: f32 = 256.0;
 /// `joint5`) виден в ней, и к въезду игрока нос открыт целиком; ход кадров оригинала (`SgAnimatedModelNode::Think` →
 /// `MoveFrame`) тот же, что у нас, и откуда ускорение — в retruxx не найдено. Решение пользователя 25.10.2026: явное
 /// правило — кадр 10 мс (весь клип за 16,7 с, `AnimatedModel::SetFps`).
-fn submarine_clip_speed(model_id: &str, model: &mut gam::Model) {
-    if !model_id.eq_ignore_ascii_case("submarina") {
-        return;
-    }
+fn submarine_clip_speed(game: &Game, model_id: &str, model: &mut gam::Model) {
+    let fps = if model_id.eq_ignore_ascii_case("submarina") { 10 } else {
+        let Some(proto) = game.prototype_names().find(|p| game.prototype_attr(p, "Class") == Some("Submarine") && game.prototype_model(p).is_some_and(|m| m.eq_ignore_ascii_case(model_id))) else { return };
+        game.prototype_f32(proto, "PlatformOpenFps").unwrap_or(2.0) as i32
+    };
     for a in model.animations.iter_mut().filter(|a| a.name.eq_ignore_ascii_case("STAND2")) {
-        a.fps = 10;
+        a.fps = fps;
     }
 }
 
@@ -1801,8 +1802,8 @@ impl Renderer {
                 crate::loading::put(0, "Loading+ParticlesServer");
                 let mut p = crate::particles::Particles::new(game, Some(&game.root.join("data/maps").join(&level.name)), Some(crate::particles::Ground::new(level)));
                 // Частицы обстановки `world.xml` (дым труб, огни): живут всю карту.
-                for (id, at) in &level.particles {
-                    p.spawn(game, None, &[(id.clone(), false)], *at, false);
+                for (i, (id, at)) in level.particles.iter().enumerate() {
+                    p.spawn(game, Some(crate::particles::WORLD_KEYS + i as u64), &[(id.clone(), false)], *at, false);
                 }
                 p
             },
@@ -2244,7 +2245,7 @@ impl Renderer {
                 Some(m) => m.ok()?,
                 None => gam::Model::load(&file).ok()?,
             };
-            submarine_clip_speed(model_id, &mut model);
+            submarine_clip_speed(game, model_id, &mut model);
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 grass: &self.grass_press,
@@ -2496,6 +2497,28 @@ impl Renderer {
 
     /// Узел эффекта в мире, которым ведает бой (`CreateEffectNode` без самоудаления: брызги колеса): номер — для
     /// `move_node` и `free_node`.
+    pub fn node_particles_free(&self, key: u64) -> bool { self.particles.node_is_free(key) }
+    pub fn remove_world_particle(&mut self, index: usize) { self.particles.stop(crate::particles::WORLD_KEYS + index as u64, true); }
+
+    pub fn dynamic_effect_keys(&self, handle: usize) -> Vec<u64> {
+        self.dynamic_effects.get(handle).into_iter().flat_map(|e| e.current.iter().map(|(_, k)| *k))
+            .chain(self.attached.get(&handle).into_iter().flat_map(|nodes| nodes.iter().map(|(k, _)| *k))).collect()
+    }
+
+    pub fn dynamic_children_free(&self, handle: usize) -> bool {
+        self.dynamic_effect_keys(handle).into_iter().all(|key| self.node_particles_free(key))
+    }
+
+    /// Узел света создаётся независимо от ночного выключателя фонарей.
+    pub fn start_script_node(&mut self, game: &Game, model: &str, at: Mat4) -> u64 {
+        if let Some(desc) = self.lights.desc(model) {
+            let key = self.next_effect;
+            self.next_effect += 1;
+            self.lights.world.insert(key, (at, vec![desc]));
+            key
+        } else { self.start_node(game, &model.to_ascii_uppercase(), at) }
+    }
+
     pub fn start_node(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {
         let key = self.next_effect;
         self.next_effect += 1;

@@ -174,6 +174,15 @@ impl Zone {
     }
 
     /// `InfectionZone::ResetTimeOut`: отсчёт до волны закончен (`m_timeForRespawn = m_timeoutForRespawn`).
+    pub fn set_property(&mut self, id: u8, value: &str) {
+        let number = value.parse().unwrap_or(0.0);
+        match id {
+            70 => self.min_dist = number, 71 => self.critical.0 = number, 72 => self.critical.1 = number,
+            73 => self.team_proto = value.into(), 74 => { self.base_timeout = number; self.timeout = number; }
+            _ => {}
+        }
+    }
+
     pub fn reset_timeout(&mut self) {
         self.time = self.timeout;
     }

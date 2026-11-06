@@ -1,14 +1,19 @@
 //! Конструируемые без прототипа Object и Static2DPath.
 use super::*;
 
-#[derive(Default)]
-struct BareObject;
+struct BareObject { class: String }
 impl UserData for BareObject {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("GetName", |_, _, ()| Ok(""));
-        m.add_method("GetClassName", |_, _, ()| Ok("Object"));
+        m.add_method("GetClassName", |_, o, ()| Ok(o.class.clone()));
         m.add_method("GetRefCount", |_, _, ()| Ok(0));
-        m.add_method("IsKindOf", |_, _, name: String| Ok(flag(name == "Object")));
+        m.add_method("IsKindOf", |_, o, name: String| Ok(flag(api::is_kind_of(&o.class, &name))));
+        m.add_meta_method(MetaMethod::Index, |lua, o, key: String| {
+            if key == "GetOrigin" && api::is_kind_of(&o.class, "SgNode") {
+                return lua.create_function(|lua, _: Value| vector(lua, Vec3::ZERO)).map(Value::Function)
+            }
+            Ok(Value::Nil)
+        });
     }
 }
 
@@ -34,9 +39,20 @@ impl UserData for StaticPath {
 pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     g.set("CreateObjectByClassName", lua.create_function(|lua, args: Variadic<Value>| {
         let [Value::String(name)] = args.as_slice() else { return Ok(Value::Nil) };
-        let class = text(&name.as_bytes());
+        let requested = text(&name.as_bytes());
+        let mut class = requested.clone();
+        // RT_CLASS_DEFINE передаёт Class::CreateObject, в том числе унаследованную static-функцию.
+        // Например, GameImpulse без собственной фабрики создаёт Object, а не обработчик ввода.
+        for _ in 0..64 {
+            let kind = include_str!("factories.tsv").lines().filter_map(|l| l.split_once('\t')).find(|(c, _)| *c == class).map(|(_, k)| k);
+            if kind == Some("new") { break }
+            if kind != Some("none") { return Ok(Value::Nil) }
+            let Some(parent) = include_str!("classes.tsv").lines().filter_map(|l| l.split_once('\t')).find(|(c, _)| *c == class).map(|(_, p)| p) else { return Ok(Value::Nil) };
+            if parent.is_empty() { return Ok(Value::Nil) }
+            class = parent.into();
+        }
         match class.as_str() {
-            "Object" => lua.create_userdata(BareObject).map(Value::UserData),
+            "Object" => lua.create_userdata(BareObject { class }).map(Value::UserData),
             "Static2DPath" => lua.create_userdata(StaticPath::default()).map(Value::UserData),
             "DecisionMatrix" => {
                 let s = shared(lua);
@@ -44,11 +60,15 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
                 let i = sh.matrices.len(); sh.matrices.push(Matrix::new());
                 lua.create_userdata(MatrixHandle(i)).map(Value::UserData)
             }
+            "BoxyBody" => Err(mlua::Error::runtime("BoxyBody: default constructor asserts in the original")),
             _ => {
-                if api::is_kind_of(&class, "Object") {
-                    *shared(lua).borrow_mut().report.missing.entry(format!("CreateObjectByClassName({class})")).or_default() += 1;
-                }
-                Ok(Value::Nil)
+                let constructor = include_str!("factories.tsv").lines().filter_map(|l| l.split_once('\t')).find(|(c, _)| *c == class).map(|(_, kind)| kind);
+                if constructor != Some("new") { return Ok(Value::Nil) }
+                let special = include_str!("exports.tsv").lines().filter_map(|l| l.strip_prefix("METHOD\t")?.split_once('\t').map(|(m, _)| m))
+                    .filter_map(|m| m.split_once(':')).any(|(owner, _)| owner != "Object" && owner != "SgNode" && api::is_kind_of(&class, owner));
+                if special {
+                    super::factory::create(lua, class)
+                } else { lua.create_userdata(BareObject { class }).map(Value::UserData) }
             }
         }
     })?)?;

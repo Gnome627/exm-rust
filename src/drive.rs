@@ -31,6 +31,8 @@ mod netpass;
 mod netplace;
 mod netops;
 mod netturrets;
+mod nodes;
+mod refit;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -2413,6 +2415,7 @@ pub struct Drive {
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
+    script_nodes: nodes::Nodes,
     /// Фонари `LightObj` по объекту реестра (`Renderer::add_lamp`) и снятые до кадра.
     placed_lamps: HashMap<i32, u64>,
     lamps_out: Vec<u64>,
@@ -2883,6 +2886,7 @@ impl Drive {
             quiet_effects: Vec::new(),
             splashes: HashMap::new(),
             placed_nodes: HashMap::new(),
+            script_nodes: nodes::Nodes::default(),
             placed_lamps: HashMap::new(),
             lamps_out: Vec::new(),
             day_cycle: true,
@@ -6128,6 +6132,11 @@ impl Drive {
                 let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
                 let place = self.physics.car_transform(&unit.car);
                 // Скорость тела для `GetLinearVelocity` скриптов (№162: караваны мода Revision меряют, не застряли ли).
+                if !sh.world.parts_changed.contains(&id) {
+                    let parts: std::collections::BTreeMap<_, _> = unit.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.role != Role::Detail)
+                        .map(|p| (p.slot.clone(), p.slot_prototype().to_string())).collect();
+                    sh.world.live_parts.insert(id, parts.into_iter().collect());
+                }
                 sh.world.velocities.insert(id, self.physics.body_velocity(unit.car.body()));
                 sh.world.angular_velocities.insert(id, self.physics.body_velocities(unit.car.body()).1);
                 sh.world.body_debug.insert(id, self.physics.body_debug(unit.car.body()));
@@ -6141,7 +6150,8 @@ impl Drive {
                     let key = (id, g.spec.slot.clone());
                     let proto = sh.world.get(id).and_then(|e| sh.world.default_parts.get(&e.prototype.to_ascii_lowercase())).and_then(|ps| ps.iter().find(|(s, _)| *s == g.spec.slot)).map(|(_, p)| p.as_str()).unwrap_or("");
                     let fallback = crate::affix::default(&sh.world, proto, crate::affix::SHELLS_IN_POOL).map_or(0, |v| v.0 as u32);
-                    let pool = g.pool.unwrap_or_else(|| sh.world.gun_runtime.get(&key).map_or(fallback, |s| s.pool));
+                    let saved_pool = sh.world.part_in(id, &g.spec.slot).and_then(|p| sh.world.props.get(&p)).and_then(|p| p.shells).map(|p| p.0);
+                    let pool = g.pool.unwrap_or_else(|| sh.world.gun_runtime.get(&key).map(|s| s.pool).or(saved_pool).unwrap_or(fallback));
                     // Первая половинка составного орудия владеет общим скриптовым состоянием.
                     {
                         sh.world.gun_runtime.insert((id, g.spec.slot.clone()), world::GunRuntime {
@@ -6162,7 +6172,7 @@ impl Drive {
                 e.pos = place.w_axis.truncate();
                 e.rot = Quat::from_mat4(&place);
                 // Ждущая пересборки машина игрока (сменили части, починили) берёт числа из реестра.
-                let pending = n == 0 && sh.world.parts_changed.contains(&id);
+                let pending = sh.world.parts_changed.contains(&id);
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 if !pending {
                     e.health = Some((unit.health.max(0.0), unit.max_health));
@@ -6178,7 +6188,7 @@ impl Drive {
                     deaths.push(e.name.clone());
                     dead_vehicles.push(id);
                 }
-                if n == 0 && !pending {
+                if !pending && (n == 0 || !sh.world.parts_of(id).is_empty()) {
                     store_parts(unit, &mut sh.world, id);
                     sh.world.fuel.insert(id, (unit.car.fuel, unit.car.max_fuel()));
                 }
@@ -6548,6 +6558,26 @@ impl Drive {
                 }
                 // `SetThrottle` игрока — педаль, которую машина держит в катсцене (вне её педали —
                 // клавиши); газ отпускает ручной тормоз.
+                Command::HandBrake(id) => {
+                    if self.who_of(id) == Some(Who::Player) {
+                        self.held.handbrake = true;
+                    }
+                }
+                Command::Property(id, prop) => {
+                    let data = self.script.as_ref().and_then(|s| {
+                        let sh = s.shared.borrow(); let e = sh.world.get(id)?;
+                        let name = crate::script::api::property_name(&e.class, prop)?;
+                        let value = sh.world.src.get(&id)?.attr(name)?.to_string();
+                        Some((e.name.clone(), value))
+                    });
+                    if let Some((name, value)) = data {
+                        if prop == 12 {
+                            if let Some(who) = self.who_of(id) { if let Some(u) = self.unit_mut(who) { u.car.set_drift(value.parse().unwrap_or(1.0)); } }
+                        } else if prop == 14 {
+                            if let Some(team) = self.wander_teams.get_mut(&id) { team.remove_when_empty = !matches!(value.as_str(), "0" | "false"); }
+                        } else if let Some(zone) = self.zones.iter_mut().find(|z| z.name == name) { zone.set_property(prop, &value); }
+                    }
+                }
                 Command::Throttle(id, t) => match self.who_of(id) {
                     Some(Who::Player) => {
                         // `SetThrottle(t)` скрипта: без автотормоза (второй аргумент не задан).
@@ -6626,6 +6656,7 @@ impl Drive {
                 Command::NodeAction(id, action, restart) => {
                     if let Some(&h) = self.placed_models.get(&id) {
                         renderer.set_dynamic_action(game, h, action, restart);
+                        if let Some(script) = &self.script { *script.shared.borrow_mut().world.node_action_seq.entry(id).or_default() += 1; }
                     }
                 }
                 Command::NextForAnimation(id, action, next) => {
@@ -7540,7 +7571,7 @@ impl Drive {
                 let Some(e) = sh.world.get(id).filter(|e| e.alive) else { continue };
                 (e.prototype.clone(), e.pos, e.rot, e.belong, e.kind)
             };
-            if pos == Vec3::ZERO {
+            if pos == Vec3::ZERO && game.prototype_attr(&proto, "Class") != Some("Submarine") {
                 waiting.push(id);
                 continue;
             }
@@ -7627,6 +7658,10 @@ impl Drive {
                 // Скин пустышки — `SetSkin` скрипта (`CreateNewDummyObject(…, skin)`: Феликс 1, отец 2).
                 if let Some(handle) = renderer.add_dynamic_look(game, &model, skin, 0) {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    if game.prototype_attr(&proto, "Class") == Some("Submarine") {
+                        renderer.set_dynamic_next(handle, 0, None);
+                        renderer.set_dynamic_next(handle, 1, None);
+                    }
                     self.placed_models.insert(id, handle);
                 }
                 // Пешеход (`PhysicUnit`) без физики (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет; пули
@@ -7634,7 +7669,7 @@ impl Drive {
                 if game.prototype_attr(&proto, "Class") == Some("BreakableObject") {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.scripted_breakables.insert(id, (model.clone(), colliders));
-                } else if game.prototype_attr(&proto, "Class") != Some("PhysicUnit") {
+                } else if !matches!(game.prototype_attr(&proto, "Class"), Some("PhysicUnit" | "Submarine")) {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.placed_solids.insert(id, colliders);
                     self.placed_at.insert(id, (pos, rot));
@@ -7665,11 +7700,19 @@ impl Drive {
                 }
                 continue;
             }
-            let refit = self.refits.remove(&id).unwrap_or_default();
+            let mut refit = self.refits.remove(&id).unwrap_or_default();
+            let parts = shared.borrow().world.parts_of(id);
+            if shared.borrow().world.left_vehicles.contains(&id) || !parts.is_empty() {
+                let sh = shared.borrow();
+                refit = generator::slots(game, &proto).iter().map(|s|
+                    (s.id.clone(), parts.get(&s.id).and_then(|p| sh.world.get(*p)).map_or(String::new(), |e| e.prototype.clone()))).collect();
+            }
             match vehicle::build_with(game, &proto, &refit) {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    apply_part_props(game, &mut spec, &shared.borrow().world, &parts);
                     let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
                     let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, at, rot, belong);
+                    if !parts.is_empty() { refit::restore_registry_parts(&mut unit, &shared.borrow().world, id); }
                     if std::env::var_os("EXM_DEBUG_CAR").is_some() {
                         let name = shared.borrow().world.get(id).map(|e| e.name.clone()).unwrap_or_default();
                         println!("машина {name} ({proto}) в бою: орудий {}, переоснащение {refit:?}", unit.guns.len());
@@ -8167,14 +8210,20 @@ impl Drive {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
         self.rebuild_player(game, renderer);
+        self.rebuild_other_parts(game, renderer);
         self.sync_belongs(game, renderer);
         self.sync_arms(game, renderer);
         lap(1, &mut self.sync_prof);
         self.sync_breakables(game, level, renderer);
         self.sync_composites(level, renderer);
         self.sync_ragdolls(game, level, renderer);
+        self.sync_model_changes(game, level, renderer);
         self.spawn_scripted(game, level, renderer);
         self.sync_dummy_anims(game, renderer);
+        if let Some(script) = &self.script {
+            let mut sh = script.shared.borrow_mut();
+            for (&id, &handle) in &self.placed_models { sh.world.node_actions.insert(id, renderer.dynamic_real_action(handle)); }
+        }
         for h in self.unplaced.drain(..) {
             renderer.set_dynamic(h, Mat4::from_scale(Vec3::ZERO));
             renderer.release_dynamic(h);
@@ -8396,6 +8445,7 @@ impl Drive {
         lap(7, &mut self.sync_prof);
         if let Some(script) = &self.script {
             let mut sh = script.shared.borrow_mut();
+            self.script_nodes.sync(game, renderer, &mut self.physics, &mut sh);
             for file in std::mem::take(&mut sh.dump_scene) {
                 if let Err(e) = renderer.dump_scene_graph(&file) { println!("DumpSceneGraph: {e}"); }
             }
@@ -11253,7 +11303,6 @@ impl Drive {
             if !sh.world.parts_changed.remove(&v) && v == old {
                 return;
             }
-            sh.world.parts_changed.clear();
             (v, sh.world.parts_of(v))
         };
         let sh = shared.borrow();
@@ -11267,7 +11316,6 @@ impl Drive {
         } else {
             generator::slots(game, &proto)
                 .iter()
-                .filter(|s| s.parent.is_some())
                 .map(|s| (s.id.clone(), parts.get(&s.id).and_then(|&o| w.get(o)).map_or(String::new(), |e| e.prototype.clone())))
                 .collect()
         };

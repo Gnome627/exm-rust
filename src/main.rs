@@ -2148,6 +2148,11 @@ impl App {
             drive.collect_effects = true;
             state.renderer.collect_effects = true;
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
+            if let Some(script) = &drive.script {
+                for n in script.shared.borrow_mut().graph.nodes.values_mut() {
+                    n.sound_live = Some(n.sound_keys.iter().any(|&k| audio.node_is_playing(k)));
+                }
+            }
             audio.once(drive.take_effects().into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
             audio.script_effects(std::mem::take(&mut drive.script_effects));
             audio.engines(drive.engine_sounds());
@@ -2184,7 +2189,8 @@ impl App {
             }
         }
         let cam = &state.camera;
-        audio.world_sounds(&self.level.sounds, cam.pos);
+        let hidden = state.drive.as_ref().and_then(|d| d.script.as_ref()).map(|s| s.shared.borrow().graph.hidden_sounds.clone()).unwrap_or_default();
+        audio.world_sounds(&self.level.sounds, cam.pos, &hidden);
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
     }
 

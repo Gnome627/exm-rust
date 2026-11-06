@@ -5,6 +5,7 @@ GLOBAL	AddImportantFadingMsgByStrIdFormatted	game/globalscriptfuncs.cpp
 GLOBAL	AddImportantFadingMsgFormatted	game/globalscriptfuncs.cpp
 GLOBAL	AddToCinematic	server/server.cpp
 GLOBAL	Assert	game/globalscriptfuncs.cpp
+GLOBAL	CVector	engine/script/luavector.cpp
 GLOBAL	ChangeMode	game/globalscriptfuncs.cpp
 GLOBAL	CinematicPathDump	game/globalscriptfuncs.cpp
 GLOBAL	CreateEffectInsertedInRemove	game/globalscriptfuncs.cpp
@@ -17,8 +18,10 @@ GLOBAL	DumpOpenFiles	game/globalscriptfuncs.cpp
 GLOBAL	DumpPhysicInfo	game/globalscriptfuncs.cpp
 GLOBAL	DumpSceneGraph	game/globalscriptfuncs.cpp
 GLOBAL	DumpSoundInfo	game/globalscriptfuncs.cpp
+GLOBAL	EXECUTE_SCRIPT	engine/script/scriptserver.cpp
 GLOBAL	EnableCinematicDebug	game/globalscriptfuncs.cpp
 GLOBAL	EndCinematic	server/server.cpp
+GLOBAL	GET_GLOBAL_OBJECT	engine/script/scriptserver.cpp
 GLOBAL	GetCameraPos	game/globalscriptfuncs.cpp
 GLOBAL	GetCameraZoom	game/globalscriptfuncs.cpp
 GLOBAL	GetCinematic	game/globalscriptfuncs.cpp
@@ -33,6 +36,7 @@ GLOBAL	GetProfileMotionBlur	game/globalscriptfuncs.cpp
 GLOBAL	GetProfileMotionBlurAlpha	game/globalscriptfuncs.cpp
 GLOBAL	InsertCurrentPointToCinematicPath	game/globalscriptfuncs.cpp
 GLOBAL	IsPlayingCampaign	game/globalscriptfuncs.cpp
+GLOBAL	LOG	engine/script/scriptserver.cpp
 GLOBAL	MinimapAddMark	game/globalscriptfuncs.cpp
 GLOBAL	MinimapDelMark	game/globalscriptfuncs.cpp
 GLOBAL	MoveCurrentCinematicPointToCamera	game/globalscriptfuncs.cpp
@@ -40,6 +44,7 @@ GLOBAL	PassToMap	game/globalscriptfuncs.cpp
 GLOBAL	PauseRadio	game/globalscriptfuncs.cpp
 GLOBAL	PlayCustomMusic	game/globalscriptfuncs.cpp
 GLOBAL	PlayVideo	game/globalscriptfuncs.cpp
+GLOBAL	Quaternion	engine/script/luaquaternion.cpp
 GLOBAL	RemoveCurrentCinematicPoint	game/globalscriptfuncs.cpp
 GLOBAL	RemoveNode	game/globalscriptfuncs.cpp
 GLOBAL	ResetFogOfWar	game/globalscriptfuncs.cpp
@@ -71,6 +76,8 @@ GLOBAL	UpdateCinematic	game/globalscriptfuncs.cpp
 GLOBAL	UpdateWeather	game/globalscriptfuncs.cpp
 GLOBAL	VTunePause	game/globalscriptfuncs.cpp
 GLOBAL	VTuneResume	game/globalscriptfuncs.cpp
+GLOBAL	_ALERT	engine/script/scriptserver.cpp
+GLOBAL	tostring	engine/script/scriptserver.cpp
 METHOD	AIManager:CreateNewDecisionMatrix	server/ai/aimanager.cpp
 METHOD	AIManager:LoadMatrix	server/ai/aimanager.cpp
 METHOD	Boss02:NextState	server/objects/monsters/boss02.cpp
