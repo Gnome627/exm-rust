@@ -57,9 +57,10 @@ impl Planar {
             false,
             None,
         );
+        let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
         let model = make(
             "модели в отражении",
-            include_str!("model.wgsl"),
+            &model_source,
             &[layouts.globals, layouts.material],
             &MODEL_BUFFERS,
             false,
@@ -67,7 +68,7 @@ impl Planar {
         );
         let road = make(
             "дороги в отражении",
-            include_str!("model.wgsl"),
+            &model_source,
             &[layouts.globals, layouts.material],
             &MODEL_BUFFERS,
             true,

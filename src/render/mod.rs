@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod ripples;
+pub(crate) mod grasspress;
 mod contour;
 mod godrays;
 pub mod film;
@@ -300,10 +301,11 @@ struct MaterialBind {
     views: [wgpu::TextureView; 5],
     buffer: wgpu::Buffer,
     clamp: bool,
+    grass: (wgpu::TextureView, wgpu::Buffer),
 }
 
 impl MaterialBind {
-    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, repeat: &wgpu::Sampler, clamp_sampler: &wgpu::Sampler, views: [wgpu::TextureView; 5], buffer: wgpu::Buffer, clamp: bool) -> MaterialBind {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, repeat: &wgpu::Sampler, clamp_sampler: &wgpu::Sampler, views: [wgpu::TextureView; 5], buffer: wgpu::Buffer, clamp: bool, grass: (wgpu::TextureView, wgpu::Buffer)) -> MaterialBind {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout,
@@ -315,14 +317,16 @@ impl MaterialBind {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&views[2]) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[3]) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&views[4]) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&grass.0) },
+                wgpu::BindGroupEntry { binding: 8, resource: grass.1.as_entire_binding() },
             ],
         });
-        MaterialBind { group, views, buffer, clamp }
+        MaterialBind { group, views, buffer, clamp, grass }
     }
 
     /// Та же группа с другими сэмплерами.
     fn rebuild(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, repeat: &wgpu::Sampler, clamp_sampler: &wgpu::Sampler) {
-        *self = MaterialBind::new(device, layout, repeat, clamp_sampler, self.views.clone(), self.buffer.clone(), self.clamp);
+        *self = MaterialBind::new(device, layout, repeat, clamp_sampler, self.views.clone(), self.buffer.clone(), self.clamp, self.grass.clone());
     }
 }
 
@@ -520,6 +524,7 @@ pub struct Stats {
 }
 
 pub struct Renderer {
+    grass_press: grasspress::Press,
     /// Части подготовки кадра на процессоре, мс с начала работы: см. `RENDER_NAMES`.
     pub prof: [f64; RENDER_PARTS],
     /// Вызовов отрисовки моделей в каскадах теней с начала работы (замер).
@@ -1052,7 +1057,8 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
     let model_layouts = [l.globals, l.material];
     // Модели, дороги, трава: один шейдер, разные режимы. Покрытием выборок — только непрозрачные: у полотна дорог
     // альфа — смешивание.
-    let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", include_str!("model.wgsl"), &model_layouts, &MODEL_BUFFERS, cull, blend) };
+    let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
+    let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", &model_source, &model_layouts, &MODEL_BUFFERS, cull, blend) };
     ScenePipelines {
         sky: pipeline(device, format, samples, spec("sky", include_str!("sky.wgsl"), &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
         stars: pipeline(device, format, samples, spec("stars", &stars_source, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
@@ -1077,6 +1083,7 @@ const POSITION_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
 
 /// Всё, что нужно, чтобы превратить материал модели в привязку для шейдера.
 struct MaterialFactory<'a> {
+    grass: &'a grasspress::Press,
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     game: &'a Game,
@@ -1102,7 +1109,7 @@ impl MaterialFactory<'_> {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let views = [view.clone(), detail.clone(), surface.clone(), normal.clone(), cube.clone()];
-        MaterialBind::new(self.device, self.layout, self.repeat, self.clamp, views, buffer, clamp)
+        MaterialBind::new(self.device, self.layout, self.repeat, self.clamp, views, buffer, clamp, (self.grass.view.clone(), self.grass.rect.clone()))
     }
 
     fn texture(&mut self, path: Option<&Path>, stats: &mut Stats) -> (wgpu::TextureView, bool) {
@@ -1450,12 +1457,14 @@ impl Renderer {
                 texture_entry(4, wgpu::TextureViewDimension::D2, float),
                 texture_entry(5, wgpu::TextureViewDimension::D2, float),
                 texture_entry(6, wgpu::TextureViewDimension::Cube, float),
+                grasspress::layout(),
+                uniform_entry(8),
             ],
         });
         let (shadow_pipeline, shadow_thin_pipeline, shadow_depth_pipeline) = {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("shadow"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("shadow.wgsl")).into()),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("shadow"),
@@ -1523,7 +1532,9 @@ impl Renderer {
         let belong_logos: HashMap<i32, usize> = crate::formats::xml::load(&game.root.join(belong_path))
             .map(|doc| doc.children_named("Belong").filter_map(|b| Some((b.attr("id")?.trim().parse().ok()?, b.attr("logo")?.trim().parse().ok()?))).collect())
             .unwrap_or_default();
+        let grass_press = grasspress::Press::new(&device);
         let mut factory = MaterialFactory {
+            grass: &grass_press,
             device: &device,
             queue: &queue,
             game,
@@ -1753,6 +1764,7 @@ impl Renderer {
                 light_pass.index_grass(&grass_models);
                 grass_models
             },
+            grass_press,
             road_pipeline,
             road_underlay_pipeline,
             roads: road_batches,
@@ -1834,6 +1846,13 @@ impl Renderer {
     /// Соотношение сторон кадра (ширина к высоте) — для угла обзора камеры (`Drive::camera_fov`).
     pub fn aspect(&self) -> f32 {
         self.size.0 as f32 / self.size.1.max(1) as f32
+    }
+
+    pub(crate) fn press_grass(&mut self, seconds: f32, contacts: Vec<grasspress::Contact>) {
+        for p in self.grass_press.frame(seconds, contacts) {
+            let m = Mat4::from_translation(p).to_cols_array();
+            self.lights.moved(&m, &m, 12.0);
+        }
     }
 
     pub fn set_look(&mut self, look: &Look) {
@@ -2213,6 +2232,7 @@ impl Renderer {
             submarine_clip_speed(model_id, &mut model);
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
+                grass: &self.grass_press,
                 device: &self.device,
                 queue: &self.queue,
                 game,
@@ -2692,6 +2712,7 @@ impl Renderer {
         let Some(logos) = self.logos.clone().filter(|_| model.meshes.iter().any(|m| m.logo)) else { return };
         let Some(mat) = logos.skins.first().and_then(|s| s.get(logo).or(s.first())) else { return };
         let mut factory = MaterialFactory {
+            grass: &self.grass_press,
             device: &self.device,
             queue: &self.queue,
             game,
@@ -3386,6 +3407,7 @@ impl Renderer {
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
         let mut clock = std::time::Instant::now();
+        self.grass_press.upload(&self.queue, camera.pos);
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
             let now = std::time::Instant::now();
             prof[slot] += (now - clock).as_secs_f64() * 1000.0;
