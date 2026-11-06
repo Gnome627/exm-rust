@@ -2351,6 +2351,15 @@ MolokovozTrailer --steer 1 --throttle 0.7 --drive 14`.
 
 ## Боссы (22.10.2026)
 
+№176 (06.11.2026): `Drive::boss_indicator_valid` повторяет `MainGameInterfaceWnd::GetBoss`:
+погибший, убранный или находящийся в складе босс плашки не имеет. У платформы `ParisBoss` после гибели
+объект остаётся в реестре (`Entity::alive`), поэтому проверяется `Platform::dead`; после загрузки — также
+`Flags & 8` исходного узла. Та же проверка используется при рисовании и сбросе `boss_indicator`.
+Сейв Revision «026» (`test/saves/00000025`, r2m1): погибший ParisBoss 28563, `Flags="8"`,
+но `GUI/MainGameInterface bossId="28563"`; новая сборка снимает плашку и пишет `bossId="-1"`.
+Проверка: «025» — плашка живого крана есть, бой до победы без перезагрузки снимает её; 269 тестов,
+шесть карт без окна. Снимки и логи — `scratchpad/176`. Версия 0.0.1.13; живое окно не проверено.
+
 Плашка босса сохраняется отдельно от его состояния: `Snapshot::boss_indicator` →
 `GUI/MainGameInterface bossId`, загрузка — `Script::apply_save` (№175, 06.11.2026).
 Формат — `MainGameInterfaceWnd::GameDataSave/GameDataLoad` оригинала; без узла плашки нет (-1).
