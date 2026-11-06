@@ -3,6 +3,7 @@
 use crate::render::look_dir;
 use glam::{Mat4, Vec3};
 
+#[derive(Clone)]
 pub struct Camera {
     pub pos: Vec3,
     /// Градусы: рыск по часовой от севера, тангаж вверх.
