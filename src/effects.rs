@@ -72,6 +72,10 @@ pub enum Event {
     Start { key: u64, effect: String, at: Vec3 },
     /// Эффект висит на подвижной модели и переехал.
     Move { key: u64, at: Vec3 },
+    /// Привязка сохраняется и при `CanBeFree`, пока звук доигрывает.
+    Attach { key: u64, owner: usize, local: glam::Mat4 },
+    /// Новая поза родителя; `None` оставляет доигрывающие узлы на последнем месте.
+    Parent { owner: usize, world: Option<glam::Mat4> },
     /// Источники эффекта начинают заново (`SgNode::Restart` у потомков).
     Restart { key: u64 },
     /// Эффект уходит: сразу (`RemoveNode`) или доиграв (`CanBeFree`: у звука из частей — последняя часть).

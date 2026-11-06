@@ -408,12 +408,13 @@ const CHUNK: f32 = 256.0;
 /// `joint5`) виден в ней, и к въезду игрока нос открыт целиком; ход кадров оригинала (`SgAnimatedModelNode::Think` →
 /// `MoveFrame`) тот же, что у нас, и откуда ускорение — в retruxx не найдено. Решение пользователя 25.10.2026: явное
 /// правило — кадр 10 мс (весь клип за 16,7 с, `AnimatedModel::SetFps`).
-fn submarine_clip_speed(model_id: &str, model: &mut gam::Model) {
-    if !model_id.eq_ignore_ascii_case("submarina") {
-        return;
-    }
+fn submarine_clip_speed(game: &Game, model_id: &str, model: &mut gam::Model) {
+    let fps = if model_id.eq_ignore_ascii_case("submarina") { 10 } else {
+        let Some(proto) = game.prototype_names().find(|p| game.prototype_attr(p, "Class") == Some("Submarine") && game.prototype_model(p).is_some_and(|m| m.eq_ignore_ascii_case(model_id))) else { return };
+        game.prototype_f32(proto, "PlatformOpenFps").unwrap_or(2.0) as i32
+    };
     for a in model.animations.iter_mut().filter(|a| a.name.eq_ignore_ascii_case("STAND2")) {
-        a.fps = 10;
+        a.fps = fps;
     }
 }
 
@@ -679,6 +680,7 @@ pub struct Renderer {
     /// Постэффекты (`posteffects.rs`): переменные и модели — `post`, их снимок кадра — `post_frame` (`post_tick`),
     /// рисуют `post_pass` (размытие движения, блум, лист, сепия) и плёнка `film`.
     pub post: crate::posteffects::PostEffects,
+    pub shake: crate::camerashake::Shake,
     post_frame: crate::posteffects::Frame,
     post_pass: post::PostPass,
     film: film::FilmPass,
@@ -1239,6 +1241,19 @@ impl MaterialFactory<'_> {
 }
 
 impl Renderer {
+    /// Снимок настоящих экземпляров графа рендера; модель и матрицы, включая не представленные объектом сцены.
+    pub fn dump_scene_graph(&self, file: &std::path::Path) -> std::io::Result<()> {
+        use std::fmt::Write;
+        let mut text = String::from("RendererRoot\n");
+        for (i, model) in self.models.iter().enumerate() {
+            let _ = writeln!(text, "  SgStaticModelNode #{i}: meshes={} instances={}", model.meshes.len(), model.instance_count);
+            for matrix in &model.cpu { let _ = writeln!(text, "    {:?}", matrix); }
+        }
+        for (i, model) in self.dynamic.iter().enumerate().filter(|(_, m)| m.instance_count != 0) {
+            let _ = writeln!(text, "  SgAnimatedModelNode #{i}: model={:?} transform={:?}", self.dynamic_keys.get(i).map(|k| &k.0), self.dynamic_world.get(i));
+        }
+        std::fs::write(file, text)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, width: u32, height: u32, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
         let light = level.light;
@@ -1787,8 +1802,8 @@ impl Renderer {
                 crate::loading::put(0, "Loading+ParticlesServer");
                 let mut p = crate::particles::Particles::new(game, Some(&game.root.join("data/maps").join(&level.name)), Some(crate::particles::Ground::new(level)));
                 // Частицы обстановки `world.xml` (дым труб, огни): живут всю карту.
-                for (id, at) in &level.particles {
-                    p.spawn(game, None, &[(id.clone(), false)], *at, false);
+                for (i, (id, at)) in level.particles.iter().enumerate() {
+                    p.spawn(game, Some(crate::particles::WORLD_KEYS + i as u64), &[(id.clone(), false)], *at, false);
                 }
                 p
             },
@@ -1797,6 +1812,7 @@ impl Renderer {
             eye: Vec3::ZERO,
             attached: HashMap::new(),
             post: crate::posteffects::PostEffects::load(&game.root),
+            shake: crate::camerashake::Shake::load(game),
             post_frame: Default::default(),
             post_pass: post::PostPass::new(&device, format, width, height),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
@@ -2229,7 +2245,7 @@ impl Renderer {
                 Some(m) => m.ok()?,
                 None => gam::Model::load(&file).ok()?,
             };
-            submarine_clip_speed(model_id, &mut model);
+            submarine_clip_speed(game, model_id, &mut model);
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 grass: &self.grass_press,
@@ -2344,17 +2360,24 @@ impl Renderer {
                         let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(*key as u32).to_vec()).unwrap_or_default();
                         let m = self.lp_matrix(handle, lp);
                         if let Some(k) = self.particles.spawn(game, Some(*key), &ids, m, false) {
-                            self.particles.set_owner(k, handle);
+                            self.particles.attach(k, handle, world.inverse() * m);
                         }
                     }
                 }
                 crate::effects::Event::Restart { key } => self.particles.restart(*key),
                 crate::effects::Event::Stop { key, immediate } => self.particles.stop(*key, *immediate),
-                crate::effects::Event::Move { .. } => {}
+                crate::effects::Event::Move { .. } | crate::effects::Event::Attach { .. } | crate::effects::Event::Parent { .. } => {}
             }
         }
         if self.collect_effects {
-            self.effect_events.extend(events);
+            self.effect_events.extend(events.iter().cloned());
+            for ev in &events {
+                if let crate::effects::Event::Start { key, .. } = ev {
+                    if let Some((lp, _)) = lps.get(key) {
+                        self.effect_events.push(crate::effects::Event::Attach { key: *key, owner: handle, local: world.inverse() * self.lp_matrix(handle, lp) });
+                    }
+                }
+            }
         }
     }
 
@@ -2450,10 +2473,11 @@ impl Renderer {
         let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(key as u32).to_vec()).unwrap_or_default();
         let m = world * local;
         if let Some(k) = self.particles.spawn(game, Some(key), &ids, m, false) {
-            self.particles.set_owner(k, handle);
+            self.particles.attach(k, handle, local);
         }
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Start { key, effect: effect.to_string(), at: m.w_axis.truncate() });
+            self.effect_events.push(crate::effects::Event::Attach { key, owner: handle, local });
         }
         self.attached.entry(handle).or_default().push((key, local));
         Some(key)
@@ -2473,6 +2497,28 @@ impl Renderer {
 
     /// Узел эффекта в мире, которым ведает бой (`CreateEffectNode` без самоудаления: брызги колеса): номер — для
     /// `move_node` и `free_node`.
+    pub fn node_particles_free(&self, key: u64) -> bool { self.particles.node_is_free(key) }
+    pub fn remove_world_particle(&mut self, index: usize) { self.particles.stop(crate::particles::WORLD_KEYS + index as u64, true); }
+
+    pub fn dynamic_effect_keys(&self, handle: usize) -> Vec<u64> {
+        self.dynamic_effects.get(handle).into_iter().flat_map(|e| e.current.iter().map(|(_, k)| *k))
+            .chain(self.attached.get(&handle).into_iter().flat_map(|nodes| nodes.iter().map(|(k, _)| *k))).collect()
+    }
+
+    pub fn dynamic_children_free(&self, handle: usize) -> bool {
+        self.dynamic_effect_keys(handle).into_iter().all(|key| self.node_particles_free(key))
+    }
+
+    /// Узел света создаётся независимо от ночного выключателя фонарей.
+    pub fn start_script_node(&mut self, game: &Game, model: &str, at: Mat4) -> u64 {
+        if let Some(desc) = self.lights.desc(model) {
+            let key = self.next_effect;
+            self.next_effect += 1;
+            self.lights.world.insert(key, (at, vec![desc]));
+            key
+        } else { self.start_node(game, &model.to_ascii_uppercase(), at) }
+    }
+
     pub fn start_node(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {
         let key = self.next_effect;
         self.next_effect += 1;
@@ -2654,9 +2700,12 @@ impl Renderer {
 
     /// Снятый `take_attached` узел — на модель `handle`.
     pub fn reattach(&mut self, handle: usize, key: u64, local: Mat4) {
-        self.particles.set_owner(key, handle);
+        self.particles.attach(key, handle, local);
         if let Some(w) = self.dynamic_world.get(handle) {
             self.particles.move_to(key, *w * local);
+        }
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Attach { key, owner: handle, local });
         }
         self.attached.entry(handle).or_default().push((key, local));
     }
@@ -2990,6 +3039,8 @@ impl Renderer {
 
     pub fn release_dynamic(&mut self, handle: usize) {
         let Some((key, _)) = self.dynamic_keys.get(handle).cloned() else { return };
+        self.particles.move_parent(handle, None);
+        self.effect_events.push(crate::effects::Event::Parent { owner: handle, world: None });
         for (_, k) in &self.dynamic_effects[handle].current {
             self.particles.stop(*k, true);
         }
@@ -3132,6 +3183,10 @@ impl Renderer {
         // Эффекты на точках едут с моделью.
         if !same && handle < self.dynamic_world.len() {
             self.dynamic_world[handle] = transform;
+            self.particles.move_parent(handle, Some(transform));
+            if self.collect_effects {
+                self.effect_events.push(crate::effects::Event::Parent { owner: handle, world: Some(transform) });
+            }
             if !self.dynamic_effects[handle].current.is_empty() {
                 let gam = self.dynamic_gam(handle);
                 for (e, key) in &self.dynamic_effects[handle].current {
@@ -3406,6 +3461,8 @@ impl Renderer {
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
+        let shown_camera = self.shake.camera(camera);
+        let camera = &shown_camera;
         let mut clock = std::time::Instant::now();
         self.grass_press.upload(&self.queue, camera.pos);
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {

@@ -7,7 +7,7 @@ use crate::music::{Hacked, Music};
 use crate::settings::Settings;
 use crate::sound::{Sound, GROUP_2D, GROUP_3D};
 use crate::ui::UiSound;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -74,6 +74,7 @@ struct FxNode {
     freeing: bool,
     /// Осталось жить, с (`CreateNode` с TTL): по концу узел убирается сразу.
     ttl: Option<f32>,
+    parent: Option<(usize, Mat4)>,
 }
 
 /// Номера узлов: эффекты рендера — свои (с 1), разовые эффекты боя и моторы — отсюда вверх.
@@ -253,7 +254,7 @@ impl Audio {
         if sounds.is_empty() {
             return false;
         }
-        let mut node = FxNode { effect: effect.to_string(), srcs: sounds.iter().map(|s| Src { id: s.id.clone(), looped: s.looped, part: 0, ch: None }).collect(), at, freq, freeing: false, ttl: None };
+        let mut node = FxNode { effect: effect.to_string(), srcs: sounds.iter().map(|s| Src { id: s.id.clone(), looped: s.looped, part: 0, ch: None }).collect(), at, freq, freeing: false, ttl: None, parent: None };
         for s in &mut node.srcs {
             Self::play_src(&mut self.sound, s, at, freq);
         }
@@ -291,6 +292,10 @@ impl Audio {
     }
 
     /// События эффектов рендера (эффекты точек действий моделей: выстрелы орудий).
+    pub fn node_is_playing(&self, key: u64) -> bool {
+        self.nodes.get(&key).is_some_and(|n| n.srcs.iter().any(|s| s.ch.is_some_and(|c| self.sound.is_playing(c))))
+    }
+
     pub fn effect_events(&mut self, events: Vec<Event>) {
         for e in events {
             match e {
@@ -300,7 +305,7 @@ impl Audio {
                 Event::Move { key, at } => {
                     if let Some(n) = self.nodes.get_mut(&key) {
                         n.at = at;
-                        for ch in n.srcs.iter().filter(|s| s.looped).filter_map(|s| s.ch) {
+                        for ch in n.srcs.iter().filter_map(|s| s.ch) {
                             self.sound.set_position(ch, at);
                         }
                     }
@@ -314,6 +319,25 @@ impl Audio {
                     }
                 }
                 Event::Stop { key, immediate } => self.stop_node(key, immediate),
+                Event::Attach { key, owner, local } => {
+                    if let Some(n) = self.nodes.get_mut(&key) {
+                        n.parent = Some((owner, local));
+                    }
+                }
+                Event::Parent { owner, world } => {
+                    for n in self.nodes.values_mut() {
+                        if let Some((_, local)) = n.parent.filter(|(handle, _)| *handle == owner) {
+                            if let Some(world) = world {
+                                n.at = (world * local).w_axis.truncate();
+                                for ch in n.srcs.iter().filter_map(|s| s.ch) {
+                                    self.sound.set_position(ch, n.at);
+                                }
+                            } else {
+                                n.parent = None;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -460,12 +484,13 @@ impl Audio {
 
     /// Источники звука обстановки карты (`world.xml`): играют, пока слушатель ближе `maxDist` их группы (дальше их не
     /// слышно); с петлёй — по кругу, без неё — один раз.
-    pub fn world_sounds(&mut self, sounds: &[(String, Vec3, bool)], listener: Vec3) {
+    pub fn world_sounds(&mut self, sounds: &[(String, Vec3, bool)], listener: Vec3, hidden: &std::collections::HashSet<usize>) {
         if self.mute_world {
             return;
         }
         for (i, (id, at, looped)) in sounds.iter().enumerate() {
             let key = WORLD_KEYS + i as u64;
+            if hidden.contains(&i) { self.stop_node(key, true); continue }
             let Some(max) = self.sound.max_dist(id) else { continue };
             let near = at.distance(listener) < max;
             let playing = self.nodes.contains_key(&key);
@@ -475,7 +500,7 @@ impl Audio {
                 if !looped {
                     self.world_done.insert(i);
                 }
-                self.nodes.insert(key, FxNode { effect: id.clone(), srcs: vec![src], at: *at, freq: 1.0, freeing: !looped, ttl: None });
+                self.nodes.insert(key, FxNode { effect: id.clone(), srcs: vec![src], at: *at, freq: 1.0, freeing: !looped, ttl: None, parent: None });
             } else if !near && playing && *looped {
                 self.stop_node(key, true);
             } else if near && *looped {

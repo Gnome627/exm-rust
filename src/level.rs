@@ -814,7 +814,7 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         }
         let pos = obj.attr_floats("Pos").filter(|p| p.len() >= 3);
         match pos {
-            Some(p) if game.prototype_attr(proto, "Class") == Some("Vehicle") => out.push(PlayerStart {
+            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => out.push(PlayerStart {
                 prototype: proto.to_string(),
                 parts: scene_parts(obj).0,
                 health: scene_parts(obj).1,
@@ -872,7 +872,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
     // Ящики — подвижные тела со складом, их ставит `Drive`; боссы, их части и грузы — тоже (`bosses.rs`); пешеходы
     // (`PhysicUnit`) ходят и гибнут куклой — их модель подвижная, как у поставленных скриптом.
-    if class == "Vehicle" || class == "RopeObj" || class == "Chest" || class == "PhysicUnit" || BOSS_CLASSES.contains(&class) {
+    if crate::script::is_kind_of(class, "Vehicle") || class == "RopeObj" || class == "Chest" || class == "PhysicUnit" || class == "Submarine" || BOSS_CLASSES.contains(&class) {
         return;
     }
     if let Some(model) = game.prototype_model(proto) {

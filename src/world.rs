@@ -95,6 +95,11 @@ impl Entity {
 /// Просьба скрипта к миру, которую исполняет бой и физика.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Нативы Gun: патроны и состояние перезарядки живого орудия по гнезду.
+    GunState(i32, String, GunProperty, i32),
+    Body(i32, BodyProperty),
+    Horn(i32, bool),
+    Visible(i32, bool),
     SetPosition(i32, Vec3),
     /// `Vehicle::SetGamePositionOnGround`: на землю под точкой, на высоту колеса, по склону.
     SetPositionOnGround(i32, Vec3),
@@ -107,6 +112,8 @@ pub enum Command {
     PlaceToEndOfPath(i32, u64),
     /// `Vehicle::SetThrottle`, `SetCustomLinearVelocity`, `SetCustomControlEnabled`.
     Throttle(i32, f32),
+    HandBrake(i32),
+    Property(i32, u8),
     LinearVelocity(i32, f32),
     CustomControl(i32, bool),
     /// `SimplePhysicObj::SetNodeAction(действие, restart)`: анимация действия модели объекта.
@@ -152,6 +159,23 @@ pub struct Speeds {
     /// `SetForcedMaxTorque`.
     pub forced_torque: Option<f32>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum GunProperty { Charge, Pool, State }
+
+#[derive(Clone, Copy, Debug)]
+pub enum BodyProperty { AngularVelocity(Vec3), Updating(bool), Mass(f32) }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GunRuntime {
+    pub charge: u32,
+    pub pool: u32,
+    pub state: i32,
+    pub elapsed: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BodyDebug { pub mass: f32, pub enabled: bool, pub updating: bool }
 
 /// Модификатор оригинала (`ai::Modifier`): действие и число.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -206,10 +230,10 @@ impl Command {
     /// Кому команда.
     pub fn target(&self) -> i32 {
         match *self {
-            Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id, _) => id,
+            Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id, _) | Command::HandBrake(id) | Command::Property(id, _) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
-            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) => id,
+            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) | Command::GunState(id, _, _, _) | Command::Body(id, _) | Command::Horn(id, _) | Command::Visible(id, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
             Command::LeaveTown(_) => -1,
         }
@@ -383,8 +407,26 @@ pub struct World {
     /// `GetCabin`/`GetBasket`/`GetChassis`): машина, гнездо (заглавными) → текущая и наибольшая. Бой получает её
     /// командой `PartDurability`; здесь — чтобы `GetProperty` скрипта видел заданное.
     pub ai_part_durability: HashMap<(i32, String), (Option<f32>, Option<f32>)>,
+    pub live_parts: HashMap<i32, Vec<(String, String)>>,
     /// Скорость машин боя, м/с (`PhysicObj::GetLinearVelocity`): пишет бой вместе с местом.
     pub velocities: HashMap<i32, Vec3>,
+    /// Живые патроны и состояние Gun для частей машин ИИ (у игрока также отражаются в Props).
+    pub gun_runtime: HashMap<(i32, String), GunRuntime>,
+    pub angular_velocities: HashMap<i32, Vec3>,
+    /// Последние команды управления (газ, желаемый руль в радианах, гудок).
+    pub vehicle_controls: HashMap<i32, (f32, f32, bool)>,
+    pub invisible: std::collections::HashSet<i32>,
+    pub fire_points: HashMap<i32, (bool, Vec3)>,
+    pub body_masses: HashMap<i32, f32>,
+    pub mass_defaults: Rc<HashMap<String, f32>>,
+    pub ode_disabled: std::collections::HashSet<i32>,
+    pub initial_bindings: crate::input::Bindings,
+    pub body_debug: HashMap<i32, BodyDebug>,
+    pub node_actions: HashMap<i32, Option<usize>>,
+    pub node_action_seq: HashMap<i32, u64>,
+    pub property_defaults: HashMap<(String, u8), String>,
+    pub model_changes: std::collections::BTreeSet<i32>,
+    pub(crate) submarine_prototypes: HashMap<String, crate::script::submarine_api::Props>,
     /// Машины, которых роль отвлекает и на внешнем пути (`SetCanBeDistractedFromMoving`): там они и стреляют.
     pub distractable: std::collections::HashSet<i32>,
     /// Зоны заражения, где сейчас игрок (`InfectionZone::IsPlayerInside`): ведёт бой.
@@ -522,6 +564,8 @@ pub struct Passed {
     pub entities: Vec<Entity>,
     pub repos: Vec<(i32, Repository)>,
     pub props: Vec<(i32, crate::affix::Props)>,
+    pub gun_runtime: Vec<((i32, String), GunRuntime)>,
+    pub body_masses: Vec<(i32, f32)>,
     pub fuel: Vec<(i32, (f32, f32))>,
     /// Гаджеты машин по гнёздам (`Vehicle::m_gadgets`): объекты едут детьми машины, а их места — здесь; без этого на
     /// новой карте гаджеты оказывались ни в одном гнезде и пропадали.
@@ -622,6 +666,16 @@ impl World {
         );
         w.slot_trees = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), crate::generator::slots(game, n))).filter(|(_, s)| !s.is_empty()).collect());
         w.load_points = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), crate::generator::load_points(game, n))).filter(|(_, l)| !l.is_empty()).collect());
+        w.mass_defaults = Rc::new(game.prototype_names().map(|n| (n.to_ascii_lowercase(), game.prototype_f32(n, "Mass").unwrap_or(1.0))).collect());
+        w.initial_bindings = crate::input::Bindings::load(game);
+        for proto in game.prototype_names() {
+            let class = game.prototype_attr(proto, "Class").unwrap_or("");
+            for (id, name) in crate::script::api::property_entries(class) {
+                if let Some(value) = game.prototype_attr(proto, name) { w.property_defaults.insert((proto.to_ascii_lowercase(), id), value.into()); }
+            }
+        }
+        w.submarine_prototypes = game.prototype_names().filter(|n| game.prototype_attr(n, "Class") == Some("Submarine"))
+            .map(|n| (n.to_ascii_lowercase(), crate::script::submarine_api::Props::load(game, n))).collect();
         w.intersection_radii = game.prototype_names().filter_map(|n| game.prototype_f32(n, "IntersectionRadius").map(|r| (n.to_ascii_lowercase(), r))).collect();
         w.prefab_children = game
             .prototype_names()
@@ -728,6 +782,21 @@ impl World {
             }
             if let (Some(rt), Some(wk)) = (w.saved_walkers.remove(&id), w.walkers.get_mut(&id)) {
                 wk.load_runtime(&rt);
+            }
+        }
+        for (&id, node) in &w.src {
+            if !w.get(id).is_some_and(|e| crate::script::is_kind_of(&e.class, "SimplePhysicObj")) { continue }
+            if let Some(mass) = node.attr_f32("Mass") {
+                w.body_masses.insert(id, mass);
+                w.commands.push(Command::Body(id, BodyProperty::Mass(mass)));
+            }
+            if let Some(rt) = node.child("Runtime") {
+                for (name, angular) in [("LinearVelocity", false), ("AngularVelocity", true)] {
+                    if let Some(v) = rt.attr_floats(name).filter(|v| v.len() >= 3) {
+                        let v = Vec3::new(v[0], v[1], v[2]);
+                        w.commands.push(if angular { Command::Body(id, BodyProperty::AngularVelocity(v)) } else { Command::Velocity(id, v) });
+                    }
+                }
             }
         }
         // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
@@ -956,6 +1025,22 @@ impl World {
     /// прочность; у шасси — здоровье и бак, у орудия — патроны) и склад (`Repository`: предметы на своих
     /// клетках).
     fn load_saved(&mut self, game: &Game, obj: &xml::Element, id: i32) {
+        // src хранит strip(obj) БЕЗ Parts. Патроны надо брать из исходного узла до strip,
+        // включая машины ИИ, у которых части пока не материализованы в реестре.
+        if let Some(parts) = obj.child("Parts") {
+            for part in &parts.children {
+                let rt = part.child("Runtime").or_else(|| part.child("Parts")?.children.first()?.child("Runtime"));
+                let Some(rt) = rt else { continue };
+                let (Some(charge), Some(pool)) = (rt.attr("ShellsInCurrentCharge"), rt.attr("ShellsInPool")) else { continue };
+                let (Ok(charge), Ok(pool)) = (charge.trim().parse::<u32>(), pool.trim().parse::<u32>()) else { continue };
+                let state = rt.attr("ChargeState").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                let elapsed = rt.attr_f32("CurrentReChargingTime").unwrap_or(0.0);
+                self.gun_runtime.insert((id, part.name.clone()), GunRuntime { charge, pool, state, elapsed });
+                for (property,value) in [(GunProperty::Charge,charge as i32),(GunProperty::Pool,pool as i32),(GunProperty::State,state)] {
+                    self.commands.push(Command::GunState(id,part.name.clone(),property,value));
+                }
+            }
+        }
         self.load_props(obj, id);
         if let Some(q) = obj.child("QuestItems").and_then(|q| q.attr("PrototypeNames")) {
             self.quest_items = q.split_whitespace().map(str::to_string).collect();
@@ -966,8 +1051,7 @@ impl World {
         // аффиксов и прочности, а склад раскладывался по чужому кузову (№63). Машины ИИ из сейва оригинала (там
         // `ObjectId` у всех частей) — другой группировки.
         let e = &self.entities[id as usize];
-        let player_belong = self.player.and_then(|p| self.get(p)).map(|p| p.belong);
-        let left = player_belong == Some(e.belong) && obj.child("Parts").is_some_and(|p| p.children.iter().any(|c| c.attr("ObjectId").is_some()));
+        let left = obj.child("Parts").is_some_and(|p| p.children.iter().any(|c| c.attr("ObjectId").is_some()));
         let mine = e.parent.and_then(|p| self.get(p)).is_some_and(|p| p.prototype.eq_ignore_ascii_case("player"));
         let vehicle = matches!(e.kind, Kind::Vehicle(_)) && (left || mine);
         if vehicle && !mine {
@@ -1027,6 +1111,9 @@ impl World {
                 }
                 if num("ChargeState") == Some(1.0) {
                     self.props.entry(part).or_default().charging = Some(num("CurrentReChargingTime").unwrap_or(0.0));
+                }
+                if let Some(state) = num("ChargeState") {
+                    self.props.entry(part).or_default().gun_state = Some((state as i32, num("CurrentReChargingTime").unwrap_or(0.0)));
                 }
             }
             // Гнездо, которого в `Parts` нет вовсе, — часть прототипа (`ComplexPhysicObj::LoadFromXML`); с
@@ -1360,9 +1447,12 @@ impl World {
             if let Some(v) = self.props.remove(&id) {
                 p.props.push((id, v));
             }
+            let guns: Vec<_> = self.gun_runtime.keys().filter(|(v, _)| *v == id).cloned().collect();
+            for key in guns { if let Some(state) = self.gun_runtime.remove(&key) { p.gun_runtime.push((key, state)); } }
             if let Some(v) = self.fuel.remove(&id) {
                 p.fuel.push((id, v));
             }
+            if let Some(mass) = self.body_masses.remove(&id) { p.body_masses.push((id, mass)); }
             if let Some(v) = self.gadgets.remove(&id) {
                 p.gadgets.push((id, v));
             }
@@ -1437,6 +1527,16 @@ impl World {
         self.trailers.extend(p.trailers);
         self.custom_weapons.extend(p.custom_weapons);
         self.custom_fire.extend(p.custom_fire);
+        for (id, mass) in p.body_masses {
+            self.body_masses.insert(id, mass);
+            self.commands.push(Command::Body(id, BodyProperty::Mass(mass)));
+        }
+        for ((id, slot), state) in p.gun_runtime {
+            for (prop, value) in [(GunProperty::Charge, state.charge as i32), (GunProperty::Pool, state.pool as i32), (GunProperty::State, state.state)] {
+                self.commands.push(Command::GunState(id, slot.clone(), prop, value));
+            }
+            self.gun_runtime.insert((id, slot), state);
+        }
         self.distractable.extend(p.distractable);
         self.schwarz.extend(p.schwarz);
         self.controllers.extend(p.controllers);
@@ -2127,6 +2227,9 @@ impl World {
     /// возвращается, а куда её деть, решает тот, кто менял (`AddThing`, продажа). Смена кузова меняет
     /// поле склада машины (`_UpdateRepositoryOnChangeBasket`).
     pub fn set_part(&mut self, vehicle: i32, slot: &str, obj: Option<i32>) -> Option<i32> {
+        let chassis = slot.eq_ignore_ascii_case("CHASSIS");
+        let chassis_values = |w: &Self, part: i32| [crate::affix::HEALTH,crate::affix::MAX_HEALTH,crate::affix::FUEL,crate::affix::MAX_FUEL].map(|p| crate::affix::get(w,part,p));
+        let incoming = chassis.then(|| obj.map(|p| chassis_values(self,p))).flatten();
         // `Vehicle::SetPartByName` у машины игрока: часть — в энциклопедию.
         if let (Some(n), true) = (obj, self.player_vehicle() == Some(vehicle)) {
             if let Some(p) = self.get(n).map(|e| e.prototype.clone()) {
@@ -2134,11 +2237,17 @@ impl World {
             }
         }
         let old = self.part_in(vehicle, slot);
+        let outgoing = chassis.then(|| old.map(|p| chassis_values(self,p))).flatten();
         if let Some(o) = old {
             self.entities[vehicle as usize].children.retain(|&c| c != o);
             let e = &mut self.entities[o as usize];
             e.parent = None;
             e.slot = None;
+        }
+        if let (Some(old),Some(values)) = (old,outgoing) {
+            for (property,value) in [crate::affix::HEALTH,crate::affix::MAX_HEALTH,crate::affix::FUEL,crate::affix::MAX_FUEL].into_iter().zip(values) {
+                crate::affix::set(self,old,property,value);
+            }
         }
         if let Some(n) = obj {
             if let Some(h) = self.get(n).and_then(|e| e.holder) {
@@ -2153,6 +2262,11 @@ impl World {
         if slot.eq_ignore_ascii_case("BASKET") {
             let basket = obj.and_then(|o| self.get(o)).map(|e| e.prototype.clone());
             self.set_basket(vehicle, basket.as_deref());
+        }
+        if chassis {
+            let [health,max_health,fuel,max_fuel] = incoming.unwrap_or([0.0;4]);
+            if let Some(v) = self.get_mut(vehicle) { v.health = Some((health,max_health)); }
+            self.fuel.insert(vehicle,(fuel,max_fuel));
         }
         // Правки гаджетов: со снятой части — долой, на новую — наложить.
         if old != obj {
@@ -2204,20 +2318,30 @@ impl World {
     /// Revision: `GetCabin`, `SetNewPart`, №162). Без этого их заводил только бой при пересборке (`register_player_parts`).
     pub fn ensure_default_parts(&mut self, vehicle: i32) {
         let Some(e) = self.get(vehicle) else { return };
-        if !matches!(e.kind, Kind::Vehicle(_)) || e.children.iter().any(|&c| self.get(c).is_some_and(|p| p.slot.is_some())) {
+        if !crate::script::is_kind_of(&e.class, "ComplexPhysicObj") || self.left_vehicles.contains(&vehicle) || e.children.iter().any(|&c| self.get(c).is_some_and(|p| p.slot.is_some())) {
             return;
         }
         let (proto, belong) = (e.prototype.to_ascii_lowercase(), e.belong);
-        let defaults = self.default_parts.get(&proto).cloned().unwrap_or_default();
+        let defaults = self.live_parts.get(&vehicle).cloned().or_else(|| self.default_parts.get(&proto).cloned()).unwrap_or_default();
         for (slot, part_proto) in defaults {
             let part = self.create(&part_proto);
             self.adopt(vehicle, part);
             self.entities[part as usize].slot = Some(slot.clone());
             self.entities[part as usize].belong = belong;
+            if let Some((now, max)) = self.ai_part_durability.get(&(vehicle, slot.clone())).copied() {
+                let base = self.entities[part as usize].health.unwrap_or((0.0, 0.0));
+                self.entities[part as usize].health = Some((now.unwrap_or(base.0), max.unwrap_or(base.1)));
+            }
+            if let Some(gun) = self.gun_runtime.get(&(vehicle, slot.clone())).copied() {
+                let p = self.props.entry(part).or_default();
+                p.shells = Some((gun.pool, gun.charge));
+                p.gun_state = Some((gun.state, gun.elapsed));
+            }
             if slot.eq_ignore_ascii_case("BASKET") {
                 self.set_basket(vehicle, Some(&part_proto));
             }
         }
+        if self.player_vehicle() != Some(vehicle) { self.left_vehicles.insert(vehicle); }
     }
 
     /// То же для игрока `player`: пересаживается он, а не хост, и прежнюю машину теряет он.
@@ -2307,6 +2431,7 @@ pub enum BossOrder {
 
 /// Что класс объекта значит для движка.
 pub fn kind_of_class(class: &str) -> Kind {
+    if crate::script::is_kind_of(class, "Vehicle") { return Kind::Vehicle(None) }
     match class {
         "Player" => Kind::Player,
         "Vehicle" => Kind::Vehicle(None),
@@ -2319,6 +2444,24 @@ pub fn kind_of_class(class: &str) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::Modifier;
+
+    #[test]
+    fn saved_gun_runtime_survives_source_stripping() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut world = super::World::default();
+        let mut scene = crate::formats::xml::Element::new("Objects");
+        let vehicle = scene.add(crate::formats::xml::Element::new("Object"));
+        vehicle.set("Name", "SavedAmmo").set("Prototype", "Sml301");
+        let gun = vehicle.add(crate::formats::xml::Element::new("Parts")).add(crate::formats::xml::Element::new("CABIN_SMALL_GUN"));
+        gun.set("Prototype", "maxim01");
+        gun.add(crate::formats::xml::Element::new("Runtime")).set("ShellsInPool", 17).set("ShellsInCurrentCharge", 0).set("ChargeState", 7).set("CurrentReChargingTime", 0.25);
+        world.collect(&game, &scene, None);
+        let id = world.find("SavedAmmo").unwrap();
+        assert!(world.src[&id].child("Parts").is_none());
+        let gun = &world.gun_runtime[&(id, "CABIN_SMALL_GUN".into())];
+        assert_eq!((gun.pool, gun.charge, gun.state), (17, 0, 7));
+        assert_eq!(gun.elapsed, 0.25);
+    }
 
     #[test]
     fn saved_trailer_inherits_tractor_belong() {
@@ -2422,7 +2565,7 @@ mod tests {
     }
 
     /// Оставленная машина игрока в сейве (Урал у гаража r3m2, пока игрок на Scout'е): части объектами — в реестре, с
-    /// аффиксами и прочностью, склад — по своему кузову; машина ИИ с номерами частей (сейв оригинала) — нет (№63).
+    /// аффиксами и прочностью, склад — по своему кузову. С №179 части ИИ с номерами также доступны полному Lua API.
     #[test]
     fn left_player_vehicle_keeps_parts() {
         let root = crate::game::Game::locate(None).expect("папка игры");
@@ -2447,8 +2590,9 @@ mod tests {
         assert!(world.left_vehicles.contains(&ural));
         assert_eq!(world.repo_amount(ural, "bottle"), 1);
         let bandit = world.find("Bandit").expect("бандит");
-        assert!(world.parts_of(bandit).is_empty());
-        assert!(!world.left_vehicles.contains(&bandit));
+        assert_eq!(world.part_in(bandit, "CABIN"), Some(31));
+        assert_eq!(world.get(31).unwrap().prototype, "uralCab02");
+        assert!(world.left_vehicles.contains(&bandit));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

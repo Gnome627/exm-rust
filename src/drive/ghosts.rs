@@ -483,7 +483,7 @@ impl Drive {
 
     /// Гудки призраков машин игроков (issue #34): номер места и эффект с точкой, пока владелец держит гудок.
     pub fn ghost_horns(&self, game: &crate::game::Game) -> Vec<(usize, String, Vec3)> {
-        self.ghosts
+        let mut horns: Vec<_> = self.ghosts
             .iter()
             .filter(|g| g.key == 0 && !g.gone)
             .filter_map(|g| {
@@ -492,7 +492,12 @@ impl Drive {
                 let name = game.prototype_attr(&u.prototype, "HornSound").map(str::trim).filter(|n| !n.is_empty())?;
                 Some((slot, name.to_string(), self.physics.car_transform(&u.car).w_axis.truncate()))
             })
-            .collect()
+            .collect();
+        horns.extend(self.others.iter().enumerate().filter(|(_, u)| !u.remote && u.script_horn && !u.dead && !u.hidden).filter_map(|(slot, u)| {
+            let name = game.prototype_attr(&u.prototype, "HornSound").map(str::trim).filter(|n| !n.is_empty())?;
+            Some((slot, name.to_string(), self.physics.car_transform(&u.car).w_axis.truncate()))
+        }));
+        horns
     }
 
     /// Изменённые свойства частей машины игрока (аффиксы) по гнёздам — для `Outfit` (`PART_PROPS`); у машин ИИ — нет.
