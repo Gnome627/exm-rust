@@ -783,6 +783,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
                     cabin_speeds(w, id, pn);
                 }
                 let rt = pn.add(Element::new("Runtime"));
+                if let Some(g) = w.gun_runtime.get(&(id, slot.clone())) {
+                    rt.set("ShellsInCurrentCharge", g.charge).set("ShellsInPool", g.pool)
+                        .set("ChargeState", g.state).set("CurrentReChargingTime", format!("{:.3}", g.elapsed));
+                }
                 if slot.eq_ignore_ascii_case("CHASSIS") {
                     rt.set("Health", format!("{health:.3}"));
                 }
@@ -811,8 +815,8 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
                 rt.set("ShellsInCurrentCharge", charge).set("ShellsInPool", pool);
             }
             // `Gun::SaveRuntimeValues`: `ChargeState` (1 — `csInCharging`) и `CurrentReChargingTime`.
-            if let Some(t) = w.props.get(&p).and_then(|pr| pr.charging) {
-                rt.set("ChargeState", 1).set("CurrentReChargingTime", format!("{t:.3}"));
+            if let Some((state, t)) = w.props.get(&p).and_then(|pr| pr.gun_state.or_else(|| pr.charging.map(|t| (1, t)))) {
+                rt.set("ChargeState", state).set("CurrentReChargingTime", format!("{t:.3}"));
             }
             compound_parts(w, p, &mut pn);
             ps.children.push(pn);

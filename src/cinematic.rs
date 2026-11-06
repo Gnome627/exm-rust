@@ -690,6 +690,8 @@ impl Cinematic {
         self.folder = folder.to_path_buf();
     }
 
+    pub fn folder(&self) -> &Path { &self.folder }
+
     /// Места объектов на этот ход катсцены.
     pub fn set_objects(&mut self, objects: HashMap<i32, (Vec3, Quat)>) {
         self.objects = objects;

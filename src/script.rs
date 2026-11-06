@@ -77,6 +77,8 @@ pub struct Trigger {
     pub msg_id: i32,
     /// Чем вызван (`GetCallObjName`) и счётчик (`IncCount`).
     pub call_obj: String,
+    pub call_event: String,
+    pub call_obj_id: i32,
     pub count: i32,
     /// Номера объектов, которые скрипт отметил (`AddTriggeredObjectID`, `ObjectIDs` в сейве).
     pub obj_ids: Vec<i32>,
@@ -108,6 +110,8 @@ pub struct Shared {
     /// (`SetCameraBehindPlayerVehicle`), повернуть к объекту (`SetCameraDirectionToObj`).
     pub camera_behind: bool,
     pub camera_to: Option<i32>,
+    /// `SetCameraAngle`: рыск камеры (в градусах вида оригинала).
+    pub camera_angle: Option<f32>,
     /// Корень игры: катсцена ищет файлы путей и от него.
     pub cine_root: PathBuf,
     /// Матрицы решений ИИ, их имена, реестр функций ИИ по именам и ИИ объектов.
@@ -168,6 +172,7 @@ pub struct Shared {
     pub world_steps: u32,
     /// `SetGameSpeed` (`Timer::SetTimeScale`): во сколько раз быстрее идёт время игры.
     pub time_scale: f32,
+    pub time_scales: [f32; 3],
     /// `PlayVideo(файл)`: ролик окну.
     pub video: Option<String>,
     /// Эффекты от скриптов (`CreateEffectTTLed`, `CreateEffectInsertedInRemove`): заготовка, место, время жизни, с.
@@ -768,6 +773,9 @@ fn object(lua: &Lua, id: Option<i32>) -> mlua::Result<Value> {
 
 /// Метод объекта по имени. Неизвестный метод записывается в сводку и ничего не делает.
 fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
+    if let Some(f) = gun_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = body_api::method(lua, &handle, key)? { return Ok(f) }
+    if let Some(f) = api::method(lua, &handle, key)? { return Ok(f) }
     let s = shared(lua);
     macro_rules! f {
         ($body:expr) => {
@@ -906,6 +914,16 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
             match key {
                 "GetName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.name.clone()))),
                 "GetId" => f!(move |_, _: Value| Ok(id)),
+                "GetDirection" => f!(move |lua, _: Value| {
+                    let dir = shared(lua).borrow().world.get(id).map_or(Vec3::Z, |e| e.rot * Vec3::Z);
+                    vector(lua, dir)
+                }),
+                "GetScale" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map_or(1.0, |e| e.scale))),
+                "Send" => f!(move |lua, (_, receiver, prop, modification): (Value, AnyUserData, mlua::String, mlua::String)| {
+                    let receiver = receiver.borrow::<Handle>()?.clone();
+                    let add = method(lua, receiver, "AddModifier")?;
+                    add.call::<()>((Value::Nil, prop, modification))
+                }),
                 "GetPrototypeName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.prototype.clone()))),
                 "GetClassName" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.class.clone()))),
                 "GetBelong" => f!(move |lua, _: Value| Ok(shared(lua).borrow().world.get(id).map(|e| e.belong))),
@@ -1502,7 +1520,8 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                             let w = &sh.world;
                             let proto = w.get(id).map(|e| e.prototype.to_ascii_lowercase()).unwrap_or_default();
                             let has = w.default_parts.get(&proto).is_some_and(|ps| ps.iter().any(|(s, _)| s.eq_ignore_ascii_case(&slot)));
-                            (w.part_in(id, &slot), has)
+                            let registry = w.player_vehicle() == Some(id) || w.left_vehicles.contains(&id) || w.get(id).is_some_and(|e| e.children.iter().any(|&c| w.get(c).is_some_and(|p| p.slot.is_some())));
+                            (w.part_in(id, &slot), has && !registry)
                         };
                         match part {
                             Some(p) => object(lua, Some(p)),
@@ -1599,6 +1618,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                         match (name.as_str(), w.get(id)) {
                             ("Prototype", Some(e)) => Value::String(lua.create_string(&e.prototype)?),
                             ("Name", Some(e)) => Value::String(lua.create_string(&e.name)?),
+                            ("PrototypeId", Some(e)) => Value::Integer(w.prototypes.iter().position(|p| *p == e.prototype).map_or(-1, |i| i as i64)),
                             ("Belong", Some(e)) => Value::Integer(e.belong as i64),
                             // Прочность части (`VehiclePart::GetPropertyById`): объект части игрока — из свойств (№162).
                             ("Durability" | "MaxDurability", Some(e)) if crate::affix::property_id(&e.class, &name).is_some() => {
@@ -1609,7 +1629,7 @@ fn method(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Function> {
                             ("PassageActive", Some(_)) if location => Value::Integer(!w.passage_off.contains(&id) as i64),
                             ("PassageAddress", Some(_)) if location => Value::String(lua.create_string(w.passages.get(&id).map_or("", |s| s.as_str()))?),
                             ("ExitLocation", Some(_)) if location => Value::String(lua.create_string(w.exit_locations.get(&id).map_or("", |s| s.as_str()))?),
-                            _ => Value::Nil,
+                            _ => w.get(id).and_then(|e| crate::affix::property_id(&e.class, &name)).map_or(Value::Nil, |p| Value::Number(crate::affix::get(w, id, p) as f64)),
                         }
                     };
                     let make: Function = lua.globals().get("__AIParam")?;
@@ -2660,6 +2680,10 @@ fn install_cinematic(lua: &Lua, g: &Table) -> mlua::Result<()> {
 }
 
 /// Векторы — таблицы с полями `x, y, z`, как их читают скрипты (`pos.x`).
+mod api;
+mod gun_api;
+mod body_api;
+
 const PRELUDE: &str = r#"
 __TriggerVars = {}
 -- Значение переменной триггера (`Trigger::Var`) — `AIParam` (`ext_AIParamGet`): `AsInt`/`AsID`, `AsFloat`,
@@ -2809,6 +2833,7 @@ impl Script {
             console: ConsoleIo::default(),
             camera_behind: false,
             camera_to: None,
+            camera_angle: None,
             cine_root: root.to_path_buf(),
             matrices: Vec::new(),
             matrix_names: HashMap::new(),
@@ -2841,6 +2866,7 @@ impl Script {
             location_checks: Default::default(),
             world_steps: 0,
             time_scale: 1.0,
+            time_scales: [0.0, 1.0, 2.0],
             video: None,
             effects: Vec::new(),
             radar: RadarSettings::default(),
@@ -3206,6 +3232,19 @@ impl Script {
         let lua = &self.lua;
         lua.load(PRELUDE).set_name("пролог").exec()?;
         let g = lua.globals();
+        // `n_GetComputerName` (globalscriptfuncs.cpp): Win32 ANSI-имя, число аргументов не проверяется.
+        g.set("GetComputerName", lua.create_function(|lua, _: Variadic<Value>| {
+            #[cfg(windows)]
+            let name = {
+                let mut buffer = [0u8; 1024];
+                let mut size = buffer.len() as u32;
+                unsafe { windows_sys::Win32::System::WindowsProgramming::GetComputerNameA(buffer.as_mut_ptr(), &mut size); }
+                buffer[..buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len())].to_vec()
+            };
+            #[cfg(not(windows))]
+            let name = std::env::var("HOSTNAME").unwrap_or_default().into_bytes();
+            lua.create_string(name)
+        })?)?;
         // `math.random` / `math.randomseed` (`lmathlib.c` Lua 5.0) на общем `rand()` движка, как в оригинале: CRT один
         // на игру и засеян временем (`srand(time)`), поэтому `random(9)` главного меню каждый запуск разный. Свой
         // `rand()` Lua 5.1 из `mlua` никто не засевает — он повторял бы одно и то же. `compat.lua` берёт
@@ -3525,6 +3564,33 @@ impl Script {
             shared(lua).borrow_mut().time_scale = speed;
             Ok(())
         })?)?;
+        g.set("GetGameSpeed", lua.create_function(|lua, _: Variadic<Value>| Ok(shared(lua).borrow().time_scale))?)?;
+        for (index, get, set) in [
+            (0, "GetMinTimescale", "SetMinTimescale"),
+            (1, "GetNormalTimescale", "SetNormalTimescale"),
+            (2, "GetMaxTimescale", "SetMaxTimescale"),
+        ] {
+            g.set(get, lua.create_function(move |lua, _: Variadic<Value>| Ok(shared(lua).borrow().time_scales[index]))?)?;
+            g.set(set, lua.create_function(move |lua, args: Variadic<Value>| {
+                if args.len() == 1 && matches!(args[0], Value::Integer(_) | Value::Number(_)) {
+                    shared(lua).borrow_mut().time_scales[index] = num(&args[0]);
+                }
+                Ok(())
+            })?)?;
+        }
+        // Эти нативы пусты и в поставленной игре (globalscriptfuncs.cpp); результатов Lua нет.
+        for name in ["StartRendering", "IsPlayingCampaign", "ResetFogOfWar", "SetSpellBookCheated", "SetCameraZoom",
+            "SetBelongColor", "MinimapAddMark", "MinimapDelMark", "VTunePause", "VTuneResume"] {
+            g.set(name, lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
+        }
+        // Application::setZoom пуст, getZoom всегда возвращает 1 (m3dapp.cpp, RVA 0x5AA900/0x5AA910).
+        g.set("GetCameraZoom", lua.create_function(|_, _: Variadic<Value>| Ok(1.0))?)?;
+        g.set("SetCameraAngle", lua.create_function(|lua, args: Variadic<Value>| {
+            if args.len() == 1 && matches!(args[0], Value::Integer(_) | Value::Number(_)) {
+                shared(lua).borrow_mut().camera_angle = Some(num(&args[0]));
+            }
+            Ok(())
+        })?)?;
         // `SetCameraPos(место, рыск, тангаж, крен)`: оригинал только проверяет аргументы.
         g.set("SetCameraPos", lua.create_function(|_, _: Variadic<Value>| Ok(()))?)?;
         // `Assert(выражение)`: ложь или число не больше 0.0001 — `SYS_ERROR("exprValue")`.
@@ -3663,6 +3729,8 @@ impl Script {
                 fly_path: String::new(),
                 msg_id: -1,
                 call_obj: String::new(),
+                call_event: "GE_UNKNOWN".into(),
+                call_obj_id: -1,
                 count: 0,
                 obj_ids: Vec::new(),
                 since: 0,
@@ -3964,6 +4032,8 @@ impl Script {
                 if t.period.is_some() && clock >= t.due {
                     t.due = clock + t.period.unwrap_or(0.0) as f64;
                     fire = Some(t.name.clone());
+                    t.call_event = "GE_TIME_PERIOD".into();
+                    t.call_obj_id = t.entity;
                 }
                 for (event, obj) in &t.events {
                     let hit = match event.as_str() {
@@ -3994,6 +4064,8 @@ impl Script {
                     };
                     if hit && fire.is_none() {
                         fire = Some(obj.clone());
+                        t.call_event = event.clone();
+                        t.call_obj_id = sh.world.find_present(obj).unwrap_or(-1);
                         // Событие локации от машины другого игрока сети (а своей там нет) — скрипт от его лица.
                         if event.contains("LOCATION") {
                             let whos: Vec<i32> = sh.world.find(obj).and_then(|loc| location_events.get(&loc)).map(|l| l.iter().filter(|(k, _)| k == event).map(|(_, w)| *w).collect()).unwrap_or_default();
@@ -4229,6 +4301,132 @@ fn find_attr(e: &xml::Element, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cheats_use_computer_name_and_keep_anticheat() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            assert(type(GetComputerName()) == 'string')
+            assert(#GetComputerName() > 0)
+            assert(GetComputerName() == GetComputerName('ignored', 123))
+            local before = GetPlayerMoney()
+            anticheat = 0
+            GiveMoney(1234)
+            assert(GetPlayerMoney() == before + 1234)
+            god(1)
+            assert(GetPlayerVehicle():getGodMode())
+            god(0)
+            assert(not GetPlayerVehicle():getGodMode())
+        "#).exec().unwrap();
+        assert!(script.shared.borrow().report.errors.is_empty());
+    }
+
+    #[test]
+    fn native_timescales_and_properties() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            assert(GetMinTimescale() == 0 and GetNormalTimescale() == 1 and GetMaxTimescale() == 2)
+            SetMinTimescale(0.25) SetNormalTimescale(1.5) SetMaxTimescale(3)
+            assert(GetMinTimescale() == 0.25 and GetNormalTimescale() == 1.5 and GetMaxTimescale() == 3)
+            SetGameSpeed(0.5) assert(GetGameSpeed() == 0.5)
+            local v = GetPlayerVehicle()
+            assert(v:GetPropertyId('Belong') == 0)
+            assert(v:GetPropertyId('missing') == -1)
+            assert(v:GetPropertyById(0).AsInt == v:GetBelong())
+            assert(v:IsKindOf('Vehicle') == 1 and v:IsKindOf('ComplexPhysicObj') == 1)
+            assert(v:IsKindOf('Obj') == 1 and v:IsKindOf('Object') == 1)
+            assert(v:IsKindOf('Gun') == nil and v:IsKindOf('vehicle') == nil)
+            assert(math.abs(v:GetDirection():length() - 1) < 0.0001)
+            local cabin = v:GetCabin()
+            assert(cabin == v:GetPartByName('CABIN'))
+            local id = cabin:GetPropertyId('MaxSpeed')
+            assert(id == 23)
+            cabin:SetPropertyById(id, 25)
+            assert(cabin:GetPropertyById(id).AsFloat == 25)
+            cabin:SetPropertyById(id, __AIParam(30))
+            assert(cabin:GetPropertyById(id).AsFloat == 30)
+            local detached = v:TakeOffPart('CABIN')
+            assert(detached == cabin)
+            assert(v:GetCabin() == nil and v:GetPartByName('CABIN') == nil)
+            v:SetPartByName('CABIN', detached)
+            assert(v:GetCabin() == cabin)
+            GetCinematic():SetFolder('data/maps/r1m1')
+            assert(GetCinematic():GetFolder() == 'data/maps/r1m1/')
+            SetCameraZoom(2) assert(GetCameraZoom() == 1)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn native_trigger_events_and_repository() {
+        let (_, script) = r1m1();
+        let trigger = script.shared.borrow().triggers[0].entity;
+        script.globals().set("tested_trigger", object(&script.lua, Some(trigger)).unwrap()).unwrap();
+        let workshop = script.shared.borrow().world.counters.keys().find(|(_, c)| *c == crate::world::Counter::GunsAndGadgets).unwrap().0;
+        script.globals().set("tested_workshop", object(&script.lua, Some(workshop)).unwrap()).unwrap();
+        script.lua.load(r#"
+            local t = tested_trigger
+            t:AddEvent('GE_OBJECT_DIE', 'First')
+            t:AddEvent('GE_OBJECT_DIE', 'Second')
+            t:DelEventObj('GE_OBJECT_DIE', 'First')
+            assert(t:GetCallObjId() == -1)
+            assert(t:GetCallEvent() == 'GE_UNKNOWN')
+            local r = tested_workshop:GetRepositoryByType(3)
+            assert(r == tested_workshop:GetRepositoryByTypename('GunsAndGadgets'))
+            assert(tested_workshop:GetRepositoryByType(99) == nil)
+            assert(tested_workshop:GetRepositoryByTypename('bad') == nil)
+            assert(r:IsKindOf('GeomRepository') == 1)
+            assert(r:CanPlaceItems('hornet01', 1) == 1)
+            assert(r:AddItems('hornet01', 1) == 1)
+            assert(r:HasAmountOfItems('hornet01', 1) == 1)
+            assert(r:RemoveItems('hornet01', 1) == 1)
+        "#).exec().unwrap();
+        let sh = script.shared.borrow();
+        let t = &sh.triggers[0];
+        assert!(!t.events.iter().any(|(e, o)| e == "GE_OBJECT_DIE" && o == "First"));
+        assert!(t.events.iter().any(|(e, o)| e == "GE_OBJECT_DIE" && o == "Second"));
+    }
+
+    #[test]
+    fn gun_natives_change_runtime_not_pool_capacity() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local v = GetPlayerVehicle()
+            v:SetNewPart('CABIN_SMALL_GUN', 'hornet01')
+            local g = v:GetPartByName('CABIN_SMALL_GUN')
+            local capacity = g:GetProperty('ShellsInPool').AsInt
+            local charge = g:GetProperty('ChargeSize').AsInt
+            g:SetShellsInPool(17)
+            g:SetShellsInCurrentCharge(100000)
+            assert(g:GetShellsInPool() == 17)
+            assert(g:GetProperty('ShellsInPool').AsInt == capacity)
+            assert(g:GetShellsInCurrentCharge() == charge)
+            g:SetShellsInCurrentCharge(0)
+            assert(g:GetShellsInCurrentCharge() == 0)
+            g:SetChargeState(7) assert(g:GetChargeState() == 7)
+            g:SetChargeState(1) assert(g:GetChargeState() == 1)
+            g:SetChargeState(0) assert(g:GetChargeState() == 0)
+            local a = CreateVehicleEx('Sml301','NativeGunAI',CVector(200,300,200),1002)
+            local ag = a:GetPartByName('CABIN_SMALL_GUN')
+            assert(ag ~= nil)
+            ag:SetShellsInPool(9) ag:SetShellsInCurrentCharge(0)
+            assert(ag:GetShellsInPool() == 9 and ag:GetShellsInCurrentCharge() == 0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn native_body_velocities_roundtrip() {
+        let (_, script) = r1m1();
+        script.lua.load(r#"
+            local v = GetPlayerVehicle()
+            v:SetAngularVelocity(CVector(0.1, 0.2, 0.3))
+            local a = v:GetAngularVelocity()
+            assert(math.abs(a.y - 0.2) < 0.0001)
+            v:SetLinearVelocity(CVector(2, 3, 4))
+            assert(v:GetLinearVelocity().z == 4)
+            v:SetUpdatingByODE(false)
+            v:SetUpdatingByODE(true)
+        "#).exec().unwrap();
+        assert!(script.shared.borrow().report.missing_methods.is_empty());
+    }
     use super::*;
     use crate::game::Game;
 

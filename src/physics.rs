@@ -1838,6 +1838,39 @@ impl Physics {
         (Vec3::new(v.x, v.y, v.z), Vec3::new(w.x, w.y, w.z))
     }
 
+    pub fn set_body_angular_velocity(&mut self, body: RigidBodyHandle, velocity: Vec3) {
+        if let Some(b) = self.bodies.get_mut(body) { b.set_angvel(Vector3::new(velocity.x, velocity.y, velocity.z), true); }
+    }
+
+    /// Остров ODE, вынутый из интегратора, сохраняет геометрию. Здесь тела становятся неподвижными,
+    /// а не disabled (disabled убрал бы и столкновения). Возвращение обнуляет скорости и силы оригинала.
+    pub fn set_body_updating(&mut self, body: RigidBodyHandle, updating: bool) {
+        let trailer = self.tows.get(&body).copied();
+        let bodies: Vec<_> = std::iter::once(body).chain(self.wheel_bodies(body))
+            .chain(trailer.into_iter().flat_map(|t| std::iter::once(t).chain(self.wheel_bodies(t)).collect::<Vec<_>>())).collect();
+        let want = if updating { RigidBodyType::Dynamic } else { RigidBodyType::Fixed };
+        for body in bodies {
+            if let Some(b) = self.bodies.get_mut(body) {
+                if b.body_type() != want {
+                    b.set_body_type(want, true);
+                    if updating {
+                        b.set_linvel(Vector3::zeros(), true); b.set_angvel(Vector3::zeros(), true);
+                        b.reset_forces(true); b.reset_torques(true);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_body_game_mass(&mut self, body: RigidBodyHandle, mass: f32) {
+        let Some(b) = self.bodies.get(body) else { return };
+        let mut props = b.mass_properties().local_mprops;
+        props.set_mass(mass.max(0.0) * MASS_SCALE, true);
+        let colliders = b.colliders().to_vec();
+        for c in colliders { if let Some(c) = self.colliders.get_mut(c) { c.set_mass(0.0); } }
+        self.bodies[body].set_additional_mass_properties(props, true);
+    }
+
     /// Поставить тело (сейв куклы): место, поворот и скорости.
     pub fn set_body_state(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Quat, lin: Vec3, ang: Vec3) {
         let b = &mut self.bodies[body];
@@ -2997,6 +3030,25 @@ fn heard_shift((avg, heard): &mut (f32, usize), gear: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn script_body_properties_keep_geometry_and_reset_motion_on_return() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r1m1").unwrap();
+        let mut p = Physics::new(&level.terrain);
+        let body = p.spawn_member(Mat4::from_translation(Vec3::new(200.0, 400.0, 200.0)), Vec3::ONE, 3.0);
+        let colliders = p.bodies[body].colliders().to_vec();
+        p.set_body_angular_velocity(body, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(p.body_velocities(body).1, Vec3::new(1.0, 2.0, 3.0));
+        p.set_body_game_mass(body, 7.0);
+        p.bodies[body].recompute_mass_properties_from_colliders(&p.colliders);
+        assert!((p.bodies[body].mass() - 7.0 * MASS_SCALE).abs() < 0.01);
+        p.set_body_updating(body, false);
+        assert!(p.bodies[body].is_fixed() && p.bodies[body].is_enabled());
+        assert!(colliders.iter().all(|c| p.colliders[*c].is_enabled()));
+        p.set_body_updating(body, true);
+        assert!(p.bodies[body].is_dynamic());
+        assert_eq!(p.body_velocities(body), (Vec3::ZERO, Vec3::ZERO));
+    }
     use super::*;
 
     /// Дрожь автомата между двумя передачами каждый шаг не щёлкает; передача, державшаяся 0,5 с, — один щелчок, и

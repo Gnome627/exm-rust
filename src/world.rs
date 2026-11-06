@@ -95,6 +95,9 @@ impl Entity {
 /// Просьба скрипта к миру, которую исполняет бой и физика.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Нативы Gun: патроны и состояние перезарядки живого орудия по гнезду.
+    GunState(i32, String, GunProperty, i32),
+    Body(i32, BodyProperty),
     SetPosition(i32, Vec3),
     /// `Vehicle::SetGamePositionOnGround`: на землю под точкой, на высоту колеса, по склону.
     SetPositionOnGround(i32, Vec3),
@@ -153,6 +156,20 @@ pub struct Speeds {
     pub forced_torque: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum GunProperty { Charge, Pool, State }
+
+#[derive(Clone, Copy, Debug)]
+pub enum BodyProperty { AngularVelocity(Vec3), Updating(bool), Mass(f32) }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GunRuntime {
+    pub charge: u32,
+    pub pool: u32,
+    pub state: i32,
+    pub elapsed: f32,
+}
+
 /// Модификатор оригинала (`ai::Modifier`): действие и число.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modifier {
@@ -209,7 +226,7 @@ impl Command {
             Command::SetPosition(id, _) | Command::SetPositionOnGround(id, _) | Command::SetRotation(id, _) | Command::SetHealth(id, _) | Command::Kill(id) | Command::PlaceToEndOfPath(id, _) => id,
             Command::ExternalPath(id, _) | Command::Throttle(id, _) | Command::LinearVelocity(id, _) | Command::CustomControl(id, _) => id,
             Command::NodeAction(id, _, _) | Command::NextForAnimation(id, _, _) | Command::Modify(id, _, _) => id,
-            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) => id,
+            Command::PartDurability(id, _, _, _) | Command::Velocity(id, _) | Command::Steer(id, _) | Command::GunState(id, _, _, _) | Command::Body(id, _) => id,
             Command::HoldFire(id, _) | Command::TakeOffGuns(id) | Command::Break(id, _) | Command::ResetZone(id) | Command::Boss(id, _) => id,
             Command::LeaveTown(_) => -1,
         }
@@ -385,6 +402,9 @@ pub struct World {
     pub ai_part_durability: HashMap<(i32, String), (Option<f32>, Option<f32>)>,
     /// Скорость машин боя, м/с (`PhysicObj::GetLinearVelocity`): пишет бой вместе с местом.
     pub velocities: HashMap<i32, Vec3>,
+    /// Живые патроны и состояние Gun для частей машин ИИ (у игрока также отражаются в Props).
+    pub gun_runtime: HashMap<(i32, String), GunRuntime>,
+    pub angular_velocities: HashMap<i32, Vec3>,
     /// Машины, которых роль отвлекает и на внешнем пути (`SetCanBeDistractedFromMoving`): там они и стреляют.
     pub distractable: std::collections::HashSet<i32>,
     /// Зоны заражения, где сейчас игрок (`InfectionZone::IsPlayerInside`): ведёт бой.
@@ -522,6 +542,7 @@ pub struct Passed {
     pub entities: Vec<Entity>,
     pub repos: Vec<(i32, Repository)>,
     pub props: Vec<(i32, crate::affix::Props)>,
+    pub gun_runtime: Vec<((i32, String), GunRuntime)>,
     pub fuel: Vec<(i32, (f32, f32))>,
     /// Гаджеты машин по гнёздам (`Vehicle::m_gadgets`): объекты едут детьми машины, а их места — здесь; без этого на
     /// новой карте гаджеты оказывались ни в одном гнезде и пропадали.
@@ -728,6 +749,21 @@ impl World {
             }
             if let (Some(rt), Some(wk)) = (w.saved_walkers.remove(&id), w.walkers.get_mut(&id)) {
                 wk.load_runtime(&rt);
+            }
+        }
+        // Gun::LoadRuntimeValues: у частей ИИ нет отдельных объектов реестра.
+        for (&id, node) in &w.src {
+            let Some(parts) = node.child("Parts") else { continue };
+            for part in &parts.children {
+                let Some(rt) = part.child("Runtime") else { continue };
+                let (Some(charge), Some(pool)) = (rt.attr("ShellsInCurrentCharge"), rt.attr("ShellsInPool")) else { continue };
+                let (Ok(charge), Ok(pool)) = (charge.trim().parse(), pool.trim().parse()) else { continue };
+                let state = rt.attr("ChargeState").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                let elapsed = rt.attr_f32("CurrentReChargingTime").unwrap_or(0.0);
+                w.gun_runtime.insert((id, part.name.clone()), GunRuntime { charge, pool, state, elapsed });
+                for (prop, value) in [(GunProperty::Charge, charge as i32), (GunProperty::Pool, pool as i32), (GunProperty::State, state)] {
+                    w.commands.push(Command::GunState(id, part.name.clone(), prop, value));
+                }
             }
         }
         // Ящик сцены берёт своих детей на склад (`Chest::AddChild`).
@@ -1027,6 +1063,9 @@ impl World {
                 }
                 if num("ChargeState") == Some(1.0) {
                     self.props.entry(part).or_default().charging = Some(num("CurrentReChargingTime").unwrap_or(0.0));
+                }
+                if let Some(state) = num("ChargeState") {
+                    self.props.entry(part).or_default().gun_state = Some((state as i32, num("CurrentReChargingTime").unwrap_or(0.0)));
                 }
             }
             // Гнездо, которого в `Parts` нет вовсе, — часть прототипа (`ComplexPhysicObj::LoadFromXML`); с
@@ -1360,6 +1399,8 @@ impl World {
             if let Some(v) = self.props.remove(&id) {
                 p.props.push((id, v));
             }
+            let guns: Vec<_> = self.gun_runtime.keys().filter(|(v, _)| *v == id).cloned().collect();
+            for key in guns { if let Some(state) = self.gun_runtime.remove(&key) { p.gun_runtime.push((key, state)); } }
             if let Some(v) = self.fuel.remove(&id) {
                 p.fuel.push((id, v));
             }
@@ -1437,6 +1478,12 @@ impl World {
         self.trailers.extend(p.trailers);
         self.custom_weapons.extend(p.custom_weapons);
         self.custom_fire.extend(p.custom_fire);
+        for ((id, slot), state) in p.gun_runtime {
+            for (prop, value) in [(GunProperty::Charge, state.charge as i32), (GunProperty::Pool, state.pool as i32), (GunProperty::State, state.state)] {
+                self.commands.push(Command::GunState(id, slot.clone(), prop, value));
+            }
+            self.gun_runtime.insert((id, slot), state);
+        }
         self.distractable.extend(p.distractable);
         self.schwarz.extend(p.schwarz);
         self.controllers.extend(p.controllers);

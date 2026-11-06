@@ -124,6 +124,8 @@ pub struct Props {
     pub shells: Option<(u32, u32)>,
     /// Идёт перезарядка и сколько уже (`m_ChargeState == csInCharging`, `m_CurrentReChargingTime`).
     pub charging: Option<f32>,
+    /// Точное состояние Gun, включая значения вне 0/1, которые SetChargeState не проверяет.
+    pub gun_state: Option<(i32, f32)>,
 }
 
 /// Значение свойства по прототипу (посчитанное при загрузке).
