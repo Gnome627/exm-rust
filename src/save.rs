@@ -294,6 +294,8 @@ pub struct Snapshot<'a> {
     pub levels: &'a crate::levelinfo::LevelInfos,
     /// Радар: радиус и что показывает (точки, машины, турели, расстояния).
     pub radar: (f32, [bool; 4]),
+    /// Босс в плашке (`MainGameInterfaceWnd::GameDataSave`, -1 — плашки нет).
+    pub boss_indicator: i32,
     /// Камера: место, рыск и тангаж (радианы).
     pub camera: (Vec3, f32, f32),
     /// Дальность камеры следования, к которой она идёт (`CMiracle3d::Player::m_desiredDistance`).
@@ -1073,6 +1075,8 @@ fn gui_node(s: &Snapshot) -> Element {
         .set("TurretsAllowed", allow[2] as i32)
         .set("DistancesAllowed", allow[3] as i32);
     g.add(Element::new("Journal")).set("CurTab", 0);
+    // `MainGameInterfaceWnd::GameDataSave`: выбор босса живёт в интерфейсе, отдельно от его Runtime.
+    g.add(Element::new("MainGameInterface")).set("bossId", s.boss_indicator);
     g
 }
 

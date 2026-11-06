@@ -5859,6 +5859,7 @@ impl Drive {
             conditional_closing: &sh.conditional_closing,
             levels: &sh.levels,
             radar: (r.scan_radius.unwrap_or(500.0), [r.nav_points, r.vehicles, r.turrets, r.distances]),
+            boss_indicator: sh.boss_indicator,
             camera,
             desired_distance: self.desired,
             rope_links: self.rope_links.clone(),

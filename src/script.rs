@@ -3027,6 +3027,9 @@ impl Script {
 
     pub fn apply_save(&mut self, l: &crate::save::Loaded) {
         self.shared.borrow_mut().world.stats = l.stats.clone();
+        // `MainGameInterfaceWnd::GameDataLoad`: вернуть плашку выбранного скриптом босса.
+        self.shared.borrow_mut().boss_indicator = l.gui.as_ref().and_then(|g| g.child("MainGameInterface"))
+            .and_then(|m| m.attr("bossId")).and_then(|id| id.parse().ok()).unwrap_or(-1);
         // Условные выезды городов (`TownDlg::GameDataLoad`): список заново из `<TownDlg>`. Скрипт ставит их один раз
         // (`tr_Start0` на r1m3), и без этого после загрузки Пешт выпускал без вопроса о мосте.
         {
@@ -4426,6 +4429,7 @@ mod tests {
                 conditional_closing: &sh.conditional_closing,
                 levels: &sh.levels,
                 radar: (500.0, [false; 4]),
+                boss_indicator: sh.boss_indicator,
                 camera: (glam::Vec3::ZERO, 0.0, 0.0),
                 desired_distance: 25.0,
                 rope_links: HashMap::new(),
