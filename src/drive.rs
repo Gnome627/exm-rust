@@ -1519,7 +1519,9 @@ impl Unit {
     }
 
     /// Передать рендеру положения частей и колёс.
-    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32) {
+    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32, prof: &mut [f64; 5]) {
+        let mut clock = std::time::Instant::now();
+        let mut lap = |i: usize| { let now = std::time::Instant::now(); prof[i] += (now - clock).as_secs_f64(); clock = now; };
         // Части машины — одна группа для теней её фар (`Renderer::set_dynamic_group`).
         let group = self.car.body().into_raw_parts().0;
         for h in self.parts.iter().chain(&self.wheels).filter_map(|p| p.handle) {
@@ -1605,6 +1607,7 @@ impl Unit {
                 }
             }
         }
+        lap(0);
         let chassis = physics.car_transform(&self.car);
         for i in 0..self.parts.len() {
             let Some(handle) = self.parts[i].handle else { continue };
@@ -1616,6 +1619,7 @@ impl Unit {
             };
             renderer.set_dynamic(handle, at);
         }
+        lap(1);
         // Удары по частям (`VehiclePart::BreakModel`): меш под ударом, здоровье его группы, разбитый вариант.
         if !self.breaks.is_empty() {
             let chassis = physics.car_transform(&self.car);
@@ -1679,6 +1683,7 @@ impl Unit {
         if !self.hidden {
             self.decals_frame(game, physics, renderer);
         }
+        lap(2);
         // Подвески (`Vehicle::_UpdateSuspensions`): кадр — ход колеса в осях машины от положения при сборке, в
         // пределах `±SuspensionRange`, середина анимации — колесо в покое; время анимацию не двигает.
         let rise = physics.wheel_rise(&self.car);
@@ -1705,6 +1710,7 @@ impl Unit {
         if std::mem::take(&mut self.look_dirty) {
             self.look = std::sync::Arc::new(self.make_look(game));
         }
+        lap(3);
     }
 
     /// Вид частей для окон с моделью: вариант групп, вмятины, сдвиг на мятой точке крепления.
@@ -2495,6 +2501,7 @@ pub struct Drive {
     pub sync_prof: [f64; SYNC_PARTS],
     /// Части «скриптов и ИИ» шага: см. `AI_NAMES`.
     pub ai_prof: [f64; AI_PARTS],
+    pub unit_sync_prof: [f64; 5],
     /// Зоны заражения карты, их числа, каталог частей для генератора банд; части машин, которые
     /// встанут в мир (номер реестра → гнездо и прототип); счётчик имён банд; где камера.
     zones: Vec<zones::Zone>,
@@ -2779,6 +2786,7 @@ impl Drive {
             prof: [0.0; PROF_PARTS],
             sync_prof: [0.0; SYNC_PARTS],
             ai_prof: [0.0; AI_PARTS],
+            unit_sync_prof: [0.0; 5],
             zones: Vec::new(),
             zone_props: zones::Props::load(&game.root.join("data/gamedata/globalproperties.xml")),
             catalog: None,
@@ -8278,13 +8286,15 @@ impl Drive {
             }
         }
         // Вмятины (`deform.rs`): коробки корпуса — под них.
+        let reshape_started = std::time::Instant::now();
         for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
             u.reshape_hull(&mut self.physics);
         }
+        self.unit_sync_prof[4] += reshape_started.elapsed().as_secs_f64();
         renderer.clear_decals();
-        self.player.sync(game, &self.physics, renderer, &mut rand);
+        self.player.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         for unit in &mut self.others {
-            unit.sync(game, &self.physics, renderer, &mut rand);
+            unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
         self.sync_ghosts(game, renderer);
         // Приминание травы (№173, решение пользователя 06.11.2026): только реальные касания колёс с землёй.

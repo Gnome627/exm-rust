@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.1.17";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.1.18";
 
 mod camera;
 mod cinematic;
@@ -1199,6 +1199,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         println!("  {name}: {:.2} мс", t / n * 1000.0);
                     }
                     for (name, t) in drive::AI_NAMES.iter().zip(drive.ai_prof) {
+                        println!("    {name}: {:.3} мс", t / n * 1000.0);
+                    }
+                    for (name, t) in ["части: действия", "части: матрицы", "части: повреждения/декали", "части: колёса", "части: корпуса"].iter().zip(drive.unit_sync_prof) {
                         println!("    {name}: {:.3} мс", t / n * 1000.0);
                     }
                     for (name, t) in ["колёса и управление", "шаг мира rapier", "разбор ударов"].iter().zip(drive.physics.prof) {
