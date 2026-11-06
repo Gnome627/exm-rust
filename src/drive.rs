@@ -33,6 +33,7 @@ mod netops;
 mod netturrets;
 mod nodes;
 mod refit;
+mod distance;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -1519,7 +1520,9 @@ impl Unit {
     }
 
     /// Передать рендеру положения частей и колёс.
-    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32) {
+    fn sync(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, rand: &mut dyn FnMut() -> u32, prof: &mut [f64; 5]) {
+        let mut clock = std::time::Instant::now();
+        let mut lap = |i: usize| { let now = std::time::Instant::now(); prof[i] += (now - clock).as_secs_f64(); clock = now; };
         // Части машины — одна группа для теней её фар (`Renderer::set_dynamic_group`).
         let group = self.car.body().into_raw_parts().0;
         for h in self.parts.iter().chain(&self.wheels).filter_map(|p| p.handle) {
@@ -1605,6 +1608,7 @@ impl Unit {
                 }
             }
         }
+        lap(0);
         let chassis = physics.car_transform(&self.car);
         for i in 0..self.parts.len() {
             let Some(handle) = self.parts[i].handle else { continue };
@@ -1616,6 +1620,7 @@ impl Unit {
             };
             renderer.set_dynamic(handle, at);
         }
+        lap(1);
         // Удары по частям (`VehiclePart::BreakModel`): меш под ударом, здоровье его группы, разбитый вариант.
         if !self.breaks.is_empty() {
             let chassis = physics.car_transform(&self.car);
@@ -1679,6 +1684,7 @@ impl Unit {
         if !self.hidden {
             self.decals_frame(game, physics, renderer);
         }
+        lap(2);
         // Подвески (`Vehicle::_UpdateSuspensions`): кадр — ход колеса в осях машины от положения при сборке, в
         // пределах `±SuspensionRange`, середина анимации — колесо в покое; время анимацию не двигает.
         let rise = physics.wheel_rise(&self.car);
@@ -1705,6 +1711,7 @@ impl Unit {
         if std::mem::take(&mut self.look_dirty) {
             self.look = std::sync::Arc::new(self.make_look(game));
         }
+        lap(3);
     }
 
     /// Вид частей для окон с моделью: вариант групп, вмятины, сдвиг на мятой точке крепления.
@@ -1906,8 +1913,8 @@ pub const PROF_PARTS: usize = 9;
 /// Части шага в замере `EXM_PROFILE`.
 pub const PROF_NAMES: [&str; PROF_PARTS] = ["волны", "физика", "удары", "вода, захват, орудия игрока", "турели", "снаряды", "остовы", "скрипты и ИИ", "остальное"];
 /// Части «скриптов и ИИ» шага для `EXM_PROFILE`.
-pub const AI_PARTS: usize = 5;
-pub const AI_NAMES: [&str; AI_PARTS] = ["скрипты и водители", "бой ИИ", "зоны", "странники", "прочее"];
+pub const AI_PARTS: usize = 7;
+pub const AI_NAMES: [&str; AI_PARTS] = ["скрипты и водители", "бой ИИ", "зоны", "странники", "прочее", "снимок для Lua", "обновление Lua"];
 /// Части синхронизации с рендером (`Drive::sync`) для `EXM_PROFILE`.
 pub const SYNC_PARTS: usize = 8;
 pub const SYNC_NAMES: [&str; SYNC_PARTS] = ["погода и эффекты", "пересборка, группировки, кран", "ломаемые, куклы, скриптовые", "гибель, остовы", "машины", "снаряды и ящики", "следы и трассеры", "ворота, турели, обломки"];
@@ -2495,6 +2502,7 @@ pub struct Drive {
     pub sync_prof: [f64; SYNC_PARTS],
     /// Части «скриптов и ИИ» шага: см. `AI_NAMES`.
     pub ai_prof: [f64; AI_PARTS],
+    pub unit_sync_prof: [f64; 5],
     /// Зоны заражения карты, их числа, каталог частей для генератора банд; части машин, которые
     /// встанут в мир (номер реестра → гнездо и прототип); счётчик имён банд; где камера.
     zones: Vec<zones::Zone>,
@@ -2779,6 +2787,7 @@ impl Drive {
             prof: [0.0; PROF_PARTS],
             sync_prof: [0.0; SYNC_PARTS],
             ai_prof: [0.0; AI_PARTS],
+            unit_sync_prof: [0.0; 5],
             zones: Vec::new(),
             zone_props: zones::Props::load(&game.root.join("data/gamedata/globalproperties.xml")),
             catalog: None,
@@ -6098,6 +6107,7 @@ impl Drive {
     }
 
     fn run_scripts(&mut self, game: &Game, level: &Level, dt: f32) {
+        let profile_started = std::time::Instant::now();
         self.sync_skins(game);
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
@@ -6110,12 +6120,14 @@ impl Drive {
                 sh.world.angular_velocities.insert(id, angular);
                 sh.world.body_debug.insert(id, self.physics.body_debug(body));
             }
-            for (&placement, name) in &self.breakable_objects {
-                if let (Some(id), Some(body)) = (sh.world.find_present(name), self.physics.breakable_body(placement)) {
+            // Не искать каждую расстановку через breakable_body: он линейный, и на больших
+            // картах этот снимок превращался в O(N²). Тела есть лишь у сорванных объектов.
+            for (placement, body) in self.physics.breakable_bodies() {
+                if let Some(id) = self.breakable_objects.get(&placement).and_then(|name| sh.world.find_present(name)) {
                     let (v, angular) = self.physics.body_velocities(body);
                     sh.world.velocities.insert(id, v);
                     sh.world.angular_velocities.insert(id, angular);
-                sh.world.body_debug.insert(id, self.physics.body_debug(body));
+                    sh.world.body_debug.insert(id, self.physics.body_debug(body));
                 }
             }
             // Силы машин (`GetSchwarz`) для наград поручений: игрока — каждый шаг, прочих — раз в
@@ -6212,7 +6224,10 @@ impl Drive {
         }
         deaths.append(&mut self.dead_names);
         script.muted = self.net.as_ref().is_some_and(|n| !n.host);
+        self.ai_prof[5] += profile_started.elapsed().as_secs_f64();
+        let profile_lua = std::time::Instant::now();
         script.update(dt, &deaths, &mut self.inside);
+        self.ai_prof[6] += profile_lua.elapsed().as_secs_f64();
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
         {
             let mut sh = script.shared.borrow_mut();
@@ -7800,6 +7815,7 @@ impl Drive {
             self.physics.force_car_at(self.player.car.body(), lift, Vec3::ZERO);
         }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
+        self.update_distance_physics(level);
         let input = self.player_input(self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut [(&mut self.player.car, input)], &mut parked);
@@ -8272,13 +8288,15 @@ impl Drive {
             }
         }
         // Вмятины (`deform.rs`): коробки корпуса — под них.
+        let reshape_started = std::time::Instant::now();
         for u in std::iter::once(&mut self.player).chain(self.others.iter_mut()) {
             u.reshape_hull(&mut self.physics);
         }
+        self.unit_sync_prof[4] += reshape_started.elapsed().as_secs_f64();
         renderer.clear_decals();
-        self.player.sync(game, &self.physics, renderer, &mut rand);
+        self.player.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         for unit in &mut self.others {
-            unit.sync(game, &self.physics, renderer, &mut rand);
+            unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
         self.sync_ghosts(game, renderer);
         // Приминание травы (№173, решение пользователя 06.11.2026): только реальные касания колёс с землёй.
@@ -11139,6 +11157,9 @@ impl Drive {
     /// машины (`Who`) перенумеровываются, реестр узнаёт новые места (`Kind::Vehicle`).
     fn swap_player(&mut self, k: usize, shared: &std::rc::Rc<std::cell::RefCell<Shared>>) {
         std::mem::swap(&mut self.player, &mut self.others[k]);
+        if self.physics.own_active(self.player.car.body()) {
+            self.physics.set_body_updating(self.player.car.body(),true);
+        }
         self.entities.swap(0, k + 1);
         let swap = |w: &mut Who| {
             *w = match *w {
