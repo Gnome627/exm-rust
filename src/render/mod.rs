@@ -2346,17 +2346,24 @@ impl Renderer {
                         let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(*key as u32).to_vec()).unwrap_or_default();
                         let m = self.lp_matrix(handle, lp);
                         if let Some(k) = self.particles.spawn(game, Some(*key), &ids, m, false) {
-                            self.particles.set_owner(k, handle);
+                            self.particles.attach(k, handle, world.inverse() * m);
                         }
                     }
                 }
                 crate::effects::Event::Restart { key } => self.particles.restart(*key),
                 crate::effects::Event::Stop { key, immediate } => self.particles.stop(*key, *immediate),
-                crate::effects::Event::Move { .. } => {}
+                crate::effects::Event::Move { .. } | crate::effects::Event::Attach { .. } | crate::effects::Event::Parent { .. } => {}
             }
         }
         if self.collect_effects {
-            self.effect_events.extend(events);
+            self.effect_events.extend(events.iter().cloned());
+            for ev in &events {
+                if let crate::effects::Event::Start { key, .. } = ev {
+                    if let Some((lp, _)) = lps.get(key) {
+                        self.effect_events.push(crate::effects::Event::Attach { key: *key, owner: handle, local: world.inverse() * self.lp_matrix(handle, lp) });
+                    }
+                }
+            }
         }
     }
 
@@ -2452,10 +2459,11 @@ impl Renderer {
         let ids = self.effects_lib.prefab(effect).map(|p| p.particle_ids(key as u32).to_vec()).unwrap_or_default();
         let m = world * local;
         if let Some(k) = self.particles.spawn(game, Some(key), &ids, m, false) {
-            self.particles.set_owner(k, handle);
+            self.particles.attach(k, handle, local);
         }
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Start { key, effect: effect.to_string(), at: m.w_axis.truncate() });
+            self.effect_events.push(crate::effects::Event::Attach { key, owner: handle, local });
         }
         self.attached.entry(handle).or_default().push((key, local));
         Some(key)
@@ -2656,9 +2664,12 @@ impl Renderer {
 
     /// Снятый `take_attached` узел — на модель `handle`.
     pub fn reattach(&mut self, handle: usize, key: u64, local: Mat4) {
-        self.particles.set_owner(key, handle);
+        self.particles.attach(key, handle, local);
         if let Some(w) = self.dynamic_world.get(handle) {
             self.particles.move_to(key, *w * local);
+        }
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Attach { key, owner: handle, local });
         }
         self.attached.entry(handle).or_default().push((key, local));
     }
@@ -2992,6 +3003,8 @@ impl Renderer {
 
     pub fn release_dynamic(&mut self, handle: usize) {
         let Some((key, _)) = self.dynamic_keys.get(handle).cloned() else { return };
+        self.particles.move_parent(handle, None);
+        self.effect_events.push(crate::effects::Event::Parent { owner: handle, world: None });
         for (_, k) in &self.dynamic_effects[handle].current {
             self.particles.stop(*k, true);
         }
@@ -3134,6 +3147,10 @@ impl Renderer {
         // Эффекты на точках едут с моделью.
         if !same && handle < self.dynamic_world.len() {
             self.dynamic_world[handle] = transform;
+            self.particles.move_parent(handle, Some(transform));
+            if self.collect_effects {
+                self.effect_events.push(crate::effects::Event::Parent { owner: handle, world: Some(transform) });
+            }
             if !self.dynamic_effects[handle].current.is_empty() {
                 let gam = self.dynamic_gam(handle);
                 for (e, key) in &self.dynamic_effects[handle].current {

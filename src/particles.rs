@@ -1128,6 +1128,7 @@ struct Node {
     ttl: Option<f32>,
     /// Подвижная модель, на точке которой стоит узел: её объект луч свечения не видит.
     owner: Option<usize>,
+    parent: Option<(usize, Mat4)>,
 }
 
 /// Высоты мира для пятен на земле и спрайтов на воде.
@@ -1258,7 +1259,7 @@ impl Particles {
             self.next_key += 1;
             self.next_key
         });
-        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None, owner: None });
+        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None, owner: None, parent: None });
         Some(key)
     }
 
@@ -1266,6 +1267,27 @@ impl Particles {
     pub fn set_owner(&mut self, key: u64, handle: usize) {
         if let Some(n) = self.nodes.get_mut(&key) {
             n.owner = Some(handle);
+        }
+    }
+
+    /// Родитель узла остаётся и после `DeleteEffectNode(..., false)` оригинала.
+    pub fn attach(&mut self, key: u64, handle: usize, local: Mat4) {
+        self.set_owner(key, handle);
+        if let Some(n) = self.nodes.get_mut(&key) {
+            n.parent = Some((handle, local));
+        }
+    }
+
+    pub fn move_parent(&mut self, handle: usize, world: Option<Mat4>) {
+        for n in self.nodes.values_mut() {
+            if let Some((_, local)) = n.parent.filter(|(owner, _)| *owner == handle) {
+                if let Some(world) = world {
+                    n.xform = world * local;
+                } else {
+                    n.parent = None;
+                    n.owner = None;
+                }
+            }
         }
     }
 
@@ -1732,6 +1754,34 @@ impl Particles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Смена действия отпускает вспышку, но её узел остаётся на дуле до конца жизни.
+    #[test]
+    fn released_effect_follows_parent() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut ps = Particles::new(&game, None, None);
+        let local = Mat4::from_translation(Vec3::new(0.0, 2.0, 4.0));
+        let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], local, false).unwrap();
+        ps.attach(key, 7, local);
+        ps.add_particles(key, &[Vec3::Y]);
+        ps.update(17);
+        let count = ps.count().1;
+        assert!(count > 0);
+        ps.stop(key, false);
+        let world = Mat4::from_rotation_translation(Quat::from_rotation_y(0.7), Vec3::new(12.0, 3.0, 5.0));
+        ps.move_parent(7, Some(world));
+        ps.update(17);
+        assert_eq!(ps.nodes[&key].xform, world * local);
+        assert_eq!(ps.count().1, count, "отпущенные частицы доигрывают");
+        // Повторное использование номера модели не забирает старый эффект.
+        ps.move_parent(7, None);
+        ps.move_parent(7, Some(Mat4::IDENTITY));
+        assert_eq!(ps.nodes[&key].xform, world * local);
+        for _ in 0..100 {
+            ps.update(17);
+        }
+        assert!(!ps.nodes.contains_key(&key), "доигравший узел удаляется");
+    }
 
     /// Блик линзы (`PS_LENS_*`, issue #16): вблизи — свой размер, вдали — не меньше `LENS_MIN_PX` точек экрана.
     #[test]
