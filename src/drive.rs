@@ -1906,8 +1906,8 @@ pub const PROF_PARTS: usize = 9;
 /// Части шага в замере `EXM_PROFILE`.
 pub const PROF_NAMES: [&str; PROF_PARTS] = ["волны", "физика", "удары", "вода, захват, орудия игрока", "турели", "снаряды", "остовы", "скрипты и ИИ", "остальное"];
 /// Части «скриптов и ИИ» шага для `EXM_PROFILE`.
-pub const AI_PARTS: usize = 5;
-pub const AI_NAMES: [&str; AI_PARTS] = ["скрипты и водители", "бой ИИ", "зоны", "странники", "прочее"];
+pub const AI_PARTS: usize = 7;
+pub const AI_NAMES: [&str; AI_PARTS] = ["скрипты и водители", "бой ИИ", "зоны", "странники", "прочее", "снимок для Lua", "обновление Lua"];
 /// Части синхронизации с рендером (`Drive::sync`) для `EXM_PROFILE`.
 pub const SYNC_PARTS: usize = 8;
 pub const SYNC_NAMES: [&str; SYNC_PARTS] = ["погода и эффекты", "пересборка, группировки, кран", "ломаемые, куклы, скриптовые", "гибель, остовы", "машины", "снаряды и ящики", "следы и трассеры", "ворота, турели, обломки"];
@@ -6098,6 +6098,7 @@ impl Drive {
     }
 
     fn run_scripts(&mut self, game: &Game, level: &Level, dt: f32) {
+        let profile_started = std::time::Instant::now();
         self.sync_skins(game);
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
@@ -6110,12 +6111,14 @@ impl Drive {
                 sh.world.angular_velocities.insert(id, angular);
                 sh.world.body_debug.insert(id, self.physics.body_debug(body));
             }
-            for (&placement, name) in &self.breakable_objects {
-                if let (Some(id), Some(body)) = (sh.world.find_present(name), self.physics.breakable_body(placement)) {
+            // Не искать каждую расстановку через breakable_body: он линейный, и на больших
+            // картах этот снимок превращался в O(N²). Тела есть лишь у сорванных объектов.
+            for (placement, body) in self.physics.breakable_bodies() {
+                if let Some(id) = self.breakable_objects.get(&placement).and_then(|name| sh.world.find_present(name)) {
                     let (v, angular) = self.physics.body_velocities(body);
                     sh.world.velocities.insert(id, v);
                     sh.world.angular_velocities.insert(id, angular);
-                sh.world.body_debug.insert(id, self.physics.body_debug(body));
+                    sh.world.body_debug.insert(id, self.physics.body_debug(body));
                 }
             }
             // Силы машин (`GetSchwarz`) для наград поручений: игрока — каждый шаг, прочих — раз в
@@ -6212,7 +6215,10 @@ impl Drive {
         }
         deaths.append(&mut self.dead_names);
         script.muted = self.net.as_ref().is_some_and(|n| !n.host);
+        self.ai_prof[5] += profile_started.elapsed().as_secs_f64();
+        let profile_lua = std::time::Instant::now();
         script.update(dt, &deaths, &mut self.inside);
+        self.ai_prof[6] += profile_lua.elapsed().as_secs_f64();
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
         {
             let mut sh = script.shared.borrow_mut();

@@ -2877,6 +2877,11 @@ impl Physics {
         self.breakables.iter().find(|b| b.placement == placement && !b.removed).and_then(|b| b.body)
     }
 
+    /// Живые тела ломаемых объектов одним проходом; для покадрового снимка Lua.
+    pub fn breakable_bodies(&self) -> impl Iterator<Item = (usize, RigidBodyHandle)> + '_ {
+        self.breakables.iter().filter(|b| !b.removed).filter_map(|b| b.body.map(|body| (b.placement, body)))
+    }
+
     /// `BreakableObject::DoTouch`: сорванный объект на шарнире улёгся (почти не движется) — шарнир снимается, тело
     /// засыпает.
     fn settle_breakables(&mut self) {
@@ -3189,6 +3194,25 @@ mod tests {
         let (_, r, t) = g.mount.to_scale_rotation_translation();
         let fwd = r * Vec3::Z;
         assert!(t.x > 0.5 && fwd.x > 0.3, "гнездо в {t:?} смотрит на курс {:.0}°", fwd.x.atan2(fwd.z).to_degrees());
+    }
+
+    /// Снимок для Lua видит сорванное тело и перестаёт видеть удалённое.
+    #[test]
+    fn lua_breakable_snapshot_tracks_broken_and_removed_bodies() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r3m1").unwrap();
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        let placement = physics.breakables.iter().find(|b| b.body.is_none() && !b.removed).unwrap().placement;
+        assert!(!physics.breakable_bodies().any(|(p, _)| p == placement));
+        physics.break_placement(placement);
+        let body = physics.breakable_body(placement).expect("сорванное тело");
+        assert!(physics.breakable_bodies().any(|v| v == (placement, body)));
+        for (p, b) in physics.breakable_bodies() {
+            assert_eq!(physics.breakable_body(p), Some(b));
+        }
+        physics.remove_breakable(placement);
+        assert!(!physics.breakable_bodies().any(|(p, _)| p == placement));
     }
 
     /// Ломаемые объекты садятся на землю при постановке (`BreakableObject::SetPositionSelf`): на `r3m1` пальма, записанная
