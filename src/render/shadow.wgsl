@@ -50,7 +50,12 @@ fn vs_mat(in: VsIn) -> VsOut {
         p = vec3<f32>(p.x + cascade.wind.x * p.y, p.y, p.z + cascade.wind.y * p.y);
     }
     var out: VsOut;
-    out.clip = cascade.view_proj * (m * vec4<f32>(p, 1.0));
+    var world = (m * vec4<f32>(p, 1.0)).xyz;
+    if (material.flags.z > 1.5) {
+        let pressure = grass_pressure(world - in.m1.xyz * p.y);
+        world = grass_bend(world, p.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
+    }
+    out.clip = cascade.view_proj * vec4<f32>(world, 1.0);
     out.uv = in.uv;
     return out;
 }
