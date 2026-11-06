@@ -10474,7 +10474,7 @@ impl Drive {
         {
             let mut sh = shared.borrow_mut();
             let boss = sh.boss_indicator;
-            if boss != -1 && !sh.world.get(boss).is_some_and(|e| e.alive && crate::script::is_boss(&e.class)) {
+            if boss != -1 && !self.boss_indicator_valid(&sh.world, boss) {
                 sh.boss_indicator = -1;
             }
         }
@@ -10719,11 +10719,24 @@ impl Drive {
     pub fn boss_status(&self) -> Option<BossStatus> {
         let sh = self.script.as_ref()?.shared.borrow();
         let id = sh.boss_indicator;
+        if !self.boss_indicator_valid(&sh.world, id) {
+            return None;
+        }
         let e = sh.world.get(id).filter(|e| e.alive && crate::script::is_boss(&e.class))?;
         let (prototype, name) = (e.prototype.clone(), e.name.clone());
         drop(sh);
         let (max, cur) = self.boss_health(id).unwrap_or((0.0, 0.0));
         Some(BossStatus { prototype, name, health: (cur, max) })
+    }
+
+    /// `MainGameInterfaceWnd::GetBoss`: погибший (Flags & 8), убранный (Flags & 2) или в складе — без плашки.
+    /// Платформа после гибели остаётся объектом реестра: её живость хранит бой, а не `Entity::alive`.
+    fn boss_indicator_valid(&self, world: &world::World, id: i32) -> bool {
+        world.get(id).is_some_and(|e| e.alive && e.holder.is_none() && crate::script::is_boss(&e.class))
+            && !world.src.get(&id).and_then(|s| s.attr("Flags")).and_then(|f| f.trim().parse::<u32>().ok()).is_some_and(|f| f & 10 != 0)
+            && !self.platforms.iter().any(|p| p.id == id && p.dead)
+            && !self.arms.iter().any(|a| a.id == id && a.platform.is_none() && a.dead)
+            && !self.who_of(id).is_some_and(|w| self.unit(w).is_some_and(|u| u.dead || u.gone || u.hidden))
     }
 
     /// Здоровье босса для окна (`BossIndicatorWnd::GetBossHealth`): наибольшее и сейчас; не босс или убран — `None`.
