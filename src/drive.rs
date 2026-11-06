@@ -33,6 +33,7 @@ mod netops;
 mod netturrets;
 mod nodes;
 mod refit;
+mod distance;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -7814,6 +7815,7 @@ impl Drive {
             self.physics.force_car_at(self.player.car.body(), lift, Vec3::ZERO);
         }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
+        self.update_distance_physics(level);
         let input = self.player_input(self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         self.physics.step(&mut [(&mut self.player.car, input)], &mut parked);
@@ -11155,6 +11157,9 @@ impl Drive {
     /// машины (`Who`) перенумеровываются, реестр узнаёт новые места (`Kind::Vehicle`).
     fn swap_player(&mut self, k: usize, shared: &std::rc::Rc<std::cell::RefCell<Shared>>) {
         std::mem::swap(&mut self.player, &mut self.others[k]);
+        if self.physics.own_active(self.player.car.body()) {
+            self.physics.set_body_updating(self.player.car.body(),true);
+        }
         self.entities.swap(0, k + 1);
         let swap = |w: &mut Who| {
             *w = match *w {

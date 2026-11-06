@@ -9,6 +9,8 @@ use crate::game::Game;
 use crate::level::{Level, Terrain, CELL};
 use std::collections::{HashMap, HashSet};
 use crate::vehicle::{Engine, VehicleSpec};
+#[path = "physics/distance.rs"]
+mod distance;
 
 /// Передаточные числа пяти передач (`Vehicle::GEAR_RATIOS`).
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
@@ -98,6 +100,7 @@ pub struct WheelTouch {
 
 /// Ход машины для пересборки (`Physics::motion`).
 pub struct Motion {
+    own_velocity: Option<Vec3>,
     lin: Vector3<f32>,
     ang: Vector3<f32>,
     wheels: Vec<Option<(Isometry3<f32>, Vector3<f32>, Vector3<f32>)>>,
@@ -253,6 +256,7 @@ pub struct Physics {
     pub render_alpha: Option<f32>,
     /// Колёса машин по телу корпуса (`Vehicle::m_wheels`); снятое колесо — `None`.
     car_wheels: HashMap<RigidBodyHandle, Vec<Option<WheelBody>>>,
+    own_updates: HashMap<RigidBodyHandle, distance::OwnUpdate>,
     /// Оси колёс в мире на этом шаге — обработчику контакта колеса.
     wheel_axles: HashMap<ColliderHandle, Vector3<f32>>,
     /// Сцепление колёс не как у грунта на этом шаге: масло (`GetOnOilMode` — нет сцепления нигде) и множитель
@@ -300,6 +304,7 @@ pub struct Physics {
     roads: HashSet<ColliderHandle>,
     /// Высоты рельефа: тело машины, ушедшее серединой под поверхность, heightfield уже не видит (`unbury`).
     ground: Terrain,
+    water_surface: Option<crate::level::Water>,
     /// Грунт под колесом: трение и сопротивление качению по ячейкам карты тайлов
     /// (`data/tiles/TilesProps.xml`).
     soil: Vec<(f32, f32)>,
@@ -468,6 +473,7 @@ pub struct Car {
     colliders: Vec<(ColliderHandle, usize)>,
     /// Масса в единицах оригинала — в них же заданы пороги ломаемых объектов.
     game_mass: f32,
+    hover_without_wheels: f32,
     /// Точки крепления колёс и их рулевой множитель.
     wheels: Vec<(Mat4, f32)>,
     mass: f32,
@@ -640,6 +646,7 @@ impl Physics {
             prev_poses: HashMap::new(),
             render_alpha: None,
             car_wheels: HashMap::new(),
+            own_updates: HashMap::new(),
             wheel_axles: HashMap::new(),
             wheel_grip: HashMap::new(),
             spaces: HashMap::new(),
@@ -666,6 +673,7 @@ impl Physics {
             impacts: Vec::new(),
             terrain: Some(terrain_collider),
             ground: terrain.clone(),
+            water_surface: None,
             roads: HashSet::new(),
             soil: Vec::new(),
             soil_splash: Vec::new(),
@@ -833,6 +841,7 @@ impl Physics {
     }
 
     pub fn add_statics(&mut self, game: &Game, level: &Level) -> usize {
+        self.water_surface = Some(level.water.clone());
         self.add_pass_walls(level);
         self.load_soil(game, level);
         let mut models: HashMap<&str, Option<gam::Model>> = HashMap::new();
@@ -1393,7 +1402,7 @@ impl Physics {
                 })
                 .collect()
         });
-        Motion { lin: *chassis.linvel(), ang: *chassis.angvel(), wheels, gear: car.gear, rpm: car.rpm, avg_rpm: car.avg_rpm, recent_rpm: car.recent_rpm.clone() }
+        Motion { own_velocity: self.own_updates.get(&car.body).filter(|v| v.active).map(|v| v.velocity), lin: *chassis.linvel(), ang: *chassis.angvel(), wheels, gear: car.gear, rpm: car.rpm, avg_rpm: car.avg_rpm, recent_rpm: car.recent_rpm.clone() }
     }
 
     /// Ход машины для сейва (`PhysicObj::SaveRuntimeValues`, `Vehicle::SaveRuntimeValues`): скорости корпуса, колёса
@@ -1468,6 +1477,10 @@ impl Physics {
         car.rpm = m.rpm;
         car.avg_rpm = m.avg_rpm;
         car.recent_rpm = m.recent_rpm.clone();
+        if let Some(velocity) = m.own_velocity {
+            self.set_body_updating(car.body,false);
+            self.own_updates.get_mut(&car.body).unwrap().velocity = velocity;
+        }
     }
 
     pub fn remove_car(&mut self, car: &Car) {
@@ -1478,6 +1491,7 @@ impl Physics {
     }
 
     pub fn remove_body(&mut self, body: RigidBodyHandle) {
+        self.own_updates.remove(&body);
         self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
     }
 
@@ -1855,7 +1869,13 @@ impl Physics {
         let trailer = self.tows.get(&body).copied();
         let bodies: Vec<_> = std::iter::once(body).chain(self.wheel_bodies(body))
             .chain(trailer.into_iter().flat_map(|t| std::iter::once(t).chain(self.wheel_bodies(t)).collect::<Vec<_>>())).collect();
-        let want = if updating { RigidBodyType::Dynamic } else { RigidBodyType::Fixed };
+        let car = self.car_wheels.contains_key(&body);
+        for root in std::iter::once(body).chain(trailer) {
+            if self.car_wheels.contains_key(&root) { self.own_updates.entry(root).or_default().active = !updating; }
+        }
+        // Кинематические тела сохраняют геометрию вне интегратора. Они остаются в малом дереве
+        // запросов: превращение дальних машин в static заставило бы пересобирать дерево всей карты.
+        let want = if updating { RigidBodyType::Dynamic } else if car { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Fixed };
         for body in bodies {
             if let Some(b) = self.bodies.get_mut(body) {
                 if b.body_type() != want {
@@ -1956,6 +1976,7 @@ impl Physics {
     }
 
     pub fn car_velocity(&self, car: &Car) -> Vec3 {
+        if let Some(v) = self.own_updates.get(&car.body).filter(|v| v.active) { return v.velocity; }
         let v = self.bodies[car.body].linvel();
         Vec3::new(v.x, v.y, v.z)
     }
@@ -2188,6 +2209,7 @@ impl Physics {
             body,
             colliders,
             game_mass: spec.mass,
+            hover_without_wheels: spec.size().y*0.5,
             wheels,
             mass,
             steering_speed: spec.steering_speed,
@@ -2229,7 +2251,7 @@ impl Physics {
     pub fn step(&mut self, controlled: &mut [(&mut Car, Input)], parked: &mut [&mut Car]) {
         self.remember_poses();
         for body in controlled.iter().map(|(c, _)| c.body).chain(parked.iter().map(|c| c.body)) {
-            self.unbury(body);
+            if !self.own_active(body) { self.unbury(body); }
         }
         let t0 = std::time::Instant::now();
         // Скорости машин до шага и сил колёс: по ним — удар о ломаемый объект (`CollideVehicleAndBreakableObject`
@@ -2464,11 +2486,13 @@ impl Physics {
     /// `player` — машиной правит человек; остальные ждут на месте (`SetThrottle(0, true)`).
     fn control(&mut self, car: &mut Car, input: Input, player: bool) {
         let e = car.engine;
+        let own = self.own_active(car.body);
         let (rotation, velocity, mass) = {
             let body = &self.bodies[car.body];
-            (*body.rotation(), *body.linvel(), body.mass())
+            let velocity = self.own_updates.get(&car.body).filter(|v| v.active).map_or(*body.linvel(), |v| Vector3::new(v.velocity.x,v.velocity.y,v.velocity.z));
+            (*body.rotation(), velocity, body.mass())
         };
-        if !self.bodies[car.body].is_dynamic() {
+        if (!self.bodies[car.body].is_dynamic() && !own) || !self.bodies[car.body].is_enabled() {
             return;
         }
         if let Some(steer) = car.remote {
@@ -2481,7 +2505,7 @@ impl Physics {
         let etalon = present.first().map_or(0.5, |&i| car.wheel_props[i].0);
         // Средние обороты колёс и двигателя (`_CalcRpms`): вращение каждого колеса в осях машины — длина его части в
         // плоскости XZ со знаком X (оси колеса), среднее по колёсам.
-        let wheel_spin = {
+        let wheel_spin = if own { if present.is_empty() { 0.0 } else { along / etalon } } else {
             let inv = rotation.inverse();
             let spins: Vec<f32> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| {
                 ws.iter()
@@ -2596,6 +2620,16 @@ impl Physics {
         let target = car.script_steer.take().unwrap_or(target);
         car.requested_steer = target;
         car.steer = keep_steer(car.steer, target, car.steering_speed);
+
+        if own {
+            if let Some(tractor) = car.towed_by {
+                let velocity = self.own_updates.get(&tractor).map_or(Vec3::ZERO, |v| v.velocity);
+                self.own_updates.get_mut(&car.body).unwrap().velocity = velocity;
+                return;
+            }
+            self.update_point_vehicle(car, real_throttle);
+            return;
+        }
 
         // Колёса: руль поворачивает рамку шарнира вокруг «вверх» корпуса; мотор (`_KeepGearBox`: у оригинала все колёса
         // ведущие) гонит колесо к оборотам двигателя с моментом передачи; тормоз — тот же мотор к нулю. Сопротивление
@@ -2942,6 +2976,7 @@ impl Physics {
     }
 
     pub fn body_velocity(&self, body: RigidBodyHandle) -> Vec3 {
+        if let Some(v) = self.own_updates.get(&body).filter(|v| v.active) { return v.velocity; }
         let v = self.bodies[body].linvel();
         Vec3::new(v.x, v.y, v.z)
     }
@@ -2955,7 +2990,8 @@ impl Physics {
         let static_static = pairs.iter().filter(|p| fixed(p.collider1) && fixed(p.collider2)).count();
         // Неспящие подвижные — то, что решает шаг rapier (№146); машины не засыпают, как у оригинала (автоотключения нет).
         let awake = self.bodies.iter().filter(|(_, b)| b.is_dynamic() && !b.is_sleeping()).count();
-format!("коллайдеров {}, тел {} (неспящих подвижных {awake}), пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
+        let own = self.own_updates.values().filter(|v| v.active).count();
+        format!("коллайдеров {}, тел {} (неспящих подвижных {awake}), упрощённых машин {own}, пар {} (с телами на всю карту {}, неподвижных с неподвижными {})", self.colliders.len(), self.bodies.len(), pairs.len(), with_big, static_static)
     }
 
     pub fn broken_count(&self) -> usize {
@@ -2993,6 +3029,10 @@ format!("коллайдеров {}, тел {} (неспящих подвижны
     /// Скорость вдоль корпуса, м/с.
     pub fn car_speed(&self, car: &Car) -> f32 {
         let body = &self.bodies[car.body];
+        if let Some(v) = self.own_updates.get(&car.body).filter(|v| v.active) {
+            let d = body.rotation()*Vector3::z();
+            return v.velocity.dot(Vec3::new(d.x,d.y,d.z));
+        }
         (body.rotation() * Vector3::z()).dot(body.linvel())
     }
 

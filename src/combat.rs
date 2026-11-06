@@ -74,13 +74,13 @@ pub struct Props {
     pub reaim: f32,
     /// Во сколько раз игровое время быстрее настоящего (`GameTimeMult`).
     pub game_time_mult: f32,
-    /// Пешеходы ходят ближе `DistToTurnOnPhysics` к машине игрока и замирают дальше `DistToTurnOffPhysics`.
+    /// Гистерезис физики машин и ходьбы пешеходов из секции Physics.
     pub walk_dist: (f32, f32),
 }
 
 impl Props {
     pub fn load(path: &Path) -> Self {
-        let mut p = Props { min_burst: 1000, max_burst: 4000, between_bursts: 500, range_mult: 1.0, reaim: 0.3, game_time_mult: 60.0, walk_dist: (600.0, 650.0) };
+        let mut p = Props { min_burst: 1000, max_burst: 4000, between_bursts: 500, range_mult: 1.0, reaim: 0.3, game_time_mult: 60.0, walk_dist: (300.0, 320.0) };
         let Ok(doc) = xml::load(path) else { return p };
         fn find<'a>(el: &'a xml::Element, attr: &str) -> Option<&'a str> {
             el.attr(attr).or_else(|| el.children.iter().find_map(|c| find(c, attr)))
