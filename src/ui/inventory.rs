@@ -596,7 +596,7 @@ impl Inventory {
         let chests = drive.chests_in_reach(game);
         script.shared.borrow_mut().world.open_ground(&chests);
         self.attach_panel(ui);
-        self.set_view(ui, Some("Inventory"));
+        self.set_view(ui, drive.script.as_ref(), Some("Inventory"));
         self.open = true;
         self.held = None;
         if let Some(g) = self.ground.as_mut() {
@@ -610,6 +610,7 @@ impl Inventory {
         if !self.open {
             return;
         }
+        self.cancel_trade(ui, drive.script.as_ref());
         self.held = None;
         self.stop_twinkles(ui);
         if let Some(g) = self.garage.as_mut() {
@@ -645,13 +646,18 @@ impl Inventory {
     /// Показать вкладку — набор панелей по местам, как экраны `MotherPanel` (`OnInventory`, `OnShop`, `OnWorkshop`,
     /// `OnCharacteristics`, `OnQuestLog`, `OnMap`, `OnJournal`, `OnBar`, `OnAdditionalBuilding`, `OnBuyVehicle`,
     /// `OnStartTrade`, `OnTalkWithNpc`, `OnTown`); `None` — площадь города.
-    fn set_view(&mut self, ui: &mut Ui, tab: Option<&'static str>) {
+    fn set_view(&mut self, ui: &mut Ui, script: Option<&crate::script::Script>, tab: Option<&'static str>) {
         let in_town = self.town.is_some();
         // В пути «Инвентарь» — кузов и «земля»; в городе — магазин (площадь остаётся панелью `PANEL_TOWN`).
         let field = tab == Some("Inventory") && !in_town;
         let shop = tab == Some("Inventory") && in_town && self.shop_building.is_some();
         // Мастерская (`OnWorkshop`); сделка — машины игрока и мастерской и окно сделки (`OnStartTrade`).
         let workshop = tab == Some("Characteristic") && in_town && self.workshop_building.is_some();
+        // `ZnayuKakProdatWnd::OnAfterRemoveFromWndStation`: уход с экрана сделки отменяет её.
+        // Вернуть вещи до снимка нового окна; иначе они останутся в примеряемой машине (#97/#98).
+        if !workshop || self.talking {
+            self.cancel_trade(ui, script);
+        }
         let trade = workshop && self.trade.is_some();
         // Характеристики (`OnCharacteristics`): вкладка без мастерской или «Инвентарь» в городе без магазина.
         let chars = (tab == Some("Characteristic") && !workshop) || (tab == Some("Inventory") && in_town && self.shop_building.is_none());
@@ -959,7 +965,7 @@ impl Inventory {
             }
         }
         self.held = None;
-        self.set_view(ui, Some(tab));
+        self.set_view(ui, drive.script.as_ref(), Some(tab));
         match tab {
             "Questlog" => {
                 if let Some(q) = self.questlog.as_mut() {
@@ -1012,7 +1018,7 @@ impl Inventory {
                 return;
             }
         }
-        self.set_view(ui, Some("Map"));
+        self.set_view(ui, drive.script.as_ref(), Some("Map"));
         self.map_shown(ui, drive, game);
         println!("карта: {}", if self.map_local { "локальная" } else { "глобальная" });
     }
@@ -1057,7 +1063,7 @@ impl Inventory {
                 return false;
             }
             if self.cur_tab == Some(tab) {
-                self.set_view(ui, None);
+                self.set_view(ui, drive.script.as_ref(), None);
             } else {
                 self.open_bar(ui, drive, tab);
             }
@@ -1065,7 +1071,7 @@ impl Inventory {
         }
         if self.open && self.cur_tab == Some(tab) {
             if self.town.is_some() {
-                self.set_view(ui, None);
+                self.set_view(ui, drive.script.as_ref(), None);
                 return false;
             }
             self.hide(ui, drive);
@@ -1077,7 +1083,7 @@ impl Inventory {
                 return false;
             }
             // В городе вкладок журнала нет, но клавиши их открывают поверх площади (`OnQuestLog`).
-            self.set_view(ui, Some(tab));
+            self.set_view(ui, drive.script.as_ref(), Some(tab));
             if tab == "Questlog" {
                 if let Some(q) = self.questlog.as_mut() {
                     q.shown(ui, drive, game);
@@ -1109,7 +1115,7 @@ impl Inventory {
     /// Вкладка «Инвентарь» в городе (`SetCurTab` → `OnShop`): магазин, если он есть.
     fn open_shop(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let (Some(b), Some(t), Some(script)) = (self.shop_building, self.town.and_then(|t| drive.towns.get(t)), drive.script.as_ref()) else { return };
-        self.set_view(ui, Some("Inventory"));
+        self.set_view(ui, drive.script.as_ref(), Some("Inventory"));
         self.counter_owner = script.shared.borrow().world.counter(b, crate::world::Counter::GunsAndGadgets);
         if let Some(g) = self.counter.as_mut() {
             g.scroll = 0.0;
@@ -1191,7 +1197,7 @@ impl Inventory {
         self.held = None;
         self.prefetch_models(drive, game);
         self.attach_panel(ui);
-        self.set_view(ui, None);
+        self.set_view(ui, drive.script.as_ref(), None);
         // `UpdateTabButtonsOnEnterTown`: бар и второе здание — если они есть.
         for tab in &self.tabs {
             let show = match tab.tab {
@@ -1221,7 +1227,7 @@ impl Inventory {
         // площади: заправка открывается мастерской.
         if self.only_building {
             if self.workshop_building.is_some() {
-                self.set_view(ui, Some("Characteristic"));
+                self.set_view(ui, drive.script.as_ref(), Some("Characteristic"));
                 println!("мастерская открыта");
                 self.refresh(ui, drive, game);
             } else if self.shop_building.is_some() {
@@ -1266,7 +1272,7 @@ impl Inventory {
         if self.town.is_some() {
             // Из здания — на площадь; у города с одним зданием площади нет — выезд (`hasOnlyBuilding` → `Hide`).
             if self.cur_tab.is_some() && !self.only_building {
-                self.set_view(ui, None);
+                self.set_view(ui, drive.script.as_ref(), None);
                 return false;
             }
             self.leave(ui, drive, false);
@@ -1284,6 +1290,7 @@ impl Inventory {
             self.leave_town = None;
             return;
         }
+        self.cancel_trade(ui, drive.script.as_ref());
         if ui.hide_animated(self.panel) {
             self.clear_panels(ui);
         }
@@ -1549,7 +1556,7 @@ impl Inventory {
     fn open_bar(&mut self, ui: &mut Ui, drive: &Drive, tab: &'static str) {
         let b = if tab == "Bar" { self.bar_building } else { self.other_bar };
         let Some(b) = b.filter(|_| drive.script.is_some()) else { return };
-        self.set_view(ui, Some(tab));
+        self.set_view(ui, drive.script.as_ref(), Some(tab));
         let i = bar_index(Some(tab));
         if let Some(v) = self.bars[i].as_mut() {
             v.bar = Some(b);
@@ -1675,7 +1682,7 @@ impl Inventory {
             self.held = None;
             self.field_talk = true;
             self.cur_tab = None;
-            self.set_view(ui, None);
+            self.set_view(ui, drive.script.as_ref(), None);
         }
         self.begin_talk(ui, drive, npc);
         if self.field_talk && !self.talking {
@@ -1738,7 +1745,7 @@ impl Inventory {
                 }
                 if !self.talking {
                     self.talking = true;
-                    self.set_view(ui, self.cur_tab);
+                    self.set_view(ui, drive.script.as_ref(), self.cur_tab);
                 }
                 self.conversation = Some(c);
             }
@@ -1795,7 +1802,7 @@ impl Inventory {
                 self.cur_tab = None;
                 self.open_bar(ui, drive, tab);
             }
-            tab => self.set_view(ui, tab),
+            tab => self.set_view(ui, drive.script.as_ref(), tab),
         }
     }
 
@@ -2179,7 +2186,7 @@ impl Inventory {
             };
             // Окно машин открылось или закрылось (`OnBuyVehicle`, `OnWorkshop`): окна — по местам.
             if self.garage.as_mut().is_some_and(|g| std::mem::take(&mut g.layout_changed)) {
-                self.set_view(ui, Some("Characteristic"));
+                self.set_view(ui, drive.script.as_ref(), Some("Characteristic"));
             }
             if let Some(a) = action {
                 self.garage_action(ui, drive, game, a);
@@ -2241,10 +2248,10 @@ impl Inventory {
             } else if tab == "Inventory" && self.shop_building.is_some() && !self.in_shop() {
                 self.open_shop(ui, drive, game);
             } else if self.town.is_some() && ((tab == "Inventory" && self.shop_building.is_none()) || (tab == "Characteristic" && self.workshop_building.is_none())) && self.cur_tab != Some(tab) {
-                self.set_view(ui, Some(tab));
+                self.set_view(ui, drive.script.as_ref(), Some(tab));
                 self.refresh(ui, drive, game);
             } else if tab == "Characteristic" && self.workshop_building.is_some() && self.town.is_some() && !self.in_workshop() {
-                self.set_view(ui, Some("Characteristic"));
+                self.set_view(ui, drive.script.as_ref(), Some("Characteristic"));
                 println!("мастерская открыта");
                 self.refresh(ui, drive, game);
             } else if matches!(tab, "Bar" | "AdditionalBuilding") && self.town.is_some() && self.cur_tab != Some(tab) {
@@ -2398,7 +2405,7 @@ impl Inventory {
                         g.close_list(ui);
                     }
                     self.trade = t;
-                    self.set_view(ui, Some("Characteristic"));
+                    self.set_view(ui, drive.script.as_ref(), Some("Characteristic"));
                 }
             }
             Action::Transfer(to_workshop) => {
@@ -2551,7 +2558,7 @@ impl Inventory {
         // Машина куплена — окно машин уходит, справа снова мастерская (`OnWorkshop`); кабина или кузов — уходят только
         // панели сделки (`OnFinishTrade`), мастерская под ними остаётся на месте.
         if t.kind == crate::garage::TradeKind::Vehicle {
-            self.set_view(ui, Some("Characteristic"));
+            self.set_view(ui, drive.script.as_ref(), Some("Characteristic"));
         } else {
             self.finish_trade(ui);
         }
@@ -2567,7 +2574,12 @@ impl Inventory {
 
     /// Отменить сделку (`Cancel`): всё на места, обратно в мастерскую.
     fn trade_cancel(&mut self, ui: &mut Ui, drive: &Drive) {
-        let (Some(script), Some(t)) = (drive.script.as_ref(), self.trade.take()) else { return };
+        self.cancel_trade(ui, drive.script.as_ref());
+    }
+
+    fn cancel_trade(&mut self, ui: &mut Ui, script: Option<&crate::script::Script>) {
+        let Some(script) = script else { return };
+        let Some(t) = self.trade.take() else { return };
         crate::garage::trade_cancel(&mut script.shared.borrow_mut().world, &t);
         self.held = None;
         self.finish_trade(ui);
@@ -3099,3 +3111,6 @@ fn weapon_group(drive: &Drive, slot: &str, g: usize) {
 fn bar_index(tab: Option<&str>) -> usize {
     usize::from(tab != Some("Bar"))
 }
+
+#[cfg(test)]
+mod tests;
