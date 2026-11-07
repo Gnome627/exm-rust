@@ -130,6 +130,15 @@ pub struct List {
     pub stamps: VecDeque<Stamp>,
     /// Середина последней поставленной (`m_workDecal.decalCenter`, сначала ноль).
     last: Vec3,
+    /// Геометрия в осях части: движение машины меняет только мировую матрицу.
+    local: Option<LocalGeometry>,
+}
+
+#[derive(Clone, Debug)]
+struct LocalGeometry {
+    shifts: Vec<Option<Mat4>>,
+    bend: Option<crate::deform::Dents>,
+    vertices: Vec<(Vec3, Vec2)>,
 }
 
 /// Плоскости коробки декали (`Decal::Init`): левая, правая, нижняя, верхняя, задняя, передняя.
@@ -217,7 +226,7 @@ pub fn build(s: &Source, p: &Proto, mesh: &gam::Mesh) -> (Vec<(Vec3, Vec2)>, Vec
 
 impl List {
     pub fn new(id: u16) -> List {
-        List { id, stamps: VecDeque::new(), last: Vec3::ZERO }
+        List { id, stamps: VecDeque::new(), last: Vec3::ZERO, local: None }
     }
 
     fn size(&self) -> (usize, usize) {
@@ -238,6 +247,7 @@ impl List {
             return false;
         }
         let (nv, ni) = (verts.len(), tris.len() * 3);
+        self.local = None;
         loop {
             let (v, i) = self.size();
             if v + nv <= VB_POOL && i + ni <= IB_POOL {
@@ -255,6 +265,7 @@ impl List {
     /// 2 от `середина − нормаль` вдоль нормали на новый меш (ближайшее к прежней середине касание); не нашли — пропадают.
     /// Нормаль касания у нас — обращённая наружу, как у попадания (`_CalcMeshToBreak`), а не как вернёт луч ODE.
     pub fn recalc(&mut self, p: &Proto, old: usize, new: usize, m: Option<&gam::Mesh>) {
+        self.local = None;
         let Some(m) = m else {
             self.stamps.retain(|s| s.mesh != old);
             return;
@@ -308,19 +319,30 @@ impl List {
     /// меша (прежний вариант разбитой группы) висят в воздухе — у нас не рисуются. Треугольники вершинами подряд:
     /// (место, текстура).
     /// `bend` — смещение точки в осях модели (вмятины `deform.rs`; без них — `None`).
-    pub fn world(&self, at: Mat4, mesh: impl Fn(usize) -> Option<Mat4>, bend: Option<&crate::deform::Dents>, out: &mut Vec<(Vec3, Vec2)>) {
-        let scale = Mat4::from_scale(Vec3::splat(SCALE));
-        for st in &self.stamps {
-            let Some(shift) = mesh(st.mesh) else { continue };
-            let m = scale * shift;
-            for t in &st.tris {
-                for &k in t {
-                    let (p, uv) = st.verts[k as usize];
-                    let q = m.transform_point3(p);
-                    out.push((at.transform_point3(bend.map_or(q, |d| q + d.offset(q))), uv));
+    pub fn world(&mut self, at: Mat4, mesh: impl Fn(usize) -> Option<Mat4>, bend: Option<&crate::deform::Dents>, out: &mut Vec<(Vec3, Vec2)>) {
+        // Мировая матрица не входит в ключ: при езде не меняются ни обрезка декали, ни вмятины под ней.
+        let same = self.local.as_ref().is_some_and(|local| {
+            local.bend.as_ref() == bend && local.shifts.len() == self.stamps.len()
+                && self.stamps.iter().zip(&local.shifts).all(|(s, shift)| mesh(s.mesh) == *shift)
+        });
+        if !same {
+            let shifts: Vec<_> = self.stamps.iter().map(|s| mesh(s.mesh)).collect();
+            let mut vertices = Vec::new();
+            let scale = Mat4::from_scale(Vec3::splat(SCALE));
+            for (st, shift) in self.stamps.iter().zip(&shifts) {
+                let Some(shift) = shift else { continue };
+                let m = scale * *shift;
+                for t in &st.tris {
+                    for &k in t {
+                        let (p, uv) = st.verts[k as usize];
+                        let q = m.transform_point3(p);
+                        vertices.push((bend.map_or(q, |d| q + d.offset(q)), uv));
+                    }
                 }
             }
+            self.local = Some(LocalGeometry { shifts, bend: bend.cloned(), vertices });
         }
+        out.extend(self.local.as_ref().unwrap().vertices.iter().map(|&(p, uv)| (at.transform_point3(p), uv)));
     }
 }
 
@@ -441,6 +463,55 @@ mod tests {
         }
         let (v, i) = l.size();
         assert!(v <= VB_POOL && i <= IB_POOL && l.stamps.len() > 10);
+    }
+
+    /// Движение части не перестраивает локальные вершины, а изменения повреждений и костей — перестраивают.
+    #[test]
+    fn local_geometry_tracks_damage_pose_and_visibility() {
+        let p = Proto { width: 0.5, height: 0.5, depth: 0.5, texture: None };
+        let model = square();
+        let mut list = List::new(0);
+        assert!(list.add(&p, Source::new(Vec3::new(0.5, 0.0, 0.0), Vec3::Z), 0, &model));
+        let mut dents = crate::deform::Dents::new(Vec3::ONE);
+        let check = |list: &mut List, at: Mat4, shift: Option<Mat4>, bend: Option<&crate::deform::Dents>| {
+            // Прежний путь: все операции по каждой вершине заново, без кэша.
+            let mut expected = Vec::new();
+            if let Some(shift) = shift {
+                let m = Mat4::from_scale(Vec3::splat(SCALE)) * shift;
+                for stamp in &list.stamps {
+                    for tri in &stamp.tris {
+                        for &i in tri {
+                            let (p, uv) = stamp.verts[i as usize];
+                            let q = m.transform_point3(p);
+                            expected.push((at.transform_point3(bend.map_or(q, |d| q + d.offset(q))), uv));
+                        }
+                    }
+                }
+            }
+            let mut actual = Vec::new();
+            list.world(at, |_| shift, bend, &mut actual);
+            assert_eq!(actual, expected);
+        };
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), None);
+        let cached = list.local.as_ref().unwrap().vertices.as_ptr();
+        check(&mut list, Mat4::from_translation(Vec3::new(20.0, 3.0, 9.0)), Some(Mat4::IDENTITY), None);
+        assert_eq!(cached, list.local.as_ref().unwrap().vertices.as_ptr());
+        dents.list.push(crate::deform::Dent { center: Vec3::new(0.5, 0.0, 0.0), push: -Vec3::Z * 0.1, radius: 1.0, fold: 0.5 });
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), Some(&dents));
+        dents.list[0].push *= 2.0;
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), Some(&dents));
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::from_rotation_y(0.4)), Some(&dents));
+        check(&mut list, Mat4::IDENTITY, None, Some(&dents));
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), None); // ремонт
+        assert!(list.add(&p, Source::new(Vec3::new(-0.5, 0.0, 0.0), Vec3::Z), 0, &model));
+        assert!(list.local.is_none());
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), None);
+        list.recalc(&p, 0, 1, Some(&model));
+        assert!(list.local.is_none());
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), None);
+        list.recalc(&p, 1, 2, None);
+        check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), None);
+        assert!(list.local.as_ref().unwrap().vertices.is_empty());
     }
 
     /// Виды игры: удар машин — `DC_CLASH` с текстурой, у пулемёта — свой вид.

@@ -3051,9 +3051,9 @@ impl Physics {
     }
 
     /// Ход колёс вверх от точки крепления в осях машины.
-    pub fn wheel_rise(&self, car: &Car) -> Vec<f32> {
+    pub fn wheel_rise(&self, car: &Car, places: &[Mat4]) -> Vec<f32> {
         let inv = self.car_transform(car).inverse();
-        self.wheel_transforms(car).iter().zip(&car.wheels).map(|(w, (mount, _))| inv.transform_point3(w.w_axis.truncate()).y - mount.w_axis.y).collect()
+        places.iter().zip(&car.wheels).map(|(w, (mount, _))| inv.transform_point3(w.w_axis.truncate()).y - mount.w_axis.y).collect()
     }
 
     pub fn wheels_on_ground(&self, car: &Car) -> usize {
@@ -3063,7 +3063,7 @@ impl Physics {
     /// Для отладки: касание и ход каждого колеса.
     pub fn wheel_debug(&self, car: &Car) -> String {
         let ws = self.car_wheels.get(&car.body);
-        self.wheel_rise(car)
+        self.wheel_rise(car, &self.wheel_transforms(car))
             .iter()
             .enumerate()
             .map(|(i, rise)| {
