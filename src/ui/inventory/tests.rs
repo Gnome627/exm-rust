@@ -30,8 +30,8 @@ fn workshop() -> (Game, crate::script::Script, Ui, Inventory, i32, i32) {
 }
 
 fn settle(inv: &mut Inventory, ui: &mut Ui) {
-    for _ in 0..10 {
-        let removed = ui.animate(1000.0);
+    for _ in 0..180 {
+        let removed = ui.animate(1000.0 / 60.0);
         inv.on_removed(ui, &removed);
     }
 }
@@ -79,4 +79,62 @@ fn shop_restores_items_from_cabin_trade() {
     }
     settle(&mut inv, &mut ui);
     assert!(!inv.garage.as_ref().unwrap().trade_shown(&ui));
+}
+
+/// #98: ни завершённая анимация ухода, ни быстрый возврат не воскрешают старую примерку.
+#[test]
+fn workshop_reopens_without_previous_trade() {
+    use crate::garage::TradeKind;
+    let (game, script, mut ui, mut inv, ws, v) = workshop();
+    assert!(script.shared.borrow_mut().world.repo_add_items(v, "potato", 1));
+    for kind in [TradeKind::Cabin, TradeKind::Basket, TradeKind::Vehicle] {
+        for tab in [Some("Inventory"), Some("Bar"), Some("AdditionalBuilding"), Some("Map"), Some("Journal"), Some("Questlog"), None] {
+            for fast in [false, true] {
+                let (parts, gadgets, cargo, money) = {
+                    let mut sh = script.shared.borrow_mut();
+                    let w = &mut sh.world;
+                    let obj = if kind == TradeKind::Vehicle {
+                        crate::garage::workshop_vehicles(w, ws)[0]
+                    } else {
+                        crate::garage::compatible_parts(&game, w, ws, v, kind.slot())[0]
+                    };
+                    let parts = w.parts_of(v);
+                    let gadgets = crate::gadgets::of(w, v);
+                    let cargo = w.repos[&v].items.iter().map(|it| (it.obj, it.origin)).collect::<Vec<_>>();
+                    let money = w.money_of(w.host());
+                    let t = crate::garage::start_trade(&game, w, ws, obj, v).unwrap();
+                    crate::garage::transfer_all(&game, w, &t, true);
+                    inv.trade = Some(t);
+                    (parts, gadgets, cargo, money)
+                };
+                inv.set_view(&mut ui, Some(&script), Some("Characteristic"));
+                settle(&mut inv, &mut ui);
+                assert!(inv.garage.as_ref().unwrap().trade_shown(&ui));
+                // Повторная раскладка того же экрана не отменяет активную примерку.
+                inv.set_view(&mut ui, Some(&script), Some("Characteristic"));
+                assert!(inv.trade.is_some());
+                inv.set_view(&mut ui, Some(&script), tab);
+                assert!(inv.trade.is_none(), "{kind:?} -> {tab:?}, fast={fast}");
+                if !fast {
+                    settle(&mut inv, &mut ui);
+                }
+                inv.set_view(&mut ui, Some(&script), Some("Characteristic"));
+                settle(&mut inv, &mut ui);
+                let g = inv.garage.as_ref().unwrap();
+                assert_eq!(ui.wnds[g.wnd].parent, Some(inv.panel));
+                assert!(!g.trade_shown(&ui));
+                assert!(!inv.bags_shown);
+                assert!(inv.suspended_show.is_none(), "{kind:?} -> {tab:?}, fast={fast}");
+                for slot in [Slot::TradeLeft, Slot::TradeRight, Slot::TradeCommon] {
+                    assert!(!inv.panels.contains_key(&slot));
+                }
+                let sh = script.shared.borrow();
+                let w = &sh.world;
+                assert_eq!(w.parts_of(v), parts);
+                assert_eq!(crate::gadgets::of(w, v), gadgets);
+                assert_eq!(w.repos[&v].items.iter().map(|it| (it.obj, it.origin)).collect::<Vec<_>>(), cargo);
+                assert_eq!(w.money_of(w.host()), money);
+            }
+        }
+    }
 }
