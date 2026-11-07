@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod ripples;
+mod instances;
 pub(crate) mod grasspress;
 mod contour;
 mod godrays;
@@ -377,6 +378,8 @@ struct ModelGpu {
     meshes: Vec<MeshGpu>,
     materials: Vec<MaterialGpu>,
     instances: wgpu::Buffer,
+    /// Начало матриц модели: у подвижной — свой слот в общем буфере, у статики — ноль.
+    instance_offset: u64,
     instance_count: u32,
     casts_shadow: bool,
     /// Тонкая (провода): в карту теней солнца — проходом `shadow_thin_pipeline`, расширенной до текселя.
@@ -467,7 +470,7 @@ fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2]
             if ranges.is_empty() {
                 continue;
             }
-            pass.set_vertex_buffer(1, model.instances.slice(..));
+            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
             for mesh in &model.meshes {
                 let material = &model.materials[mesh.material];
                 if material.two_sided != two_sided {
@@ -614,6 +617,7 @@ pub struct Renderer {
     /// единственной клетки идёт за матрицей — подвижные отсекаются, как статика; скрытая (масштаб 0)
     /// не рисуется вовсе.
     dynamic: Vec<ModelGpu>,
+    dynamic_instances: instances::DynamicInstances,
     /// Модель и скин каждой подвижной и её радиус.
     dynamic_keys: Vec<(ModelKey, f32)>,
     /// Правки `SetNextForAnimation` по моделям (действие, следующее) — для подвижных, заведённых после правки.
@@ -1612,7 +1616,7 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_count: instances.len() as u32, casts_shadow: true, thin_shadow: thin.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
+                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_offset: 0, instance_count: instances.len() as u32, casts_shadow: true, thin_shadow: thin.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
                     static_keys.push((id.0.to_string(), id.1, id.2));
                 }
                 Err(e) => stats.failed_models.push(format!("{}: {e}", id.0)),
@@ -1638,6 +1642,7 @@ impl Renderer {
                                 meshes,
                                 materials,
                                 instances: vertex_buffer(&device, &sorted),
+                                instance_offset: 0,
                                 instance_count: kind.instances.len() as u32,
                                 casts_shadow: false,
                                 thin_shadow: false,
@@ -1756,6 +1761,7 @@ impl Renderer {
             placement_slots,
             static_keys,
             dynamic: Vec::new(),
+            dynamic_instances: Default::default(),
             dynamic_keys: Vec::new(),
             anim_next: HashMap::new(),
             dynamic_world: Vec::new(),
@@ -2008,15 +2014,11 @@ impl Renderer {
             }
             Box::new(a)
         });
-        let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
+        let (instances, instance_offset) = self.add_dynamic_instance(Mat4::IDENTITY);
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
         // Габариты видимого — след на воде (`ripples.rs`).
         let bounds = model.visible_bounds().map_or([Vec3::from(model.bbox_min), Vec3::from(model.bbox_max)], |(a, b)| [Vec3::from(a), Vec3::from(b)]);
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_offset, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds });
         self.dynamic_keys.push((key, radius));
         self.dynamic_world.push(Mat4::IDENTITY);
         self.dynamic_effects.push(Default::default());
@@ -2846,15 +2848,11 @@ impl Renderer {
             }
         }
         let radius = model_radius(&model);
-        let instances = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array()]),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
         let (casts_shadow, thin_shadow) = (src.casts_shadow, src.thin_shadow);
         // Где экземпляр стоит сейчас: эффекты действия рождаются ниже, до `set_placement` этого кадра, — с единичной
         // матрицей первая вспышка выходила в начале координат мира.
         let at = src.cpu.get(inst as usize).map(Mat4::from_cols_array).or_else(|| self.placement_last.get(&placement).copied()).unwrap_or(Mat4::IDENTITY);
+        let (instances, instance_offset) = self.add_dynamic_instance(at);
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
         // Экземпляр в статике сжимается в точку и не виден.
         self.queue.write_buffer(&self.models[mi].instances, inst as u64 * 64, bytemuck::cast_slice(&Mat4::from_scale(Vec3::ZERO).to_cols_array()));
@@ -2863,7 +2861,7 @@ impl Renderer {
             let old = std::mem::replace(c, Mat4::from_scale(Vec3::ZERO).to_cols_array());
             self.lights.moved(&old, c, radius);
         }
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
+        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_offset, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
         // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
         // не уходит (её не отпускают).
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
@@ -3173,6 +3171,16 @@ impl Renderer {
         ];
     }
 
+    fn add_dynamic_instance(&mut self, transform: Mat4) -> (wgpu::Buffer, u64) {
+        let (buffer, offset, grew) = self.dynamic_instances.push(&self.device, transform.to_cols_array());
+        if grew {
+            for model in &mut self.dynamic {
+                model.instances = buffer.clone();
+            }
+        }
+        (buffer, offset)
+    }
+
     pub fn set_dynamic(&mut self, handle: usize, transform: Mat4) {
         // Место то же и модель показана — писать нечего: каждая запись в буфер стоит, а частей машин, турелей и
         // обломков за кадр — сотни, и большинство стоит на месте.
@@ -3214,7 +3222,7 @@ impl Renderer {
         model.instance_count = 1;
         model.chunks[0].center = transform.w_axis.truncate();
         model.chunks[0].radius = radius * scale;
-        self.queue.write_buffer(&model.instances, 0, bytemuck::cast_slice(&[transform.to_cols_array()]));
+        self.dynamic_instances.set(handle, transform.to_cols_array());
     }
 
     /// Рендер другой карты на том же устройстве, той же цели и размере (переезд, `/nextmap`): ресурсы
@@ -3397,7 +3405,7 @@ impl Renderer {
                 pass.set_bind_group(1, &self.contour.binds[slot], &[]);
             }
             for (model, range) in nodes.iter().filter_map(|&n| self.contour_draw(n)) {
-                pass.set_vertex_buffer(1, model.instances.slice(..));
+                pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
                 for mesh in &model.meshes {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
@@ -3464,6 +3472,7 @@ impl Renderer {
         let shown_camera = self.shake.camera(camera);
         let camera = &shown_camera;
         let mut clock = std::time::Instant::now();
+        self.dynamic_instances.upload(&self.queue);
         self.grass_press.upload(&self.queue, camera.pos);
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
             let now = std::time::Instant::now();
@@ -3722,7 +3731,7 @@ impl Renderer {
                             continue;
                         }
                         if !instances_set {
-                            pass.set_vertex_buffer(1, model.instances.slice(..));
+                            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
                             instances_set = true;
                         }
                         if stage != 0 && mesh.material != material {
