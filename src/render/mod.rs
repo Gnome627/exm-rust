@@ -6,6 +6,7 @@ mod ripples;
 mod instances;
 mod shadow;
 mod shadowmesh;
+mod shadowbatch;
 pub(crate) mod grasspress;
 mod contour;
 mod godrays;
@@ -539,6 +540,7 @@ pub struct Renderer {
     pub shadow_draws: u64,
     pub shadow_bundle_builds: u64,
     pub shadow_bundle_hits: u64,
+    pub shadow_packing_prof: f64,
     shadow_bundles: Vec<shadow::Cache>,
     /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
     pub cascade_prof: [f64; CASCADES],
@@ -1718,6 +1720,7 @@ impl Renderer {
             shadow_draws: 0,
             shadow_bundle_builds: 0,
             shadow_bundle_hits: 0,
+            shadow_packing_prof: 0.0,
             shadow_bundles: (0..CASCADES).map(|_| shadow::Cache::default()).collect(),
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
@@ -3712,18 +3715,19 @@ impl Renderer {
             });
             // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
             // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
-            let shown: Vec<(bool, &ModelGpu, Vec<std::ops::Range<u32>>)> = self
+            let shown: Vec<shadow::Shown<'_>> = self
                 .models
                 .iter()
-                .chain(&self.dynamic)
                 .filter(|m| m.casts_shadow && !m.thin_shadow)
-                .map(|m| (false, m))
-                .chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, m)))
-                .map(|(thin, m)| (thin, m, visible_ranges(m, &planes, None)))
-                .filter(|(_, _, r)| !r.is_empty())
+                .map(|m| (false, None, m))
+                .chain(self.dynamic.iter().enumerate().filter(|(_, m)| m.casts_shadow && !m.thin_shadow).map(|(h, m)| (false, Some(h), m)))
+                .chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, None, m)))
+                .map(|(thin, handle, m)| (thin, handle, m, visible_ranges(m, &planes, None)))
+                .filter(|(_, _, _, r)| !r.is_empty())
                 .collect();
-            let (bundle, draws, rebuilt) = self.shadow_bundles[ci].prepare(&self.device, bind,
-                [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline], &shown);
+            let (bundle, draws, rebuilt, packing_ms) = self.shadow_bundles[ci].prepare(&self.device, &self.queue, bind,
+                [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline], &shown, &self.dynamic_world);
+            self.shadow_packing_prof += packing_ms;
             self.shadow_draws += draws;
             if rebuilt { self.shadow_bundle_builds += 1; } else { self.shadow_bundle_hits += 1; }
             pass.execute_bundles(std::iter::once(bundle));
