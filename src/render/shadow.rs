@@ -8,6 +8,7 @@ struct Draw<'a> {
     vertices: &'a wgpu::Buffer,
     indices: &'a wgpu::Buffer,
     count: u32,
+    format: wgpu::IndexFormat,
     instances: &'a wgpu::Buffer,
     offset: u64,
     material: Option<&'a wgpu::BindGroup>,
@@ -19,6 +20,7 @@ struct RecordedDraw {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     count: u32,
+    format: wgpu::IndexFormat,
     instances: wgpu::Buffer,
     offset: u64,
     material: Option<wgpu::BindGroup>,
@@ -28,12 +30,12 @@ struct RecordedDraw {
 impl RecordedDraw {
     fn matches(&self, draw: &Draw<'_>) -> bool {
         self.stage == draw.stage && self.vertices == *draw.vertices && self.indices == *draw.indices
-            && self.count == draw.count && self.instances == *draw.instances && self.offset == draw.offset
+            && self.count == draw.count && self.format == draw.format && self.instances == *draw.instances && self.offset == draw.offset
             && self.material.as_ref() == draw.material && self.ranges == draw.ranges
     }
 
     fn new(draw: Draw<'_>) -> Self {
-        Self { stage: draw.stage, vertices: draw.vertices.clone(), indices: draw.indices.clone(), count: draw.count,
+        Self { stage: draw.stage, vertices: draw.vertices.clone(), indices: draw.indices.clone(), count: draw.count, format: draw.format,
             instances: draw.instances.clone(), offset: draw.offset, material: draw.material.cloned(), ranges: draw.ranges.to_vec() }
     }
 }
@@ -42,11 +44,16 @@ impl RecordedDraw {
 fn draws<'a>(shown: &'a [(bool, &'a ModelGpu, Vec<Range<u32>>)]) -> impl Iterator<Item = Draw<'a>> + 'a {
     (0..3).flat_map(move |stage| {
         shown.iter().filter(move |(thin, _, _)| *thin == (stage == 2)).flat_map(move |(_, model, ranges)| {
-            model.meshes.iter().filter_map(move |mesh| {
-                let material = &model.materials[mesh.material];
+            let merged = model.shadow_meshes.as_deref();
+            (0..merged.map_or(model.meshes.len(), |m| m.len())).filter_map(move |i| {
+                let (mat, vertices, indices, count, format) = match merged {
+                    Some(meshes) => { let mesh = &meshes[i]; (mesh.material, &mesh.vertices, &mesh.indices, mesh.count, mesh.format) }
+                    None => { let mesh = &model.meshes[i]; (mesh.material, &mesh.vertices, &mesh.indices, mesh.index_count, wgpu::IndexFormat::Uint16) }
+                };
+                let material = &model.materials[mat];
                 let with_material = material.cutout || material.sway;
                 if stage < 2 && with_material != (stage == 1) { return None }
-                Some(Draw { stage, vertices: &mesh.vertices, indices: &mesh.indices, count: mesh.index_count,
+                Some(Draw { stage, vertices, indices, count, format,
                     instances: &model.instances, offset: model.instance_offset,
                     material: (stage != 0).then_some(&material.bind_group.group), ranges })
             })
@@ -103,7 +110,7 @@ impl Cache {
                     }
                 }
                 encoder.set_vertex_buffer(0, draw.vertices.slice(..));
-                encoder.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint16);
+                encoder.set_index_buffer(draw.indices.slice(..), draw.format);
                 for range in &draw.ranges { encoder.draw_indexed(0..draw.count, 0, range.clone()); }
             }
             self.bundle = Some(encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("sun shadow commands") }));
@@ -137,7 +144,7 @@ mod tests {
         let other_bind = material();
         let ranges = [0..2];
         let moved_range = [1..3];
-        let mut draw = Draw { stage: 1, vertices: &vertices, indices: &indices, count: 3,
+        let mut draw = Draw { stage: 1, vertices: &vertices, indices: &indices, count: 3, format: wgpu::IndexFormat::Uint16,
             instances: &instances, offset: 0, material: Some(&bind), ranges: &ranges };
         let recorded = RecordedDraw::new(Draw { ..draw });
         assert!(recorded.matches(&draw));
@@ -161,6 +168,9 @@ mod tests {
         draw.count = 6;
         assert!(!recorded.matches(&draw));
         draw.count = 3;
+        draw.format = wgpu::IndexFormat::Uint32;
+        assert!(!recorded.matches(&draw));
+        draw.format = wgpu::IndexFormat::Uint16;
         draw.material = Some(&other_bind);
         assert!(!recorded.matches(&draw));
         draw.material = Some(&bind);

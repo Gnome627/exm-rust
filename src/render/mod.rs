@@ -5,6 +5,7 @@
 mod ripples;
 mod instances;
 mod shadow;
+mod shadowmesh;
 pub(crate) mod grasspress;
 mod contour;
 mod godrays;
@@ -377,6 +378,8 @@ struct Preview {
 
 struct ModelGpu {
     meshes: Vec<MeshGpu>,
+    /// Объединённая геометрия только для солнечных теней неанимированной статики.
+    shadow_meshes: Option<Vec<shadowmesh::Mesh>>,
     materials: Vec<MaterialGpu>,
     instances: wgpu::Buffer,
     /// Начало матриц модели: у подвижной — свой слот в общем буфере, у статики — ноль.
@@ -1603,7 +1606,9 @@ impl Renderer {
             match loaded {
                 Ok(((meshes, materials), radius, model)) => {
                     let bounds = [Vec3::from(model.bbox_min), Vec3::from(model.bbox_max)];
-                    let anim = Animated::new(std::sync::Arc::new(model), &meshes).map(Box::new);
+                    let model = std::sync::Arc::new(model);
+                    let anim = Animated::new(model.clone(), &meshes).map(Box::new);
+                    let shadow_meshes = (anim.is_none() && !thin.contains(id.0)).then(|| shadowmesh::merge(&device, &model, &meshes, &materials)).flatten();
                     stats.models += 1;
                     stats.instances += instances.len();
                     let (order, chunks) = chunk_instances(instances, radius);
@@ -1620,7 +1625,7 @@ impl Renderer {
                         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     });
                     model_index.insert(id, models.len());
-                    models.push(ModelGpu { meshes, materials, instances: buffer, instance_offset: 0, instance_count: instances.len() as u32, casts_shadow: true, thin_shadow: thin.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
+                    models.push(ModelGpu { meshes, shadow_meshes, materials, instances: buffer, instance_offset: 0, instance_count: instances.len() as u32, casts_shadow: true, thin_shadow: thin.contains(id.0), chunks, anim, cpu: sorted, radius, bounds });
                     static_keys.push((id.0.to_string(), id.1, id.2));
                 }
                 Err(e) => stats.failed_models.push(format!("{}: {e}", id.0)),
@@ -1644,6 +1649,7 @@ impl Renderer {
                             let sorted: Vec<[f32; 16]> = order.iter().map(|&i| kind.instances[i]).collect();
                             grass_models.push(ModelGpu {
                                 meshes,
+                                shadow_meshes: None,
                                 materials,
                                 instances: vertex_buffer(&device, &sorted),
                                 instance_offset: 0,
@@ -2025,7 +2031,7 @@ impl Renderer {
         let chunks = vec![Chunk { range: 0..1, center: Vec3::ZERO, radius }];
         // Габариты видимого — след на воде (`ripples.rs`).
         let bounds = model.visible_bounds().map_or([Vec3::from(model.bbox_min), Vec3::from(model.bbox_max)], |(a, b)| [Vec3::from(a), Vec3::from(b)]);
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_offset, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds });
+        self.dynamic.push(ModelGpu { meshes, shadow_meshes: None, materials, instances, instance_offset, instance_count: 0, casts_shadow: true, thin_shadow: false, chunks, anim, cpu: Vec::new(), radius, bounds });
         self.dynamic_keys.push((key, radius));
         self.dynamic_world.push(Mat4::IDENTITY);
         self.dynamic_effects.push(Default::default());
@@ -2868,7 +2874,7 @@ impl Renderer {
             let old = std::mem::replace(c, Mat4::from_scale(Vec3::ZERO).to_cols_array());
             self.lights.moved(&old, c, radius);
         }
-        self.dynamic.push(ModelGpu { meshes, materials, instances, instance_offset, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
+        self.dynamic.push(ModelGpu { meshes, shadow_meshes: None, materials, instances, instance_offset, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
         // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
         // не уходит (её не отпускают).
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
