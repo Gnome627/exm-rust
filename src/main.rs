@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.2.2";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.2.3";
 
 mod camera;
 mod cinematic;
@@ -1320,6 +1320,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let (render_before, sync_before) = (renderer.prof, drive.sync_prof);
                     let mut prof_mark = drive.prof;
                     let shadow_draws_before = renderer.shadow_draws;
+                    let bundles_before = (renderer.shadow_bundle_builds, renderer.shadow_bundle_hits);
                     let cascades_before = renderer.cascade_prof;
                     let anim_before = renderer.anim_prof;
                     let ai_before = drive.ai_prof;
@@ -1392,6 +1393,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         println!("  {name}: среднее {:.3}, 95% {:.3}, худший {:.3}", v.iter().sum::<f64>() / n as f64, v[((n as f64 * 0.95) as usize).min(n - 1)], v[n - 1]);
                     }
                     println!("  вызовов отрисовки в тенях за кадр: {:.0}; каскады, мс: {:?}", (renderer.shadow_draws - shadow_draws_before) as f64 / n as f64, renderer.cascade_prof.iter().zip(&cascades_before).map(|(a, b)| format!("{:.3}", (a - b) / n as f64)).collect::<Vec<_>>());
+                    println!("  команды теней: пересобрано {}, использовано повторно {}", renderer.shadow_bundle_builds - bundles_before.0, renderer.shadow_bundle_hits - bundles_before.1);
                     println!("  анимации: частицы {:.3}, модели {:.3}", (renderer.anim_prof[0] - anim_before[0]) / n as f64, (renderer.anim_prof[1] - anim_before[1]) / n as f64);
                     if let Some(t) = renderer.gpu_timer.as_ref() {
                         let parts: Vec<String> = t.report().iter().map(|(l, ms)| format!("{l} {ms:.2}")).collect();
