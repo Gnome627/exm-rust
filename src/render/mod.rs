@@ -4,6 +4,7 @@
 
 mod ripples;
 mod instances;
+mod shadow;
 pub(crate) mod grasspress;
 mod contour;
 mod godrays;
@@ -533,6 +534,9 @@ pub struct Renderer {
     pub prof: [f64; RENDER_PARTS],
     /// Вызовов отрисовки моделей в каскадах теней с начала работы (замер).
     pub shadow_draws: u64,
+    pub shadow_bundle_builds: u64,
+    pub shadow_bundle_hits: u64,
+    shadow_bundles: Vec<shadow::Cache>,
     /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
     pub cascade_prof: [f64; CASCADES],
     /// Номер кадра и где была камера (место, взгляд, солнце), когда каскад последний раз рисовался; тени рисовались
@@ -1706,6 +1710,9 @@ impl Renderer {
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
+            shadow_bundle_builds: 0,
+            shadow_bundle_hits: 0,
+            shadow_bundles: (0..CASCADES).map(|_| shadow::Cache::default()).collect(),
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
@@ -3697,7 +3704,6 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, bind, &[]);
             // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
             // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
             let shown: Vec<(bool, &ModelGpu, Vec<std::ops::Range<u32>>)> = self
@@ -3710,43 +3716,13 @@ impl Renderer {
                 .map(|(thin, m)| (thin, m, visible_ranges(m, &planes, None)))
                 .filter(|(_, _, r)| !r.is_empty())
                 .collect();
-            // Три захода (№146): непрозрачные меши — только глубиной, без материала; вырезные — с альфа-тестом, материал
-            // ставится при смене; тонкие — своим конвейером. Глубина от порядка не зависит — карта та же.
-            for stage in 0..3 {
-                pass.set_pipeline(match stage {
-                    0 => &self.shadow_depth_pipeline,
-                    1 => &self.shadow_pipeline,
-                    _ => &self.shadow_thin_pipeline,
-                });
-                for (thin, model, ranges) in &shown {
-                    if *thin != (stage == 2) {
-                        continue;
-                    }
-                    let mut instances_set = false;
-                    let mut material = usize::MAX;
-                    for mesh in &model.meshes {
-                        // Качающееся дерево (№171) — тоже с материалом: без него вершинам не узнать, что гнуться.
-                        let with_material = model.materials[mesh.material].cutout || model.materials[mesh.material].sway;
-                        if stage < 2 && with_material != (stage == 1) {
-                            continue;
-                        }
-                        if !instances_set {
-                            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
-                            instances_set = true;
-                        }
-                        if stage != 0 && mesh.material != material {
-                            pass.set_bind_group(1, &model.materials[mesh.material].bind_group.group, &[]);
-                            material = mesh.material;
-                        }
-                        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                        for r in ranges {
-                            pass.draw_indexed(0..mesh.index_count, 0, r.clone());
-                        }
-                        self.shadow_draws += ranges.len() as u64;
-                    }
-                }
-            }
+            let (bundle, draws, rebuilt) = self.shadow_bundles[ci].prepare(&self.device, bind,
+                [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline], &shown);
+            self.shadow_draws += draws;
+            if rebuilt { self.shadow_bundle_builds += 1; } else { self.shadow_bundle_hits += 1; }
+            pass.execute_bundles(std::iter::once(bundle));
+            // execute_bundles сбрасывает состояние прохода; обрывы ниже рисуются обычными командами.
+            pass.set_bind_group(0, bind, &[]);
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_vertex_buffer(1, self.identity.slice(..));
             for batch in &self.cliffs {
