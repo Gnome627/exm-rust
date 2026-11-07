@@ -359,6 +359,9 @@ pub enum Blend {
 /// Система частиц (`ParticleSystem`) из `.psys`.
 #[derive(Clone, Debug)]
 pub struct System {
+    /// Порядок пути текстуры: сравнение PathBuf в Windows разбирает компоненты пути.
+    /// Считается при загрузке системы, а не при каждой перестановке эффектов кадра.
+    texture_rank: usize,
     pub class: Class,
     colors: [u32; TD],
     sizes: [f32; TD],
@@ -463,6 +466,7 @@ impl System {
             _ => Class::Base,
         };
         let mut s = System {
+            texture_rank: 0,
             class,
             colors: [UNDEFINED; TD],
             sizes: [0.3; TD],
@@ -1163,6 +1167,8 @@ impl Ground {
 
 /// Сервер частиц и узлы эффектов (`ParticlesServer` + `SgParticlesNode`).
 pub struct Particles {
+    /// Уникальные пути в порядке PathBuf::cmp; одинаковые пути систем имеют общий ранг.
+    textures: Vec<Option<PathBuf>>,
     files: HashMap<String, String>,
     systems: Vec<System>,
     by_id: HashMap<String, Option<usize>>,
@@ -1205,7 +1211,7 @@ impl Particles {
                 }
             }
         }
-        Particles { files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), children: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0, pixel: 0.002 }
+        Particles { textures: Vec::new(), files, systems: Vec::new(), by_id: HashMap::new(), nodes: HashMap::new(), children: HashMap::new(), rng: Rng(0), next_key: OWN_KEYS, splinters: Vec::new(), ground, pending_ms: 0, pixel: 0.002 }
     }
 
     /// Все системы карты заранее (на заставке): разбор `.psys` посреди боя давал фриз на первом эффекте каждого вида.
@@ -1234,6 +1240,16 @@ impl Particles {
         }
         let loaded = self.files.get(&key).and_then(|f| crate::perf::disk(crate::perf::Disk::Particles, || System::load(game, f))).map(|mut s| {
             s.lens = key.starts_with("PS_LENS");
+            s.texture_rank = match self.textures.binary_search(&s.texture) {
+                Ok(rank) => rank,
+                Err(rank) => {
+                    self.textures.insert(rank, s.texture.clone());
+                    for previous in &mut self.systems {
+                        if previous.texture_rank >= rank { previous.texture_rank += 1; }
+                    }
+                    rank
+                }
+            };
             self.systems.push(s);
             self.systems.len() - 1
         });
@@ -1476,9 +1492,11 @@ impl Particles {
     pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3, view: Option<(&[glam::Vec4; 4], Vec3, f32)>) -> Frame {
         let mut out = Frame::default();
         // Непрозрачные узлы — в проходе статики, раньше всех прозрачных (`SceneGraph::Render`).
-        let mut order: Vec<(bool, u8, Option<&PathBuf>, u64, usize)> = Vec::new();
+        let mut order: Vec<(bool, u8, usize, u64, usize)> = Vec::new();
         for (&k, n) in &self.nodes {
             for (i, (s, l)) in n.lists.iter().enumerate() {
+                // render всё равно пропускает эти списки: не сортировать погасшие и ещё не начавшиеся эффекты.
+                if l.start1 > l.phase_time || l.particles.is_empty() { continue; }
                 if let Some((planes, forward, far)) = view {
                     let (c, r) = l.bounds;
                     let inside = planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r) && (c - camera).dot(forward) - r <= far;
@@ -1487,7 +1505,7 @@ impl Particles {
                     }
                 }
                 let sys = &self.systems[*s];
-                order.push((!l.opaque, sys.shader, sys.texture.as_ref(), k, i));
+                order.push((!l.opaque, sys.shader, sys.texture_rank, k, i));
             }
         }
         order.sort();
@@ -1876,8 +1894,27 @@ mod tests {
             if ps.system(&game, id).is_some() {
                 loaded += 1;
             }
+            // Новая текстура может вставиться перед уже загруженными: их ранги тоже должны сдвинуться.
+            for sys in &ps.systems {
+                assert_eq!(ps.textures[sys.texture_rank], sys.texture);
+            }
         }
         assert!(loaded * 10 >= ids.len() * 9, "читается {loaded} из {}", ids.len());
+        // Сохраняем точный порядок прежнего ключа: непрозрачность, шейдер, PathBuf, узел, список.
+        // Разные системы с одной текстурой обязаны оставаться в порядке узлов, а не номера системы.
+        let mut legacy = Vec::new();
+        let mut ranked = Vec::new();
+        for (i, sys) in ps.systems.iter().enumerate() {
+            for opaque in [false, true] {
+                let key = (ps.systems.len() - i) as u64;
+                legacy.push((opaque, sys.shader, sys.texture.as_ref(), key, i));
+                ranked.push((opaque, sys.shader, sys.texture_rank, key, i));
+            }
+        }
+        legacy.sort();
+        ranked.sort();
+        assert_eq!(legacy.iter().map(|v| (v.0, v.3, v.4)).collect::<Vec<_>>(),
+            ranked.iter().map(|v| (v.0, v.3, v.4)).collect::<Vec<_>>());
         let key = ps.spawn(&game, None, &[("PS_CYCLOPS01_EX_MAIN1".into(), false)], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
         let mut most = 0;
         for _ in 0..60 {
