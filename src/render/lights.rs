@@ -729,7 +729,7 @@ impl LightPass {
                 }
                 for &h in &op.dynamics {
                     let m = &dynamic[h];
-                    pass.set_vertex_buffer(1, m.instances.slice(..));
+                    pass.set_vertex_buffer(1, m.instances.slice(m.instance_offset..));
                     for mesh in &m.meshes {
                         pass.set_bind_group(1, &m.materials[mesh.material].bind_group.group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));

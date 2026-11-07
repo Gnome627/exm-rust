@@ -195,7 +195,7 @@ impl Planar {
             if ranges.is_empty() {
                 continue;
             }
-            pass.set_vertex_buffer(1, model.instances.slice(..));
+            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
             for mesh in &model.meshes {
                 pass.set_bind_group(1, &model.materials[mesh.material].bind_group.group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));

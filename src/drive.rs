@@ -968,23 +968,23 @@ impl Unit {
 
     /// Декали частей на кадр (`DecalsServer::RenderItem` узлов `SgDecalsNode`): в мир за частью — прикреплённой или
     /// оторванной, на видимых мешах, за костью у меша на кости.
-    fn decals_frame(&self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer) {
-        let chassis = physics.car_transform(&self.car);
+    fn decals_frame(&mut self, game: &Game, physics: &physics::Physics, renderer: &mut Renderer, chassis: Mat4) {
         let cat = crate::decals::catalog(game);
         let mut out = Vec::new();
-        for (i, piece) in self.parts.iter().enumerate() {
-            if piece.decals.is_empty() {
+        for i in 0..self.parts.len() {
+            if self.parts[i].decals.is_empty() {
                 continue;
             }
-            let at = match piece.fate {
+            let at = match self.parts[i].fate {
                 Fate::Attached => self.part_matrix(i, chassis),
                 Fate::Flying(body, offset, _) => physics.body_transform(body) * offset,
                 Fate::Gone => continue,
             };
+            let piece = &mut self.parts[i];
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
             let visible = model.visible_cfg(piece.groups.as_ref().map_or(0, |g| g.cfg(&model)));
             let pose = piece.handle.filter(|_| crate::decals::needs_pose(&model, &piece.decals)).and_then(|h| renderer.dynamic_pose(h));
-            for list in &piece.decals {
+            for list in &mut piece.decals {
                 let Some(p) = cat.proto(list.id) else { continue };
                 out.clear();
                 let bend = (!piece.dents.is_empty()).then_some(&piece.dents);
@@ -1623,7 +1623,6 @@ impl Unit {
         lap(1);
         // Удары по частям (`VehiclePart::BreakModel`): меш под ударом, здоровье его группы, разбитый вариант.
         if !self.breaks.is_empty() {
-            let chassis = physics.car_transform(&self.car);
             for (part, (pos, dir, normal, decal), wear) in std::mem::take(&mut self.breaks) {
                 let at = self.part_matrix(part, chassis);
                 let piece = &mut self.parts[part];
@@ -1682,12 +1681,14 @@ impl Unit {
             }
         }
         if !self.hidden {
-            self.decals_frame(game, physics, renderer);
+            self.decals_frame(game, physics, renderer, chassis);
         }
         lap(2);
         // Подвески (`Vehicle::_UpdateSuspensions`): кадр — ход колеса в осях машины от положения при сборке, в
         // пределах `±SuspensionRange`, середина анимации — колесо в покое; время анимацию не двигает.
-        let rise = physics.wheel_rise(&self.car);
+        let places = physics.wheel_transforms(&self.car);
+        // Те же позы нужны и подвескам, и рендеру: не искать тела колёс второй раз.
+        let rise = physics.wheel_rise(&self.car, &places);
         for (w, wheel) in self.wheels.iter().enumerate() {
             let Some((p, range)) = self.suspensions.get(w).copied().flatten() else { continue };
             let Some(h) = self.parts.get(p).filter(|p| p.attached()).and_then(|p| p.handle) else { continue };
@@ -1697,7 +1698,6 @@ impl Unit {
                 renderer.set_dynamic_progress(h, (delta + range) / (range * 2.0));
             }
         }
-        let places = physics.wheel_transforms(&self.car);
         for (wheel, place) in self.wheels.iter().zip(places) {
             let Some(handle) = wheel.handle else { continue };
             let at = match wheel.fate {
