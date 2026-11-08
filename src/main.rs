@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.1";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.2";
 
 mod camera;
 mod cinematic;
@@ -1459,6 +1459,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
 
     let (pn, pp) = renderer.particles.count();
     println!("частицы: узлов эффектов {pn}, частиц {pp}");
+    println!("{}", renderer.particle_diag());
     // `--video`: кадр ролика поверх всего, как его рисует проигрыватель.
     if let Some(file) = &args.video {
         let mut v = video::Video::open(&game.resolve(file))?;
@@ -3063,6 +3064,7 @@ impl App {
                             let parts = render::RENDER_NAMES.iter().zip(self.draw_diag.0).map(|(name, ms)| format!("{name} {:.3}", ms / n)).collect::<Vec<_>>().join(", ");
                             let (nodes, particles) = state.renderer.particles.count();
                             perf_log(&self.game.root, &format!("{:8.1} с   отрисовка, мс/кадр ({n:.0} кадров): {parts}; частицы: узлов {nodes}, частиц {particles}; камера {:?}, взгляд {:?}", self.started.elapsed().as_secs_f64(), state.camera.pos, state.camera.forward()));
+                            perf_log(&self.game.root, &format!("{:8.1} с   {}", self.started.elapsed().as_secs_f64(), state.renderer.particle_diag()));
                             self.draw_diag = ([0.0; render::RENDER_PARTS], 0);
                         }
                     }
