@@ -500,13 +500,43 @@ pub fn scene_is_saved(map_dir: &std::path::Path) -> bool {
 
 /// Сцена карты (`dynamicscene.xml` или подменённая сейвом): её читают уровень, реестр, города,
 /// странники и зоны.
-pub fn read_scene(file: &std::path::Path) -> Result<xml::Element> {
+pub fn read_scene(game: &Game, file: &std::path::Path) -> Result<xml::Element> {
+    let mut scene = read_scene_raw(file)?;
+    inherit_settlement_belong(game, &mut scene, None);
+    Ok(scene)
+}
+
+fn read_scene_raw(file: &std::path::Path) -> Result<xml::Element> {
     if let Some(dir) = file.parent() {
         if let Some(e) = SCENES.with(|s| s.borrow().get(&scene_key(dir)).cloned()) {
             return Ok(e);
         }
     }
     xml::load(file)
+}
+
+/// `Settlement::AddChild`/`Town::AddChild` → `LinkToParent` → `SetBelong`.
+/// Общая загрузка для реестра и боевых целей: явный Belong ребёнка в XML городом заменяется.
+fn inherit_settlement_belong(game: &Game, node: &mut xml::Element, forced: Option<i32>) {
+    if let Some(belong) = forced {
+        node.set("Belong", belong);
+        // Части — компоненты того же объекта (`ComplexPhysicObj::SetBelong`).
+        if let Some(parts) = node.children.iter_mut().find(|c| c.name == "Parts") {
+            for part in &mut parts.children {
+                inherit_settlement_belong(game, part, Some(belong));
+            }
+        }
+    }
+    let class = game.prototype_attr(node.attr("Prototype").unwrap_or(""), "Class").unwrap_or("");
+    let belong = node.attr("Belong").and_then(|b| b.trim().parse::<i32>().ok()).unwrap_or(-1);
+    for child in node.children.iter_mut().filter(|c| c.name == "Object") {
+        let child_class = game.prototype_attr(child.attr("Prototype").unwrap_or(""), "Class").unwrap_or("");
+        let links = (crate::script::is_kind_of(class, "Settlement")
+            && ["StaticAutoGun", "Location", "Team"].iter().any(|base| crate::script::is_kind_of(child_class, base)))
+            || (crate::script::is_kind_of(class, "Town") && crate::script::is_kind_of(child_class, "Building"));
+        // SetBelong родителя проходит по всему уже загруженному поддереву ребёнка.
+        inherit_settlement_belong(game, child, forced.or_else(|| links.then_some(belong)));
+    }
 }
 
 impl Level {
@@ -572,7 +602,7 @@ impl Level {
         let mut wires = Vec::new();
         let mut vehicles = Vec::new();
         let mut targets = Vec::new();
-        match read_scene(&file("SERVERDYN", "dynamicscene.xml")) {
+        match read_scene(game, &file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
                 collect_scene(&scene, game, &terrain, &mut placements, &mut targets);
                 collect_wires(&scene, game, &mut placements, &mut wires);
@@ -1089,6 +1119,46 @@ mod tests {
         assert!(wreck_of(&car(r#"<Runtime ImmortalMode="1"/>"#)).is_none());
         assert!(wreck_of(&car(r#"<Runtime ImmortalMode="1" TimeAfterDeath="3.0"/>"#)).is_some());
     }
+    #[test]
+    fn settlement_children_inherit_belong_in_scene_and_save() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("exm_test_town_belong_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = r#"<DynamicScene><Object Name="TestTown" Prototype="TownSouth" Belong="1008">
+            <Object Name="TestGun" Prototype="staticAutoGun04" Belong="1013" Pos="0 0 0">
+                <Parts><CANNON Prototype="pkt01" Belong="1013" /></Parts>
+                <Object Name="Nested" Prototype="genericLocation" Belong="1013" />
+            </Object>
+            <Object Name="TestLocation" Prototype="genericLocation" Belong="1013" />
+        </Object><Object Name="IndependentGun" Prototype="staticAutoGun04" Belong="1013" Pos="0 0 0" /></DynamicScene>"#;
+        let file = dir.join("dynamicscene.xml");
+        std::fs::write(&file, source).unwrap();
+        let terrain = Level::load(&game, "r1m1").unwrap().terrain;
+        for saved in [false, true] {
+            if saved {
+                let mut scene = xml::load(&file).unwrap();
+                scene.children[0].set("ObjectId", 5);
+                set_scene(&dir, Some(scene));
+            }
+            let scene = read_scene(&game, &file).unwrap();
+            let town = &scene.children[0];
+            assert_eq!(town.children[0].attr("Belong"), Some("1008"));
+            assert_eq!(town.children[0].children[1].attr("Belong"), Some("1008"));
+            assert_eq!(town.children[0].children[0].children[0].attr("Belong"), Some("1008"));
+            assert_eq!(town.children[1].attr("Belong"), Some("1008"));
+            let mut placements = Vec::new();
+            let mut targets = Vec::new();
+            collect_scene(&scene, &game, &terrain, &mut placements, &mut targets);
+            assert_eq!(targets.iter().find(|t| t.name == "TestGun").unwrap().belong, 1008);
+            assert_eq!(targets.iter().find(|t| t.name == "IndependentGun").unwrap().belong, 1013);
+            let world = crate::world::World::load(&game, &dir, "test", 4096.0);
+            assert_eq!(world.get(world.find("TestGun").unwrap()).unwrap().belong, 1008);
+            assert_eq!(world.get(world.find("IndependentGun").unwrap()).unwrap().belong, 1013);
+        }
+        set_scene(&dir, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Заготовки сцены карты — только с записанными в сцену детьми (`CreateEntityForLoad` без `CreateChildren`, issue
     /// #4): у `js_brickbar57` r3m2 записан один дот — стен `Breakable_BrickWall1` из `ObjInfos` с нулевым углом нет,
     /// у `js_barrelbar44` (записана только команда) — ни одного ребёнка; турели засад на месте.

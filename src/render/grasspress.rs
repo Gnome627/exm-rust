@@ -1,4 +1,5 @@
-//! Приминание отдельных стеблей колёсами (решение пользователя 06.11.2026, №173).
+//! Приминание отдельных стеблей касаниями машины с землёй (решение пользователя 06.11.2026, №173;
+//! с 08.11.2026, №193, — колёсами и любой коробкой корпуса).
 //! Разреженный след в мире; шейдер получает квадрат 128 м вокруг камеры. Полянки `.gam` шириной 8–10 м
 //! целиком не наклоняются. Часы — шаги мира, поэтому пауза останавливает и восстановление.
 use glam::{Vec2, Vec3};
@@ -7,11 +8,12 @@ use wgpu::util::DeviceExt;
 const CELL: f32 = 0.5;
 const SIDE: u32 = 256;
 const RECOVER: f32 = 8.0;
-type Wheel = ((u32, u32), usize);
+/// Кто мнёт траву: тело машины и номер точки касания у него (колесо или точка коробки корпуса).
+type Presser = ((u32, u32), usize);
 type Cell = (i32, i32);
 
 pub(crate) struct Contact {
-    pub key: Wheel,
+    pub key: Presser,
     pub point: Vec3,
     pub direction: Vec2,
     pub width: f32,
@@ -19,7 +21,7 @@ pub(crate) struct Contact {
 struct Bent { direction: Vec2, strength: f32, touched: f32, ground: f32, shadow: u8 }
 pub(super) struct Press {
     cells: HashMap<Cell, Bent>,
-    previous: HashMap<Wheel, Vec3>,
+    previous: HashMap<Presser, Vec3>,
     seconds: Option<f32>,
     uploaded: Option<(Cell, f32)>,
     texture: wgpu::Texture,
@@ -27,6 +29,8 @@ pub(super) struct Press {
     pub rect: wgpu::Buffer,
     pixels: Vec<[f32; 4]>,
     enabled: bool,
+    /// Наибольшее число касаний за текущую секунду — для отладочной печати (`EXM_DEBUG_GRASS`).
+    peak: usize,
 }
 fn xz(p: Vec3) -> Vec2 { Vec2::new(p.x, p.z) }
 fn cell(p: Vec3) -> Cell { ((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32) }
@@ -55,7 +59,7 @@ impl Press {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         Self { cells: HashMap::new(), previous: HashMap::new(), seconds: None, uploaded: None,
             texture, view, rect, pixels: vec![[0.0; 4]; (SIDE * SIDE) as usize],
-            enabled: std::env::var("EXM_GRASS_PRESS").as_deref() != Ok("0") }
+            enabled: std::env::var("EXM_GRASS_PRESS").as_deref() != Ok("0"), peak: 0 }
     }
     pub fn frame(&mut self, seconds: f32, contacts: Vec<Contact>) -> Vec<Vec3> {
         if self.seconds == Some(seconds) { return Vec::new(); }
@@ -90,6 +94,7 @@ impl Press {
             }
         }
         self.previous = previous;
+        self.peak = self.peak.max(self.previous.len());
         // Тени фонарей кэшируются. При заметном изгибе обновляем только соседние фонари; клетки по 8 м объединены.
         let mut changed = HashMap::new();
         self.cells.retain(|&(x, z), b| {
@@ -102,7 +107,8 @@ impl Press {
             a > 0.0
         });
         if report && std::env::var_os("EXM_DEBUG_GRASS").is_some() {
-            println!("трава t={seconds:.1}: касаний {}, клеток следа {}", self.previous.len(), self.cells.len());
+            println!("трава t={seconds:.1}: касаний до {}, клеток следа {}", self.peak, self.cells.len());
+            self.peak = 0;
         }
         changed.into_values().collect()
     }
