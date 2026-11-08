@@ -195,7 +195,7 @@ pub fn load(game: &Game, map_dir: &Path, world: &mut World, rand: &mut crate::co
 
 /// Города посещённой карты: пути и здания, а товары у зданий уже есть (сохранены с картой).
 pub fn load_saved(game: &Game, map_dir: &Path, world: &World) -> Vec<Town> {
-    let Ok(doc) = crate::level::read_scene(&map_dir.join("dynamicscene.xml")) else { return Vec::new() };
+    let Ok(doc) = crate::level::read_scene(game, &map_dir.join("dynamicscene.xml")) else { return Vec::new() };
     let mut out = Vec::new();
     collect(game, &doc, world, &mut out);
     out
