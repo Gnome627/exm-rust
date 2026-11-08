@@ -17,10 +17,159 @@ pub struct ParticlePass {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     white: wgpu::BindGroup,
-    textures: HashMap<PathBuf, Option<wgpu::BindGroup>>,
-    buffer: Option<(wgpu::Buffer, u64)>,
+    textures: HashMap<PathBuf, usize>,
+    bindings: Vec<Option<wgpu::BindGroup>>,
+    buffers: Vec<Option<(wgpu::Buffer, u64)>>,
     /// Куски последнего кадра.
-    draws: Vec<crate::particles::Draw>,
+    draws: Vec<PreparedDraw>,
+    source_draws: usize,
+    vertex_counts: Vec<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_particle_draws_keep_primitive_order_and_state() {
+        let first = PreparedDraw { layer: 0, blend: 1, depth: 0, texture: 2, first: 0, count: 6 };
+        let source = vec![first,
+            PreparedDraw { first: 6, count: 12, ..first },
+            PreparedDraw { texture: 3, first: 18, ..first },
+            PreparedDraw { depth: 1, first: 24, ..first },
+            PreparedDraw { layer: 1, first: 0, ..first },
+            PreparedDraw { layer: 1, first: 12, ..first },
+            PreparedDraw { blend: 0, layer: 1, first: 18, ..first }];
+        let expanded = |draws: &[PreparedDraw]| draws.iter().flat_map(|d|
+            (d.first..d.first+d.count).map(move |v| (d.layer, d.blend, d.depth, d.texture, v))).collect::<Vec<_>>();
+        let mut merged = Vec::new();
+        for &draw in &source { push_draw(&mut merged, draw); }
+        assert_eq!(expanded(&source), expanded(&merged));
+        assert_eq!(merged.len(), source.len()-1);
+    }
+
+    /// Один неизменный кадр: прежний общий буфер/команда на кусок против отдельных слоёв и объединения.
+    /// Проверяет GPU-смешивание, смену текстур и обе проверки глубины без случайностей живого боя.
+    #[test]
+    fn layered_particles_match_packed_reference_on_gpu() {
+        use wgpu::util::DeviceExt;
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[
+            wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None }
+        ] });
+        let mut globals: super::super::Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = glam::Mat4::IDENTITY.to_cols_array_2d();
+        globals.ambient = [1.0; 4];
+        globals.params[2] = 100.0;
+        globals.params[3] = 200.0;
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None,
+            contents: bytemuck::bytes_of(&globals), usage: wgpu::BufferUsages::UNIFORM });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
+        let mut particles = ParticlePass::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &layout, 1);
+        for (name, color) in [("red", [220, 40, 15, 160]), ("green", [10, 190, 80, 200])] {
+            let tex = device.create_texture(&wgpu::TextureDescriptor { label: None,
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+                dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+            queue.write_texture(tex.as_image_copy(), &color, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, tex.size());
+            particles.textures.insert(PathBuf::from(name), particles.bindings.len());
+            particles.bindings.push(Some(ParticlePass::bind(&device, &particles.layout, &particles.sampler, &tex.create_view(&Default::default()))));
+        }
+        particles.textures.insert(PathBuf::from("missing"), particles.bindings.len());
+        particles.bindings.push(None);
+        let mut frames = [Frame::default(), Frame::default(), Frame::default()];
+        for (layer, frame) in frames.iter_mut().enumerate() {
+            for i in 0..8 {
+                let first = frame.vertices.len() as u32;
+                let x = -0.9 + i as f32 * 0.12;
+                let y = -0.9 + layer as f32 * 0.15;
+                for [x,y] in [[x,y],[x+0.8,y],[x,y+1.3],[x+0.8,y],[x+0.8,y+1.3],[x,y+1.3]] {
+                    frame.vertices.push(Vertex { pos: [x,y,if i%2==0 { 0.2 } else { 0.8 }], color: 0x906080A0,
+                        uv: [0.5,0.5], shader: if layer==0 { 4.0 } else if layer==1 { 7.0 } else { 3.0 } });
+                }
+                frame.draws.push(crate::particles::Draw { texture: match i { 0..=2 => Some(PathBuf::from("red")), 3..=4 => Some(PathBuf::from("green")), 5 => Some(PathBuf::from("missing")), _ => None },
+                    blend: if layer<2 { Blend::Alpha } else { BLENDS[i%4] }, depth: i<6, first, count: 6 });
+            }
+        }
+        let mut packed = Frame::default();
+        for frame in &frames {
+            let shift = packed.vertices.len() as u32;
+            packed.vertices.extend_from_slice(&frame.vertices);
+            packed.draws.extend(frame.draws.iter().cloned().map(|mut d| { d.first += shift; d }));
+        }
+        let reference = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None,
+            contents: bytemuck::cast_slice(&packed.vertices), usage: wgpu::BufferUsages::VERTEX });
+        particles.prepare(&device, &queue, &frames.iter().collect::<Vec<_>>());
+        let render = |legacy: bool| {
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None,
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+                dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+            let depth = device.create_texture(&wgpu::TextureDescriptor { label: None, size: target.size(),
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
+            let view = target.create_view(&Default::default());
+            let depth_view = depth.create_view(&Default::default());
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64*256,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 }), store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.5), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                    timestamp_writes: None, occlusion_query_set: None });
+                pass.set_bind_group(0, &bind, &[]);
+                if legacy {
+                    pass.set_vertex_buffer(0, reference.slice(..));
+                    for d in &packed.draws {
+                        let blend = BLENDS.iter().position(|&b| b==d.blend).unwrap();
+                        pass.set_pipeline(&particles.pipelines[blend][if d.depth { 0 } else { 1 }]);
+                        let texture = d.texture.as_ref().and_then(|p| particles.textures.get(p)).and_then(|&i| particles.bindings[i].as_ref()).unwrap_or(&particles.white);
+                        pass.set_bind_group(1, texture, &[]);
+                        pass.draw(d.first..d.first+d.count, 0..1);
+                    }
+                } else { particles.draw(&mut pass); }
+            }
+            encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(64) } }, target.size());
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.slice(..).map_async(wgpu::MapMode::Read, move |result| { tx.send(result).unwrap(); });
+            let _ = device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let bytes = read.slice(..).get_mapped_range().to_vec();
+            bytes
+        };
+        let legacy = render(true);
+        assert!(legacy.chunks_exact(4).collect::<std::collections::HashSet<_>>().len()>3, "проверка должна рисовать перекрывающиеся цветные частицы");
+        assert_eq!(legacy, render(false));
+    }
+}
+
+/// Путь текстуры разрешён при подготовке; сам проход работает с числовыми ключами.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedDraw {
+    layer: usize,
+    blend: usize,
+    depth: usize,
+    texture: usize,
+    first: u32,
+    count: u32,
+}
+
+fn push_draw(draws: &mut Vec<PreparedDraw>, draw: PreparedDraw) {
+    if let Some(last) = draws.last_mut().filter(|d| d.layer == draw.layer && d.blend == draw.blend
+        && d.depth == draw.depth && d.texture == draw.texture && d.first + d.count == draw.first) {
+        last.count += draw.count;
+    } else {
+        draws.push(draw);
+    }
 }
 
 fn blend_state(b: Blend) -> wgpu::BlendState {
@@ -58,7 +207,7 @@ impl ParticlePass {
         let pipelines = Self::pipelines(device, format, globals_layout, &layout, samples);
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        ParticlePass { pipelines, layout, sampler, white, textures: HashMap::new(), buffer: None, draws: Vec::new() }
+        ParticlePass { pipelines, layout, sampler, white, textures: HashMap::new(), bindings: Vec::new(), buffers: Vec::new(), draws: Vec::new(), source_draws: 0, vertex_counts: Vec::new() }
     }
 
     /// Конвейеры под другое число выборок сцены (опция «Сглаживание»); кэш текстур остаётся.
@@ -112,30 +261,40 @@ impl ParticlePass {
         })
     }
 
-    /// Вершины кадра — в буфер, текстуры кусков — в кэш.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame) {
-        self.draws = frame.draws.clone();
-        if frame.vertices.is_empty() {
-            return;
-        }
-        let bytes: &[u8] = bytemuck::cast_slice(&frame.vertices);
-        let need = bytes.len() as u64;
-        if self.buffer.as_ref().is_none_or(|b| b.1 < need) {
-            let size = need.next_power_of_two().max(64 * 1024);
-            self.buffer = Some((device.create_buffer(&wgpu::BufferDescriptor { label: Some("particles"), size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), size));
-        }
-        if let Some((b, _)) = &self.buffer {
-            queue.write_buffer(b, 0, bytes);
-        }
-        for path in frame.draws.iter().filter_map(|d| d.texture.as_ref()) {
-            self.load(device, queue, path);
+    /// Слои в прежнем порядке: следы, декали, частицы. Каждый — в свой буфер, без перекладывания
+    /// всей истории следов и частиц в один растущий Vec каждый кадр.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frames: &[&Frame]) {
+        self.draws.clear();
+        self.source_draws = 0;
+        self.vertex_counts.clear();
+        self.buffers.resize_with(frames.len(), || None);
+        for (layer, frame) in frames.iter().enumerate() {
+            self.source_draws += frame.draws.len();
+            self.vertex_counts.push(frame.vertices.len());
+            if frame.vertices.is_empty() { continue; }
+            let bytes: &[u8] = bytemuck::cast_slice(&frame.vertices);
+            let need = bytes.len() as u64;
+            if self.buffers[layer].as_ref().is_none_or(|b| b.1 < need) {
+                let size = need.next_power_of_two().max(64 * 1024);
+                self.buffers[layer] = Some((device.create_buffer(&wgpu::BufferDescriptor { label: Some("particles layer"), size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), size));
+            }
+            queue.write_buffer(&self.buffers[layer].as_ref().unwrap().0, 0, bytes);
+            for d in &frame.draws {
+                let texture = d.texture.as_ref().map_or(usize::MAX, |p| self.load(device, queue, p));
+                push_draw(&mut self.draws, PreparedDraw { layer, blend: BLENDS.iter().position(|&b| b == d.blend).unwrap_or(2),
+                    depth: if d.depth { 0 } else { 1 }, texture, first: d.first, count: d.count });
+            }
         }
     }
 
+    pub fn diag(&self) -> String {
+        format!("геометрия частиц: вершины [следы, декали, эффекты] {:?}, команды {} из {}", self.vertex_counts, self.draws.len(), self.source_draws)
+    }
+
     /// Текстура частиц в кэш (при первой встрече или заранее, на заставке — `Renderer::preload`).
-    pub fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) {
-        if self.textures.contains_key(path) {
-            return;
+    pub fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) -> usize {
+        if let Some(&index) = self.textures.get(path) {
+            return index;
         }
         let bind = match dds::load(path) {
             Ok(t) => Some(Self::bind(device, &self.layout, &self.sampler, &super::upload_texture(device, queue, &t))),
@@ -144,21 +303,32 @@ impl ParticlePass {
                 None
             }
         };
-        self.textures.insert(path.to_path_buf(), bind);
+        let index = self.bindings.len();
+        self.bindings.push(bind);
+        self.textures.insert(path.to_path_buf(), index);
+        index
     }
 
     /// Нарисовать куски кадра (глобальные данные — группа 0, уже привязаны).
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let Some((buffer, _)) = &self.buffer else { return };
         if self.draws.is_empty() {
             return;
         }
-        pass.set_vertex_buffer(0, buffer.slice(..));
+        let (mut layer, mut pipeline, mut texture) = (None, None, None);
         for d in &self.draws {
-            let b = BLENDS.iter().position(|&x| x == d.blend).unwrap_or(2);
-            pass.set_pipeline(&self.pipelines[b][if d.depth { 0 } else { 1 }]);
-            let tex = d.texture.as_ref().and_then(|p| self.textures.get(p)).and_then(|t| t.as_ref()).unwrap_or(&self.white);
-            pass.set_bind_group(1, tex, &[]);
+            if layer != Some(d.layer) {
+                pass.set_vertex_buffer(0, self.buffers[d.layer].as_ref().unwrap().0.slice(..));
+                layer = Some(d.layer);
+            }
+            if pipeline != Some((d.blend, d.depth)) {
+                pass.set_pipeline(&self.pipelines[d.blend][d.depth]);
+                pipeline = Some((d.blend, d.depth));
+            }
+            if texture != Some(d.texture) {
+                let tex = self.bindings.get(d.texture).and_then(|t| t.as_ref()).unwrap_or(&self.white);
+                pass.set_bind_group(1, tex, &[]);
+                texture = Some(d.texture);
+            }
             pass.draw(d.first..d.first + d.count, 0..1);
         }
     }

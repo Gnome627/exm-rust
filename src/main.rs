@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.3";
 
 mod camera;
 mod cinematic;
@@ -595,7 +595,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
+    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1459,6 +1459,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
 
     let (pn, pp) = renderer.particles.count();
     println!("частицы: узлов эффектов {pn}, частиц {pp}");
+    println!("{}", renderer.particle_diag());
     // `--video`: кадр ролика поверх всего, как его рисует проигрыватель.
     if let Some(file) = &args.video {
         let mut v = video::Video::open(&game.resolve(file))?;
@@ -1589,6 +1590,7 @@ struct App {
     /// рендером, звук, меню и консоль (с); раз в `DIAG_EVERY` — части шага и счётчики (`diag_line`).
     parts: [f64; 5],
     diag: (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]),
+    draw_diag: ([f64; render::RENDER_PARTS], u64),
     /// Звук и музыка (только в окне).
     audio: Option<audio::Audio>,
     /// Окно в фокусе (`PauseAllSounds`, когда нет).
@@ -2993,7 +2995,12 @@ impl App {
                         }
                         let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
                         post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
+                        let before_draw = state.renderer.prof;
                         state.renderer.render(&view, &state.camera);
+                        for (sum, (now, before)) in self.draw_diag.0.iter_mut().zip(state.renderer.prof.iter().zip(before_draw)) {
+                            *sum += now - before;
+                        }
+                        self.draw_diag.1 += 1;
                         // Первый кадр после запуска и загрузок ждал свои картинки; дальше текстуры интерфейса и модели окон
                         // читаются фоном (`render::loader`) — первое открытие окна не ждёт диска.
                         render::loader::set_async(true);
@@ -3053,6 +3060,12 @@ impl App {
                         if let Some(d) = state.drive.as_ref() {
                             let line = diag_line(&mut self.diag, d, self.audio.as_ref());
                             perf_log(&self.game.root, &format!("{:8.1} с   {line}", self.started.elapsed().as_secs_f64()));
+                            let n = self.draw_diag.1.max(1) as f64;
+                            let parts = render::RENDER_NAMES.iter().zip(self.draw_diag.0).map(|(name, ms)| format!("{name} {:.3}", ms / n)).collect::<Vec<_>>().join(", ");
+                            let (nodes, particles) = state.renderer.particles.count();
+                            perf_log(&self.game.root, &format!("{:8.1} с   отрисовка, мс/кадр ({n:.0} кадров): {parts}; частицы: узлов {nodes}, частиц {particles}; камера {:?}, взгляд {:?}", self.started.elapsed().as_secs_f64(), state.camera.pos, state.camera.forward()));
+                            perf_log(&self.game.root, &format!("{:8.1} с   {}", self.started.elapsed().as_secs_f64(), state.renderer.particle_diag()));
+                            self.draw_diag = ([0.0; render::RENDER_PARTS], 0);
                         }
                     }
                 }
