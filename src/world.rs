@@ -708,7 +708,7 @@ impl World {
                 (n.to_ascii_lowercase(), crate::walkers::Props { walk_speed: f("WalkSpeed", d.walk_speed), turn_speed: f("TurnSpeed", 1.0).to_radians(), max_stand: f("MaxStandTime", d.max_stand) })
             })
             .collect();
-        let scene = crate::level::read_scene(&map_dir.join("dynamicscene.xml")).ok();
+        let scene = crate::level::read_scene(game, &map_dir.join("dynamicscene.xml")).ok();
         w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
         w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
         w.pad_ids(first_id);
