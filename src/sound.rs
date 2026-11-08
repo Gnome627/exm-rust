@@ -10,7 +10,7 @@ use crate::game::Game;
 use glam::Vec3;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 /// Номера корневых групп (`SND_MUSIC_GROUP` 0, 2D 1, 3D 2).
 pub const GROUP_MUSIC: usize = 0;
@@ -90,8 +90,9 @@ impl OggStream {
     }
 
     /// Дописать в очередь, пока в ней меньше `want` отсчётов; по концу файла — сначала (петля) или конец потока.
-    fn fill(&mut self, feed: &Mutex<Feed>, looped: bool, want: usize) {
+    fn fill(&mut self, feed: &Mutex<Feed>, looped: bool, want: usize, cancelled: Option<&AtomicBool>) {
         loop {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) { return; }
             {
                 let mut f = feed.lock().unwrap();
                 if f.ended || f.data.len() >= want {
@@ -121,6 +122,47 @@ impl OggStream {
             }
         }
     }
+}
+
+/// Декодирование музыки не занимает кадр игры. Отмена не ждёт диск или декодер в главном потоке;
+/// очередь принадлежит только этой дорожке, поэтому смена музыки не смешивает старые и новые отсчёты.
+struct MusicStream {
+    #[cfg(test)]
+    path: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl MusicStream {
+    fn start(path: &Path, looped: bool) -> Option<(Self, Arc<Mutex<Feed>>)> {
+        let feed = Arc::new(Mutex::new(Feed { rate: 48000, channels: 2, ..Default::default() }));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (queue, stop, file) = (feed.clone(), cancelled.clone(), path.to_path_buf());
+        std::thread::Builder::new().name("exm-music".into()).spawn(move || {
+            if stop.load(Ordering::Relaxed) { return; }
+            let Some(mut stream) = OggStream::open(&file) else {
+                eprintln!("музыка: не открыть {}", file.display());
+                queue.lock().unwrap().ended = true;
+                return;
+            };
+            let want = music_ahead(stream.rate, stream.channels);
+            {
+                let mut q = queue.lock().unwrap();
+                q.rate = stream.rate;
+                q.channels = stream.channels;
+            }
+            while !stop.load(Ordering::Relaxed) {
+                stream.fill(&queue, looped, want, Some(&stop));
+                if queue.lock().unwrap().ended { break; }
+                // Готова секунда вперёд: пауза музыки не заставляет поток декодировать весь файл.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }).ok()?;
+        Some((Self { #[cfg(test)] path: path.to_path_buf(), cancelled }, feed))
+    }
+}
+
+impl Drop for MusicStream {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
 }
 
 /// Канал микшера.
@@ -315,8 +357,8 @@ pub struct Sound {
     fade: Option<f32>,
     max_music: i32,
     fade_time: f32,
-    /// Файл играющей музыки, её очередь и петля: `update` декодирует наперёд.
-    music_src: Option<(OggStream, Arc<Mutex<Feed>>, bool)>,
+    /// Файл играющей музыки и отмена её фонового декодера.
+    music_src: Option<MusicStream>,
 }
 
 /// Сколько отсчётов музыки держать готовыми: секунда (кадр игры может затянуться).
@@ -604,16 +646,14 @@ impl Sound {
         self.music = None;
         self.music_src = None;
         let Some(mixer) = self.mixer.clone() else { return };
-        let Some(mut stream) = OggStream::open(path) else {
+        let Some((stream, feed)) = MusicStream::start(path, looped) else {
             eprintln!("музыка: не открыть {}", path.display());
             return;
         };
         let id = self.next_id;
         self.next_id += 1;
-        let feed = Arc::new(Mutex::new(Feed { rate: stream.rate, channels: stream.channels, ..Default::default() }));
-        stream.fill(&feed, looped, music_ahead(stream.rate, stream.channels));
         mixer.lock().unwrap().voices.push(Voice { id, source: Source::Queue(feed.clone()), pos: 0.0, looped, group: GROUP_MUSIC, volume: 1.0, freq: 1.0, at: None, paused: false, raw: false, pair: None });
-        self.music_src = Some((stream, feed, looped));
+        self.music_src = Some(stream);
         self.music = Some(id);
         let max = self.max_music;
         self.set_group_volume(GROUP_MUSIC, max);
@@ -627,7 +667,7 @@ impl Sound {
     /// Файл играющей музыки (для проверок).
     #[cfg(test)]
     pub fn music_file(&self) -> Option<PathBuf> {
-        self.music_src.as_ref().map(|m| m.0.path.clone())
+        self.music_src.as_ref().map(|m| m.path.clone())
     }
 
     /// Сколько голосов в микшере (проверки и `exm_perf.log`).
@@ -677,11 +717,6 @@ impl Sound {
 
     /// `CM3DSoundManager::Update`: затухание смены музыки.
     pub fn update(&mut self, dt: f32) {
-        // Декодировать музыку наперёд (в главном потоке).
-        if let Some((stream, feed, looped)) = self.music_src.as_mut() {
-            let want = music_ahead(stream.rate, stream.channels);
-            stream.fill(feed, *looped, want);
-        }
         let Some(cur) = self.fade else { return };
         let v = cur - self.max_music as f32 / self.fade_time * dt;
         if v <= 0.0 {
@@ -768,6 +803,44 @@ fn parse_wav(b: &[u8]) -> Option<Pcm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_music_keeps_pcm_and_releases_its_queue() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let file = game.resolve("data/music/driving.ogg");
+        let clock = std::time::Instant::now();
+        let mut decoder = OggStream::open(&file).unwrap();
+        let (rate, channels) = (decoder.rate, decoder.channels);
+        let expected = Mutex::new(Feed { rate, channels, ..Default::default() });
+        decoder.fill(&expected, true, music_ahead(rate, channels), None);
+        let old_ms = clock.elapsed().as_secs_f64()*1000.0;
+        let expected = expected.into_inner().unwrap().data;
+        assert!(!expected.is_empty());
+        let clock = std::time::Instant::now();
+        let (stream, feed) = MusicStream::start(&file, true).unwrap();
+        let launch_ms = clock.elapsed().as_secs_f64()*1000.0;
+        let deadline = std::time::Instant::now()+std::time::Duration::from_secs(5);
+        loop {
+            let actual = feed.lock().unwrap();
+            if actual.data.len()>=expected.len() {
+                assert_eq!((actual.rate,actual.channels),(rate,channels));
+                assert_eq!(actual.data,expected, "фон не должен менять отсчёты и их порядок");
+                break;
+            }
+            assert!(!actual.ended, "поток завершился до первой секунды");
+            assert!(std::time::Instant::now()<deadline, "декодер не подготовил музыку");
+            drop(actual);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let queue = Arc::downgrade(&feed);
+        drop(stream);
+        drop(feed);
+        while queue.strong_count()>0 && std::time::Instant::now()<deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(queue.strong_count(),0, "отмена должна освободить очередь фонового потока");
+        println!("первая секунда музыки: прежняя синхронная подготовка {old_ms:.3} мс; фоновый запуск {launch_ms:.3} мс");
+    }
 
     /// Поток 44,1 кГц на вывод 48 кГц — с интерполяцией: синус 1 кГц выходит гладким (у «ступенчатого» пересчёта
     /// часть шагов нулевые, часть — двойные; это слышно как звон).
