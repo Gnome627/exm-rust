@@ -212,12 +212,14 @@ struct Gun {
     tracer: u32,
     volley: u32,
     /// Анимация узла орудия (`_UpdateNodeFiringAction`): действие узла, жмут ли спуск (`m_bIsFiring`), был ли
-    /// выстрел только что и вообще (`m_bJustShot`, `m_bWasShot`); новое действие ждёт рендера.
+    /// выстрел только что и вообще (`m_bJustShot`, `m_bWasShot`); новые действия ждут рендера. За выстрел их бывает
+    /// два подряд (`STAND1`, затем `MOVE1`): оригинал ставит оба в одном `Update`, и второй идёт без смеси с прежней
+    /// позой — иначе барабан миномёта omega01 пятится к началу анимации на каждый выстрел.
     node_action: usize,
     is_firing: bool,
     just_shot: bool,
     was_shot: bool,
-    pending_action: Option<usize>,
+    pending_action: Vec<usize>,
     /// Сколько сыграно анимации, назначенной с `pending_action` (сейв).
     pending_elapsed: Option<i32>,
     /// Сдвиг гнезда в осях машины: точка крепления на мятой части (`deform.rs`).
@@ -239,13 +241,13 @@ impl Gun {
         }
     }
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: None, pending_elapsed: None, shift: Vec3::ZERO }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
     fn set_node_action(&mut self, action: usize) {
         self.node_action = action;
-        self.pending_action = Some(action);
+        self.pending_action.push(action);
     }
 
     /// `Gun::_UpdateNodeFiringAction`: залповая — `MOVE1`, пока идёт залп; прочие — `MOVE1` с каждым выстрелом
@@ -1549,16 +1551,22 @@ impl Unit {
                 piece.handle = None;
             }
         }
-        // Действия анимации: орудия (стрельба) — узлу основания и стволу; оторванные части — гибель
-        // (`_CreateSplinterFromSgNode`: `SetNodeAction(DEATH1, true)`).
+        // Действия анимации: орудия (стрельба) — узлу основания и стволу, все по порядку (за выстрел их два:
+        // `STAND1`, затем `MOVE1`); оторванные части — гибель (`_CreateSplinterFromSgNode`: `SetNodeAction(DEATH1, true)`).
         for g in &mut self.guns {
-            if let Some(a) = g.pending_action.take() {
+            if !g.pending_action.is_empty() {
                 let elapsed = g.pending_elapsed.take();
-                for p in [g.base, g.barrel] {
-                    if let Some(h) = self.parts.get(p).and_then(|p| p.handle) {
-                        renderer.set_dynamic_action(game, h, a, true);
-                        // Время из сейва (`SetNodeElapsedAnimationTimeInMs` в `PostLoad`).
-                        if let Some(ms) = elapsed {
+                for a in std::mem::take(&mut g.pending_action) {
+                    for p in [g.base, g.barrel] {
+                        if let Some(h) = self.parts.get(p).and_then(|p| p.handle) {
+                            renderer.set_dynamic_action(game, h, a, true);
+                        }
+                    }
+                }
+                // Время из сейва (`SetNodeElapsedAnimationTimeInMs` в `PostLoad`).
+                if let Some(ms) = elapsed {
+                    for p in [g.base, g.barrel] {
+                        if let Some(h) = self.parts.get(p).and_then(|p| p.handle) {
                             renderer.set_dynamic_elapsed(h, ms);
                         }
                     }
@@ -8446,7 +8454,7 @@ impl Drive {
             }
         }
         for turret in self.turrets.iter_mut() {
-            if let Some(a) = turret.gun.pending_action.take() {
+            for a in std::mem::take(&mut turret.gun.pending_action) {
                 renderer.set_placement_action(game, turret.gun.base, a, true);
                 renderer.set_placement_action(game, turret.gun.barrel, a, true);
             }
