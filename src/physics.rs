@@ -98,6 +98,18 @@ pub struct WheelTouch {
     pub width: f32,
 }
 
+/// Касание земли коробкой корпуса машины (приминание травы любой частью, №193).
+#[derive(Debug)]
+pub struct HullTouch {
+    /// Номер точки касания (по коробке и точке многообразия) — стабильный ключ следа в траве.
+    pub spot: usize,
+    pub point: Vec3,
+    /// Скорость корпуса, м/с.
+    pub velocity: Vec3,
+    /// Поперечник коробки поперёк хода, м.
+    pub width: f32,
+}
+
 /// Ход машины для пересборки (`Physics::motion`).
 pub struct Motion {
     own_velocity: Option<Vec3>,
@@ -1368,6 +1380,55 @@ impl Physics {
                 radius,
                 width: car.wheel_widths.get(i).copied().unwrap_or(radius),
             });
+        }
+        out
+    }
+
+    /// Касания земли коробками корпуса (приминание травы любой частью машины, №193, решение
+    /// пользователя 08.11.2026): каждая точка касания с рельефом (дорога не считается) со
+    /// скоростью корпуса и поперечником коробки поперёк хода.
+    pub fn hull_touches(&self, car: &Car) -> Vec<HullTouch> {
+        let mut out = Vec::new();
+        let Some(terrain) = self.terrain else { return out };
+        let body = &self.bodies[car.body];
+        let v = *body.linvel();
+        let velocity = Vec3::new(v.x, v.y, v.z);
+        let flat = glam::Vec2::new(velocity.x, velocity.z);
+        let forward = body.rotation() * Vector3::z();
+        let course = if flat.length_squared() > 0.0025 { flat.normalize() } else { glam::Vec2::new(forward.x, forward.z).normalize_or(glam::Vec2::Y) };
+        let across = glam::Vec2::new(-course.y, course.x);
+        for (i, &(h, _)) in car.colliders.iter().enumerate() {
+            let Some(c) = self.colliders.get(h) else { continue };
+            let Some(b) = c.shape().as_cuboid() else { continue };
+            let rotation = c.position().rotation;
+            let extent: f32 = [Vector3::x(), Vector3::y(), Vector3::z()].iter()
+                .zip([b.half_extents.x, b.half_extents.y, b.half_extents.z])
+                .map(|(axis, half)| {
+                    let w = rotation * axis;
+                    glam::Vec2::new(w.x, w.z).dot(across).abs() * half
+                })
+                .sum();
+            let width = extent * 2.0;
+            let mut n = 0;
+            for p in self.narrow.contact_pairs_with(h) {
+                if !p.has_any_active_contact {
+                    continue;
+                }
+                let other = if p.collider1 == h { p.collider2 } else { p.collider1 };
+                if other != terrain {
+                    continue;
+                }
+                for m in p.manifolds.iter().filter(|m| !m.data.solver_contacts.is_empty()) {
+                    for sc in &m.data.solver_contacts {
+                        if n == 16 {
+                            break;
+                        }
+                        let point = sc.point;
+                        out.push(HullTouch { spot: i * 16 + n, point: Vec3::new(point.x, point.y, point.z), velocity, width });
+                        n += 1;
+                    }
+                }
+            }
         }
         out
     }
@@ -3111,6 +3172,40 @@ mod tests {
         assert_eq!(p.body_velocities(body), (Vec3::ZERO, Vec3::ZERO));
     }
     use super::*;
+
+    /// Приминание травы корпусом (№193, решение пользователя 08.11.2026): у стоящей на колёсах
+    /// машины коробки корпуса земли не касаются (`hull_touches` пуст), у лежащей на боку —
+    /// касаются с шириной поперёк хода.
+    #[test]
+    fn hull_touching_ground_presses_grass() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r1m1").unwrap();
+        let mut p = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Bug").unwrap();
+        let (x, z) = (3200.0, 3400.0);
+        let ground = level.terrain.height(x, z);
+        let mut car = p.add_car(&spec, Vec3::new(x, ground + 1.0, z), Quat::IDENTITY);
+        for _ in 0..180 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!(p.wheel_touches(&car).iter().any(|t| !t.road), "машина стоит на колёсах");
+        assert!(p.hull_touches(&car).is_empty(), "корпус стоящей машины земли не касается");
+        // Машина на боку низко над землёй: коробки корпуса сразу ложатся на землю (тяжёлые колёса
+        // потом ставят её обратно на колёса, поэтому касания смотрим сразу).
+        p.place_car(car.body(), Vec3::new(x, ground + 0.3, z), Some(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)));
+        let mut touches = Vec::new();
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+            touches = p.hull_touches(&car);
+            if !touches.is_empty() {
+                break;
+            }
+        }
+        let touches = p.hull_touches(&car);
+        assert!(!touches.is_empty(), "корпус на боку касается земли");
+        assert!(touches.iter().all(|t| t.width > 0.1 && (t.point.y - ground).abs() < 2.0), "касания у земли с шириной: {touches:?}");
+        println!("касаний корпуса: {}, ширины: {:?}", touches.len(), touches.iter().map(|t| (t.width * 10.0).round() / 10.0).collect::<Vec<_>>());
+    }
 
     /// Дрожь автомата между двумя передачами каждый шаг не щёлкает; передача, державшаяся 0,5 с, — один щелчок, и
     /// возврат — ещё один.
