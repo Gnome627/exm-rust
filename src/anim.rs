@@ -348,6 +348,40 @@ mod tests {
     use super::*;
     use crate::game::Game;
 
+    /// Выстрел медленного орудия — `STAND1` и тут же `MOVE1` в одном шаге (`Gun::_UpdateNodeFiringAction`):
+    /// вторая постановка подряд идёт без смеси с прежней позой (у оригинала — по `m_lastInterpolationUpdate` = -1).
+    /// Иначе барабан миномёта omega01 после каждого выстрела пятился бы со 120° к началу анимации и обратно
+    /// (проворот 0→120° за 660 мс успевает кончиться к следующему выстрелу с темпом 90, и мгновенный сброс
+    /// 120°→0° незаметен из-за трёх одинаковых стволов — выглядит проворотом на ствол вперёд).
+    #[test]
+    fn omega_barrel_restart() {
+        let Ok(root) = Game::locate(None) else { return };
+        let model = Model::load(&root.join("data/models/guns/big_omega01_gun.gam")).unwrap();
+        let clips = Clips::new(&model);
+        let mut info = AnimInfo::new(&model).unwrap();
+        let joint = |info: &mut AnimInfo| {
+            info.pose(&model);
+            let q = info.bones[1].rotation.normalize(); // joint1: поворот барабана вокруг Z, в покое 0
+            2.0 * q.w.abs().clamp(-1.0, 1.0).acos()
+        };
+        // Выстрел: MOVE1 доигрывает почти до конца (проворот на 120°), кадр отрисован.
+        info.set_action(&model, &clips, MOVE1);
+        info.move_frame(&model, &clips, 660);
+        let turned = joint(&mut info);
+        assert!((turned - 2.0 * std::f32::consts::FRAC_PI_3).abs() < 0.2, "MOVE1 за 660 мс: {turned} рад");
+        // Следующий выстрел: STAND1 и MOVE1 подряд без кадра между ними — поза в начало, без отката.
+        info.set_action(&model, &clips, STAND1);
+        info.set_action(&model, &clips, MOVE1);
+        let snapped = joint(&mut info);
+        assert!(snapped < 0.2, "после пары STAND1+MOVE1 поза {snapped} рад, ждём начало анимации");
+        // Контроль: одна постановка MOVE1 после отрисованного кадра идёт со смесью (старое поведение, качание).
+        info.move_frame(&model, &clips, 660);
+        joint(&mut info);
+        info.set_action(&model, &clips, MOVE1);
+        let eased = joint(&mut info);
+        assert!(eased > 1.0, "одиночный MOVE1 после кадра: поза {eased} рад — ждём смесь с прежней (120°)");
+    }
+
     /// Все модели игры: чанк анимаций читается, поза покоя через кости совпадает с вершинами в осях модели.
     #[test]
     fn all_models_animate() {
