@@ -3128,6 +3128,8 @@ impl Renderer {
         }
     }
 
+    pub fn particle_diag(&self) -> String { self.particle_pass.diag() }
+
     /// Декали кадра — заново (их ставит `Drive::sync` каждой части).
     pub fn clear_decals(&mut self) {
         self.decals.vertices.clear();
@@ -3507,21 +3509,6 @@ impl Renderer {
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
         // Декали на машинах — за ними: глубину тоже не пишут, а частицы (дым, огонь попаданий) ложатся поверх.
-        for front in [&self.decals, &self.wheel_traces] {
-            if front.vertices.is_empty() {
-                continue;
-            }
-            let shift = front.vertices.len() as u32;
-            for d in &mut pframe.draws {
-                d.first += shift;
-            }
-            let mut draws = front.draws.clone();
-            draws.append(&mut pframe.draws);
-            pframe.draws = draws;
-            let mut vertices = front.vertices.clone();
-            vertices.append(&mut pframe.vertices);
-            pframe.vertices = vertices;
-        }
         // Клубы завесы — после частиц, от дальних к ближним (смешивание по альфе). Клуб у самой камеры — ровный слой на
         // весь экран, пелену и так дают дальние: он гаснет к расстоянию в половину своего размера и не рисуется.
         if let (Some(sys), false) = (self.smoke_system, self.smoke.is_empty()) {
@@ -3539,7 +3526,7 @@ impl Renderer {
             let items: Vec<(Vec3, f32, u32)> = puffs.into_iter().map(|(p, s, c, _)| (p, s, c)).collect();
             self.particles.billboards(sys, &items, right, fwd.cross(right).normalize_or(Vec3::Y), &mut pframe);
         }
-        self.particle_pass.prepare(&self.device, &self.queue, &pframe);
+        self.particle_pass.prepare(&self.device, &self.queue, &[&self.wheel_traces, &self.decals, &pframe]);
         // Полоса трассера шириной в несколько сантиметров, развёрнутая к камере.
         let mut tracer_vertices: Vec<[f32; 3]> = Vec::with_capacity(self.tracers.len() * 6);
         for &(a, b) in &self.tracers {
