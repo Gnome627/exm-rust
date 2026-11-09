@@ -4914,6 +4914,12 @@ mod tests {
 
     /// Записать покидаемую карту сценой (`SaveVisitedMap`), как это делает бой: здесь — без физики.
     fn store_scene(game: &Game, script: &mut Script) {
+        let scene = scene_of(game, script);
+        script.store_visited(scene);
+    }
+
+    /// Сцена мира скриптов, как её пишет посещённая карта (`visited_scene`).
+    fn scene_of(game: &Game, script: &Script) -> crate::formats::xml::Element {
         let triggers = script.trigger_states();
         let scene = {
             let sh = script.shared.borrow();
@@ -4958,7 +4964,7 @@ mod tests {
             };
             crate::save::visited_scene(&snapshot, script.next_id())
         };
-        script.store_visited(scene);
+        scene
     }
 
     fn quest(script: &Script, name: &str) -> crate::quests::State {
@@ -5100,6 +5106,87 @@ mod tests {
         let healed = world.find_present("Set_Bar_Customer1").expect("посетитель возвращён сценой");
         assert!(world.get(healed).unwrap().alive);
         assert!(world.npcs.contains_key(&healed));
+    }
+
+    /// #99: правка гаджета охлаждения на орудии не «запекается» при переезде — после переезда снятое в кузов орудие
+    /// возвращается к перезарядке прототипа.
+    #[test]
+    fn gadget_reload_survives_passage() {
+        use crate::affix::RECHARGING_TIME;
+        let (game, mut script) = r1m1();
+        let (car, gun, base, slot, spare) = {
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            let car = w.player_vehicle().unwrap();
+            let proto = w.get(car).unwrap().prototype.clone();
+            let mut parts: Vec<(String, String)> = crate::generator::default_parts(&game, &proto).into_iter().collect();
+            parts.sort();
+            for (slot, p) in parts {
+                let obj = w.create(&p);
+                w.set_part(car, &slot, Some(obj));
+            }
+            let gun = w.parts_of(car).into_iter().find(|(s, _)| s.contains("GUN")).unwrap().1;
+            let base = crate::affix::get(w, gun, RECHARGING_TIME);
+            // Номер второго гаджета (в кузове) меньше: при загрузке сцены он читается раньше установленного.
+            let spare = w.create("cooling_system_guns");
+            w.add_thing(car, spare);
+            let g = w.create("cooling_system_guns");
+            let slot = crate::gadgets::valid_slot(w, car, g, None).unwrap();
+            assert!(crate::gadgets::add(w, car, g, slot));
+            (car, gun, base, slot, spare)
+        };
+        // Сейв и загрузка (машина игрока с частями и гаджетом) — мир заново.
+        let dir1 = game.root.join("data/maps/r1m1");
+        let reload = |script: &mut Script| {
+            let scene = scene_of(&game, script);
+            crate::level::set_scene(&dir1, Some(scene));
+            let w = World::load(&game, &dir1, "r1m1", 4096.0);
+            crate::level::set_scene(&dir1, None);
+            script.shared.borrow_mut().world = w;
+        };
+        reload(&mut script);
+        let old = {
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            let old = crate::gadgets::in_slot(w, car, slot).expect("гаджет из сейва");
+            let now = crate::affix::get(w, gun, RECHARGING_TIME);
+            assert!((now - base * 0.8).abs() < 1e-3, "после загрузки: {base} -> {now}");
+            // Загруженный установленным гаджет — в кузов, на его гнездо — другой.
+            assert_eq!(crate::gadgets::remove(w, car, slot), Some(old));
+            w.add_thing(car, old);
+            assert!(w.repos[&car].items.iter().any(|it| it.obj == old), "снятый — в кузове");
+            assert!((crate::affix::get(w, gun, RECHARGING_TIME) - base).abs() < 1e-3);
+            w.repo_take(car, spare);
+            assert!(crate::gadgets::add(w, car, spare, slot));
+            old
+        };
+        reload(&mut script);
+        {
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            assert_eq!(crate::gadgets::in_slot(w, car, slot), Some(spare), "снятый в кузов гаджет не встаёт в гнездо после загрузки");
+            assert!(w.repos[&car].items.iter().any(|it| it.obj == old), "снятый — в кузове");
+            let gun_slot = w.get(gun).unwrap().slot.clone().unwrap();
+            w.set_part(car, &gun_slot, None);
+            let after = crate::affix::get(w, gun, RECHARGING_TIME);
+            assert!((after - base).abs() < 1e-3, "снятое после загрузки: {base} -> {after}");
+            w.set_part(car, &gun_slot, Some(gun));
+        }
+        let passed = script.leave_map("r1m2").expect("игрок уезжает");
+        store_scene(&game, &mut script);
+        let dir2 = game.root.join("data/maps/r1m2");
+        let mut w2 = World::load_after(&game, &dir2, "r1m2", 6144.0, script.next_id());
+        w2.put_passed(passed);
+        script.enter_map(w2, false, &dir2);
+        let mut sh = script.shared.borrow_mut();
+        let w = &mut sh.world;
+        let now = crate::affix::get(w, gun, RECHARGING_TIME);
+        assert!((now - base * 0.8).abs() < 1e-3, "после переезда: {base} -> {now}");
+        let gun_slot = w.get(gun).unwrap().slot.clone().unwrap();
+        w.set_part(car, &gun_slot, None);
+        let after = crate::affix::get(w, gun, RECHARGING_TIME);
+        assert!((after - base).abs() < 1e-3, "снятое орудие: {base} -> {after}");
+        assert!(crate::gadgets::remove(w, car, slot).is_some());
     }
 
     /// Переезд r1m1 → r1m2 → r1m1: объекты игрока едут со своими номерами и именами, с частями,

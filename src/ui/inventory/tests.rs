@@ -81,6 +81,65 @@ fn shop_restores_items_from_cabin_trade() {
     assert!(!inv.garage.as_ref().unwrap().trade_shown(&ui));
 }
 
+/// #99: сделки мастерской (перенос туда и обратно, покупка, отмена) не «запекают» правку гаджета в орудиях.
+#[test]
+fn trades_keep_gadget_reload_consistent() {
+    use crate::affix::RECHARGING_TIME;
+    use crate::garage::TradeKind;
+    let check = |w: &crate::world::World, guns: &[i32], what: &str| {
+        for &g in guns {
+            let Some(e) = w.get(g) else { continue };
+            let base = crate::affix::default(w, &e.prototype, RECHARGING_TIME).unwrap().0;
+            let k = match (e.slot.as_ref(), e.parent) {
+                (Some(_), Some(p)) => crate::gadgets::of(w, p).values().filter(|&&x| w.get(x).is_some_and(|o| o.prototype == "cooling_system_guns")).count(),
+                _ => 0,
+            } as f32;
+            let now = crate::affix::get(w, g, RECHARGING_TIME);
+            assert!((now - base * (1.0 - 0.2 * k)).abs() < 1e-3, "{what}: орудие {g} ({:?}, гаджетов {k}) {now}, прототип {base}", e.slot);
+        }
+    };
+    for kind in [TradeKind::Cabin, TradeKind::Basket, TradeKind::Vehicle] {
+        for variant in 0..4 {
+            let (game, script, _ui, _inv, ws, v) = workshop();
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            let (_, gs, _) = crate::gadgets::slots(w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).unwrap();
+            let gadget = w.create("cooling_system_guns");
+            assert!(crate::gadgets::add(w, v, gadget, gs));
+            let guns: Vec<i32> = w.parts_of(v).into_iter().filter(|(s, _)| s.contains("GUN")).map(|(_, o)| o).collect();
+            let obj = if kind == TradeKind::Vehicle {
+                crate::garage::workshop_vehicles(w, ws)[0]
+            } else {
+                crate::garage::compatible_parts(&game, w, ws, v, kind.slot())[0]
+            };
+            w.add_money(w.host(), 10_000_000);
+            let t = crate::garage::start_trade(&game, w, ws, obj, v).unwrap();
+            let what = format!("{kind:?}/{variant}");
+            crate::garage::transfer_all(&game, w, &t, true);
+            check(w, &guns, &format!("{what} перенос"));
+            if variant & 1 == 1 {
+                crate::garage::transfer_all(&game, w, &t, false);
+                check(w, &guns, &format!("{what} обратно"));
+            }
+            if variant & 2 == 2 {
+                let who = w.host();
+                assert!(crate::garage::trade_buy(&game, w, who, &t).is_ok(), "{what}");
+                check(w, &guns, &format!("{what} покупка"));
+                // Купленное — снять орудия в кузов.
+                let car = w.player_vehicle().unwrap();
+                for (s, o) in w.parts_of(car).into_iter().filter(|(s, _)| s.contains("GUN")) {
+                    w.set_part(car, &s, None);
+                    w.add_thing(car, o);
+                }
+                check(w, &guns, &format!("{what} снятые после покупки"));
+            } else {
+                crate::garage::trade_cancel(w, &t);
+                check(w, &guns, &format!("{what} отмена"));
+            }
+        }
+    }
+}
+
 /// #98: ни завершённая анимация ухода, ни быстрый возврат не воскрешают старую примерку.
 #[test]
 fn workshop_reopens_without_previous_trade() {

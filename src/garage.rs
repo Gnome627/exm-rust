@@ -1325,6 +1325,55 @@ mod tests {
     }
 
     #[test]
+    fn gadget_fuzz_probe() {
+        use crate::affix::RECHARGING_TIME;
+        let (game, mut w, v) = world_with_parts();
+        let big = game.prototype_names().into_iter().find(|n| w.gadget_db.cabin_slots(n).iter().any(|(r, a, b)| r.eq_ignore_ascii_case("GADGET_WEAPON") && b > a)).expect("кабина с двумя гнёздами").to_string();
+        let cab = w.create(&big);
+        w.set_part(v, "CABIN", Some(cab));
+        let gun_slots: Vec<String> = vec!["CABIN_SMALL_GUN".into(), "TEST_GUN_2".into()];
+        let (_, first, last) = crate::gadgets::slots(&w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).unwrap();
+        let proto = w.parts_of(v).into_iter().find(|(s, _)| s.contains("GUN")).map(|(_, o)| w.get(o).unwrap().prototype.clone()).unwrap();
+        let mut guns: Vec<i32> = w.parts_of(v).into_iter().filter(|(s, _)| s.contains("GUN")).map(|(_, o)| o).collect();
+        for _ in 0..2 { let g = w.create(&proto); w.add_thing(v, g); guns.push(g); }
+        let mut gadgets = Vec::new();
+        for _ in 0..3 { let g = w.create("cooling_system_guns"); w.add_thing(v, g); gadgets.push(g); }
+        let mut rand = Rand::new(7);
+        let mut log = Vec::new();
+        for step in 0..4000 {
+            let r = rand.next() as usize;
+            let op = r % 6;
+            let gun = guns[(r / 7) % guns.len()];
+            let gad = gadgets[(r / 11) % gadgets.len()];
+            let gs = &gun_slots[(r / 13) % gun_slots.len()];
+            let gslot = first + ((r / 17) as i32 % (last - first + 1));
+            let desc = match op {
+                0 => {
+                    // Как `install` без проверки гнезда: снять, откуда было, прежнее гнезда — в кузов.
+                    take_from_slot(&mut w, gun);
+                    if let Some(h) = w.get(gun).and_then(|e| e.holder) { w.repo_take(h, gun); }
+                    if let Some(o) = w.set_part(v, gs, Some(gun)) { w.add_thing(v, o); }
+                    format!("орудие {gun} в {gs}")
+                }
+                1 => { if let Some(s) = w.get(gun).and_then(|e| e.slot.clone()) { w.set_part(v, &s, None); w.add_thing(v, gun); } format!("орудие {gun} в кузов") }
+                2 => { let ok = install(&game, &mut w, v, &crate::gadgets::slot_name(gslot), gad, false).is_ok(); format!("гаджет {gad} в {gslot}: {ok}") }
+                3 => { take_from_slot(&mut w, gad); if w.get(gad).unwrap().holder.is_none() { w.add_thing(v, gad); } format!("гаджет {gad} в кузов") }
+                4 => { let s = w.get(gun).and_then(|e| e.slot.clone()); let ok = s.is_some_and(|s| uninstall_to(&mut w, v, &s, v, (0, 0))); format!("орудие {gun} uninstall_to: {ok}") }
+                _ => { let ok = uninstall_to(&mut w, v, &crate::gadgets::slot_name(gslot), v, (0, 0)); format!("гаджет из {gslot} uninstall_to: {ok}") }
+            };
+            log.push(desc);
+            let k = crate::gadgets::of(&w, v).len() as f32;
+            for &g in &guns {
+                let base = crate::affix::default(&w, &proto, RECHARGING_TIME).unwrap().0;
+                let installed = w.get(g).unwrap().slot.is_some();
+                let want = if installed { base * (1.0 - 0.2 * k) } else { base };
+                let now = crate::affix::get(&w, g, RECHARGING_TIME);
+                assert!((now - want).abs() < 1e-3, "шаг {step}: орудие {g} ({}) {now} вместо {want}\n{}", if installed { "в гнезде" } else { "снято" }, log[log.len().saturating_sub(12)..].join("\n"));
+            }
+        }
+    }
+
+    #[test]
     fn combined_cooling_gadget_changes_reload_and_restores_it() {
         let (_game, mut world, vehicle) = world_with_parts();
         let gun = world.parts_of(vehicle).into_iter().find(|(s, _)| s.contains("GUN")).unwrap().1;
