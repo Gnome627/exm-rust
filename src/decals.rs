@@ -414,6 +414,25 @@ pub fn bone_shift(model: &Model, mesh: usize, pose: Option<&[Mat4]>) -> Mat4 {
     pose.and_then(|p| p.get(node)).map_or(Mat4::IDENTITY, |b| *b * model.bone_matrix(node).inverse())
 }
 
+/// Декали части в осях её модели по видам: текстура вида и треугольники вершинами подряд (место, текстура).
+pub type Local = Vec<(Option<PathBuf>, Vec<(Vec3, Vec2)>)>;
+
+/// Декали части для окна с моделью (`ComplexModelWnd::AddOneNode` части с детьми — её `SgDecalsNode`): на видимых
+/// мешах конфигурации `cfg`, кости в покое (окно частей машины не анимирует), с вмятинами `bend`. Пусто — `None`.
+pub fn local(cat: &Catalog, model: &Model, cfg: usize, lists: &mut [List], bend: Option<&crate::deform::Dents>) -> Option<Local> {
+    let visible = model.visible_cfg(cfg);
+    let mut out = Local::new();
+    for list in lists.iter_mut() {
+        let Some(p) = cat.proto(list.id) else { continue };
+        let mut tris = Vec::new();
+        list.world(Mat4::IDENTITY, |m| visible.get(m).copied().unwrap_or(false).then(|| bone_shift(model, m, None)), bend, &mut tris);
+        if !tris.is_empty() {
+            out.push((p.texture.clone(), tris));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Нужна ли поза костей: есть декаль на меше с костью.
 pub fn needs_pose(model: &Model, lists: &[List]) -> bool {
     lists.iter().flat_map(|l| &l.stamps).any(|s| model.meshes.get(s.mesh).is_some_and(|m| m.mesh_type == gam::MESH_TRI && m.node >= 0))
@@ -524,5 +543,30 @@ mod tests {
         let gun = game.prototype_order().iter().find(|p| game.prototype_attr(p, "Decal").is_some()).expect("орудие с Decal");
         let id = c.of_gun(&game, gun).expect("вид орудия");
         assert!(c.proto(id).unwrap().width > 0.0);
+    }
+
+    /// №204: декали части для окна с моделью — те же вершины, что в бою при единичной матрице части, с текстурой вида;
+    /// без декалей — ничего.
+    #[test]
+    fn window_decals_match_battle_geometry() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let cat = catalog(&game);
+        let model = crate::breakage::model(&game, "bugcab01").expect("кабина Вэна");
+        let clash = cat.clash().expect("DC_CLASH");
+        let mut lists = Vec::new();
+        assert!(local(&cat, &model, 0, &mut lists, None).is_none());
+        let visible = model.visible_cfg(0);
+        let (mesh, m) = model.meshes.iter().enumerate().find(|(i, m)| visible.get(*i).copied().unwrap_or(false) && m.indices.len() >= 3).expect("видимый меш");
+        let p = |k: usize| Vec3::from(m.vertices[m.indices[k] as usize].pos);
+        let (a, b, c) = (p(0), p(1), p(2));
+        let source = Source::new((a + b + c) / 3.0, (b - a).cross(c - a).normalize());
+        assert!(stamp(&cat, &mut lists, clash, source, &model, mesh));
+        let got = local(&cat, &model, 0, &mut lists, None).expect("декаль в окне");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, cat.proto(clash).unwrap().texture);
+        let mut battle = Vec::new();
+        lists[0].world(Mat4::IDENTITY, |_| Some(Mat4::IDENTITY), None, &mut battle);
+        assert!(!battle.is_empty());
+        assert_eq!(got[0].1, battle);
     }
 }
