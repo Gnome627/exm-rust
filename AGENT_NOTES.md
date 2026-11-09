@@ -3181,6 +3181,8 @@ exm r1m1 --skip-intro --car 3025 1425 235 --drive 40 --throttle 0.35 \
 методов, шаг ~1 мс; вступление r1m1 60 с; сейв и загрузка (заданная скриптом прочность кабины ИИ 555/777 сохраняется).
 Не проверено: живое окно, звук, долгая игра с караванами.
 
+**Тайники мода вешают игру** (№202, 09.11.2026, решение пользователя: как оригинал, движок не трогаем). `RevisionStashesCreate` (`server.lua` мода) крутит `while getObj("SecretPlace"..i)` и растит `i` только при отсутствии ящика `LootBox_i` — любой не забранный ящик тайника (у `someChest` нет `LifeTime`) даёт вечный цикл Lua в триггере `trRevisionStashes`. Его включает `trMapStart` с шансом 20% на каждом приезде после 5-го (`CaravansMapVisits` ≥ 5 не сбрасывается). У оригинала так же (`GE_GAME_START` при `SAVE_LEVEL`, `Trigger::Activate` снова ставит `GE_TIME_PERIOD`). Признак — прогон перестаёт шагать сразу после строки `триггер trRevisionStashes` (`EXM_DEBUG_TRIGGERS=1`). Стек зависшего процесса — `python tools/stacks.py <pid> [раз] <папка с exm_rust.pdb>` (dbghelp через ctypes, отладчика на машине нет).
+
 ## Чистый оригинал (05.11.2026, №161, issue #96)
 
 Установка оригинала для проверок — `D:\SteamLibrary\steamapps\common\Hard Truck Apocalypse` (пользователь поставил туда

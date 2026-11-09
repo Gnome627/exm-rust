@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.11";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.12";
 
 mod camera;
 mod cinematic;
@@ -479,6 +479,23 @@ fn net_chores(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Came
 }
 
 /// Закрыть сетевую сессию (`Bye` — у других игрок уходит сразу, без тайм-аута): выход в главное меню, новая игра.
+/// Выход из окна без разборки (№203): всё нужное (настройки, сейвы, `Bye` сети) уже записано, а
+/// разборка мира, устройства wgpu, потока звука cpal и выгрузка DLL драйверов при `ExitProcess`
+/// иногда не возвращались — окно висело после «Выйти». Окно прячется сразу, процесс снимается
+/// `TerminateProcess` (Windows сама вернёт режим экрана и освободит память и устройства).
+fn quit_now(window: Option<&Window>) -> ! {
+    use std::io::Write;
+    if let Some(w) = window { w.set_visible(false); }
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
+}
+
 fn close_net(net: &mut Option<sim::Net>) {
     if let Some(mut n) = net.take() {
         n.session.bye();
@@ -2552,6 +2569,7 @@ impl ApplicationHandler for App {
     /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.net_leave();
+        quit_now(self.state.as_ref().map(|s| &*s.window));
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
