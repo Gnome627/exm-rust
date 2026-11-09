@@ -1575,6 +1575,21 @@ impl Inventory {
         let Some(script) = drive.script.as_ref() else { return };
         for v in self.bars.iter_mut().flatten() {
             let now = ui.wnds[v.wnd].parent.is_some();
+            // Заголовок площади (`lblTownName`): бар встаёт — его полное имя (`BarDlg::OnBeforeAddToWndStation` →
+            // `IE_CUST_ENTER_BAR` → `TownDlg::OnEnterBar`), уходит — снова имя города (`OnAfterRemoveFromWndStation` →
+            // `IE_CUST_LEAVE_BAR` → `TownDlg::OnLeaveBar`). #100.
+            if now != v.on_screen {
+                if let Some(l) = self.town_name {
+                    let name = if now {
+                        v.bar.and_then(|b| script.shared.borrow().world.get(b).map(|e| e.name.clone()))
+                    } else {
+                        self.town.and_then(|t| drive.towns.get(t)).map(|t| t.name.clone())
+                    };
+                    if let Some(name) = name {
+                        ui.wnds[l].caption = ui.object_names.get(&name.to_ascii_lowercase()).cloned().unwrap_or_default();
+                    }
+                }
+            }
             if now && !v.on_screen {
                 if let Some(b) = v.bar {
                     v.setup(ui, script, &self.replies, b, drive.net_guest());

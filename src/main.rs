@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.6";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.4.0";
 
 mod camera;
 mod cinematic;
@@ -479,6 +479,23 @@ fn net_chores(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Came
 }
 
 /// Закрыть сетевую сессию (`Bye` — у других игрок уходит сразу, без тайм-аута): выход в главное меню, новая игра.
+/// Выход из окна без разборки (№203): всё нужное (настройки, сейвы, `Bye` сети) уже записано, а
+/// разборка мира, устройства wgpu, потока звука cpal и выгрузка DLL драйверов при `ExitProcess`
+/// иногда не возвращались — окно висело после «Выйти». Окно прячется сразу, процесс снимается
+/// `TerminateProcess` (Windows сама вернёт режим экрана и освободит память и устройства).
+fn quit_now(window: Option<&Window>) -> ! {
+    use std::io::Write;
+    if let Some(w) = window { w.set_visible(false); }
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
+}
+
 fn close_net(net: &mut Option<sim::Net>) {
     if let Some(mut n) = net.take() {
         n.session.bye();
@@ -1321,6 +1338,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let mut prof_mark = drive.prof;
                     let shadow_draws_before = renderer.shadow_draws;
                     let bundles_before = (renderer.shadow_bundle_builds, renderer.shadow_bundle_hits);
+                    let scene_bundles_before = renderer.scene_bundle_stats();
                     let packing_before = renderer.shadow_packing_prof;
                     let cascades_before = renderer.cascade_prof;
                     let anim_before = renderer.anim_prof;
@@ -1395,6 +1413,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     println!("  вызовов отрисовки в тенях за кадр: {:.0}; каскады, мс: {:?}", (renderer.shadow_draws - shadow_draws_before) as f64 / n as f64, renderer.cascade_prof.iter().zip(&cascades_before).map(|(a, b)| format!("{:.3}", (a - b) / n as f64)).collect::<Vec<_>>());
                     println!("  команды теней: пересобрано {}, использовано повторно {}", renderer.shadow_bundle_builds - bundles_before.0, renderer.shadow_bundle_hits - bundles_before.1);
+                    for ((name, now), was) in ["сцены", "зеркала воды"].iter().zip(renderer.scene_bundle_stats()).zip(scene_bundles_before) {
+                        println!("  команды {name}: пересобрано {}, использовано повторно {}", now.0 - was.0, now.1 - was.1);
+                    }
                     println!("  упаковка подвижных теней: {:.3} мс/кадр", (renderer.shadow_packing_prof - packing_before) / n as f64);
                     println!("  анимации: частицы {:.3}, модели {:.3}", (renderer.anim_prof[0] - anim_before[0]) / n as f64, (renderer.anim_prof[1] - anim_before[1]) / n as f64);
                     if let Some(t) = renderer.gpu_timer.as_ref() {
@@ -2548,6 +2569,7 @@ impl ApplicationHandler for App {
     /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.net_leave();
+        quit_now(self.state.as_ref().map(|s| &*s.window));
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -3116,8 +3138,11 @@ const DIAG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 fn diag_line(diag: &mut (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]), drive: &Drive, audio: Option<&audio::Audio>) -> String {
     let secs = diag.0.elapsed().as_secs_f64().max(0.001);
     let steps = secs / physics::STEP as f64;
-    let parts: Vec<String> = drive::PROF_NAMES.iter().zip(drive.prof.iter().zip(diag.1)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
-    let sync: Vec<String> = drive::SYNC_NAMES.iter().zip(drive.sync_prof.iter().zip(diag.2)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
+    // Загрузка сейва и переезд дают новый бой со счётчиками с нуля: убывший счётчик — весь с начала нового боя,
+    // а не разность с прежним (в журнале выходили отрицательные «физика −83,74», №195).
+    let since = |t: f64, was: f64| if t < was { t } else { t - was };
+    let parts: Vec<String> = drive::PROF_NAMES.iter().zip(drive.prof.iter().zip(diag.1)).map(|(name, (&t, was))| format!("{name} {:.2}", since(t, was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
+    let sync: Vec<String> = drive::SYNC_NAMES.iter().zip(drive.sync_prof.iter().zip(diag.2)).map(|(name, (&t, was))| format!("{name} {:.2}", since(t, was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
     *diag = (Instant::now(), drive.prof, drive.sync_prof);
     format!("шаг, мс: {}; синхронизация: {}; {}; {}; звук: {}", parts.join(", "), sync.join(", "), drive.diag_counts(), drive.physics.counters(), audio.map_or(String::new(), |a| a.diag()))
 }

@@ -14,6 +14,10 @@ pub struct Planar {
     road: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     stars: wgpu::RenderPipeline,
+    /// Группа 0 зеркала и группа основного кадра, по которой она собрана (№197): входы те же, кроме буфера камеры,
+    /// и любую их смену `Renderer::rebuild_globals_bind` отмечает новой основной группой.
+    bind: std::cell::RefCell<Option<(wgpu::BindGroup, wgpu::BindGroup)>>,
+    commands: std::cell::RefCell<bundle::Cache>,
 }
 
 impl Planar {
@@ -49,15 +53,18 @@ impl Planar {
                 },
             )
         };
+        // Отражению — свои точки входа с отсечением подводного (`fs_mirror`, №197): основной кадр без `discard`.
+        let mirror = |s: &str| s.replace("fn fs(", "fn fs_main(").replace("fn fs_mirror(", "fn fs(");
+        let terrain_source = mirror(include_str!("terrain.wgsl"));
         let terrain = make(
             "земля в отражении",
-            include_str!("terrain.wgsl"),
+            &terrain_source,
             &[layouts.globals, layouts.terrain],
             &[POSITION_LAYOUT],
             false,
             None,
         );
-        let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
+        let model_source = mirror(&format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl")));
         let model = make(
             "модели в отражении",
             &model_source,
@@ -106,6 +113,8 @@ impl Planar {
             road,
             sky,
             stars,
+            bind: Default::default(),
+            commands: Default::default(),
         }
     }
 
@@ -121,12 +130,19 @@ impl Planar {
         true
     }
 
+    /// Пересборки и повторные использования команд зеркала — для стенда.
+    pub fn bundle_stats(&self) -> (u64, u64) {
+        let c = self.commands.borrow();
+        (c.builds, c.hits)
+    }
+
     pub fn draw(
         &self,
         scene: &Renderer,
         encoder: &mut wgpu::CommandEncoder,
         camera: &Camera,
         height: f32,
+        rect: Option<[u32; 4]>,
     ) {
         let mirror = Mat4::from_translation(Vec3::new(0.0, height * 2.0, 0.0))
             * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
@@ -142,18 +158,51 @@ impl Planar {
         scene
             .queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-        let bind = globals_bind_group(
-            &scene.device,
-            &scene.globals_layout,
-            &self.globals,
-            (&scene.lightmap_view, &scene.lightmap_prev),
-            (&scene.cloud_maps.0, &scene.cloud_maps.1),
-            &scene.shadow_array,
-            &scene.shadow_sampler,
-            &scene.ssr.history,
-            &scene.lights,
-        );
-        let planes = side_planes(vp);
+        let mut cached = self.bind.borrow_mut();
+        if cached.as_ref().is_none_or(|(main, _)| *main != scene.globals_bind) {
+            let bind = globals_bind_group(
+                &scene.device,
+                &scene.globals_layout,
+                &self.globals,
+                (&scene.lightmap_view, &scene.lightmap_prev),
+                (&scene.cloud_maps.0, &scene.cloud_maps.1),
+                &scene.shadow_array,
+                &scene.shadow_sampler,
+                &scene.ssr.history,
+                &scene.lights,
+            );
+            *cached = Some((scene.globals_bind.clone(), bind));
+        }
+        let bind = cached.as_ref().map(|(_, bind)| bind.clone()).unwrap();
+        drop(cached);
+        // Вода читает отражение по своей точке кадра (`water.wgsl`, сдвиг волнами — доли процента): вне экранного
+        // прямоугольника воды (`WaterPass::screen_rect`, с запасом) его никто не прочтёт (№196). Цель — в полкадра.
+        let scissor = rect.and_then(|[x, y, w, h]| {
+            let (sw, sh) = (scene.size.0.max(1) as f32, scene.size.1.max(1) as f32);
+            let (tw, th) = (self.size.0 as f32, self.size.1 as f32);
+            let x0 = ((x as f32 / sw * tw).floor() as u32).min(self.size.0);
+            let y0 = ((y as f32 / sh * th).floor() as u32).min(self.size.1);
+            let x1 = (((x + w) as f32 / sw * tw).ceil() as u32).clamp(x0, self.size.0);
+            let y1 = (((y + h) as f32 / sh * th).ceil() as u32).clamp(y0, self.size.1);
+            (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+        });
+        // Отбор — пирамидой одних ножниц (№197): что вне них, не растрируется, а вызовы стоят процессору. Обрезка
+        // переводит прямоугольник ножниц в весь экран NDC; ближняя и дальняя плоскости те же.
+        let planes = match scissor {
+            Some([x0, y0, x1, y1]) => {
+                let (tw, th) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
+                let (ax, bx) = (2.0 * x0 as f32 / tw - 1.0, 2.0 * x1 as f32 / tw - 1.0);
+                let (ay, by) = (1.0 - 2.0 * y1 as f32 / th, 1.0 - 2.0 * y0 as f32 / th);
+                let crop = Mat4::from_cols(
+                    glam::Vec4::new(2.0 / (bx - ax), 0.0, 0.0, 0.0),
+                    glam::Vec4::new(0.0, 2.0 / (by - ay), 0.0, 0.0),
+                    glam::Vec4::Z,
+                    glam::Vec4::new(-(ax + bx) / (bx - ax), -(ay + by) / (by - ay), 0.0, 1.0),
+                );
+                side_planes(crop * vp)
+            }
+            None => side_planes(vp),
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("зеркальная сцена воды"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -175,6 +224,9 @@ impl Planar {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        if let Some([x0, y0, x1, y1]) = scissor {
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        }
         pass.set_bind_group(0, &bind, &[]);
         if let Some((bind, vertices, indices, count)) = &scene.sky {
             pass.set_pipeline(&self.sky);
@@ -188,38 +240,53 @@ impl Planar {
                 pass.draw_indexed(0..*count, 0, 0..1);
             }
         }
-        pass.set_pipeline(&self.model);
         // Отбор своей зеркальной камерой: объекты за краями основного кадра тоже отражаются.
-        for model in scene.models.iter().chain(&scene.dynamic) {
-            let ranges = visible_ranges(model, &planes, Some((eye, forward, globals.params[3])));
-            if ranges.is_empty() {
-                continue;
-            }
-            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
-            for mesh in &model.meshes {
-                pass.set_bind_group(1, &model.materials[mesh.material].bind_group.group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                for r in &ranges {
-                    pass.draw_indexed(0..mesh.index_count, 0, r.clone());
-                }
-            }
-        }
-        pass.set_pipeline(&self.terrain);
-        pass.set_bind_group(1, &scene.terrain_bind, &[]);
-        pass.set_vertex_buffer(0, scene.terrain_vertices.slice(..));
-        pass.set_index_buffer(scene.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..scene.terrain_index_count, 0, 0..1);
-        pass.set_vertex_buffer(1, scene.identity.slice(..));
-        for (pipeline, batches) in [(&self.model, &scene.cliffs), (&self.road, &scene.roads)] {
-            pass.set_pipeline(pipeline);
-            for batch in batches {
-                pass.set_bind_group(1, &batch.bind_group.group, &[]);
-                pass.set_vertex_buffer(0, batch.vertices.slice(..));
-                pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..batch.index_count, 0, 0..1);
-            }
-        }
+        let far = Some((eye, forward, globals.params[3]));
+        let shown: Vec<(&ModelGpu, Vec<std::ops::Range<u32>>)> = scene
+            .models
+            .iter()
+            .chain(&scene.dynamic)
+            .map(|m| (m, visible_ranges(m, &planes, far)))
+            .filter(|(_, r)| !r.is_empty())
+            .collect();
+        let terrain = chunk_ranges(&scene.terrain_chunks, &planes, far);
+        // Порядок прежний: модели, рельеф, обрывы, дороги. Команды — одним bundle (№197): ~340 вызовов стоили
+        // процессору 0,35 мс каждый кадр, а набор видимого меняется редко.
+        let models = shown.iter().flat_map(|(model, ranges)| {
+            model.meshes.iter().map(move |mesh| bundle::Cmd {
+                pipeline: &self.model,
+                material: &model.materials[mesh.material].bind_group.group,
+                vertices: &mesh.vertices,
+                indices: &mesh.indices,
+                format: wgpu::IndexFormat::Uint16,
+                instances: Some((&model.instances, model.instance_offset)),
+                draws: bundle::Draws::Instances(mesh.index_count, ranges),
+            })
+        });
+        let ground = std::iter::once(bundle::Cmd {
+            pipeline: &self.terrain,
+            material: &scene.terrain_bind,
+            vertices: &scene.terrain_vertices,
+            indices: &scene.terrain_indices,
+            format: wgpu::IndexFormat::Uint32,
+            instances: None,
+            draws: bundle::Draws::Indices(&terrain),
+        });
+        let batches = [(&self.model, &scene.cliffs), (&self.road, &scene.roads)].into_iter().flat_map(|(pipeline, batches)| {
+            batches.iter().map(move |batch| bundle::Cmd {
+                pipeline,
+                material: &batch.bind_group.group,
+                vertices: &batch.vertices,
+                indices: &batch.indices,
+                format: wgpu::IndexFormat::Uint16,
+                instances: Some((&scene.identity, 0)),
+                draws: bundle::Draws::Instances(batch.index_count, &bundle::ONE),
+            })
+        });
+        let mut commands = self.commands.borrow_mut();
+        let bundle = commands.prepare(&scene.device, "зеркальная сцена воды", (Some(self.format), DEPTH_FORMAT, 1), &bind,
+            models.chain(ground).chain(batches));
+        pass.execute_bundles(std::iter::once(bundle));
     }
 }
 

@@ -5,6 +5,7 @@
 mod ripples;
 mod instances;
 mod shadow;
+mod bundle;
 mod shadowmesh;
 mod shadowbatch;
 pub(crate) mod grasspress;
@@ -47,8 +48,8 @@ const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
 /// Тени: три каскада по глубине от камеры, у каждого своя карта.
 /// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
-pub const RENDER_PARTS: usize = 6;
-pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка"];
+pub const RENDER_PARTS: usize = 8;
+pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени солнца", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка", "тени источников света", "отражение воды"];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
 const SHADOW_SIZE: u32 = 2048;
@@ -401,7 +402,7 @@ struct ModelGpu {
     bounds: [Vec3; 2],
 }
 
-/// Клетка экземпляров модели: диапазон в буфере экземпляров и описывающий шар.
+/// Клетка экземпляров модели (диапазон в буфере экземпляров) или рельефа (диапазон индексов) и описывающий шар.
 struct Chunk {
     range: std::ops::Range<u32>,
     center: Vec3,
@@ -468,28 +469,21 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// считается по глубине вдоль взгляда, а не по расстоянию).
 /// Группа моделей прохода сцены: сначала односторонние материалы, потом двусторонние (`pipelines` — в том же порядке);
 /// `visible` — видимые экземпляры каждой модели группы.
-fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>]) {
-    for (two_sided, pipeline) in [false, true].into_iter().zip(pipelines) {
-        pass.set_pipeline(pipeline);
-        for (model, ranges) in group.iter().zip(visible) {
-            if ranges.is_empty() {
-                continue;
-            }
-            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
-            for mesh in &model.meshes {
-                let material = &model.materials[mesh.material];
-                if material.two_sided != two_sided {
-                    continue;
-                }
-                pass.set_bind_group(1, &material.bind_group.group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                for r in ranges {
-                    pass.draw_indexed(0..mesh.index_count, 0, r.clone());
-                }
-            }
-        }
-    }
+fn group_commands<'a>(pipelines: [&'a wgpu::RenderPipeline; 2], group: &'a [ModelGpu], visible: &'a [Vec<std::ops::Range<u32>>],
+) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
+    [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
+        group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
+            model.meshes.iter().filter(move |mesh| model.materials[mesh.material].two_sided == two_sided).map(move |mesh| bundle::Cmd {
+                pipeline,
+                material: &model.materials[mesh.material].bind_group.group,
+                vertices: &mesh.vertices,
+                indices: &mesh.indices,
+                format: wgpu::IndexFormat::Uint16,
+                instances: Some((&model.instances, model.instance_offset)),
+                draws: bundle::Draws::Instances(mesh.index_count, ranges),
+            })
+        })
+    })
 }
 
 fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
@@ -499,8 +493,13 @@ fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, 
     if model.chunks.is_empty() {
         return vec![0..model.instance_count];
     }
+    chunk_ranges(&model.chunks, planes, eye)
+}
+
+/// Диапазоны видимых клеток (соседние склеены) — общее у экземпляров и рельефа.
+fn chunk_ranges(chunks: &[Chunk], planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
     let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
-    for c in &model.chunks {
+    for c in chunks {
         let inside = planes.iter().all(|p| p.truncate().dot(c.center) + p.w >= -c.radius)
             && eye.is_none_or(|(at, forward, far)| (c.center - at).dot(forward) - c.radius <= far);
         if !inside {
@@ -542,6 +541,8 @@ pub struct Renderer {
     pub shadow_bundle_hits: u64,
     pub shadow_packing_prof: f64,
     shadow_bundles: Vec<shadow::Cache>,
+    /// Команды прохода сцены (№197): статика, подвижные, трава, земля.
+    scene_bundles: [bundle::Cache; 4],
     /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
     pub cascade_prof: [f64; CASCADES],
     /// Номер кадра и где была камера (место, взгляд, солнце), когда каскад последний раз рисовался; тени рисовались
@@ -614,7 +615,8 @@ pub struct Renderer {
     filtering: u32,
     terrain_vertices: wgpu::Buffer,
     terrain_indices: wgpu::Buffer,
-    terrain_index_count: u32,
+    /// Блоки индексов рельефа для отсечения (`terrain_mesh`).
+    terrain_chunks: Vec<Chunk>,
     model_pipeline: wgpu::RenderPipeline,
     model_pipeline_two_sided: wgpu::RenderPipeline,
     models: Vec<ModelGpu>,
@@ -1305,9 +1307,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let float = wgpu::TextureSampleType::Float { filterable: true };
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[
+        let mut globals_entries = [
                 uniform_entry(0),
                 texture_entry(1, wgpu::TextureViewDimension::D2, float),
                 sampler_entry(2),
@@ -1327,7 +1327,16 @@ impl Renderer {
                 texture_entry(11, wgpu::TextureViewDimension::D2, float),
                 texture_entry(12, wgpu::TextureViewDimension::D2, float),
                 sampler_entry(13),
-            ],
+        ];
+        // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197).
+        for e in &mut globals_entries {
+            if matches!(e.binding, 1..=4 | 10..=13) {
+                e.visibility |= wgpu::ShaderStages::VERTEX;
+            }
+        }
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &globals_entries,
         });
 
         // Карта теней: массив глубин, по слою на каскад.
@@ -1472,7 +1481,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
-        let (terrain_vertices, terrain_indices, terrain_index_count) = terrain_mesh(&device, level);
+        let (terrain_vertices, terrain_indices, terrain_chunks) = terrain_mesh(&device, level);
 
         // --- Модели, дороги, трава: один шейдер, разные режимы ---
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1722,6 +1731,7 @@ impl Renderer {
             shadow_bundle_hits: 0,
             shadow_packing_prof: 0.0,
             shadow_bundles: (0..CASCADES).map(|_| shadow::Cache::default()).collect(),
+            scene_bundles: Default::default(),
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
@@ -1770,7 +1780,7 @@ impl Renderer {
             filtering,
             terrain_vertices,
             terrain_indices,
-            terrain_index_count,
+            terrain_chunks,
             model_pipeline,
             model_pipeline_two_sided,
             models,
@@ -1941,6 +1951,12 @@ impl Renderer {
             self.lightmap_view = view;
         }
         self.rebuild_globals_bind();
+    }
+
+    /// Пересборки и повторные использования команд прохода сцены и зеркала воды (`bundle.rs`) — для стенда.
+    pub fn scene_bundle_stats(&self) -> [(u64, u64); 2] {
+        let scene = self.scene_bundles.iter().fold((0, 0), |(b, h), c| (b + c.builds, h + c.hits));
+        [scene, self.water_reflection.bundle_stats()]
     }
 
     /// Группа 0 кадра заново: сменился лайтмап или текстура истории SSR.
@@ -3538,9 +3554,15 @@ impl Renderer {
             self.queue.write_buffer(&self.tracer_buffer, 0, bytemuck::cast_slice(&tracer_vertices));
         }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
-        let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr).then(|| self.water.plane(camera)).flatten();
         // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
         let refract_on = self.graphics.water_improved && self.water.has_surface();
+        let refract_rect = refract_on
+            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
+            .flatten();
+        // Зеркальная сцена воды (`planar.rs`) нужна только там, где на экране вода: её читают по точке кадра, поэтому
+        // нет воды в кадре — нет и прохода, а сам проход режется тем же прямоугольником (№196).
+        let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr && refract_rect.is_some())
+            .then(|| self.water.plane(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3])).flatten();
         let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
         if water_plane.is_some() {
             rebind |= self.water_reflection.ensure(&self.device, self.size);
@@ -3548,9 +3570,6 @@ impl Renderer {
         if rebind {
             self.water.rebind(&self.device, &self.water_reflection.view, &self.refraction);
         }
-        let refract_rect = refract_on
-            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
-            .flatten();
         let refract = refract_rect.is_some();
         // Рябь от объектов в улучшенной воде (`ripples.rs`): показанные подвижные модели — с габаритами.
         let bodies = self
@@ -3734,11 +3753,17 @@ impl Renderer {
                 t.mark(&mut encoder, "тени");
             }
         }
+        lap(2, &mut self.prof);
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
-        if let Some(height) = water_plane { self.water_reflection.draw(self, &mut encoder, camera, height); }
-        lap(2, &mut self.prof);
+        lap(6, &mut self.prof);
+        if let Some(height) = water_plane {
+            self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }
+        }
+        lap(7, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
         if !self.contours.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3755,6 +3780,8 @@ impl Renderer {
             pass.set_pipeline(&self.contour.mask_pipeline);
             pass.set_bind_group(0, &self.globals_bind, &[]);
             self.draw_contours(&mut pass, None);
+            drop(pass);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "маска обводки"); }
         }
         {
             // С постэффектами кадр сводится в текстуру их прохода, а в цель его рисует он. Без MSAA сводить нечего —
@@ -3824,19 +3851,32 @@ impl Renderer {
                 (&self.dynamic, self.models.len(), "подвижные модели"),
                 (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
             ];
-            for (group, first, label) in groups {
-                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
+            // Команды групп и земли — из кэша (`bundle.rs`, №197): вызовы стоили процессору при каждом закрытии прохода.
+            let target = (Some(self.format), DEPTH_FORMAT, self.samples);
+            for (gi, (group, first, label)) in groups.into_iter().enumerate() {
+                let cmds = group_commands([&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
+                let bundle = self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, cmds);
+                pass.execute_bundles(std::iter::once(bundle));
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
             }
             // Земля — после непрозрачных моделей и травы: её шейдер (четыре тайла, лайтмап, тень 3×3) не тратится на
             // пиксели, которые они закрыли (ранний тест глубины). Непрозрачное с тестом глубины от порядка не зависит.
-            pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_bind_group(1, &self.terrain_bind, &[]);
-            pass.set_vertex_buffer(0, self.terrain_vertices.slice(..));
-            pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
+            let ground_ranges = chunk_ranges(&self.terrain_chunks, &planes, Some((camera.pos, camera.forward(), far)));
+            let ground = std::iter::once(bundle::Cmd {
+                pipeline: &self.terrain_pipeline,
+                material: &self.terrain_bind,
+                vertices: &self.terrain_vertices,
+                indices: &self.terrain_indices,
+                format: wgpu::IndexFormat::Uint32,
+                instances: None,
+                draws: bundle::Draws::Indices(&ground_ranges),
+            });
+            let bundle = self.scene_bundles[3].prepare(&self.device, "земля", target, &self.globals_bind, ground);
+            pass.execute_bundles(std::iter::once(bundle));
+            // `execute_bundles` сбросил состояние прохода.
+            pass.set_bind_group(0, &self.globals_bind, &[]);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "земля");
             }
@@ -4099,7 +4139,12 @@ fn sky_dome_mesh(w: f32, height: f32) -> (Vec<SkyVertex>, Vec<u16>) {
     (vertices, indices)
 }
 
-fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+/// Сторона блока рельефа для отсечения, клеток сетки высот (`CELL` = 8 м): 256 м, как клетки экземпляров.
+const TERRAIN_BLOCK: usize = 32;
+
+/// Сетка рельефа: вершины, индексы и блоки индексов с шарами (№197: кадр и зеркальная сцена воды рисуют только блоки в
+/// пирамиде камеры — раньше весь рельеф одним вызовом; на 2K вершины рельефа стоили до 0,3 мс в каждом проходе).
+fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Buffer, Vec<Chunk>) {
     let n = level.terrain.n;
     let heights = water::drawn_heights(level);
     let mut vertices = Vec::with_capacity(n * n * 3);
@@ -4109,20 +4154,46 @@ fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Bu
         }
     }
     let mut indices: Vec<u32> = Vec::with_capacity((n - 1) * (n - 1) * 6);
-    for row in 0..n - 1 {
-        for col in 0..n - 1 {
-            let a = (row * n + col) as u32;
-            let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
-            // Сверху (взгляд по -Y) обход по часовой: a -> c (на север) -> b (на восток).
-            indices.extend_from_slice(&[a, c, b, b, c, d]);
+    let mut chunks = Vec::new();
+    for row0 in (0..n - 1).step_by(TERRAIN_BLOCK) {
+        for col0 in (0..n - 1).step_by(TERRAIN_BLOCK) {
+            let start = indices.len() as u32;
+            let (row1, col1) = ((row0 + TERRAIN_BLOCK).min(n - 1), (col0 + TERRAIN_BLOCK).min(n - 1));
+            for row in row0..row1 {
+                for col in col0..col1 {
+                    let a = (row * n + col) as u32;
+                    let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
+                    // Сверху (взгляд по -Y) обход по часовой: a -> c (на север) -> b (на восток).
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for row in row0..=row1 {
+                for &h in &heights[row * n + col0..=row * n + col1] {
+                    lo = lo.min(h);
+                    hi = hi.max(h);
+                }
+            }
+            let min = Vec3::new(col0 as f32 * CELL, lo, row0 as f32 * CELL);
+            let max = Vec3::new(col1 as f32 * CELL, hi, row1 as f32 * CELL);
+            chunks.push(Chunk { range: start..indices.len() as u32, center: (min + max) * 0.5, radius: (max - min).length() * 0.5 });
         }
     }
-    // Дно под водой за краем карты (#71).
+    // Дно под водой за краем карты (#71) — своим блоком.
     let pieces = water::beyond_edge(&level.water, |x, z| level.terrain.height(x, z));
     let (more, more_indices) = water::seabed_beyond(level, &heights, &pieces, (vertices.len() / 3) as u32);
+    if !more_indices.is_empty() {
+        let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in more.chunks_exact(3) {
+            min = min.min(Vec3::new(p[0], p[1], p[2]));
+            max = max.max(Vec3::new(p[0], p[1], p[2]));
+        }
+        let start = indices.len() as u32;
+        indices.extend_from_slice(&more_indices);
+        chunks.push(Chunk { range: start..indices.len() as u32, center: (min + max) * 0.5, radius: (max - min).length() * 0.5 });
+    }
     vertices.extend_from_slice(&more);
-    indices.extend_from_slice(&more_indices);
-    (vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32)
+    (vertex_buffer(device, &vertices), index_buffer(device, &indices), chunks)
 }
 
 fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32)> {

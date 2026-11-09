@@ -29,15 +29,40 @@ fn layer(cell: vec2<i32>) -> i32 {
 }
 
 // Рисунок тайлов в точке (серый: цвет даёт лайтмап).
+// Четыре соседние клетки чаще всего одного тайла, а выборка с анизотропией дорогая (№197: при 8x — больше половины
+// времени земли): слой, уже выбранный, не выбирается заново. Пропуск выборки — неоднородное ветвление, поэтому выборки
+// с производными UV, взятыми до него. Производные — грубые (по четвёрке точек): с ними снимки попиксельно те же, что
+// у `textureSample`, а с точными (`Fine`) мип и анизотропия у части точек другие.
 fn tile_color(world: vec3<f32>) -> vec3<f32> {
     let p = world.xz / TILE - 0.5;
     let base = vec2<i32>(floor(p));
     let f = fract(p);
     let uv = world.xz / TILE;
-    let t00 = textureSample(tiles, tile_sampler, uv, layer(base)).rgb;
-    let t10 = textureSample(tiles, tile_sampler, uv, layer(base + vec2<i32>(1, 0))).rgb;
-    let t01 = textureSample(tiles, tile_sampler, uv, layer(base + vec2<i32>(0, 1))).rgb;
-    let t11 = textureSample(tiles, tile_sampler, uv, layer(base + vec2<i32>(1, 1))).rgb;
+    let dx = dpdxCoarse(uv);
+    let dy = dpdyCoarse(uv);
+    let l00 = layer(base);
+    let l10 = layer(base + vec2<i32>(1, 0));
+    let l01 = layer(base + vec2<i32>(0, 1));
+    let l11 = layer(base + vec2<i32>(1, 1));
+    let t00 = textureSampleGrad(tiles, tile_sampler, uv, l00, dx, dy).rgb;
+    var t10 = t00;
+    if (l10 != l00) {
+        t10 = textureSampleGrad(tiles, tile_sampler, uv, l10, dx, dy).rgb;
+    }
+    var t01 = t00;
+    if (l01 == l10) {
+        t01 = t10;
+    } else if (l01 != l00) {
+        t01 = textureSampleGrad(tiles, tile_sampler, uv, l01, dx, dy).rgb;
+    }
+    var t11 = t00;
+    if (l11 == l10) {
+        t11 = t10;
+    } else if (l11 == l01) {
+        t11 = t01;
+    } else if (l11 != l00) {
+        t11 = textureSampleGrad(tiles, tile_sampler, uv, l11, dx, dy).rgb;
+    }
     return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
 }
 
@@ -64,6 +89,20 @@ fn ground_with_lights(color: vec3<f32>, tile: vec3<f32>, world: vec3<f32>, lit: 
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(ground_color(in), 1.0);
+}
+
+// Земля в зеркальной сцене воды (`planar.rs`): подводное отсечено (`options.w` — уровень отсечения). Отдельная точка
+// входа (№197): `discard` в шейдере с записью глубины отключает ранний тест глубины, и основной кадр платил за землю,
+// закрытую моделями и травой.
+@fragment
+fn fs_mirror(in: VsOut) -> @location(0) vec4<f32> {
+    let color = ground_color(in);
+    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
+    return vec4<f32>(color, 1.0);
+}
+
+fn ground_color(in: VsOut) -> vec3<f32> {
     let tile = tile_color(in.world);
     // Лайтмап — не ближе полутора текселей к краю (#71): крайний тексель в данных тёмный, у края карты сквозь воду шла
     // тёмная нить, а склон дна за горой у края (`water::seabed_beyond`) выходил чёрной каймой. За краем с удалением —
@@ -77,8 +116,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         light = mix(light, ground_light_level(inner, 5.0), smoothstep(0.0, 96.0, away));
     }
     let color = tile * light * shade(sun_visibility(in.world) * cloud_light_ground(in.world, light));
-    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
-    return vec4<f32>(ground_with_lights(color, tile, in.world, in.world), 1.0);
+    return ground_with_lights(color, tile, in.world, in.world);
 }
 
 // `ground_light` с выбранным мипом лайтмапа.
