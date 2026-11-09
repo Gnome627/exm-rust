@@ -3538,9 +3538,15 @@ impl Renderer {
             self.queue.write_buffer(&self.tracer_buffer, 0, bytemuck::cast_slice(&tracer_vertices));
         }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
-        let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr).then(|| self.water.plane(camera)).flatten();
         // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
         let refract_on = self.graphics.water_improved && self.water.has_surface();
+        let refract_rect = refract_on
+            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
+            .flatten();
+        // Зеркальная сцена воды (`planar.rs`) нужна только там, где на экране вода: её читают по точке кадра, поэтому
+        // нет воды в кадре — нет и прохода, а сам проход режется тем же прямоугольником (№196).
+        let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr && refract_rect.is_some())
+            .then(|| self.water.plane(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3])).flatten();
         let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
         if water_plane.is_some() {
             rebind |= self.water_reflection.ensure(&self.device, self.size);
@@ -3548,9 +3554,6 @@ impl Renderer {
         if rebind {
             self.water.rebind(&self.device, &self.water_reflection.view, &self.refraction);
         }
-        let refract_rect = refract_on
-            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
-            .flatten();
         let refract = refract_rect.is_some();
         // Рябь от объектов в улучшенной воде (`ripples.rs`): показанные подвижные модели — с габаритами.
         let bodies = self
@@ -3736,8 +3739,12 @@ impl Renderer {
         }
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
-        if let Some(height) = water_plane { self.water_reflection.draw(self, &mut encoder, camera, height); }
+        if let Some(height) = water_plane {
+            self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }
+        }
         lap(2, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
         if !self.contours.is_empty() {
@@ -3755,6 +3762,8 @@ impl Renderer {
             pass.set_pipeline(&self.contour.mask_pipeline);
             pass.set_bind_group(0, &self.globals_bind, &[]);
             self.draw_contours(&mut pass, None);
+            drop(pass);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "маска обводки"); }
         }
         {
             // С постэффектами кадр сводится в текстуру их прохода, а в цель его рисует он. Без MSAA сводить нечего —

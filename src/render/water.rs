@@ -479,11 +479,17 @@ impl WaterPass {
     }
 
     /// Для карт с разными уровнями воды отражается ближайший видимый водоём, остальные используют SSR/небо.
-    pub fn plane(&self, camera: &Camera) -> Option<f32> {
+    /// Видимая клетка — в пирамиде кадра (`planes`) и не глубже конца тумана `far`, как отбор моделей в `visible_ranges`.
+    /// №196: прежде годилась любая клетка впереди полупространством — на r1m1 вода «впереди» почти всегда, и зеркальный
+    /// проход (вся сцена второй раз, 1,5 мс видеокарты в 2K) шёл в кадрах без воды.
+    pub fn plane(&self, camera: &Camera, planes: &[glam::Vec4; 4], far: f32) -> Option<f32> {
         let forward = camera.forward();
+        // Шар клетки: половина диагонали квадрата `TILE` и запас на волны.
+        let radius = TILE * std::f32::consts::FRAC_1_SQRT_2 + 2.0;
         self.cells
             .iter()
-            .filter(|p| camera.pos.y > p.y + 0.1 && (**p - camera.pos).dot(forward) > 0.0)
+            .filter(|p| camera.pos.y > p.y + 0.1 && (**p - camera.pos).dot(forward) - radius <= far
+                && planes.iter().all(|pl| pl.truncate().dot(**p) + pl.w >= -radius))
             .min_by(|a, b| {
                 a.distance_squared(camera.pos)
                     .total_cmp(&b.distance_squared(camera.pos))

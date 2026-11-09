@@ -127,6 +127,7 @@ impl Planar {
         encoder: &mut wgpu::CommandEncoder,
         camera: &Camera,
         height: f32,
+        rect: Option<[u32; 4]>,
     ) {
         let mirror = Mat4::from_translation(Vec3::new(0.0, height * 2.0, 0.0))
             * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
@@ -175,6 +176,17 @@ impl Planar {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        // Вода читает отражение по своей точке кадра (`water.wgsl`, сдвиг волнами — доли процента): вне экранного
+        // прямоугольника воды (`WaterPass::screen_rect`, с запасом) его никто не прочтёт (№196). Цель — в полкадра.
+        if let Some([x, y, w, h]) = rect {
+            let (sw, sh) = (scene.size.0.max(1) as f32, scene.size.1.max(1) as f32);
+            let (tw, th) = (self.size.0 as f32, self.size.1 as f32);
+            let x0 = ((x as f32 / sw * tw).floor() as u32).min(self.size.0);
+            let y0 = ((y as f32 / sh * th).floor() as u32).min(self.size.1);
+            let x1 = (((x + w) as f32 / sw * tw).ceil() as u32).clamp(x0, self.size.0);
+            let y1 = (((y + h) as f32 / sh * th).ceil() as u32).clamp(y0, self.size.1);
+            if x1 > x0 && y1 > y0 { pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0); }
+        }
         pass.set_bind_group(0, &bind, &[]);
         if let Some((bind, vertices, indices, count)) = &scene.sky {
             pass.set_pipeline(&self.sky);
