@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.4.3";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.4.4";
 
 mod camera;
 mod cinematic;
@@ -1315,6 +1315,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 render::loader::set_async(false);
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
+                drive.sync_contours(game, &level, &mut renderer);
                 print_journal(&drive, &hud);
                 renderer.ui.sprites = ui_sprites(&menu, Some(&hud), Some(&drive));
                 let ui = if menu.open() || !menu.in_game { &menu.ui } else { &hud.ui };

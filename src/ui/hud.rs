@@ -1424,6 +1424,8 @@ impl Hud {
         }
         // Новый кадр (`IE_CUST_NEW_FRAME`) получают только окна в дереве (`GUI_NeedUpdateWndOnEvent`):
         // пока главное окно спрятано (город, катсцена), сообщения ждут и не угасают.
+        // Обводки — тоже от нового кадра главного окна (`MainGameInterfaceWnd::OnNewFrame`), его уход их снимает.
+        drive.interface_shown.set(self.ui.wnds[self.main].parent.is_some());
         if self.ui.wnds[self.main].parent.is_some() {
             for list in [self.messages.as_mut(), self.important.as_mut()].into_iter().flatten() {
                 list.tick(&mut self.ui, dt);
