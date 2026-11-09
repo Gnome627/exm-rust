@@ -2429,6 +2429,10 @@ pub struct Drive {
     /// поиска.
     info: Option<Who>,
     info_timer: f32,
+    /// Окно интерфейса езды в дереве окон (`MainGameInterfaceWnd` в станции): обводки ставит его `OnNewFrame`, а
+    /// снимает `OnAfterRemoveFromWndStation` — спрятанный F7 интерфейс, город, катсцена обводок не дают. Ставит
+    /// `Hud::update` каждый кадр; без интерфейса (прогон без `Hud`) — да.
+    pub interface_shown: std::cell::Cell<bool>,
     seen_for: f32,
     pub locked: Option<Who>,
     /// Ввод игрока: педали, гашетка и группы оружия (пишут окно и прогон, читает шаг мира).
@@ -2899,6 +2903,7 @@ impl Drive {
             look_dir: forward,
             seen: None,
             info: None,
+            interface_shown: std::cell::Cell::new(true),
             info_timer: 0.0,
             seen_for: 0.0,
             locked: None,
@@ -8508,12 +8513,18 @@ impl Drive {
 
     }
 
+    /// Обводки заново после `Hud::update` того же кадра — снимок `--shot`: его последний `sync` идёт до интерфейса,
+    /// и спрятанное окно езды иначе дошло бы до обводок только кадром позже. Окно обходится этой задержкой.
+    pub fn sync_contours(&self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        renderer.set_contours(self.contours(game, level));
+    }
+
     /// Обводки кадра (`MainGameInterfaceWnd::UpdateContours`): захваченная ракетами цель — `ColorTargetCaptured`, объект
     /// сведений (если это не она) — цветом отношения его группировки к игроку (`GetColorForInfoContour`: враг — `ColorEnemy`,
     /// от нейтрала до своего — `ColorFriend`). Только живые и не убранные машины и турели (`ComplexPhysicObj`, флаги 8 и 2),
-    /// все их части и колёса (`Vehicle::_PutContour`); в катсцене интерфейса игры нет — и обводок.
+    /// все их части и колёса (`Vehicle::_PutContour`); без окна интерфейса езды (катсцена, город, F7) — и обводок.
     fn contours(&self, game: &Game, level: &Level) -> Vec<(Vec<render::ContourNode>, u32, f32)> {
-        if self.in_cinematic() || self.player.dead {
+        if self.in_cinematic() || self.player.dead || !self.interface_shown.get() {
             return Vec::new();
         }
         let nodes = |who: Who| -> Vec<render::ContourNode> {
