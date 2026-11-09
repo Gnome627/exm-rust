@@ -8184,19 +8184,27 @@ impl Drive {
         self.effect(&name, at);
     }
 
-    /// Вода (`CollideVehicleAndWater`, `_TakeWaterIntoAccount`): тормозит машину, а ушедшую под
-    /// воду целиком топит — пятая часть здоровья шасси в секунду.
+    /// Вода: силы на корпус и колёса (`CollideVehicleAndWater`, `CollideWheelAndWater` — `Physics::water_forces`), а
+    /// ушедшую под воду целиком машину топит (`_TakeWaterIntoAccount`) — пятая часть здоровья шасси в секунду.
     fn water(&mut self, game: &Game, level: &Level) {
         for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
             // Вода топит машины (`Vehicle`), босс — не машина.
             let Some(unit) = self.unit(who).filter(|u| !u.dead && !u.is_boss()) else { continue };
+            let (size, drowning) = (unit.size, unit.max_health * physics::STEP * 0.2);
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
+            // Поля по отдельности: машина — из `player`/`others`, сила — в `physics`.
+            let car = match who {
+                Who::Other(i) => &self.others[i].car,
+                _ => &self.player.car,
+            };
+            let (boxes, wheels) = self.physics.water_forces(car, size);
+            if (boxes > 0 || wheels > 0) && std::env::var_os("EXM_DEBUG_WATER").is_some() {
+                println!("вода: {who:?} — коробок в воде {boxes}, колёс {wheels}, высота {:.2}", at.y);
+            }
             let surface = level.water.level_at(at.x, at.z);
             if surface <= at.y {
                 continue;
             }
-            let (size, drowning, body) = (unit.size, unit.max_health * physics::STEP * 0.2, unit.car.body());
-            self.physics.drag_car(body, size.x * size.y);
             if surface > at.y + size.y {
                 let lost = self.hurt_unit(game, level, who, 0, drowning, WATER, None, Agent::World, false, None);
                 if who == Who::Player {
