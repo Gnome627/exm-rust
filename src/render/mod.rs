@@ -401,7 +401,7 @@ struct ModelGpu {
     bounds: [Vec3; 2],
 }
 
-/// Клетка экземпляров модели: диапазон в буфере экземпляров и описывающий шар.
+/// Клетка экземпляров модели (диапазон в буфере экземпляров) или рельефа (диапазон индексов) и описывающий шар.
 struct Chunk {
     range: std::ops::Range<u32>,
     center: Vec3,
@@ -499,8 +499,13 @@ fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, 
     if model.chunks.is_empty() {
         return vec![0..model.instance_count];
     }
+    chunk_ranges(&model.chunks, planes, eye)
+}
+
+/// Диапазоны видимых клеток (соседние склеены) — общее у экземпляров и рельефа.
+fn chunk_ranges(chunks: &[Chunk], planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
     let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
-    for c in &model.chunks {
+    for c in chunks {
         let inside = planes.iter().all(|p| p.truncate().dot(c.center) + p.w >= -c.radius)
             && eye.is_none_or(|(at, forward, far)| (c.center - at).dot(forward) - c.radius <= far);
         if !inside {
@@ -614,7 +619,8 @@ pub struct Renderer {
     filtering: u32,
     terrain_vertices: wgpu::Buffer,
     terrain_indices: wgpu::Buffer,
-    terrain_index_count: u32,
+    /// Блоки индексов рельефа для отсечения (`terrain_mesh`).
+    terrain_chunks: Vec<Chunk>,
     model_pipeline: wgpu::RenderPipeline,
     model_pipeline_two_sided: wgpu::RenderPipeline,
     models: Vec<ModelGpu>,
@@ -1472,7 +1478,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
-        let (terrain_vertices, terrain_indices, terrain_index_count) = terrain_mesh(&device, level);
+        let (terrain_vertices, terrain_indices, terrain_chunks) = terrain_mesh(&device, level);
 
         // --- Модели, дороги, трава: один шейдер, разные режимы ---
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1770,7 +1776,7 @@ impl Renderer {
             filtering,
             terrain_vertices,
             terrain_indices,
-            terrain_index_count,
+            terrain_chunks,
             model_pipeline,
             model_pipeline_two_sided,
             models,
@@ -3845,7 +3851,9 @@ impl Renderer {
             pass.set_bind_group(1, &self.terrain_bind, &[]);
             pass.set_vertex_buffer(0, self.terrain_vertices.slice(..));
             pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
+            for r in chunk_ranges(&self.terrain_chunks, &planes, Some((camera.pos, camera.forward(), far))) {
+                pass.draw_indexed(r, 0, 0..1);
+            }
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "земля");
             }
@@ -4108,7 +4116,12 @@ fn sky_dome_mesh(w: f32, height: f32) -> (Vec<SkyVertex>, Vec<u16>) {
     (vertices, indices)
 }
 
-fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+/// Сторона блока рельефа для отсечения, клеток сетки высот (`CELL` = 8 м): 256 м, как клетки экземпляров.
+const TERRAIN_BLOCK: usize = 32;
+
+/// Сетка рельефа: вершины, индексы и блоки индексов с шарами (№197: кадр и зеркальная сцена воды рисуют только блоки в
+/// пирамиде камеры — раньше весь рельеф одним вызовом; на 2K вершины рельефа стоили до 0,3 мс в каждом проходе).
+fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Buffer, Vec<Chunk>) {
     let n = level.terrain.n;
     let heights = water::drawn_heights(level);
     let mut vertices = Vec::with_capacity(n * n * 3);
@@ -4118,20 +4131,46 @@ fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Bu
         }
     }
     let mut indices: Vec<u32> = Vec::with_capacity((n - 1) * (n - 1) * 6);
-    for row in 0..n - 1 {
-        for col in 0..n - 1 {
-            let a = (row * n + col) as u32;
-            let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
-            // Сверху (взгляд по -Y) обход по часовой: a -> c (на север) -> b (на восток).
-            indices.extend_from_slice(&[a, c, b, b, c, d]);
+    let mut chunks = Vec::new();
+    for row0 in (0..n - 1).step_by(TERRAIN_BLOCK) {
+        for col0 in (0..n - 1).step_by(TERRAIN_BLOCK) {
+            let start = indices.len() as u32;
+            let (row1, col1) = ((row0 + TERRAIN_BLOCK).min(n - 1), (col0 + TERRAIN_BLOCK).min(n - 1));
+            for row in row0..row1 {
+                for col in col0..col1 {
+                    let a = (row * n + col) as u32;
+                    let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
+                    // Сверху (взгляд по -Y) обход по часовой: a -> c (на север) -> b (на восток).
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for row in row0..=row1 {
+                for &h in &heights[row * n + col0..=row * n + col1] {
+                    lo = lo.min(h);
+                    hi = hi.max(h);
+                }
+            }
+            let min = Vec3::new(col0 as f32 * CELL, lo, row0 as f32 * CELL);
+            let max = Vec3::new(col1 as f32 * CELL, hi, row1 as f32 * CELL);
+            chunks.push(Chunk { range: start..indices.len() as u32, center: (min + max) * 0.5, radius: (max - min).length() * 0.5 });
         }
     }
-    // Дно под водой за краем карты (#71).
+    // Дно под водой за краем карты (#71) — своим блоком.
     let pieces = water::beyond_edge(&level.water, |x, z| level.terrain.height(x, z));
     let (more, more_indices) = water::seabed_beyond(level, &heights, &pieces, (vertices.len() / 3) as u32);
+    if !more_indices.is_empty() {
+        let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in more.chunks_exact(3) {
+            min = min.min(Vec3::new(p[0], p[1], p[2]));
+            max = max.max(Vec3::new(p[0], p[1], p[2]));
+        }
+        let start = indices.len() as u32;
+        indices.extend_from_slice(&more_indices);
+        chunks.push(Chunk { range: start..indices.len() as u32, center: (min + max) * 0.5, radius: (max - min).length() * 0.5 });
+    }
     vertices.extend_from_slice(&more);
-    indices.extend_from_slice(&more_indices);
-    (vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32)
+    (vertex_buffer(device, &vertices), index_buffer(device, &indices), chunks)
 }
 
 fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32)> {
