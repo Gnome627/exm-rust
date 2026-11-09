@@ -106,6 +106,10 @@ fn trades_keep_gadget_reload_consistent() {
             let (_, gs, _) = crate::gadgets::slots(w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).unwrap();
             let gadget = w.create("cooling_system_guns");
             assert!(crate::gadgets::add(w, v, gadget, gs));
+            // Орудие вне кабины (как на кузове Урала): при сделке за кабину остаётся на машине игрока.
+            let proto = w.parts_of(v).into_iter().find(|(s, _)| s.contains("GUN")).map(|(_, o)| w.get(o).unwrap().prototype.clone()).unwrap();
+            let outer = w.create(&proto);
+            w.set_part(v, "TEST_OUTER_GUN", Some(outer));
             let guns: Vec<i32> = w.parts_of(v).into_iter().filter(|(s, _)| s.contains("GUN")).map(|(_, o)| o).collect();
             let obj = if kind == TradeKind::Vehicle {
                 crate::garage::workshop_vehicles(w, ws)[0]
