@@ -351,6 +351,8 @@ pub struct ViewItem {
     pub matrix: Mat4,
     pub bones: Option<std::sync::Arc<Vec<Mat4>>>,
     pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
+    /// Декали части машины в осях модели (`SgDecalsNode` — ребёнок узла части, окно берёт его с детьми).
+    pub decals: Option<std::sync::Arc<crate::decals::Local>>,
 }
 
 /// Модель в окне интерфейса (`ModelWnd`): что рисовать в текстуру окна. Спрайт окна ссылается на неё
@@ -376,6 +378,9 @@ struct Preview {
     /// Свои буферы вершин анимированных и мятых моделей окна (по номеру элемента и ключу; с какими вмятинами) —
     /// живут, пока окно рисуется.
     own: HashMap<(usize, ModelKey), (Vec<MeshGpu>, Option<std::sync::Arc<crate::deform::Dents>>)>,
+    /// Декали окна: буфер вершин (с ёмкостью) и куски — текстура прохода частиц, первая вершина, число.
+    decal_vertices: Option<(wgpu::Buffer, u64)>,
+    decal_draws: Vec<(usize, u32, u32)>,
 }
 
 struct ModelGpu {
@@ -2097,10 +2102,13 @@ impl Renderer {
                     bind: None,
                     items: Vec::new(),
                     own: HashMap::new(),
+                    decal_vertices: None,
+                    decal_draws: Vec::new(),
                 };
                 self.previews.insert(v.key.clone(), preview);
             }
             let mut items = Vec::new();
+            let (mut decal_vertices, mut decal_draws) = (Vec::new(), Vec::new());
             let mut own = self.previews.get_mut(&v.key).map(|p| std::mem::take(&mut p.own)).unwrap_or_default();
             let mut keep_own = HashMap::new();
             for (n, it) in v.items.iter().enumerate() {
@@ -2149,8 +2157,27 @@ impl Renderer {
                     mine
                 });
                 items.push((key, buffer, meshes));
+                // Декали части — за её матрицей в окне (`DecalsList::Render` узла-ребёнка части).
+                for (texture, tris) in it.decals.iter().flat_map(|d| d.iter()) {
+                    if tris.is_empty() {
+                        continue;
+                    }
+                    let texture = texture.as_ref().map_or(usize::MAX, |p| self.particle_pass.load(&self.device, &self.queue, p));
+                    decal_draws.push((texture, decal_vertices.len() as u32, tris.len() as u32));
+                    decal_vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: it.matrix.transform_point3(*p).to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER }));
+                }
             }
             drop(own);
+            if !decal_vertices.is_empty() {
+                let bytes: &[u8] = bytemuck::cast_slice(&decal_vertices);
+                let need = bytes.len() as u64;
+                let p = self.previews.get_mut(&v.key).expect("окно с моделью заведено выше");
+                if p.decal_vertices.as_ref().is_none_or(|b| b.1 < need) {
+                    let size = need.next_power_of_two().max(4096);
+                    p.decal_vertices = Some((self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("model wnd decals"), size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), size));
+                }
+                self.queue.write_buffer(&p.decal_vertices.as_ref().expect("заведён выше").0, 0, bytes);
+            }
             // `SetTargetTextureLens`: 45° по длинной стороне текстуры, ближняя и дальняя плоскости 1 и 1000,
             // камера в начале координат смотрит вдоль +z. Свет — один направленный (-1, -1, -1); цвета фиксированного
             // света оригинал не задаёт, а шейдерам их ставит `AnimatedModel::Render(cfg)` → `SetShaderParams`:
@@ -2198,6 +2225,7 @@ impl Renderer {
             p.bind = Some(bind);
             p.items = items;
             p.own = keep_own;
+            p.decal_draws = decal_draws;
         }
     }
 
@@ -2239,6 +2267,9 @@ impl Renderer {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     }
                 }
+            }
+            if let Some((vertices, _)) = &p.decal_vertices {
+                self.particle_pass.draw_decals(&mut pass, vertices, &p.decal_draws);
             }
         }
     }
