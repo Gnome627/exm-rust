@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.6";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.7";
 
 mod camera;
 mod cinematic;
@@ -3116,8 +3116,11 @@ const DIAG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 fn diag_line(diag: &mut (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]), drive: &Drive, audio: Option<&audio::Audio>) -> String {
     let secs = diag.0.elapsed().as_secs_f64().max(0.001);
     let steps = secs / physics::STEP as f64;
-    let parts: Vec<String> = drive::PROF_NAMES.iter().zip(drive.prof.iter().zip(diag.1)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
-    let sync: Vec<String> = drive::SYNC_NAMES.iter().zip(drive.sync_prof.iter().zip(diag.2)).map(|(name, (t, was))| format!("{name} {:.2}", (t - was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
+    // Загрузка сейва и переезд дают новый бой со счётчиками с нуля: убывший счётчик — весь с начала нового боя,
+    // а не разность с прежним (в журнале выходили отрицательные «физика −83,74», №195).
+    let since = |t: f64, was: f64| if t < was { t } else { t - was };
+    let parts: Vec<String> = drive::PROF_NAMES.iter().zip(drive.prof.iter().zip(diag.1)).map(|(name, (&t, was))| format!("{name} {:.2}", since(t, was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
+    let sync: Vec<String> = drive::SYNC_NAMES.iter().zip(drive.sync_prof.iter().zip(diag.2)).map(|(name, (&t, was))| format!("{name} {:.2}", since(t, was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
     *diag = (Instant::now(), drive.prof, drive.sync_prof);
     format!("шаг, мс: {}; синхронизация: {}; {}; {}; звук: {}", parts.join(", "), sync.join(", "), drive.diag_counts(), drive.physics.counters(), audio.map_or(String::new(), |a| a.diag()))
 }

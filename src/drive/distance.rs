@@ -13,7 +13,10 @@ impl Drive {
         let player = self.physics.car_transform(&self.player.car).w_axis.truncate();
         for i in 0..self.others.len() {
             let u = &self.others[i];
-            if !vehicles.get(i).copied().unwrap_or(false) || u.gone || u.car.remote.is_some() || u.car.towed_by().is_some() { continue; }
+            // Остов режима не меняет: `Vehicle::Update` выходит по `_GetDeadStatus` до `_UpdatePhysicsUpdater`.
+            // Погибший упрощённым так и остаётся под `VehicleUpdater`, погибший в ODE спит в ODE (№195: отъезд
+            // игрока переводил остовы в кинематику — каждый шаг их ставило «на колёса» по рельефу).
+            if !vehicles.get(i).copied().unwrap_or(false) || u.gone || u.dead || u.car.remote.is_some() || u.car.towed_by().is_some() { continue; }
             let body = u.car.body();
             let pos = self.physics.body_transform(body).w_axis.truncate();
             let distance = player.distance(pos);
