@@ -5,6 +5,7 @@
 mod ripples;
 mod instances;
 mod shadow;
+mod bundle;
 mod shadowmesh;
 mod shadowbatch;
 pub(crate) mod grasspress;
@@ -47,8 +48,8 @@ const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
 /// Тени: три каскада по глубине от камеры, у каждого своя карта.
 /// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
-pub const RENDER_PARTS: usize = 6;
-pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка"];
+pub const RENDER_PARTS: usize = 8;
+pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени солнца", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка", "тени источников света", "отражение воды"];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
 const SHADOW_SIZE: u32 = 2048;
@@ -468,28 +469,21 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// считается по глубине вдоль взгляда, а не по расстоянию).
 /// Группа моделей прохода сцены: сначала односторонние материалы, потом двусторонние (`pipelines` — в том же порядке);
 /// `visible` — видимые экземпляры каждой модели группы.
-fn draw_group(pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 2], group: &[ModelGpu], visible: &[Vec<std::ops::Range<u32>>]) {
-    for (two_sided, pipeline) in [false, true].into_iter().zip(pipelines) {
-        pass.set_pipeline(pipeline);
-        for (model, ranges) in group.iter().zip(visible) {
-            if ranges.is_empty() {
-                continue;
-            }
-            pass.set_vertex_buffer(1, model.instances.slice(model.instance_offset..));
-            for mesh in &model.meshes {
-                let material = &model.materials[mesh.material];
-                if material.two_sided != two_sided {
-                    continue;
-                }
-                pass.set_bind_group(1, &material.bind_group.group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
-                for r in ranges {
-                    pass.draw_indexed(0..mesh.index_count, 0, r.clone());
-                }
-            }
-        }
-    }
+fn group_commands<'a>(pipelines: [&'a wgpu::RenderPipeline; 2], group: &'a [ModelGpu], visible: &'a [Vec<std::ops::Range<u32>>],
+) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
+    [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
+        group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
+            model.meshes.iter().filter(move |mesh| model.materials[mesh.material].two_sided == two_sided).map(move |mesh| bundle::Cmd {
+                pipeline,
+                material: &model.materials[mesh.material].bind_group.group,
+                vertices: &mesh.vertices,
+                indices: &mesh.indices,
+                format: wgpu::IndexFormat::Uint16,
+                instances: Some((&model.instances, model.instance_offset)),
+                draws: bundle::Draws::Instances(mesh.index_count, ranges),
+            })
+        })
+    })
 }
 
 fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
@@ -547,6 +541,8 @@ pub struct Renderer {
     pub shadow_bundle_hits: u64,
     pub shadow_packing_prof: f64,
     shadow_bundles: Vec<shadow::Cache>,
+    /// Команды прохода сцены (№197): статика, подвижные, трава, земля.
+    scene_bundles: [bundle::Cache; 4],
     /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
     pub cascade_prof: [f64; CASCADES],
     /// Номер кадра и где была камера (место, взгляд, солнце), когда каскад последний раз рисовался; тени рисовались
@@ -1735,6 +1731,7 @@ impl Renderer {
             shadow_bundle_hits: 0,
             shadow_packing_prof: 0.0,
             shadow_bundles: (0..CASCADES).map(|_| shadow::Cache::default()).collect(),
+            scene_bundles: Default::default(),
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
@@ -1954,6 +1951,12 @@ impl Renderer {
             self.lightmap_view = view;
         }
         self.rebuild_globals_bind();
+    }
+
+    /// Пересборки и повторные использования команд прохода сцены и зеркала воды (`bundle.rs`) — для стенда.
+    pub fn scene_bundle_stats(&self) -> [(u64, u64); 2] {
+        let scene = self.scene_bundles.iter().fold((0, 0), |(b, h), c| (b + c.builds, h + c.hits));
+        [scene, self.water_reflection.bundle_stats()]
     }
 
     /// Группа 0 кадра заново: сменился лайтмап или текстура истории SSR.
@@ -3750,15 +3753,17 @@ impl Renderer {
                 t.mark(&mut encoder, "тени");
             }
         }
+        lap(2, &mut self.prof);
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
+        lap(6, &mut self.prof);
         if let Some(height) = water_plane {
             self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }
         }
-        lap(2, &mut self.prof);
+        lap(7, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
         if !self.contours.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3846,21 +3851,32 @@ impl Renderer {
                 (&self.dynamic, self.models.len(), "подвижные модели"),
                 (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
             ];
-            for (group, first, label) in groups {
-                draw_group(&mut pass, [&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
+            // Команды групп и земли — из кэша (`bundle.rs`, №197): вызовы стоили процессору при каждом закрытии прохода.
+            let target = (Some(self.format), DEPTH_FORMAT, self.samples);
+            for (gi, (group, first, label)) in groups.into_iter().enumerate() {
+                let cmds = group_commands([&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
+                let bundle = self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, cmds);
+                pass.execute_bundles(std::iter::once(bundle));
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
             }
             // Земля — после непрозрачных моделей и травы: её шейдер (четыре тайла, лайтмап, тень 3×3) не тратится на
             // пиксели, которые они закрыли (ранний тест глубины). Непрозрачное с тестом глубины от порядка не зависит.
-            pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_bind_group(1, &self.terrain_bind, &[]);
-            pass.set_vertex_buffer(0, self.terrain_vertices.slice(..));
-            pass.set_index_buffer(self.terrain_indices.slice(..), wgpu::IndexFormat::Uint32);
-            for r in chunk_ranges(&self.terrain_chunks, &planes, Some((camera.pos, camera.forward(), far))) {
-                pass.draw_indexed(r, 0, 0..1);
-            }
+            let ground_ranges = chunk_ranges(&self.terrain_chunks, &planes, Some((camera.pos, camera.forward(), far)));
+            let ground = std::iter::once(bundle::Cmd {
+                pipeline: &self.terrain_pipeline,
+                material: &self.terrain_bind,
+                vertices: &self.terrain_vertices,
+                indices: &self.terrain_indices,
+                format: wgpu::IndexFormat::Uint32,
+                instances: None,
+                draws: bundle::Draws::Indices(&ground_ranges),
+            });
+            let bundle = self.scene_bundles[3].prepare(&self.device, "земля", target, &self.globals_bind, ground);
+            pass.execute_bundles(std::iter::once(bundle));
+            // `execute_bundles` сбросил состояние прохода.
+            pass.set_bind_group(0, &self.globals_bind, &[]);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "земля");
             }
