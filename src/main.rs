@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.9";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.3.10";
 
 mod camera;
 mod cinematic;
@@ -1321,6 +1321,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let mut prof_mark = drive.prof;
                     let shadow_draws_before = renderer.shadow_draws;
                     let bundles_before = (renderer.shadow_bundle_builds, renderer.shadow_bundle_hits);
+                    let scene_bundles_before = renderer.scene_bundle_stats();
                     let packing_before = renderer.shadow_packing_prof;
                     let cascades_before = renderer.cascade_prof;
                     let anim_before = renderer.anim_prof;
@@ -1395,6 +1396,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     println!("  вызовов отрисовки в тенях за кадр: {:.0}; каскады, мс: {:?}", (renderer.shadow_draws - shadow_draws_before) as f64 / n as f64, renderer.cascade_prof.iter().zip(&cascades_before).map(|(a, b)| format!("{:.3}", (a - b) / n as f64)).collect::<Vec<_>>());
                     println!("  команды теней: пересобрано {}, использовано повторно {}", renderer.shadow_bundle_builds - bundles_before.0, renderer.shadow_bundle_hits - bundles_before.1);
+                    for ((name, now), was) in ["сцены", "зеркала воды"].iter().zip(renderer.scene_bundle_stats()).zip(scene_bundles_before) {
+                        println!("  команды {name}: пересобрано {}, использовано повторно {}", now.0 - was.0, now.1 - was.1);
+                    }
                     println!("  упаковка подвижных теней: {:.3} мс/кадр", (renderer.shadow_packing_prof - packing_before) / n as f64);
                     println!("  анимации: частицы {:.3}, модели {:.3}", (renderer.anim_prof[0] - anim_before[0]) / n as f64, (renderer.anim_prof[1] - anim_before[1]) / n as f64);
                     if let Some(t) = renderer.gpu_timer.as_ref() {

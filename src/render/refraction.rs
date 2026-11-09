@@ -68,6 +68,8 @@ pub struct Refraction {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    /// Группа прохода и виды кадра и глубины, по которым она собрана (№197): меняются только со сменой размера или MSAA.
+    bind: std::cell::RefCell<Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 fn target(device: &wgpu::Device, format: wgpu::TextureFormat, (width, height): (u32, u32)) -> wgpu::TextureView {
@@ -153,7 +155,7 @@ impl Refraction {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Refraction { color: target(device, COLOR, (1, 1)), depth: target(device, DEPTH, (1, 1)), size: (1, 1), pipeline, layout, params }
+        Refraction { color: target(device, COLOR, (1, 1)), depth: target(device, DEPTH, (1, 1)), size: (1, 1), pipeline, layout, params, bind: Default::default() }
     }
 
     /// Текстуры в размер кадра `frame` или 1×1 (`None` — улучшенной воды нет). `true` — текстуры новые: привязки воды
@@ -185,15 +187,21 @@ impl Refraction {
     ) {
         let params = Params { inv_view_proj: inv_view_proj.to_cols_array_2d(), camera: camera.extend(1.0).into(), forward: forward.extend(0.0).into() };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("преломление"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
-            ],
-        });
+        let mut cached = self.bind.borrow_mut();
+        if cached.as_ref().is_none_or(|(s, d, _)| s != scene || d != depth) {
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("преломление"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                ],
+            });
+            *cached = Some((scene.clone(), depth.clone(), bind));
+        }
+        let bind = cached.as_ref().map(|c| c.2.clone()).unwrap();
+        drop(cached);
         let attach = |view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
