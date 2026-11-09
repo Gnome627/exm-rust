@@ -68,19 +68,6 @@ const MARCH: &str = r#"
 @group(1) @binding(0) var depth: DEPTH_TYPE;
 @group(1) @binding(1) var<uniform> r: Rays;
 
-// Освещён ли воздух в точке: одна выборка каскада по глубине вдоль взгляда (у `sun_visibility` — 3×3, марш сглаживает
-// и так).
-fn air_lit(p: vec3<f32>) -> f32 {
-    let depth = dot(p - g.camera.xyz, g.forward.xyz);
-    if (depth >= g.splits[1].z) {
-        return 1.0;
-    }
-    let index = cascade_at(depth);
-    let q = g.shadow_vp[index] * vec4<f32>(p, 1.0);
-    let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);
-}
-
 // Хеньи — Гринстейн, доведённая до 1 в сторону солнца.
 fn hg(c: f32, k: f32) -> f32 {
     return pow(1.0 - k, 3.0) / pow(1.0 + k * k - 2.0 * k * c, 1.5);
@@ -108,11 +95,39 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Точки чаще у камеры (t = len·f²): ближние тени крупнее на экране.
     var lit = 0.0;
     var air = 0.0;
+    // Точка луча в осях каскада линейна по `t`, а каскад вдоль луча только растёт (глубина — `t·dot(dir, forward)`):
+    // матрица каскада и поиск его — при смене каскада, а не на каждом шаге (№197). Освещён ли воздух в точке — одна
+    // выборка каскада (у `sun_visibility` — 3×3, марш сглаживает и так).
+    let along = dot(dir, g.forward.xyz);
+    let start = dot(r.camera.xyz - g.camera.xyz, g.forward.xyz);
+    let end = g.splits[1].z;
+    let count = i32(g.splits[1].y);
+    var index = -1;
+    var q0 = vec4<f32>(0.0);
+    var qd = vec4<f32>(0.0);
     for (var i = 0u; i < STEPS; i = i + 1u) {
         let f = (f32(i) + jitter) / f32(STEPS);
         let t = len * f * f;
         let w = len * 2.0 * f / f32(STEPS) * (1.0 - exp(-t / NEAR)) * exp(-t / DECAY);
-        lit = lit + air_lit(r.camera.xyz + dir * t) * w;
+        let depth = start + t * along;
+        var v = 1.0;
+        if (depth < end) {
+            var k = max(index, 0);
+            for (; k < count - 1; k = k + 1) {
+                if (depth <= g.splits[k / 4][k % 4]) {
+                    break;
+                }
+            }
+            if (k != index) {
+                index = k;
+                q0 = g.shadow_vp[k] * vec4<f32>(r.camera.xyz, 1.0);
+                qd = g.shadow_vp[k] * vec4<f32>(dir, 0.0);
+            }
+            let q = q0 + qd * t;
+            let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+            v = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);
+        }
+        lit = lit + v * w;
         air = air + w;
     }
     // Доли всего воздуха марша: перед близкой поверхностью воздуха мало, и затемнять почти нечем.

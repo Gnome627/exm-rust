@@ -47,6 +47,9 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) uv1: vec2<f32>,
+    // Трава (№197, решение пользователя 09.11.2026): x — доля солнца (тень × облака), y — доля тумана, посчитанные по
+    // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
+    @location(5) grass: vec2<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -118,11 +121,20 @@ fn vs(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.color = in.color;
+    out.grass = vec2<f32>(1.0, 0.0);
+    if (material.flags.z > 1.5 && g.weather.w < 0.5) {
+        let p = world.xyz;
+        let uv = vec2<f32>(p.x / g.params.x, 1.0 - p.z / g.params.x);
+        var lit = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;
+        if (g.blend.x < 1.0) {
+            lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
+        }
+        out.grass = vec2<f32>(sun_visibility(p) * cloud_light_ground(p, lit * 2.0), fog_amount(p));
+    }
     return out;
 }
 
-@fragment
-fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление
     // однородное, выборки в нём допустимы): трава и листва раньше платили за деталь, параметры, нормали и кубическую
     // карту, которыми не пользуются, — при 2K это половина времени видеокарты на модели.
@@ -214,19 +226,22 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // скользящему солнцу — до двух (№142: прежние постоянные 0,12 м вместе со сдвигом глубины съедали тень свеса крыши
     // на стене под ним). У полотна дороги и травы тень лежит на самой поверхности — и считается один раз (раньше —
     // дважды, 18 выборок карты теней на пиксель).
-    let grazing = 1.0 - abs(dot(vn, g.sun.xyz));
-    var shadow_at = in.world + vn * sun_texel_at(in.world) * (0.5 + 1.5 * grazing);
-    if (material.flags.w > 0.5) {
-        shadow_at = in.world;
+    var shadow_at = in.world;
+    if (material.flags.w < 0.5) {
+        let grazing = 1.0 - abs(dot(vn, g.sun.xyz));
+        shadow_at = in.world + vn * sun_texel_at(in.world) * (0.5 + 1.5 * grazing);
     }
     // Тени от облаков (№170): лежащее на земле (полотно, трава) — с маской запечённых теней лайтмапа, как сама земля.
-    var clouds = 1.0;
-    if (material.flags.w > 0.5) {
-        clouds = cloud_light_ground(in.world, ground);
-    } else {
-        clouds = cloud_light(in.world);
+    var visibility = in.grass.x;
+    if (material.flags.z < 1.5) {
+        var clouds = 1.0;
+        if (material.flags.w > 0.5) {
+            clouds = cloud_light_ground(in.world, ground);
+        } else {
+            clouds = cloud_light(in.world);
+        }
+        visibility = sun_visibility(shadow_at) * clouds;
     }
-    let visibility = sun_visibility(shadow_at) * clouds;
     var light = shade(visibility);
     var lum = 0.0;
     if (material.flags.w > 0.5) {
@@ -308,6 +323,26 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (g.lights.x > 0.5) {
         ls = light_sum(in.world, n);
     }
-    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
+    if (material.flags.z > 1.5) {
+        // Трава: `fog_and_lights` с долей тумана из вершины.
+        if (g.lights.y > 1.5) {
+            return vec4<f32>(mix(color + tex.rgb * ambient * ls, fog_color(in.world), in.grass.y), out_a);
+        }
+        return vec4<f32>(mix(color, fog_color(in.world), in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
+    }
     return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
+}
+
+@fragment
+fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return model_color(in, front);
+}
+
+// Модели в зеркальной сцене воды (`planar.rs`): подводное отсечено (`options.w`). Отдельная точка входа (№197), как у
+// земли: `discard` отсечения в общем шейдере отключал ранний тест глубины и непрозрачным моделям основного кадра.
+@fragment
+fn fs_mirror(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let color = model_color(in, front);
+    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
+    return color;
 }
