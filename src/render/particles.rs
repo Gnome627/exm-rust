@@ -309,6 +309,22 @@ impl ParticlePass {
         index
     }
 
+    /// Декали в окне с моделью (`Renderer::draw_previews`): свой буфер вершин окна, куски — (текстура из
+    /// [`load`](Self::load), первая вершина, число), как декали мира — по альфе с проверкой глубины без записи.
+    pub fn draw_decals<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, vertices: &'a wgpu::Buffer, draws: &[(usize, u32, u32)]) {
+        if draws.is_empty() {
+            return;
+        }
+        let blend = BLENDS.iter().position(|&b| b == Blend::Alpha).unwrap_or(1);
+        pass.set_pipeline(&self.pipelines[blend][0]);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        for &(texture, first, count) in draws {
+            let tex = self.bindings.get(texture).and_then(|t| t.as_ref()).unwrap_or(&self.white);
+            pass.set_bind_group(1, tex, &[]);
+            pass.draw(first..first + count, 0..1);
+        }
+    }
+
     /// Нарисовать куски кадра (глобальные данные — группа 0, уже привязаны).
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         if self.draws.is_empty() {

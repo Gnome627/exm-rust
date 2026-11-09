@@ -690,6 +690,8 @@ pub struct PartLook {
     pub cfg: usize,
     pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
     pub shift: Vec3,
+    /// Декали части в осях её модели (№204: у оригинала окно рисует узлы части с детьми, `SgDecalsNode` — ребёнок).
+    pub decals: Option<std::sync::Arc<crate::decals::Local>>,
 }
 
 /// Вид машины: части и номер версии (новый при каждой смене — окна по нему узнают, что пересобрать).
@@ -1647,6 +1649,7 @@ impl Unit {
                     let source = crate::decals::Source::new(lp, ln);
                     if crate::decals::stamp(&cat, &mut piece.decals, id, source, &model, mesh) {
                         piece.decal_log.push(id, source, mesh);
+                        self.look_dirty = true;
                         if std::env::var("EXM_DEBUG_BREAK").is_ok() {
                             let n: usize = piece.decals.iter().map(|l| l.stamps.len()).sum();
                             println!("декаль {} на {} меш {} ({}), в точке {:.2} нормаль {:.2}; у части декалей {n}", cat.names[id as usize], piece.model, mesh, model.meshes[mesh].name, lp, ln);
@@ -1723,14 +1726,21 @@ impl Unit {
     }
 
     /// Вид частей для окон с моделью: вариант групп, вмятины, сдвиг на мятой точке крепления.
-    fn make_look(&self, game: &Game) -> VehicleLook {
+    fn make_look(&mut self, game: &Game) -> VehicleLook {
+        let cat = crate::decals::catalog(game);
         let parts = self
             .parts
-            .iter()
+            .iter_mut()
             .map(|p| {
-                let cfg = p.groups.as_ref().zip(crate::breakage::model(game, &p.model)).map_or(0, |(g, m)| g.cfg(&m));
+                let model = crate::breakage::model(game, &p.model);
+                let cfg = p.groups.as_ref().zip(model.as_ref()).map_or(0, |(g, m)| g.cfg(m));
                 let dents = (!p.dents.is_empty()).then(|| std::sync::Arc::new(p.dents.clone()));
-                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift }
+                // Декали — только у части на машине: оторванная и пропавшая в окне не рисуются.
+                let decals = model
+                    .filter(|_| matches!(p.fate, Fate::Attached) && !p.decals.is_empty())
+                    .and_then(|m| crate::decals::local(&cat, &m, cfg, &mut p.decals, (!p.dents.is_empty()).then_some(&p.dents)))
+                    .map(std::sync::Arc::new);
+                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift, decals }
             })
             .collect();
         VehicleLook { rev: LOOK_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, parts }
@@ -8174,19 +8184,27 @@ impl Drive {
         self.effect(&name, at);
     }
 
-    /// Вода (`CollideVehicleAndWater`, `_TakeWaterIntoAccount`): тормозит машину, а ушедшую под
-    /// воду целиком топит — пятая часть здоровья шасси в секунду.
+    /// Вода: силы на корпус и колёса (`CollideVehicleAndWater`, `CollideWheelAndWater` — `Physics::water_forces`), а
+    /// ушедшую под воду целиком машину топит (`_TakeWaterIntoAccount`) — пятая часть здоровья шасси в секунду.
     fn water(&mut self, game: &Game, level: &Level) {
         for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
             // Вода топит машины (`Vehicle`), босс — не машина.
             let Some(unit) = self.unit(who).filter(|u| !u.dead && !u.is_boss()) else { continue };
+            let (size, drowning) = (unit.size, unit.max_health * physics::STEP * 0.2);
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
+            // Поля по отдельности: машина — из `player`/`others`, сила — в `physics`.
+            let car = match who {
+                Who::Other(i) => &self.others[i].car,
+                _ => &self.player.car,
+            };
+            let (boxes, wheels) = self.physics.water_forces(car, size);
+            if (boxes > 0 || wheels > 0) && std::env::var_os("EXM_DEBUG_WATER").is_some() {
+                println!("вода: {who:?} — коробок в воде {boxes}, колёс {wheels}, высота {:.2}", at.y);
+            }
             let surface = level.water.level_at(at.x, at.z);
             if surface <= at.y {
                 continue;
             }
-            let (size, drowning, body) = (unit.size, unit.max_health * physics::STEP * 0.2, unit.car.body());
-            self.physics.drag_car(body, size.x * size.y);
             if surface > at.y + size.y {
                 let lost = self.hurt_unit(game, level, who, 0, drowning, WATER, None, Agent::World, false, None);
                 if who == Who::Player {

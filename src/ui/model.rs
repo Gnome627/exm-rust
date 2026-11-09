@@ -129,12 +129,28 @@ enum Framing {
     Gun,
 }
 
+/// Модель окна: модель, скин, конфигурация, место в осях сборки, вмятины и декали части машины.
+struct Node {
+    model: String,
+    skin: usize,
+    cfg: usize,
+    at: Mat4,
+    dents: Option<Arc<crate::deform::Dents>>,
+    decals: Option<Arc<crate::decals::Local>>,
+}
+
+impl Node {
+    fn plain(model: String, skin: usize, cfg: usize, at: Mat4) -> Node {
+        Node { model, skin, cfg, at, dents: None, decals: None }
+    }
+}
+
 /// Окно с моделью: что в нём и как оно вращается.
 pub struct ModelWnd {
     pub wnd: usize,
     key: PathBuf,
-    /// Модели в осях сборки (у одной модели — единичная матрица): модель, скин, конфигурация, место, вмятины.
-    nodes: Vec<(String, usize, usize, Mat4, Option<Arc<crate::deform::Dents>>)>,
+    /// Модели в осях сборки (у одной модели — единичная матрица).
+    nodes: Vec<Node>,
     /// Анимация одной модели (портреты); дробные миллисекунды шага.
     anim: Option<WndAnim>,
     anim_ms: f32,
@@ -328,7 +344,7 @@ impl ModelWnd {
         self.framing = Framing::Item;
         self.hand_velocity = ITEM_HAND_VELOCITY;
         self.aabb = all;
-        self.nodes = vec![(model.to_string(), skin, cfg, Mat4::IDENTITY, None)];
+        self.nodes = vec![Node::plain(model.to_string(), skin, cfg, Mat4::IDENTITY)];
         self.anim = crate::anim::AnimInfo::new(&m).map(|info| WndAnim { clips: crate::anim::Clips::new(&m), model: m, info });
         self.placed();
         true
@@ -388,7 +404,7 @@ impl ModelWnd {
             }
         };
         let guns: Vec<usize> = spec.guns.iter().flat_map(|g| [g.base, g.barrel]).collect();
-        let mut nodes: Vec<(String, usize, usize, Mat4, Option<Arc<crate::deform::Dents>>)> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         let mut embrace = |m: &str, at: Mat4| {
             if let Some((a, b)) = geom_bounds(m) {
@@ -411,11 +427,13 @@ impl ModelWnd {
             if p.role != crate::vehicle::Role::Detail || gun {
                 embrace(&p.model, at);
             }
-            nodes.push((p.model.clone(), skin_of(&p.model), seen.map_or(0, |l| l.cfg), at, seen.and_then(|l| l.dents.clone())));
+            // Декали — у обычных частей: орудие окно берёт без детей (`AddOneNode(gun->m_Node, …, false, false)`).
+            let decals = seen.filter(|_| !gun).and_then(|l| l.decals.clone());
+            nodes.push(Node { model: p.model.clone(), skin: skin_of(&p.model), cfg: seen.map_or(0, |l| l.cfg), at, dents: seen.and_then(|l| l.dents.clone()), decals });
         }
         for w in &spec.wheels {
             embrace(&w.model, w.mount);
-            nodes.push((w.model.clone(), skin_of(&w.model), 0, w.mount, None));
+            nodes.push(Node::plain(w.model.clone(), skin_of(&w.model), 0, w.mount));
         }
         if nodes.is_empty() || lo.x > hi.x {
             self.nodes.clear();
@@ -426,7 +444,7 @@ impl ModelWnd {
         self.framing = Framing::Vehicle;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, s, cfg, at, dents)| (m, s, cfg, inv * at, dents)).collect();
+        self.nodes = nodes.into_iter().map(|n| Node { at: inv * n.at, ..n }).collect();
         self.anim = None;
         self.placed();
         true
@@ -470,7 +488,7 @@ impl ModelWnd {
         self.framing = Framing::Gun;
         self.hand_velocity = COMPLEX_HAND_VELOCITY;
         self.aabb = (lo - center, hi - center);
-        self.nodes = nodes.into_iter().map(|(m, at)| (m, 0, 0, inv * at, None)).collect();
+        self.nodes = nodes.into_iter().map(|(m, at)| Node::plain(m, 0, 0, inv * at)).collect();
         self.anim = None;
         self.placed();
         true
@@ -507,12 +525,14 @@ impl ModelWnd {
     }
 
     /// Вид части машины на модели окна с одной моделью (кабина, кузов — `ShowImageByObjId0` по самой части):
-    /// вариант групп и вмятины.
+    /// вариант групп, вмятины и декали (у оригинала — модель по имени, чистая; как и вмятины #73, — отступление,
+    /// чтобы часть в окне не расходилась с той же частью на машине).
     pub fn set_part_look(&mut self, look: &crate::drive::PartLook) {
-        if let [(model, _, cfg, _, dents)] = self.nodes.as_mut_slice() {
-            if model.eq_ignore_ascii_case(&look.model) {
-                *cfg = look.cfg;
-                *dents = look.dents.clone();
+        if let [node] = self.nodes.as_mut_slice() {
+            if node.model.eq_ignore_ascii_case(&look.model) {
+                node.cfg = look.cfg;
+                node.dents = look.dents.clone();
+                node.decals = look.decals.clone();
             }
         }
     }
@@ -556,7 +576,7 @@ impl ModelWnd {
         let items = self
             .nodes
             .iter()
-            .map(|(m, skin, cfg, at, dents)| crate::render::ViewItem { model: m.clone(), skin: *skin, cfg: *cfg, matrix: wnd * *at, bones: bones.clone(), dents: dents.clone() })
+            .map(|n| crate::render::ViewItem { model: n.model.clone(), skin: n.skin, cfg: n.cfg, matrix: wnd * n.at, bones: bones.clone(), dents: n.dents.clone(), decals: n.decals.clone() })
             .collect();
         ui.wnds[self.wnd].model = Some(WndModel { key: self.key.clone(), items, full: self.full, color: self.color });
     }

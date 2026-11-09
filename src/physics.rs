@@ -1284,13 +1284,98 @@ impl Physics {
         body.apply_impulse_at_point(Vector3::new(i.x, i.y, i.z), point, true);
     }
 
-    /// Сопротивление воды: сила против скорости, в единицах оригинала.
-    pub fn drag_car(&mut self, body: RigidBodyHandle, coeff: f32) {
-        let body = &mut self.bodies[body];
-        if body.is_dynamic() {
-            let i = -*body.linvel() * (coeff * STEP * MASS_SCALE);
-            body.apply_impulse(i, true);
+    /// Силы воды за шаг. У оригинала вода — плоские квадраты 32 м на её уровне (`Landscape::ConstructCollisionData`,
+    /// `GeomObjectWater`), коллайдер зовётся на каждую пару «геометрия — квадрат воды» с касанием, а касание есть, только
+    /// пока тело пересекает поверхность (целиком под водой — нет). Касания коллайдеры отбрасывают — вода машину не держит.
+    /// - Коробка корпуса (`CollideVehicleAndWater`): машине — сила `−v · size.y · size.x` (`size` — `GetSize` машины, не
+    ///   части), на каждую пару; три части в воде тормозят втрое.
+    /// - Колесо (`CollideWheelAndWater`): при скорости колеса от 1 м/с — сила `v · r²` **по ходу** (странность оригинала:
+    ///   вода колесо подталкивает, а не держит).
+    /// Силы — в единицах оригинала (× `MASS_SCALE`, как массы). Тела вне полной физики (дальние машины) не трогаются.
+    /// Возвращает число пар коробок и колёс с водой (для отладки и тестов).
+    pub fn water_forces(&mut self, car: &Car, size: Vec3) -> (usize, usize) {
+        let Some(water) = self.water_surface.as_ref() else { return (0, 0) };
+        let tile = crate::level::TILE;
+        // Квадраты воды, которых касается тело: по клеткам под его следом на земле, уровень — между низом и верхом.
+        let pairs = |lo: glam::Vec2, hi: glam::Vec2, bottom: f32, top: f32, round: Option<(glam::Vec2, f32)>| {
+            let mut n = 0;
+            let (c0, c1) = ((lo.x / tile).floor().max(0.0) as i64, (hi.x / tile).floor() as i64);
+            let (r0, r1) = ((lo.y / tile).floor().max(0.0) as i64, (hi.y / tile).floor() as i64);
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    let (x0, z0) = (c as f32 * tile, r as f32 * tile);
+                    let level = water.level_at(x0 + tile * 0.5, z0 + tile * 0.5);
+                    if level <= 0.0 || level <= bottom || level >= top {
+                        continue;
+                    }
+                    // Шар колеса: круг его сечения на уровне воды должен задеть квадрат.
+                    if let Some((at, radius)) = round {
+                        let d = glam::Vec2::new(at.x.clamp(x0, x0 + tile), at.y.clamp(z0, z0 + tile)) - at;
+                        if d.length_squared() > radius * radius {
+                            continue;
+                        }
+                    }
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        let chassis = &self.bodies[car.body];
+        let mut boxes = 0;
+        if chassis.is_dynamic() {
+            let p = chassis.position();
+            let m = Mat4::from_rotation_translation(
+                glam::Quat::from_xyzw(p.rotation.i, p.rotation.j, p.rotation.k, p.rotation.w),
+                Vec3::new(p.translation.x, p.translation.y, p.translation.z),
+            );
+            for &(h, _) in &car.colliders {
+                let Some(c) = self.colliders.get(h) else { continue };
+                let (Some(b), Some(local)) = (c.shape().as_cuboid(), c.position_wrt_parent()) else { continue };
+                let mid = m.transform_point3(Vec3::new(local.translation.x, local.translation.y, local.translation.z));
+                let half = Vec3::new(b.half_extents.x, b.half_extents.y, b.half_extents.z);
+                let r = local.rotation;
+                let axes = glam::Mat3::from_mat4(m) * glam::Mat3::from_quat(glam::Quat::from_xyzw(r.i, r.j, r.k, r.w));
+                // Полуразмеры коробки по осям мира.
+                let reach = axes.x_axis.abs() * half.x + axes.y_axis.abs() * half.y + axes.z_axis.abs() * half.z;
+                boxes += pairs(
+                    glam::Vec2::new(mid.x - reach.x, mid.z - reach.z),
+                    glam::Vec2::new(mid.x + reach.x, mid.z + reach.z),
+                    mid.y - reach.y,
+                    mid.y + reach.y,
+                    None,
+                );
+            }
+            if boxes > 0 {
+                let body = &mut self.bodies[car.body];
+                let i = -*body.linvel() * (size.y * size.x * boxes as f32 * STEP * MASS_SCALE);
+                body.apply_impulse(i, true);
+            }
         }
+
+        let mut wheels = 0;
+        let wheel_bodies: Vec<(RigidBodyHandle, f32)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| {
+            ws.iter()
+                .enumerate()
+                .filter_map(|(i, w)| Some((w.as_ref()?.body, car.wheel_props.get(i).map_or(0.5, |p| p.0))))
+                .collect()
+        });
+        for (handle, radius) in wheel_bodies {
+            let Some(b) = self.bodies.get(handle) else { continue };
+            let v = *b.linvel();
+            if !b.is_dynamic() || v.norm() < 1.0 {
+                continue;
+            }
+            let t = b.position().translation;
+            let at = glam::Vec2::new(t.x, t.z);
+            let n = pairs(at - radius, at + radius, t.y - radius, t.y + radius, Some((at, radius)));
+            if n > 0 {
+                wheels += n;
+                let i = v * (radius * radius * n as f32 * STEP * MASS_SCALE);
+                self.bodies[handle].apply_impulse(i, true);
+            }
+        }
+        (boxes, wheels)
     }
 
     /// Убрать машину из мира (`Obj::Remove`): тело и его коллайдеры выключаются — ни шага, ни
@@ -3152,6 +3237,57 @@ fn heard_shift((avg, heard): &mut (f32, usize), gear: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `CollideWheelAndWater`/`CollideVehicleAndWater`: колесо, пересекающее воду, вода подталкивает по ходу (от 1 м/с),
+    /// коробку корпуса — тормозит; целиком под водой касаний нет.
+    #[test]
+    fn water_pushes_wheels_and_drags_hull_only_at_surface() {
+        use super::*;
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut car = p.add_car(&crate::vehicle::build(&game, "Sml301").unwrap(), Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        for _ in 0..120 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let water = |p: &mut Physics, metres: f32| {
+            let level = (metres / crate::level::WATER_STEP).round() as u16;
+            p.water_surface = Some(crate::level::Water { side: 16, levels: vec![level; 16 * 16] });
+        };
+        let wheels = p.wheel_bodies(car.body);
+        let go = |p: &mut Physics, speed: f32| {
+            for &h in std::iter::once(&car.body).chain(wheels.iter()) {
+                p.bodies[h].set_linvel(Vector3::new(0.0, 0.0, speed), true);
+            }
+        };
+        let (radius, wheel_y) = (car.wheel_props[0].0, p.bodies[wheels[0]].translation().y);
+
+        // Вода по нижнюю половину колёс: колёса в ней, корпус (поднят над землёй) — нет.
+        water(&mut p, wheel_y - radius * 0.5);
+        go(&mut p, 5.0);
+        let (boxes, touched) = p.water_forces(&car, Vec3::ONE);
+        assert_eq!(boxes, 0);
+        assert_eq!(touched, wheels.len(), "колёса на уровне воды");
+        assert!(p.bodies[wheels[0]].linvel().z > 5.0, "вода подталкивает колесо по ходу");
+        // Медленнее 1 м/с — силы нет.
+        go(&mut p, 0.5);
+        assert_eq!(p.water_forces(&car, Vec3::ONE).1, 0);
+        assert_eq!(p.bodies[wheels[0]].linvel().z, 0.5);
+
+        // Вода по верх колёс и выше — корпус пересекает её и тормозится.
+        water(&mut p, wheel_y + radius + 0.3);
+        go(&mut p, 5.0);
+        let (boxes, _) = p.water_forces(&car, Vec3::new(2.0, 1.5, 4.0));
+        assert!(boxes > 0, "корпус в воде");
+        assert!(p.bodies[car.body].linvel().z < 5.0, "вода тормозит корпус");
+
+        // Целиком под водой — касаний нет ни у чего.
+        water(&mut p, 40.0);
+        go(&mut p, 5.0);
+        assert_eq!(p.water_forces(&car, Vec3::ONE), (0, 0));
+        assert_eq!(p.bodies[car.body].linvel().z, 5.0);
+    }
+
     #[test]
     fn script_body_properties_keep_geometry_and_reset_motion_on_return() {
         let game = Game::open(Game::locate(None).unwrap()).unwrap();
