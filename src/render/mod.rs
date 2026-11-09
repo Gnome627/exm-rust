@@ -1311,9 +1311,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let float = wgpu::TextureSampleType::Float { filterable: true };
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[
+        let mut globals_entries = [
                 uniform_entry(0),
                 texture_entry(1, wgpu::TextureViewDimension::D2, float),
                 sampler_entry(2),
@@ -1333,7 +1331,16 @@ impl Renderer {
                 texture_entry(11, wgpu::TextureViewDimension::D2, float),
                 texture_entry(12, wgpu::TextureViewDimension::D2, float),
                 sampler_entry(13),
-            ],
+        ];
+        // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197).
+        for e in &mut globals_entries {
+            if matches!(e.binding, 1..=4 | 10..=13) {
+                e.visibility |= wgpu::ShaderStages::VERTEX;
+            }
+        }
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &globals_entries,
         });
 
         // Карта теней: массив глубин, по слою на каскад.
