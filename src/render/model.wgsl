@@ -121,8 +121,7 @@ fn vs(in: VsIn) -> VsOut {
     return out;
 }
 
-@fragment
-fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление
     // однородное, выборки в нём допустимы): трава и листва раньше платили за деталь, параметры, нормали и кубическую
     // карту, которыми не пользуются, — при 2K это половина времени видеокарты на модели.
@@ -308,6 +307,19 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (g.lights.x > 0.5) {
         ls = light_sum(in.world, n);
     }
-    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
     return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
+}
+
+@fragment
+fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return model_color(in, front);
+}
+
+// Модели в зеркальной сцене воды (`planar.rs`): подводное отсечено (`options.w`). Отдельная точка входа (№197), как у
+// земли: `discard` отсечения в общем шейдере отключал ранний тест глубины и непрозрачным моделям основного кадра.
+@fragment
+fn fs_mirror(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let color = model_color(in, front);
+    if (g.options.w > 0.0 && in.world.y < g.options.w) { discard; }
+    return color;
 }

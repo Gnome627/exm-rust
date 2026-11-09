@@ -49,15 +49,18 @@ impl Planar {
                 },
             )
         };
+        // Отражению — свои точки входа с отсечением подводного (`fs_mirror`, №197): основной кадр без `discard`.
+        let mirror = |s: &str| s.replace("fn fs(", "fn fs_main(").replace("fn fs_mirror(", "fn fs(");
+        let terrain_source = mirror(include_str!("terrain.wgsl"));
         let terrain = make(
             "земля в отражении",
-            include_str!("terrain.wgsl"),
+            &terrain_source,
             &[layouts.globals, layouts.terrain],
             &[POSITION_LAYOUT],
             false,
             None,
         );
-        let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
+        let model_source = mirror(&format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl")));
         let model = make(
             "модели в отражении",
             &model_source,
