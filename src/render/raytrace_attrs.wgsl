@@ -3,7 +3,8 @@
 // ещё и свой список индексов: прозрачные у середины треугольники вырождаются, и луч проходит сквозь кроны, как взгляд.
 struct Params {
     // Треугольников; вершина — сколько f32; начало uv в вершине (`NO_UV` — нет); первый треугольник в `tris`;
-    // индексы 32-битные (1) или 16-битные (0); писать отфильтрованные индексы (1); мип выборки цвета.
+    // индексы 32-битные (1) или 16-битные (0); писать отфильтрованные индексы (1); мип выборки цвета; шейдер Skinned
+    // (1): краска диффуза под картой деталей `detail`, как в `model.wgsl` (№229).
     count: u32,
     stride: u32,
     uv: u32,
@@ -11,7 +12,7 @@ struct Params {
     index32: u32,
     leaves: u32,
     lod: f32,
-    pad: u32,
+    skinned: u32,
 };
 const NO_UV: u32 = 0xFFFFFFFFu;
 const CUTOUT_ALPHA: f32 = 0.4;
@@ -23,6 +24,7 @@ const CUTOUT_ALPHA: f32 = 0.4;
 @group(0) @binding(4) var<storage, read_write> tris: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read_write> filtered: array<u32>;
 @group(0) @binding(6) var<uniform> params: Params;
+@group(0) @binding(7) var detail: texture_2d<f32>;
 
 fn index_at(i: u32) -> u32 {
     if (params.index32 != 0u) {
@@ -69,6 +71,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (params.uv != NO_UV) {
         let m = (uv(ia) + uv(ib) + uv(ic)) / 3.0;
         color = textureSampleLevel(tex, samp, m, params.lod);
+        if (params.skinned != 0u) {
+            let mask = textureSampleLevel(detail, samp, m, params.lod);
+            color = vec4<f32>(mix(mask.rgb, color.rgb, mask.a), 1.0);
+        }
     }
     tris[params.base + t] = vec2<u32>(oct_encode(n), pack4x8unorm(color));
     if (params.leaves != 0u) {

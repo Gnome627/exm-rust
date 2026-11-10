@@ -310,6 +310,8 @@ struct MaterialGpu {
     cutout: bool,
     /// Дерево качается (`flags.z` = 1, №171): в проходе теней — конвейером с материалом, иначе тень не пойдёт за ним.
     sway: bool,
+    /// Шейдер Skinned (`extra.y`): цвет — краска диффуза под картой деталей (`views[1]`); его берут и лучи (№229).
+    skinned: bool,
 }
 
 /// Группа привязок материала и то, из чего она собрана: при смене фильтрации текстур (`graphics::FILTERING`) её
@@ -1339,6 +1341,7 @@ impl MaterialFactory<'_> {
                 two_sided,
                 cutout,
                 sway,
+                skinned,
             }
         }
     }
