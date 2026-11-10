@@ -49,6 +49,9 @@ pub const FOG_START: f32 = 256.0;
 pub const FOG_END: f32 = 1433.6;
 /// Дальше трава не рисуется.
 const GRASS_DISTANCE: f32 = 260.0;
+/// Во сколько раз медленнее плывут облака с «Объёмными облаками» (решение пользователя 11.11.2026, №231): на скорости
+/// погоды (~90 м/с) объёмные облака заметно подрагивают — их карта пересчитывается по строкам за несколько кадров.
+const VOL_CLOUDS_DRIFT: f32 = 0.5;
 /// Радиус атмосферы из настроек движка: насколько купол неба загибается к краям.
 const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
@@ -576,6 +579,8 @@ pub struct Renderer {
     /// В этом кадре был шаг мира (ставит вызывающий перед `render`, кадр его сбрасывает): положенные по очереди
     /// средний и дальние каскады откладываются на кадр без шага — кадр с шагом и так дороже на шаг (№146).
     pub stepped: bool,
+    /// Снос облаков погоды (`Look::clouds_offset`); в шейдеры (`weather.x`) — с [`VOL_CLOUDS_DRIFT`] при объёмных.
+    clouds_offset: f32,
     shadows_drawn: bool,
     /// Дальние границы каскадов кадра (`cascade_splits` по опции); сменились — все каскады рисуются заново.
     cascade_far: Vec<f32>,
@@ -1845,6 +1850,7 @@ impl Renderer {
             cascade_cam: [None; CASCADES],
             cascade_age: [0; CASCADES],
             stepped: false,
+            clouds_offset: 0.0,
             shadows_drawn: false,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
@@ -2038,6 +2044,7 @@ impl Renderer {
         self.globals.sky = look.sky.extend(1.0).into();
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
         self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
+        self.clouds_offset = look.clouds_offset;
         self.globals.weather = [look.clouds_offset, look.shadow_transparency / 128.0, if look.shadows { 1.0 } else { 0.0 }, 0.0];
         self.background = wgpu::Color { r: look.fog.x as f64, g: look.fog.y as f64, b: look.fog.z as f64, a: 1.0 };
         self.globals.blend = [look.fade, look.stars, look.shadow_presence, 0.0];
@@ -3897,6 +3904,8 @@ impl Renderer {
         // Объёмные облака (№226): флажок сменился — карты облаков их или теней; кадр облаков под кадр. Цвет неба и
         // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
         let vol = self.graphics.vol_clouds && self.sky.is_some();
+        // Снос облаков — купол, тени от облаков и карта объёмных облаков вместе.
+        self.globals.weather[0] = self.clouds_offset * if vol { VOL_CLOUDS_DRIFT } else { 1.0 };
         if vol != self.vol_on {
             self.set_vol_clouds(vol);
         }
