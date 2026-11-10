@@ -83,6 +83,9 @@ const LIGHT_TILES: i32 = 7;
 @group(0) @binding(13) var cloud_sampler: sampler;
 // Кубическая карта окружения динамических отражений (`envcube.rs`); без них — пустая 1×1.
 @group(0) @binding(14) var env_cube: texture_cube<f32>;
+// Сетка воздуха тумана «Объёмный+» (№210, `froxel.rs`): rgb — свет воздуха от камеры до дальнего края слоя, a — доля,
+// что доходит сквозь него. Без опции — 1×1×1, и её не читают (`fog_opts.x` < 2).
+@group(0) @binding(20) var fog_volume: texture_3d<f32>;
 
 // Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).
 fn lightmap_level(uv: vec2<f32>) -> vec3<f32> {
@@ -353,6 +356,11 @@ const FOG_DENSITY: f32 = 1.2;
 // высотой — в низинах гуще, с горы даль чище) поверх линейного по расстоянию в квадрате. К концу тумана погоды оба —
 // 1 (расстояние не меньше глубины): кадр отсекает дальше него.
 fn fog_amount(world: vec3<f32>) -> f32 {
+    let v = fog_froxel(world);
+    if (v.a >= 0.0) {
+        let r = fog_range(world);
+        return 1.0 - v.a * (1.0 - r * r);
+    }
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
     let span = g.params.w - g.params.z;
     if (g.fog_opts.x < 0.5) {
@@ -382,12 +390,56 @@ fn fog_color_dir(dir: vec3<f32>) -> vec3<f32> {
     return mix(g.fog.rgb, tint, 0.4 * m);
 }
 
+// С сеткой (`fog_froxel`) цвет — такой, что `mix(c, fog_color, fog_amount)` даёт то же, что `apply_fog`.
 fn fog_color(world: vec3<f32>) -> vec3<f32> {
+    let v = fog_froxel(world);
+    if (v.a >= 0.0) {
+        let r2 = fog_range(world) * fog_range(world);
+        let haze = 1.0 - v.a * (1.0 - r2);
+        return (v.rgb * (1.0 - r2) + fog_color_dir(world - g.camera.xyz) * r2) / max(haze, 1.0e-4);
+    }
     return fog_color_dir(world - g.camera.xyz);
 }
 
+// Туман «Объёмный+»: свет воздуха до точки и доля, что доходит сквозь него, — поверх тот же край тумана погоды
+// (`range²`, как у «Объёмного»: к концу тумана всё в нём, отсечение кадра прежнее).
 fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let v = fog_froxel(world);
+    if (v.a >= 0.0) {
+        let r = fog_range(world);
+        return mix(color * v.a + v.rgb, fog_color_dir(world - g.camera.xyz), r * r);
+    }
     return mix(color, fog_color(world), fog_amount(world));
+}
+
+// Ближний край сетки воздуха, м (`froxel::NEAR`).
+const FROXEL_NEAR: f32 = 0.5;
+
+// Край тумана погоды по расстоянию: 0 — у начала, 1 — у конца.
+fn fog_range(world: vec3<f32>) -> f32 {
+    return clamp((length(world - g.camera.xyz) - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
+}
+
+// Сетка воздуха в точке (`froxel.rs`): rgb — свет воздуха до неё, a — доля, что доходит. Нет опции или точка вне кадра
+// (отражение лучом за краем экрана) — a < 0, туман по формуле «Объёмного». Без производных.
+fn fog_froxel(world: vec3<f32>) -> vec4<f32> {
+    if (g.fog_opts.x < 1.5) {
+        return vec4<f32>(-1.0);
+    }
+    let c = g.view_proj * vec4<f32>(world, 1.0);
+    if (c.w <= 1.0e-4) {
+        return vec4<f32>(-1.0);
+    }
+    let uv = vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+    if (any(uv < vec2<f32>(-0.02)) || any(uv > vec2<f32>(1.02))) {
+        return vec4<f32>(-1.0);
+    }
+    let depth = dot(world - g.camera.xyz, g.forward.xyz);
+    let far = max(g.params.w, FROXEL_NEAR * 2.0);
+    let n = f32(textureDimensions(fog_volume).z);
+    // Слой `i` хранит воздух до дальнего края слоя: глубина на `s·n` слоёв — тексель `s·n − 1`.
+    let s = log(max(depth, FROXEL_NEAR) / FROXEL_NEAR) / log(far / FROXEL_NEAR);
+    return textureSampleLevel(fog_volume, lightmap_sampler, vec3<f32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), (s * n - 0.5) / n), 0.0);
 }
 
 // Свет от земли вокруг модели — улучшенное освещение (`graphics.rs`): лайтмап × 2, четыре выборки на 2,5 м

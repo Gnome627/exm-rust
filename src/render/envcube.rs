@@ -158,6 +158,8 @@ impl EnvCube {
             let (fwd, up) = AXES[face];
             let vp = proj * Mat4::look_to_lh(center, fwd, up);
             let mut globals = scene.globals;
+            // Сетка воздуха (№210) снята с камеры кадра — здесь туман по формуле.
+            globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
             globals.view_proj = vp.to_cols_array_2d();
             globals.camera = center.extend(1.0).into();
             globals.forward = fwd.extend(0.0).into();
