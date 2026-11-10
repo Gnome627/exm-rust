@@ -56,6 +56,10 @@ pub enum Fog {
     /// светлее в сторону солнца (рассеяние вперёд). Конец тумана погоды — тот же: дальше него всё в тумане, как и
     /// у оригинала (отсечение кадра по нему не меняется).
     Volumetric,
+    /// «Ультра» (№210, решение пользователя 10.11.2026; до №211 — «Объёмный+»): тот же туман сеткой воздуха по пирамиде камеры
+    /// (`render/froxel.rs`) — с клочьями по ветру, дымкой в низинах, тенями в сиянии солнца и светом фар и фонарей в
+    /// воздухе.
+    Froxel,
 }
 
 /// Значения опции «Сглаживание» по порядку: выборок на точку (1 — выкл). У оригинала — `r_multiSamplesNum` до 8.
@@ -171,6 +175,9 @@ impl Default for Graphics {
 pub struct Choice {
     /// Ключ в `exm_profile/config.xml`; он же — номер подписи в строках движка (`strings.rs`), а `ключ.номер` — значения.
     pub key: &'static str,
+    /// Номер подписи в строках движка (`strings.rs`), `текст.номер` — значения. Обычно совпадает с ключом; свой — когда
+    /// подпись сменилась (№211): выгруженный `exm-rust_strings.xml` держит прежний текст под прежним номером.
+    pub text: &'static str,
     /// Значения по-русски (как в `strings::STRINGS`); окно показывает [`value_name`].
     pub values: &'static [&'static str],
     pub get: fn(&Graphics) -> usize,
@@ -181,7 +188,7 @@ pub struct Choice {
 
 /// Подпись значения опции в окне — из строк движка.
 pub fn value_name(c: &Choice, i: usize) -> String {
-    crate::strings::tr(&format!("{}.{i}", c.key)).to_string()
+    crate::strings::tr(&format!("{}.{i}", c.text)).to_string()
 }
 
 impl Choice {
@@ -195,20 +202,48 @@ fn always(_: usize) -> bool {
     true
 }
 
+/// Порядок строк окна — как принято в играх (решение пользователя 10.11.2026, №211): сглаживание и фильтрация,
+/// тени (детальные — строка `INLINE_ROWS` под фильтрацией, от облаков), освещение (Ground Ambient — под тенями от
+/// облаков, источники света), отражения (трассировка — под ними), вода, туман, эффекты (солнце, сумеречные лучи под
+/// ним, блум). Строка окна опции — её место в `ui::menu::GFX_SLOTS` (тот же номер).
 pub const CHOICES: &[Choice] = &[
-    Choice { key: "exm_sun", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
-    // Сразу за «Солнцем»: строки «флажок + ползунок» под ним (лучи, детальные тени — `INLINE_ROWS`) встают перед этой,
-    // так что в окне она — под «Детальными тенями» (просьба пользователя 05.11.2026).
+    Choice {
+        key: "exm_antialiasing",
+        text: "exm_antialiasing",
+        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x"],
+        get: |g| SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2),
+        set: |g, i| g.antialiasing = SAMPLE_COUNTS[i.min(SAMPLE_COUNTS.len() - 1)],
+        allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
+    },
+    Choice {
+        key: "exm_filtering",
+        text: "exm_filtering",
+        values: &["Билинейная", "Трилинейная", "Анизотропная 2x", "Анизотропная 4x", "Анизотропная 8x", "Анизотропная 16x"],
+        get: |g| (g.filtering as usize).min(FILTERING.len() - 1),
+        set: |g, i| g.filtering = i.min(FILTERING.len() - 1) as u32,
+        allowed: always,
+    },
     Choice {
         key: "exm_cloud_shadows",
+        text: "exm_cloud_shadows",
         values: &["Выкл", "Слабые", "Сильные"],
         get: |g| (g.cloud_shadows as usize).min(CLOUD_SHADOWS.len() - 1),
         set: |g, i| g.cloud_shadows = i.min(CLOUD_SHADOWS.len() - 1) as u32,
         allowed: always,
     },
+    // «Качество …» (№211): «Низкое» — как у оригинала, «Высокое» — улучшенное, «Ультра» — у тумана сетка воздуха.
+    // Подписи — свои номера строк (`text`), ключ настройки прежний: сохранённый выбор не сбивается.
+    Choice {
+        key: "exm_lights",
+        text: "gfx.quality.lights",
+        values: &["Низкое", "Высокое"],
+        get: |g| (g.lights == Lights::Improved) as usize,
+        set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
+        allowed: always,
+    },
     Choice {
         key: "exm_reflections",
-       
+        text: "exm_reflections",
         values: &["Cubemap", "Небо", "SSR", "Динамические"],
         get: |g| g.reflections as usize,
         set: |g, i| {
@@ -221,40 +256,17 @@ pub const CHOICES: &[Choice] = &[
         },
         allowed: always,
     },
-    Choice {
-        key: "exm_lights",
-       
-        values: &["Оригинальные", "Улучшенные"],
-        get: |g| (g.lights == Lights::Improved) as usize,
-        set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
-        allowed: always,
-    },
-    Choice {
-        key: "exm_antialiasing",
-       
-        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x"],
-        get: |g| SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2),
-        set: |g, i| g.antialiasing = SAMPLE_COUNTS[i.min(SAMPLE_COUNTS.len() - 1)],
-        allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
-    },
-    Choice { key: "exm_bloom", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
-    Choice {
-        key: "exm_filtering",
-       
-        values: &["Билинейная", "Трилинейная", "Анизотропная 2x", "Анизотропная 4x", "Анизотропная 8x", "Анизотропная 16x"],
-        get: |g| (g.filtering as usize).min(FILTERING.len() - 1),
-        set: |g, i| g.filtering = i.min(FILTERING.len() - 1) as u32,
-        allowed: always,
-    },
-    Choice { key: "exm_water", values: &["Оригинальная", "Улучшенная"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
+    Choice { key: "exm_water", text: "gfx.quality.water", values: &["Низкое", "Высокое"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
     Choice {
         key: "exm_fog",
-       
-        values: &["Оригинальный", "Объёмный"],
-        get: |g| (g.fog == Fog::Volumetric) as usize,
-        set: |g, i| g.fog = if i == 1 { Fog::Volumetric } else { Fog::Original },
+        text: "gfx.quality.fog",
+        values: &["Низкое", "Высокое", "Ультра"],
+        get: |g| match g.fog { Fog::Original => 0, Fog::Volumetric => 1, Fog::Froxel => 2 },
+        set: |g, i| g.fog = match i { 1 => Fog::Volumetric, 2 => Fog::Froxel, _ => Fog::Original },
         allowed: always,
     },
+    Choice { key: "exm_sun", text: "exm_sun", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
+    Choice { key: "exm_bloom", text: "exm_bloom", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
 ];
 
 impl Graphics {

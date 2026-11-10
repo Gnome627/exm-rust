@@ -58,7 +58,11 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[
             wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None }
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            // Туман частиц (`apply_fog`) читает сетку воздуха (№210) — она есть в группе, но без опции не читается.
+            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            super::super::froxel::layout_entry(),
         ] });
         let mut globals: super::super::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = glam::Mat4::IDENTITY.to_cols_array_2d();
@@ -67,8 +71,17 @@ mod tests {
         globals.params[3] = 200.0;
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None,
             contents: bytemuck::bytes_of(&globals), usage: wgpu::BufferUsages::UNIFORM });
+        let fog_sampler = device.create_sampler(&Default::default());
+        let fog = device.create_texture(&wgpu::TextureDescriptor { label: None,
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
+            .create_view(&Default::default());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&fog_sampler) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&fog) },
+            ] });
         let mut particles = ParticlePass::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &layout, 1);
         for (name, color) in [("red", [220, 40, 15, 160]), ("green", [10, 190, 80, 200])] {
             let tex = device.create_texture(&wgpu::TextureDescriptor { label: None,

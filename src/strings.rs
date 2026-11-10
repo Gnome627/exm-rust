@@ -25,9 +25,9 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_reflections.1", "Небо"),
     ("exm_reflections.2", "SSR"),
     ("exm_reflections.3", "Динамические"),
-    ("exm_lights", "Источники света"),
-    ("exm_lights.0", "Оригинальные"),
-    ("exm_lights.1", "Улучшенные"),
+    ("gfx.quality.lights", "Качество источников света"),
+    ("gfx.quality.lights.0", "Низкое"),
+    ("gfx.quality.lights.1", "Высокое"),
     ("exm_antialiasing", "Сглаживание"),
     ("exm_antialiasing.0", "Выкл"),
     ("exm_antialiasing.1", "MSAA 2x"),
@@ -44,12 +44,13 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_filtering.3", "Анизотропная 4x"),
     ("exm_filtering.4", "Анизотропная 8x"),
     ("exm_filtering.5", "Анизотропная 16x"),
-    ("exm_water", "Вода"),
-    ("exm_water.0", "Оригинальная"),
-    ("exm_water.1", "Улучшенная"),
-    ("exm_fog", "Туман"),
-    ("exm_fog.0", "Оригинальный"),
-    ("exm_fog.1", "Объёмный"),
+    ("gfx.quality.water", "Качество воды"),
+    ("gfx.quality.water.0", "Низкое"),
+    ("gfx.quality.water.1", "Высокое"),
+    ("gfx.quality.fog", "Качество тумана"),
+    ("gfx.quality.fog.0", "Низкое"),
+    ("gfx.quality.fog.1", "Высокое"),
+    ("gfx.quality.fog.2", "Ультра"),
     ("exm_cloud_shadows", "Тени от облаков"),
     ("exm_cloud_shadows.0", "Выкл"),
     ("exm_cloud_shadows.1", "Слабые"),
@@ -239,9 +240,9 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), n, "повтор номера строки");
         for c in crate::graphics::CHOICES {
-            assert!(STRINGS.iter().any(|(k, _)| *k == c.key), "{}", c.key);
+            assert!(STRINGS.iter().any(|(k, _)| *k == c.text), "{}", c.text);
             for i in 0..c.values.len() {
-                assert!(STRINGS.iter().any(|(k, _)| *k == format!("{}.{i}", c.key)), "{}.{i}", c.key);
+                assert!(STRINGS.iter().any(|(k, _)| *k == format!("{}.{i}", c.text)), "{}.{i}", c.text);
             }
         }
         let back = parse(&document(STRINGS.iter()));

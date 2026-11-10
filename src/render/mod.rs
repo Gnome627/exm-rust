@@ -11,6 +11,7 @@ mod shadowbatch;
 pub(crate) mod grasspress;
 mod contour;
 mod godrays;
+mod froxel;
 pub mod film;
 pub mod gputime;
 mod grade;
@@ -726,6 +727,9 @@ pub struct Renderer {
     ssr_camera: Option<(Mat4, Vec3, Vec3)>,
     /// Сумеречные лучи (опция «Сумеречные лучи»): марш по каскадам теней в половину кадра и сложение с кадром.
     god_rays: godrays::GodRays,
+    /// Сетка воздуха тумана «Объёмный+» (№210) и часы её шума (часы погоды, `Look::water_seconds`).
+    froxel: froxel::Froxel,
+    fog_seconds: f32,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
     contours: Vec<(usize, Vec<ContourNode>)>,
@@ -871,6 +875,7 @@ fn globals_bind_group(
     history: &wgpu::TextureView,
     lights: &lights::LightPass,
     env: &wgpu::TextureView,
+    fog: &wgpu::TextureView,
     ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
@@ -892,6 +897,7 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(clouds.1) },
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&repeat) },
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(env) },
+            wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(fog) },
     ];
     entries.extend(ray.into_iter().flat_map(|r| r.entries()));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
@@ -1360,6 +1366,7 @@ impl Renderer {
                 texture_entry(12, wgpu::TextureViewDimension::D2, float),
                 sampler_entry(13),
                 texture_entry(14, wgpu::TextureViewDimension::Cube, float),
+                froxel::layout_entry(),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
@@ -1371,6 +1378,8 @@ impl Renderer {
             if matches!(e.binding, 1..=4 | 10..=13) {
                 e.visibility |= wgpu::ShaderStages::VERTEX;
             }
+            // Сетка воздуха (№210, `froxel.rs`) набирается вычислительным шейдером с данными кадра, тенями и светом.
+            e.visibility |= wgpu::ShaderStages::COMPUTE;
         }
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
@@ -1750,7 +1759,8 @@ impl Renderer {
         // --- Вода ---
         let water_reflection = planar::Planar::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, &env_cube.view, ray.as_ref());
+        let froxel = froxel::Froxel::new(&device, &globals_layout);
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, &env_cube.view, froxel.view(), ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
         let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1897,6 +1907,8 @@ impl Renderer {
             ssr,
             ssr_camera: None,
             god_rays,
+            froxel,
+            fog_seconds: 0.0,
             contour,
             contours: Vec::new(),
             last_view: None,
@@ -1950,6 +1962,7 @@ impl Renderer {
     pub fn set_look(&mut self, look: &Look) {
         self.water.weather(look.water_waves, look.water_seconds);
         self.globals.wind = wind_term(look.water_seconds, self.globals.wind[3]);
+        self.fog_seconds = look.water_seconds;
         self.globals.sun = look.sun.extend(0.0).into();
         self.globals.ambient = look.ambient.extend(1.0).into();
         self.globals.diffuse = look.diffuse.extend(1.0).into();
@@ -2010,7 +2023,7 @@ impl Renderer {
 
     /// Группа 0 со своим буфером данных кадра (зеркало воды, грани куба окружения) и кубом `env`.
     fn globals_group(&self, buffer: &wgpu::Buffer, env: &wgpu::TextureView) -> wgpu::BindGroup {
-        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, env, self.ray.as_ref())
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, env, self.froxel.view(), self.ray.as_ref())
     }
 
     /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
@@ -2244,6 +2257,7 @@ impl Renderer {
             let half = 0.785_398_2f32 * 0.5;
             let fov_y = if px.0 >= px.1 { 2.0 * (half.tan() / aspect).atan() } else { half * 2.0 };
             let mut g = self.globals;
+            g.fog_opts[0] = g.fog_opts[0].min(1.0);
             g.view_proj = Mat4::perspective_lh(fov_y, aspect, 1.0, 1000.0).to_cols_array_2d();
             g.camera = [0.0, 0.0, 0.0, 1.0];
             g.forward = [0.0, 0.0, 1.0, 0.0];
@@ -2277,6 +2291,9 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.cloud_maps.1) },
                     wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
                     wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.env_cube.dummy) },
+                    // Сетка воздуха (№210): окно её не читает (`fog_opts.x` ≤ 1 выше), но место в группе обязано быть —
+                    // без него wgpu падал при первом показе модели в окне (№214).
+                    wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(self.froxel.view()) },
                 ]
                 .into_iter()
                 .chain(self.ray.iter().flat_map(|r| r.entries()))
@@ -3782,7 +3799,15 @@ impl Renderer {
         // нет, в ненастье втрое слабее, у горизонта гаснет.
         let sun_dir = self.sun_dir.normalize_or_zero();
         let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * if self.inclement { 0.35 } else { 1.0 } } else { 0.0 };
-        self.globals.fog_opts[0] = (self.graphics.fog == crate::graphics::Fog::Volumetric) as u8 as f32;
+        // x — 0 оригинальный, 1 объёмный, 2 «Объёмный+» (сетка воздуха, №210).
+        self.globals.fog_opts[0] = match self.graphics.fog {
+            crate::graphics::Fog::Original => 0.0,
+            crate::graphics::Fog::Volumetric => 1.0,
+            crate::graphics::Fog::Froxel => 2.0,
+        };
+        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel) {
+            self.rebuild_globals_bind();
+        }
         self.globals.fog_opts[2] = scatter;
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье небо — сплошь
@@ -3875,6 +3900,12 @@ impl Renderer {
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
+        }
+        // Сетка воздуха (№210): после теней солнца и источников, до сцены, которая её читает.
+        if self.graphics.fog == crate::graphics::Fog::Froxel {
+            let vp = Mat4::from_cols_array_2d(&self.globals.view_proj);
+            self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), self.globals.params[3], self.fog_seconds);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
         }
         lap(6, &mut self.prof);
         // Куб окружения (№208) — очередные грани до кадра; лучи (№209) — сцена кадра.

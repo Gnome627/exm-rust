@@ -395,6 +395,31 @@ impl LevelInfos {
         self.version += 1;
     }
 
+    /// `SaveSellList::GameDataLoad` (после `load_save`): список запомненных городов заново из `<SaveSellList>` — кнопка
+    /// только тем, чьи сведения есть. Узла нет — сейв движка до №213 (список не писался): список из городов с
+    /// `IsPricesPersistant` (их запомнил игрок, порядок кнопок потерян). У сейвов оригинала узел есть всегда.
+    pub fn load_saved_list(&mut self, gui: Option<&crate::formats::xml::Element>) {
+        self.saved.clear();
+        match gui.and_then(|g| g.child("SaveSellList")) {
+            Some(n) => {
+                for b in n.children_named("SaveButton") {
+                    let key = (b.attr("LevelName").unwrap_or("").to_string(), b.attr("ObjName").unwrap_or("").to_string());
+                    if self.object(&key.0, &key.1).is_some() && !self.saved.contains(&key) {
+                        self.saved.push(key);
+                    }
+                }
+            }
+            None => {
+                for (level, objects) in &self.objects {
+                    for o in objects.values().filter(|o| o.prices_persistent && o.is_town()) {
+                        self.saved.push((level.clone(), o.name.clone()));
+                    }
+                }
+            }
+        }
+        self.version += 1;
+    }
+
     /// `AddVisibilityCircleForLevel`.
     pub fn add_circle(&mut self, level: &str, origin: Vec3, radius: f32) -> bool {
         if self.size(level) == 0.0 {
@@ -659,6 +684,30 @@ mod tests {
         assert_eq!(m.vis["r1m1"].marked(), 0);
         // Неизвестная карта.
         assert!(!m.add_circle("нет", Vec3::ZERO, 100.0));
+    }
+
+    /// №213: список запомненных городов возвращается из `<SaveSellList>` сейва в порядке кнопок; кнопка без сведений
+    /// о городе пропадает (`GameDataLoad`); сейв движка без узла берёт города с `IsPricesPersistant`.
+    #[test]
+    fn saved_towns_from_save() {
+        let objects = r#"<LevelInfoManager KnownLevels="r1m1 r1m2" VisitedLevels="r1m1 r1m2"><LevelObjects>
+            <Level LevelName="r1m1"><Objects><Object Name="Bunker" FullName="Бункер" LevelName="r1m1" IsRuined="0" IsPricesPersistant="1" /></Objects></Level>
+            <Level LevelName="r1m2"><Objects>
+                <Object Name="Kef" FullName="Кеф" LevelName="r1m2" IsRuined="0" IsPricesPersistant="1" />
+                <Object Name="Gazgen" FullName="Газген" LevelName="r1m2" IsRuined="0" IsPricesPersistant="0" />
+            </Objects></Level></LevelObjects></LevelInfoManager>"#;
+        let gui = |list: &str| crate::formats::xml::parse(&format!("<GUI>{objects}{list}</GUI>")).unwrap();
+        let mut m = LevelInfos::default();
+        let g = gui(r#"<SaveSellList><SaveButton LevelName="r1m2" ObjName="Kef" /><SaveButton LevelName="r1m3" ObjName="Pesht" /><SaveButton LevelName="r1m1" ObjName="Bunker" /></SaveSellList>"#);
+        m.load_save(g.child("LevelInfoManager").unwrap());
+        m.load_saved_list(Some(&g));
+        assert_eq!(m.saved, [("r1m2".to_string(), "Kef".to_string()), ("r1m1".to_string(), "Bunker".to_string())]);
+        // Пустой узел оригинала — пустой список, даже если флаг стоит.
+        m.load_saved_list(Some(&gui("<SaveSellList />")));
+        assert!(m.saved.is_empty());
+        // Сейв движка до №213.
+        m.load_saved_list(Some(&gui("")));
+        assert_eq!(m.saved, [("r1m1".to_string(), "Bunker".to_string()), ("r1m2".to_string(), "Kef".to_string())]);
     }
 
     #[test]

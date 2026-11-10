@@ -9,9 +9,9 @@
 	<string id="exm_reflections.1" value="Sky" />
 	<string id="exm_reflections.2" value="SSR" />
 	<string id="exm_reflections.3" value="Dynamic" />
-	<string id="exm_lights" value="Light sources" />
-	<string id="exm_lights.0" value="Original" />
-	<string id="exm_lights.1" value="Enhanced" />
+	<string id="gfx.quality.lights" value="Light quality" />
+	<string id="gfx.quality.lights.0" value="Low" />
+	<string id="gfx.quality.lights.1" value="High" />
 	<string id="exm_antialiasing" value="Anti-aliasing" />
 	<string id="exm_antialiasing.0" value="Off" />
 	<string id="exm_antialiasing.1" value="MSAA 2x" />
@@ -28,12 +28,13 @@
 	<string id="exm_filtering.3" value="Anisotropic 4x" />
 	<string id="exm_filtering.4" value="Anisotropic 8x" />
 	<string id="exm_filtering.5" value="Anisotropic 16x" />
-	<string id="exm_water" value="Water" />
-	<string id="exm_water.0" value="Original" />
-	<string id="exm_water.1" value="Enhanced" />
-	<string id="exm_fog" value="Fog" />
-	<string id="exm_fog.0" value="Original" />
-	<string id="exm_fog.1" value="Volumetric" />
+	<string id="gfx.quality.water" value="Water quality" />
+	<string id="gfx.quality.water.0" value="Low" />
+	<string id="gfx.quality.water.1" value="High" />
+	<string id="gfx.quality.fog" value="Fog quality" />
+	<string id="gfx.quality.fog.0" value="Low" />
+	<string id="gfx.quality.fog.1" value="High" />
+	<string id="gfx.quality.fog.2" value="Ultra" />
 	<string id="exm_cloud_shadows" value="Cloud shadows" />
 	<string id="exm_cloud_shadows.0" value="Off" />
 	<string id="exm_cloud_shadows.1" value="Light" />

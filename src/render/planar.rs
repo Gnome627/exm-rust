@@ -150,6 +150,8 @@ impl Planar {
         let eye = mirror.transform_point3(camera.pos);
         let forward = mirror.transform_vector3(camera.forward());
         let mut globals = scene.globals;
+        // Сетка воздуха (№210) снята с камеры кадра — здесь туман по формуле.
+        globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
         globals.view_proj = vp.to_cols_array_2d();
         globals.camera = eye.extend(1.0).into();
         globals.forward = forward.extend(0.0).into();

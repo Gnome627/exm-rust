@@ -1086,6 +1086,11 @@ fn gui_node(s: &Snapshot) -> Element {
     g.children.push(qi);
     // Условные выезды городов (`TownDlg::GameDataSave`): после описаний квестов, как у оригинала.
     g.children.push(town_dlg_node(s.conditional_closing));
+    // Запомненные города карты (`SaveSellList::GameDataSave`): карта и имя по порядку кнопок.
+    let ssl = g.add(Element::new("SaveSellList"));
+    for (level, name) in &l.saved {
+        ssl.add(Element::new("SaveButton")).set("LevelName", level).set("ObjName", name);
+    }
     g.children.push(h);
     g.children.push(b);
     g.children.push(j.enc.save_xml(&j.clans));
