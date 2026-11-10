@@ -59,6 +59,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("gfx.ambient", "Ground Ambient"),
     ("gfx.god_rays", "Сумеречные лучи"),
     ("gfx.ray_tracing", "Трассировка отражений"),
+    ("gfx.vol_clouds", "Объёмные облака"),
     ("gfx.shadow_dist", "Детальные тени"),
     ("gfx.fps_limit", "Огран. FPS"),
     ("gfx.fps_bg", "В фоне"),

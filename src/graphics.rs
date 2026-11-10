@@ -131,6 +131,9 @@ pub struct Graphics {
     pub shadow_distance: u32,
     /// Тени от облаков (№170, у оригинала нет): номер в [`CLOUD_SHADOWS`] — выкл, слабые, сильные.
     pub cloud_shadows: u32,
+    /// Объёмные облака (№226, решение пользователя 10.11.2026; у оригинала — облака на куполе): флажок под «Тенями от
+    /// облаков», по умолчанию включён (решение пользователя 10.11.2026; `render/vclouds.rs`).
+    pub vol_clouds: bool,
 }
 
 /// Доля прямого солнца, которую снимает облако, по значениям опции «Тени от облаков» (`render/cloudshadow.rs`).
@@ -166,8 +169,9 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 
 impl Default for Graphics {
     fn default() -> Self {
-        // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1 }
+        // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
+        // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true }
     }
 }
 
@@ -321,9 +325,10 @@ impl Graphics {
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             "exm_ray_tracing" => self.ray_tracing = n.unwrap_or(0) != 0,
+            "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
             _ => {}
         }
-        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" {
+        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" || key == "exm_vol_clouds" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -345,6 +350,7 @@ impl Graphics {
         s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
         s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
         s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
+        s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
         s
     }
 

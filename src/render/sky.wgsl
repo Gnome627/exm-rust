@@ -4,6 +4,8 @@
 @group(1) @binding(1) var clouds_sampler: sampler;
 // Прежние облака в плавной смене времени суток: смешиваются с новыми по доле `blend.x`.
 @group(1) @binding(2) var clouds_prev: texture_2d<f32>;
+// Объёмные облака (№226, `vclouds.rs`): кадр облаков в полкадра — rgb свет облаков, a — доля неба за ними.
+@group(1) @binding(3) var clouds_vol: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -57,9 +59,46 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(mix(tint, vec3<f32>(1.0), disc * 0.6) * strength, clamp(strength, 0.0, 1.0));
 }
 
+// Объёмные облака в точке купола: rgb — их свет, a — доля неба за ними. Основная камера — карта полусферы прохода
+// (`vclouds.rs`: от середины — угол от зенита до `vclouds.y` на краю круга, по кругу — азимут); другая камера (зеркало
+// воды, куб окружения) — плоские облака на высоте купола по карте облаков.
+fn vol_clouds(in: VsOut) -> vec4<f32> {
+    var c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (g.vclouds.x < 1.5) {
+        let d = normalize(in.dir);
+        let r = acos(clamp(d.y, -1.0, 1.0)) / g.vclouds.y;
+        if (r < 1.0) {
+            let h = length(d.xz);
+            let az = select(d.xz / max(h, 1.0e-6), vec2<f32>(1.0, 0.0), h < 1.0e-6);
+            let dims = vec2<f32>(textureDimensions(clouds_vol));
+            let uv = clamp(az * r * 0.5 + 0.5, vec2<f32>(0.5) / dims, vec2<f32>(1.0) - vec2<f32>(0.5) / dims);
+            c = textureSampleLevel(clouds_vol, clouds_sampler, uv, 0.0);
+        }
+    } else {
+        let d = normalize(in.dir);
+        let t = dome_t(d, g.clouds.z);
+        if (t > 0.0) {
+            let m = cloud_map_at(g.camera.xz + d.xz * t);
+            c = vec4<f32>(m.rgb * g.sky.rgb * 2.0 * m.a, 1.0 - m.a);
+        }
+    }
+    return c;
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = mix(textureSample(clouds_prev, clouds_sampler, in.uv).rgb, textureSample(clouds, clouds_sampler, in.uv).rgb, g.blend.x);
+    if (g.vclouds.x > 0.5) {
+        // Купол — ровный цвет чистого неба текстуры погоды, облака — перед ним; солнце — за облаками.
+        let c = vol_clouds(in);
+        let s = sun(in.dir, vec3<f32>(0.0, 0.0, 1.0));
+        let color = (g.vsky.rgb * g.sky.rgb * 2.0 + s.rgb) * c.a + c.rgb;
+        let a = max(in.alpha, s.a * c.a);
+        if (g.fog_opts.x > 0.5) {
+            return vec4<f32>(mix(fog_color_dir(in.dir), color, a), 1.0);
+        }
+        return vec4<f32>(color, a);
+    }
+    let tex =mix(textureSample(clouds_prev, clouds_sampler, in.uv).rgb, textureSample(clouds, clouds_sampler, in.uv).rgb, g.blend.x);
     let s = sun(in.dir, tex);
     let a = max(in.alpha, s.a);
     if (g.fog_opts.x > 0.5) {
@@ -87,5 +126,8 @@ fn vs_stars(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2
 fn fs_stars(in: VsOut) -> @location(0) vec4<f32> {
     // Звёзды — за солнцем: диск и ореол их закрывают (облака купола здесь не известны — как в ясном небе).
     let s = sun(in.dir, vec3<f32>(0.0, 0.0, 1.0));
+    // С объёмными облаками — так же поверх купола: ночью слой звёзд оригинала закрывает облачную текстуру почти целиком,
+    // и объёмные облака под ним проступают ровно так же (пользователь 10.11.2026: «текстура облаков ночью практически
+    // прозрачной становится»).
     return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, in.alpha * g.blend.y * (1.0 - s.a));
 }
