@@ -311,7 +311,7 @@ struct Params {
     camera: [f32; 4],
     /// x, y — низ и верх слоя над камерой (по куполу), м; z, w — где купол начинает растворяться и где кончается, м.
     slab: [f32; 4],
-    /// y — ослабление на метр при наибольшей плотности (x, z, w не заняты).
+    /// x — сила солнца (0 — ночь, ненастье слабее), y — ослабление на метр при наибольшей плотности.
     light: [f32; 4],
     /// x, y — размер повтора шума формы и краёв, м; z, w — снос шума с картой, м.
     noise: [f32; 4],
@@ -361,6 +361,20 @@ fn density(p: vec3<f32>, h: f32, cover: f32, detail: bool) -> f32 {
     return d;
 }
 
+// Свет облака `lit` без пересвета (пользователь 11.11.2026: у солнца — белые пятна): до яркости облака оригинала `base`
+// как есть, выше — доля сверх неё `x` сжимается в `x / (1 + x)` запаса до белого (по наибольшему каналу, оттенок тот же).
+// Белым облако не становится, и подсветка солнцем остаётся градиентом: белые облака оригинала оставляют запаса на
+// проценты, и сжатие по абсолютному избытку клало всю освещённую сторону в плоское белое.
+fn no_glare(lit: vec3<f32>, base: vec3<f32>) -> vec3<f32> {
+    let b = max(lit.r, max(lit.g, lit.b));
+    let k = min(max(base.r, max(base.g, base.b)), 1.0);
+    if (b <= k) {
+        return lit;
+    }
+    let x = (b - k) / max(k, 1.0e-3);
+    return lit * ((k + (1.0 - k) * x / (1.0 + x)) / b);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = textureDimensions(vol_out);
@@ -386,6 +400,8 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     let t_in = dome_t(dir, vc.slab.x);
     if (t_in > 0.0 && length(dir.xz) * t_in < vc.slab.w) {
         let sun = normalize(g.sun.xyz);
+        let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
+        let sun_k = vc.light.x;
         var dists = array<f32, 3>(15.0, 55.0, 160.0);
         // Отрезки — между оболочками слоя, точка — посередине (без случайного сдвига: он давал зерно, мерцавшее при езде).
         let jitter = 0.5;
@@ -418,14 +434,16 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
                 od = od + density(q, slab_height(q), cloud_map_at(q.xz).a, false) * (s - s_prev);
                 s_prev = s;
             }
-            let sunlit = exp(-od * vc.light.y);
-            // Цвет облака купола оригинала (текстура × цвет неба × 2) — средний цвет облака: в среднем солнцем освещена
-            // половина его объёма. Свет точки — рассеянный свет погоды плюс солнце, дошедшее сквозь облако, как у моделей
-            // (ambient + diffuse × доля солнца), к среднему (ambient + diffuse / 2): освещённый бок светлее оригинала, тень —
-            // темнее, но не больше чем вдвое (пользователь 11.11.2026: своё рассеяние солнца с пиком к солнцу давало белые
-            // пятна засветки, без светотени облака плоские, а свет «не ярче оригинала» сделал их сизыми — снизу видна тень).
-            let mean = max(g.ambient.rgb + 0.5 * g.diffuse.rgb, vec3<f32>(1.0e-3));
-            let lit = m.rgb * g.sky.rgb * 2.0 * (g.ambient.rgb + g.diffuse.rgb * sunlit) / mean;
+            od = od * vc.light.y;
+            // Многократное рассеяние — второй, пологий член ослабления.
+            let ms = exp(-od) + 0.5 * exp(-od * 0.2);
+            let hf = clamp((h - vc.slab.x) / (vc.slab.y - vc.slab.x), 0.0, 1.0);
+            // Цвет облака оригинала (текстура × цвет неба × 2) — в среднем облако такое, как на куполе: рассеянный свет
+            // снизу чуть темнее, сверху светлее; солнце высветляет освещённые бока. Рассеяние солнца — равномерное во все
+            // стороны: лепесток вперёд (Хеньи — Гринстейн 0,6, у солнца ×5) давал облакам в стороне солнца пересвет
+            // (пользователь 11.11.2026).
+            let base = m.rgb * g.sky.rgb * 2.0;
+            let lit = no_glare(base * (mix(0.95, 1.25, hf) * (1.0 - 0.2 * sun_k) + tint * (sun_k * 0.5 * ms)), base);
             let a = exp(-d * vc.light.y * dt);
             light = light + trans * (1.0 - a) * lit;
             trans = trans * a;
@@ -599,9 +617,10 @@ impl VClouds {
     }
 
     /// Очередные строки карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над камерой
-    /// ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `shift` — снос узора купола, м.
+    /// ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `sun` — сила солнца;
+    /// `shift` — снос узора купола, м.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), shift: f32) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32) {
         if self.on && self.noise.is_none() {
             // Шум досчитан фоном — на видеокарту; до того облаков нет (карта пуста — небо чистое).
             let Some(ready) = noise_ready() else { return };
@@ -617,7 +636,7 @@ impl VClouds {
             grid: [period(fade.1), first as f32, stride as f32, 0.5 * (slab.0 + slab.1)],
             camera: camera.extend(1.0).into(),
             slab: [slab.0, slab.1, fade.0, fade.1],
-            light: [0.0, EXTINCTION, 0.0, 0.0],
+            light: [sun, EXTINCTION, 0.0, 0.0],
             noise: [NOISE_SCALE, DETAIL_SCALE, shift, shift],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
