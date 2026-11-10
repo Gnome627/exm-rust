@@ -615,6 +615,9 @@ pub struct Unit {
     part_effects: Vec<(String, Mat4)>,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
+    /// Убрана из мира без гибели (`vanish`, `Obj::Remove`): в отличие от разнесённой взрывом, гостям сети её гибель не
+    /// шлётся (№224).
+    vanished: bool,
     /// Действия эффектов кабины и кузова (`Vehicle::m_effectActions`): езда (`STAND1`, `MOVE1`, `MOVE2`) и фары
     /// (`RESERVED1`, `RESERVED2`).
     effect_actions: [usize; 2],
@@ -872,6 +875,7 @@ impl Unit {
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gear_sound: spec.parts.iter().find(|p| p.role == Role::Chassis).and_then(|p| game.prototype_attr(&p.prototype, "GearShiftSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
+            vanished: false,
             prototype: spec.prototype.clone(),
             camera: (spec.camera_height, spec.camera_max_dist),
             pilot: Pilot::default(),
@@ -7043,7 +7047,7 @@ impl Drive {
                 piece.fate = Fate::Gone;
             }
         }
-        (unit.dead, unit.gone) = (true, true);
+        (unit.dead, unit.gone, unit.vanished) = (true, true, true);
         self.physics.detach_trailer(&mut unit.car);
         self.physics.disable_car(&unit.car);
         if let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) {
