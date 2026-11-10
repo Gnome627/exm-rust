@@ -2305,6 +2305,9 @@ pub struct Drive {
     pub ghosts: Vec<Ghost>,
     /// Сетевая игра (`--host`/`--join`): роль, урон, катсцена хоста; без сети — `None`.
     pub net: Option<NetRole>,
+    /// Места машин игроков сети в этом мире (`netsave::Places`, `netplayers.xml` сейва хоста): прочитаны загрузкой, у
+    /// хоста дополняются ушедшими (`drop_ghost`) и пишутся в каждый его сейв (`save_game`) вместе с живыми призраками.
+    pub net_places: crate::netsave::Places,
     /// Идёт разговор (окно разговора открыто): в сети мир под ним идёт, и машина игрока стоит на тормозе (issue #21).
     pub talk_stop: bool,
     /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
@@ -2785,6 +2788,7 @@ impl Drive {
             others,
             ghosts: Vec::new(),
             net: None,
+            net_places: Default::default(),
             talk_stop: false,
             turrets,
             arms: Vec::new(),
@@ -5923,7 +5927,10 @@ impl Drive {
         let triggers = script.trigger_states();
         let sh = script.shared.borrow();
         let snapshot = self.snapshot(game, script, &sh, triggers, camera, anims, false);
-        crate::save::write(&snapshot, dir, name, screenshot)
+        crate::save::write(&snapshot, dir, name, screenshot)?;
+        drop(sh);
+        // Места машин игроков сети (`netsave::Places`): у хоста — с сейвом, у гостя и без сети — файла нет.
+        self.net_places_now().save(dir)
     }
 
     /// Что пишется о текущей карте (`ObjContainer::SaveToXML`): реестр и скрипты, а из боя — части и остовы

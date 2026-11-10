@@ -63,11 +63,13 @@ pub struct Net {
     /// поломки ломаемых объектов от гостей.
     ops: Vec<(String, Vec<net::Op>)>,
     broke: Vec<(u32, bool)>,
+    /// Гость: машина снимка стоит на своём месте из мира хоста (`netsave::personalize`) — к хосту не переставлять.
+    pub own_place: bool,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new() }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false }
     }
 
     /// Часы сессии, секунды.
@@ -117,7 +119,9 @@ impl Net {
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
         // Объекты мира из снимка хоста — с номерами хоста (`netops`).
         if fresh {
-            role.op_base = drive.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.len() as i32);
+            // Своё место из мира хоста — к хосту не переставляться (`join_near_host`).
+            role.near_host = !self.session.is_host() && self.own_place;
+            role.op_base =drive.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.len() as i32);
             // Ящики снимка — хостовые (`netchest::adopt`, №221).
             if !self.session.is_host() {
                 if let Some(s) = drive.script.as_ref() {

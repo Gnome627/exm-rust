@@ -239,7 +239,10 @@ impl Drive {
         if self.player.dead || self.in_town.is_some() || role.pass_pinned {
             return;
         }
-        self.net.as_mut().unwrap().place_in = None;
+        // Присланное место — и вход к хосту (`join_near_host` после него не нужен).
+        let role = self.net.as_mut().unwrap();
+        role.place_in = None;
+        role.near_host = true;
         let own = [self.player.car.body()];
         let m = Mover { size: self.player.size, radius: self.player.radius, except: &own };
         let face = Quat::from_rotation_y(yaw.to_radians());
