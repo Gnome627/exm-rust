@@ -107,14 +107,17 @@ impl Drive {
     /// Ломаемый объект расстановки сменил состояние: хост — гостям действием, гость — хосту (`Broke`). Пришедшее по сети
     /// обратно не идёт.
     pub(super) fn net_op_placement(&mut self, placement: usize, removed: bool) {
+        let number = self.net_keys.placement(placement);
         let Some(n) = self.net.as_mut() else { return };
         if n.remote_breaks.remove(&(placement, removed)) {
             return;
         }
+        // По сети — номер ключа объекта, а не индекс расстановки (№221).
+        let Some(number) = number else { return };
         if n.host {
-            n.ops_out.push(net::Op::Placement { index: placement as u32, removed });
+            n.ops_out.push(net::Op::Placement { index: number, removed });
         } else {
-            n.broke_out.push((placement as u32, removed));
+            n.broke_out.push((number, removed));
         }
     }
 
@@ -202,7 +205,7 @@ impl Drive {
                         script.borrow_mut().world.commands.push(Command::Break(own, destroyed));
                     }
                 }
-                net::Op::Placement { index, removed } => self.net_break_placement(index as usize, removed),
+                net::Op::Placement { index, removed } => self.net_break_placement(index, removed),
                 net::Op::Music(m) => script.borrow_mut().music.push(m),
                 net::Op::Fading { important, by_id, text, params } => {
                     let params = params.into_iter().map(|(num, p)| if num { crate::script::MsgParam::Num(p.parse().unwrap_or(0)) } else { crate::script::MsgParam::Str(p) }).collect();
@@ -237,8 +240,9 @@ impl Drive {
     }
 
     /// Ломаемый объект расстановки по сети: сорвать или убрать, если он ещё не в таком состоянии (обломки, эффект,
-    /// провода — как у своего, `sync_breakables`); обратно в сеть не идёт.
-    pub fn net_break_placement(&mut self, placement: usize, removed: bool) {
+    /// провода — как у своего, `sync_breakables`); обратно в сеть не идёт. `number` — сетевой номер (`netkeys`).
+    pub fn net_break_placement(&mut self, number: u32, removed: bool) {
+        let Some(placement) = self.net_keys.placement_index(number) else { return };
         let Some(state) = self.physics.breakable_states().into_iter().find(|b| b.0 == placement).map(|b| b.1) else { return };
         let want = if removed { 2 } else { 1 };
         if state >= want {

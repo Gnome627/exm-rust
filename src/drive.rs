@@ -31,6 +31,7 @@ mod netpass;
 mod netplace;
 mod netops;
 mod netturrets;
+mod netkeys;
 mod nodes;
 mod refit;
 mod distance;
@@ -2350,6 +2351,8 @@ pub struct Drive {
     rope_links: HashMap<String, Vec<i32>>,
     /// Здоровье турелей (по `Level::targets`).
     target_health: Vec<f32>,
+    /// Сетевые номера турелей и ломаемых (№221: индексы уровня у хоста и гостя разные).
+    net_keys: netkeys::NetKeys,
     kills: Vec<Kill>,
     projectiles: Vec<Projectile>,
     waves: Vec<Wave>,
@@ -2797,6 +2800,7 @@ impl Drive {
             broken_wires: HashSet::new(),
             rope_links: HashMap::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
+            net_keys: netkeys::NetKeys::new(level),
             kills: Vec::new(),
             projectiles: Vec::new(),
             waves: Vec::new(),

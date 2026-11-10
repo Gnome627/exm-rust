@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 20;
+pub const VERSION: u16 = 21;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -243,18 +243,19 @@ pub struct Damage {
     pub decal: Option<u16>,
 }
 
-/// Ключ урона по турели (`Damage::key`): этот бит и номер турели карты (`Level::targets`). Турели живут у хоста — урон
+/// Ключ урона по турели (`Damage::key`): этот бит и сетевой номер турели (`drive/netkeys.rs`, №221: не индекс
+/// `Level::targets` — у хоста и гостя он разный). Турели живут у хоста — урон
 /// гостя по ним идёт ему.
 pub const TURRET_KEY: u32 = 1 << 30;
 
 /// Турелей в `Turrets` не больше стольких (рядом с гостями их единицы).
 pub const MAX_TURRETS: usize = 64;
 
-/// Турель хоста для гостей (`drive/ghosts.rs`): номер карты, куда целится, стреляет ли, здоровье. Гость стреляет своей
+/// Турель хоста для гостей (`drive/ghosts.rs`): сетевой номер (`drive/netkeys.rs`), куда целится, стреляет ли, здоровье. Гость стреляет своей
 /// копией туда же — вхолостую: по нему бьют пули хоста.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurretState {
-    pub target: u16,
+    pub target: u32,
     pub aim: [f32; 3],
     pub firing: bool,
     pub health: f32,
@@ -317,7 +318,7 @@ pub enum Op {
     Next { id: i32, action: u16, next: Option<u16> },
     /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта.
     Break { id: i32, destroyed: bool },
-    /// Ломаемый объект расстановки сорван или убран (номер расстановки карты).
+    /// Ломаемый объект расстановки сорван или убран (сетевой номер — `drive/netkeys.rs`, не индекс расстановки).
     Placement { index: u32, removed: bool },
     /// `PlayCustomMusic` (`None` — `StopPlayingCustomMusic`).
     Music(Option<String>),
@@ -331,7 +332,7 @@ pub enum Op {
     /// Деньги игроку от скрипта хоста (`Player:AddMoney` > 0 — награды сюжетных и дополнительных квестов; issue #34:
     /// награда всем, списания — только у хоста): каждый гость — себе.
     Money { amount: i32 },
-    /// Турель карты разрушена (номер в `Level::targets`).
+    /// Турель карты разрушена (сетевой номер — `drive/netkeys.rs`).
     Turret { target: u32 },
     /// Игрок `to` убил машину группировки `belong` — его охотам (`DynamicQuestManager::ConsiderPlayerKill`) и статистике.
     Credit { to: NetId, belong: i32 },
@@ -406,7 +407,7 @@ pub enum Message {
     Ops { map: String, first: u32, ops: Vec<Op> },
     /// Гость: действия по номер `upto` включительно приняты.
     OpsAck { upto: u32 },
-    /// Гость: сорвал или убрал ломаемый объект расстановки — хост сменит его у себя и разошлёт всем.
+    /// Гость: сорвал или убрал ломаемый объект расстановки (сетевой номер) — хост сменит его у себя и разошлёт всем.
     Broke { index: u32, removed: bool },
     /// Хост: турели рядом с гостями — куда целятся, стреляют ли, здоровье (без повторов: идут потоком).
     Turrets(Vec<TurretState>),
@@ -1070,7 +1071,7 @@ impl Message {
                 let mut o = Out::new(T_TURRETS);
                 o.u8(list.len().min(MAX_TURRETS) as u8);
                 for t in list.iter().take(MAX_TURRETS) {
-                    o.u16(t.target);
+                    o.u32(t.target);
                     o.f32s(&t.aim);
                     o.u8(t.firing as u8);
                     o.f32(t.health);
@@ -1350,7 +1351,7 @@ impl Message {
                 }
                 let mut list = Vec::with_capacity(n);
                 for _ in 0..n {
-                    list.push(TurretState { target: i.u16()?, aim: i.f32s()?, firing: i.flag()?, health: i.f32()? });
+                    list.push(TurretState { target: i.u32()?, aim: i.f32s()?, firing: i.flag()?, health: i.f32()? });
                 }
                 Message::Turrets(list)
             }
