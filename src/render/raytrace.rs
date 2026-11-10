@@ -94,6 +94,8 @@ struct Part<'a> {
     stride: u32,
     uv: u32,
     texture: &'a wgpu::TextureView,
+    /// Карта деталей шейдера Skinned: краска диффуза видна по её альфе (`model.wgsl`, `extra.y`).
+    detail: Option<&'a wgpu::TextureView>,
     clamp: bool,
     cutout: bool,
     kind: u32,
@@ -107,10 +109,14 @@ struct Entry {
     _filtered: Vec<wgpu::Buffer>,
 }
 
+/// Ключ модели: буферы индексов мешей и текстуры, из которых запечён цвет треугольников (№229: смена скина даёт
+/// новые текстуры при тех же индексах — без них в ключе отражение держало прежнюю краску).
+type Key = (Vec<wgpu::Buffer>, Vec<wgpu::TextureView>);
+
 pub struct RayTrace {
     /// Модели по буферам индексов мешей: они у модели постоянны, а вершины анимированных и мятых подвижных пишутся
     /// новыми буферами (№73) — по вершинам BLAS собирался бы каждый кадр. Форма — та, что была при сборке.
-    entries: HashMap<Vec<wgpu::Buffer>, Entry>,
+    entries: HashMap<Key, Entry>,
     tlas: wgpu::Tlas,
     /// Экземпляры TLAS — сырыми записями Vulkan (`VkAccelerationStructureInstanceKHR`, 64 байта, как
     /// `tlas_instance_to_bytes` wgpu-hal): безопасный `TlasPackage` проверяет каждый экземпляр, это ~0,2 мс на тысячу.
@@ -180,6 +186,12 @@ impl RayTrace {
                     binding: 6,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
             ],
@@ -258,8 +270,8 @@ impl RayTrace {
         let mut builds: Vec<(usize, Vec<Part<'_>>)> = Vec::new();
         // Сначала — какие модели нужны и чьих BLAS нет. Экземпляр — номер ключа модели в `keys` и матрица.
         let near = |c: Vec3, rad: f32| c.distance(eye) <= radius + rad;
-        let mut keys: Vec<Vec<wgpu::Buffer>> = Vec::new();
-        let mut key_of: HashMap<Vec<wgpu::Buffer>, usize> = HashMap::new();
+        let mut keys: Vec<Key> = Vec::new();
+        let mut key_of: HashMap<Key, usize> = HashMap::new();
         let mut instances: Vec<(usize, [f32; 12])> = Vec::new();
         let mut parts_of: Vec<(usize, Vec<Part<'_>>)> = Vec::new();
         fn model_parts(m: &ModelGpu) -> Vec<Part<'_>> {
@@ -275,6 +287,7 @@ impl RayTrace {
                         stride: MODEL_STRIDE,
                         uv: MODEL_UV,
                         texture: &mat.bind_group.views[0],
+                        detail: mat.skinned.then_some(&mat.bind_group.views[1]),
                         clamp: mat.bind_group.clamp,
                         cutout: mat.cutout,
                         kind: if mat.sway { PLANT } else { 0 },
@@ -283,7 +296,7 @@ impl RayTrace {
                 .collect()
         }
         // Номер ключа и нужна ли ему сборка (новый в кадре и без готового BLAS).
-        let mut intern = |key: Vec<wgpu::Buffer>, entries: &HashMap<Vec<wgpu::Buffer>, Entry>| -> (usize, bool) {
+        let mut intern = |key: Key, entries: &HashMap<Key, Entry>| -> (usize, bool) {
             if let Some(&i) = key_of.get(&key) {
                 return (i, false);
             }
@@ -293,7 +306,17 @@ impl RayTrace {
             keys.push(key);
             (i, build)
         };
-        let model_key = |m: &ModelGpu| m.meshes.iter().map(|mesh| mesh.indices.clone()).collect::<Vec<_>>();
+        let model_key = |m: &ModelGpu| -> Key {
+            let mut textures = Vec::new();
+            for mesh in &m.meshes {
+                let mat = &m.materials[mesh.material];
+                textures.push(mat.bind_group.views[0].clone());
+                if mat.skinned {
+                    textures.push(mat.bind_group.views[1].clone());
+                }
+            }
+            (m.meshes.iter().map(|mesh| mesh.indices.clone()).collect(), textures)
+        };
         // Статика — с запасом `STATIC_MOVE` к дальности, чтобы за время до пересчёта ничего не выпало.
         if self.statics_at.is_none_or(|(at, frame)| at.distance(eye) > STATIC_MOVE || self.frame - frame >= STATIC_FRAMES) {
             let reach = radius + STATIC_MOVE;
@@ -359,12 +382,13 @@ impl RayTrace {
                     stride: MODEL_STRIDE,
                     uv: MODEL_UV,
                     texture: &batch.bind_group.views[0],
+                    detail: None,
                     clamp: batch.bind_group.clamp,
                     cutout: false,
                     kind: 0,
                 }]
             };
-            let (k, build) = intern(vec![batch.indices.clone()], &self.entries);
+            let (k, build) = intern((vec![batch.indices.clone()], vec![batch.bind_group.views[0].clone()]), &self.entries);
             if build {
                 parts_of.push((k, parts()));
             }
@@ -379,12 +403,13 @@ impl RayTrace {
                 stride: 3,
                 uv: NO_UV,
                 texture: &r.textures.white,
+                detail: None,
                 clamp: true,
                 cutout: false,
                 kind: TERRAIN,
             }]
         };
-        let (k, build) = intern(vec![r.terrain_indices.clone()], &self.entries);
+        let (k, build) = intern((vec![r.terrain_indices.clone()], Vec::new()), &self.entries);
         if build {
             parts_of.push((k, terrain()));
         }
@@ -572,7 +597,7 @@ impl RayTrace {
         if count == 0 {
             return;
         }
-        let params: [u32; 8] = [count, p.stride, p.uv, self.tris_used, p.index32 as u32, out.is_some() as u32, COLOR_LOD.to_bits(), 0];
+        let params: [u32; 8] = [count, p.stride, p.uv, self.tris_used, p.index32 as u32, out.is_some() as u32, COLOR_LOD.to_bits(), p.detail.is_some() as u32];
         let uniform = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM });
         let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -585,6 +610,7 @@ impl RayTrace {
                 wgpu::BindGroupEntry { binding: 4, resource: self.tris.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: out.unwrap_or(&self.dummy).as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(p.detail.unwrap_or(&r.textures.white)) },
             ],
         });
         let groups = count.div_ceil(64);
