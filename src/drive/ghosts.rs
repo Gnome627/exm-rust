@@ -85,7 +85,8 @@ pub struct NetRole {
     /// Гость: машина хоста погибла — ждём, пока он загрузит игру или начнёт сначала (issue #34): своя машина
     /// закреплена и неуязвима.
     pub host_dead: bool,
-    near_host: bool,
+    /// Гость стоит у хоста или на своём месте (`netsave::personalize` — место из мира хоста): `join_near_host` не нужен.
+    pub near_host: bool,
     /// Машины не-хостов спрятаны катсценой хоста.
     cine_hide: bool,
     /// Гость: сообщение панели хоста, чей голос уже запрошен (-1 — нет).
@@ -149,6 +150,22 @@ pub struct NetOut {
     pub turrets: Vec<net::TurretState>,
     /// Хост: места, что поставили скрипты (`Place::forced`).
     pub forced: Vec<(net::NetId, [f32; 3], f32)>,
+}
+
+/// Место машины игрока по его позе — в места карты `map` (`netsave::Places`): поза с другой карты не в счёт, места
+/// другой карты — прочь; мёртвый — места нет (войдёт к хосту, как возродившийся).
+fn merge_place(places: &mut crate::netsave::Places, map: &str, p: &net::Pose) {
+    if !p.map.eq_ignore_ascii_case(map) {
+        return;
+    }
+    if !places.map.eq_ignore_ascii_case(map) {
+        *places = crate::netsave::Places { map: map.to_string(), cars: Vec::new() };
+    }
+    if p.alive {
+        places.set(p.id.as_str(), p.pos, p.rot);
+    } else {
+        places.cars.retain(|c| c.0 != p.id.as_str());
+    }
 }
 
 pub struct Ghost {
@@ -495,9 +512,40 @@ impl Drive {
     }
 
     fn drop_ghost(&mut self, id: net::NetId) {
+        // Хост: где ушедший стоял — вернётся туда же (`net_places`).
+        if self.net.as_ref().is_some_and(|r| r.host) {
+            let last = self.ghosts.iter().find(|g| g.id == id && g.key == 0 && !g.gone).and_then(|g| g.last()).cloned();
+            if let Some(p) = last {
+                self.remember_net_place(&p);
+            }
+        }
         for g in self.ghosts.iter_mut().filter(|g| g.id == id) {
             g.gone = true;
         }
+    }
+
+    /// Хост: место машины игрока по его позе — в `net_places` (`merge_place`).
+    fn remember_net_place(&mut self, p: &net::Pose) {
+        let Some(map) = self.net_map() else { return };
+        merge_place(&mut self.net_places, &map, p);
+    }
+
+    fn net_map(&self) -> Option<String> {
+        self.script.as_ref().map(|s| s.shared.borrow().world.level_name.clone())
+    }
+
+    /// Места машин игроков для сейва: у хоста — запомненные (загрузкой, ушедшие) и нынешние призраки; у гостя и без
+    /// сети — пусто (мир гостя — не мир сессии).
+    pub fn net_places_now(&self) -> crate::netsave::Places {
+        let (Some(map), true) = (self.net_map(), self.net.as_ref().is_none_or(|r| r.host)) else { return Default::default() };
+        let mut places = self.net_places.clone();
+        for p in self.ghosts.iter().filter(|g| g.key == 0 && !g.gone).filter_map(|g| g.last()) {
+            merge_place(&mut places, &map, p);
+        }
+        if !places.map.eq_ignore_ascii_case(&map) {
+            places.cars.clear();
+        }
+        places
     }
 
     /// Поза машины `who` для сети.
@@ -1081,6 +1129,12 @@ impl Drive {
         // Свои стартовые скрипты (конец вступления, `--skip-intro`) в первые секунды карты ставят машину на старт — после
         // них, иначе перенос затирается.
         if role.host || role.near_host || self.player.dead || self.in_town.is_some() || self.cinematic_mode() || self.clock < 2.0 {
+            return;
+        }
+        // Хост уже прислал место (`Place`: гость, ещё стоящий в машине хоста, попал в его расстановку) — встаём по нему
+        // одним переносом (`net_place_guest`), а не дважды.
+        if role.place_in.is_some() {
+            self.net.as_mut().unwrap().near_host = true;
             return;
         }
         let Some(host) = role.host_id else { return };
