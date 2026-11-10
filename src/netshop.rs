@@ -283,7 +283,12 @@ pub fn counters_node(game: &Game, world: &World, trade: Option<&(Key, i32)>) -> 
             if let Some((k, obj)) = trade.filter(|(k, obj)| k.building == b && k.counter == counter_index(c) && !items.iter().any(|it| it.2 == *obj)) {
                 items.push((k.x, k.y, *obj));
             }
-            items.sort_unstable();
+            // Сортированный прилавок (орудия и гаджеты) раскладывает предметы по порядку вставки (`_RepackItems`): гость
+            // кладёт их в порядке узла, и только порядок склада хоста даёт ему те же клетки (№223: по клеткам `(x, y)`
+            // раскладка расходилась, и хост отвечал на просьбу гостя «уже купил другой игрок»).
+            if !world.repos.get(cid).is_some_and(|r| r.sorted) {
+                items.sort_unstable();
+            }
             for (x, y, obj) in items {
                 if let Some(n) = item_node(world, obj, c, (x, y)) {
                     cn.children.push(n);
@@ -541,6 +546,49 @@ mod tests {
         let hc = host.counters[&(shop, Counter::GunsAndGadgets)];
         assert_eq!(host.repos[&hc].items.len(), before - 1, "у хоста ушёл один предмет ({log}): {}", xml::write(&trade));
         assert_eq!(text(&game, &host), text(&game, &guest), "после сделки одинаково ({log})");
+    }
+
+    /// №223: прилавок орудий и гаджетов сортированный — гость, принявший прилавки хоста, раскладывает их на те же
+    /// клетки, и хост находит каждый предмет по ключу гостя (по клеткам `(x, y)` раскладка расходилась, и просьба
+    /// купить получала отказ «уже купил другой игрок»). Потом гость покупает гаджеты — прилавки снова одинаковы.
+    #[test]
+    fn guest_counters_laid_out_as_host() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let hs = State { on: true, host: true, me: "HOST".into(), ..Default::default() };
+        for map in ["r1m2", "r2m2", "r3m1"] {
+            for seed in 1..4 {
+                let dir = game.root.join("data/maps").join(map);
+                let mut host = World::load(&game, &dir, map, 4096.0);
+                crate::towns::load(&game, &dir, &mut host, &mut Rand::new(seed));
+                let mut guest = World::load(&game, &dir, map, 4096.0);
+                crate::towns::load(&game, &dir, &mut guest, &mut Rand::new(seed + 10));
+                let mut st = State { on: true, me: "GST1".into(), ..Default::default() };
+                apply(&game, &mut guest, &mut st, &counters_node(&game, &host, None), 0.0);
+                for cid in guest.counters.values() {
+                    for it in &guest.repos[cid].items {
+                        let key = key_of(&guest, it.obj).expect("ключ");
+                        assert!(available(&game, &host, &hs, "GST1", &key), "{map}/{seed}: хост не находит {key:?}");
+                    }
+                }
+                let who = guest.host();
+                guest.add_money(who, 1000000);
+                let Some(car) = guest.player_vehicle() else { continue };
+                let Some((shop, cid)) = guest.counters.iter().filter(|((_, c), _)| *c == Counter::GunsAndGadgets).map(|(&(b, _), &cid)| (b, cid)).min() else { continue };
+                let gadget = |w: &World| w.repos[&cid].items.iter().map(|it| it.obj).find(|&o| w.get(o).is_some_and(|e| e.class == "Gadget"));
+                for _ in 0..2 {
+                    let Some(g) = gadget(&guest) else { break };
+                    let key = key_of(&guest, g).expect("ключ");
+                    assert!(available(&game, &host, &hs, "GST1", &key), "{map}/{seed}: хост не находит гаджет {key:?}");
+                    if crate::shop::buy_from_counter(&game, &mut guest, who, shop, cid, g, car, None).is_err() {
+                        break;
+                    }
+                    let trade = diff(&game, &guest, &mut st, 0.0).expect("разница");
+                    let log = apply_trade(&game, &mut host, &trade);
+                    assert_eq!(text(&game, &host), text(&game, &guest), "{map}/{seed}: после сделки одинаково ({log})");
+                }
+            }
+        }
     }
 
     /// Замки: хост берёт сам, второй на тот же предмет — отказ с ником; гость ждёт таблицы хоста.
