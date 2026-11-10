@@ -8,9 +8,9 @@
 //! 1. **Набор** (`inject`) — в каждой ячейке воздух: плотность того же тумана, что «Объёмный» (`fog_amount`: гуще к
 //!    средней высоте рельефа, `FOG_HEIGHT`/`FOG_DENSITY`), плюс низовая дымка в низинах ([`MIST_GAIN`]), обе с шумом,
 //!    который сносит ветер ([`NOISE_SCALE`], [`DRIFT`]); свет — цвет тумана погоды и сияние к солнцу (`fog_color_dir`),
-//!    сияние гасят тени каскадов и облаков (`sun_visibility`, `cloud_light`), — и свет фонарей и фар (`lights`, их
-//!    тени — `light_visibility`, пятно фары — текстура прожектора) с коэффициентом рассеяния [`LIGHT_AIR`]: ночью видны
-//!    конусы фар и ореолы фонарей. Пишет `rgb` — рассеяние × свет, `a` — ослабление на метр.
+//!    сияние гасят тени каскадов и облаков (`sun_visibility`, `cloud_light`). Пишет `rgb` — рассеяние × свет, `a` —
+//!    ослабление на метр. Свет фонарей и фар в воздухе — не здесь, а у каждой точки экрана до её глубины (`air_glow` в
+//!    `globals.wgsl`, №230): узкий ореол в толстых слоях сетки ложился на поверхность перед источником.
 //! 2. **Сложение** (`integrate`) — по каждому столбцу от камеры вглубь: в слое `i` — свет воздуха до дальнего края
 //!    слоя (`rgb`) и доля, что доходит сквозь него (`a`). Шейдеры читают его одной выборкой (`fog_froxel` в
 //!    `globals.wgsl`, привязка 20 группы 0) — `fog_amount`, `fog_color`, `apply_fog` сами берут сетку, поэтому её
@@ -30,13 +30,6 @@ pub const NEAR: f32 = 0.5;
 /// спадает в e раз — на горе её нет. Ниже средней высоты не растёт: озеро в котловине (r1m1) иначе тонуло в молоке.
 const MIST_GAIN: f32 = 0.6;
 const MIST_HEIGHT: f32 = 12.0;
-/// Рассеяние воздуха для света фонарей и фар, на метр.
-const LIGHT_AIR: f32 = 0.03;
-/// Свет источника в воздухе — ореол `h²/(d² + h²)` у самого источника, а не освещённость поверхностей: та почти ровна
-/// по всему радиусу (десятки метров), и два красных огонька у ворот r1m4 заливали красным весь склон за ними. `h`, м:
-/// огни — [`HALO_POINT`], фары (в конусе пятна) — [`HALO_SPOT`], луч фары виден метров на десять.
-const HALO_POINT: f32 = 2.5;
-const HALO_SPOT: f32 = 5.0;
 /// Размер клочьев шума, м, и сила шума (0 — ровный туман, 1 — от нуля до двойной плотности).
 const NOISE_SCALE: f32 = 45.0;
 const NOISE_AMOUNT: f32 = 0.7;
@@ -55,9 +48,9 @@ struct Params {
     forward: [f32; 4],
     /// x — ближний край, y — дальний (конец тумана), z — слоёв, w — часы, с.
     volume: [f32; 4],
-    /// x — дымка, y — рассеяние света, z — размер шума, w — сила шума.
+    /// x — дымка, y — свободно, z — размер шума, w — сила шума.
     air: [f32; 4],
-    /// xy — снос шума, м/с; z, w — ореол огней и фар в воздухе, м.
+    /// xy — снос шума, м/с; z, w — свободно.
     drift: [f32; 4],
 }
 
@@ -113,19 +106,6 @@ fn clumps(p: vec3<f32>) -> f32 {
     return max(mix(1.0, n * 2.0, fx.air.w), 0.0);
 }
 
-// Фонари и фары, достающие до группы ячеек (`inject`): список общий на группу 4×4×4 — иначе каждая из девятисот тысяч
-// ячеек перебирала бы все 128 источников кадра.
-var<workgroup> group_lights: array<u32, 128>;
-var<workgroup> group_count: atomic<u32>;
-var<workgroup> group_sphere: vec4<f32>;
-
-// Угол группы ячеек: доля экрана `uv` и слой `s`.
-fn corner(uv: vec2<f32>, s: f32) -> vec3<f32> {
-    let c = fx.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
-    let dir = normalize(c.xyz / c.w - fx.camera.xyz);
-    return fx.camera.xyz + dir * (slice_depth(s) / max(dot(dir, fx.forward.xyz), 0.05));
-}
-
 // Солнце в точке воздуха — одна выборка каскада (сравнение и так берёт четыре текселя): воздух мягкий, девять выборок
 // `sun_visibility` ему не нужны.
 fn air_sun(p: vec3<f32>) -> f32 {
@@ -142,84 +122,9 @@ fn air_sun(p: vec3<f32>) -> f32 {
     return mix(v, 1.0, smoothstep(end * 0.8, end, depth));
 }
 
-// Свет фонарей и фар группы в точке воздуха (без нормали: воздух светит во все стороны), с их тенями.
-fn air_lights(p: vec3<f32>) -> vec3<f32> {
-    let count = atomicLoad(&group_count);
-    let fade = g.lights.z;
-    let ff = clamp(1.0 - (distance(g.camera.xyz, p) - fade * 0.7) / (fade * 0.3), 0.0, 1.0);
-    if (count == 0u || ff <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    var sum = vec3<f32>(0.0);
-    for (var j = 0u; j < count; j = j + 1u) {
-        let i = group_lights[j];
-        let pos = lights[i].pos;
-        let to = pos.xyz - p;
-        let dist2 = dot(to, to);
-        let r = pos.w;
-        if (dist2 >= r * r) {
-            continue;
-        }
-        let kind = lights[i].color.w;
-        var color = lights[i].color.rgb;
-        if (kind > 0.5) {
-            let c = lights[i].vp * vec4<f32>(p, 1.0);
-            if (c.w <= 0.0) {
-                continue;
-            }
-            let uv = vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
-            if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
-                continue;
-            }
-            color = textureSampleLevel(projector_tex, lightmap_sampler, uv, i32(lights[i].info.y), 0.0).rgb * lights[i].dir.w;
-        }
-        let k = dist2 / (r * r);
-        let win = clamp(1.0 - k * k, 0.0, 1.0);
-        let h = select(fx.drift.z, fx.drift.w, kind > 0.5);
-        let e = win * win * h * h / (dist2 + h * h);
-        if (e < 0.002) {
-            continue;
-        }
-        sum = sum + color * e * light_visibility(i, p, to / max(sqrt(dist2), 0.001));
-    }
-    return sum * ff;
-}
-
 @compute @workgroup_size(4, 4, 4)
-fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = textureDimensions(scatter_out);
-    // Шар группы ячеек — по восьми углам; источники, достающие до него, — в общий список.
-    if (li == 0u) {
-        atomicStore(&group_count, 0u);
-        let a = vec2<f32>(wg.xy * 4u) / vec2<f32>(dims.xy);
-        let b = vec2<f32>(min(wg.xy * 4u + 4u, dims.xy)) / vec2<f32>(dims.xy);
-        let s0 = f32(wg.z * 4u);
-        let s1 = f32(min(wg.z * 4u + 4u, dims.z));
-        var pts = array<vec3<f32>, 8>(corner(a, s0), corner(vec2<f32>(b.x, a.y), s0), corner(vec2<f32>(a.x, b.y), s0), corner(b, s0),
-            corner(a, s1), corner(vec2<f32>(b.x, a.y), s1), corner(vec2<f32>(a.x, b.y), s1), corner(b, s1));
-        var mid = vec3<f32>(0.0);
-        for (var k = 0; k < 8; k = k + 1) {
-            mid = mid + pts[k] * 0.125;
-        }
-        var rad = 0.0;
-        for (var k = 0; k < 8; k = k + 1) {
-            rad = max(rad, distance(mid, pts[k]));
-        }
-        group_sphere = vec4<f32>(mid, rad);
-    }
-    workgroupBarrier();
-    let sphere = group_sphere;
-    let total = u32(g.lights.x);
-    // Группа целиком дальше конца затухания источников — свет в ней не нужен.
-    if (distance(sphere.xyz, g.camera.xyz) - sphere.w < g.lights.z) {
-        for (var i = li; i < total; i = i + 64u) {
-            let pos = lights[i].pos;
-            if (distance(pos.xyz, sphere.xyz) < pos.w + sphere.w) {
-                group_lights[atomicAdd(&group_count, 1u)] = i;
-            }
-        }
-    }
-    workgroupBarrier();
     if (any(id >= dims)) {
         return;
     }
@@ -237,8 +142,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) w
     if (any(glow != vec3<f32>(0.0))) {
         lit = lit + glow * air_sun(p) * cloud_light(p);
     }
-    let lamps = air_lights(p) * fx.air.y * clump;
-    textureStore(scatter_out, id, vec4<f32>(lit * sigma + lamps, sigma));
+    textureStore(scatter_out, id, vec4<f32>(lit * sigma, sigma));
 }
 "#;
 
@@ -409,8 +313,8 @@ impl Froxel {
             camera: camera.extend(1.0).into(),
             forward: forward.extend(0.0).into(),
             volume: [NEAR, far.max(NEAR * 2.0), SIZE.2 as f32, seconds],
-            air: [MIST_GAIN, LIGHT_AIR, NOISE_SCALE, NOISE_AMOUNT],
-            drift: [DRIFT[0], DRIFT[1], HALO_POINT, HALO_SPOT],
+            air: [MIST_GAIN, 0.0, NOISE_SCALE, NOISE_AMOUNT],
+            drift: [DRIFT[0], DRIFT[1], 0.0, 0.0],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let (inject_bind, integrate_bind) = self.binds.get_or_insert_with(|| {

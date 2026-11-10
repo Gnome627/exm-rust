@@ -385,7 +385,7 @@ const FOG_DENSITY: f32 = 1.2;
 // высотой — в низинах гуще, с горы даль чище) поверх линейного по расстоянию в квадрате. К концу тумана погоды оба —
 // 1 (расстояние не меньше глубины): кадр отсекает дальше него.
 fn fog_amount(world: vec3<f32>) -> f32 {
-    let v = fog_froxel(world);
+    let v = fog_volume_at(world);
     if (v.a >= 0.0) {
         let r = fog_range(world);
         return 1.0 - v.a * (1.0 - r * r);
@@ -421,8 +421,18 @@ fn fog_color_dir(dir: vec3<f32>) -> vec3<f32> {
 
 // С сеткой (`fog_froxel`) цвет — такой, что `mix(c, fog_color, fog_amount)` даёт то же, что `apply_fog`.
 fn fog_color(world: vec3<f32>) -> vec3<f32> {
-    let v = fog_froxel(world);
+    let v = fog_volume_at(world);
     if (v.a >= 0.0) {
+        return fog_color_glow(world, air_glow(world));
+    }
+    return fog_color_dir(world - g.camera.xyz);
+}
+
+// `fog_color` со светом фонарей в воздухе, посчитанным заранее (трава — по вершине).
+fn fog_color_glow(world: vec3<f32>, glow: vec3<f32>) -> vec3<f32> {
+    var v = fog_volume_at(world);
+    if (v.a >= 0.0) {
+        v = vec4<f32>(v.rgb + glow, v.a);
         let r2 = fog_range(world) * fog_range(world);
         let haze = 1.0 - v.a * (1.0 - r2);
         return (v.rgb * (1.0 - r2) + fog_color_dir(world - g.camera.xyz) * r2) / max(haze, 1.0e-4);
@@ -449,9 +459,139 @@ fn fog_range(world: vec3<f32>) -> f32 {
     return clamp((length(world - g.camera.xyz) - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
 }
 
-// Сетка воздуха в точке (`froxel.rs`): rgb — свет воздуха до неё, a — доля, что доходит. Нет опции или точка вне кадра
-// (отражение лучом за краем экрана) — a < 0, туман по формуле «Объёмного». Без производных.
+// Сетка воздуха в точке (`froxel.rs`) со светом фонарей и фар в воздухе до неё (`air_glow`): rgb — свет воздуха до
+// неё, a — доля, что доходит. Нет опции или точка вне кадра (отражение лучом за краем экрана) — a < 0, туман по
+// формуле «Объёмного». Без производных.
 fn fog_froxel(world: vec3<f32>) -> vec4<f32> {
+    let v = fog_volume_at(world);
+    if (v.a < 0.0) {
+        return v;
+    }
+    return vec4<f32>(v.rgb + air_glow(world), v.a);
+}
+
+// Рассеяние воздуха для света фонарей и фар, на метр, и ореол `h²/(d² + h²)` у источника, м: огни и фары (в конусе
+// пятна). Ореол, а не освещённость поверхностей: та почти ровна по всему радиусу, и два красных огонька у ворот r1m4
+// заливали красным весь склон за ними (№210).
+const AIR_LIGHT: f32 = 0.03;
+const AIR_HALO_POINT: f32 = 2.5;
+const AIR_HALO_SPOT: f32 = 5.0;
+// Выборок ореола вдоль луча: у огня цвет во все стороны один — одна (окно и тень — в середине ореола), у фары — две
+// (пятно конуса). Три на каждый давали траве (десятки слоёв на точку) +1,6 мс видеокарты в 2K.
+const AIR_SAMPLES_POINT: u32 = 1u;
+const AIR_SAMPLES_SPOT: u32 = 2u;
+
+// Свет фонарей и фар в воздухе от камеры до точки — для каждой точки экрана до её глубины, а не из сетки (№230): слой
+// сетки на 50–100 м толщиной 6–12 м, свет в нём размазан по всей толщине, и ореол фонаря позади дороги ложился на
+// дорогу перед ним, когда оба попадали в один слой, — пятно у фонаря гасло и появлялось с расстоянием камеры.
+// Ореол вдоль луча интегрируется точно: выборки — равномерно по `atan` (по значимости ореола), в каждой — окно радиуса,
+// пятно фары, тень источника (одна выборка) и затухание от камеры; ослабление туманом — до ближайшей к источнику точки.
+// Клочьев шума у света нет (у сетки они множили его, в среднем на 1).
+fn air_glow(world: vec3<f32>) -> vec3<f32> {
+    let count = u32(g.lights.x);
+    let ray = world - g.camera.xyz;
+    let len = length(ray);
+    if (count == 0u || len < 1.0e-3) {
+        return vec3<f32>(0.0);
+    }
+    let dir = ray / len;
+    let fade = g.lights.z;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let pos = lights[i].pos;
+        let r = pos.w;
+        let rel = pos.xyz - g.camera.xyz;
+        let t0 = dot(rel, dir);
+        let b2 = max(dot(rel, rel) - t0 * t0, 0.0);
+        // Луч не входит в радиус источника или источник целиком позади камеры либо за точкой.
+        if (b2 >= r * r || t0 < -r || t0 > len + r) {
+            continue;
+        }
+        let kind = lights[i].color.w;
+        let h = select(AIR_HALO_POINT, AIR_HALO_SPOT, kind > 0.5);
+        let samples = select(AIR_SAMPLES_POINT, AIR_SAMPLES_SPOT, kind > 0.5);
+        let c = sqrt(b2 + h * h);
+        let a0 = atan(-t0 / c);
+        let a1 = atan((len - t0) / c);
+        // ∫ h²/((t − t0)² + c²) dt = h²/c · Δatan; на выборку — его доля.
+        let total = h * h / c * (a1 - a0);
+        if (total < 0.002) {
+            continue;
+        }
+        let part = total / f32(samples);
+        let near = g.camera.xyz + dir * clamp(t0, 0.0, len);
+        let through = max(fog_volume_at(near).a, 0.0);
+        var light = vec3<f32>(0.0);
+        for (var s = 0u; s < samples; s = s + 1u) {
+            let t = t0 + c * tan(mix(a0, a1, (f32(s) + 0.5) / f32(samples)));
+            let p = g.camera.xyz + dir * t;
+            let to = pos.xyz - p;
+            let k = dot(to, to) / (r * r);
+            if (k >= 1.0) {
+                continue;
+            }
+            let ff = clamp(1.0 - (t - fade * 0.7) / (fade * 0.3), 0.0, 1.0);
+            if (ff <= 0.0) {
+                continue;
+            }
+            var color = lights[i].color.rgb;
+            if (kind > 0.5) {
+                let q = lights[i].vp * vec4<f32>(p, 1.0);
+                if (q.w <= 0.0) {
+                    continue;
+                }
+                let uv = vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
+                if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+                    continue;
+                }
+                color = textureSampleLevel(projector_tex, lightmap_sampler, uv, i32(lights[i].info.y), 0.0).rgb * lights[i].dir.w;
+            }
+            let win = 1.0 - k * k;
+            light = light + color * (win * win * ff * air_light_visibility(i, p));
+        }
+        sum = sum + light * (part * through);
+    }
+    return sum * AIR_LIGHT;
+}
+
+// Доля света источника `i` в точке воздуха — одна выборка его карты теней (сравнение и так берёт четыре текселя), как
+// солнце в воздухе (`air_sun`): девять выборок `light_visibility` воздуху не нужны.
+fn air_light_visibility(i: u32, world: vec3<f32>) -> f32 {
+    let info = lights[i].info;
+    if (info.x < 0.0) {
+        return 1.0;
+    }
+    var layer = i32(info.x);
+    let d = world - lights[i].pos.xyz;
+    if (lights[i].color.w < 0.5) {
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) {
+            layer = layer + select(1, 0, d.x > 0.0);
+        } else if (a.y >= a.z) {
+            layer = layer + select(3, 2, d.y > 0.0);
+        } else {
+            layer = layer + select(5, 4, d.z > 0.0);
+        }
+    }
+    let c = light_faces[layer] * vec4<f32>(world, 1.0);
+    if (c.w <= 0.0) {
+        return 1.0;
+    }
+    let q = c.xyz / c.w;
+    if (q.z <= 0.0 || q.z >= 1.0) {
+        return 1.0;
+    }
+    let atlas = vec2<f32>(textureDimensions(light_shadows));
+    let tile = atlas.x / f32(LIGHT_TILES);
+    let corner = vec2<f32>(f32(layer % LIGHT_TILES), f32(layer / LIGHT_TILES));
+    let edge = 1.5 / tile;
+    let t = clamp(vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5), vec2<f32>(edge), vec2<f32>(1.0 - edge));
+    return textureSampleCompareLevel(light_shadows, shadow_sampler, (corner + t) * tile / atlas, q.z);
+}
+
+// Сетка воздуха в точке без света источников: rgb — свет воздуха до неё, a — доля, что доходит; нет опции или точка
+// вне кадра — a < 0. Её читает и вершинный шейдер (трава).
+fn fog_volume_at(world: vec3<f32>) -> vec4<f32> {
     if (g.fog_opts.x < 1.5) {
         return vec4<f32>(-1.0);
     }

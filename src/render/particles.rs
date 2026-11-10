@@ -63,6 +63,13 @@ mod tests {
             wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             super::super::froxel::layout_entry(),
+            // Свет фонарей в воздухе (`air_glow`, №230) — источники и их тени; источников нет, не читаются.
+            wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            super::super::lights::layout_entries()[0],
+            super::super::lights::layout_entries()[1],
+            super::super::lights::layout_entries()[2],
+            super::super::lights::layout_entries()[3],
         ] });
         let mut globals: super::super::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = glam::Mat4::IDENTITY.to_cols_array_2d();
@@ -76,11 +83,24 @@ mod tests {
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
             dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
             .create_view(&Default::default());
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor { compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
+        let storage = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let texture = |dimension, format, layers| device.create_texture(&wgpu::TextureDescriptor { label: None,
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            dimension, format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
+            .create_view(&wgpu::TextureViewDescriptor { dimension: Some(layers), ..Default::default() });
+        let atlas = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Depth32Float, wgpu::TextureViewDimension::D2);
+        let projectors = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureViewDimension::D2Array);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&fog_sampler) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&fog) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&compare) },
+                wgpu::BindGroupEntry { binding: 6, resource: storage.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: storage.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&atlas) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&projectors) },
             ] });
         let mut particles = ParticlePass::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &layout, 1);
         for (name, color) in [("red", [220, 40, 15, 160]), ("green", [10, 190, 80, 200])] {

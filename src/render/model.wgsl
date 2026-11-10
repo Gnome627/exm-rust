@@ -50,6 +50,9 @@ struct VsOut {
     // Трава (№197, решение пользователя 09.11.2026): x — доля солнца (тень × облака), y — доля тумана, посчитанные по
     // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
     @location(5) grass: vec2<f32>,
+    // Трава: свет фонарей и фар в воздухе до вершины (`air_glow`, №230) — по вершине по той же причине: в каждом
+    // слое травинок он стоил +1,5 мс видеокарты в 2K. Лист привязан к миру, поэтому от камеры он не «дышит».
+    @location(6) glow: vec3<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -122,7 +125,11 @@ fn vs(in: VsIn) -> VsOut {
     out.uv1 = in.uv1;
     out.color = in.color;
     out.grass = vec2<f32>(1.0, 0.0);
+    out.glow = vec3<f32>(0.0);
     if (material.flags.z > 1.5 && g.weather.w < 0.5) {
+        if (fog_volume_at(world.xyz).a >= 0.0) {
+            out.glow = air_glow(world.xyz);
+        }
         let p = world.xyz;
         let uv = vec2<f32>(p.x / g.params.x, 1.0 - p.z / g.params.x);
         var lit = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;
@@ -189,10 +196,11 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
         ls = light_sum(in.world, n);
     }
     // `fog_and_lights` с долей тумана из вершины.
+    let fog = fog_color_glow(in.world, in.glow);
     if (g.lights.y > 1.5) {
-        return vec4<f32>(mix(color + tex.rgb * ls, fog_color(in.world), in.grass.y), out_a);
+        return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y), out_a);
     }
-    return vec4<f32>(mix(color, fog_color(in.world), in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
+    return vec4<f32>(mix(color, fog, in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
 }
 
 // Лайтмап — после отбрасывания, с производными, взятыми до него: мип тот же, что у
