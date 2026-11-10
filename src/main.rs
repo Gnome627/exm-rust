@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.6.3";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.6.4";
 
 mod camera;
 mod cinematic;
@@ -1397,6 +1397,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             t.collect(&renderer.device);
                             renderer.gpu_timer = Some(t);
                         }
+                        if let Some(mut o) = renderer.overdraw.take() {
+                            o.collect(&renderer.device);
+                            renderer.overdraw = Some(o);
+                        }
                         let (disk_ms, disk) = perf::take();
                         let work: f64 = f[..5].iter().sum();
                         if work > 8.0 {
@@ -1433,6 +1437,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     if let Some(t) = renderer.gpu_timer.as_ref() {
                         let parts: Vec<String> = t.report().iter().map(|(l, ms)| format!("{l} {ms:.2}")).collect();
                         println!("  видеокарта по частям (мс): {}", parts.join(", "));
+                    }
+                    if let Some(o) = renderer.overdraw.as_ref() {
+                        let pixels = (width * height) as f64;
+                        let parts: Vec<String> = o.report().iter().map(|(g, tris, frags)| format!("{g}: треугольников {:.0} тыс., точек шейдера {:.2} на точку экрана", tris / 1e3, frags / pixels)).collect();
+                        println!("  перерисовка ({} кадров): {}", o.frames, parts.join("; "));
                     }
                     println!("  отрисовка по частям (среднее):");
                     for (k, name) in render::RENDER_NAMES.iter().enumerate() {
