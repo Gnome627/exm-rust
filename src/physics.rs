@@ -994,6 +994,32 @@ impl Physics {
             .map(|(_, toi)| toi)
     }
 
+    /// Луч прицела игрока (`CMiracle3d::GetMouseHitPoint`: `TraceLine(…, dontCollideWithDynamic = false,
+    /// dontCollideWithLittle = false, dontCollideWithPlayer = true, dontCollideWithWater = false)`): расстояние до первого
+    /// касания — и с подвижным (машины, боссы — тарелка, её станции и дроны, мелочь), кроме машины игрока с колёсами и
+    /// прицепом (её пространство), датчиков и стен `player_passmap` (`GeomObjectPassCell`). До №212 прицел видел только
+    /// неподвижный мир: миномёт целился в небо за тарелкой, а очередь из-за смещения стволов от камеры шла мимо дрона.
+    pub fn aim_distance(&self, car: &Car, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        let wanted = |_: ColliderHandle, c: &Collider| {
+            !(c.is_sensor()
+                || c.parent().is_some_and(|b| {
+                    let space = self.spaces.get(&b).copied().unwrap_or(b);
+                    b == car.body || space == car.body || Some(b) == self.pass_body
+                }))
+        };
+        self.q_cast_ray(&ray, max, true, QueryFilter::default().predicate(&wanted)).map(|h| h.1)
+    }
+
+    /// Летун (`make_flyer`) на новом месте к концу шага: кинематическое тело с этим «следующим положением» — rapier
+    /// сам выводит его скорость (касания толкают с ней), а кадр рисует его между шагами, как всё прочее, а не на шаг
+    /// впереди (`place_car` — телепорт без хода).
+    pub fn fly_to(&mut self, handle: RigidBodyHandle, pos: Vec3, rot: Quat) {
+        let body = &mut self.bodies[handle];
+        body.set_next_kinematic_position(iso(pos, rot));
+        body.wake_up(true);
+    }
+
     /// Что заслоняет камеру следования (`CMiracle3d::CollideCamera`): луч от точки взгляда назад (`TraceLine` с
     /// `dontCollideWithDynamic = false` — и чужие машины) и шар камеры (`CollideGeom`). Обе проверки не видят машину
     /// игрока (корпус, колёса, прицеп — её пространство), мелочь и обломки (`GROUP_2`, `dontCollideWithLittle`),
