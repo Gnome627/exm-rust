@@ -214,6 +214,9 @@ pub struct Shared {
     pub help: HelpState,
     /// Сеть в торговле (`netshop`): замки кабин, кузовов и машин мастерской и вид прилавков хоста.
     pub net_shop: crate::netshop::State,
+    /// Примерка скина в мастерской (№215): машина и купленный скин, пока окно скинов открыто. Другим игрокам сети
+    /// уходит купленный — примерка видна только своему экрану (решение пользователя 10.11.2026).
+    pub skin_preview: Option<(i32, i32)>,
     /// Сеть в ящиках (`netchest`): ящики хоста у гостя и вклады гостей у хоста.
     pub net_chest: crate::netchest::State,
 }
@@ -2887,6 +2890,7 @@ impl Script {
             autosave: None,
             help: HelpState::default(),
             net_shop: Default::default(),
+            skin_preview: None,
             net_chest: Default::default(),
             save_allowed: true,
             messages: Vec::new(),

@@ -243,6 +243,45 @@ fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
     parts
 }
 
+/// Вмятина для сети: миллиметры (`net::WearPart::dents`).
+fn dent_code(d: &crate::deform::Dent) -> [i16; 8] {
+    let mm = |v: f32| (v * 1000.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), mm(d.fold)]
+}
+
+/// Вмятина из сети (`dent_code`).
+fn dent_of(c: &[i16; 8]) -> crate::deform::Dent {
+    let m = |v: i16| v as f32 / 1000.0;
+    crate::deform::Dent { center: Vec3::new(m(c[0]), m(c[1]), m(c[2])), push: Vec3::new(m(c[3]), m(c[4]), m(c[5])), radius: m(c[6]).max(0.01), fold: m(c[7]).max(0.0) }
+}
+
+/// Броня для позы (№216): прочность кабин и кузовов машины.
+fn armor_of(u: &Unit) -> [f32; 2] {
+    let mut a = [0.0; 2];
+    for p in u.parts.iter().filter(|p| p.attached()) {
+        match p.role {
+            vehicle::Role::Cabin => a[0] += p.durability,
+            vehicle::Role::Basket => a[1] += p.durability,
+            _ => {}
+        }
+    }
+    a
+}
+
+/// Броня владельца — призраку (`armor_of`): прочность кабины и кузова делится по их частям долей наибольшей.
+fn set_armor(u: &mut Unit, armor: [f32; 2]) {
+    for (k, role) in [vehicle::Role::Cabin, vehicle::Role::Basket].into_iter().enumerate() {
+        let max: f32 = u.parts.iter().filter(|p| p.attached() && p.role == role).map(|p| p.max_durability.max(0.0)).sum();
+        if max <= 0.0 {
+            continue;
+        }
+        let share = (armor[k] / max).clamp(0.0, 1.0);
+        for p in u.parts.iter_mut().filter(|p| p.attached() && p.role == role) {
+            p.durability = p.max_durability.max(0.0) * share;
+        }
+    }
+}
+
 /// Свёртка FNV-1a байт (износ: перемена — отправить).
 fn fnv(b: &[u8]) -> u32 {
     b.iter().fold(0x811C_9DC5u32, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
@@ -250,7 +289,21 @@ fn fnv(b: &[u8]) -> u32 {
 
 /// Износ владельца — на юнит призрака: прочность частей, варианты групп мешей (разбитые меши), дым разрушенных групп
 /// (появился — вешается на часть, починили — снимается).
-fn apply_wear(game: &Game, renderer: &mut Renderer, unit: &mut Unit, wear: &net::Wear) {
+fn apply_wear(game: &Game, renderer: &mut Renderer, unit: &mut Unit, wear: &net::Wear, deform: bool) {
+    // Вмятины владельца (№108): список целиком; своя опция «Деформация машин» выключена — гладко, как своя машина.
+    let mut dented = false;
+    for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
+        let list = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)).filter(|_| deform).map_or(Vec::new(), |w| w.dents.iter().map(dent_of).collect());
+        if piece.dents.list != list {
+            piece.dents.list = list;
+            piece.dents_dirty = true;
+            dented = true;
+        }
+    }
+    if dented {
+        unit.place_children();
+        unit.hull_dirty = true;
+    }
     for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
         let Some(wp) = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)) else { continue };
         let durability = wp.durability.clamp(0.0, piece.max_durability.max(0.0));
@@ -468,6 +521,7 @@ impl Drive {
             vel: self.physics.car_velocity(&u.car).to_array(),
             ang: self.physics.car_angvel(&u.car).to_array(),
             health: u.health,
+            armor: armor_of(u),
             alive: !u.dead,
             belong: u.belong,
             steer: u.car.steer(),
@@ -519,6 +573,20 @@ impl Drive {
             .collect()
     }
 
+    /// Скин машины для сети: у машины игрока, пока в мастерской идёт примерка скина, — купленный (№215; примерка
+    /// ставит скин машине сразу, как `SkinSwitcher` оригинала, но видна только своему экрану).
+    fn net_skin(&self, who: Who) -> i32 {
+        let skin = self.unit(who).map_or(0, |u| u.skin);
+        if who != Who::Player {
+            return skin;
+        }
+        let held = self.script.as_ref().and_then(|s| s.shared.borrow().skin_preview);
+        match (held, self.entity_of(who)) {
+            (Some((v, saved)), Some(id)) if v == id => saved,
+            _ => skin,
+        }
+    }
+
     /// Износ своей машины для сети: прочность частей (целыми — мелочь не шлётся), варианты групп мешей, дым.
     fn wear_of(&self, me: net::NetId) -> Option<net::Wear> {
         let u = self.unit(Who::Player)?;
@@ -534,6 +602,7 @@ impl Drive {
                 jaded: p.groups.as_ref().map(|g| g.jaded.iter().enumerate().filter_map(|(i, j)| j.as_ref().map(|(n, at)| (i as u8, n.clone(), at.to_array()))).collect()).unwrap_or_default(),
                 decal_seq: p.decal_log.seq,
                 decals: p.decal_log.recent.iter().map(|&(seq, id, s, mesh)| (seq, id, mesh.min(u16::MAX as usize) as u16, [s.center.x, s.center.y, s.center.z, s.normal.x, s.normal.y, s.normal.z])).collect(),
+                dents: p.dents.list.iter().take(net::MAX_WEAR_DENTS).map(dent_code).collect(),
             })
             .collect();
         Some(net::Wear { id: me, key: 0, parts })
@@ -573,14 +642,14 @@ impl Drive {
         for (who, key) in send {
             let Some(p) = self.pose_of(who, me, key, step, map) else { continue };
             let props = self.outfit_props(who);
-            let u = self.unit(who).unwrap();
+            let skin = self.net_skin(who);
             // Скин — не в свёртке позы, но сменился — снаряжение уходит сразу (призрак переоденется).
-            let sent = p.outfit ^ (u.skin as u32).rotate_left(16);
+            let sent = p.outfit ^ (skin as u32).rotate_left(16);
             let due = self.net.as_ref().unwrap().sent_outfit.get(&key).is_none_or(|&(h, at)| h != sent || step.wrapping_sub(at) >= OUTFIT_EVERY);
             if due {
                 let name = if key == 0 { String::new() } else { self.entity_of(who).and_then(|id| self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()))).unwrap_or_default() };
                 let u = self.unit(who).unwrap();
-                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin: u.skin, name });
+                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin, name });
                 self.net.as_mut().unwrap().sent_outfit.insert(key, (sent, step));
             }
             out.poses.push(p);
@@ -919,7 +988,9 @@ impl Drive {
             let g = &self.ghosts[gi];
             let (Some(slot), Some(offset), false) = (g.slot, g.offset, g.gone) else { continue };
             let Some(last) = g.last() else { continue };
-            let (alive, damage, health, lights) = (last.alive, last.damage, last.health, last.lights);
+            let (alive, damage, health, lights, armor) = (last.alive, last.damage, last.health, last.lights, last.armor);
+            // Броня машины ИИ — из позы владельца (№216); у машины игрока прочность частей ставит его износ (`apply_wear`).
+            let armor = (g.key != 0).then_some(armor);
             // К концу шага, который сейчас будет.
             let t = now + physics::STEP as f64 + offset - DELAY;
             let Some(s) = sample(&g.poses, t) else { continue };
@@ -942,6 +1013,9 @@ impl Drive {
                 continue;
             }
             unit.health = health.min(unit.max_health);
+            if let Some(armor) = armor {
+                set_armor(unit, armor);
+            }
             unit.car.remote = Some(s.steer);
             // Фары владельца (issue #34).
             if unit.headlights() != lights {
@@ -951,7 +1025,8 @@ impl Drive {
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
             let jump = !placed || at.distance(s.pos) > JUMP;
             if (now * 60.0) as u64 % 30 == 0 && std::env::var("EXM_DEBUG_NET").is_ok() {
-                println!("сеть {now:.2} с: призрак {}:{} в ({:.1} {:.1} {:.1}), поза ({:.1} {:.1} {:.1}), расхождение {:.2} м, скорость {:.1} м/с{}", g.id, g.key, at.x, at.y, at.z, s.pos.x, s.pos.y, s.pos.z, at.distance(s.pos), s.vel.length(), if jump { ", скачок" } else { "" });
+                let (armor, dents) = (unit.durability(), unit.parts.iter().map(|p| p.dents.list.len()).sum::<usize>());
+                println!("сеть {now:.2} с: призрак {}:{} в ({:.1} {:.1} {:.1}), поза ({:.1} {:.1} {:.1}), расхождение {:.2} м, скорость {:.1} м/с, здоровье {:.0}, броня {:.0}/{:.0}, вмятин {dents}{}", g.id, g.key, at.x, at.y, at.z, s.pos.x, s.pos.y, s.pos.z, at.distance(s.pos), s.vel.length(), unit.health, armor.0, armor.1, if jump { ", скачок" } else { "" });
             }
             self.physics.drive_remote(&unit.car, s.pos, s.rot, s.vel, s.ang, jump);
             self.ghosts[gi].placed = true;
@@ -1141,7 +1216,7 @@ impl Drive {
         for g in self.ghosts.iter_mut().filter(|g| g.wear_dirty) {
             let (Some(slot), Some(w)) = (g.slot, g.wear.as_ref()) else { continue };
             if !self.others[slot].dead {
-                apply_wear(game, renderer, &mut self.others[slot], w);
+                apply_wear(game, renderer, &mut self.others[slot], w, self.deform > 0.0);
             }
             g.wear_dirty = false;
         }
