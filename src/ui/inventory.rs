@@ -621,12 +621,24 @@ impl Inventory {
                 script.shared.borrow_mut().world.close_ground(v);
             }
         }
+        self.hide_video(ui);
         if ui.hide_animated(self.panel) {
             self.clear_panels(ui);
         }
         self.open = false;
         self.last_tab = self.cur_tab;
         self.stop_ambient();
+    }
+
+    /// Закрытие интерфейса: предмет под курсором уезжает вместе с панелями, и оригинал гасит модель уходом курсора
+    /// (`ItemWnd` → `VideoWnd::HideModel`) в первых кадрах анимации. У нас `update_video` при закрытии не идёт — без
+    /// этого модель держалась до отцепления панели: на 4:3 (`VideoWnd` без своей анимации) стояла на месте (№214).
+    fn hide_video(&mut self, ui: &mut Ui) {
+        self.hover = None;
+        self.video_shown = None;
+        if let Some((_, view)) = self.video.as_mut() {
+            view.clear(ui);
+        }
     }
 
     /// `StopAmbient`: шум здания стихает.
@@ -1291,6 +1303,7 @@ impl Inventory {
             return;
         }
         self.cancel_trade(ui, drive.script.as_ref());
+        self.hide_video(ui);
         if ui.hide_animated(self.panel) {
             self.clear_panels(ui);
         }
