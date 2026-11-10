@@ -8,6 +8,7 @@
 	<string id="exm_reflections.0" value="Cubemap" />
 	<string id="exm_reflections.1" value="Sky" />
 	<string id="exm_reflections.2" value="SSR" />
+	<string id="exm_reflections.3" value="Dynamic" />
 	<string id="exm_lights" value="Light sources" />
 	<string id="exm_lights.0" value="Original" />
 	<string id="exm_lights.1" value="Enhanced" />
@@ -39,6 +40,7 @@
 	<string id="exm_cloud_shadows.2" value="Strong" />
 	<string id="gfx.ambient" value="Ground Ambient" />
 	<string id="gfx.god_rays" value="God rays" />
+	<string id="gfx.ray_tracing" value="Ray-traced reflections" />
 	<string id="gfx.shadow_dist" value="Detailed shadows" />
 	<string id="gfx.fps_limit" value="FPS limit" />
 	<string id="gfx.fps_bg" value="In background" />

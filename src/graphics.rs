@@ -30,6 +30,9 @@ pub enum Reflections {
     /// Отражения в экранном пространстве (screen space reflections): луч отражения идёт по глубине прошлого кадра
     /// и берёт его цвет. Мимо экрана, в небо и за спину камеры — кубическая карта, как у оригинала.
     Ssr,
+    /// «Динамические» (№208, решение пользователя 10.11.2026): SSR, а на его промахах — не неподвижная кубическая
+    /// карта уровня, а живая — сцена вокруг машины игрока, перерисовываемая по граням каждый кадр (`render/envcube.rs`).
+    Dynamic,
 }
 
 /// Источники света: фонари на столбах (`LightObj`, включаются, когда погода гасит тени) и фары машин (прожектор
@@ -71,6 +74,18 @@ pub fn supported_samples() -> &'static [u32] {
     SUPPORTED_SAMPLES.get().map_or(&[1, 4], |v| v.as_slice())
 }
 
+/// Видеокарта умеет аппаратные лучи (ray query wgpu, `render/raytrace.rs`): опция «Трассировка отражений» доступна.
+static RAY_TRACING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Записать умение лучей (`render::create_device`); повторная запись не меняет первую.
+pub fn set_ray_tracing_supported(on: bool) {
+    let _ = RAY_TRACING.set(on);
+}
+
+pub fn ray_tracing_supported() -> bool {
+    RAY_TRACING.get().copied().unwrap_or(false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
     pub water_improved: bool,
@@ -82,6 +97,9 @@ pub struct Graphics {
     /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; по умолчанию — [`AMBIENT_DEFAULT`]): доля земли в общем свете моделей.
     pub lighting_power: u32,
     pub reflections: Reflections,
+    /// «Трассировка отражений» (№209, решение пользователя 10.11.2026): флажок под «Отражениями». Только на видеокарте
+    /// с лучами ([`ray_tracing_supported`]); включённая заменяет «Отражения» целиком (окно гасит их список).
+    pub ray_tracing: bool,
     pub lights: Lights,
     /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок; рисует рендер [`Graphics::samples`].
     pub antialiasing: u32,
@@ -145,7 +163,7 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1 }
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Ssr, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Volumetric, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1 }
     }
 }
 
@@ -191,12 +209,13 @@ pub const CHOICES: &[Choice] = &[
     Choice {
         key: "exm_reflections",
        
-        values: &["Cubemap", "Небо", "SSR"],
+        values: &["Cubemap", "Небо", "SSR", "Динамические"],
         get: |g| g.reflections as usize,
         set: |g, i| {
             g.reflections = match i {
                 1 => Reflections::Sky,
                 2 => Reflections::Ssr,
+                3 => Reflections::Dynamic,
                 _ => Reflections::Cubemap,
             }
         },
@@ -246,6 +265,11 @@ impl Graphics {
 
     /// Выборок на точку, которые рисует рендер: выбранное, а не умеет видеокарта (настройки с другого компьютера) —
     /// ближайшее меньшее из того, что умеет.
+    /// Трассировка отражений идёт: выбрана и видеокарта умеет (настройки с другого компьютера её не включат).
+    pub fn ray_traced(&self) -> bool {
+        self.ray_tracing && ray_tracing_supported()
+    }
+
     pub fn samples(&self) -> u32 {
         supported_samples().iter().copied().filter(|&n| n <= self.antialiasing).max().unwrap_or(1)
     }
@@ -284,9 +308,10 @@ impl Graphics {
             "exm_god_rays" => self.god_rays = n.unwrap_or(0) != 0,
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
+            "exm_ray_tracing" => self.ray_tracing = n.unwrap_or(0) != 0,
             _ => {}
         }
-        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" {
+        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -307,6 +332,7 @@ impl Graphics {
         s += &format!("\n\texm_lighting=\"{}\"\n\texm_lighting_power=\"{}\"", (self.lighting == Lighting::Enhanced) as u8, self.lighting_power);
         s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
         s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
+        s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
         s
     }
 
@@ -347,6 +373,23 @@ mod tests {
         }
         assert_eq!(back, g);
         assert!((Graphics::default().gamma() - 1.0).abs() < 1e-6);
+    }
+
+    /// «Динамические» отражения (№208) и флажок трассировки (№209) пишутся и читаются; трассировка не по умолчанию и без
+    /// лучей у видеокарты не идёт, даже записанная в настройках.
+    #[test]
+    fn dynamic_reflections_and_ray_tracing_roundtrip() {
+        assert!(!Graphics::default().ray_tracing);
+        let mut g = Graphics::default();
+        g.apply_str("reflections=3,ray_tracing=1");
+        assert_eq!((g.reflections, g.ray_tracing), (Reflections::Dynamic, true));
+        let mut back = Graphics::default();
+        for line in g.attrs().lines().filter(|l| !l.is_empty()) {
+            let (k, v) = line.trim().split_once('=').unwrap();
+            assert!(back.apply_param(k, v.trim_matches('"')));
+        }
+        assert_eq!(back, g);
+        assert_eq!(g.ray_traced(), ray_tracing_supported());
     }
 
     /// Каскады по дальности детальных теней (№124): наименьшая — каскады до опции; на всём ползунке — не больше пяти,

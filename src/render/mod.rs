@@ -18,6 +18,8 @@ pub mod lights;
 pub mod loader;
 pub mod water;
 mod planar;
+mod envcube;
+mod raytrace;
 mod refraction;
 mod ssr;
 mod cloudshadow;
@@ -135,6 +137,10 @@ struct Globals {
     /// Качание растений (№171, `wind_term`): x, y — изгиб деревьев `m_treeBendTerm`, z — фаза качания травы (2·t),
     /// w — дальность травы `g_grassDrawDist`.
     wind: [f32; 4],
+    /// Динамические отражения (№208, `envcube.rs`): середина куба окружения и радиус поправки параллакса (0 — нет куба).
+    probe: [f32; 4],
+    /// Трассировка отражений (№209, `raytrace.rs`): x — дальность луча, y — свет фонарей в точке попадания.
+    trace: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -671,6 +677,14 @@ pub struct Renderer {
     identity: wgpu::Buffer,
     water: water::WaterPass,
     water_reflection: planar::Planar,
+    /// Куб окружения динамических отражений (№208).
+    env_cube: envcube::EnvCube,
+    /// Сцена для трассировки отражений (№209) — у устройства, которое умеет лучи.
+    ray: Option<raytrace::RayTrace>,
+    /// Откуда снимать куб окружения и чья машина в него не идёт (`set_env_probe`).
+    env_probe: Option<(Vec3, u32)>,
+    /// Конвейеры моделей собраны с лучами (`raytrace::model_source`).
+    rt_shaders: bool,
     /// Кадр и глубина под улучшенной водой (`refraction.rs`).
     refraction: refraction::Refraction,
     tracer_pipeline: wgpu::RenderPipeline,
@@ -758,7 +772,9 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
                 // умения конкретной видеокарты: без `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` wgpu даёт только 1 и 4.
                 required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
                     | gputime::GpuTimer::features(&adapter)
-                    | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
+                    | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                    // Трассировка отражений (№209) — если адаптер умеет лучи (wgpu 24: Vulkan).
+                    | (if adapter.features().contains(raytrace::FEATURES) { raytrace::FEATURES } else { wgpu::Features::empty() }),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: Default::default(),
             },
@@ -766,6 +782,9 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
         )
         .await?;
     crate::graphics::set_supported_samples(sample_counts(&adapter, &device));
+    crate::graphics::set_ray_tracing_supported(raytrace::supported(&device));
+    let info = adapter.get_info();
+    println!("видеокарта: {} ({:?}), лучи: {}", info.name, info.backend, if raytrace::supported(&device) { "есть" } else { "нет" });
     Ok((adapter, device, queue))
 }
 
@@ -838,7 +857,9 @@ fn attachment(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, he
         .create_view(&Default::default())
 }
 
-/// Группа 0 кадра (`globals.wgsl`): данные кадра, лайтмап, карта теней, история SSR.
+/// Группа 0 кадра (`globals.wgsl`): данные кадра, лайтмап, карта теней, история SSR; куб окружения динамических
+/// отражений (`envcube.rs`) и, у устройства с лучами, сцена для них (`raytrace.rs`).
+#[allow(clippy::too_many_arguments)]
 fn globals_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -849,16 +870,16 @@ fn globals_bind_group(
     shadow_sampler: &wgpu::Sampler,
     history: &wgpu::TextureView,
     lights: &lights::LightPass,
+    env: &wgpu::TextureView,
+    ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
     let repeat = sampler(device, wgpu::AddressMode::Repeat, 1);
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("globals"),
-        layout,
-        entries: &[
+    let clamp = sampler(device, wgpu::AddressMode::ClampToEdge, 1);
+    let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lightmap.0) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler(device, wgpu::AddressMode::ClampToEdge, 1)) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&clamp) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_array) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(history) },
@@ -870,8 +891,10 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(clouds.0) },
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(clouds.1) },
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&repeat) },
-        ],
-    })
+            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(env) },
+    ];
+    entries.extend(ray.into_iter().flat_map(|r| r.entries()));
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }
 
 /// Привязка купола неба: текстура (облака или звёзды) и прежняя для плавной смены времени суток.
@@ -947,8 +970,8 @@ fn vertex_buffer<T: bytemuck::Pod>(device: &wgpu::Device, data: &[T]) -> wgpu::B
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(data),
-        // Вершины анимированных мешей переписываются каждый кадр.
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        // Вершины анимированных мешей переписываются каждый кадр. С лучами — ещё и вход BLAS (`raytrace.rs`).
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | raytrace::mesh_usage(device),
     })
 }
 
@@ -956,7 +979,7 @@ fn index_buffer<T: bytemuck::Pod>(device: &wgpu::Device, data: &[T]) -> wgpu::Bu
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(data),
-        usage: wgpu::BufferUsages::INDEX,
+        usage: wgpu::BufferUsages::INDEX | raytrace::mesh_usage(device),
     })
 }
 
@@ -1071,7 +1094,7 @@ struct SceneLayouts<'a> {
     material: &'a wgpu::BindGroupLayout,
 }
 
-fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts) -> ScenePipelines {
+fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, rays: bool) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
         PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
     }
@@ -1080,6 +1103,8 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
     // Модели, дороги, трава: один шейдер, разные режимы. Покрытием выборок — только непрозрачные: у полотна дорог
     // альфа — смешивание.
     let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
+    // Трассировка отражений (№209): вариант с лучами — только при включённой опции.
+    let model_source = if rays { raytrace::model_source(&model_source) } else { model_source };
     let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", &model_source, &model_layouts, &MODEL_BUFFERS, cull, blend) };
     ScenePipelines {
         sky: pipeline(device, format, samples, spec("sky", include_str!("sky.wgsl"), &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
@@ -1305,6 +1330,8 @@ impl Renderer {
             // Тени берутся на самом куполе (`cloud_light`): его высота над камерой — до смены погоды (`set_clouds`).
             clouds: [0.0, 1.0 / (0.2 * sky_dome_width(level.terrain.n as f32 / 16.0)), level.sky_dome_height, 0.0],
             wind: wind_term(0.0, game.config_f32("g_grassDrawDist", 150.0)),
+            probe: [0.0; 4],
+            trace: [0.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1332,7 +1359,13 @@ impl Renderer {
                 texture_entry(11, wgpu::TextureViewDimension::D2, float),
                 texture_entry(12, wgpu::TextureViewDimension::D2, float),
                 sampler_entry(13),
-        ];
+                texture_entry(14, wgpu::TextureViewDimension::Cube, float),
+        ]
+        .to_vec();
+        // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
+        if raytrace::supported(&device) {
+            globals_entries.extend(raytrace::layout_entries());
+        }
         // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197).
         for e in &mut globals_entries {
             if matches!(e.binding, 1..=4 | 10..=13) {
@@ -1438,7 +1471,6 @@ impl Renderer {
             _ => white.clone(),
         };
         let cloud_maps = (cloud_map.clone(), cloud_map);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass);
 
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1475,6 +1507,7 @@ impl Renderer {
         let tile_index = tile_index_texture(&device, &queue, level);
         let heights = height_texture(&device, &queue, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
+        let ray = raytrace::supported(&device).then(|| raytrace::RayTrace::new(&device, &queue, [tile_index.clone(), tile_array.clone()]));
         crate::loading::put(100, "LoadingDots");
         let terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
@@ -1557,7 +1590,7 @@ impl Renderer {
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
-            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
+            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, false);
 
         let filtering = crate::graphics::Graphics::default().filtering;
         let repeat_sampler = world_sampler(&device, wgpu::AddressMode::Repeat, filtering);
@@ -1716,6 +1749,8 @@ impl Renderer {
 
         // --- Вода ---
         let water_reflection = planar::Planar::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
+        let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, &env_cube.view, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
         let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1831,6 +1866,10 @@ impl Renderer {
             smoke_system: None,
             water,
             water_reflection,
+            env_cube,
+            ray,
+            env_probe: None,
+            rt_shaders: false,
             refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -1966,7 +2005,26 @@ impl Renderer {
 
     /// Группа 0 кадра заново: сменился лайтмап или текстура истории SSR.
     fn rebuild_globals_bind(&mut self) {
-        self.globals_bind = globals_bind_group(&self.device, &self.globals_layout, &self.globals_buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights);
+        self.globals_bind = self.globals_group(&self.globals_buffer, &self.env_cube.view);
+    }
+
+    /// Группа 0 со своим буфером данных кадра (зеркало воды, грани куба окружения) и кубом `env`.
+    fn globals_group(&self, buffer: &wgpu::Buffer, env: &wgpu::TextureView) -> wgpu::BindGroup {
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, env, self.ray.as_ref())
+    }
+
+    /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
+    /// идут — это машина игрока. `None` — машины нет (главное меню): из камеры.
+    pub fn set_env_probe(&mut self, probe: Option<(Vec3, u32)>) {
+        self.env_probe = probe;
+    }
+
+    /// Отражения ещё набираются (куб окружения снят не целиком, BLAS лучей собраны не все): снимок дорисовывает кадры.
+    pub fn reflections_building(&self) -> bool {
+        if self.graphics.ray_traced() {
+            return self.ray.as_ref().is_some_and(|r| r.pending);
+        }
+        self.graphics.reflections == crate::graphics::Reflections::Dynamic && self.env_cube.building()
     }
 
     /// Текстура купола неба (облака или звёзды), повторяющаяся по краям.
@@ -2218,7 +2276,11 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.cloud_maps.0) },
                     wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.cloud_maps.1) },
                     wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
-                ],
+                    wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.env_cube.dummy) },
+                ]
+                .into_iter()
+                .chain(self.ray.iter().flat_map(|r| r.entries()))
+                .collect::<Vec<_>>(),
             });
             let p = self.previews.get_mut(&v.key).expect("окно с моделью заведено выше");
             self.queue.write_buffer(&p.globals, 0, bytemuck::bytes_of(&g));
@@ -3414,12 +3476,17 @@ impl Renderer {
         });
     }
 
+    /// Истории SSR нужна: SSR, «Динамические» (их промахи — куб) и трассировка (вода берёт SSR).
+    fn ssr_wanted(&self) -> bool {
+        matches!(self.graphics.reflections, crate::graphics::Reflections::Ssr | crate::graphics::Reflections::Dynamic) || (self.graphics.ray_traced() && self.ray.is_some())
+    }
+
     fn set_samples(&mut self, samples: u32) {
         let (device, (width, height)) = (&self.device, self.size);
         self.samples = samples;
         self.depth = attachment(device, DEPTH_FORMAT, width, height, samples);
         self.color = (samples > 1).then(|| attachment(device, self.format, width, height, samples));
-        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout });
+        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_shaders);
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
@@ -3592,7 +3659,7 @@ impl Renderer {
             .flatten();
         // Зеркальная сцена воды (`planar.rs`) нужна только там, где на экране вода: её читают по точке кадра, поэтому
         // нет воды в кадре — нет и прохода, а сам проход режется тем же прямоугольником (№196).
-        let water_plane = (self.graphics.water_improved && self.graphics.reflections == crate::graphics::Reflections::Ssr && refract_rect.is_some())
+        let water_plane = (self.graphics.water_improved && self.ssr_wanted() && refract_rect.is_some())
             .then(|| self.water.plane(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3])).flatten();
         let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
         if water_plane.is_some() {
@@ -3676,7 +3743,13 @@ impl Renderer {
             self.set_filtering(self.graphics.filtering);
         }
         // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята.
-        let ssr_on = self.graphics.reflections == crate::graphics::Reflections::Ssr;
+        let ssr_on = self.ssr_wanted();
+        // Трассировка отражений (№209): включили или выключили — конвейеры моделей в своём варианте шейдера.
+        let rays = self.graphics.ray_traced() && self.ray.is_some();
+        if rays != self.rt_shaders {
+            self.rt_shaders = rays;
+            self.set_samples(self.samples);
+        }
         if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
             self.rebuild_globals_bind();
         }
@@ -3690,7 +3763,21 @@ impl Renderer {
         }
         // x — сила Ground Ambient (0 — выключен, 1 — 100%).
         let ambient = if self.graphics.lighting == crate::graphics::Lighting::Enhanced { self.graphics.lighting_power.clamp(crate::graphics::AMBIENT_MIN, crate::graphics::AMBIENT_MAX) as f32 * 0.01 } else { 0.0 };
-        self.globals.options = [ambient, sun, self.graphics.reflections as u8 as f32, 0.0];
+        // z — отражения: 0 кубическая, 1 небо, 2 SSR, 3 динамические, 4 трассировка (№208, №209).
+        let reflections = if rays { 4.0 } else { self.graphics.reflections as u8 as f32 };
+        self.globals.options = [ambient, sun, reflections, 0.0];
+        let dynamic = !rays && self.graphics.reflections == crate::graphics::Reflections::Dynamic;
+        if !dynamic {
+            self.env_cube.reset();
+        }
+        let probe_at = self.env_probe.map_or(camera.pos, |(p, _)| p);
+        self.globals.probe = match (dynamic, self.env_cube.center()) {
+            (true, Some(c)) if !self.env_cube.building() => [c.x, c.y, c.z, envcube::PARALLAX_RADIUS],
+            _ => [0.0; 4],
+        };
+        static MIRROR: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mirror = *MIRROR.get_or_init(|| std::env::var("EXM_DEBUG_MIRROR").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0));
+        self.globals.trace = [self.globals.params[3].min(800.0), (self.graphics.lights == crate::graphics::Lights::Improved) as u8 as f32, mirror as f32, 0.0];
         // Объёмный туман (№124): свет солнца в нём — как у лучей: нет теней погоды (ночь) или солнце под горизонтом —
         // нет, в ненастье втрое слабее, у горизонта гаснет.
         let sun_dir = self.sun_dir.normalize_or_zero();
@@ -3790,6 +3877,22 @@ impl Renderer {
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
         lap(6, &mut self.prof);
+        // Куб окружения (№208) — очередные грани до кадра; лучи (№209) — сцена кадра.
+        if dynamic {
+            self.env_cube.draw(self, &mut encoder, probe_at, self.env_probe.map(|(_, g)| g));
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "куб окружения"); }
+        }
+        if rays {
+            if let Some(mut ray) = self.ray.take() {
+                let radius = self.globals.trace[0];
+                let rebind = ray.update(self, &mut encoder, camera.pos, radius);
+                self.ray = Some(ray);
+                if rebind {
+                    self.rebuild_globals_bind();
+                }
+            }
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "сцена для лучей"); }
+        }
         if let Some(height) = water_plane {
             self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }

@@ -280,6 +280,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     } else if (material.shade.y > 0.5) {
         reflection = bump.a;
     }
+    // Отладка отражений (`EXM_DEBUG_MIRROR=1`, №208/№209): все модели — зеркала.
+    if (g.trace.z > 0.5 && g.weather.w < 0.5) {
+        reflection = 1.0;
+    }
     var specular = 0.0;
     if (material.shade.x > 2.5) {
         specular = params.r * params.r;
@@ -301,7 +305,14 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     var env = cube.rgb * light;
     if (reflection > 0.0 && g.weather.w < 0.5 && g.options.z > 0.5) {
         let r = reflect(-to_view, n);
-        if (g.options.z > 1.5) {
+        if (g.options.z > 3.5) {
+            // Трассировка отражений (№209): код вставляет `raytrace.rs` в свой вариант шейдера; без него — кубическая.
+            // @RT_REFLECT
+        } else if (g.options.z > 1.5) {
+            // «Динамические» (№208): промах SSR — живой куб окружения вместо неподвижной карты уровня. Он уже освещён.
+            if (g.options.z > 2.5 && g.probe.w > 0.0) {
+                env = env_probe(in.world, r);
+            }
             let s = ssr_trace(in.world, r);
             env = mix(env, s.rgb, s.a);
         } else {
