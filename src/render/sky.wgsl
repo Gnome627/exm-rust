@@ -59,20 +59,18 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(mix(tint, vec3<f32>(1.0), disc * 0.6) * strength, clamp(strength, 0.0, 1.0));
 }
 
-// Объёмные облака в точке купола: rgb — их свет, a — доля неба за ними. Основная камера — карта полусферы прохода
-// (`vclouds.rs`: от середины — угол от зенита до `vclouds.y` на краю круга, по кругу — азимут); другая камера (зеркало
-// воды, куб окружения) — плоские облака на высоте купола по карте облаков.
+// Объёмные облака в точке купола: rgb — их свет, a — доля неба за ними. Основная камера — карта облаков прохода
+// (`vclouds.rs`: точка середины слоя на высоте `vclouds.y` в системе облаков — мир + снос ветром `vsky.w`, повтор через
+// `vclouds.z` м — сэмплер с повтором);
+// другая камера (зеркало воды, куб окружения) — плоские облака на высоте купола по карте облаков.
 fn vol_clouds(in: VsOut) -> vec4<f32> {
     var c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (g.vclouds.x < 1.5) {
         let d = normalize(in.dir);
-        let r = acos(clamp(d.y, -1.0, 1.0)) / g.vclouds.y;
-        if (r < 1.0) {
-            let h = length(d.xz);
-            let az = select(d.xz / max(h, 1.0e-6), vec2<f32>(1.0, 0.0), h < 1.0e-6);
-            let dims = vec2<f32>(textureDimensions(clouds_vol));
-            let uv = clamp(az * r * 0.5 + 0.5, vec2<f32>(0.5) / dims, vec2<f32>(1.0) - vec2<f32>(0.5) / dims);
-            c = textureSampleLevel(clouds_vol, clouds_sampler, uv, 0.0);
+        let t = dome_t(d, g.vclouds.y);
+        if (t > 0.0 && length(d.xz) * t < g.vclouds.w) {
+            let p = g.camera.xz + d.xz * t + vec2<f32>(g.vsky.w);
+            c = textureSampleLevel(clouds_vol, clouds_sampler, p / g.vclouds.z, 0.0);
         }
     } else {
         let d = normalize(in.dir);

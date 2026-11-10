@@ -145,10 +145,10 @@ struct Globals {
     probe: [f32; 4],
     /// Трассировка отражений (№209, `raytrace.rs`): x — дальность луча, y — свет фонарей в точке попадания.
     trace: [f32; 4],
-    /// Объёмные облака (№226, `vclouds.rs`): x — 0 выкл, 1 карта полусферы прохода, 2 плоские облака (другая камера);
-    /// y — угол от зенита на краю карты, рад.
+    /// Объёмные облака (№226, `vclouds.rs`): x — 0 выкл, 1 карта облаков прохода, 2 плоские облака (другая камера);
+    /// y — высота середины слоя над камерой, м; z — период карты по миру, м; w — радиус, где купол растворяется, м.
     vclouds: [f32; 4],
-    /// Цвет чистого неба текстуры погоды (`vclouds::Sky::clear`, с прежним в плавной смене).
+    /// Цвет чистого неба текстуры погоды (`vclouds::Sky::clear`, с прежним в плавной смене); w — снос облаков, м.
     vsky: [f32; 4],
 }
 
@@ -3905,9 +3905,10 @@ impl Renderer {
         let vol_slab = vclouds::layer(self.globals.clouds[2], prev_sky.thickness + (cur_sky.thickness - prev_sky.thickness) * fade);
         // Купол растворяется от четверти до всего полуразмера `sky_dome_mesh` — там же кончаются облака.
         let dome_fade = (self.sky_width * 0.3535 * 0.25, self.sky_width * 0.3535);
-        let vol_angle = vclouds::edge_angle(vol_slab.0, dome_fade.1);
-        self.globals.vclouds = if vol { [1.0, vol_angle, 0.0, 0.0] } else { [0.0; 4] };
-        self.globals.vsky = [clear[0], clear[1], clear[2], 0.0];
+        self.globals.vclouds = if vol { [1.0, 0.5 * (vol_slab.0 + vol_slab.1), vclouds::period(dome_fade.1), dome_fade.1] } else { [0.0; 4] };
+        // w — снос облаков ветром, м (`m_cloudsOffset` в метрах): карта облаков — в системе облаков (`vclouds.rs`).
+        let vol_shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
+        self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье небо — сплошь
         // тучи, пятен нет: выключены, солнце и так притушено.
@@ -4008,8 +4009,7 @@ impl Renderer {
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
         if vol {
-            let shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
-            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, vol_angle, scatter, shift);
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(6, &mut self.prof);
