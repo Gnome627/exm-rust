@@ -356,9 +356,12 @@ fn density(p: vec3<f32>, h: f32, cover: f32, detail: bool) -> f32 {
     let puffs = clamp((n - (1.0 - shape)) / shape, 0.0, 1.0);
     let sheet = shape * (0.7 + 0.6 * (n - 0.5));
     var d = mix(sheet, puffs, smoothstep(0.35, 0.75, cover));
-    if (detail && d > 0.0) {
+    // Края подъедаются, где есть клубы (покрытие от 0,35); у чистой пелены — нет: она тонкая (плотность — сотые), вычет
+    // до 0,35 съедал её всю, кроме пиков шума, — на ясном небе оставались точки (пользователь 11.11.2026, r1m1 Revision).
+    let erode = smoothstep(0.15, 0.35, cover);
+    if (detail && d > 0.0 && erode > 0.0) {
         let e = textureSampleLevel(noise_tex, noise_sampler, q / vc.noise.y, 0.0).g;
-        d = clamp(d - (1.0 - e) * 0.35 * (1.0 - d), 0.0, 1.0);
+        d = clamp(d - (1.0 - e) * 0.35 * (1.0 - d) * erode, 0.0, 1.0);
     }
     return d;
 }
