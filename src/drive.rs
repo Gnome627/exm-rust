@@ -2240,6 +2240,11 @@ pub enum CameraMode {
 /// Сколько секунд машина игрока неуязвима после конца пути выезда из города — выбраться из проезда (решение
 /// пользователя 27.10.2026; у оригинала на выезде неуязвимости нет).
 const EXIT_SHIELD: f32 = 5.0;
+/// Хост сети: через сколько секунд после выезда из города без катсцены скрипты получают её конец (№225). Не сразу:
+/// триггер, включённый репликой (`SPYMER` с `timeout="0"`), включает ждущего конца (`SPYMER_Start`) только на
+/// следующем ходе скриптов, а событие слышат лишь включённые к его подъёму. У оригинала ролик выезда идёт 7 с и
+/// больше — здесь короче: катсцены нет, игрок уже едет.
+const NET_EXIT_END: f32 = 0.5;
 
 /// Поездка машины игрока по пути въезда или выезда города (`Town::SendVehicleIn`,
 /// `SendVehicleOff`): город, въезд ли это, номер пути машины (`m_PlayerPathIndex`), отложенная
@@ -2384,6 +2389,9 @@ pub struct Drive {
     town_ride: Option<TownRide>,
     /// Сколько секунд машина игрока ещё неуязвима после выезда из города (`EXIT_SHIELD`).
     exit_shield: f32,
+    /// Хост сети: через сколько секунд выдать скриптам конец выезда из города (`GE_END_CINEMATIC`), которого в сети
+    /// нет — выезд там без катсцены (№225).
+    net_exit_end: Option<f32>,
     pub in_town: Option<usize>,
     /// Внешние пути машин по номеру объекта, счётчик путей; машины на своём управлении
     /// (`SetCustomControlEnabled`) и их газ (`SetThrottle`).
@@ -2885,6 +2893,7 @@ impl Drive {
             near_town: None,
             town_ride: None,
             exit_shield: 0.0,
+            net_exit_end: None,
             in_town: None,
             ext_paths: HashMap::new(),
             path_index: 0,
@@ -3653,7 +3662,16 @@ impl Drive {
             self.physics.pin_car(&self.player.car, false);
         }
         // Сеть — выезд, как из деревни: машина там же, где въехала (`send_in`).
-        if town.exit.vehicle.is_empty() || self.net.is_some() {
+        if town.exit.vehicle.is_empty() {
+            return;
+        }
+        if self.net.is_some() {
+            // №225: у оригинала обычный выезд (не `quick`) — катсцена, и скрипты ждут её конца: r1m3 после разговора с
+            // рабочими Минина (`TActivate('SPYMER'); LeaveTown()`) — `SPYMER_Start` по `GE_END_CINEMATIC`. В сети ролика
+            // нет — хост, ведущий сюжет, выдаёт его конец сам (`net_exit_end_step`).
+            if !quick && self.net.as_ref().is_some_and(|n| n.host) {
+                self.net_exit_end = Some(NET_EXIT_END);
+            }
             return;
         }
         self.put_on_path(&town.exit.vehicle, level);
@@ -3667,6 +3685,30 @@ impl Drive {
         self.town_ride = Some(TownRide { town: t, entering: false, index, placement: None });
         self.start_town_cinematic(town.exit.camera.iter().map(|c| *c + town.pos).collect(), true);
         println!("выезд из {}", town.name);
+    }
+
+    /// Хост сети (№225): конец выезда из города без катсцены — `GE_END_CINEMATIC`, как у ролика выезда оригинала. Если
+    /// скрипт тем временем начал свою катсцену (Пешт: `LeaveTown()` и сразу `FlyAround`), конец даст она, а наш
+    /// снимается — иначе ждущие её конца триггеры сработали бы посреди ролика.
+    fn net_exit_end_step(&mut self) {
+        let Some(left) = self.net_exit_end else { return };
+        let Some(script) = self.script.as_ref() else {
+            self.net_exit_end = None;
+            return;
+        };
+        let mut sh = script.shared.borrow_mut();
+        if sh.cine.in_cinematic || sh.cine.mode == crate::cinematic::Mode::Cinematic {
+            self.net_exit_end = None;
+            return;
+        }
+        let left = left - physics::STEP;
+        if left > 0.0 {
+            self.net_exit_end = Some(left);
+            return;
+        }
+        self.net_exit_end = None;
+        println!("сеть: выезд из города без катсцены — её конец скриптам");
+        sh.cine.events.push(crate::cinematic::Event::End);
     }
 
     /// События катсцены для поездки по городу (`Town::_OnInCinematic`, `_OnSkipCinematic`):
@@ -8003,6 +8045,7 @@ impl Drive {
         part(0, &mut self.ai_prof);
         self.met_targets();
         self.town_cinematic_events(level);
+        self.net_exit_end_step();
         self.cinematic_guns();
         self.spawn_convoys(game, level);
         part(4, &mut self.ai_prof);
