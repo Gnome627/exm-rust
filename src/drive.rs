@@ -9373,6 +9373,14 @@ impl Drive {
             }
         };
         let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, belong);
+        // `PhysicBody::_ApplyCurrentModelName`: узел каждой части встаёт с действием по умолчанию (`m_animAction`,
+        // `m_effectAction` — `STAND1`) и его эффектами точек: выхлоп и гул станций (`ET_PS_BOSS04`), след дрона
+        // (`PS_DRONE_TRAIL`), свечение его ствола (`ET_PS_DRONE_FIRE`). Бой машин ставит действия только кабине и
+        // кузову (`push_effect_actions`) и стреляющим орудиям, поэтому станции были без эффектов, а след дрона — только
+        // в очереди (№212).
+        for p in unit.parts.iter_mut().filter(|p| p.action.is_none() && p.effects.is_none()) {
+            p.action = Some(crate::anim::STAND1);
+        }
         let models: Vec<(usize, crate::formats::gam::Model, Mat4)> = spec
             .parts
             .iter()
@@ -9588,7 +9596,7 @@ impl Drive {
                         }
                         if let Some((at, dir)) = out {
                             let r = dir.filter(|d| d.length_squared() > 1e-6).map_or(rot, look_rotation);
-                            self.physics.place_car(self.others[i].car.body(), at, Some(r));
+                            self.physics.fly_to(self.others[i].car.body(), at, r);
                         }
                     }
                 }
@@ -11731,7 +11739,7 @@ impl Drive {
 
     /// Камера не за машиной: прицел — по её же лучу взгляда.
     fn camera_at(&mut self, pos: Vec3, dir: Vec3) -> (Vec3, Vec3) {
-        let reach = self.physics.ray_distance(&self.player.car, pos, dir, AIM_REACH).unwrap_or(AIM_REACH);
+        let reach = self.physics.aim_distance(&self.player.car, pos, dir, AIM_REACH).unwrap_or(AIM_REACH);
         self.aim = pos + dir * reach;
         (self.look_from, self.look_dir) = (pos, dir);
         self.camera_pos = pos;
@@ -11900,7 +11908,7 @@ impl Drive {
         let back = -render::look_dir(self.orbit_yaw, self.orbit_pitch);
         let pos = self.collide_camera(level, target, target + back * self.rho);
         // Прицел — то, во что упирается луч взгляда камеры; в небе — точка вдалеке.
-        let reach = self.physics.ray_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
+        let reach = self.physics.aim_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
         self.aim = target - back * reach;
         (self.look_from, self.look_dir) = (target, -back);
         self.camera_pos = pos;
