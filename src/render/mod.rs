@@ -14,6 +14,8 @@ mod godrays;
 mod froxel;
 pub mod film;
 pub mod gputime;
+pub mod overdraw;
+mod grassorder;
 mod grade;
 pub mod lights;
 pub mod loader;
@@ -577,6 +579,10 @@ pub struct Renderer {
     cascade_far: Vec<f32>,
     /// Замер видеокарты по частям кадра (`EXM_GPU_TIMES`).
     pub gpu_timer: Option<gputime::GpuTimer>,
+    /// Замер перерисовки прохода сцены (`EXM_DEBUG_OVERDRAW`, №228).
+    pub overdraw: Option<overdraw::Overdraw>,
+    /// Трава от ближних к дальним (№228).
+    grass_order: grassorder::GrassOrder,
     /// Анимации кадра с начала работы, мс: ход частиц, позы и вершины моделей (замер).
     pub anim_prof: [f64; 2],
     pub device: wgpu::Device,
@@ -792,6 +798,7 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
                 // умения конкретной видеокарты: без `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` wgpu даёт только 1 и 4.
                 required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
                     | gputime::GpuTimer::features(&adapter)
+                    | overdraw::Overdraw::features(&adapter)
                     | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
                     // Трассировка отражений (№209) — если адаптер умеет лучи (wgpu 24: Vulkan).
                     | (if adapter.features().contains(raytrace::FEATURES) { raytrace::FEATURES } else { wgpu::Features::empty() }),
@@ -1837,6 +1844,8 @@ impl Renderer {
             shadows_drawn: false,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
+            overdraw: overdraw::Overdraw::new(&device),
+            grass_order: grassorder::GrassOrder::new(),
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
             color: (samples > 1).then(|| attachment(&device, format, width, height, samples)),
@@ -4114,10 +4123,25 @@ impl Renderer {
             ];
             // Команды групп и земли — из кэша (`bundle.rs`, №197): вызовы стоили процессору при каждом закрытии прохода.
             let target = (Some(self.format), DEPTH_FORMAT, self.samples);
+            let ordered = self.grass_order.enabled;
+            if ordered {
+                let first = self.models.len() + self.dynamic.len();
+                self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
+            }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
-                let cmds = group_commands([&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
-                let bundle = self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, cmds);
+                let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
+                let bundle = if gi == 2 && ordered {
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
+                } else {
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, group, &visible[first..]))
+                };
+                if let Some(o) = self.overdraw.as_mut() {
+                    o.begin(&mut pass, gi);
+                }
                 pass.execute_bundles(std::iter::once(bundle));
+                if let Some(o) = self.overdraw.as_ref() {
+                    o.end(&mut pass);
+                }
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
@@ -4135,7 +4159,13 @@ impl Renderer {
                 draws: bundle::Draws::Indices(&ground_ranges),
             });
             let bundle = self.scene_bundles[3].prepare(&self.device, "земля", target, &self.globals_bind, ground);
+            if let Some(o) = self.overdraw.as_mut() {
+                o.begin(&mut pass, 3);
+            }
             pass.execute_bundles(std::iter::once(bundle));
+            if let Some(o) = self.overdraw.as_ref() {
+                o.end(&mut pass);
+            }
             // `execute_bundles` сбросил состояние прохода.
             pass.set_bind_group(0, &self.globals_bind, &[]);
             if let Some(t) = self.gpu_timer.as_mut() {
@@ -4304,6 +4334,9 @@ impl Renderer {
         if let Some(t) = self.gpu_timer.as_mut() {
             t.mark(&mut encoder, "интерфейс");
             t.resolve(&mut encoder);
+        }
+        if let Some(o) = self.overdraw.as_ref() {
+            o.resolve(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
         lap(5, &mut self.prof);
