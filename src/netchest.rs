@@ -206,6 +206,15 @@ pub fn apply(world: &mut World, state: &mut State, node: &Element, me: &str, now
             if taking.contains(&hi) {
                 continue;
             }
+            // Свой вклад, забранный обратно до ответа хоста (№218): копию не заводить — связать с хостовым, и `diff`
+            // пошлёт его взятие. Иначе предмет оставался у гостя и вставал в ящик второй раз — дюп по кругу.
+            if let Some(o) = own_tag(inn, me).filter(|&o| world.get(o).is_some_and(|e| e.alive) && !in_box(world, o)) {
+                state.put.remove(&o);
+                state.items.retain(|&h, m| m.0 != o || h == hi);
+                state.items.insert(hi, (o, hc));
+                seen_items.insert(hi);
+                continue;
+            }
             let li = state
                 .items
                 .get(&hi)
@@ -454,5 +463,47 @@ mod tests {
         assert_eq!(singles(&g), before);
         assert_eq!(ground_chests(&g).len(), ground_chests(&h).len());
         assert!(diff(&g, &mut gs, 5.0).is_none(), "перемен больше нет");
+    }
+
+    /// №218: гость положил предмет в ящик и забрал его обратно раньше ответа хоста — копия в ящике не заводится,
+    /// хосту уходит взятие; сколько раз ни повторяй, предмет один.
+    #[test]
+    fn put_and_take_back_before_reply_no_dupe() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let (mut h, mut g) = (world(&game), world(&game));
+        let (mut hs, mut gs) = (State::default(), State::default());
+        apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 0.0);
+        let count = |w: &World| w.entities.iter().filter(|e| e.alive && e.prototype == "hornet01" && e.holder.is_some()).count();
+        let car = g.player_vehicle().expect("машина игрока");
+        let gun = g.create("hornet01");
+        assert!(g.repo_add_object(car, gun));
+        let (h0, g0) = (count(&h), count(&g));
+        let mut t = 1.0;
+        for round in 0..3 {
+            // Положил в новый ящик — вклад ушёл хосту.
+            let own = new_chest(&mut g, GROUND_CHEST, Vec3::new(50.0, 10.0, 50.0), false).unwrap();
+            g.repo_take(car, gun);
+            assert!(g.repo_add_object(own, gun));
+            let put = diff(&g, &mut gs, t).expect("вклад");
+            // Забрал обратно, пока хост не ответил; ящик опустел и ушёл.
+            g.repo_take(own, gun);
+            assert!(g.repo_add_object(car, gun));
+            g.remove(own);
+            assert!(diff(&g, &mut gs, t + 0.1).is_none(), "{round}: взятого вклада хост ещё не знает");
+            apply_trade(&mut h, &mut hs, "GGGG", &put);
+            assert_eq!(count(&h), h0 + 1, "{round}: у хоста вклад");
+            apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", t + 0.5);
+            assert_eq!(count(&g), g0, "{round}: у гостя копии нет");
+            let take = diff(&g, &mut gs, t + 0.6).expect("взятие — хосту");
+            let (_, refusals) = apply_trade(&mut h, &mut hs, "GGGG", &take);
+            assert!(refusals.is_empty());
+            assert_eq!(count(&h), h0, "{round}: хост отдал вклад");
+            apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", t + 1.0);
+            assert_eq!(count(&g), g0, "{round}: предмет у гостя один");
+            assert!(g.get(gun).is_some_and(|e| e.alive && e.holder == Some(car)));
+            assert_eq!(ground_chests(&g).len(), ground_chests(&h).len(), "{round}: ящики сходятся");
+            t += 5.0;
+        }
     }
 }
