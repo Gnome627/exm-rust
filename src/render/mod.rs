@@ -1431,9 +1431,10 @@ impl Renderer {
         if raytrace::supported(&device) {
             globals_entries.extend(raytrace::layout_entries());
         }
-        // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197).
+        // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197), источники — свет фонарей в
+        // воздухе до травы (`air_glow`, №230).
         for e in &mut globals_entries {
-            if matches!(e.binding, 1..=4 | 10..=13) {
+            if matches!(e.binding, 1..=4 | 6..=13) {
                 e.visibility |= wgpu::ShaderStages::VERTEX;
             }
             // Сетка воздуха (№210, `froxel.rs`) набирается вычислительным шейдером с данными кадра, тенями и светом.
