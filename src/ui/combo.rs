@@ -155,11 +155,14 @@ impl Combo {
         ui.paint_pane(&w.pane, w.pane_flags, &rel(&text_r), color, original, clipped, out);
         let btn = Rect::new(text_r.x + text_r.w - text_r.h, text_r.y, text_r.h, text_r.h);
         let over = inside(&btn, mouse.0, mouse.1);
-        let state = if over && pressed { 1 } else if over { 2 } else { 0 };
+        // Погашенный (`WS_DISABLE`: «Отражения» при трассировке, №209) — серым, как погашенные кнопки меню
+        // (`textColorDisabled` по умолчанию), без подсветки кнопки.
+        let disabled = w.style & super::WS_DISABLE != 0;
+        let state = if disabled { 0 } else if over && pressed { 1 } else if over { 2 } else { 0 };
         let pane = if self.open { "PaneComboToggleBtnCloseDefault" } else { "PaneComboToggleBtnOpenDefault" };
-        ui.paint_pane_state(pane, 7, state, &rel(&btn), 0xFFFF_FFFF, original, clipped, out);
+        ui.paint_pane_state(pane, 7, state, &rel(&btn), if disabled { 0xFF8F_8F8F } else { 0xFFFF_FFFF }, original, clipped, out);
         let font = w.font.max(0) as usize;
-        let text_color = ui.resolve(w.text_color);
+        let text_color = if disabled { 0xFF8F_8F8F } else { ui.resolve(w.text_color) };
         if let (Some((_, _, caption)), Some(f)) = (self.selected(), ui.fonts.get(font)) {
             // Окно выбранного текста (`m_wndSelText`): клиент — внутри рамки панели (`GetClientBounds`) и ещё на `m_space`.
             let left = ui.pane_bar_used(&w.pane, 0) + COMBO_SPACE;

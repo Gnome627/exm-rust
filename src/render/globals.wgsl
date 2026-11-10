@@ -45,6 +45,12 @@ struct Globals {
     // Качание растений (№171, `render::wind_term`): x, y — изгиб деревьев на метр высоты (`m_treeBendTerm`), z — фаза
     // травы (2·t), w — дальность травы оригинала (`g_grassDrawDist`), от неё сила качания.
     wind: vec4<f32>,
+    // Динамические отражения (№208, `envcube.rs`): xyz — середина кубической карты окружения (у машины игрока), w — её
+    // радиус для поправки параллакса (0 — куба нет).
+    probe: vec4<f32>,
+    // Трассировка отражений (№209, `raytrace.rs`): x — дальность луча, м; y — свет фонарей в точке попадания (1);
+    // z — отладка: все модели — зеркала (`EXM_DEBUG_MIRROR=1`).
+    trace: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -75,6 +81,8 @@ const LIGHT_TILES: i32 = 7;
 @group(0) @binding(11) var cloud_map: texture_2d<f32>;
 @group(0) @binding(12) var cloud_map_prev: texture_2d<f32>;
 @group(0) @binding(13) var cloud_sampler: sampler;
+// Кубическая карта окружения динамических отражений (`envcube.rs`); без них — пустая 1×1.
+@group(0) @binding(14) var env_cube: texture_cube<f32>;
 
 // Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).
 fn lightmap_level(uv: vec2<f32>) -> vec3<f32> {
@@ -217,6 +225,20 @@ fn sky_env(r: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let size = g.params.x;
     let ground = lightmap_level(vec2<f32>(world.x / size, 1.0 - world.z / size)) * 0.8;
     return mix(g.fog.rgb, ground, smoothstep(0.0, 0.25, -r.y));
+}
+
+// Динамические отражения (№208): куб окружения по лучу из `p` вдоль `r`. Куб снят из одной точки (`probe.xyz`), и
+// направление для него берётся не по самому лучу, а к месту, где луч выходит из шара радиуса `probe.w` вокруг неё,
+// — поправка параллакса: машина в метрах от середины видит постройки рядом там же, где они стоят, а не сдвинутыми.
+// Без производных — можно звать в неоднородном ветвлении.
+fn env_probe(p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+    let d = p - g.probe.xyz;
+    let b = dot(d, r);
+    let c = dot(d, d) - g.probe.w * g.probe.w;
+    let t = -b + sqrt(max(b * b - c, 0.0));
+    // Точка вне шара (чужая машина вдалеке) — без поправки: куб для неё снят не оттуда, параллакс только навредит.
+    let dir = select(normalize(d + r * max(t, 0.0) + r * 1.0e-3), r, c > 0.0);
+    return textureSampleLevel(env_cube, lightmap_sampler, dir, 0.0).rgb;
 }
 
 // Каскад солнечных теней на глубине вдоль взгляда: первый, чья дальняя граница не ближе точки.

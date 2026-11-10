@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.4.4";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.4.5";
 
 mod camera;
 mod cinematic;
@@ -1451,7 +1451,14 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
         show_standing(game, &level, &mut renderer, true);
     }
     // Отражениям SSR нужен прошлый кадр (`render/ssr.rs`): снимок — второй кадр с той же камеры.
-    if renderer.graphics.reflections == graphics::Reflections::Ssr {
+    if matches!(renderer.graphics.reflections, graphics::Reflections::Ssr | graphics::Reflections::Dynamic) || renderer.graphics.ray_traced() {
+        renderer.render(&target.create_view(&Default::default()), &camera);
+    }
+    // Куб окружения (№208) снимается по граням, BLAS лучей (№209) — по мере надобности: кадры до готовности.
+    for _ in 0..60 {
+        if !renderer.reflections_building() {
+            break;
+        }
         renderer.render(&target.create_view(&Default::default()), &camera);
     }
     // Тени фонарей («Улучшенные» источники света) набирают кэш граней за несколько кадров (`render/lights.rs`).

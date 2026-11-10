@@ -8326,6 +8326,9 @@ impl Drive {
         self.unit_sync_prof[4] += reshape_started.elapsed().as_secs_f64();
         renderer.clear_decals();
         self.player.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
+        // Куб окружения динамических отражений (№208) — над машиной игрока, без неё самой.
+        let probe = self.physics.car_transform(&self.player.car).w_axis.truncate() + Vec3::Y * 1.5;
+        renderer.set_env_probe((!self.player.hidden).then(|| (probe, self.player.car.body().into_raw_parts().0)));
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
