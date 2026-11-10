@@ -66,7 +66,7 @@ impl Drive {
         }
         if attacker == Some(Who::Player) {
             if let Some(to) = role.host_id {
-                let d = net::Damage { from: role.me, to, key: net::TURRET_KEY | target as u32, by: 0, seq: 0, part: 0, raw, kind: 0, agent: 0, hit: None, decal: None };
+                let d = net::Damage { from: role.me, to, key: net::TURRET_KEY | self.net_keys.target(target), by: 0, seq: 0, part: 0, raw, kind: 0, agent: 0, hit: None, decal: None };
                 role.outbox.push(d);
             }
         }
@@ -75,10 +75,8 @@ impl Drive {
 
     /// Хост: урон гостя по турели — как от его машины здесь.
     pub(super) fn net_turret_damage(&mut self, level: &Level, d: &net::Damage) {
-        let target = (d.key & !net::TURRET_KEY) as usize;
-        if target >= level.targets.len() {
-            return;
-        }
+        // Номер турели — сетевой (`netkeys`, №221).
+        let Some(target) = self.net_keys.target_index(d.key & !net::TURRET_KEY).filter(|&t| t < level.targets.len()) else { return };
         let attacker = self.ghosts.iter().find(|g| g.id == d.from && g.key == d.by && !g.gone).and_then(|g| g.slot()).map(Who::Other);
         self.net.as_mut().unwrap().applying = true;
         self.hurt_turret(level, target, d.raw, attacker, false);
@@ -98,14 +96,15 @@ impl Drive {
         }
         self.kills.push(Kill::Turret(target));
         self.deaths.push(Who::Turret(target));
+        let number = self.net_keys.target(target);
         if let Some(n) = self.net.as_mut().filter(|n| n.host) {
-            n.ops_out.push(net::Op::Turret { target: target as u32 });
+            n.ops_out.push(net::Op::Turret { target: number });
         }
     }
 
     /// Гость: хост разрушил турель.
-    pub(super) fn net_turret_destroyed(&mut self, target: u32) {
-        let target = target as usize;
+    pub(super) fn net_turret_destroyed(&mut self, number: u32) {
+        let Some(target) = self.net_keys.target_index(number) else { return };
         if self.target_health.get(target).is_some_and(|&h| h > 0.0) {
             println!("сеть: турель {target} разрушена у хоста");
             self.turret_down(target);
@@ -117,7 +116,7 @@ impl Drive {
         let Some(role) = self.net.as_mut().filter(|n| !n.host) else { return };
         let now = role.now;
         for t in list {
-            let i = t.target as usize;
+            let Some(i) = self.net_keys.target_index(t.target) else { continue };
             if let Some(h) = self.target_health.get_mut(i).filter(|h| **h > 0.0) {
                 *h = t.health.max(0.01);
             }
@@ -146,7 +145,7 @@ impl Drive {
             .filter(|t| self.target_health.get(t.target).is_some_and(|&h| h > 0.0))
             .filter(|t| near.iter().any(|p| p.distance(t.world.w_axis.truncate()) < AI_RANGE_TURRETS))
             .take(net::MAX_TURRETS)
-            .map(|t| net::TurretState { target: t.target.min(u16::MAX as usize) as u16, aim: t.aim.to_array(), firing: t.firing, health: self.target_health[t.target] })
+            .map(|t| net::TurretState { target: self.net_keys.target(t.target), aim: t.aim.to_array(), firing: t.firing, health: self.target_health[t.target] })
             .collect()
     }
 }

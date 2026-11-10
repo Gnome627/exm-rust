@@ -2151,7 +2151,7 @@ impl World {
 
     /// Предметы — на «землю» у машины (`FlushInReferenceChests`): новый ящик `someChest` на месте
     /// машины забирает их всех (`FillFromGroundRepository`).
-    fn to_ground(&mut self, vehicle: i32, objs: Vec<i32>) {
+    pub(crate) fn to_ground(&mut self, vehicle: i32, objs: Vec<i32>) {
         if objs.is_empty() {
             return;
         }

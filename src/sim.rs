@@ -118,6 +118,14 @@ impl Net {
         // Объекты мира из снимка хоста — с номерами хоста (`netops`).
         if fresh {
             role.op_base = drive.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.len() as i32);
+            // Ящики снимка — хостовые (`netchest::adopt`, №221).
+            if !self.session.is_host() {
+                if let Some(s) = drive.script.as_ref() {
+                    let mut sh = s.shared.borrow_mut();
+                    let sh = &mut *sh;
+                    crate::netchest::adopt(&sh.world, &mut sh.net_chest);
+                }
+            }
         }
         role.now = now;
         role.host_id = self.session.players().find(|p| p.slot == 0).map(|p| p.id);
@@ -137,7 +145,7 @@ impl Net {
             }
         }
         for (index, removed) in std::mem::take(&mut self.broke) {
-            drive.net_break_placement(index as usize, removed);
+            drive.net_break_placement(index, removed);
         }
         self.quest_frame(drive, now);
         self.world_frame(drive, now, game);
