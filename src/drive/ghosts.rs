@@ -1232,6 +1232,11 @@ impl Drive {
         self.cine_hide_cars();
     }
 
+    /// Хост: машина игрока `id` в реестре (объект его призрака), если она сейчас есть.
+    pub fn net_guest_car(&self, id: net::NetId) -> Option<i32> {
+        self.ghosts.iter().find(|g| g.id == id && g.key == 0 && !g.gone).and_then(|g| g.entity)
+    }
+
     /// Освободить место призрака: юнит спрятан (модели и тело уйдут, когда место займёт другой), объект реестра убран.
     fn release_ghost(&mut self, gi: usize) {
         let g = &mut self.ghosts[gi];

@@ -122,9 +122,12 @@ pub fn unpack(data: &[u8], dir: &Path) -> Result<()> {
 
 /// Объект игрока сцены (`Prototype="player"`) и его машина (первый ребёнок `Object`).
 fn player_mut(doc: &mut Element) -> Option<&mut Element> {
+    scene_mut(doc)?.children.iter_mut().find(|o| o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
+}
+
+fn scene_mut(doc: &mut Element) -> Option<&mut Element> {
     let general = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("General"))? };
-    let scene = general.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("DynamicScene"))?;
-    scene.children.iter_mut().find(|o| o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
+    general.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("DynamicScene"))
 }
 
 fn player_of(doc: &Element) -> Option<&Element> {
@@ -178,6 +181,10 @@ pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
             player.attrs.retain(|(k, _)| k != "Money");
             player.set("Money", GUEST_MONEY);
         }
+    }
+    // Поручения барменов — личные (№220): у гостя только свои, их ведёт хост и шлёт зеркалом (`dynquests::apply_mirror`).
+    if let Some(scene) = scene_mut(&mut doc) {
+        scene.children.retain(|o| !(o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.to_ascii_lowercase().starts_with("dynamicquest"))));
     }
     xml::save(&doc, &path)
 }
