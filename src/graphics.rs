@@ -56,6 +56,10 @@ pub enum Fog {
     /// светлее в сторону солнца (рассеяние вперёд). Конец тумана погоды — тот же: дальше него всё в тумане, как и
     /// у оригинала (отсечение кадра по нему не меняется).
     Volumetric,
+    /// «Объёмный+» (№210, решение пользователя 10.11.2026): тот же туман сеткой воздуха по пирамиде камеры
+    /// (`render/froxel.rs`) — с клочьями по ветру, дымкой в низинах, тенями в сиянии солнца и светом фар и фонарей в
+    /// воздухе.
+    Froxel,
 }
 
 /// Значения опции «Сглаживание» по порядку: выборок на точку (1 — выкл). У оригинала — `r_multiSamplesNum` до 8.
@@ -250,9 +254,9 @@ pub const CHOICES: &[Choice] = &[
     Choice {
         key: "exm_fog",
        
-        values: &["Оригинальный", "Объёмный"],
-        get: |g| (g.fog == Fog::Volumetric) as usize,
-        set: |g, i| g.fog = if i == 1 { Fog::Volumetric } else { Fog::Original },
+        values: &["Оригинальный", "Объёмный", "Объёмный+"],
+        get: |g| match g.fog { Fog::Original => 0, Fog::Volumetric => 1, Fog::Froxel => 2 },
+        set: |g, i| g.fog = match i { 1 => Fog::Volumetric, 2 => Fog::Froxel, _ => Fog::Original },
         allowed: always,
     },
 ];

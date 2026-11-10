@@ -50,6 +50,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_fog", "Туман"),
     ("exm_fog.0", "Оригинальный"),
     ("exm_fog.1", "Объёмный"),
+    ("exm_fog.2", "Объёмный+"),
     ("exm_cloud_shadows", "Тени от облаков"),
     ("exm_cloud_shadows.0", "Выкл"),
     ("exm_cloud_shadows.1", "Слабые"),

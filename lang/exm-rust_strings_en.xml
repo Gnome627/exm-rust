@@ -34,6 +34,7 @@
 	<string id="exm_fog" value="Fog" />
 	<string id="exm_fog.0" value="Original" />
 	<string id="exm_fog.1" value="Volumetric" />
+	<string id="exm_fog.2" value="Volumetric+" />
 	<string id="exm_cloud_shadows" value="Cloud shadows" />
 	<string id="exm_cloud_shadows.0" value="Off" />
 	<string id="exm_cloud_shadows.1" value="Light" />
