@@ -78,6 +78,9 @@ pub struct NetRole {
     /// Снаряжение, отправленное по ключу: свёртка и шаг; износ своей машины — так же.
     sent_outfit: HashMap<u32, (u32, u32)>,
     sent_wear: Option<(u32, u32)>,
+    /// Хост: машины ИИ, разнесённые взрывом (`gone` от гибели `BLAST` — волна, таран, ракета), по ключу — шаг, когда
+    /// увидели. У такой нет остова и `since_death` не идёт, а гибель гостям слать надо (№224): `AI_DEAD_SEND` секунд.
+    blown: HashMap<u32, u32>,
     /// Где своя машина была на прошлом шаге (скачок — `PASS`).
     own: Option<Vec3>,
     /// Гость: идентификатор хоста (слот 0 списка игроков сессии, ставит `sim::Net::frame`) и встал ли уже рядом с ним на этой карте.
@@ -131,7 +134,7 @@ pub struct NetRole {
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
     }
 }
 
@@ -675,9 +678,21 @@ impl Drive {
                     near.push(s.shared.borrow().cine.cam.pos);
                 }
             }
+            // Разнесённые взрывом (№224): когда увидели — помним, пока место не занял другой юнит.
+            let blown = &mut self.net.as_mut().unwrap().blown;
+            blown.retain(|&k, _| self.others.get(k as usize - 1).is_some_and(|u| u.gone && !u.vanished));
+            for (i, u) in self.others.iter().enumerate() {
+                if u.gone && !u.vanished && !u.remote {
+                    blown.entry(i as u32 + 1).or_insert(step);
+                }
+            }
             if !near.is_empty() {
+                let blown = &self.net.as_ref().unwrap().blown;
                 for (i, u) in self.others.iter().enumerate() {
-                    if u.remote || u.hidden || u.gone || (u.dead && u.since_death > AI_DEAD_SEND) {
+                    // Без остова — только разнесённая взрывом и не дольше `AI_DEAD_SEND`: гостю нужна её поза с гибелью,
+                    // иначе призрак встаёт и через `STALE` прячется без взрыва. Убранная скриптом — молча (`vanished`).
+                    let gone_late = u.gone && blown.get(&(i as u32 + 1)).is_none_or(|&at| step.wrapping_sub(at) as f32 * physics::STEP > AI_DEAD_SEND);
+                    if u.remote || u.hidden || gone_late || (u.dead && !u.gone && u.since_death > AI_DEAD_SEND) {
                         continue;
                     }
                     let at = self.physics.car_transform(&u.car).w_axis.truncate();
@@ -1109,6 +1124,7 @@ impl Drive {
                 let key = ["DestroyEffectPiercing", "DestroyEffectBlast", "DestroyEffectEnergy", "DestroyEffectWater"][u.last_damage.min(super::WATER)];
                 let name = game.prototype_attr(&u.prototype, key).unwrap_or("ET_PS_VEH_EXP").trim().to_string();
                 let at = self.physics.car_transform(&u.car).w_axis.truncate();
+                println!("сеть: призрак {}:{} погиб — {name} в ({:.1} {:.1} {:.1})", self.ghosts[gi].id, self.ghosts[gi].key, at.x, at.y, at.z);
                 self.effect(&name, at);
                 let mut seed = self.seed;
                 let u = &mut self.others[slot];
@@ -1203,8 +1219,10 @@ impl Drive {
             if !(g.slot.is_none() || revived || rebuild) {
                 continue;
             }
-            if !p.alive && g.slot.is_none() {
-                // Остов, которого мы не видели живым, — не собирать.
+            if !p.alive {
+                // Остов, которого мы не видели живым, — не собирать; виденного — не пересобирать: у гибели владельца
+                // меняется снаряжение (части отлетели, у разнесённой взрывом — все, №224), а гибель призраку даёт
+                // `move_ghosts` — пересборка дала бы вторую.
                 continue;
             }
             let (pos, rot) = place_of(p);
