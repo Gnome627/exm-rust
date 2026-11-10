@@ -307,7 +307,7 @@ pub fn noise() -> &'static [u8] {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    /// x — угол от зенита на краю карты, рад; y — первая строка этого кадра, z — шаг строк.
+    /// x — период карты по миру, м; y — первая строка этого кадра, z — шаг строк; w — высота середины слоя над камерой, м.
     grid: [f32; 4],
     camera: [f32; 4],
     /// x, y — низ и верх слоя над камерой (по куполу), м; z, w — где купол начинает растворяться и где кончается, м.
@@ -377,16 +377,18 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     if (texel.x >= dims.x || texel.y >= dims.y) {
         return;
     }
-    // Направление точки карты: от середины — угол от зенита (до `grid.x` на краю круга), по кругу — азимут.
-    let p2 = (vec2<f32>(texel) + 0.5) / vec2<f32>(dims) * 2.0 - 1.0;
-    let rho = length(p2);
-    if (rho > 1.0) {
+    // Точка карты — точка середины слоя в системе облаков (мир + снос ветром `noise.zw`, x, z с повтором через `grid.x`
+    // м); из её повторов — ближайший к камере. Узор карты стоит и при езде, и при сносе (облака плывут ~90 м/с): строки,
+    // посчитанные в разные кадры, не сдвинуты друг относительно друга.
+    let world = (vec2<f32>(texel) + 0.5) / vec2<f32>(dims) * vc.grid.x - vc.noise.zw;
+    let delta = world - vc.camera.xz - vc.grid.x * round((world - vc.camera.xz) / vc.grid.x);
+    let r = length(delta);
+    if (r > vc.slab.w) {
         textureStore(vol_out, texel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    let theta = rho * vc.grid.x;
-    let az = select(p2 / max(rho, 1.0e-6), vec2<f32>(1.0, 0.0), rho < 1.0e-6);
-    let dir = vec3<f32>(az.x * sin(theta), cos(theta), az.y * sin(theta));
+    // Луч из камеры через эту точку середины слоя (купол опускается к краю на r²/радиус).
+    let dir = normalize(vec3<f32>(delta.x, vc.grid.w - r * r / SKY_ATMO_RADIUS, delta.y));
     var trans = 1.0;
     var light = vec3<f32>(0.0);
     let t_in = dome_t(dir, vc.slab.x);
@@ -396,9 +398,8 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
         let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
         let sun_k = vc.light.x;
         var dists = array<f32, 3>(15.0, 55.0, 160.0);
-        // Оболочки сдвинуты на долю шага по точке карты (шум Хименеса, неподвижный): косо видимые ступени слоёв
-        // расходятся в мелкую рябь, которую сглаживает выборка карты.
-        let jitter = fract(52.9829189 * fract(dot(vec2<f32>(texel), vec2<f32>(0.06711056, 0.00583715))));
+        // Отрезки — между оболочками слоя, точка — посередине (без случайного сдвига: он давал зерно, мерцавшее при езде).
+        let jitter = 0.5;
         var t_prev = t_in;
         for (var i = 1; i <= STEPS + 1; i = i + 1) {
             let t_next = dome_t(dir, mix(vc.slab.x, vc.slab.y, min((f32(i) - 1.0 + jitter) / f32(STEPS), 1.0)));
@@ -450,12 +451,20 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// Сторона карты полусферы неба, точек.
-pub const MAP_RES: u32 = 768;
+/// Сторона карты облаков, точек.
+pub const MAP_RES: u32 = 1024;
 /// За сколько кадров карта пересчитывается целиком: за кадр — каждая `SLICES`-я строка.
-const SLICES: u32 = 16;
+const SLICES: u32 = 32;
 /// Камера сдвинулась за кадр дальше этого (телепорт, переезд, смена камеры) — карта пересчитывается целиком сразу, м.
 const JUMP: f32 = 40.0;
+/// Запас периода карты сверх видимого круга, м: за круг пересчёта камера не уходит дальше — точка круга не попадёт
+/// на чужой повтор карты.
+const MARGIN: f32 = 120.0;
+
+/// Период карты по миру, м: видимый круг облаков (`fade_end` — где купол растворяется до конца) с запасом.
+pub fn period(fade_end: f32) -> f32 {
+    2.0 * (fade_end + MARGIN)
+}
 
 /// Низ и верх слоя над камерой, м: `dome` — высота купола, `thickness` — толщина слоя (доля купола).
 pub fn layer(dome: f32, thickness: f32) -> (f32, f32) {
@@ -463,16 +472,10 @@ pub fn layer(dome: f32, thickness: f32) -> (f32, f32) {
     (dome - depth * 0.35, dome + depth * 0.65)
 }
 
-/// Угол от зенита на краю карты, рад: направление на низ слоя там, где купол растворяется до конца (`fade_end`, м по
-/// горизонтали) — дальше облаков не видно.
-pub fn edge_angle(bottom: f32, fade_end: f32) -> f32 {
-    let h = (bottom - fade_end * fade_end / super::ATMO_RADIUS).max(10.0);
-    ((fade_end / h).atan() * 1.02).min(1.56)
-}
-
-/// Проход объёмных облаков: карта полусферы неба вокруг камеры ([`MAP_RES`]², `rgb` — свет облаков, `a` — доля неба
-/// за ними), точка карты — направление (угол от зенита по радиусу, азимут по кругу). Как текстура купола у оригинала:
-/// купол читает её одной выборкой, поворот камеры ничего не стоит; пересчёт — по строкам, [`SLICES`] кадров на круг.
+/// Проход объёмных облаков: карта облаков ([`MAP_RES`]², `rgb` — свет облаков, `a` — доля неба за ними), точка карты —
+/// точка середины слоя в мире (x, z с повтором через [`period`]), значение — луч из камеры через неё. Как текстура
+/// купола у оригинала: купол читает её одной выборкой, поворот камеры ничего не стоит; пересчёт — по строкам,
+/// [`SLICES`] кадров на круг, и при езде узор карты не сдвигается (привязан к миру).
 pub struct VClouds {
     /// Флажок включён: карта в полный размер, иначе 1×1.
     on: bool,
@@ -609,10 +612,10 @@ impl VClouds {
     }
 
     /// Очередные строки карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над камерой
-    /// ([`layer`]), `fade` — радиусы растворения купола, `angle` — угол края карты ([`edge_angle`]); `sun` — сила
-    /// солнца; `shift` — снос узора купола, м.
+    /// ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `sun` — сила солнца;
+    /// `shift` — снос узора купола, м.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), angle: f32, sun: f32, shift: f32) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32) {
         if self.on && self.noise.is_none() {
             // Шум досчитан фоном — на видеокарту; до того облаков нет (карта пуста — небо чистое).
             let Some(ready) = noise_ready() else { return };
@@ -625,7 +628,7 @@ impl VClouds {
         let (first, stride) = if full { (0, 1) } else { (self.slice, SLICES) };
         self.slice = (self.slice + 1) % SLICES;
         let params = Params {
-            grid: [angle, first as f32, stride as f32, 0.0],
+            grid: [period(fade.1), first as f32, stride as f32, 0.5 * (slab.0 + slab.1)],
             camera: camera.extend(1.0).into(),
             slab: [slab.0, slab.1, fade.0, fade.1],
             light: [sun, EXTINCTION, 0.0, 0.0],
