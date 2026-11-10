@@ -3148,6 +3148,7 @@ impl Script {
                 if let Some(li) = g.child("LevelInfoManager") {
                     sh.levels.load_save(li);
                 }
+                sh.levels.load_saved_list(Some(g));
                 sh.journal.load_save(g);
                 if let Some(r) = g.child("Radar") {
                     let flag = |a: &str| r.attr(a).map(|v| matches!(v.trim(), "1" | "true"));
