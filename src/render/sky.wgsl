@@ -68,9 +68,14 @@ fn vol_clouds(in: VsOut) -> vec4<f32> {
     if (g.vclouds.x < 1.5) {
         let d = normalize(in.dir);
         let t = dome_t(d, g.vclouds.y);
-        if (t > 0.0 && length(d.xz) * t < g.vclouds.w) {
+        let r = length(d.xz) * t;
+        if (t > 0.0 && r < g.vclouds.w) {
             let p = g.camera.xz + d.xz * t + vec2<f32>(g.vsky.w);
             c = textureSampleLevel(clouds_vol, clouds_sampler, p / g.vclouds.z, 0.0);
+            // К краю круга облака тают в чистое небо: слой выше купола, и его край виден раньше, чем купол растворится
+            // в тумане (пользователь 11.11.2026: «шов между небом с облаками и туманом»).
+            let k = 1.0 - smoothstep(0.45 * g.vclouds.w, g.vclouds.w, r);
+            c = vec4<f32>(c.rgb * k, mix(1.0, c.a, k));
         }
     } else {
         let d = normalize(in.dir);
