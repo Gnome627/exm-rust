@@ -169,14 +169,17 @@ const GFX_SLOTS: [(&str, &str, &str); 9] = [
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026):
 /// Ground Ambient — первой (где был список «Освещение»), сумеречные лучи — под «Солнцем». Второе — ключ опции
 /// `graphics::CHOICES`, под которой строка стоит (`""` — первой). Дальность детальных теней (№124) — без флажка
-/// (`NO_CHECK`), под лучами. Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
-const INLINE_ROWS: [(&str, &str); 3] = [("Ambient", ""), ("GodRays", "exm_sun"), ("ShadowDist", "exm_sun")];
-const CHECK_ROWS: [&str; 5] = ["Ambient", "GodRays", "ShadowDist", "FpsLimit", "FpsBg"];
+/// (`NO_CHECK`), под лучами. Трассировка отражений (№209) — только флажок (`NO_SLIDER`), под «Отражениями».
+/// Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
+const INLINE_ROWS: [(&str, &str); 4] = [("Ambient", ""), ("GodRays", "exm_sun"), ("ShadowDist", "exm_sun"), ("RayTrace", "exm_reflections")];
+const CHECK_ROWS: [&str; 6] = ["Ambient", "GodRays", "ShadowDist", "RayTrace", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// Строки `CHECK_ROWS` только с ползунком.
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
+/// Строки `CHECK_ROWS` только с флажком.
+const NO_SLIDER: [&str; 1] = ["RayTrace"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -1374,7 +1377,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1386,7 +1389,7 @@ impl Menu {
                 (video, "lblGamma", format!("lbl{row}"), (-1.0, -1.0)),
             ];
             for (page, from, name, (x, w)) in parts {
-                if NO_CHECK.contains(&row) && from.contains("check") {
+                if NO_CHECK.contains(&row) && from.contains("check") || NO_SLIDER.contains(&row) && (from.contains("slider") || from.contains("btn")) {
                     continue;
                 }
                 let Some(s) = src(self, page, from) else { continue };
@@ -1516,6 +1519,8 @@ impl Menu {
             ("Ambient", tr("gfx.ambient"), ambient, g.lighting_power, true, (amb_min, amb_max), "%"),
             ("GodRays", tr("gfx.god_rays"), g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
             ("ShadowDist", tr("gfx.shadow_dist"), true, g.shadow_distance, true, (sh_min, sh_max), tr("gfx.metres")),
+            // Без лучей у видеокарты флажок погашен и снят.
+            ("RayTrace", tr("gfx.ray_tracing"), g.ray_traced(), 0, crate::graphics::ray_tracing_supported(), (0, 0), ""),
             ("FpsLimit", tr("gfx.fps_limit"), g.fps_on, g.fps, true, (min, max), ""),
             ("FpsBg", tr("gfx.fps_bg"), g.bg_on, g.bg_fps, true, (min, max), ""),
         ];
@@ -1524,7 +1529,7 @@ impl Menu {
             let v = (value as i32).clamp(min, max);
             self.set_slider(self.page_child(0, &format!("slider{row}")), min, max, v);
             if let Some(l) = self.page_child(0, &format!("lbl{row}")) {
-                self.ui.wnds[l].caption = format!("{label}: {v}{unit}");
+                self.ui.wnds[l].caption = if NO_SLIDER.contains(&row) { label.to_string() } else { format!("{label}: {v}{unit}") };
             }
             for part in ["check", "slider", "btn"] {
                 let names: Vec<String> = if part == "btn" { vec![format!("btn{row}Prev"), format!("btn{row}Next")] } else { vec![format!("{part}{row}")] };
@@ -1536,6 +1541,18 @@ impl Menu {
                             self.ui.wnds[w].style |= WS_DISABLE;
                         }
                     }
+                }
+            }
+        }
+        // Трассировка включена — список «Отражения» погашен: лучи заменяют его целиком (решение пользователя 10.11.2026).
+        let at = crate::graphics::CHOICES.iter().position(|c| c.key == "exm_reflections");
+        let slot = at.and_then(|i| GFX_SLOTS.get(i));
+        for name in slot.map(|(cb, lbl, emboss)| vec![*cb, *lbl, *emboss]).unwrap_or_default() {
+            if let Some(w) = self.page_child(0, name) {
+                if g.ray_traced() {
+                    self.ui.wnds[w].style |= WS_DISABLE;
+                } else {
+                    self.ui.wnds[w].style &= !WS_DISABLE;
                 }
             }
         }
@@ -2402,6 +2419,10 @@ impl Menu {
                 self.update_fps_rows();
             }
             "checkGodRays" => self.settings.graphics.god_rays = on,
+            "checkRayTrace" => {
+                self.settings.graphics.ray_tracing = on;
+                self.update_fps_rows();
+            }
             "checkAmbient" => self.settings.graphics.lighting = if on { crate::graphics::Lighting::Enhanced } else { crate::graphics::Lighting::Original },
             // `r_fullScreen` — своим флажком (issue #68), режим меняется сразу.
             "checkFullScreen" => {

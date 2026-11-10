@@ -24,6 +24,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_reflections.0", "Cubemap"),
     ("exm_reflections.1", "Небо"),
     ("exm_reflections.2", "SSR"),
+    ("exm_reflections.3", "Динамические"),
     ("exm_lights", "Источники света"),
     ("exm_lights.0", "Оригинальные"),
     ("exm_lights.1", "Улучшенные"),
@@ -56,6 +57,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     // Строки «флажок + ползунок» и прочее окна видео.
     ("gfx.ambient", "Ground Ambient"),
     ("gfx.god_rays", "Сумеречные лучи"),
+    ("gfx.ray_tracing", "Трассировка отражений"),
     ("gfx.shadow_dist", "Детальные тени"),
     ("gfx.fps_limit", "Огран. FPS"),
     ("gfx.fps_bg", "В фоне"),

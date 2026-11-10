@@ -690,6 +690,8 @@ pub struct PartLook {
     pub cfg: usize,
     pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
     pub shift: Vec3,
+    /// Декали части в осях её модели (№204: у оригинала окно рисует узлы части с детьми, `SgDecalsNode` — ребёнок).
+    pub decals: Option<std::sync::Arc<crate::decals::Local>>,
 }
 
 /// Вид машины: части и номер версии (новый при каждой смене — окна по нему узнают, что пересобрать).
@@ -1647,6 +1649,7 @@ impl Unit {
                     let source = crate::decals::Source::new(lp, ln);
                     if crate::decals::stamp(&cat, &mut piece.decals, id, source, &model, mesh) {
                         piece.decal_log.push(id, source, mesh);
+                        self.look_dirty = true;
                         if std::env::var("EXM_DEBUG_BREAK").is_ok() {
                             let n: usize = piece.decals.iter().map(|l| l.stamps.len()).sum();
                             println!("декаль {} на {} меш {} ({}), в точке {:.2} нормаль {:.2}; у части декалей {n}", cat.names[id as usize], piece.model, mesh, model.meshes[mesh].name, lp, ln);
@@ -1723,14 +1726,21 @@ impl Unit {
     }
 
     /// Вид частей для окон с моделью: вариант групп, вмятины, сдвиг на мятой точке крепления.
-    fn make_look(&self, game: &Game) -> VehicleLook {
+    fn make_look(&mut self, game: &Game) -> VehicleLook {
+        let cat = crate::decals::catalog(game);
         let parts = self
             .parts
-            .iter()
+            .iter_mut()
             .map(|p| {
-                let cfg = p.groups.as_ref().zip(crate::breakage::model(game, &p.model)).map_or(0, |(g, m)| g.cfg(&m));
+                let model = crate::breakage::model(game, &p.model);
+                let cfg = p.groups.as_ref().zip(model.as_ref()).map_or(0, |(g, m)| g.cfg(m));
                 let dents = (!p.dents.is_empty()).then(|| std::sync::Arc::new(p.dents.clone()));
-                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift }
+                // Декали — только у части на машине: оторванная и пропавшая в окне не рисуются.
+                let decals = model
+                    .filter(|_| matches!(p.fate, Fate::Attached) && !p.decals.is_empty())
+                    .and_then(|m| crate::decals::local(&cat, &m, cfg, &mut p.decals, (!p.dents.is_empty()).then_some(&p.dents)))
+                    .map(std::sync::Arc::new);
+                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift, decals }
             })
             .collect();
         VehicleLook { rev: LOOK_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, parts }
@@ -2419,6 +2429,10 @@ pub struct Drive {
     /// поиска.
     info: Option<Who>,
     info_timer: f32,
+    /// Окно интерфейса езды в дереве окон (`MainGameInterfaceWnd` в станции): обводки ставит его `OnNewFrame`, а
+    /// снимает `OnAfterRemoveFromWndStation` — спрятанный F7 интерфейс, город, катсцена обводок не дают. Ставит
+    /// `Hud::update` каждый кадр; без интерфейса (прогон без `Hud`) — да.
+    pub interface_shown: std::cell::Cell<bool>,
     seen_for: f32,
     pub locked: Option<Who>,
     /// Ввод игрока: педали, гашетка и группы оружия (пишут окно и прогон, читает шаг мира).
@@ -2889,6 +2903,7 @@ impl Drive {
             look_dir: forward,
             seen: None,
             info: None,
+            interface_shown: std::cell::Cell::new(true),
             info_timer: 0.0,
             seen_for: 0.0,
             locked: None,
@@ -8174,19 +8189,27 @@ impl Drive {
         self.effect(&name, at);
     }
 
-    /// Вода (`CollideVehicleAndWater`, `_TakeWaterIntoAccount`): тормозит машину, а ушедшую под
-    /// воду целиком топит — пятая часть здоровья шасси в секунду.
+    /// Вода: силы на корпус и колёса (`CollideVehicleAndWater`, `CollideWheelAndWater` — `Physics::water_forces`), а
+    /// ушедшую под воду целиком машину топит (`_TakeWaterIntoAccount`) — пятая часть здоровья шасси в секунду.
     fn water(&mut self, game: &Game, level: &Level) {
         for who in std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)) {
             // Вода топит машины (`Vehicle`), босс — не машина.
             let Some(unit) = self.unit(who).filter(|u| !u.dead && !u.is_boss()) else { continue };
+            let (size, drowning) = (unit.size, unit.max_health * physics::STEP * 0.2);
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
+            // Поля по отдельности: машина — из `player`/`others`, сила — в `physics`.
+            let car = match who {
+                Who::Other(i) => &self.others[i].car,
+                _ => &self.player.car,
+            };
+            let (boxes, wheels) = self.physics.water_forces(car, size);
+            if (boxes > 0 || wheels > 0) && std::env::var_os("EXM_DEBUG_WATER").is_some() {
+                println!("вода: {who:?} — коробок в воде {boxes}, колёс {wheels}, высота {:.2}", at.y);
+            }
             let surface = level.water.level_at(at.x, at.z);
             if surface <= at.y {
                 continue;
             }
-            let (size, drowning, body) = (unit.size, unit.max_health * physics::STEP * 0.2, unit.car.body());
-            self.physics.drag_car(body, size.x * size.y);
             if surface > at.y + size.y {
                 let lost = self.hurt_unit(game, level, who, 0, drowning, WATER, None, Agent::World, false, None);
                 if who == Who::Player {
@@ -8303,6 +8326,9 @@ impl Drive {
         self.unit_sync_prof[4] += reshape_started.elapsed().as_secs_f64();
         renderer.clear_decals();
         self.player.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
+        // Куб окружения динамических отражений (№208) — над машиной игрока, без неё самой.
+        let probe = self.physics.car_transform(&self.player.car).w_axis.truncate() + Vec3::Y * 1.5;
+        renderer.set_env_probe((!self.player.hidden).then(|| (probe, self.player.car.body().into_raw_parts().0)));
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
@@ -8490,12 +8516,18 @@ impl Drive {
 
     }
 
+    /// Обводки заново после `Hud::update` того же кадра — снимок `--shot`: его последний `sync` идёт до интерфейса,
+    /// и спрятанное окно езды иначе дошло бы до обводок только кадром позже. Окно обходится этой задержкой.
+    pub fn sync_contours(&self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        renderer.set_contours(self.contours(game, level));
+    }
+
     /// Обводки кадра (`MainGameInterfaceWnd::UpdateContours`): захваченная ракетами цель — `ColorTargetCaptured`, объект
     /// сведений (если это не она) — цветом отношения его группировки к игроку (`GetColorForInfoContour`: враг — `ColorEnemy`,
     /// от нейтрала до своего — `ColorFriend`). Только живые и не убранные машины и турели (`ComplexPhysicObj`, флаги 8 и 2),
-    /// все их части и колёса (`Vehicle::_PutContour`); в катсцене интерфейса игры нет — и обводок.
+    /// все их части и колёса (`Vehicle::_PutContour`); без окна интерфейса езды (катсцена, город, F7) — и обводок.
     fn contours(&self, game: &Game, level: &Level) -> Vec<(Vec<render::ContourNode>, u32, f32)> {
-        if self.in_cinematic() || self.player.dead {
+        if self.in_cinematic() || self.player.dead || !self.interface_shown.get() {
             return Vec::new();
         }
         let nodes = |who: Who| -> Vec<render::ContourNode> {
