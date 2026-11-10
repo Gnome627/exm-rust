@@ -17,9 +17,11 @@
 //! - погода карты (номер, как у `SetWeather`): её сменяют скрипты хоста.
 //!
 //! - прилавки и товары зданий карты (`Counters`, `netshop`): торговля общая;
-//! - ящики карты с содержимым (`Chests`, `netchest`): ящик на всех один.
+//! - ящики карты с содержимым (`Chests`, `netchest`): ящик на всех один;
+//! - поручения барменов гостей (`DynQuests`, №220): у каждого игрока свои, ведёт их хост, гость берёт из узла только
+//!   свои (`Owner`) — деньги, сообщения и журнал по ним у него (`dynquests::apply_mirror`).
 //!
-//! Личное не идёт: деньги, машина, груз, поручения барменов (`dynquests`), свои метки, энциклопедия. Туман карты общий
+//! Личное не идёт: деньги, машина, груз, свои метки, энциклопедия. Туман карты общий
 //! по-другому — его открывают позы машин всех игроков у каждого (`Drive::net_fog`).
 
 use crate::formats::xml::{self, Element};
@@ -71,6 +73,7 @@ pub fn collect(game: &crate::game::Game, script: &Script) -> Element {
     doc.add(Element::new("Ruined")).set("Names", ruined.join(" "));
     doc.children.push(crate::netshop::counters_node(game, &sh.world, sh.net_shop.trade_obj.as_ref()));
     doc.children.push(crate::netchest::chests_node(&sh.world, &sh.net_chest));
+    doc.children.push(sh.world.dynamic.mirror_node());
     doc
 }
 
@@ -164,6 +167,13 @@ pub fn apply(game: &crate::game::Game, script: &Script, doc: &Element, now: f64)
             let n = crate::netchest::apply(&mut sh.world, &mut sh.net_chest, c, &me, now);
             if n > 0 {
                 out.push(format!("ящиков и предметов в них {n}"));
+            }
+        }
+        // Свои поручения барменов (№220): их ведёт хост, у гостя — зеркало.
+        if let Some(d) = doc.child("DynQuests").filter(|_| sh.world.dynamic.net.mirror) {
+            let log = crate::dynquests::apply_mirror(sh, d);
+            if !log.is_empty() {
+                out.push(log);
             }
         }
         let num = |a: &str| doc.attr(a).and_then(|v| v.trim().parse::<i64>().ok());

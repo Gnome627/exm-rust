@@ -139,9 +139,39 @@ impl Net {
         for (index, removed) in std::mem::take(&mut self.broke) {
             drive.net_break_placement(index as usize, removed);
         }
+        self.quest_frame(drive, now);
         self.world_frame(drive, now, game);
         self.shop_frame(drive, now, game);
         self.pass_frame(drive, now);
+    }
+
+    /// Поручения барменов (№220): хосту — кто из гостей на связи и их машины (он даёт им свои поручения), гостю —
+    /// свой NetId и зеркало (`dynquests::NetQuests`); гость повторяет просьбы взять поручение, пока хост не ответит
+    /// зеркалом (раз в секунду, сделкой `DynTake`).
+    fn quest_frame(&mut self, drive: &Drive, now: f64) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let host = self.session.is_host();
+        let me = self.session.id();
+        let guests: Vec<net::NetId> = self.session.players().filter(|p| p.id != me).map(|p| p.id).collect();
+        let mut sh = script.shared.borrow_mut();
+        let n = &mut sh.world.dynamic.net;
+        (n.host, n.mirror, n.me) = (host, !host, me.as_str().to_string());
+        if host {
+            n.guests = guests.into_iter().map(|g| (g.as_str().to_string(), drive.net_guest_car(g))).collect();
+            return;
+        }
+        let due: Vec<i32> = n.takes.iter_mut().filter(|(_, at)| now - **at >= 1.0).map(|(q, at)| {
+            *at = now;
+            *q
+        }).collect();
+        drop(sh);
+        for q in due {
+            let mut doc = crate::formats::xml::Element::new("DynTake");
+            doc.set("Quest", q);
+            let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
+            let sent = self.session.send_trade(&data);
+            println!("сеть {now:.1} с: прошу поручение {q}{}", if sent { "" } else { " — не послано" });
+        }
     }
 
     /// Переезд вместе (`drive/netpass.rs`): хост ведёт ожидание у выезда и рассылает его при перемене и раз в
@@ -210,6 +240,13 @@ impl Net {
                         for k in refused {
                             sh.net_shop.refuse(id.as_str(), k, now);
                         }
+                        continue;
+                    }
+                    // Поручение бармена (№220): гость берёт своё — решает хост, ответ — зеркалом в итоге сюжета.
+                    Some(doc) if doc.name == "DynTake" => {
+                        let q = doc.attr("Quest").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(-1);
+                        let ok = crate::dynquests::take_foreign(sh, id.as_str(), q);
+                        println!("сеть {now:.1} с: {id} берёт поручение {q}{}", if ok { "" } else { " — уже нет или взято" });
                         continue;
                     }
                     Some(doc) => println!("сеть {now:.1} с: сделка {id}: {}", crate::netshop::apply_trade(game, &mut sh.world, &doc)),
