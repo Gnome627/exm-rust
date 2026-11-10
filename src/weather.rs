@@ -317,6 +317,8 @@ pub struct Weather {
     colors: [Vec3; 7],
     /// Сдвиг облаков по текстуре.
     pub clouds_offset: f32,
+    /// Сдвиг облаков до последнего кадра погоды — для отрисовки между шагами ([`Weather::clouds_drawn`]).
+    clouds_prev: f32,
     sun: Sun,
     /// Лайтмап и облака надо перечитать (`m_isWeatherActual`).
     pub stale: bool,
@@ -361,7 +363,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false };
+        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, clouds_prev: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false };
         w.set_active(current);
         Some(w)
     }
@@ -553,6 +555,16 @@ impl Weather {
         }
     }
 
+    /// Сдвиг облаков для кадра, рисующего мир на доле `alpha` между двумя последними шагами (`Physics::render_alpha`, как
+    /// тела): погода идёт шагами мира (60 в секунду), а облака плывут ~90 м/с — без этого при кадрах чаще шагов они
+    /// двигались рывками (пользователь 11.11.2026). Без доли (прогон, пауза) — после последнего шага.
+    pub fn clouds_drawn(&self, alpha: Option<f32>) -> f32 {
+        match alpha {
+            Some(a) => self.clouds_prev + (self.clouds_offset - self.clouds_prev) * a.clamp(0.0, 1.0),
+            None => self.clouds_offset,
+        }
+    }
+
     /// Кадр (`UpdateWheatherParticles` и `Render` погоды): ветер, молния по часам `now_ms`, цвета,
     /// сдвиг облаков. `dt` — секунды кадра.
     pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
@@ -581,6 +593,7 @@ impl Weather {
                 t.lerp = elapsed as f32 / t.worktime.max(1) as f32;
             }
         }
+        self.clouds_prev = self.clouds_offset;
         self.clouds_offset += dt * kind.clouds_speed[day_time];
         if let Some(f) = self.fade.as_mut() {
             f.t += dt / FADE_SECONDS;

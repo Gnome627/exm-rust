@@ -7637,7 +7637,7 @@ impl Drive {
             shadows,
             shadow_transparency,
             fog_reduce: w.kind().reduce,
-            clouds_offset: w.clouds_offset,
+            clouds_offset: w.clouds_drawn(self.physics.render_alpha),
             stars: w.stars_alpha(),
             fade: w.fade(),
             shadow_presence: w.shadow_presence(),

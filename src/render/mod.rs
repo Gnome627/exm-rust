@@ -4013,7 +4013,7 @@ impl Renderer {
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
         if vol {
-            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, vol_shift);
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(6, &mut self.prof);
