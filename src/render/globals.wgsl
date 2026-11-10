@@ -51,6 +51,11 @@ struct Globals {
     // Трассировка отражений (№209, `raytrace.rs`): x — дальность луча, м; y — свет фонарей в точке попадания (1);
     // z — отладка: все модели — зеркала (`EXM_DEBUG_MIRROR=1`).
     trace: vec4<f32>,
+    // Объёмные облака (№226, `vclouds.rs`): x — 0 выкл, 1 — кадр облаков прохода (основная камера), 2 — плоские облака
+    // на куполе по карте (другая камера: зеркало воды, куб окружения); zw — 1 / размер кадра в точках.
+    vclouds: vec4<f32>,
+    // Цвет чистого неба текстуры погоды (rgb, 0…1): купол с объёмными облаками — он × `sky` × 2.
+    vsky: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -310,13 +315,36 @@ fn cloud_light(world: vec3<f32>) -> f32 {
     if (a > 1.0e-7) {
         t = (-b + sqrt(max(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
     }
-    // Узор купола: точка купола со сдвигом `dx` от камеры — uv `dx·k + 2,5` (`sky_dome_mesh`), плюс камера·k (к миру).
-    let uv = (world.xz + s.xz * max(t, 0.0)) * g.clouds.y + vec2<f32>(2.5 + g.weather.x);
-    var d = textureSampleLevel(cloud_map, cloud_sampler, uv, 0.0).r;
-    if (g.blend.x < 1.0) {
-        d = mix(textureSampleLevel(cloud_map_prev, cloud_sampler, uv, 0.0).r, d, g.blend.x);
-    }
+    // С объёмными облаками (№226) карта — их покрытие в `a` (`vclouds.rs`), без них — плотность теней в `r`.
+    let m = cloud_map_at(world.xz + s.xz * max(t, 0.0));
+    let d = select(m.r, m.a, g.vclouds.x > 0.5);
     return 1.0 - d * g.clouds.x;
+}
+
+// Карта облаков в точке мира `xz` (с прежней в плавной смене): узор купола, привязанный к миру — точка купола со сдвигом
+// `dx` от камеры — uv `dx·k + 2,5` (`sky_dome_mesh`), плюс камера·k. Без производных.
+fn cloud_map_at(xz: vec2<f32>) -> vec4<f32> {
+    let uv = xz * g.clouds.y + vec2<f32>(2.5 + g.weather.x);
+    let m = textureSampleLevel(cloud_map, cloud_sampler, uv, 0.0);
+    if (g.blend.x < 1.0) {
+        return mix(textureSampleLevel(cloud_map_prev, cloud_sampler, uv, 0.0), m, g.blend.x);
+    }
+    return m;
+}
+
+// Расстояние вдоль `d` (единичный) от камеры до поверхности на высоте `h` > 0 над камерой по куполу (опускается к
+// краю на r²/радиус): a·t² + d.y·t − h = 0. Нет пересечения — −1.
+fn dome_t(d: vec3<f32>, h: f32) -> f32 {
+    let a = dot(d.xz, d.xz) / SKY_ATMO_RADIUS;
+    let root = sqrt(max(d.y * d.y + 4.0 * a * h, 0.0));
+    if (d.y >= 0.0) {
+        // Устойчивая запись для взгляда вверх (почти отвесно `a` мало).
+        return 2.0 * h / max(d.y + root, 1.0e-6);
+    }
+    if (a < 1.0e-7) {
+        return -1.0;
+    }
+    return (root - d.y) / (2.0 * a);
 }
 
 // То же для того, что лежит на земле и красится лайтмапом (рельеф, полотно дорог, трава): в запечённой тени лайтмапа

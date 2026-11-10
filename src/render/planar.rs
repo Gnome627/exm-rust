@@ -152,6 +152,10 @@ impl Planar {
         let mut globals = scene.globals;
         // Сетка воздуха (№210) снята с камеры кадра — здесь туман по формуле.
         globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
+        // Кадр объёмных облаков (№226) — тоже с камеры кадра: здесь облака плоские на куполе по их карте.
+        if globals.vclouds[0] > 0.0 {
+            globals.vclouds[0] = 2.0;
+        }
         globals.view_proj = vp.to_cols_array_2d();
         globals.camera = eye.extend(1.0).into();
         globals.forward = forward.extend(0.0).into();

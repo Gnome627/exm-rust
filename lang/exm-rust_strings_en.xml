@@ -42,6 +42,7 @@
 	<string id="gfx.ambient" value="Ground Ambient" />
 	<string id="gfx.god_rays" value="God rays" />
 	<string id="gfx.ray_tracing" value="Ray-traced reflections" />
+	<string id="gfx.vol_clouds" value="Volumetric clouds" />
 	<string id="gfx.shadow_dist" value="Detailed shadows" />
 	<string id="gfx.fps_limit" value="FPS limit" />
 	<string id="gfx.fps_bg" value="In background" />
