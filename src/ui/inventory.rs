@@ -1428,12 +1428,17 @@ impl Inventory {
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         self.net_trade(ui, drive, game);
         // Скины, поставленные окнами мастерской (`Vehicle::SetSkin`).
-        if let (Some(g), Some(script)) = (self.garage.as_mut(), drive.script.as_ref()) {
-            for (v, skin) in g.skin_changes.drain(..) {
-                if let Some(e) = script.shared.borrow_mut().world.get_mut(v) {
-                    e.skin = skin;
+        if let Some(script) = drive.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            if let Some(g) = self.garage.as_mut() {
+                for (v, skin) in g.skin_changes.drain(..) {
+                    if let Some(e) = sh.world.get_mut(v) {
+                        e.skin = skin;
+                    }
                 }
             }
+            // Примерка скина — только своему экрану: сеть шлёт купленный (№215).
+            sh.skin_preview = self.garage.as_ref().and_then(|g| g.skin_preview());
         }
         if !self.open {
             return;

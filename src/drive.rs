@@ -8056,6 +8056,12 @@ impl Drive {
         if self.deform <= 0.0 {
             return;
         }
+        // Призрак машины другого игрока мнёт её владелец: вмятины приходят износом (`net::WearPart::dents`, №108).
+        if let Who::Other(i) = victim {
+            if self.ghosts.iter().any(|g| g.key == 0 && g.slot() == Some(i)) {
+                return;
+            }
+        }
         let unit = match victim {
             Who::Player => &mut self.player,
             Who::Other(i) => match self.others.get_mut(i) {

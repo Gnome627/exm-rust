@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 19;
+pub const VERSION: u16 = 20;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -127,6 +127,9 @@ pub struct Pose {
     pub vel: [f32; 3],
     pub ang: [f32; 3],
     pub health: f32,
+    /// Прочность кабины и кузова владельца (броня окна сведений о цели, `Unit::durability`; №216): у призрака машины
+    /// ИИ — та же, урон по ней применяет только владелец.
+    pub armor: [f32; 2],
     pub alive: bool,
     /// Группировка машины (цвет на радаре, кто кому враг).
     pub belong: i32,
@@ -211,6 +214,9 @@ pub struct WearPart {
     /// части. Призрак ставит те, что новее принятых.
     pub decal_seq: u32,
     pub decals: Vec<(u32, u16, u16, [f32; 6])>,
+    /// Вмятины части (№108, `deform::Dents::list`) целиком: середина и вдавливание в осях части, радиус — в мм,
+    /// складки — в тысячных. Призрак берёт список владельца как есть.
+    pub dents: Vec<[i16; 8]>,
 }
 
 /// Урон по чужой машине: считает тот, кто стрелял, а применяет владелец машины (`Drive::hurt_unit`). Идёт с повторами,
@@ -450,6 +456,8 @@ const MAX_PROPS: usize = 40;
 const MAX_GROUPS: usize = 64;
 /// Декалей части в одном износе — не больше (`decals::NET_RECENT`, с запасом).
 const MAX_WEAR_DECALS: usize = 16;
+/// Вмятин части в одном износе — не больше (`deform::MAX_DENTS`).
+pub const MAX_WEAR_DENTS: usize = 24;
 
 const OP_SPAWN: u8 = 1;
 const OP_MOVE: u8 = 2;
@@ -797,6 +805,7 @@ impl Message {
                 o.f32s(&p.vel);
                 o.f32s(&p.ang);
                 o.f32(p.health);
+                o.f32s(&p.armor);
                 o.u8(p.alive as u8);
                 o.u32(p.belong as u32);
                 o.f32(p.steer);
@@ -858,6 +867,12 @@ impl Message {
                         o.u16(*id);
                         o.u16(*mesh);
                         o.f32s(at);
+                    }
+                    o.u8(p.dents.len().min(MAX_WEAR_DENTS) as u8);
+                    for d in p.dents.iter().take(MAX_WEAR_DENTS) {
+                        for &v in d {
+                            o.u16(v as u16);
+                        }
                     }
                 }
                 o.0
@@ -1104,6 +1119,7 @@ impl Message {
                 let vel = i.f32s()?;
                 let ang = i.f32s()?;
                 let health = i.f32()?;
+                let armor = i.f32s()?;
                 let alive = i.flag()?;
                 let belong = i.u32()? as i32;
                 let steer = i.f32()?;
@@ -1112,7 +1128,7 @@ impl Message {
                 let outfit = i.u32()?;
                 let aim = if i.flag()? { Some(i.f32s()?) } else { None };
                 let flags = i.u8()?;
-                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0 })
+                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0 })
             }
             T_OUTFIT => {
                 let id = i.id()?;
@@ -1183,7 +1199,19 @@ impl Message {
                     for _ in 0..m {
                         decals.push((i.u32()?, i.u16()?, i.u16()?, i.f32s()?));
                     }
-                    parts.push(WearPart { slot, durability, variants, jaded, decal_seq, decals });
+                    let m = i.u8()? as usize;
+                    if m > MAX_WEAR_DENTS {
+                        return None;
+                    }
+                    let mut dents = Vec::with_capacity(m);
+                    for _ in 0..m {
+                        let mut d = [0i16; 8];
+                        for v in &mut d {
+                            *v = i.u16()? as i16;
+                        }
+                        dents.push(d);
+                    }
+                    parts.push(WearPart { slot, durability, variants, jaded, decal_seq, decals, dents });
                 }
                 Message::Wear(Wear { id, key, parts })
             }
@@ -2566,7 +2594,7 @@ mod tests {
             Message::Reject { text: "неверный пароль".into() },
             Message::Pose(pose("ZZ99", 123_456)),
             Message::Pose(Pose { alive: false, proto: String::new(), ..pose("0000", u32::MAX) }),
-            Message::Pose(Pose { key: 17, belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), ..pose("AI01", 9) }),
+            Message::Pose(Pose { key: 17, armor: [310.5, 0.0], belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), ..pose("AI01", 9) }),
             Message::Joined(info(3, "Новый", "NEW3")),
             Message::Joined(PlayerInfo { avatar: "mask_lisa:0:0".into(), ..info(4, "С аватаром", "AV04") }),
             Message::Left(info(3, "Новый", "NEW3")),
@@ -2574,7 +2602,7 @@ mod tests {
             Message::Bye,
             Message::Outfit(Outfit { id: id("AB12"), key: 3, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])], skin: 2, name: "BanditCar1".into() }),
             Message::Outfit(Outfit { id: id("AB12"), key: 0, proto: String::new(), parts: vec![], props: vec![], skin: -1, name: String::new() }),
-            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])] }] }),
+            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])], dents: vec![[120, -350, 2100, 0, 0, -40, 600, 800]] }] }),
             Message::Damage(Damage { from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]), decal: Some(3) }),
             Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
             Message::Cine(Cine::default()),
