@@ -63,11 +63,13 @@ pub struct Net {
     /// поломки ломаемых объектов от гостей.
     ops: Vec<(String, Vec<net::Op>)>,
     broke: Vec<(u32, bool)>,
+    /// Гость: машина снимка стоит на своём месте из мира хоста (`netsave::personalize`) — к хосту не переставлять.
+    pub own_place: bool,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new() }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false }
     }
 
     /// Часы сессии, секунды.
@@ -117,7 +119,17 @@ impl Net {
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
         // Объекты мира из снимка хоста — с номерами хоста (`netops`).
         if fresh {
-            role.op_base = drive.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.len() as i32);
+            // Своё место из мира хоста — к хосту не переставляться (`join_near_host`).
+            role.near_host = !self.session.is_host() && self.own_place;
+            role.op_base =drive.script.as_ref().map_or(0, |s| s.shared.borrow().world.entities.len() as i32);
+            // Ящики снимка — хостовые (`netchest::adopt`, №221).
+            if !self.session.is_host() {
+                if let Some(s) = drive.script.as_ref() {
+                    let mut sh = s.shared.borrow_mut();
+                    let sh = &mut *sh;
+                    crate::netchest::adopt(&sh.world, &mut sh.net_chest);
+                }
+            }
         }
         role.now = now;
         role.host_id = self.session.players().find(|p| p.slot == 0).map(|p| p.id);
@@ -137,11 +149,41 @@ impl Net {
             }
         }
         for (index, removed) in std::mem::take(&mut self.broke) {
-            drive.net_break_placement(index as usize, removed);
+            drive.net_break_placement(index, removed);
         }
+        self.quest_frame(drive, now);
         self.world_frame(drive, now, game);
         self.shop_frame(drive, now, game);
         self.pass_frame(drive, now);
+    }
+
+    /// Поручения барменов (№220): хосту — кто из гостей на связи и их машины (он даёт им свои поручения), гостю —
+    /// свой NetId и зеркало (`dynquests::NetQuests`); гость повторяет просьбы взять поручение, пока хост не ответит
+    /// зеркалом (раз в секунду, сделкой `DynTake`).
+    fn quest_frame(&mut self, drive: &Drive, now: f64) {
+        let Some(script) = drive.script.as_ref() else { return };
+        let host = self.session.is_host();
+        let me = self.session.id();
+        let guests: Vec<net::NetId> = self.session.players().filter(|p| p.id != me).map(|p| p.id).collect();
+        let mut sh = script.shared.borrow_mut();
+        let n = &mut sh.world.dynamic.net;
+        (n.host, n.mirror, n.me) = (host, !host, me.as_str().to_string());
+        if host {
+            n.guests = guests.into_iter().map(|g| (g.as_str().to_string(), drive.net_guest_car(g))).collect();
+            return;
+        }
+        let due: Vec<i32> = n.takes.iter_mut().filter(|(_, at)| now - **at >= 1.0).map(|(q, at)| {
+            *at = now;
+            *q
+        }).collect();
+        drop(sh);
+        for q in due {
+            let mut doc = crate::formats::xml::Element::new("DynTake");
+            doc.set("Quest", q);
+            let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
+            let sent = self.session.send_trade(&data);
+            println!("сеть {now:.1} с: прошу поручение {q}{}", if sent { "" } else { " — не послано" });
+        }
     }
 
     /// Переезд вместе (`drive/netpass.rs`): хост ведёт ожидание у выезда и рассылает его при перемене и раз в
@@ -212,13 +254,24 @@ impl Net {
                         }
                         continue;
                     }
+                    // Поручение бармена (№220): гость берёт своё — решает хост, ответ — зеркалом в итоге сюжета.
+                    Some(doc) if doc.name == "DynTake" => {
+                        let q = doc.attr("Quest").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(-1);
+                        let ok = crate::dynquests::take_foreign(sh, id.as_str(), q);
+                        println!("сеть {now:.1} с: {id} берёт поручение {q}{}", if ok { "" } else { " — уже нет или взято" });
+                        continue;
+                    }
                     Some(doc) => println!("сеть {now:.1} с: сделка {id}: {}", crate::netshop::apply_trade(game, &mut sh.world, &doc)),
                     None => println!("сеть {now:.1} с: сделка {id} не разобрана"),
                 }
                 // Покупка по замку дошла — замок больше не нужен.
-                sh.net_shop.release_quick(id.as_str());
+                sh.net_shop.release_quick(id.as_str(), now);
             }
             for (id, key) in std::mem::take(&mut self.busy_reqs) {
+                // Запоздалый повтор просьбы, чья покупка уже пришла сделкой, — не замок заново (№217).
+                if key.as_ref().is_some_and(|k| sh.net_shop.stale_request(id.as_str(), k, now)) {
+                    continue;
+                }
                 // «Кто первый, тот и купил»: предмета прилавка орудий или товара у хоста уже нет — отказ.
                 if let Some(k) = key.as_ref().filter(|k| crate::netshop::quick(k) && !crate::netshop::available(game, &sh.world, &sh.net_shop, id.as_str(), k)) {
                     println!("сеть {now:.1} с: {id} просит {}:{}:{},{} {} — уже куплено", k.building, k.counter, k.x, k.y, k.proto);
@@ -489,9 +542,9 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Rejected(text) => println!("сеть {now:.1} с: хост отказал: {text}"),
         net::Event::Disconnected(why) => println!("сеть {now:.1} с: связь потеряна: {why}"),
         // `EXM_DEBUG_NET=1`: каждая принятая поза.
-        net::Event::Pose(p) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: поза {} шаг {} {} ({:.1} {:.1} {:.1})", p.id, p.step, p.proto, p.pos[0], p.pos[1], p.pos[2]),
+        net::Event::Pose(p) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: поза {}:{} шаг {} {} ({:.1} {:.1} {:.1}), здоровье {:.0}, броня {:.0}+{:.0}", p.id, p.key, p.step, p.proto, p.pos[0], p.pos[1], p.pos[2], p.health, p.armor[0], p.armor[1]),
         net::Event::Pose(_) => {}
-        net::Event::Wear(w) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.1} с: износ {}:{} — {:?}", w.id, w.key, w.parts.iter().map(|p| (p.slot.as_str(), p.durability, p.variants.iter().filter(|&&v| v > 0).count(), p.jaded.len())).collect::<Vec<_>>()),
+        net::Event::Wear(w) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.1} с: износ {}:{} — {:?}", w.id, w.key, w.parts.iter().map(|p| (p.slot.as_str(), p.durability, p.variants.iter().filter(|&&v| v > 0).count(), p.jaded.len(), p.dents.len())).collect::<Vec<_>>()),
         net::Event::Wear(_) => {}
         net::Event::Outfit(o) => println!("сеть {now:.1} с: снаряжение {}:{} — {}, частей {}", o.id, o.key, o.proto, o.parts.len()),
         net::Event::Damage(d) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: урон от {}:{} по {} часть {} — {:.1}", d.from, d.by, d.key, d.part, d.raw),

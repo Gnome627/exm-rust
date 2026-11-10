@@ -122,9 +122,12 @@ pub fn unpack(data: &[u8], dir: &Path) -> Result<()> {
 
 /// Объект игрока сцены (`Prototype="player"`) и его машина (первый ребёнок `Object`).
 fn player_mut(doc: &mut Element) -> Option<&mut Element> {
+    scene_mut(doc)?.children.iter_mut().find(|o| o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
+}
+
+fn scene_mut(doc: &mut Element) -> Option<&mut Element> {
     let general = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("General"))? };
-    let scene = general.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("DynamicScene"))?;
-    scene.children.iter_mut().find(|o| o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
+    general.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("DynamicScene"))
 }
 
 fn player_of(doc: &Element) -> Option<&Element> {
@@ -134,8 +137,10 @@ fn player_of(doc: &Element) -> Option<&Element> {
 
 /// Личное — в снимок хоста: машина хоста в нём заменяется машиной гостя. `own` — свой прошлый сейв в мире этого хоста
 /// (машина с частями, грузом и состоянием, деньги); нет — `GUEST_CAR` с частями по умолчанию и `GUEST_MONEY`.
-/// Номер, имя, группировка и место машины остаются хоста: на них ссылаются скрипты мира, а место гость сменит сам
-/// (`join_near_host`).
+/// Номер, имя и группировка машины остаются хоста: на них ссылаются скрипты мира. Место — своё: `me` — свой
+/// идентификатор (`None` — возрождение), по нему — место из мест хоста (`Places`: игрок вернулся или хост загрузил
+/// сейв). Места из своего сейва не берутся: мир хоста мог смениться (начал сначала, загрузил старый сейв). Своего места
+/// нет — машина стоит на месте хоста, и гость встанет к нему сам (`join_near_host`). Ответ — `true`, если место своё.
 /// Ход машины из `Runtime` — прочь: скорости, передача, обороты и места колёс сняты там, где машина была (у гостя — в его
 /// мире, у машины хоста — для её прототипа), а встаёт она на место машины хоста. Колёса оставались за сотни метров от
 /// кузова: машина замирала, а гость ехал невидимым телом (issue #34). Прочее (`ImmortalMode`) — как было.
@@ -146,15 +151,22 @@ fn without_motion(car: &mut xml::Element) {
     }
 }
 
-pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
+pub fn personalize(dir: &Path, own: Option<&Path>, me: Option<&str>) -> Result<bool> {
     let path = dir.join("maps").join("currentmap.xml");
     let mut doc = xml::load(&path)?;
+    let map = map_of(&doc).unwrap_or("").to_string();
     let mine = match own.filter(|o| has_save(o)) {
         Some(o) => player_of(&xml::load(&o.join("maps").join("currentmap.xml"))?).cloned(),
         None => None,
     };
+    // Своё место — из мест хоста этой карты.
+    let fmt = |v: &[f32]| v.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(" ");
+    let place = me.and_then(|id| Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&map))?.get(id)).map(|(p, r)| (fmt(&p), fmt(&r)));
     let player = player_mut(&mut doc).context("в снимке нет игрока")?;
     let Some(car) = player.children.iter_mut().find(|c| c.name == "Object") else { bail!("в снимке у игрока нет машины") };
+    if let Some((pos, rot)) = &place {
+        car.set("Pos", pos.as_str()).set("Rot", rot.as_str());
+    }
     match mine.as_ref().and_then(|p| Some((p, p.children_named("Object").next()?))) {
         Some((p, my_car)) => {
             for a in ["Prototype", "SkinNumber"] {
@@ -179,7 +191,79 @@ pub fn personalize(dir: &Path, own: Option<&Path>) -> Result<()> {
             player.set("Money", GUEST_MONEY);
         }
     }
-    xml::save(&doc, &path)
+    // Поручения барменов — личные (№220): у гостя только свои, их ведёт хост и шлёт зеркалом (`dynquests::apply_mirror`).
+    if let Some(scene) = scene_mut(&mut doc) {
+        scene.children.retain(|o| !(o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.to_ascii_lowercase().starts_with("dynamicquest"))));
+    }
+    xml::save(&doc, &path)?;
+    Ok(place.is_some())
+}
+
+/// Карта сейва (`General MapName`).
+fn map_of(doc: &Element) -> Option<&str> {
+    let general = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.child("General")? };
+    general.attr("MapName")
+}
+
+/// Файл мест машин игроков сети в сейве хоста.
+pub const PLACES_FILE: &str = "netplayers.xml";
+
+/// Где стояли машины игроков сети в мире хоста (`netplayers.xml` рядом с `maps/` сейва хоста): игрок по идентификатору,
+/// место и поворот (`x y z w`). Вернувшийся игрок и игрок после загрузки сейва хостом встают на своё место из этого
+/// файла, а не к хосту (`personalize`; к хосту — только впервые вошедший и возродившийся). Места только одной карты —
+/// `map`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Places {
+    pub map: String,
+    pub cars: Vec<(String, [f32; 3], [f32; 4])>,
+}
+
+impl Places {
+    pub fn load(dir: &Path) -> Option<Places> {
+        let bytes = std::fs::read(dir.join(PLACES_FILE)).ok()?;
+        let doc = xml::parse(&String::from_utf8_lossy(&bytes)).ok()?;
+        let floats = |p: &Element, k: &str| -> Option<Vec<f32>> { p.attr(k)?.split_whitespace().map(|v| v.parse().ok()).collect() };
+        let cars = doc
+            .children_named("Player")
+            .filter_map(|p| {
+                let (pos, rot) = (floats(p, "Pos")?, floats(p, "Rot")?);
+                Some((p.attr("Id")?.to_string(), <[f32; 3]>::try_from(pos).ok()?, <[f32; 4]>::try_from(rot).ok()?))
+            })
+            .collect();
+        Some(Places { map: doc.attr("Map").unwrap_or("").to_string(), cars })
+    }
+
+    /// Записать в папку сейва; мест нет — убрать прежний файл (папка `host/` переписывается сейв за сейвом).
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        let path = dir.join(PLACES_FILE);
+        if self.cars.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+            return Ok(());
+        }
+        let esc = |v: &str| v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut text = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<NetPlayers Map=\"{}\">\n", esc(&self.map));
+        for (id, p, r) in &self.cars {
+            text += &format!("\t<Player Id=\"{}\" Pos=\"{:.3} {:.3} {:.3}\" Rot=\"{:.4} {:.4} {:.4} {:.4}\" />\n", esc(id), p[0], p[1], p[2], r[0], r[1], r[2], r[3]);
+        }
+        text += "</NetPlayers>\n";
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<([f32; 3], [f32; 4])> {
+        self.cars.iter().find(|c| c.0 == id).map(|c| (c.1, c.2))
+    }
+
+    /// Запомнить место игрока (известного — заменить).
+    pub fn set(&mut self, id: &str, pos: [f32; 3], rot: [f32; 4]) {
+        match self.cars.iter_mut().find(|c| c.0 == id) {
+            Some(c) => (c.1, c.2) = (pos, rot),
+            None => self.cars.push((id.to_string(), pos, rot)),
+        }
+    }
 }
 
 /// Сессия хоста (`session.xml` сетевого сохранения): пароль — его меняют только руками в файле (`MULTYPLAYER-TODO.md`), —
@@ -304,7 +388,7 @@ mod tests {
         }
         // Первый вход: Bug01 без частей и груза, номер и имя машины — хоста.
         std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
-        personalize(&snap, None).unwrap();
+        assert!(!personalize(&snap, None, None).unwrap());
         let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
         let car = player_of(&doc).unwrap().child("Object").unwrap();
         assert_eq!((car.attr("Prototype"), car.attr("ObjectId"), car.attr("Name"), car.attr("SkinNumber")), (Some(GUEST_CAR), Some("4377"), Some("MyCar"), None));
@@ -314,13 +398,53 @@ mod tests {
         let mine = SCENE.replace("Money=\"439\"", "Money=\"5000\"").replace("ObjectId=\"4377\"", "ObjectId=\"99\"").replace("Kamaz", "Ural").replace("beer", "vodka");
         std::fs::write(own.join("maps/currentmap.xml"), mine).unwrap();
         std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
-        personalize(&snap, Some(&own)).unwrap();
+        // Мест хоста нет — машина на месте хоста (к нему гость встанет сам).
+        assert!(!personalize(&snap, Some(&own), Some("GST1")).unwrap());
         let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
         let p = player_of(&doc).unwrap();
         let car = p.child("Object").unwrap();
-        assert_eq!((p.attr("Money"), car.attr("Prototype"), car.attr("ObjectId")), (Some("5000"), Some("Ural"), Some("4377")));
+        assert_eq!((p.attr("Money"), car.attr("Prototype"), car.attr("ObjectId"), car.attr("Pos")), (Some("5000"), Some("Ural"), Some("4377"), Some("1 2 3")));
         assert_eq!(car.child("Repository").unwrap().child("Item").unwrap().attr("Prototype"), Some("vodka"));
         let _ = (std::fs::remove_dir_all(&snap), std::fs::remove_dir_all(&own));
+    }
+
+    /// Вернувшийся игрок и игрок после загрузки сейва хостом встают на своё место из мест хоста (`netplayers.xml`), а не
+    /// к хосту; места другой карты, чужие и возрождение (`me` нет) — не в счёт.
+    #[test]
+    fn guest_keeps_own_place_from_host_world() {
+        let snap = tmp("place");
+        let put = |places: &Places| {
+            let _ = std::fs::remove_dir_all(&snap);
+            std::fs::create_dir_all(snap.join("maps")).unwrap();
+            std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+            places.save(&snap).unwrap();
+        };
+        let car_at = || {
+            let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+            let car = player_of(&doc).unwrap().child("Object").unwrap().clone();
+            (car.attr("Pos").map(str::to_string), car.attr("Rot").map(str::to_string))
+        };
+        let mut places = Places { map: "r1m1".into(), cars: Vec::new() };
+        places.set("GST1", [1300.0, 298.5, 2600.0], [0.0, 0.7071, 0.0, 0.7071]);
+        places.set("GST2", [5.0, 6.0, 7.0], [0.0, 0.0, 0.0, 1.0]);
+        places.set("GST1", [1301.0, 298.5, 2600.0], [0.0, 0.7071, 0.0, 0.7071]);
+        put(&places);
+        assert_eq!(Places::load(&snap).as_ref(), Some(&places));
+        assert!(personalize(&snap, None, Some("GST1")).unwrap());
+        assert_eq!(car_at(), (Some("1301.000 298.500 2600.000".into()), Some("0.000 0.707 0.000 0.707".into())));
+        // Возрождение и незнакомый игрок — к хосту.
+        put(&places);
+        assert!(!personalize(&snap, None, None).unwrap());
+        assert_eq!(car_at().0.as_deref(), Some("1 2 3"));
+        put(&places);
+        assert!(!personalize(&snap, None, Some("GST9")).unwrap());
+        // Места другой карты (хост переехал) — не в счёт.
+        put(&Places { map: "r1m2".into(), ..places.clone() });
+        assert!(!personalize(&snap, None, Some("GST1")).unwrap());
+        // Пустые места убирают прежний файл.
+        Places::default().save(&snap).unwrap();
+        assert_eq!(Places::load(&snap), None);
+        let _ = std::fs::remove_dir_all(&snap);
     }
 
     #[test]

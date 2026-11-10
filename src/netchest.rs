@@ -160,6 +160,21 @@ fn own_tag(n: &Element, me: &str) -> Option<i32> {
     (id == me).then(|| tag.trim().parse().ok()).flatten()
 }
 
+/// Гость: мир хоста только что принят снимком (или той же свежей картой при `--join`) — его ящики и предметы с теми же
+/// номерами и есть хостовые. Сразу, а не по первому итогу сюжета (№221): снимок засчитан хосту подтверждением последней
+/// ревизии, и итог мог прийти через полминуты (`worldsync::RESYNC`). Всё это время `diff` молчал — опустошённый гостем
+/// ящик хост не трогал, а первый итог (`first`) заводил его заново со всем лутом.
+pub fn adopt(world: &World, state: &mut State) {
+    *state = State::default();
+    for c in ground_chests(world) {
+        state.chests.insert(c, c);
+        for (obj, _) in contents(world, c) {
+            state.items.insert(obj, (obj, c));
+        }
+    }
+    state.synced = true;
+}
+
 /// Гость: ящики хоста — поверх своих. Сколько ящиков и предметов заведено или убрано.
 pub fn apply(world: &mut World, state: &mut State, node: &Element, me: &str, now: f64) -> usize {
     if world.repos.contains_key(&GROUND) {
@@ -190,6 +205,10 @@ pub fn apply(world: &mut World, state: &mut State, node: &Element, me: &str, now
                 c
             }
             None => {
+                // Всё в нём взято нами, хост ещё не ответил — ящик опустошён, а не новый (№221).
+                if cn.children_named("Item").all(|i| int(i, "Id").is_some_and(|h| taking.contains(&h))) && cn.children_named("Item").next().is_some() {
+                    continue;
+                }
                 let Some(c) = new_chest(world, proto, pos, false) else { continue };
                 changed += 1;
                 c
@@ -204,6 +223,15 @@ pub fn apply(world: &mut World, state: &mut State, node: &Element, me: &str, now
             let (Some(hi), Some(proto)) = (int(inn, "Id"), inn.attr("Prototype")) else { continue };
             // Взятый нами, хост ещё не ответил — не заводить копию.
             if taking.contains(&hi) {
+                continue;
+            }
+            // Свой вклад, забранный обратно до ответа хоста (№218): копию не заводить — связать с хостовым, и `diff`
+            // пошлёт его взятие. Иначе предмет оставался у гостя и вставал в ящик второй раз — дюп по кругу.
+            if let Some(o) = own_tag(inn, me).filter(|&o| world.get(o).is_some_and(|e| e.alive) && !in_box(world, o)) {
+                state.put.remove(&o);
+                state.items.retain(|&h, m| m.0 != o || h == hi);
+                state.items.insert(hi, (o, hc));
+                seen_items.insert(hi);
                 continue;
             }
             let li = state
@@ -454,5 +482,118 @@ mod tests {
         assert_eq!(singles(&g), before);
         assert_eq!(ground_chests(&g).len(), ground_chests(&h).len());
         assert!(diff(&g, &mut gs, 5.0).is_none(), "перемен больше нет");
+    }
+
+    /// №218: гость положил предмет в ящик и забрал его обратно раньше ответа хоста — копия в ящике не заводится,
+    /// хосту уходит взятие; сколько раз ни повторяй, предмет один.
+    #[test]
+    fn put_and_take_back_before_reply_no_dupe() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let (mut h, mut g) = (world(&game), world(&game));
+        let (mut hs, mut gs) = (State::default(), State::default());
+        apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 0.0);
+        let count = |w: &World| w.entities.iter().filter(|e| e.alive && e.prototype == "hornet01" && e.holder.is_some()).count();
+        let car = g.player_vehicle().expect("машина игрока");
+        let gun = g.create("hornet01");
+        assert!(g.repo_add_object(car, gun));
+        let (h0, g0) = (count(&h), count(&g));
+        let mut t = 1.0;
+        for round in 0..3 {
+            // Положил в новый ящик — вклад ушёл хосту.
+            let own = new_chest(&mut g, GROUND_CHEST, Vec3::new(50.0, 10.0, 50.0), false).unwrap();
+            g.repo_take(car, gun);
+            assert!(g.repo_add_object(own, gun));
+            let put = diff(&g, &mut gs, t).expect("вклад");
+            // Забрал обратно, пока хост не ответил; ящик опустел и ушёл.
+            g.repo_take(own, gun);
+            assert!(g.repo_add_object(car, gun));
+            g.remove(own);
+            assert!(diff(&g, &mut gs, t + 0.1).is_none(), "{round}: взятого вклада хост ещё не знает");
+            apply_trade(&mut h, &mut hs, "GGGG", &put);
+            assert_eq!(count(&h), h0 + 1, "{round}: у хоста вклад");
+            apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", t + 0.5);
+            assert_eq!(count(&g), g0, "{round}: у гостя копии нет");
+            let take = diff(&g, &mut gs, t + 0.6).expect("взятие — хосту");
+            let (_, refusals) = apply_trade(&mut h, &mut hs, "GGGG", &take);
+            assert!(refusals.is_empty());
+            assert_eq!(count(&h), h0, "{round}: хост отдал вклад");
+            apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", t + 1.0);
+            assert_eq!(count(&g), g0, "{round}: предмет у гостя один");
+            assert!(g.get(gun).is_some_and(|e| e.alive && e.holder == Some(car)));
+            assert_eq!(ground_chests(&g).len(), ground_chests(&h).len(), "{round}: ящики сходятся");
+            t += 5.0;
+        }
+    }
+
+    /// №221: гость вошёл снимком и сразу выложил вещь — вклад уходит хосту, первый итог хоста не убирает ящик гостя
+    /// как «копию из загрузки» (раньше ящик пропадал вместе с вещами).
+    #[test]
+    fn drop_right_after_snapshot_reaches_host() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let (mut h, mut g) = (world(&game), world(&game));
+        let (mut hs, mut gs) = (State::default(), State::default());
+        adopt(&g, &mut gs);
+        let car = g.player_vehicle().expect("машина игрока");
+        let gun = g.create("hornet01");
+        assert!(g.repo_add_object(car, gun));
+        g.repo_take(car, gun);
+        g.to_ground(car, vec![gun]);
+        let own = g.get(gun).and_then(|e| e.holder).expect("вещь в ящике");
+        let put = diff(&g, &mut gs, 0.5).expect("вклад — хосту сразу");
+        // Первый итог хоста, собранный до вклада, — ящик гостя остаётся.
+        apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 0.6);
+        assert!(alive_chest(&g, own), "ящик гостя убран первым итогом");
+        assert!(g.get(gun).is_some_and(|e| e.alive && e.holder == Some(own)));
+        apply_trade(&mut h, &mut hs, "GGGG", &put);
+        apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 1.0);
+        assert!(alive_chest(&g, own), "свой ящик узнан по метке");
+        assert_eq!(ground_chests(&g).len(), ground_chests(&h).len(), "ящики сходятся");
+    }
+
+    /// №221: гость опустошил ящик снимка до первого итога хоста — взятие уходит хосту сразу, а запоздалый итог (ещё с
+    /// предметами) и следующий не заводят ящик и лут заново.
+    #[test]
+    fn chest_emptied_before_first_world_stays_gone() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let (mut h, mut g) = (world(&game), world(&game));
+        let (mut hs, mut gs) = (State::default(), State::default());
+        // Ящик хоста попал в снимок: у гостя он с теми же номерами.
+        let mut chests = Vec::new();
+        for w in [&mut h, &mut g] {
+            let chest = new_chest(w, GROUND_CHEST, Vec3::new(100.0, 10.0, 100.0), false).unwrap();
+            let guns: Vec<i32> = (0..2).map(|_| w.create("hornet01")).collect();
+            for &o in &guns {
+                assert!(w.repo_add_object(chest, o));
+            }
+            chests.push((chest, guns));
+        }
+        assert_eq!(chests[0], chests[1], "снимок хранит номера");
+        let (chest, guns) = chests.remove(0);
+        let stale = chests_node(&h, &hs);
+        adopt(&g, &mut gs);
+        // Гость забрал всё, ящик опустел и ушёл (`close_ground`).
+        let car = g.player_vehicle().expect("машина игрока");
+        for &o in &guns {
+            g.repo_take(chest, o);
+            assert!(g.repo_add_object(car, o));
+        }
+        g.remove(chest);
+        let left = ground_chests(&g).len();
+        let take = diff(&g, &mut gs, 0.5).expect("взятие — хосту сразу");
+        assert_eq!(take.children_named("Take").count(), 2);
+        // Итог, собранный хостом до взятия, — ящик не встаёт.
+        apply(&mut g, &mut gs, &stale, "GGGG", 0.6);
+        assert_eq!(ground_chests(&g).len(), left, "опустошённый ящик заведён заново");
+        let (_, refusals) = apply_trade(&mut h, &mut hs, "GGGG", &take);
+        assert!(refusals.is_empty());
+        assert!(!alive_chest(&h, chest), "у хоста ящик опустел");
+        apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 1.0);
+        assert_eq!(ground_chests(&g).len(), left);
+        assert_eq!(ground_chests(&h).len(), left, "ящики сходятся");
+        assert!(guns.iter().all(|&o| g.get(o).is_some_and(|e| e.alive && e.holder == Some(car))), "лут у гостя один раз");
+        assert_eq!(g.entities.iter().filter(|e| e.alive && e.prototype == "hornet01" && e.holder.is_some()).count(), 2);
     }
 }

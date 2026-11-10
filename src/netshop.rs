@@ -28,6 +28,8 @@ pub const HOLD: f64 = 2.0;
 
 /// Сколько секунд хост повторяет в таблице замков отказ «предмета уже нет» (таблица идёт без подтверждения).
 const REFUSED: f64 = 3.0;
+/// Сколько секунд хост пропускает повторы просьбы, чей замок снят сделкой (`State::released`).
+const RELEASED: f64 = 2.0;
 
 /// «Прилавок» товаров магазина в ключе (`ware_key`): товар узнаётся по зданию и прототипу.
 pub const WARES: u8 = u8::MAX;
@@ -77,6 +79,9 @@ pub struct State {
     pub sold: bool,
     /// Хост: отказы «предмета уже нет» (игрок, предмет) и до какого времени повторять их в таблице.
     pub refused: Vec<(String, Key, f64)>,
+    /// Хост: замки, снятые сделкой (игрок, предмет, до какого времени), — запоздалые повторы той же просьбы
+    /// (`Session::send_busy` шлёт её несколько раз) замок заново не берут (№217).
+    pub released: Vec<(String, Key, f64)>,
     /// Здание, где мы в сделке (прилавки его хост не заменяет).
     pub trading: Option<i32>,
     /// Хост: предмет своей сделки и его место на прилавке. Сделка снимает его с прилавка, а гостям он должен остаться
@@ -134,10 +139,17 @@ impl State {
     }
 
     /// Хост: сделка игрока `id` пришла — его замок на предмет прилавка орудий или товар снят.
-    pub fn release_quick(&mut self, id: &str) {
-        if self.locks.iter().any(|l| l.id == id && quick(&l.key)) {
+    pub fn release_quick(&mut self, id: &str, now: f64) {
+        if let Some(k) = self.locks.iter().find(|l| l.id == id && quick(&l.key)).map(|l| l.key.clone()) {
             self.set_lock(id, "", None);
+            self.released.retain(|(i, _, until)| i != id && *until > now);
+            self.released.push((id.to_string(), k, now + RELEASED));
         }
+    }
+
+    /// Хост: просьба игрока `id` — запоздалый повтор той, чей замок уже снят сделкой.
+    pub fn stale_request(&self, id: &str, key: &Key, now: f64) -> bool {
+        self.released.iter().any(|(i, k, until)| i == id && k == key && *until > now)
     }
 
     /// Хост: отказ игроку `id` — предмета уже нет; повторяется в таблице `REFUSED` секунд.
@@ -271,7 +283,12 @@ pub fn counters_node(game: &Game, world: &World, trade: Option<&(Key, i32)>) -> 
             if let Some((k, obj)) = trade.filter(|(k, obj)| k.building == b && k.counter == counter_index(c) && !items.iter().any(|it| it.2 == *obj)) {
                 items.push((k.x, k.y, *obj));
             }
-            items.sort_unstable();
+            // Сортированный прилавок (орудия и гаджеты) раскладывает предметы по порядку вставки (`_RepackItems`): гость
+            // кладёт их в порядке узла, и только порядок склада хоста даёт ему те же клетки (№223: по клеткам `(x, y)`
+            // раскладка расходилась, и хост отвечал на просьбу гостя «уже купил другой игрок»).
+            if !world.repos.get(cid).is_some_and(|r| r.sorted) {
+                items.sort_unstable();
+            }
             for (x, y, obj) in items {
                 if let Some(n) = item_node(world, obj, c, (x, y)) {
                     cn.children.push(n);
@@ -402,19 +419,25 @@ pub fn diff(game: &Game, world: &World, state: &mut State, now: f64) -> Option<E
 pub fn apply_trade(game: &Game, world: &mut World, node: &Element) -> String {
     let (mut took, mut put, mut wares) = (0, 0, 0);
     let num = |e: &Element, a: &str| e.attr_f32(a).map_or(-1, |v| v as i32);
+    // Взятое — сперва все объекты по ключам, потом прочь (№217): прилавок орудий сортированный, и снятый предмет
+    // перекладывает остальные — ключи `(x, y)` следующих `Take` (посчитанные гостем по прежней раскладке) уже не
+    // нашлись бы, а их `Put` легли бы вторыми копиями.
+    let taken: Vec<i32> = node
+        .children
+        .iter()
+        .filter(|op| op.name == "Take" && world.get(num(op, "Building")).is_some())
+        .filter_map(|op| obj_of(world, &Key { building: num(op, "Building"), counter: num(op, "Counter") as u8, x: num(op, "PosX"), y: num(op, "PosY"), proto: op.attr("Prototype").unwrap_or("").to_string() }))
+        .collect();
+    for obj in taken {
+        world.remove(obj);
+        took += 1;
+    }
     for op in &node.children {
         let b = num(op, "Building");
         if world.get(b).is_none() {
             continue;
         }
         match op.name.as_str() {
-            "Take" => {
-                let key = Key { building: b, counter: num(op, "Counter") as u8, x: num(op, "PosX"), y: num(op, "PosY"), proto: op.attr("Prototype").unwrap_or("").to_string() };
-                if let Some(obj) = obj_of(world, &key) {
-                    world.remove(obj);
-                    took += 1;
-                }
-            }
             "Put" => {
                 let Some(&counter) = Counter::ALL.get(num(op, "Counter").max(0) as usize) else { continue };
                 let mut item = op.clone();
@@ -498,6 +521,76 @@ mod tests {
         assert_eq!(apply(&game, &mut guest, &mut st, &node, HOLD + 1.0), 1, "дождался — заменён");
     }
 
+    /// №217: гость купил орудие прилавка прямо в гнездо — у хоста предмет уходит с прилавка ровно один раз, прилавки
+    /// хоста и гостя после сделки одинаковы.
+    #[test]
+    fn guest_buy_into_slot_reaches_host() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let mut host = world(&game, 1);
+        let mut guest = world(&game, 2);
+        let mut st = State { on: true, me: "GST1".into(), ..Default::default() };
+        apply(&game, &mut guest, &mut st, &counters_node(&game, &host, None), 0.0);
+        let car = guest.player_vehicle().expect("машина игрока");
+        let who = guest.host();
+        guest.add_money(who, 100000);
+        let shop = guest.counters.keys().filter(|(_, c)| *c == Counter::GunsAndGadgets).map(|&(b, _)| b).min().expect("магазин");
+        let cid = guest.counters[&(shop, Counter::GunsAndGadgets)];
+        let slot = "CABIN_SMALL_GUN";
+        let obj = guest.repos[&cid].items.iter().map(|it| it.obj).find(|&o| crate::garage::fits_slot(&game, &guest, car, slot, o)).expect("орудие в гнездо");
+        let before = guest.repos[&cid].items.len();
+        crate::garage::buy_into_slot(&game, &mut guest, who, shop, cid, obj, car, slot).expect("купил");
+        assert_eq!(guest.repos[&cid].items.len(), before - 1);
+        let trade = diff(&game, &guest, &mut st, 0.0).expect("разница");
+        let log = apply_trade(&game, &mut host, &trade);
+        let hc = host.counters[&(shop, Counter::GunsAndGadgets)];
+        assert_eq!(host.repos[&hc].items.len(), before - 1, "у хоста ушёл один предмет ({log}): {}", xml::write(&trade));
+        assert_eq!(text(&game, &host), text(&game, &guest), "после сделки одинаково ({log})");
+    }
+
+    /// №223: прилавок орудий и гаджетов сортированный — гость, принявший прилавки хоста, раскладывает их на те же
+    /// клетки, и хост находит каждый предмет по ключу гостя (по клеткам `(x, y)` раскладка расходилась, и просьба
+    /// купить получала отказ «уже купил другой игрок»). Потом гость покупает гаджеты — прилавки снова одинаковы.
+    #[test]
+    fn guest_counters_laid_out_as_host() {
+        let root = crate::game::Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let hs = State { on: true, host: true, me: "HOST".into(), ..Default::default() };
+        for map in ["r1m2", "r2m2", "r3m1"] {
+            for seed in 1..4 {
+                let dir = game.root.join("data/maps").join(map);
+                let mut host = World::load(&game, &dir, map, 4096.0);
+                crate::towns::load(&game, &dir, &mut host, &mut Rand::new(seed));
+                let mut guest = World::load(&game, &dir, map, 4096.0);
+                crate::towns::load(&game, &dir, &mut guest, &mut Rand::new(seed + 10));
+                let mut st = State { on: true, me: "GST1".into(), ..Default::default() };
+                apply(&game, &mut guest, &mut st, &counters_node(&game, &host, None), 0.0);
+                for cid in guest.counters.values() {
+                    for it in &guest.repos[cid].items {
+                        let key = key_of(&guest, it.obj).expect("ключ");
+                        assert!(available(&game, &host, &hs, "GST1", &key), "{map}/{seed}: хост не находит {key:?}");
+                    }
+                }
+                let who = guest.host();
+                guest.add_money(who, 1000000);
+                let Some(car) = guest.player_vehicle() else { continue };
+                let Some((shop, cid)) = guest.counters.iter().filter(|((_, c), _)| *c == Counter::GunsAndGadgets).map(|(&(b, _), &cid)| (b, cid)).min() else { continue };
+                let gadget = |w: &World| w.repos[&cid].items.iter().map(|it| it.obj).find(|&o| w.get(o).is_some_and(|e| e.class == "Gadget"));
+                for _ in 0..2 {
+                    let Some(g) = gadget(&guest) else { break };
+                    let key = key_of(&guest, g).expect("ключ");
+                    assert!(available(&game, &host, &hs, "GST1", &key), "{map}/{seed}: хост не находит гаджет {key:?}");
+                    if crate::shop::buy_from_counter(&game, &mut guest, who, shop, cid, g, car, None).is_err() {
+                        break;
+                    }
+                    let trade = diff(&game, &guest, &mut st, 0.0).expect("разница");
+                    let log = apply_trade(&game, &mut host, &trade);
+                    assert_eq!(text(&game, &host), text(&game, &guest), "{map}/{seed}: после сделки одинаково ({log})");
+                }
+            }
+        }
+    }
+
     /// Замки: хост берёт сам, второй на тот же предмет — отказ с ником; гость ждёт таблицы хоста.
     #[test]
     fn locks() {
@@ -556,7 +649,8 @@ mod tests {
         assert_eq!(guest.mine(), Some(&ware));
         guest.forget_quick();
         assert!(guest.mine().is_none() && guest.asked.is_none(), "гость забыл замок молча");
-        host.release_quick("GST1");
+        host.release_quick("GST1", 0.0);
+        assert!(host.stale_request("GST1", &ware, 1.0) && !host.stale_request("GST1", &ware, 2.5), "повтор просьбы после сделки — пропуск (№217)");
         assert_eq!(host.reserved(&ware), 1, "сделка GST1 пришла — её штука свободна");
     }
 }

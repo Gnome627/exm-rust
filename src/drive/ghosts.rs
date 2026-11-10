@@ -78,6 +78,9 @@ pub struct NetRole {
     /// Снаряжение, отправленное по ключу: свёртка и шаг; износ своей машины — так же.
     sent_outfit: HashMap<u32, (u32, u32)>,
     sent_wear: Option<(u32, u32)>,
+    /// Хост: машины ИИ, разнесённые взрывом (`gone` от гибели `BLAST` — волна, таран, ракета), по ключу — шаг, когда
+    /// увидели. У такой нет остова и `since_death` не идёт, а гибель гостям слать надо (№224): `AI_DEAD_SEND` секунд.
+    blown: HashMap<u32, u32>,
     /// Где своя машина была на прошлом шаге (скачок — `PASS`).
     own: Option<Vec3>,
     /// Гость: идентификатор хоста (слот 0 списка игроков сессии, ставит `sim::Net::frame`) и встал ли уже рядом с ним на этой карте.
@@ -85,7 +88,8 @@ pub struct NetRole {
     /// Гость: машина хоста погибла — ждём, пока он загрузит игру или начнёт сначала (issue #34): своя машина
     /// закреплена и неуязвима.
     pub host_dead: bool,
-    near_host: bool,
+    /// Гость стоит у хоста или на своём месте (`netsave::personalize` — место из мира хоста): `join_near_host` не нужен.
+    pub near_host: bool,
     /// Машины не-хостов спрятаны катсценой хоста.
     cine_hide: bool,
     /// Гость: сообщение панели хоста, чей голос уже запрошен (-1 — нет).
@@ -130,7 +134,7 @@ pub struct NetRole {
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
     }
 }
 
@@ -149,6 +153,22 @@ pub struct NetOut {
     pub turrets: Vec<net::TurretState>,
     /// Хост: места, что поставили скрипты (`Place::forced`).
     pub forced: Vec<(net::NetId, [f32; 3], f32)>,
+}
+
+/// Место машины игрока по его позе — в места карты `map` (`netsave::Places`): поза с другой карты не в счёт, места
+/// другой карты — прочь; мёртвый — места нет (войдёт к хосту, как возродившийся).
+fn merge_place(places: &mut crate::netsave::Places, map: &str, p: &net::Pose) {
+    if !p.map.eq_ignore_ascii_case(map) {
+        return;
+    }
+    if !places.map.eq_ignore_ascii_case(map) {
+        *places = crate::netsave::Places { map: map.to_string(), cars: Vec::new() };
+    }
+    if p.alive {
+        places.set(p.id.as_str(), p.pos, p.rot);
+    } else {
+        places.cars.retain(|c| c.0 != p.id.as_str());
+    }
 }
 
 pub struct Ghost {
@@ -243,6 +263,45 @@ fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
     parts
 }
 
+/// Вмятина для сети: миллиметры (`net::WearPart::dents`).
+fn dent_code(d: &crate::deform::Dent) -> [i16; 8] {
+    let mm = |v: f32| (v * 1000.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), mm(d.fold)]
+}
+
+/// Вмятина из сети (`dent_code`).
+fn dent_of(c: &[i16; 8]) -> crate::deform::Dent {
+    let m = |v: i16| v as f32 / 1000.0;
+    crate::deform::Dent { center: Vec3::new(m(c[0]), m(c[1]), m(c[2])), push: Vec3::new(m(c[3]), m(c[4]), m(c[5])), radius: m(c[6]).max(0.01), fold: m(c[7]).max(0.0) }
+}
+
+/// Броня для позы (№216): прочность кабин и кузовов машины.
+fn armor_of(u: &Unit) -> [f32; 2] {
+    let mut a = [0.0; 2];
+    for p in u.parts.iter().filter(|p| p.attached()) {
+        match p.role {
+            vehicle::Role::Cabin => a[0] += p.durability,
+            vehicle::Role::Basket => a[1] += p.durability,
+            _ => {}
+        }
+    }
+    a
+}
+
+/// Броня владельца — призраку (`armor_of`): прочность кабины и кузова делится по их частям долей наибольшей.
+fn set_armor(u: &mut Unit, armor: [f32; 2]) {
+    for (k, role) in [vehicle::Role::Cabin, vehicle::Role::Basket].into_iter().enumerate() {
+        let max: f32 = u.parts.iter().filter(|p| p.attached() && p.role == role).map(|p| p.max_durability.max(0.0)).sum();
+        if max <= 0.0 {
+            continue;
+        }
+        let share = (armor[k] / max).clamp(0.0, 1.0);
+        for p in u.parts.iter_mut().filter(|p| p.attached() && p.role == role) {
+            p.durability = p.max_durability.max(0.0) * share;
+        }
+    }
+}
+
 /// Свёртка FNV-1a байт (износ: перемена — отправить).
 fn fnv(b: &[u8]) -> u32 {
     b.iter().fold(0x811C_9DC5u32, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
@@ -250,7 +309,21 @@ fn fnv(b: &[u8]) -> u32 {
 
 /// Износ владельца — на юнит призрака: прочность частей, варианты групп мешей (разбитые меши), дым разрушенных групп
 /// (появился — вешается на часть, починили — снимается).
-fn apply_wear(game: &Game, renderer: &mut Renderer, unit: &mut Unit, wear: &net::Wear) {
+fn apply_wear(game: &Game, renderer: &mut Renderer, unit: &mut Unit, wear: &net::Wear, deform: bool) {
+    // Вмятины владельца (№108): список целиком; своя опция «Деформация машин» выключена — гладко, как своя машина.
+    let mut dented = false;
+    for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
+        let list = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)).filter(|_| deform).map_or(Vec::new(), |w| w.dents.iter().map(dent_of).collect());
+        if piece.dents.list != list {
+            piece.dents.list = list;
+            piece.dents_dirty = true;
+            dented = true;
+        }
+    }
+    if dented {
+        unit.place_children();
+        unit.hull_dirty = true;
+    }
     for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
         let Some(wp) = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)) else { continue };
         let durability = wp.durability.clamp(0.0, piece.max_durability.max(0.0));
@@ -442,9 +515,40 @@ impl Drive {
     }
 
     fn drop_ghost(&mut self, id: net::NetId) {
+        // Хост: где ушедший стоял — вернётся туда же (`net_places`).
+        if self.net.as_ref().is_some_and(|r| r.host) {
+            let last = self.ghosts.iter().find(|g| g.id == id && g.key == 0 && !g.gone).and_then(|g| g.last()).cloned();
+            if let Some(p) = last {
+                self.remember_net_place(&p);
+            }
+        }
         for g in self.ghosts.iter_mut().filter(|g| g.id == id) {
             g.gone = true;
         }
+    }
+
+    /// Хост: место машины игрока по его позе — в `net_places` (`merge_place`).
+    fn remember_net_place(&mut self, p: &net::Pose) {
+        let Some(map) = self.net_map() else { return };
+        merge_place(&mut self.net_places, &map, p);
+    }
+
+    fn net_map(&self) -> Option<String> {
+        self.script.as_ref().map(|s| s.shared.borrow().world.level_name.clone())
+    }
+
+    /// Места машин игроков для сейва: у хоста — запомненные (загрузкой, ушедшие) и нынешние призраки; у гостя и без
+    /// сети — пусто (мир гостя — не мир сессии).
+    pub fn net_places_now(&self) -> crate::netsave::Places {
+        let (Some(map), true) = (self.net_map(), self.net.as_ref().is_none_or(|r| r.host)) else { return Default::default() };
+        let mut places = self.net_places.clone();
+        for p in self.ghosts.iter().filter(|g| g.key == 0 && !g.gone).filter_map(|g| g.last()) {
+            merge_place(&mut places, &map, p);
+        }
+        if !places.map.eq_ignore_ascii_case(&map) {
+            places.cars.clear();
+        }
+        places
     }
 
     /// Поза машины `who` для сети.
@@ -468,6 +572,7 @@ impl Drive {
             vel: self.physics.car_velocity(&u.car).to_array(),
             ang: self.physics.car_angvel(&u.car).to_array(),
             health: u.health,
+            armor: armor_of(u),
             alive: !u.dead,
             belong: u.belong,
             steer: u.car.steer(),
@@ -519,6 +624,20 @@ impl Drive {
             .collect()
     }
 
+    /// Скин машины для сети: у машины игрока, пока в мастерской идёт примерка скина, — купленный (№215; примерка
+    /// ставит скин машине сразу, как `SkinSwitcher` оригинала, но видна только своему экрану).
+    fn net_skin(&self, who: Who) -> i32 {
+        let skin = self.unit(who).map_or(0, |u| u.skin);
+        if who != Who::Player {
+            return skin;
+        }
+        let held = self.script.as_ref().and_then(|s| s.shared.borrow().skin_preview);
+        match (held, self.entity_of(who)) {
+            (Some((v, saved)), Some(id)) if v == id => saved,
+            _ => skin,
+        }
+    }
+
     /// Износ своей машины для сети: прочность частей (целыми — мелочь не шлётся), варианты групп мешей, дым.
     fn wear_of(&self, me: net::NetId) -> Option<net::Wear> {
         let u = self.unit(Who::Player)?;
@@ -534,6 +653,7 @@ impl Drive {
                 jaded: p.groups.as_ref().map(|g| g.jaded.iter().enumerate().filter_map(|(i, j)| j.as_ref().map(|(n, at)| (i as u8, n.clone(), at.to_array()))).collect()).unwrap_or_default(),
                 decal_seq: p.decal_log.seq,
                 decals: p.decal_log.recent.iter().map(|&(seq, id, s, mesh)| (seq, id, mesh.min(u16::MAX as usize) as u16, [s.center.x, s.center.y, s.center.z, s.normal.x, s.normal.y, s.normal.z])).collect(),
+                dents: p.dents.list.iter().take(net::MAX_WEAR_DENTS).map(dent_code).collect(),
             })
             .collect();
         Some(net::Wear { id: me, key: 0, parts })
@@ -558,9 +678,21 @@ impl Drive {
                     near.push(s.shared.borrow().cine.cam.pos);
                 }
             }
+            // Разнесённые взрывом (№224): когда увидели — помним, пока место не занял другой юнит.
+            let blown = &mut self.net.as_mut().unwrap().blown;
+            blown.retain(|&k, _| self.others.get(k as usize - 1).is_some_and(|u| u.gone && !u.vanished));
+            for (i, u) in self.others.iter().enumerate() {
+                if u.gone && !u.vanished && !u.remote {
+                    blown.entry(i as u32 + 1).or_insert(step);
+                }
+            }
             if !near.is_empty() {
+                let blown = &self.net.as_ref().unwrap().blown;
                 for (i, u) in self.others.iter().enumerate() {
-                    if u.remote || u.hidden || u.gone || (u.dead && u.since_death > AI_DEAD_SEND) {
+                    // Без остова — только разнесённая взрывом и не дольше `AI_DEAD_SEND`: гостю нужна её поза с гибелью,
+                    // иначе призрак встаёт и через `STALE` прячется без взрыва. Убранная скриптом — молча (`vanished`).
+                    let gone_late = u.gone && blown.get(&(i as u32 + 1)).is_none_or(|&at| step.wrapping_sub(at) as f32 * physics::STEP > AI_DEAD_SEND);
+                    if u.remote || u.hidden || gone_late || (u.dead && !u.gone && u.since_death > AI_DEAD_SEND) {
                         continue;
                     }
                     let at = self.physics.car_transform(&u.car).w_axis.truncate();
@@ -573,14 +705,14 @@ impl Drive {
         for (who, key) in send {
             let Some(p) = self.pose_of(who, me, key, step, map) else { continue };
             let props = self.outfit_props(who);
-            let u = self.unit(who).unwrap();
+            let skin = self.net_skin(who);
             // Скин — не в свёртке позы, но сменился — снаряжение уходит сразу (призрак переоденется).
-            let sent = p.outfit ^ (u.skin as u32).rotate_left(16);
+            let sent = p.outfit ^ (skin as u32).rotate_left(16);
             let due = self.net.as_ref().unwrap().sent_outfit.get(&key).is_none_or(|&(h, at)| h != sent || step.wrapping_sub(at) >= OUTFIT_EVERY);
             if due {
                 let name = if key == 0 { String::new() } else { self.entity_of(who).and_then(|id| self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()))).unwrap_or_default() };
                 let u = self.unit(who).unwrap();
-                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin: u.skin, name });
+                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin, name });
                 self.net.as_mut().unwrap().sent_outfit.insert(key, (sent, step));
             }
             out.poses.push(p);
@@ -812,6 +944,14 @@ impl Drive {
         println!("сеть: катсцена хоста — машины игроков {}", if want { "спрятаны" } else { "снова видны" });
     }
 
+    /// Хост: где машины других игроков (призраки ключа 0, и погибшие — гость смотрит на остов). Для дальностей,
+    /// которые оригинал меряет от единственного игрока (дистанционная физика, №219).
+    pub(super) fn net_player_cars(&self) -> Vec<Vec3> {
+        if !self.net.as_ref().is_some_and(|r| r.host) { return Vec::new() }
+        self.ghosts.iter().filter(|g| g.key == 0 && g.shown()).filter_map(|g| g.slot)
+            .map(|s| self.physics.car_transform(&self.others[s].car).w_axis.truncate()).collect()
+    }
+
     /// Общий туман карты (`MULTYPLAYER-TODO.md`, «Синхронизация мира»): клетка видимости открывается и под машинами
     /// других игроков — каждый у себя по их позам (`UpdateVisibilityMaps` оригинала знает одного игрока; своя машина —
     /// в `Script::update`). Что открыто до входа — у гостя из снимка мира хоста, у хоста — его же.
@@ -919,7 +1059,9 @@ impl Drive {
             let g = &self.ghosts[gi];
             let (Some(slot), Some(offset), false) = (g.slot, g.offset, g.gone) else { continue };
             let Some(last) = g.last() else { continue };
-            let (alive, damage, health, lights) = (last.alive, last.damage, last.health, last.lights);
+            let (alive, damage, health, lights, armor) = (last.alive, last.damage, last.health, last.lights, last.armor);
+            // Броня машины ИИ — из позы владельца (№216); у машины игрока прочность частей ставит его износ (`apply_wear`).
+            let armor = (g.key != 0).then_some(armor);
             // К концу шага, который сейчас будет.
             let t = now + physics::STEP as f64 + offset - DELAY;
             let Some(s) = sample(&g.poses, t) else { continue };
@@ -942,6 +1084,9 @@ impl Drive {
                 continue;
             }
             unit.health = health.min(unit.max_health);
+            if let Some(armor) = armor {
+                set_armor(unit, armor);
+            }
             unit.car.remote = Some(s.steer);
             // Фары владельца (issue #34).
             if unit.headlights() != lights {
@@ -951,7 +1096,8 @@ impl Drive {
             let at = self.physics.car_transform(&unit.car).w_axis.truncate();
             let jump = !placed || at.distance(s.pos) > JUMP;
             if (now * 60.0) as u64 % 30 == 0 && std::env::var("EXM_DEBUG_NET").is_ok() {
-                println!("сеть {now:.2} с: призрак {}:{} в ({:.1} {:.1} {:.1}), поза ({:.1} {:.1} {:.1}), расхождение {:.2} м, скорость {:.1} м/с{}", g.id, g.key, at.x, at.y, at.z, s.pos.x, s.pos.y, s.pos.z, at.distance(s.pos), s.vel.length(), if jump { ", скачок" } else { "" });
+                let (armor, dents) = (unit.durability(), unit.parts.iter().map(|p| p.dents.list.len()).sum::<usize>());
+                println!("сеть {now:.2} с: призрак {}:{} в ({:.1} {:.1} {:.1}), поза ({:.1} {:.1} {:.1}), расхождение {:.2} м, скорость {:.1} м/с, здоровье {:.0}, броня {:.0}/{:.0}, вмятин {dents}{}", g.id, g.key, at.x, at.y, at.z, s.pos.x, s.pos.y, s.pos.z, at.distance(s.pos), s.vel.length(), unit.health, armor.0, armor.1, if jump { ", скачок" } else { "" });
             }
             self.physics.drive_remote(&unit.car, s.pos, s.rot, s.vel, s.ang, jump);
             self.ghosts[gi].placed = true;
@@ -978,6 +1124,7 @@ impl Drive {
                 let key = ["DestroyEffectPiercing", "DestroyEffectBlast", "DestroyEffectEnergy", "DestroyEffectWater"][u.last_damage.min(super::WATER)];
                 let name = game.prototype_attr(&u.prototype, key).unwrap_or("ET_PS_VEH_EXP").trim().to_string();
                 let at = self.physics.car_transform(&u.car).w_axis.truncate();
+                println!("сеть: призрак {}:{} погиб — {name} в ({:.1} {:.1} {:.1})", self.ghosts[gi].id, self.ghosts[gi].key, at.x, at.y, at.z);
                 self.effect(&name, at);
                 let mut seed = self.seed;
                 let u = &mut self.others[slot];
@@ -998,6 +1145,12 @@ impl Drive {
         // Свои стартовые скрипты (конец вступления, `--skip-intro`) в первые секунды карты ставят машину на старт — после
         // них, иначе перенос затирается.
         if role.host || role.near_host || self.player.dead || self.in_town.is_some() || self.cinematic_mode() || self.clock < 2.0 {
+            return;
+        }
+        // Хост уже прислал место (`Place`: гость, ещё стоящий в машине хоста, попал в его расстановку) — встаём по нему
+        // одним переносом (`net_place_guest`), а не дважды.
+        if role.place_in.is_some() {
+            self.net.as_mut().unwrap().near_host = true;
             return;
         }
         let Some(host) = role.host_id else { return };
@@ -1066,8 +1219,10 @@ impl Drive {
             if !(g.slot.is_none() || revived || rebuild) {
                 continue;
             }
-            if !p.alive && g.slot.is_none() {
-                // Остов, которого мы не видели живым, — не собирать.
+            if !p.alive {
+                // Остов, которого мы не видели живым, — не собирать; виденного — не пересобирать: у гибели владельца
+                // меняется снаряжение (части отлетели, у разнесённой взрывом — все, №224), а гибель призраку даёт
+                // `move_ghosts` — пересборка дала бы вторую.
                 continue;
             }
             let (pos, rot) = place_of(p);
@@ -1141,12 +1296,17 @@ impl Drive {
         for g in self.ghosts.iter_mut().filter(|g| g.wear_dirty) {
             let (Some(slot), Some(w)) = (g.slot, g.wear.as_ref()) else { continue };
             if !self.others[slot].dead {
-                apply_wear(game, renderer, &mut self.others[slot], w);
+                apply_wear(game, renderer, &mut self.others[slot], w, self.deform > 0.0);
             }
             g.wear_dirty = false;
         }
         // Собранный посреди катсцены хоста — сразу спрятан.
         self.cine_hide_cars();
+    }
+
+    /// Хост: машина игрока `id` в реестре (объект его призрака), если она сейчас есть.
+    pub fn net_guest_car(&self, id: net::NetId) -> Option<i32> {
+        self.ghosts.iter().find(|g| g.id == id && g.key == 0 && !g.gone).and_then(|g| g.entity)
     }
 
     /// Освободить место призрака: юнит спрятан (модели и тело уйдут, когда место займёт другой), объект реестра убран.

@@ -573,6 +573,12 @@ impl GarageView {
         }
     }
 
+    /// Идёт примерка скина (окно скинов открыто): машина и скин, что был до окна (`m_savedSkinId`) — его видят
+    /// другие игроки сети, пока скин не куплен (№215).
+    pub fn skin_preview(&self) -> Option<(i32, i32)> {
+        self.skins.as_ref().filter(|s| self.skins_open && s.vehicle != -1 && s.saved != -1).map(|s| (s.vehicle, s.saved))
+    }
+
     /// Скин куплен (`OnBuySkin`): он остаётся, окно закрывается.
     pub fn skin_bought(&mut self, ui: &mut Ui) {
         if let Some(s) = self.skins.as_mut() {

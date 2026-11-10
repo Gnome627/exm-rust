@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.5.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.6.0";
 
 mod camera;
 mod cinematic;
@@ -416,13 +416,20 @@ fn host_id(net: &sim::Net) -> Option<String> {
 }
 
 /// Снимок мира хоста — в `exm_net/joined`, машина и деньги — свои (`netsave::personalize`). Папка сейва для загрузки.
-fn guest_world(game: &Game, net: &sim::Net, blob: &[u8], fresh: bool) -> std::result::Result<std::path::PathBuf, String> {
+fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool) -> std::result::Result<std::path::PathBuf, String> {
     let dir = netsave::joined_dir(&game.root);
     netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
-    // Возрождение — без своего прошлого: ресурсы потеряны.
+    // Возрождение — без своего прошлого: ресурсы потеряны, место — у хоста.
     let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h));
-    netsave::personalize(&dir, own.as_deref()).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
-    println!("сеть: мир хоста принят ({} байт), своя машина — {}", blob.len(), if own.as_deref().is_some_and(netsave::has_save) { "из прошлого входа" } else { netsave::GUEST_CAR });
+    let me = net.session.id().as_str().to_string();
+    let placed = netsave::personalize(&dir, own.as_deref(), (!fresh).then_some(me.as_str())).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
+    net.own_place = placed;
+    println!(
+        "сеть: мир хоста принят ({} байт), своя машина — {}, место — {}",
+        blob.len(),
+        if own.as_deref().is_some_and(netsave::has_save) { "из прошлого входа" } else { netsave::GUEST_CAR },
+        if placed { "своё" } else { "у хоста" }
+    );
     Ok(dir)
 }
 
@@ -669,6 +676,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 }
                 let mut death_shown = false;
                 let mut join: Option<sim::Join> = None;
+                // Проверка: гость прогона берёт мир хоста снимком, как из окна «Новая игра» (`EXM_NET_SNAPSHOT=1`).
+                if std::env::var("EXM_NET_SNAPSHOT").is_ok_and(|v| v == "1") && net.as_ref().is_some_and(|n| !n.session.is_host()) {
+                    join = net.take().map(sim::Join::new);
+                }
                 let mut net_autosave = Instant::now();
                 let mut post_watch = PostWatch::default();
                 let mut quit = false;
@@ -937,8 +948,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 menu.coop_failed(game, &e);
                             }
                             sim::JoinStep::Done(blob) => {
-                                let j = join.take().unwrap();
-                                match guest_world(game, &j.net, &blob, j.fresh) {
+                                let mut j = join.take().unwrap();
+                                match guest_world(game, &mut j.net, &blob, j.fresh) {
                                     Ok(dir) => {
                                         (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
                                         hud = ui::hud::Hud::new(game, &level.name);
@@ -1950,8 +1961,8 @@ impl App {
                     menu.coop_failed(&self.game, &e);
                 }
                 sim::JoinStep::Done(blob) => {
-                    let j = self.join.take().unwrap();
-                    match guest_world(&self.game, &j.net, &blob, j.fresh) {
+                    let mut j = self.join.take().unwrap();
+                    match guest_world(&self.game, &mut j.net, &blob, j.fresh) {
                         Ok(dir) => {
                             menu.start_game();
                             self.net = Some(j.net);
@@ -3331,6 +3342,8 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     if let Some(d) = saved.desired_distance {
         drive.set_desired_distance(d);
     }
+    // Места машин игроков сети (сейв хоста): вернувшиеся встанут на свои (`netsave::personalize`).
+    drive.net_places = netsave::Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&saved.map)).unwrap_or_default();
     drive.sync(game, &level, renderer);
     println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);
     Ok((level, drive))

@@ -10,7 +10,11 @@ impl Drive {
                 crate::script::api::is_kind_of(&e.class,"Vehicle"))).collect();
             (sh.combat.walk_dist, vehicles)
         };
-        let player = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        // Оригинал меряет от одного игрока. В сети машины ИИ ведёт хост, и мерить только от его машины нельзя: у гостя,
+        // отъехавшего от хоста, машины рядом становились кинематикой — ни ударов, ни отскока (№219). У хоста — от
+        // ближайшего игрока; гость своих машин ИИ не ведёт (они спрятаны, противники — призраки хоста).
+        let mut players = self.net_player_cars();
+        players.push(self.physics.car_transform(&self.player.car).w_axis.truncate());
         for i in 0..self.others.len() {
             let u = &self.others[i];
             // Остов режима не меняет: `Vehicle::Update` выходит по `_GetDeadStatus` до `_UpdatePhysicsUpdater`.
@@ -19,7 +23,7 @@ impl Drive {
             if !vehicles.get(i).copied().unwrap_or(false) || u.gone || u.dead || u.car.remote.is_some() || u.car.towed_by().is_some() { continue; }
             let body = u.car.body();
             let pos = self.physics.body_transform(body).w_axis.truncate();
-            let distance = player.distance(pos);
+            let distance = players.iter().map(|p| p.distance(pos)).fold(f32::INFINITY, f32::min);
             let own = self.physics.own_active(body);
             if distance > limits.1 && !own {
                 if std::env::var_os("EXM_DEBUG_DISTANCE").is_some() { println!("дистанционная физика: {} -> упрощённая, {distance:.1} м", u.prototype); }

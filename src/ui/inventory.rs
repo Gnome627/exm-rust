@@ -266,6 +266,8 @@ enum PendingBuy {
     Garage(i32),
     /// Предмет прилавка орудий — в машину (на клетку или на первое свободное место).
     Counter(i32, i32, Option<(i32, i32)>),
+    /// Предмет прилавка орудий — прямо в гнездо машины (№217): предмет, машина, гнездо.
+    Slot(i32, i32, String),
     /// Штука товара магазина.
     Ware(String),
 }
@@ -1428,12 +1430,17 @@ impl Inventory {
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         self.net_trade(ui, drive, game);
         // Скины, поставленные окнами мастерской (`Vehicle::SetSkin`).
-        if let (Some(g), Some(script)) = (self.garage.as_mut(), drive.script.as_ref()) {
-            for (v, skin) in g.skin_changes.drain(..) {
-                if let Some(e) = script.shared.borrow_mut().world.get_mut(v) {
-                    e.skin = skin;
+        if let Some(script) = drive.script.as_ref() {
+            let mut sh = script.shared.borrow_mut();
+            if let Some(g) = self.garage.as_mut() {
+                for (v, skin) in g.skin_changes.drain(..) {
+                    if let Some(e) = sh.world.get_mut(v) {
+                        e.skin = skin;
+                    }
                 }
             }
+            // Примерка скина — только своему экрану: сеть шлёт купленный (№215).
+            sh.skin_preview = self.garage.as_ref().and_then(|g| g.skin_preview());
         }
         if !self.open {
             return;
@@ -2508,6 +2515,7 @@ impl Inventory {
                 match buy {
                     PendingBuy::Garage(obj) => self.garage_action(ui, drive, game, super::garage::Action::Buy(obj)),
                     PendingBuy::Counter(obj, vehicle, origin) => self.buy_from_counter(ui, drive, game, obj, vehicle, origin),
+                    PendingBuy::Slot(obj, vehicle, slot) => self.buy_into_slot(ui, drive, game, obj, vehicle, &slot),
                     PendingBuy::Ware(proto) => self.buy(ui, drive, game, &proto),
                 }
                 // Покупка не состоялась (ушёл из магазина, место заняли) — замок не нужен.
@@ -2618,21 +2626,54 @@ impl Inventory {
     fn install(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, h: &Held, vehicle: i32, slot: &str) {
         let Some(script) = drive.script.as_ref() else { return };
         let counter = self.counter_owner.filter(|_| self.counter_shown());
+        if Some(h.from) == counter && h.slot.is_none() && self.shop_building.is_some() {
+            self.buy_into_slot(ui, drive, game, h.item.obj, vehicle, slot);
+            return;
+        }
         let done = {
             let mut sh = script.shared.borrow_mut();
-            match (Some(h.from) == counter && h.slot.is_none(), self.shop_building) {
-                (true, Some(b)) => {
-                    let who = sh.world.host();
-                    crate::garage::buy_into_slot(game, &mut sh.world, who, b, h.from, h.item.obj, vehicle, slot)
-                }
-                _ => crate::garage::install(game, &mut sh.world, vehicle, slot, h.item.obj, self.town.is_some()),
-            }
+            crate::garage::install(game, &mut sh.world, vehicle, slot, h.item.obj, self.town.is_some())
         };
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
             }
         }
+    }
+
+    /// Купить предмет прилавка орудий прямо в гнездо (`garage::buy_into_slot`); в сети — по замку хоста, как покупка в
+    /// кузов (`net_quick`, №217: без него гость покупал мимо «кто первый, тот и купил»).
+    fn buy_into_slot(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32, vehicle: i32, slot: &str) {
+        let (Some(script), Some(b), Some(c)) = (drive.script.as_ref(), self.shop_building, self.counter_owner) else { return };
+        let who = script.shared.borrow().world.host();
+        let key = crate::netshop::key_of(&script.shared.borrow().world, obj);
+        if let Some(key) = key.as_ref() {
+            let check = {
+                let sh = script.shared.borrow();
+                let w = &sh.world;
+                let price = crate::shop::object_sell_price(game, w, b, obj);
+                if !crate::garage::fits_slot(game, w, vehicle, slot, obj) || price < 0 {
+                    Err("")
+                } else if price as i64 > w.money_of(who) {
+                    Err("NotEnoughGold")
+                } else {
+                    Ok(())
+                }
+            };
+            if !self.net_quick(ui, drive, game, check, PendingBuy::Slot(obj, vehicle, slot.to_string()), key) {
+                return;
+            }
+        }
+        let done = crate::garage::buy_into_slot(game, &mut script.shared.borrow_mut().world, who, b, c, obj, vehicle, slot);
+        if let Some(key) = key.as_ref() {
+            self.net_quick_done(drive, key, done.is_ok());
+        }
+        if let Err(why) = done {
+            if !why.is_empty() {
+                self.message = Some(ui.string(why));
+            }
+        }
+        self.refresh(ui, drive, game);
     }
 
     /// Купить предмет прилавка в кузов (на клетку или на первое свободное место); отказ — окно

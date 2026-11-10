@@ -31,6 +31,7 @@ mod netpass;
 mod netplace;
 mod netops;
 mod netturrets;
+mod netkeys;
 mod nodes;
 mod refit;
 mod distance;
@@ -614,6 +615,9 @@ pub struct Unit {
     part_effects: Vec<(String, Mat4)>,
     /// Остова нет: машину разнесло взрывом.
     gone: bool,
+    /// Убрана из мира без гибели (`vanish`, `Obj::Remove`): в отличие от разнесённой взрывом, гостям сети её гибель не
+    /// шлётся (№224).
+    vanished: bool,
     /// Действия эффектов кабины и кузова (`Vehicle::m_effectActions`): езда (`STAND1`, `MOVE1`, `MOVE2`) и фары
     /// (`RESERVED1`, `RESERVED2`).
     effect_actions: [usize; 2],
@@ -871,6 +875,7 @@ impl Unit {
             engine_sound: spec.parts.iter().find(|p| p.role == Role::Cabin).and_then(|p| game.prototype_attr(&p.prototype, "EngineHighSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gear_sound: spec.parts.iter().find(|p| p.role == Role::Chassis).and_then(|p| game.prototype_attr(&p.prototype, "GearShiftSound")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             gone: false,
+            vanished: false,
             prototype: spec.prototype.clone(),
             camera: (spec.camera_height, spec.camera_max_dist),
             pilot: Pilot::default(),
@@ -2304,6 +2309,9 @@ pub struct Drive {
     pub ghosts: Vec<Ghost>,
     /// Сетевая игра (`--host`/`--join`): роль, урон, катсцена хоста; без сети — `None`.
     pub net: Option<NetRole>,
+    /// Места машин игроков сети в этом мире (`netsave::Places`, `netplayers.xml` сейва хоста): прочитаны загрузкой, у
+    /// хоста дополняются ушедшими (`drop_ghost`) и пишутся в каждый его сейв (`save_game`) вместе с живыми призраками.
+    pub net_places: crate::netsave::Places,
     /// Идёт разговор (окно разговора открыто): в сети мир под ним идёт, и машина игрока стоит на тормозе (issue #21).
     pub talk_stop: bool,
     /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
@@ -2350,6 +2358,8 @@ pub struct Drive {
     rope_links: HashMap<String, Vec<i32>>,
     /// Здоровье турелей (по `Level::targets`).
     target_health: Vec<f32>,
+    /// Сетевые номера турелей и ломаемых (№221: индексы уровня у хоста и гостя разные).
+    net_keys: netkeys::NetKeys,
     kills: Vec<Kill>,
     projectiles: Vec<Projectile>,
     waves: Vec<Wave>,
@@ -2782,6 +2792,7 @@ impl Drive {
             others,
             ghosts: Vec::new(),
             net: None,
+            net_places: Default::default(),
             talk_stop: false,
             turrets,
             arms: Vec::new(),
@@ -2797,6 +2808,7 @@ impl Drive {
             broken_wires: HashSet::new(),
             rope_links: HashMap::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
+            net_keys: netkeys::NetKeys::new(level),
             kills: Vec::new(),
             projectiles: Vec::new(),
             waves: Vec::new(),
@@ -5919,7 +5931,10 @@ impl Drive {
         let triggers = script.trigger_states();
         let sh = script.shared.borrow();
         let snapshot = self.snapshot(game, script, &sh, triggers, camera, anims, false);
-        crate::save::write(&snapshot, dir, name, screenshot)
+        crate::save::write(&snapshot, dir, name, screenshot)?;
+        drop(sh);
+        // Места машин игроков сети (`netsave::Places`): у хоста — с сейвом, у гостя и без сети — файла нет.
+        self.net_places_now().save(dir)
     }
 
     /// Что пишется о текущей карте (`ObjContainer::SaveToXML`): реестр и скрипты, а из боя — части и остовы
@@ -7032,7 +7047,7 @@ impl Drive {
                 piece.fate = Fate::Gone;
             }
         }
-        (unit.dead, unit.gone) = (true, true);
+        (unit.dead, unit.gone, unit.vanished) = (true, true, true);
         self.physics.detach_trailer(&mut unit.car);
         self.physics.disable_car(&unit.car);
         if let (Some(id), Some(script)) = (self.entity_of(Who::Other(i)), self.script.as_ref()) {
@@ -8055,6 +8070,12 @@ impl Drive {
     fn dent_unit(&mut self, victim: Who, part: usize, at: Vec3, dir: Vec3, size: crate::deform::Size, project: bool) {
         if self.deform <= 0.0 {
             return;
+        }
+        // Призрак машины другого игрока мнёт её владелец: вмятины приходят износом (`net::WearPart::dents`, №108).
+        if let Who::Other(i) = victim {
+            if self.ghosts.iter().any(|g| g.key == 0 && g.slot() == Some(i)) {
+                return;
+            }
         }
         let unit = match victim {
             Who::Player => &mut self.player,
