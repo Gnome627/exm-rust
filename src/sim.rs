@@ -216,9 +216,13 @@ impl Net {
                     None => println!("сеть {now:.1} с: сделка {id} не разобрана"),
                 }
                 // Покупка по замку дошла — замок больше не нужен.
-                sh.net_shop.release_quick(id.as_str());
+                sh.net_shop.release_quick(id.as_str(), now);
             }
             for (id, key) in std::mem::take(&mut self.busy_reqs) {
+                // Запоздалый повтор просьбы, чья покупка уже пришла сделкой, — не замок заново (№217).
+                if key.as_ref().is_some_and(|k| sh.net_shop.stale_request(id.as_str(), k, now)) {
+                    continue;
+                }
                 // «Кто первый, тот и купил»: предмета прилавка орудий или товара у хоста уже нет — отказ.
                 if let Some(k) = key.as_ref().filter(|k| crate::netshop::quick(k) && !crate::netshop::available(game, &sh.world, &sh.net_shop, id.as_str(), k)) {
                     println!("сеть {now:.1} с: {id} просит {}:{}:{},{} {} — уже куплено", k.building, k.counter, k.x, k.y, k.proto);
