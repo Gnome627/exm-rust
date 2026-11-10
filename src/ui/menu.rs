@@ -151,27 +151,28 @@ struct Credits {
 
 
 /// Вкладки настроек (`OptionsWnd::Tab`).
-/// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку.
-/// Места «Тени от облаков» (№170, второе — под «Детальными тенями») и «Туман» (№124, последнее) — копии строки
-/// сглаживания (`add_fps_rows`): в разметке оригинала списков семь.
+/// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
+/// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
+/// «Тени от облаков» (№170) и «Качество тумана» (№124) — копии строки сглаживания (`add_fps_rows`): в разметке
+/// оригинала списков семь.
 const GFX_SLOTS: [(&str, &str, &str); 9] = [
-    ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
-    ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
-    ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
-    ("cbGrass", "lblGrass", "emboss_cbGrass"),
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
-    ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
+    ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
+    ("cbGrass", "lblGrass", "emboss_cbGrass"),
+    ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbFog", "lblFog", "emboss_cbFog"),
+    ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
+    ("cbFiltration", "lblFiltration", "emboss_cbFiltration"),
 ];
 
-/// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026):
-/// Ground Ambient — первой (где был список «Освещение»), сумеречные лучи — под «Солнцем». Второе — ключ опции
-/// `graphics::CHOICES`, под которой строка стоит (`""` — первой). Дальность детальных теней (№124) — без флажка
-/// (`NO_CHECK`), под лучами. Трассировка отражений (№209) — только флажок (`NO_SLIDER`), под «Отражениями».
+/// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026).
+/// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
+/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, Ground Ambient — под тенями от облаков,
+/// трассировка отражений (№209, только флажок — `NO_SLIDER`) — под «Отражениями», сумеречные лучи — под «Солнцем».
 /// Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
-const INLINE_ROWS: [(&str, &str); 4] = [("Ambient", ""), ("GodRays", "exm_sun"), ("ShadowDist", "exm_sun"), ("RayTrace", "exm_reflections")];
+const INLINE_ROWS: [(&str, &str); 4] = [("ShadowDist", "exm_filtering"), ("Ambient", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun")];
 const CHECK_ROWS: [&str; 6] = ["Ambient", "GodRays", "ShadowDist", "RayTrace", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
@@ -1760,7 +1761,7 @@ impl Menu {
                     }
                     let Some(c) = choice else { continue };
                     if let Some(l) = self.page_child(0, lbl) {
-                        self.ui.wnds[l].caption = tr(c.key).into();
+                        self.ui.wnds[l].caption = tr(c.text).into();
                     }
                     let shown = c.shown();
                     let at = shown.iter().position(|&v| v == (c.get)(&s.graphics)).unwrap_or(0);
@@ -4362,23 +4363,24 @@ mod tests {
                 assert!(!visible(&m, cb), "{cb}");
             }
             if let Some(c) = crate::graphics::CHOICES.get(i) {
-                assert_eq!(m.ui.wnds[m.page_child(0, lbl).unwrap()].caption, tr(c.key));
+                assert_eq!(m.ui.wnds[m.page_child(0, lbl).unwrap()].caption, tr(c.text));
                 let Kind::Combo(combo) = &m.widgets[&m.page_child(0, cb).unwrap()].kind else { panic!("{cb} не список") };
                 assert_eq!(combo.items.len(), c.shown().len());
             }
         }
         assert!(!visible(&m, "sliderFarDistance"));
-        assert!(visible(&m, "cbGraphicQuality"));
+        // Первая строка опций — сглаживание (`cbShadows`), последняя — блум (`cbFiltration`), №211.
+        assert!(visible(&m, "cbShadows"));
         let bar = m.video_bar_rect().expect("полоса видна");
         // Прокрутка до конца показывает последнюю строку (пользователь 02.11.2026: «не опускается до конца»).
         for _ in 0..rows {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         }
-        assert!(visible(&m, "cbFog") && !visible(&m, "checkFpsBg"));
+        assert!(visible(&m, "cbFiltration") && !visible(&m, "checkFpsBg"));
         for _ in 0..rows {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 1.0);
         }
-        assert!(visible(&m, "cbGraphicQuality"));
+        assert!(visible(&m, "cbShadows"));
         // Выбор в списке — сразу в настройки.
         let check = m.page_child(0, "checkAmbient").unwrap();
         m.on_check(check, true);
