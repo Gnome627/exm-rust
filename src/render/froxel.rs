@@ -30,8 +30,13 @@ pub const NEAR: f32 = 0.5;
 /// спадает в e раз — на горе её нет. Ниже средней высоты не растёт: озеро в котловине (r1m1) иначе тонуло в молоке.
 const MIST_GAIN: f32 = 0.6;
 const MIST_HEIGHT: f32 = 12.0;
-/// Рассеяние воздуха для света фонарей и фар, на метр: луч фары в 20 м отдаёт воздуху около двух третей своего света.
-const LIGHT_AIR: f32 = 0.05;
+/// Рассеяние воздуха для света фонарей и фар, на метр.
+const LIGHT_AIR: f32 = 0.03;
+/// Свет источника в воздухе — ореол `h²/(d² + h²)` у самого источника, а не освещённость поверхностей: та почти ровна
+/// по всему радиусу (десятки метров), и два красных огонька у ворот r1m4 заливали красным весь склон за ними. `h`, м:
+/// огни — [`HALO_POINT`], фары (в конусе пятна) — [`HALO_SPOT`], луч фары виден метров на десять.
+const HALO_POINT: f32 = 2.5;
+const HALO_SPOT: f32 = 5.0;
 /// Размер клочьев шума, м, и сила шума (0 — ровный туман, 1 — от нуля до двойной плотности).
 const NOISE_SCALE: f32 = 45.0;
 const NOISE_AMOUNT: f32 = 0.7;
@@ -52,7 +57,7 @@ struct Params {
     volume: [f32; 4],
     /// x — дымка, y — рассеяние света, z — размер шума, w — сила шума.
     air: [f32; 4],
-    /// xy — снос шума, м/с.
+    /// xy — снос шума, м/с; z, w — ореол огней и фар в воздухе, м.
     drift: [f32; 4],
 }
 
@@ -170,8 +175,8 @@ fn air_lights(p: vec3<f32>) -> vec3<f32> {
         }
         let k = dist2 / (r * r);
         let win = clamp(1.0 - k * k, 0.0, 1.0);
-        let power = select(0.18, 0.03, kind > 0.5) * r * r;
-        let e = min(power * win * win / (dist2 + 1.0), 4.0);
+        let h = select(fx.drift.z, fx.drift.w, kind > 0.5);
+        let e = win * win * h * h / (dist2 + h * h);
         if (e < 0.002) {
             continue;
         }
@@ -405,7 +410,7 @@ impl Froxel {
             forward: forward.extend(0.0).into(),
             volume: [NEAR, far.max(NEAR * 2.0), SIZE.2 as f32, seconds],
             air: [MIST_GAIN, LIGHT_AIR, NOISE_SCALE, NOISE_AMOUNT],
-            drift: [DRIFT[0], DRIFT[1], 0.0, 0.0],
+            drift: [DRIFT[0], DRIFT[1], HALO_POINT, HALO_SPOT],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let (inject_bind, integrate_bind) = self.binds.get_or_insert_with(|| {
