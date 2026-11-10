@@ -881,6 +881,14 @@ impl Drive {
         println!("сеть: катсцена хоста — машины игроков {}", if want { "спрятаны" } else { "снова видны" });
     }
 
+    /// Хост: где машины других игроков (призраки ключа 0, и погибшие — гость смотрит на остов). Для дальностей,
+    /// которые оригинал меряет от единственного игрока (дистанционная физика, №219).
+    pub(super) fn net_player_cars(&self) -> Vec<Vec3> {
+        if !self.net.as_ref().is_some_and(|r| r.host) { return Vec::new() }
+        self.ghosts.iter().filter(|g| g.key == 0 && g.shown()).filter_map(|g| g.slot)
+            .map(|s| self.physics.car_transform(&self.others[s].car).w_axis.truncate()).collect()
+    }
+
     /// Общий туман карты (`MULTYPLAYER-TODO.md`, «Синхронизация мира»): клетка видимости открывается и под машинами
     /// других игроков — каждый у себя по их позам (`UpdateVisibilityMaps` оригинала знает одного игрока; своя машина —
     /// в `Script::update`). Что открыто до входа — у гостя из снимка мира хоста, у хоста — его же.
