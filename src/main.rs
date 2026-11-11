@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.7.2";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.7.3";
 
 mod camera;
 mod cinematic;
@@ -32,6 +32,7 @@ mod repository;
 mod roads;
 mod smoke;
 mod traps;
+mod gunwear;
 mod affix;
 mod anim;
 mod ai;
