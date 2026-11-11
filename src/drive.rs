@@ -8412,6 +8412,8 @@ impl Drive {
         // Куб окружения динамических отражений (№208) — над машиной игрока, без неё самой.
         let probe = self.physics.car_transform(&self.player.car).w_axis.truncate() + Vec3::Y * 1.5;
         renderer.set_env_probe((!self.player.hidden).then(|| (probe, self.player.car.body().into_raw_parts().0)));
+        // Сумеречные лучи (#102): тень машины игрока в воздухе — короткая.
+        renderer.set_rays_player((!self.player.hidden).then(|| (probe - Vec3::Y * 1.5, self.player.radius)));
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
