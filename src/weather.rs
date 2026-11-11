@@ -324,6 +324,9 @@ pub struct Smooth {
 struct Fade {
     colors: [Vec3; 7],
     sun: Vec3,
+    /// Солнце карты в начале смены (`map_sun_dir`): лайтмап идёт к новому по `t`, и солнце, под которое он запечён, —
+    /// тоже (№235: ступенью оно гасило прямой свет склонов `terrain_relight` в начале смены).
+    map_sun: Vec3,
     shadow: f32,
     /// Доля теней на солнечном свете моделей (`shadow_presence`) и накал фонарей (`lamp_glow`) в начале смены (№55).
     presence: f32,
@@ -488,7 +491,7 @@ impl Weather {
             (true, s) => s,
             _ => 0.0,
         };
-        self.fade = Some(Fade { colors, sun: self.sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 });
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 });
         self.day_time = next;
         self.stale = true;
         self.update_colors();
@@ -648,10 +651,11 @@ impl Weather {
 
     /// Солнце карты (ключи `.ssl`) без переопределения (№233): под него запечён лайтмап нынешнего времени суток.
     pub fn map_sun_dir(&self) -> Vec3 {
-        match self.smooth {
-            Some(s) => self.smooth_sun(s),
-            None => self.sun.direction(self.day_time),
+        if let Some(s) = self.smooth {
+            return self.smooth_sun(s);
         }
+        let dir = self.sun.direction(self.day_time);
+        self.fade.as_ref().map_or(dir, |f| f.map_sun.lerp(dir, f.t).normalize_or(dir))
     }
 
     /// Солнце смены на весь цикл (№121): высота идёт по дуге от опоры к опоре только вперёд — на закате солнце
