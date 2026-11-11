@@ -281,6 +281,33 @@ impl Sun {
     }
 }
 
+/// Переопределённое солнце (№232, решение пользователя 11.11.2026; опция `Graphics::sun_override`): одно для всех
+/// карт, как в умеренном климате, — утром и вечером низко над восходом и закатом, днём на юге не выше 38°, чтобы его
+/// было видно, не задирая камеру (у оригинала по ключам `.ssl` солнце ходит одной плоскостью через зенит: 53°, 81°,
+/// 53° над горизонтом по умолчанию). Опоры — середины периодов суток (`weather.xml`: восход 8:30, день 15:30, закат
+/// 21:30, ночь 2:30): азимут от севера по часовой и высота над горизонтом, градусы. Ночью солнце под горизонтом —
+/// свет лежит по горизонту, как ночная опора оригинала, а в смене на весь цикл оно заходит и встаёт плавно.
+const TEMPERATE: [(f32, f32); 4] = [(105.0, 14.0), (180.0, 38.0), (255.0, 10.0), (360.0, -20.0)];
+
+/// Направление на солнце по азимуту (от севера, +Z, по часовой: восток — +X) и высоте; под горизонтом — по горизонту.
+fn compass_sun(bearing: f32, elevation: f32) -> Vec3 {
+    let (b, e) = (bearing.to_radians(), elevation.max(0.0).to_radians());
+    Vec3::new(b.sin() * e.cos(), e.sin(), b.cos() * e.cos()).normalize()
+}
+
+/// Переопределённое солнце времени суток `day_time` ([`TEMPERATE`]).
+pub fn temperate_sun(day_time: usize) -> Vec3 {
+    let (b, e) = TEMPERATE[day_time.min(NIGHT)];
+    compass_sun(b, e)
+}
+
+/// Переопределённое солнце в смене на весь цикл: азимут только вперёд (через север ночью), высота — от опоры к опоре.
+fn temperate_smooth(s: Smooth) -> Vec3 {
+    let ((ba, ea), (bb, eb)) = (TEMPERATE[s.a.min(NIGHT)], TEMPERATE[s.b.min(NIGHT)]);
+    let bb = if bb < ba { bb + 360.0 } else { bb };
+    compass_sun(ba + (bb - ba) * s.t, ea + (eb - ea) * s.t)
+}
+
 /// Сколько секунд идёт плавная смена времени суток в сети.
 pub const FADE_SECONDS: f32 = 30.0;
 
@@ -297,6 +324,9 @@ pub struct Smooth {
 struct Fade {
     colors: [Vec3; 7],
     sun: Vec3,
+    /// Солнце карты в начале смены (`map_sun_dir`): лайтмап идёт к новому по `t`, и солнце, под которое он запечён, —
+    /// тоже (№235: ступенью оно гасило прямой свет склонов `terrain_relight` в начале смены).
+    map_sun: Vec3,
     shadow: f32,
     /// Доля теней на солнечном свете моделей (`shadow_presence`) и накал фонарей (`lamp_glow`) в начале смены (№55).
     presence: f32,
@@ -317,7 +347,11 @@ pub struct Weather {
     colors: [Vec3; 7],
     /// Сдвиг облаков по текстуре.
     pub clouds_offset: f32,
+    /// Сдвиг облаков до последнего кадра погоды — для отрисовки между шагами ([`Weather::clouds_drawn`]).
+    clouds_prev: f32,
     sun: Sun,
+    /// Солнце не по ключам карты, а [`temperate_sun`] (опция `Graphics::sun_override`, ставит бой каждый кадр).
+    pub sun_override: bool,
     /// Лайтмап и облака надо перечитать (`m_isWeatherActual`).
     pub stale: bool,
     /// Молнии, начатые на шаге: эффект и столбец экрана (`rand() % r_width`) — их ставит бой по камере.
@@ -361,7 +395,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, sun, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false };
+        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, clouds_prev: 0.0, sun, sun_override: false, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false };
         w.set_active(current);
         Some(w)
     }
@@ -457,7 +491,7 @@ impl Weather {
             (true, s) => s,
             _ => 0.0,
         };
-        self.fade = Some(Fade { colors, sun: self.sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 });
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 });
         self.day_time = next;
         self.stale = true;
         self.update_colors();
@@ -553,6 +587,16 @@ impl Weather {
         }
     }
 
+    /// Сдвиг облаков для кадра, рисующего мир на доле `alpha` между двумя последними шагами (`Physics::render_alpha`, как
+    /// тела): погода идёт шагами мира (60 в секунду), а облака плывут ~90 м/с — без этого при кадрах чаще шагов они
+    /// двигались рывками (пользователь 11.11.2026). Без доли (прогон, пауза) — после последнего шага.
+    pub fn clouds_drawn(&self, alpha: Option<f32>) -> f32 {
+        match alpha {
+            Some(a) => self.clouds_prev + (self.clouds_offset - self.clouds_prev) * a.clamp(0.0, 1.0),
+            None => self.clouds_offset,
+        }
+    }
+
     /// Кадр (`UpdateWheatherParticles` и `Render` погоды): ветер, молния по часам `now_ms`, цвета,
     /// сдвиг облаков. `dt` — секунды кадра.
     pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
@@ -581,6 +625,7 @@ impl Weather {
                 t.lerp = elapsed as f32 / t.worktime.max(1) as f32;
             }
         }
+        self.clouds_prev = self.clouds_offset;
         self.clouds_offset += dt * kind.clouds_speed[day_time];
         if let Some(f) = self.fade.as_mut() {
             f.t += dt / FADE_SECONDS;
@@ -598,10 +643,19 @@ impl Weather {
 
     pub fn sun_dir(&self) -> Vec3 {
         if let Some(s) = self.smooth {
+            return if self.sun_override { temperate_smooth(s) } else { self.smooth_sun(s) };
+        }
+        let dir = if self.sun_override { temperate_sun(self.day_time) } else { self.sun.direction(self.day_time) };
+        self.fade.as_ref().map_or(dir, |f| f.sun.lerp(dir, f.t).normalize_or(dir))
+    }
+
+    /// Солнце карты (ключи `.ssl`) без переопределения (№233): под него запечён лайтмап нынешнего времени суток.
+    pub fn map_sun_dir(&self) -> Vec3 {
+        if let Some(s) = self.smooth {
             return self.smooth_sun(s);
         }
         let dir = self.sun.direction(self.day_time);
-        self.fade.as_ref().map_or(dir, |f| f.sun.lerp(dir, f.t).normalize_or(dir))
+        self.fade.as_ref().map_or(dir, |f| f.map_sun.lerp(dir, f.t).normalize_or(dir))
     }
 
     /// Солнце смены на весь цикл (№121): высота идёт по дуге от опоры к опоре только вперёд — на закате солнце
@@ -733,6 +787,34 @@ impl Weather {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Переопределённое солнце (№232): утром на востоке и вечером на западе низко, днём на юге ниже ключей карты по
+    /// умолчанию; ночью — на горизонте. В смене на весь цикл азимут идёт только вперёд, под горизонтом высота 0.
+    #[test]
+    fn temperate_sun_is_low_and_moves_east_to_west() {
+        let elev = |v: Vec3| v.y.asin().to_degrees();
+        let default = Sun::from_keys(&HashMap::new());
+        for d in [SUNRISE, DAY, SUNSET] {
+            assert!(elev(temperate_sun(d)) < elev(default.direction(d)) - 15.0, "время суток {d}");
+        }
+        assert!(elev(temperate_sun(SUNRISE)) < 20.0 && elev(temperate_sun(SUNSET)) < 20.0);
+        assert!(temperate_sun(SUNRISE).x > 0.9 && temperate_sun(SUNSET).x < -0.9, "восход — восток (+X), закат — запад");
+        assert!(temperate_sun(DAY).z < -0.7, "днём — юг (−Z)");
+        assert!(temperate_sun(NIGHT).y.abs() < 1e-6);
+        let bearing = |v: Vec3| v.x.atan2(v.z).to_degrees().rem_euclid(360.0);
+        let mut prev: Option<f32> = None;
+        for (a, b) in [(SUNRISE, DAY), (DAY, SUNSET), (SUNSET, NIGHT), (NIGHT, SUNRISE)] {
+            for i in 0..=10 {
+                let v = temperate_smooth(Smooth { kind: 0, a, b, t: i as f32 / 10.0 });
+                assert!((v.length() - 1.0).abs() < 1e-4 && v.y >= 0.0);
+                let now = bearing(v);
+                if let Some(p) = prev {
+                    assert!((now - p).rem_euclid(360.0) < 60.0, "азимут назад: {p} → {now}");
+                }
+                prev = Some(now);
+            }
+        }
+    }
 
     #[test]
     fn day_time_steps_and_sun() {

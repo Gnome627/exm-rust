@@ -12,8 +12,11 @@ pub(crate) mod grasspress;
 mod contour;
 mod godrays;
 mod froxel;
+mod terrainshadow;
 pub mod film;
 pub mod gputime;
+pub mod overdraw;
+mod grassorder;
 mod grade;
 pub mod lights;
 pub mod loader;
@@ -24,6 +27,7 @@ mod raytrace;
 mod refraction;
 mod ssr;
 mod cloudshadow;
+mod vclouds;
 mod particles;
 mod post;
 pub mod ui;
@@ -46,6 +50,9 @@ pub const FOG_START: f32 = 256.0;
 pub const FOG_END: f32 = 1433.6;
 /// Дальше трава не рисуется.
 const GRASS_DISTANCE: f32 = 260.0;
+/// Во сколько раз медленнее плывут облака с «Объёмными облаками» (решение пользователя 11.11.2026, №231): на скорости
+/// погоды (~90 м/с) объёмные облака заметно подрагивают — их карта пересчитывается по строкам за несколько кадров.
+const VOL_CLOUDS_DRIFT: f32 = 0.5;
 /// Радиус атмосферы из настроек движка: насколько купол неба загибается к краям.
 const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
@@ -142,6 +149,13 @@ struct Globals {
     probe: [f32; 4],
     /// Трассировка отражений (№209, `raytrace.rs`): x — дальность луча, y — свет фонарей в точке попадания.
     trace: [f32; 4],
+    /// Объёмные облака (№226, `vclouds.rs`): x — 0 выкл, 1 карта облаков прохода, 2 плоские облака (другая камера);
+    /// y — высота середины слоя над камерой, м; z — период карты по миру, м; w — радиус, где купол растворяется, м.
+    vclouds: [f32; 4],
+    /// Цвет чистого неба текстуры погоды (`vclouds::Sky::clear`, с прежним в плавной смене); w — снос облаков, м.
+    vsky: [f32; 4],
+    /// Солнце карты (№233), под которое запечён лайтмап: направление на него.
+    map_sun: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -157,6 +171,8 @@ pub struct Look {
     /// Цвет блика моделей (`CI_SPECULAR`): у погод днём белый, утром и вечером вполовину, ночью в четверть.
     pub specular: Vec3,
     pub sun: Vec3,
+    /// Солнце карты без переопределения (№233): под него запечён лайтмап.
+    pub map_sun: Vec3,
     pub shadows: bool,
     /// `ShadowTransparency` погоды (0…128 и больше).
     pub shadow_transparency: f32,
@@ -302,6 +318,8 @@ struct MaterialGpu {
     cutout: bool,
     /// Дерево качается (`flags.z` = 1, №171): в проходе теней — конвейером с материалом, иначе тень не пойдёт за ним.
     sway: bool,
+    /// Шейдер Skinned (`extra.y`): цвет — краска диффуза под картой деталей (`views[1]`); его берут и лучи (№229).
+    skinned: bool,
 }
 
 /// Группа привязок материала и то, из чего она собрана: при смене фильтрации текстур (`graphics::FILTERING`) её
@@ -566,11 +584,17 @@ pub struct Renderer {
     /// В этом кадре был шаг мира (ставит вызывающий перед `render`, кадр его сбрасывает): положенные по очереди
     /// средний и дальние каскады откладываются на кадр без шага — кадр с шагом и так дороже на шаг (№146).
     pub stepped: bool,
+    /// Снос облаков погоды (`Look::clouds_offset`); в шейдеры (`weather.x`) — с [`VOL_CLOUDS_DRIFT`] при объёмных.
+    clouds_offset: f32,
     shadows_drawn: bool,
     /// Дальние границы каскадов кадра (`cascade_splits` по опции); сменились — все каскады рисуются заново.
     cascade_far: Vec<f32>,
     /// Замер видеокарты по частям кадра (`EXM_GPU_TIMES`).
     pub gpu_timer: Option<gputime::GpuTimer>,
+    /// Замер перерисовки прохода сцены (`EXM_DEBUG_OVERDRAW`, №228).
+    pub overdraw: Option<overdraw::Overdraw>,
+    /// Трава от ближних к дальним (№228).
+    grass_order: grassorder::GrassOrder,
     /// Анимации кадра с начала работы, мс: ход частиц, позы и вершины моделей (замер).
     pub anim_prof: [f64; 2],
     pub device: wgpu::Device,
@@ -607,7 +631,17 @@ pub struct Renderer {
     /// Карты плотности облаков для теней от облаков (`cloudshadow.rs`): нынешняя и прежняя (плавная смена времени
     /// суток смешивает их по той же доле, что купол); привязки 11–12 группы 0. По пути текстуры неба — посчитанные.
     cloud_maps: (wgpu::TextureView, wgpu::TextureView),
-    cloud_cache: HashMap<std::path::PathBuf, wgpu::TextureView>,
+    cloud_cache: CloudCache,
+    /// Прежние облака купола в плавной смене (без неё — нынешние) и звёзды: из них заново собираются привязки купола,
+    /// когда меняется кадр объёмных облаков.
+    clouds_prev_view: Option<wgpu::TextureView>,
+    stars_view: Option<wgpu::TextureView>,
+    /// Объёмные облака (№226, `vclouds.rs`): проход, включены ли сейчас (карты облаков — их), пути текстур неба
+    /// (нынешняя и прежняя в плавной смене — для пересчёта карт при смене флажка) и их цвет неба и толщина слоя.
+    vclouds: vclouds::VClouds,
+    vol_on: bool,
+    cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+    cloud_skies: (vclouds::Sky, vclouds::Sky),
     show_stars: bool,
     inclement: bool,
     sky_width: f32,
@@ -729,6 +763,8 @@ pub struct Renderer {
     god_rays: godrays::GodRays,
     /// Сетка воздуха тумана «Объёмный+» (№210) и часы её шума (часы погоды, `Look::water_seconds`).
     froxel: froxel::Froxel,
+    /// Тени рельефа под текущее солнце (№233): текстура горизонта, привязка 21 группы 0.
+    terrain_shadow: terrainshadow::TerrainShadow,
     fog_seconds: f32,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
@@ -776,6 +812,7 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
                 // умения конкретной видеокарты: без `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` wgpu даёт только 1 и 4.
                 required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
                     | gputime::GpuTimer::features(&adapter)
+                    | overdraw::Overdraw::features(&adapter)
                     | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
                     // Трассировка отражений (№209) — если адаптер умеет лучи (wgpu 24: Vulkan).
                     | (if adapter.features().contains(raytrace::FEATURES) { raytrace::FEATURES } else { wgpu::Features::empty() }),
@@ -876,6 +913,7 @@ fn globals_bind_group(
     lights: &lights::LightPass,
     env: &wgpu::TextureView,
     fog: &wgpu::TextureView,
+    horizon: &wgpu::TextureView,
     ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
@@ -898,13 +936,15 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&repeat) },
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(env) },
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(fog) },
+            wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(horizon) },
     ];
     entries.extend(ray.into_iter().flat_map(|r| r.entries()));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }
 
-/// Привязка купола неба: текстура (облака или звёзды) и прежняя для плавной смены времени суток.
-fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView, prev: &wgpu::TextureView) -> wgpu::BindGroup {
+/// Привязка купола неба: текстура (облака или звёзды), прежняя для плавной смены времени суток и кадр объёмных облаков
+/// (`vclouds.rs`; без них — 1×1, его не читают).
+fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView, prev: &wgpu::TextureView, vol: &wgpu::TextureView) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sky"),
         layout,
@@ -912,9 +952,38 @@ fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler(device, wgpu::AddressMode::Repeat, 1)) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(prev) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(vol) },
         ],
     })
 }
+
+/// Карты облаков по пути текстуры неба: плотность теней от облаков (`cloudshadow.rs`) или, с объёмными облаками
+/// (`vol`), их карта (`vclouds.rs`) с цветом неба. Посчитанные берутся из кэша; `tex` — уже прочитанная текстура.
+fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, vol: bool) -> Option<(wgpu::TextureView, vclouds::Sky)> {
+    let key = (path.to_path_buf(), vol);
+    if let Some(found) = cache.get(&key) {
+        return Some(found.clone());
+    }
+    let loaded;
+    let tex = match tex {
+        Some(t) => t,
+        None => {
+            loaded = dds::load(path).map_err(|e| eprintln!("небо {}: {e:#}", path.display())).ok()?;
+            &loaded
+        }
+    };
+    let entry = if vol {
+        let (map, sky) = vclouds::analyze(tex);
+        (upload_texture(device, queue, &map), sky)
+    } else {
+        (upload_texture(device, queue, &cloudshadow::density(tex)), vclouds::Sky::NONE)
+    };
+    cache.insert(key, entry.clone());
+    Some(entry)
+}
+
+/// Кэш карт облаков: путь текстуры неба и объёмные ли облака.
+type CloudCache = HashMap<(std::path::PathBuf, bool), (wgpu::TextureView, vclouds::Sky)>;
 
 fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1286,6 +1355,7 @@ impl MaterialFactory<'_> {
                 two_sided,
                 cutout,
                 sway,
+                skinned,
             }
         }
     }
@@ -1338,6 +1408,9 @@ impl Renderer {
             wind: wind_term(0.0, game.config_f32("g_grassDrawDist", 150.0)),
             probe: [0.0; 4],
             trace: [0.0; 4],
+            vclouds: [0.0; 4],
+            vsky: [0.5, 0.5, 0.5, 0.0],
+            map_sun: light.sun_dir.extend(0.0).into(),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1367,15 +1440,17 @@ impl Renderer {
                 sampler_entry(13),
                 texture_entry(14, wgpu::TextureViewDimension::Cube, float),
                 froxel::layout_entry(),
+                terrainshadow::layout_entry(),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
         if raytrace::supported(&device) {
             globals_entries.extend(raytrace::layout_entries());
         }
-        // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197).
+        // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197), источники — свет фонарей в
+        // воздухе до травы (`air_glow`, №230).
         for e in &mut globals_entries {
-            if matches!(e.binding, 1..=4 | 10..=13) {
+            if matches!(e.binding, 1..=4 | 6..=13 | 21) {
                 e.visibility |= wgpu::ShaderStages::VERTEX;
             }
             // Сетка воздуха (№210, `froxel.rs`) набирается вычислительным шейдером с данными кадра, тенями и светом.
@@ -1470,27 +1545,26 @@ impl Renderer {
         // Облака неба: текстура купола и карта плотности для теней от облаков (`cloudshadow.rs`); без облаков — белая
         // (тени от облаков тогда выключены силой 0).
         let clouds_tex = level.clouds.as_deref().map(|path| (path, dds::load(path)));
-        let mut cloud_cache = HashMap::new();
+        let mut cloud_cache = CloudCache::new();
+        // Объёмные облака (№226) включаются в первом кадре по опциям (`set_vol_clouds`): карта сперва — плотность теней.
         let cloud_map = match &clouds_tex {
-            Some((path, Ok(tex))) => {
-                let view = upload_texture(&device, &queue, &cloudshadow::density(tex));
-                cloud_cache.insert(path.to_path_buf(), view.clone());
-                view
-            }
+            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), false).map_or_else(|| white.clone(), |m| m.0),
             _ => white.clone(),
         };
         let cloud_maps = (cloud_map.clone(), cloud_map);
+        let cloud_paths = (level.clouds.clone(), level.clouds.clone());
+        let vclouds = vclouds::VClouds::new(&device, &queue, &globals_layout);
 
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
-            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float)],
+            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2, float)],
         });
         let mut clouds_view = None;
         let sky = clouds_tex.and_then(|(_, loaded)| match loaded {
             Ok(tex) => {
                 let view = upload_texture(&device, &queue, &tex);
-                let bind = sky_bind_group(&device, &sky_layout, &view, &view);
+                let bind = sky_bind_group(&device, &sky_layout, &view, &view, vclouds.view());
                 clouds_view = Some(view);
                 let (vertices, indices) = sky_dome(level);
                 Some((bind, vertex_buffer(&device, &vertices), index_buffer(&device, &indices), indices.len() as u32))
@@ -1760,7 +1834,8 @@ impl Renderer {
         let water_reflection = planar::Planar::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let froxel = froxel::Froxel::new(&device, &globals_layout);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, &env_cube.view, froxel.view(), ray.as_ref());
+        let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, &env_cube.view, froxel.view(), terrain_shadow.view(), ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
         let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1787,9 +1862,12 @@ impl Renderer {
             cascade_cam: [None; CASCADES],
             cascade_age: [0; CASCADES],
             stepped: false,
+            clouds_offset: 0.0,
             shadows_drawn: false,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
+            overdraw: overdraw::Overdraw::new(&device),
+            grass_order: grassorder::GrassOrder::new(),
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
             color: (samples > 1).then(|| attachment(&device, format, width, height, samples)),
@@ -1812,9 +1890,15 @@ impl Renderer {
             stars_pipeline,
             sky,
             stars: None,
+            clouds_prev_view: clouds_view.clone(),
             clouds_view,
             cloud_maps,
             cloud_cache,
+            stars_view: None,
+            vclouds,
+            vol_on: false,
+            cloud_paths,
+            cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
             show_stars: false,
             inclement: false,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
@@ -1908,6 +1992,7 @@ impl Renderer {
             ssr_camera: None,
             god_rays,
             froxel,
+            terrain_shadow,
             fog_seconds: 0.0,
             contour,
             contours: Vec::new(),
@@ -1972,11 +2057,13 @@ impl Renderer {
         self.globals.sky = look.sky.extend(1.0).into();
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
         self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
+        self.clouds_offset = look.clouds_offset;
         self.globals.weather = [look.clouds_offset, look.shadow_transparency / 128.0, if look.shadows { 1.0 } else { 0.0 }, 0.0];
         self.background = wgpu::Color { r: look.fog.x as f64, g: look.fog.y as f64, b: look.fog.z as f64, a: 1.0 };
         self.globals.blend = [look.fade, look.stars, look.shadow_presence, 0.0];
         self.lights.glow = look.lamp_glow;
         self.sun_dir = look.sun;
+        self.globals.map_sun = look.map_sun.extend(0.0).into();
         self.shadows_on = look.shadows;
         self.show_stars = look.stars > 0.0;
         self.inclement = look.inclement;
@@ -2023,7 +2110,7 @@ impl Renderer {
 
     /// Группа 0 со своим буфером данных кадра (зеркало воды, грани куба окружения) и кубом `env`.
     fn globals_group(&self, buffer: &wgpu::Buffer, env: &wgpu::TextureView) -> wgpu::BindGroup {
-        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, env, self.froxel.view(), self.ray.as_ref())
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, env, self.froxel.view(), self.terrain_shadow.view(), self.ray.as_ref())
     }
 
     /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
@@ -2054,30 +2141,49 @@ impl Renderer {
             Err(e) => return eprintln!("небо {}: {e:#}", path.display()),
         };
         let view = upload_texture(&self.device, &self.queue, &tex);
-        // Тени от облаков — по тем же облакам и с той же плавной сменой.
-        let map = match self.cloud_cache.get(path) {
-            Some(map) => map.clone(),
-            None => {
-                let map = upload_texture(&self.device, &self.queue, &cloudshadow::density(&tex));
-                self.cloud_cache.insert(path.to_path_buf(), map.clone());
-                map
-            }
-        };
+        // Тени от облаков (и объёмные облака) — по тем же облакам и с той же плавной сменой.
+        let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), self.vol_on) else { return };
         let prev_map = if fade { std::mem::replace(&mut self.cloud_maps.0, map.clone()) } else { map.clone() };
         self.cloud_maps = (map, prev_map);
+        self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
+        self.cloud_paths = (Some(path.to_path_buf()), if fade { self.cloud_paths.0.clone() } else { Some(path.to_path_buf()) });
         self.globals.clouds[2] = dome_height;
         self.rebuild_globals_bind();
-        let prev = self.clouds_view.as_ref().filter(|_| fade).unwrap_or(&view);
-        let bind = sky_bind_group(&self.device, &self.sky_layout, &view, prev);
+        let prev = self.clouds_view.clone().filter(|_| fade).unwrap_or_else(|| view.clone());
+        let bind = sky_bind_group(&self.device, &self.sky_layout, &view, &prev, self.vclouds.view());
         let (vertices, indices) = sky_dome_mesh(self.sky_width, dome_height);
         self.sky = Some((bind, vertex_buffer(&self.device, &vertices), index_buffer(&self.device, &indices), indices.len() as u32));
         self.clouds_view = Some(view);
+        self.clouds_prev_view = Some(prev);
     }
 
     /// Звёзды (`starsTexture`).
     pub fn set_stars(&mut self, path: &std::path::Path) {
         let Some(view) = self.sky_view(path) else { return };
-        self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, &view, &view));
+        self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, &view, &view, self.vclouds.view()));
+        self.stars_view = Some(view);
+    }
+
+    /// Привязки купола и звёзд заново — сменился кадр объёмных облаков.
+    fn rebind_sky(&mut self) {
+        if let (Some(view), Some(sky)) = (&self.clouds_view, self.sky.as_mut()) {
+            sky.0 = sky_bind_group(&self.device, &self.sky_layout, view, self.clouds_prev_view.as_ref().unwrap_or(view), self.vclouds.view());
+        }
+        if let Some(view) = &self.stars_view {
+            self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, view, view, self.vclouds.view()));
+        }
+    }
+
+    /// Флажок «Объёмные облака» сменился: карты облаков (привязки 11–12 группы 0) — их или плотность теней.
+    fn set_vol_clouds(&mut self, on: bool) {
+        self.vol_on = on;
+        let (cur, prev) = self.cloud_paths.clone();
+        let mut map = |p: Option<std::path::PathBuf>| p.and_then(|p| cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &p, None, on));
+        let (Some(cur), prev) = (map(cur), map(prev)) else { return };
+        let prev = prev.unwrap_or_else(|| cur.clone());
+        self.cloud_maps = (cur.0, prev.0);
+        self.cloud_skies = (cur.1, prev.1);
+        self.rebuild_globals_bind();
     }
 
     /// Завести подвижную модель; возвращает её номер для `set_dynamic`.
@@ -2294,6 +2400,7 @@ impl Renderer {
                     // Сетка воздуха (№210): окно её не читает (`fog_opts.x` ≤ 1 выше), но место в группе обязано быть —
                     // без него wgpu падал при первом показе модели в окне (№214).
                     wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(self.froxel.view()) },
+                    wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(self.terrain_shadow.view()) },
                 ]
                 .into_iter()
                 .chain(self.ray.iter().flat_map(|r| r.entries()))
@@ -3808,7 +3915,32 @@ impl Renderer {
         if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel) {
             self.rebuild_globals_bind();
         }
+        // Тени рельефа (№233) — только под переопределённое солнце: под солнце карты они уже в лайтмапе.
+        if self.terrain_shadow.ensure(&self.device, self.graphics.sun_override) {
+            self.rebuild_globals_bind();
+        }
         self.globals.fog_opts[2] = scatter;
+        // Объёмные облака (№226): флажок сменился — карты облаков их или теней; кадр облаков под кадр. Цвет неба и
+        // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
+        let vol = self.graphics.vol_clouds && self.sky.is_some();
+        // Снос облаков — купол, тени от облаков и карта объёмных облаков вместе.
+        self.globals.weather[0] = self.clouds_offset * if vol { VOL_CLOUDS_DRIFT } else { 1.0 };
+        if vol != self.vol_on {
+            self.set_vol_clouds(vol);
+        }
+        if self.vclouds.ensure(&self.device, &self.queue, vol) {
+            self.rebind_sky();
+        }
+        let (cur_sky, prev_sky) = self.cloud_skies;
+        let fade = self.globals.blend[0].clamp(0.0, 1.0);
+        let clear = std::array::from_fn::<f32, 3, _>(|i| prev_sky.clear[i] + (cur_sky.clear[i] - prev_sky.clear[i]) * fade);
+        let vol_slab = vclouds::layer(self.globals.clouds[2], prev_sky.thickness + (cur_sky.thickness - prev_sky.thickness) * fade);
+        // Купол растворяется от четверти до всего полуразмера `sky_dome_mesh` — там же кончаются облака.
+        let dome_fade = (self.sky_width * 0.3535 * 0.25, self.sky_width * 0.3535);
+        self.globals.vclouds = if vol { [1.0, 0.5 * (vol_slab.0 + vol_slab.1), vclouds::period(dome_fade.1), dome_fade.1] } else { [0.0; 4] };
+        // w — снос облаков ветром, м (`m_cloudsOffset` в метрах): карта облаков — в системе облаков (`vclouds.rs`).
+        let vol_shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
+        self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье небо — сплошь
         // тучи, пятен нет: выключены, солнце и так притушено.
@@ -3901,11 +4033,20 @@ impl Renderer {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
+        // Горизонт рельефа (№233): только когда солнце ушло по азимуту, до всего, что читает тень солнца.
+        if self.terrain_shadow.update(&self.device, &self.queue, &mut encoder, self.sun_dir) {
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени рельефа"); }
+        }
         // Сетка воздуха (№210): после теней солнца и источников, до сцены, которая её читает.
         if self.graphics.fog == crate::graphics::Fog::Froxel {
             let vp = Mat4::from_cols_array_2d(&self.globals.view_proj);
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), self.globals.params[3], self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
+        }
+        // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
+        if vol {
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(6, &mut self.prof);
         // Куб окружения (№208) — очередные грани до кадра; лучи (№209) — сцена кадра.
@@ -4018,10 +4159,25 @@ impl Renderer {
             ];
             // Команды групп и земли — из кэша (`bundle.rs`, №197): вызовы стоили процессору при каждом закрытии прохода.
             let target = (Some(self.format), DEPTH_FORMAT, self.samples);
+            let ordered = self.grass_order.enabled;
+            if ordered {
+                let first = self.models.len() + self.dynamic.len();
+                self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
+            }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
-                let cmds = group_commands([&self.model_pipeline, &self.model_pipeline_two_sided], group, &visible[first..]);
-                let bundle = self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, cmds);
+                let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
+                let bundle = if gi == 2 && ordered {
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
+                } else {
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, group, &visible[first..]))
+                };
+                if let Some(o) = self.overdraw.as_mut() {
+                    o.begin(&mut pass, gi);
+                }
                 pass.execute_bundles(std::iter::once(bundle));
+                if let Some(o) = self.overdraw.as_ref() {
+                    o.end(&mut pass);
+                }
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
                 }
@@ -4039,7 +4195,13 @@ impl Renderer {
                 draws: bundle::Draws::Indices(&ground_ranges),
             });
             let bundle = self.scene_bundles[3].prepare(&self.device, "земля", target, &self.globals_bind, ground);
+            if let Some(o) = self.overdraw.as_mut() {
+                o.begin(&mut pass, 3);
+            }
             pass.execute_bundles(std::iter::once(bundle));
+            if let Some(o) = self.overdraw.as_ref() {
+                o.end(&mut pass);
+            }
             // `execute_bundles` сбросил состояние прохода.
             pass.set_bind_group(0, &self.globals_bind, &[]);
             if let Some(t) = self.gpu_timer.as_mut() {
@@ -4170,7 +4332,7 @@ impl Renderer {
                 target
             };
             let vp = camera.view_proj(aspect);
-            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength);
+            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "сумеречные лучи");
             }
@@ -4208,6 +4370,9 @@ impl Renderer {
         if let Some(t) = self.gpu_timer.as_mut() {
             t.mark(&mut encoder, "интерфейс");
             t.resolve(&mut encoder);
+        }
+        if let Some(o) = self.overdraw.as_ref() {
+            o.resolve(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
         lap(5, &mut self.prof);
@@ -4301,7 +4466,36 @@ fn sky_dome_mesh(w: f32, height: f32) -> (Vec<SkyVertex>, Vec<u16>) {
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
+    sky_skirt(&mut vertices, &mut indices, w);
     (vertices, indices)
+}
+
+/// Обвес купола (№234, у оригинала нет): стенка вниз от края сетки и дно под камерой, прозрачные. Под краем купола
+/// раньше был фон прохода — ровный цвет тумана `g.fog`, а край купола и далёкие горы с объёмным туманом берут
+/// `fog_color_dir` (к солнцу — в цвет его света): при низком солнце между ними светлела полоса. Обвес с прозрачностью 0
+/// даёт шейдеру неба туман своего направления (и ореол солнца) везде под куполом; без объёмного тумана — прежний фон.
+fn sky_skirt(vertices: &mut Vec<SkyVertex>, indices: &mut Vec<u16>, w: f32) {
+    let n = SKY_GRID;
+    // Край сетки по кругу: верхний ряд, правый столбец, нижний ряд назад, левый столбец назад.
+    let ring: Vec<usize> = (0..n - 1).map(|c| c)
+        .chain((0..n - 1).map(|r| r * n + n - 1))
+        .chain((0..n - 1).map(|c| (n - 1) * n + n - 1 - c))
+        .chain((0..n - 1).map(|r| (n - 1 - r) * n))
+        .collect();
+    let base = vertices.len() as u16;
+    for &i in &ring {
+        let top = vertices[i];
+        vertices.push(SkyVertex { pos: top.pos, uv: top.uv, alpha: 0.0 });
+        vertices.push(SkyVertex { pos: [top.pos[0], -w, top.pos[2]], uv: top.uv, alpha: 0.0 });
+    }
+    let k = ring.len() as u16;
+    for j in 0..k {
+        let (a, b) = (base + 2 * j, base + 2 * ((j + 1) % k));
+        indices.extend_from_slice(&[a, a + 1, b, b, a + 1, b + 1]);
+    }
+    // Дно — по нижним вершинам углов.
+    let corner = |j: usize| base + 2 * (j * (n - 1)) as u16 + 1;
+    indices.extend_from_slice(&[corner(0), corner(1), corner(2), corner(0), corner(2), corner(3)]);
 }
 
 /// Сторона блока рельефа для отсечения, клеток сетки высот (`CELL` = 8 м): 256 м, как клетки экземпляров.

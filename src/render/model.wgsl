@@ -50,6 +50,9 @@ struct VsOut {
     // Трава (№197, решение пользователя 09.11.2026): x — доля солнца (тень × облака), y — доля тумана, посчитанные по
     // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
     @location(5) grass: vec2<f32>,
+    // Трава: свет фонарей и фар в воздухе до вершины (`air_glow`, №230) — по вершине по той же причине: в каждом
+    // слое травинок он стоил +1,5 мс видеокарты в 2K. Лист привязан к миру, поэтому от камеры он не «дышит».
+    @location(6) glow: vec3<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -122,19 +125,107 @@ fn vs(in: VsIn) -> VsOut {
     out.uv1 = in.uv1;
     out.color = in.color;
     out.grass = vec2<f32>(1.0, 0.0);
+    out.glow = vec3<f32>(0.0);
     if (material.flags.z > 1.5 && g.weather.w < 0.5) {
+        if (fog_volume_at(world.xyz).a >= 0.0) {
+            out.glow = air_glow(world.xyz);
+        }
         let p = world.xyz;
         let uv = vec2<f32>(p.x / g.params.x, 1.0 - p.z / g.params.x);
         var lit = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;
         if (g.blend.x < 1.0) {
             lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
         }
-        out.grass = vec2<f32>(sun_visibility(p) * cloud_light_ground(p, lit * 2.0), fog_amount(p));
+        out.grass = vec2<f32>(ground_visibility(p, p, lit * 2.0), fog_amount(p));
     }
     return out;
 }
 
+// --- Трава (№227) ---
+// Кустик — 30–40 скрещённых листов 8–10 м, непрозрачных на 12–30%: на экране трава лежит десятками слоёв, и почти
+// каждая точка каждого слоя отбрасывается альфа-тестом. Поэтому у травы свой короткий путь: тест — первым делом и
+// одной выборкой, всё остальное (лайтмап, источники, туман) — только выжившим точкам. Формулы — те же, что были у
+// травы в `model_color` (материал `Shading::Ground`: флаги 1, 0, 2, 1, `shade` — нули); менять их только здесь.
+// Пробовали и не взяли (замеры — AGENT_NOTES.md, «Трава на видеокарте»): предпроход глубины с цветом по `Equal`
+// (растеризовать траву дважды дороже, чем осветить выживших), землю до травы, обрезку листов по альфе текстуры.
+
+// Цвет кустика; альфа — вдвое плотнее текстуры, как у полотна дороги (`road.fx`: × альфа лайтмапа × 2).
+fn grass_tex(in: VsOut) -> vec4<f32> {
+    let tex = textureSample(albedo, albedo_sampler, in.uv);
+    return vec4<f32>(tex.rgb, min(tex.a * 2.0, 1.0));
+}
+
+// Порог альфа-теста: к границе дальности кустики редеют, а не обрываются стеной.
+fn grass_threshold(in: VsOut) -> f32 {
+    let d = distance(in.world, g.camera.xyz) / material.extra.x;
+    return mix(0.39, 1.01, smoothstep(0.7, 1.0, d));
+}
+
+// Покрытие точки (см. `model_color`).
+fn grass_cover(a: f32, threshold: f32) -> f32 {
+    return clamp((a - threshold) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0);
+}
+
+// Точка травы не прошла альфа-тест?
+fn grass_cut(a: f32, threshold: f32, cover: f32) -> bool {
+    if (A2C && g.weather.w < 0.5) {
+        return cover <= 0.0;
+    }
+    return a < threshold;
+}
+
+fn grass_alpha(a: f32, cover: f32) -> f32 {
+    if (A2C) {
+        return select(1.0, cover, g.weather.w < 0.5);
+    }
+    return a;
+}
+
+// Свет точки травы: лайтмап земли (`ground` — `ground_light` точки) × тень и облака из вершины, источники, туман.
+fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f32) -> vec4<f32> {
+    let color = tex.rgb * (ground * shade(in.grass.x));
+    if (g.weather.w > 0.5) {
+        return vec4<f32>(color, 1.0);
+    }
+    var ls = vec3<f32>(0.0);
+    if (g.lights.x > 0.5) {
+        var n = normalize(in.normal);
+        if (front == (g.options.w > 0.0)) {
+            n = -n;
+        }
+        ls = light_sum(in.world, n);
+    }
+    // `fog_and_lights` с долей тумана из вершины.
+    let fog = fog_color_glow(in.world, in.glow);
+    if (g.lights.y > 1.5) {
+        return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y), out_a);
+    }
+    return vec4<f32>(mix(color, fog, in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
+}
+
+// Лайтмап — после отбрасывания, с производными, взятыми до него: мип тот же, что у
+// `textureSample` (№197), а отброшенные точки (большинство) его не читают.
+fn grass_color(in: VsOut, front: bool) -> vec4<f32> {
+    let tex = grass_tex(in);
+    let threshold = grass_threshold(in);
+    let cover = grass_cover(tex.a, threshold);
+    let uv = vec2<f32>(in.world.x / g.params.x, 1.0 - in.world.z / g.params.x);
+    let dx = dpdxCoarse(uv);
+    let dy = dpdyCoarse(uv);
+    if (grass_cut(tex.a, threshold, cover)) {
+        discard;
+    }
+    var ground = textureSampleGrad(lightmap, lightmap_sampler, uv, dx, dy).rgb;
+    if (g.blend.x < 1.0) {
+        ground = mix(textureSampleGrad(lightmap_prev, lightmap_sampler, uv, dx, dy).rgb, ground, g.blend.x);
+    }
+    return grass_lit(in, front, tex, ground * 2.0, grass_alpha(tex.a, cover));
+}
+
 fn model_color(in: VsOut, front: bool) -> vec4<f32> {
+    if (material.flags.z > 1.5) {
+        return grass_color(in, front);
+    }
     // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление
     // однородное, выборки в нём допустимы): трава и листва раньше платили за деталь, параметры, нормали и кубическую
     // карту, которыми не пользуются, — при 2K это половина времени видеокарты на модели.
@@ -199,12 +290,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         tex.a = min(tex.a, 1.0);
     }
     // Порог альфа-теста оригинала: AlphaRef = 100 из 255.
-    var threshold = 0.39;
-    if (material.extra.x > 0.0) {
-        // К границе дальности кустики редеют, а не обрываются стеной.
-        let d = distance(in.world, g.camera.xyz) / material.extra.x;
-        threshold = mix(0.39, 1.01, smoothstep(0.7, 1.0, d));
-    }
+    let threshold = 0.39;
     // Покрытие: альфа за порогом, растянутая на ширину своего перепада в одну точку экрана, — половина на пороге, так
     // что без MSAA (отсечение по половине) силуэт тот же, что у теста оригинала. С MSAA доля идёт в маску выборок.
     let cover = clamp((tex.a - threshold) / max(fwidth(tex.a), 1e-4) + 0.5, 0.0, 1.0);
@@ -231,16 +317,13 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         let grazing = 1.0 - abs(dot(vn, g.sun.xyz));
         shadow_at = in.world + vn * sun_texel_at(in.world) * (0.5 + 1.5 * grazing);
     }
-    // Тени от облаков (№170): лежащее на земле (полотно, трава) — с маской запечённых теней лайтмапа, как сама земля.
-    var visibility = in.grass.x;
-    if (material.flags.z < 1.5) {
-        var clouds = 1.0;
-        if (material.flags.w > 0.5) {
-            clouds = cloud_light_ground(in.world, ground);
-        } else {
-            clouds = cloud_light(in.world);
-        }
-        visibility = sun_visibility(shadow_at) * clouds;
+    // Тени от облаков (№170) и рельефа (№233): лежащее на земле (полотно) — с маской запечённых теней лайтмапа, как
+    // сама земля.
+    var visibility = 1.0;
+    if (material.flags.w > 0.5) {
+        visibility = ground_visibility(shadow_at, in.world, ground);
+    } else {
+        visibility = sun_visibility(shadow_at) * cloud_light(in.world);
     }
     var light = shade(visibility);
     var lum = 0.0;
@@ -333,13 +416,6 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     var ls = vec3<f32>(0.0);
     if (g.lights.x > 0.5) {
         ls = light_sum(in.world, n);
-    }
-    if (material.flags.z > 1.5) {
-        // Трава: `fog_and_lights` с долей тумана из вершины.
-        if (g.lights.y > 1.5) {
-            return vec4<f32>(mix(color + tex.rgb * ambient * ls, fog_color(in.world), in.grass.y), out_a);
-        }
-        return vec4<f32>(mix(color, fog_color(in.world), in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
     }
     return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
 }
