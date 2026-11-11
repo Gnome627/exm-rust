@@ -301,9 +301,17 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
 
 /// Один шаг мира (`physics::STEP`) с педалями `pedals`.
 pub fn step(drive: &mut Drive, mut net: Option<&mut Net>, pedals: physics::Input, game: &Game, level: &Level) {
+    // Source-режим: педали ведут человека, машина стоит на ручнике.
+    let pedals = if drive.source.is_some() {
+        drive.source_input(pedals, drive.input.firing);
+        physics::Input { handbrake: true, ..Default::default() }
+    } else {
+        pedals
+    };
     drive.input.pedals = pedals;
     before_step(drive, net.as_deref_mut(), game, level);
     drive.step(game, level);
+    drive.source_step(game, level);
     after_step(drive, net, level);
 }
 

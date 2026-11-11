@@ -18,6 +18,8 @@ pub const FROM_MENU: u8 = 1;
 pub struct Audio {
     pub sound: Sound,
     pub music: Music,
+    /// Source-режим: голос гудения гравипушки с предметом (`hold_loop`), пока он держится.
+    source_hum: Option<u64>,
     /// Звуки схемы интерфейса (`GfxServer::LoadSoundsFromXml`: `SoundInfo` — имя, файл, петля).
     controls: HashMap<String, (PathBuf, bool)>,
     /// Каналы интерфейса: (станция, свой номер) → канал звука. Один голос может держать несколько номеров (`ui_voices`).
@@ -93,7 +95,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, true), music: Music::new(game), source_hum: None, controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -328,6 +330,27 @@ impl Audio {
     }
 
     /// Эффекты скриптов: со временем жизни — живут столько, потом убираются; без него — отыграв.
+    /// Звуки Source-режима (`drive/pawn.rs`): WAV из пакета у ушей, громкостью эффектов.
+    /// `hum` — держит ли гравипушка предмет: гудение `hold_loop` петлёй (`CWeaponPhysCannon::m_sndMotor`).
+    pub fn source_sounds(&mut self, list: Vec<(&'static str, f32, f32)>, hum: bool) {
+        let Some(pack) = crate::source::pack() else { return };
+        for (name, volume, freq) in list {
+            if let Some(wav) = pack.sounds.get(name) {
+                self.sound.play_memory(&format!("source:{name}"), wav, GROUP_3D, volume, freq, false);
+            }
+        }
+        if hum && self.source_hum.is_none() {
+            let name = "weapons/physcannon/hold_loop.wav";
+            if let Some(wav) = pack.sounds.get(name) {
+                self.source_hum = self.sound.play_memory(&format!("source:{name}"), wav, GROUP_3D, 0.6, 1.0, true);
+            }
+        } else if !hum {
+            if let Some(id) = self.source_hum.take() {
+                self.sound.stop(id);
+            }
+        }
+    }
+
     pub fn script_effects(&mut self, effects: Vec<(String, Vec3, Option<f32>)>) {
         for (effect, at, ttl) in effects {
             let key = self.next_once;

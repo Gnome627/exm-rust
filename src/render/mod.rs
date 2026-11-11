@@ -525,6 +525,8 @@ pub struct Renderer {
     pub lights: lights::LightPass,
     /// Машина каждой подвижной (`set_dynamic_group`): части своей машины в тень её фар не идут.
     dynamic_group: HashMap<usize, u32>,
+    /// Подвижные поверх сцены (`set_dynamic_overlay`): руки Source-режима.
+    dynamic_overlay: std::collections::HashSet<usize>,
 }
 
 /// Устройство с поддержкой сжатых текстур; `surface` — если рисуем в окно.
@@ -1520,6 +1522,7 @@ impl Renderer {
             placement_last: HashMap::new(),
             lights: light_pass,
             dynamic_group: HashMap::new(),
+            dynamic_overlay: Default::default(),
             device,
             queue,
         };
@@ -1836,8 +1839,22 @@ impl Renderer {
     fn cached(&mut self, game: &Game, key: &ModelKey) -> Option<()> {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
-            let file = game.model_file(model_id)?;
-            let mut model = crate::perf::disk(crate::perf::Disk::Model, || gam::Model::load(&file)).ok()?;
+            // Модели Source-режима — из пакета в exe (`crate::source`), их текстуры — в кэш заранее.
+            let mut model = if let Some(name) = model_id.strip_prefix(crate::source::DIR) {
+                let pack = crate::source::pack()?;
+                for (i, (width, height, rgba)) in pack.textures.iter().enumerate() {
+                    let path = crate::source::texture_key(i);
+                    let key = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+                    if !self.textures.map.contains_key(&key) {
+                        let tex = dds::Texture { width: *width, height: *height, format: dds::Format::Rgba8, faces: 1, mips: vec![rgba.clone()] };
+                        self.textures.map.insert(key, (upload_texture(&self.device, &self.queue, &tex), false));
+                    }
+                }
+                crate::source::gam_model(name)?
+            } else {
+                let file = game.model_file(model_id)?;
+                crate::perf::disk(crate::perf::Disk::Model, || gam::Model::load(&file)).ok()?
+            };
             submarine_clip_speed(model_id, &mut model);
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
@@ -2408,6 +2425,28 @@ impl Renderer {
         })
     }
 
+    /// Отбрасывает ли подвижная тень (модель у глаз Source-режима — нет).
+    /// Подвижная рисуется поверх сцены, как вьюмодель Source (`DepthRange(0, 0.1)` у `CViewRender::DrawViewModels`):
+    /// глубина сжимается к ближней плоскости, стены её не закрывают. Тени она не отбрасывает — ставить и
+    /// `set_dynamic_shadow(false)`.
+    pub fn set_dynamic_overlay(&mut self, handle: usize, on: bool) {
+        if on {
+            self.dynamic_overlay.insert(handle);
+        } else {
+            self.dynamic_overlay.remove(&handle);
+        }
+        if let Some(w) = self.dynamic_world.get_mut(handle) {
+            // Записать матрицу заново со следующим `set_dynamic`.
+            *w = Mat4::from_scale(Vec3::splat(f32::NAN));
+        }
+    }
+
+    pub fn set_dynamic_shadow(&mut self, handle: usize, casts: bool) {
+        if let Some(m) = self.dynamic.get_mut(handle) {
+            m.casts_shadow = casts;
+        }
+    }
+
     pub fn set_dynamic_pose(&mut self, handle: usize, matrices: Vec<Mat4>) {
         if let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) {
             a.info.set_pose(matrices);
@@ -2534,6 +2573,7 @@ impl Renderer {
         }
         self.dynamic[handle].instance_count = 0;
         self.dynamic_group.remove(&handle);
+        self.dynamic_overlay.remove(&handle);
         self.dynamic_free.entry(key.clone()).or_default().push(handle);
     }
 
@@ -2668,7 +2708,12 @@ impl Renderer {
         model.instance_count = 1;
         model.chunks[0].center = transform.w_axis.truncate();
         model.chunks[0].radius = radius * scale;
-        self.queue.write_buffer(&model.instances, 0, bytemuck::cast_slice(&[transform.to_cols_array()]));
+        let mut cols = transform.to_cols_array();
+        if self.dynamic_overlay.contains(&handle) {
+            // Метка «поверх сцены» для `model.wgsl` — w первого столбца (у матрицы места он всегда 0).
+            cols[3] = 1.0;
+        }
+        self.queue.write_buffer(&model.instances, 0, bytemuck::cast_slice(&[cols]));
     }
 
     /// Рендер другой карты на том же устройстве, той же цели и размере (переезд, `/nextmap`): ресурсы

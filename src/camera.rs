@@ -13,11 +13,13 @@ pub struct Camera {
     /// Верх камеры (катсцена кренит камеру) и увеличение (`CCamera::SetZoom`: делит угол обзора).
     pub up: Vec3,
     pub zoom: f32,
+    /// Ближняя плоскость, м (Source-режим ставит ближе: руки с монтировкой у самых глаз).
+    pub near: f32,
 }
 
 impl Camera {
     pub fn new(pos: Vec3, yaw: f32, pitch: f32) -> Self {
-        Self { pos, yaw, pitch, fov: 60.0, far: 8000.0, up: Vec3::Y, zoom: 1.0 }
+        Self { pos, yaw, pitch, fov: 60.0, far: 8000.0, up: Vec3::Y, zoom: 1.0, near: 1.0 }
     }
 
     pub fn forward(&self) -> Vec3 {
@@ -36,7 +38,7 @@ impl Camera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = Mat4::look_to_lh(self.pos, self.forward(), self.forward().cross(self.right()));
-        Mat4::perspective_lh(self.fov_y().to_radians(), aspect, 1.0, self.far) * view
+        Mat4::perspective_lh(self.fov_y().to_radians(), aspect, self.near, self.far) * view
     }
 
     /// Направить камеру из её позиции в точку.

@@ -2442,7 +2442,104 @@ impl Physics {
         self.query_moving.update_with_generator(MovingAabbs { bodies: &self.bodies, colliders: &self.colliders });
     }
 
-    /// Ближайшее касание луча в обоих деревьях запросов.
+    /// Source-режим (`src/source/movement.rs`): коробка с полуразмерами `half` и центром `from` сдвигается к `to` —
+    /// доля пути до первого касания, нормаль касания (от препятствия) и «начала внутри» (`trace_t::startsolid`: коробка
+    /// глубже сантиметра в чём-то твёрдом). Касание, от которого коробка уходит, не держит (`stop_at_penetration: false`).
+    pub fn hull_trace(&self, from: Vec3, to: Vec3, half: Vec3) -> (f32, Vec3, bool) {
+        self.hull_trace_except(from, to, half, None)
+    }
+
+    /// `hull_trace` мимо тела `except` (предмет в гравипушке человека: `CGrabController` снимает ему столкновение с
+    /// игроком).
+    pub fn hull_trace_except(&self, from: Vec3, to: Vec3, half: Vec3, except: Option<RigidBodyHandle>) -> (f32, Vec3, bool) {
+        let filter = QueryFilter::default().exclude_sensors();
+        let filter = match except {
+            Some(b) => filter.exclude_rigid_body(b),
+            None => filter,
+        };
+        let at = Isometry3::translation(from.x, from.y, from.z);
+        let inner = Cuboid::new(Vector3::new(half.x - 0.01, half.y - 0.01, half.z - 0.01));
+        // `intersection_with_shape` rapier 0.22 обходит дерево best-first и перебирает его целиком (2 мс на трассу);
+        // перебор пересечений с остановкой на первом — доли микросекунды.
+        let mut inside = false;
+        self.q_intersections_with_shape(&at, &inner, filter, |_| {
+            inside = true;
+            false
+        });
+        if inside {
+            return (0.0, Vec3::ZERO, true);
+        }
+        let delta = to - from;
+        if delta.length_squared() < 1e-12 {
+            return (1.0, Vec3::ZERO, false);
+        }
+        let shape = Cuboid::new(Vector3::new(half.x, half.y, half.z));
+        let vel = Vector3::new(delta.x, delta.y, delta.z);
+        let options = rapier3d::parry::query::ShapeCastOptions { max_time_of_impact: 1.0, target_distance: 0.0, stop_at_penetration: false, compute_impact_geometry_on_penetration: true };
+        let fixed = self.query.cast_shape(&self.bodies, &self.colliders, &at, &vel, &shape, options, filter);
+        let options = rapier3d::parry::query::ShapeCastOptions { max_time_of_impact: fixed.map_or(1.0, |h| h.1.time_of_impact), ..options };
+        let moving = self.query_moving.cast_shape(&self.bodies, &self.colliders, &at, &vel, &shape, options, filter);
+        match moving.or(fixed) {
+            // Отступ от касания на 1 мм (`DIST_EPSILON` Source — 1/32 дюйма): с зазором в `target_distance` каст из
+            // этого зазора давал `toi = 0` и вдоль стены, и прочь от неё — коробка залипала.
+            Some((_, hit)) => {
+                let back = 0.001 / delta.length();
+                ((hit.time_of_impact - back).clamp(0.0, 1.0), Vec3::new(hit.normal1.x, hit.normal1.y, hit.normal1.z), false)
+            }
+            None => (1.0, Vec3::ZERO, false),
+        }
+    }
+
+    /// Гравипушка Source-режима: подвижное тело под коллайдером (колесо — корпус своей машины), его масса в единицах
+    /// оригинала (с колёсами) и радиус по габаритам коллайдеров (`CollisionProp()->BoundingRadius`).
+    pub fn grab_body(&self, collider: ColliderHandle) -> Option<(RigidBodyHandle, f32, f32)> {
+        let body = self.wheel_owner(collider).or_else(|| self.colliders.get(collider)?.parent())?;
+        let b = self.bodies.get(body)?;
+        if !b.is_dynamic() {
+            return None;
+        }
+        let wheels: f32 = self.wheel_bodies(body).iter().map(|&w| self.bodies[w].mass()).sum();
+        let mass = (b.mass() + wheels) / MASS_SCALE;
+        let mut radius = 0.0f32;
+        let at = b.position().translation.vector;
+        for &c in b.colliders() {
+            let aabb = self.colliders[c].compute_aabb();
+            let (lo, hi) = (aabb.mins.coords - at, aabb.maxs.coords - at);
+            radius = radius.max(lo.norm()).max(hi.norm());
+        }
+        Some((body, mass, radius))
+    }
+
+    /// Место и поворот тела; `None` — тела уже нет.
+    pub fn body_pose(&self, body: RigidBodyHandle) -> Option<(Vec3, Quat)> {
+        let p = self.bodies.get(body)?.position();
+        let (t, r) = (p.translation.vector, p.rotation);
+        Some((Vec3::new(t.x, t.y, t.z), Quat::from_xyzw(r.i, r.j, r.k, r.w)))
+    }
+
+    /// Скорости тела (линейная, угловая) — гравипушка ведёт предмет к точке перед глазами (`ComputeShadowControl`);
+    /// колёса машины едут с корпусом.
+    pub fn drive_body(&mut self, body: RigidBodyHandle, lin: Vec3, ang: Vec3) {
+        for b in std::iter::once(body).chain(self.wheel_bodies(body)) {
+            if let Some(b) = self.bodies.get_mut(b) {
+                b.set_linvel(Vector3::new(lin.x, lin.y, lin.z), true);
+                if ang.is_finite() {
+                    b.set_angvel(Vector3::new(ang.x, ang.y, ang.z), true);
+                }
+            }
+        }
+    }
+
+    /// Толчок телу в точке (мировые координаты), импульс в единицах оригинала (`ApplyForceOffset`).
+    pub fn push_body_at(&mut self, body: RigidBodyHandle, impulse: Vec3, at: Vec3) {
+        let i = impulse * MASS_SCALE;
+        if let Some(b) = self.bodies.get_mut(body) {
+            if b.is_dynamic() {
+                b.apply_impulse_at_point(Vector3::new(i.x, i.y, i.z), Point3::new(at.x, at.y, at.z), true);
+            }
+        }
+    }
+
     fn q_cast_ray(&self, ray: &Ray, max: f32, solid: bool, filter: QueryFilter) -> Option<(ColliderHandle, f32)> {
         let fixed = self.query.cast_ray(&self.bodies, &self.colliders, ray, max, solid, filter);
         let moving = self.query_moving.cast_ray(&self.bodies, &self.colliders, ray, fixed.map_or(max, |h| h.1), solid, filter);

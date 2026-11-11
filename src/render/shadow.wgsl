@@ -30,7 +30,7 @@ struct VsOut {
 
 @vertex
 fn vs(in: VsIn) -> VsOut {
-    let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    let m = mat4x4<f32>(vec4<f32>(in.m0.xyz, 0.0), in.m1, in.m2, in.m3);
     var out: VsOut;
     out.clip = cascade.view_proj * (m * vec4<f32>(in.pos, 1.0));
     out.uv = in.uv;

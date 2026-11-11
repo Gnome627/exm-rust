@@ -8,6 +8,7 @@
 pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.0.44";
 
 mod camera;
+mod source;
 mod cinematic;
 mod drive;
 mod sim;
@@ -664,6 +665,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         net.pace(i);
                     }
                     if i % every == 0 {
+                        if let Some(line) = drive.source_status() {
+                            println!("t={:.2} {line}", i as f32 * physics::STEP);
+                        }
                         let place = drive.physics.car_transform(&drive.player.car);
                         let p = place.w_axis;
                         let (fwd, right) = (place.z_axis.truncate(), place.x_axis.truncate());
@@ -1203,6 +1207,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     camera.pos = pos;
                     camera.look_at(target);
                     (camera.up, camera.zoom) = (drive.camera_up, drive.camera_zoom);
+                    camera.near = if drive.source.is_some() { 0.3 } else { 1.0 };
                 }
                 // Интерфейс езды поверх кадра.
                 hud.update(&drive, game, &level);
@@ -2015,6 +2020,8 @@ impl App {
             audio.effect_events(std::mem::take(&mut state.renderer.effect_events));
             audio.once(drive.take_effects().into_iter().map(|(n, m)| (n, m.w_axis.truncate())));
             audio.script_effects(std::mem::take(&mut drive.script_effects));
+            let hum = drive.source_hum();
+            audio.source_sounds(drive.take_source_sounds(), hum);
             audio.engines(drive.engine_sounds());
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             if state.free || in_menu {
@@ -2209,6 +2216,10 @@ impl App {
                     auto_brake: false,
                 }
             };
+            // Source-режим: Ctrl — присед (`+duck`), в раскладке оригинала его нет.
+            if let Some(p) = drive.source.as_mut() {
+                p.duck = !state.free && !in_menu && (self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight));
+            }
             // Не больше `MAX_STEPS_PER_FRAME` шагов за кадр: отставшее время отбрасывается, иначе
             // после долгого кадра (окно свернули) каждый кадр догоняет время многими шагами,
             // сам становится долгим, и игра застревает на низкой частоте кадров.
@@ -2223,6 +2234,15 @@ impl App {
             }
             let fire = drive.input.fire_groups.iter().any(|&f| f);
             drive.input.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
+            // Source-режим: пробел — прыжок (`+jump`), удар — только ЛКМ; пробел в раскладке оригинала — огонь.
+            if drive.source.is_some() {
+                let live = !state.free && !in_menu && !drive.cinematic_mode();
+                drive.input.fire_groups = [false; crate::weapongroups::GROUPS];
+                drive.input.firing = live && self.buttons[0];
+                if let Some(p) = drive.source.as_mut() {
+                    p.space = live && self.keys.contains(&KeyCode::Space);
+                }
+            }
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let mut held = |name: &str| self.imp.state(name) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
@@ -2295,6 +2315,7 @@ impl App {
                 state.camera.pos = pos;
                 state.camera.look_at(target);
                 (state.camera.up, state.camera.zoom) = (drive.camera_up, drive.camera_zoom);
+                state.camera.near = if drive.source.is_some() { 0.3 } else { 1.0 };
                 return;
             }
             drive.physics.render_alpha = None;
@@ -3516,7 +3537,91 @@ fn console_script_io(console: &mut console::Console, drive: Option<&Drive>) {
 
 /// Строка консоли (`ProcessInputChar` по `Enter`): с `/` или `\` — команда или переменная (`executeCommand`), иначе —
 /// Lua (`executeScriptCommand`, ошибка — в вывод). `game` — `None` в прогоне: переменные там только смотрятся.
-fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, drive: Option<&mut Drive>) -> Option<ConsoleAct> {
+/// Команды Source-режима (`/source`, `/thirdperson`, `/firstperson`, `/+jump`, `/-jump`, `/+duck`, `/-duck`,
+/// `/source_look`, `/sv_*`);
+/// не своя строка — `None`.
+fn source_command(line: &str, drive: Option<&mut Drive>) -> Option<String> {
+    let rest = line.strip_prefix(['\\', '/'])?;
+    let tokens: Vec<&str> = rest.split(' ').filter(|t| !t.is_empty()).collect();
+    let name = *tokens.first()?;
+    let known = matches!(name, "source" | "thirdperson" | "firstperson" | "+jump" | "-jump" | "+duck" | "-duck" | "source_look" | "setpos" | "source_vel") || name.starts_with("sv_");
+    if !known {
+        return None;
+    }
+    let Some(drive) = drive else { return Some("source: карта не загружена".into()) };
+    if name == "source" {
+        return Some(drive.source_toggle());
+    }
+    let Some(p) = drive.source.as_mut() else { return Some("source: сначала /source".into()) };
+    let num = tokens.get(1).and_then(|t| t.parse::<f32>().ok());
+    Some(match name {
+        "thirdperson" => {
+            p.third = true;
+            "source: третье лицо".into()
+        }
+        "firstperson" => {
+            p.third = false;
+            "source: первое лицо".into()
+        }
+        "+jump" => {
+            p.jump = true;
+            String::new()
+        }
+        "-jump" => {
+            p.jump = false;
+            String::new()
+        }
+        "+duck" | "-duck" => {
+            p.duck_con = name == "+duck";
+            String::new()
+        }
+        // `setpos` — ноги в точку игры (метры, оси игры), `source_vel` — скорость в ед/с Source (X вперёд по северу).
+        "setpos" | "source_vel" => {
+            let v: Vec<f32> = tokens[1..].iter().filter_map(|t| t.parse().ok()).collect();
+            if v.len() != 3 {
+                return Some(format!("Usage: /{name} x y z"));
+            }
+            let v = glam::Vec3::new(v[0], v[1], v[2]);
+            if name == "setpos" {
+                p.mv.origin = crate::source::to_source(v);
+                p.mv.on_ground = false;
+            } else {
+                p.mv.vel = v;
+            }
+            format!("{name} {} {} {}", v.x, v.y, v.z)
+        }
+        "source_look" => match (num, tokens.get(2).and_then(|t| t.parse::<f32>().ok())) {
+            (Some(y), Some(t)) => {
+                p.yaw = y.rem_euclid(360.0);
+                p.pitch = t.clamp(-89.0, 89.0);
+                format!("source: взгляд {y} {t}")
+            }
+            _ => "Usage: /source_look <рыск> <тангаж>".into(),
+        },
+        "sv_autobunnyhopping" => match num {
+            Some(v) => {
+                p.cv.autobhop = v != 0.0;
+                format!("sv_autobunnyhopping {}", p.cv.autobhop as u8)
+            }
+            None => format!("sv_autobunnyhopping {}", p.cv.autobhop as u8),
+        },
+        _ => match p.cv.var(name) {
+            Some(v) => {
+                if let Some(n) = num {
+                    *v = n;
+                }
+                format!("{name} {v}")
+            }
+            None => format!("{name}: нет такой переменной"),
+        },
+    })
+}
+
+fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, mut drive: Option<&mut Drive>) -> Option<ConsoleAct> {
+    if let Some(text) = source_command(line, drive.as_deref_mut()) {
+        c.print(&format!("{text}\n"));
+        return None;
+    }
     let script = drive.as_ref().and_then(|d| d.script.as_ref());
     if !line.starts_with(['\\', '/']) {
         match script {

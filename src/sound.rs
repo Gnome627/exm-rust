@@ -484,6 +484,31 @@ impl Sound {
         Some(id)
     }
 
+    /// Сыграть WAV из памяти (звуки пакета Source-режима) без места — у ушей: `key` — ключ кэша (образец
+    /// разбирается один раз), `volume` и `freq` — громкость и частота голоса.
+    pub fn play_memory(&mut self, key: &str, wav: &[u8], group: usize, volume: f32, freq: f32, looped: bool) -> Option<u64> {
+        if self.mixer.as_ref()?.lock().unwrap().all_paused {
+            return None;
+        }
+        let pcm = self
+            .cache
+            .entry(PathBuf::from(key))
+            .or_insert_with(|| {
+                let slot = Arc::new(Slot::new());
+                let _ = slot.set(parse_wav(wav));
+                slot
+            })
+            .clone();
+        if matches!(pcm.get(), Some(None)) {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let v = Voice { id, source: Source::Sample(pcm), pos: 0.0, looped, group, volume: volume.clamp(0.0, 1.0), freq: freq.max(0.01), at: None, paused: false, raw: false, pair: None };
+        self.mixer.as_ref()?.lock().unwrap().voices.push(v);
+        Some(id)
+    }
+
     /// Сыграть звук `sounds.xml` по имени: `part` — номер файла (у `DOUBLE`/`TRIPLE`).
     pub fn play(&mut self, id: &str, part: usize, at: Option<Vec3>, looped: bool) -> Option<u64> {
         let item = self.items.get(&id.to_ascii_lowercase())?.clone();

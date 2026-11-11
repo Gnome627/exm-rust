@@ -47,6 +47,8 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) uv1: vec2<f32>,
+    // 1 у модели «поверх сцены» (вьюмодель Source): она вынесена от камеры, своё место для тени ей не годится.
+    @location(5) overlay: f32,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -71,10 +73,17 @@ fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, c: vec3<f32>) -> vec3<f32>
 
 @vertex
 fn vs(in: VsIn) -> VsOut {
-    let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    // w первого столбца — метка «поверх сцены» (`Renderer::set_dynamic_overlay`), у матрицы места он 0.
+    let overlay = in.m0.w > 0.5;
+    let m = mat4x4<f32>(vec4<f32>(in.m0.xyz, 0.0), in.m1, in.m2, in.m3);
     let world = m * vec4<f32>(in.pos, 1.0);
     var out: VsOut;
     out.clip = g.view_proj * world;
+    out.overlay = 0.0;
+    if (overlay) {
+        out.clip.z = out.clip.z * 0.02;
+        out.overlay = 1.0;
+    }
     // Дальше своей дальности экземпляр целиком выбрасывается за экран.
     if (material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
         out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
@@ -181,6 +190,10 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var shadow_at = in.world + vn * 0.12;
     if (material.flags.w > 0.5) {
         shadow_at = in.world;
+    }
+    // Вьюмодель в руках: на солнце она, если на солнце глаза (вынесенная точка иначе уходит в забор и стену).
+    if (in.overlay > 0.5) {
+        shadow_at = g.camera.xyz;
     }
     let visibility = sun_visibility(shadow_at);
     var light = shade(visibility);

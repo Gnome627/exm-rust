@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 mod ghosts;
+mod pawn;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -2063,6 +2064,9 @@ pub struct Drive {
     /// Пока экран темнеет перед другой картой, машина игрока неуязвима (`setGodMode` в
     /// `ObjContainer::PassToMap`); сколько секунд он темнеет (`fadingTimeBeforeNextMap`).
     god: bool,
+    /// Source-режим (`/source`, `pawn.rs`): человек вместо машины; модели прошлого выхода — на возврат рендеру.
+    pub source: Option<Box<pawn::Pawn>>,
+    source_left: Option<[usize; 3]>,
     fade_before_map: f32,
 }
 
@@ -2374,6 +2378,8 @@ impl Drive {
             rho: distance,
             desired: distance,
             god: false,
+            source: None,
+            source_left: None,
             fade_before_map: game.config_f32("fadingTimeBeforeNextMap", 2.0),
             fly_speed: game.config_f32("camSpeed", 200.0),
         })
@@ -6343,7 +6349,7 @@ impl Drive {
         let drives = drives && !self.net_cine_on();
         let pointing = drives && !self.cinematic_mode();
         let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
-        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.input.firing && alive && drives, None);
+        self.work_guns(game, level, Who::Player, chassis, (alive && pointing).then_some(self.aim), self.input.firing && alive && drives && self.source.is_none(), None);
         // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
         if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
             self.recharge_sound = true;
@@ -6804,6 +6810,7 @@ impl Drive {
         }
         renderer.set_contours(self.contours(game, level));
         self.spawn_effects(game, renderer);
+        self.source_sync(game, renderer);
         lap(7, &mut self.sync_prof);
     }
 
@@ -9844,6 +9851,9 @@ impl Drive {
     }
 
     pub fn turn_camera(&mut self, dx: f32, dy: f32) {
+        if self.source_turn(dx, dy) {
+            return;
+        }
         // Бамперную камеру мышь не вращает, свободную — вращает сама по себе.
         match self.camera_mode {
             CameraMode::Bumper => return,
@@ -9878,7 +9888,10 @@ impl Drive {
         if let Some(view) = self.cinematic_camera() {
             return view;
         }
-        let (pos, target) = self.game_camera(dt, level);
+        let (pos, target) = match self.source_camera() {
+            Some(view) => view,
+            None => self.game_camera(dt, level),
+        };
         // Катсцена начинается с той камеры, что была (`m_curCamera`).
         if let Some(script) = self.script.as_ref() {
             let rot = crate::cinematic::view_rotation(target - pos, Vec3::Y);
