@@ -405,7 +405,9 @@ fn ground_visibility(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> 
         let open = smoothstep(0.65, 0.9, ratio);
         if (g.weather.y > 0.0 && (t < 1.0 || f < 1.0)) {
             let k = g.weather.y;
-            let low = min(1.0, (1.0 - k) / max(ratio, 0.01));
+            // Тень окрестности — в доле проявленных теней (`blend.z`, №237): при k → 0 `(1 − k) / ratio` уходит не к 1, а к
+            // `1 / ratio`, и в конце смены на ночь (флаг теней гаснет) склоны в тени гребня разом светлели.
+            let low = mix(1.0, min(1.0, (1.0 - k) / max(ratio, 0.01)), g.blend.z);
             let m = min(mix(low, 1.0, t), mix(1.0, 1.0 - (1.0 - f) * k, open));
             let direct = t * mix(1.0, f, open);
             v = 1.0 - (1.0 - (m - (1.0 - v) * k * direct)) / k;
