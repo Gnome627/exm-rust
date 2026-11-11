@@ -258,12 +258,32 @@ struct Animated {
     manual: bool,
     /// Поза костей последней выгрузки вершин: та же — пересчитывать нечего.
     uploaded: Vec<Mat4>,
-    /// Вмятины поверх позы (`Renderer::set_dynamic_dents`).
-    dents: Option<crate::deform::Dents>,
-    /// Вершины меша (номер в `meshes` модели GPU) в позе последней выгрузки, до вмятин (№241): кости модели сменились,
-    /// а вершины этого меша — нет (кузов, пока шевелятся колёса), — в буфере уже ровно нужное: ни позы с вмятинами, ни
-    /// выгрузки. Смена вмятин сбрасывает (`apply_dents`).
+    /// Меши под вмятинами (`Renderer::set_dynamic_dents`), смятые в покое (№242, `anim::dent_mesh`), по номеру меша в
+    /// модели (`MeshGpu::source`, переживает смену `cfg`). Поза берёт их вместо мешей модели: вмятина считается раз на
+    /// смену вмятин, а не на каждый кадр (было до 3 мс на кузов Sml3 с десятком вмятин, клип `STAND1` шевелит весь кузов).
+    dented: HashMap<usize, crate::anim::Dented>,
+    /// Вершины меша (номер в `meshes` модели GPU) в позе последней выгрузки (№241): кости модели сменились, а вершины
+    /// этого меша — нет (кузов, пока шевелятся колёса), — в буфере уже ровно нужное. Смена вмятин сбрасывает
+    /// (`apply_dents`).
     posed: HashMap<usize, Vec<gam::Vertex>>,
+}
+
+/// Анимированные меши `meshes` (номера в модели) под вмятинами `dents`, смятые в покое: вершины покоя — через
+/// `Dents::deform`, как у неподвижных мешей, сдвиг — в оси костей (`anim::dent_mesh`). Меш, которого вмятины не
+/// задели, остаётся мешем модели.
+fn dent_animated(model: &gam::Model, meshes: impl Iterator<Item = usize>, dents: &crate::deform::Dents) -> HashMap<usize, crate::anim::Dented> {
+    let rest = crate::anim::rest_pose(model);
+    meshes
+        .filter_map(|s| {
+            let m = model.meshes.get(s)?;
+            let mut v = m.vertices.clone();
+            dents.deform(&mut v);
+            if bytemuck::cast_slice::<_, u8>(&v) == bytemuck::cast_slice::<_, u8>(&m.vertices) {
+                return None;
+            }
+            Some((s, crate::anim::dent_mesh(model, s, &rest, &v)?))
+        })
+        .collect()
 }
 
 impl Animated {
@@ -275,7 +295,7 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dents: None, posed: HashMap::new() })
+        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dented: HashMap::new(), posed: HashMap::new() })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -297,20 +317,16 @@ impl Animated {
         if bones == self.uploaded {
             return Vec::new();
         }
-        let dents = self.dents.as_ref();
-        let posed = &mut self.posed;
+        let (dented, posed) = (&self.dented, &mut self.posed);
         let out = self
             .meshes
             .iter()
             .filter_map(|&i| {
-                let mut v = crate::anim::deform(&self.model, gpu[i].source, &bones)?;
+                let v = crate::anim::deform(&self.model, gpu[i].source, &bones, dented.get(&gpu[i].source))?;
                 if posed.get(&i).is_some_and(|p| bytemuck::cast_slice::<_, u8>(p) == bytemuck::cast_slice::<_, u8>(&v)) {
                     return None;
                 }
                 posed.insert(i, v.clone());
-                if let Some(d) = dents {
-                    d.deform(&mut v);
-                }
                 Some((i, v))
             })
             .collect();
@@ -2354,11 +2370,10 @@ impl Renderer {
                         }
                     };
                     if let Some(bones) = it.bones.as_ref() {
+                        // Смятые в покое, как у подвижной в мире (`Animated::dented`).
+                        let dented = dents.map(|d| dent_animated(model, mine.iter().map(|g| g.source).filter(|s| moving.contains(s)), d)).unwrap_or_default();
                         for g in mine.iter().filter(|g| moving.contains(&g.source)) {
-                            if let Some(mut v) = crate::anim::deform(model, g.source, bones) {
-                                if let Some(d) = dents {
-                                    d.deform(&mut v);
-                                }
+                            if let Some(v) = crate::anim::deform(model, g.source, bones, dented.get(&g.source)) {
                                 self.queue.write_buffer(&g.vertices, 0, bytemuck::cast_slice(&v));
                             }
                         }
@@ -2721,7 +2736,10 @@ impl Renderer {
         let d = &mut self.dynamic[handle];
         let animated: Vec<usize> = d.anim.as_ref().map(|a| a.meshes.clone()).unwrap_or_default();
         if let Some(a) = d.anim.as_mut() {
-            a.dents = dents.cloned();
+            a.dented = match dents {
+                Some(dents) => dent_animated(model, a.meshes.iter().filter_map(|&i| d.meshes.get(i).map(|m| m.source)), dents),
+                None => HashMap::new(),
+            };
             a.uploaded.clear();
             a.posed.clear();
             a.upload(&self.queue, &d.meshes);
@@ -3095,7 +3113,7 @@ impl Renderer {
             }
             n.info = a.info;
             n.manual = a.manual;
-            n.dents = a.dents;
+            n.dented = a.dented;
             Some(Box::new(n))
         });
         let d = &mut self.dynamic[handle];
