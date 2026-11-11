@@ -57,6 +57,9 @@ struct Globals {
     vclouds: vec4<f32>,
     // Цвет чистого неба текстуры погоды (rgb, 0…1): купол с объёмными облаками — он × `sky` × 2; w — снос облаков, м.
     vsky: vec4<f32>,
+    // Солнце карты (№233), под которое запечён лайтмап: xyz — направление на него (при переопределённом солнце
+    // отличается от `sun`).
+    map_sun: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -92,6 +95,9 @@ const LIGHT_TILES: i32 = 7;
 // Сетка воздуха тумана «Ультра» (№210, `froxel.rs`): rgb — свет воздуха от камеры до дальнего края слоя, a — доля,
 // что доходит сквозь него. Без опции — 1×1×1, и её не читают (`fog_opts.x` < 2).
 @group(0) @binding(20) var fog_volume: texture_3d<f32>;
+// Горизонт рельефа к солнцу (№233, `terrainshadow.rs`): по вершине сетки высот r — тангенс угла горизонта, g —
+// расстояние до гребня, давшего его, м, ba — x и z нормали земли. Без опции — 1×1, и её не читают.
+@group(0) @binding(21) var terrain_horizon: texture_2d<f32>;
 
 // Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).
 fn lightmap_level(uv: vec2<f32>) -> vec3<f32> {
@@ -267,9 +273,35 @@ fn cascade_at(depth: f32) -> i32 {
 // из его тени (№142). От ряби на освещённых гранях — сдвиг точки по нормали (`model.wgsl`) и наклонный сдвиг прохода теней.
 const SHADOW_BIAS_TEXELS: f32 = 0.5;
 
-// Доля солнечного света в точке: 1 — на солнце, 0 — в тени. Каскад выбирается по глубине,
-// край тени размывается выборкой 3x3.
+// Угловой радиус солнца, рад: самая узкая полутень тени рельефа.
+const SUN_RADIUS: f32 = 0.0047;
+
+// Тень рельефа под текущее солнце (№233): 1 — гребни солнце не закрывают. Высота солнца над горизонтом точки — каждый
+// кадр, горизонт — по азимуту, под который он посчитан (`terrainshadow.rs`). Горизонт — у земли под точкой: модели на
+// границе тени берут её по основанию (поднятая точка видит горизонт чуть ниже — высоты земли в текстуре нет).
+fn terrain_sun(world: vec3<f32>) -> f32 {
+    let n = textureDimensions(terrain_horizon).x;
+    let s = g.sun.xyz;
+    let across = length(s.xz);
+    if (n < 2u || g.weather.z < 0.5 || across < 1.0e-4) {
+        return 1.0;
+    }
+    let uv = world.xz / g.params.x + vec2<f32>(0.5 / f32(n));
+    let h = textureSampleLevel(terrain_horizon, lightmap_sampler, uv, 0.0);
+    let horizon = h.r;
+    // Полутень — не уже текселя сетки высот на расстоянии до гребня: край тени точнее сетки не известен, а резкий
+    // показывает её клетки. Дальше от гребня тень мягче, как и полутень солнца.
+    let soft = max(SUN_RADIUS, g.params.x / f32(n) / max(h.g, 1.0));
+    return smoothstep(-soft, soft, s.y / across - horizon);
+}
+
+// Доля солнечного света в точке: 1 — на солнце, 0 — в тени (каскады теней моделей и тень рельефа).
 fn sun_visibility(world: vec3<f32>) -> f32 {
+    return min(cascade_visibility(world), terrain_sun(world));
+}
+
+// Тень моделей по каскадам: каскад выбирается по глубине, край тени размывается выборкой 3x3.
+fn cascade_visibility(world: vec3<f32>) -> f32 {
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
     let end = g.splits[1].z;
     if (depth >= end || g.weather.z < 0.5) {
@@ -348,14 +380,55 @@ fn dome_t(d: vec3<f32>, h: f32) -> f32 {
     return (root - d.y) / (2.0 * a);
 }
 
-// То же для того, что лежит на земле и красится лайтмапом (рельеф, полотно дорог, трава): в запечённой тени лайтмапа
-// (постройки, деревья, склоны от солнца) прямого солнца уже нет — облако там не темнит. Тень узнаётся по яркости точки
-// лайтмапа `lit` (× 2, как `ground_light`) против средней вокруг на ~100 м (мип лайтмапа).
-fn cloud_light_ground(world: vec3<f32>, lit: vec3<f32>) -> f32 {
+// Доля солнца на земле, что красится лайтмапом (рельеф, полотно дорог, трава), для `shade`: тени каскадов в
+// `shadow_at`, тень рельефа и облака — в точке земли `world`. Лайтмап запечён под солнце карты, и в его тенях
+// (постройки, деревья, склоны) прямого солнца уже нет — второй раз их не темнить:
+// - облако там не темнит вовсе (`lightmap_ratio` ниже средней вокруг);
+// - тень рельефа (№233) темнит землю до тени её окрестности (средний лайтмап вокруг × `shade(0)`), а не на долю её
+//   яркости: что запечённо темнее этого, остаётся как есть. Доля от своей яркости оставляла на затенённом склоне
+//   светлые полосы там, где лайтмап темнее окрестности. Доля бывает и меньше 0 — `shade` линейна.
+// - прямой свет на склоне (№233) — по углу к текущему солнцу против солнца карты (`terrain_relight`), тоже вне
+//   запечённых теней: под низким солнцем площадка у гребня освещена скользом, и яркость к излому сходит плавно, а не
+//   обрывается светлым лайтмапом высокого солнца у самой тени склона.
+fn ground_visibility(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
     let c = cloud_light(world);
-    if (c >= 1.0) {
+    let t = terrain_sun(world);
+    let f = terrain_relight(world);
+    var v = cascade_visibility(shadow_at);
+    if (c < 1.0 || t < 1.0 || f < 1.0) {
+        let ratio = lightmap_ratio(world, lit);
+        let open = smoothstep(0.65, 0.9, ratio);
+        if (g.weather.y > 0.0 && (t < 1.0 || f < 1.0)) {
+            var m = min(1.0, (1.0 - (1.0 - t) * g.weather.y) / max(ratio, 0.01));
+            m = min(m, mix(1.0, 1.0 - (1.0 - f) * g.weather.y, open));
+            v = min(v, 1.0 - (1.0 - m) / g.weather.y);
+        }
+        v = v * mix(1.0, c, open);
+    }
+    return v;
+}
+
+// Доля прямого солнца на земле под текущим солнцем против солнца карты (№233): `N·L` нынешнего к `N·L` того, под
+// которое запечён лайтмап (`map_sun`), не больше 1 — земля не светлеет. Склон, который солнце карты не освещало
+// (лайтмап там и так тёмный), не трогается. Без текстуры горизонта (солнце не переопределено) — 1.
+fn terrain_relight(world: vec3<f32>) -> f32 {
+    let n = textureDimensions(terrain_horizon).x;
+    if (n < 2u || g.weather.z < 0.5) {
         return 1.0;
     }
+    let uv = world.xz / g.params.x + vec2<f32>(0.5 / f32(n));
+    let xz = textureSampleLevel(terrain_horizon, lightmap_sampler, uv, 0.0).ba;
+    let normal = vec3<f32>(xz.x, sqrt(max(1.0 - dot(xz, xz), 0.0)), xz.y);
+    let base = dot(normal, normalize(g.map_sun.xyz));
+    if (base <= 0.0) {
+        return 1.0;
+    }
+    return clamp(dot(normal, normalize(g.sun.xyz)) / base, 0.0, 1.0);
+}
+
+// Яркость точки земли против окрестности: точка лайтмапа `lit` (× 2, как `ground_light`) к средней вокруг на ~100 м
+// (мип лайтмапа). Заметно меньше 1 — точка в запечённой тени.
+fn lightmap_ratio(world: vec3<f32>, lit: vec3<f32>) -> f32 {
     let size = g.params.x;
     let dim = f32(textureDimensions(lightmap).x);
     let level = clamp(log2(96.0 * dim / size), 0.0, f32(textureNumLevels(lightmap) - 1u));
@@ -365,8 +438,7 @@ fn cloud_light_ground(world: vec3<f32>, lit: vec3<f32>) -> f32 {
         around = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, level).rgb, around, g.blend.x);
     }
     let luma = vec3<f32>(0.299, 0.587, 0.114);
-    let ratio = dot(lit, luma) / max(dot(around, luma) * 2.0, 0.02);
-    return mix(1.0, c, smoothstep(0.65, 0.9, ratio));
+    return dot(lit, luma) / max(dot(around, luma) * 2.0, 0.02);
 }
 
 // Во сколько раз тень темнее света — как тени на земле у оригинала (`lsdetailedshadows.fx`):

@@ -108,7 +108,12 @@ fn clumps(p: vec3<f32>) -> f32 {
 
 // Солнце в точке воздуха — одна выборка каскада (сравнение и так берёт четыре текселя): воздух мягкий, девять выборок
 // `sun_visibility` ему не нужны.
+// Воздух в тени гребня (№233) солнцем не светится.
 fn air_sun(p: vec3<f32>) -> f32 {
+    return min(air_cascade(p), terrain_sun(p));
+}
+
+fn air_cascade(p: vec3<f32>) -> f32 {
     let depth = dot(p - g.camera.xyz, g.forward.xyz);
     let end = g.splits[1].z;
     if (depth >= end || g.weather.z < 0.5) {

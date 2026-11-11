@@ -136,7 +136,7 @@ fn vs(in: VsIn) -> VsOut {
         if (g.blend.x < 1.0) {
             lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
         }
-        out.grass = vec2<f32>(sun_visibility(p) * cloud_light_ground(p, lit * 2.0), fog_amount(p));
+        out.grass = vec2<f32>(ground_visibility(p, p, lit * 2.0), fog_amount(p));
     }
     return out;
 }
@@ -317,14 +317,14 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         let grazing = 1.0 - abs(dot(vn, g.sun.xyz));
         shadow_at = in.world + vn * sun_texel_at(in.world) * (0.5 + 1.5 * grazing);
     }
-    // Тени от облаков (№170): лежащее на земле (полотно) — с маской запечённых теней лайтмапа, как сама земля.
-    var clouds = 1.0;
+    // Тени от облаков (№170) и рельефа (№233): лежащее на земле (полотно) — с маской запечённых теней лайтмапа, как
+    // сама земля.
+    var visibility = 1.0;
     if (material.flags.w > 0.5) {
-        clouds = cloud_light_ground(in.world, ground);
+        visibility = ground_visibility(shadow_at, in.world, ground);
     } else {
-        clouds = cloud_light(in.world);
+        visibility = sun_visibility(shadow_at) * cloud_light(in.world);
     }
-    let visibility = sun_visibility(shadow_at) * clouds;
     var light = shade(visibility);
     var lum = 0.0;
     if (material.flags.w > 0.5) {

@@ -7636,6 +7636,7 @@ impl Drive {
             plant: w.color(weather::PLANT),
             specular: w.color(weather::SPECULAR),
             sun: w.sun_dir(),
+            map_sun: w.map_sun_dir(),
             shadows,
             shadow_transparency,
             fog_reduce: w.kind().reduce,
