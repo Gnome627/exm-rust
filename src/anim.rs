@@ -310,19 +310,103 @@ fn lerp(q1: Quat, q2: Quat, k: f32) -> Quat {
     Quat::from_xyzw(q1.x * a + q2.x * b, q1.y * a + q2.y * b, q1.z * a + q2.z * b, q1.w * a + q2.w * b)
 }
 
+/// Матрицы костей в позе покоя (`Bone::translation`/`rotation`, своя поверх родителя — как `AnimInfo::matrix`): в ней
+/// вершины мешей стоят в осях модели (`Mesh::vertices`).
+pub fn rest_pose(model: &Model) -> Vec<Mat4> {
+    fn get(model: &Model, i: usize, out: &mut [Option<Mat4>], depth: usize) -> Mat4 {
+        if let Some(m) = out[i] {
+            return m;
+        }
+        let b = &model.bones[i];
+        let own = Mat4::from_rotation_translation(Quat::from_array(b.rotation), Vec3::from(b.translation));
+        let m = match usize::try_from(b.parent).ok().filter(|&p| p < out.len() && p != i && depth < 64) {
+            Some(p) => get(model, p, out, depth + 1) * own,
+            None => own,
+        };
+        out[i] = Some(m);
+        m
+    }
+    let mut out = vec![None; model.bones.len()];
+    (0..out.len()).map(|i| get(model, i, &mut out, 0)).collect()
+}
+
+/// Анимированный меш, смятый в покое (№242): вершины в осях кости (`MESH_TRI`) или смещения по костям (`MESH_SKIN`)
+/// со сдвигом и поворотом нормали от вмятин. Поза таким мешем — обычная поза, и вмятина едет с жестью, а не стоит в
+/// осях модели, пока кузов шевелится; считается раз на смену вмятин, а не каждый кадр.
+#[derive(Clone, Debug)]
+pub enum Dented {
+    Tri(Vec<([f32; 3], [f32; 3])>),
+    Skin(Vec<crate::formats::gam::Influences>),
+}
+
+/// Смятый меш `mesh` по вершинам покоя после вмятин `dented` (те же, что `Mesh::vertices`, со сдвигом и нормалью
+/// `Dents::deform`): сдвиг места и нормали в покое переводится в оси каждой кости поворотом её матрицы покоя — в позе
+/// покоя итог ровно `dented`. Меш, который не двигает анимация, — `None`.
+pub fn dent_mesh(model: &Model, mesh: usize, rest: &[Mat4], dented: &[Vertex]) -> Option<Dented> {
+    let m = model.meshes.get(mesh)?;
+    let delta = |i: usize| -> (Vec3, Vec3) {
+        let (a, b) = (&m.vertices[i], &dented[i]);
+        (Vec3::from(b.pos) - Vec3::from(a.pos), Vec3::from(b.normal) - Vec3::from(a.normal))
+    };
+    let back = |bone: i64| rest.get(usize::try_from(bone).ok()?).map(|r| r.inverse());
+    match m.mesh_type {
+        MESH_TRI if !m.local.is_empty() && dented.len() == m.local.len() => {
+            let inv = back(m.node as i64)?;
+            Some(Dented::Tri(
+                m.local
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (p, n))| {
+                        let (dp, dn) = delta(i);
+                        ((Vec3::from(*p) + inv.transform_vector3(dp)).into(), (Vec3::from(*n) + inv.transform_vector3(dn)).into())
+                    })
+                    .collect(),
+            ))
+        }
+        MESH_SKIN if m.node != -1 && !m.influences.is_empty() && dented.len() == m.influences.len() => {
+            let inv: Vec<Option<Mat4>> = (0..rest.len() as i64).map(back).collect();
+            Some(Dented::Skin(
+                m.influences
+                    .iter()
+                    .enumerate()
+                    .map(|(i, inf)| {
+                        let (dp, dn) = delta(i);
+                        let mut inf = *inf;
+                        for x in &mut inf.list[..inf.count as usize] {
+                            let Some(Some(r)) = usize::try_from(x.bone).ok().and_then(|k| inv.get(k)) else { continue };
+                            x.offset = (Vec3::from(x.offset) + r.transform_vector3(dp)).into();
+                            x.normal = (Vec3::from(x.normal) + r.transform_vector3(dn)).into();
+                        }
+                        inf
+                    })
+                    .collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Вершины меша в позе (`RenderMesh`, `VertsForSkinmesh`) в осях модели: меш на кости — его вершины в осях кости
 /// через её матрицу; меш с весами — взвешенная сумма по костям. Неподвижный меш — `None` (рисуется как есть).
-pub fn deform(model: &Model, mesh: usize, bones: &[Mat4]) -> Option<Vec<Vertex>> {
+/// `dented` — тот же меш, смятый в покое (`dent_mesh`).
+pub fn deform(model: &Model, mesh: usize, bones: &[Mat4], dented: Option<&Dented>) -> Option<Vec<Vertex>> {
     let m = model.meshes.get(mesh)?;
     match m.mesh_type {
         MESH_TRI if !m.local.is_empty() => {
             let b = *usize::try_from(m.node).ok().and_then(|n| bones.get(n))?;
-            Some(m.vertices.iter().zip(&m.local).map(|(v, (p, n))| Vertex { pos: b.transform_point3(Vec3::from(*p)).into(), normal: b.transform_vector3(Vec3::from(*n)).into(), ..*v }).collect())
+            let local = match dented {
+                Some(Dented::Tri(l)) if l.len() == m.local.len() => l,
+                _ => &m.local,
+            };
+            Some(m.vertices.iter().zip(local).map(|(v, (p, n))| Vertex { pos: b.transform_point3(Vec3::from(*p)).into(), normal: b.transform_vector3(Vec3::from(*n)).into(), ..*v }).collect())
         }
         MESH_SKIN if m.node != -1 && !m.influences.is_empty() => Some(
             m.vertices
                 .iter()
-                .zip(&m.influences)
+                .zip(match dented {
+                    Some(Dented::Skin(l)) if l.len() == m.influences.len() => l,
+                    _ => &m.influences,
+                })
                 .map(|(v, inf)| {
                     let (mut p, mut n) = (Vec3::ZERO, Vec3::ZERO);
                     for i in &inf.list[..inf.count as usize] {
@@ -347,6 +431,58 @@ pub fn animated_meshes(model: &Model) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::game::Game;
+
+    /// №242: поза покоя из костей ставит вершины мешей ровно на `Mesh::vertices` (иначе смятие в покое легло бы не
+    /// туда), а смятый в покое меш в позе покоя — то же, что вмятины по вершинам покоя (как у неподвижных мешей и как
+    /// прежняя вмятина поверх позы в покое). В другой позе вмятина едет с костью: сдвиг повёрнут её поворотом.
+    #[test]
+    fn dented_in_rest_pose() {
+        let Ok(root) = Game::locate(None) else { return };
+        let mut checked = 0;
+        for file in ["vehicles/small_car/cab01.gam", "vehicles/small_car/cab03.gam", "vehicles/small_car/chassis01.gam", "guns/big_omega01_gun.gam"] {
+            let Ok(model) = Model::load(&root.join("data/models").join(file)) else { continue };
+            let rest = rest_pose(&model);
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for v in model.meshes.iter().flat_map(|m| &m.vertices) {
+                lo = lo.min(Vec3::from(v.pos));
+                hi = hi.max(Vec3::from(v.pos));
+            }
+            let mut dents = crate::deform::Dents::new((hi - lo) * 0.5);
+            for (k, v) in model.meshes.iter().flat_map(|m| m.vertices.iter().step_by(97)).take(12).enumerate() {
+                dents.add(Vec3::from(v.pos), Vec3::new(0.1, -0.2, 0.15) * (k as f32 % 3.0 + 1.0) * 0.3, 0.4, if k % 2 == 0 { 0.8 } else { 0.0 });
+            }
+            for mesh in animated_meshes(&model) {
+                let m = &model.meshes[mesh];
+                let Some(plain) = deform(&model, mesh, &rest, None) else { continue };
+                for (a, b) in plain.iter().zip(&m.vertices) {
+                    assert!(Vec3::from(a.pos).distance(Vec3::from(b.pos)) < 2e-3, "{file} меш {mesh}: поза покоя не на вершинах");
+                }
+                let mut want = m.vertices.clone();
+                dents.deform(&mut want);
+                let Some(d) = dent_mesh(&model, mesh, &rest, &want) else { continue };
+                let got = deform(&model, mesh, &rest, Some(&d)).unwrap();
+                // Сравнение — сдвига от вмятины: сама поза покоя расходится с вершинами на округление файла.
+                for i in 0..got.len() {
+                    let shift_got = Vec3::from(got[i].pos) - Vec3::from(plain[i].pos);
+                    let shift_want = Vec3::from(want[i].pos) - Vec3::from(m.vertices[i].pos);
+                    assert!(shift_got.distance(shift_want) < 1e-4, "{file} меш {mesh} вершина {i}: сдвиг {shift_got} вместо {shift_want}");
+                    let n_got = Vec3::from(got[i].normal) - Vec3::from(plain[i].normal);
+                    let n_want = Vec3::from(want[i].normal) - Vec3::from(m.vertices[i].normal);
+                    assert!(n_got.distance(n_want) < 1e-4, "{file} меш {mesh} вершина {i}: нормаль");
+                }
+                checked += 1;
+                // В повороте кости сдвиг поворачивается вместе с ней: длина сдвига та же.
+                let turned: Vec<Mat4> = rest.iter().map(|r| Mat4::from_rotation_y(0.7) * *r).collect();
+                let (a, b) = (deform(&model, mesh, &turned, None).unwrap(), deform(&model, mesh, &turned, Some(&d)).unwrap());
+                for i in 0..a.len() {
+                    let s = Vec3::from(b[i].pos) - Vec3::from(a[i].pos);
+                    let w = Vec3::from(want[i].pos) - Vec3::from(m.vertices[i].pos);
+                    assert!(s.distance(Mat4::from_rotation_y(0.7).transform_vector3(w)) < 1e-4);
+                }
+            }
+        }
+        assert!(checked > 0, "ни одного смятого анимированного меша");
+    }
 
     /// Выстрел медленного орудия — `STAND1` и тут же `MOVE1` в одном шаге (`Gun::_UpdateNodeFiringAction`):
     /// вторая постановка подряд идёт без смеси с прежней позой (у оригинала — по `m_lastInterpolationUpdate` = -1).
@@ -412,7 +548,7 @@ mod tests {
                 if model.meshes[i].mesh_type != MESH_TRI {
                     continue;
                 }
-                if let Some(v) = deform(&model, i, &bones) {
+                if let Some(v) = deform(&model, i, &bones, None) {
                     let mut w = 0.0f32;
                     for (a, b) in v.iter().zip(&model.meshes[i].vertices) {
                         w = w.max((Vec3::from(a.pos) - Vec3::from(b.pos)).length());
