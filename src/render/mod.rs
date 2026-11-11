@@ -4466,7 +4466,36 @@ fn sky_dome_mesh(w: f32, height: f32) -> (Vec<SkyVertex>, Vec<u16>) {
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
+    sky_skirt(&mut vertices, &mut indices, w);
     (vertices, indices)
+}
+
+/// Обвес купола (№234, у оригинала нет): стенка вниз от края сетки и дно под камерой, прозрачные. Под краем купола
+/// раньше был фон прохода — ровный цвет тумана `g.fog`, а край купола и далёкие горы с объёмным туманом берут
+/// `fog_color_dir` (к солнцу — в цвет его света): при низком солнце между ними светлела полоса. Обвес с прозрачностью 0
+/// даёт шейдеру неба туман своего направления (и ореол солнца) везде под куполом; без объёмного тумана — прежний фон.
+fn sky_skirt(vertices: &mut Vec<SkyVertex>, indices: &mut Vec<u16>, w: f32) {
+    let n = SKY_GRID;
+    // Край сетки по кругу: верхний ряд, правый столбец, нижний ряд назад, левый столбец назад.
+    let ring: Vec<usize> = (0..n - 1).map(|c| c)
+        .chain((0..n - 1).map(|r| r * n + n - 1))
+        .chain((0..n - 1).map(|c| (n - 1) * n + n - 1 - c))
+        .chain((0..n - 1).map(|r| (n - 1 - r) * n))
+        .collect();
+    let base = vertices.len() as u16;
+    for &i in &ring {
+        let top = vertices[i];
+        vertices.push(SkyVertex { pos: top.pos, uv: top.uv, alpha: 0.0 });
+        vertices.push(SkyVertex { pos: [top.pos[0], -w, top.pos[2]], uv: top.uv, alpha: 0.0 });
+    }
+    let k = ring.len() as u16;
+    for j in 0..k {
+        let (a, b) = (base + 2 * j, base + 2 * ((j + 1) % k));
+        indices.extend_from_slice(&[a, a + 1, b, b, a + 1, b + 1]);
+    }
+    // Дно — по нижним вершинам углов.
+    let corner = |j: usize| base + 2 * (j * (n - 1)) as u16 + 1;
+    indices.extend_from_slice(&[corner(0), corner(1), corner(2), corner(0), corner(2), corner(3)]);
 }
 
 /// Сторона блока рельефа для отсечения, клеток сетки высот (`CELL` = 8 м): 256 м, как клетки экземпляров.
