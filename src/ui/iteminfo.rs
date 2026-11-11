@@ -552,15 +552,18 @@ mod tests {
         let whole: Vec<String> = props.iter().map(|&p| text(&world, p)).collect();
         assert!(whole.iter().all(|t| !t.is_empty() && !t.contains(&red)), "{whole:?}");
         world.get_mut(gun).unwrap().health = Some((max * 0.5, max));
+        // Около 0,75: недостача — целыми единицами ремонта (№245).
+        let k = crate::gunwear::factor(max * 0.5, max);
+        assert!((k - 0.75).abs() < 0.03, "{k}");
         let worn: Vec<String> = props.iter().map(|&p| text(&world, p)).collect();
         let num = |t: &str| t.replace(&red, " ").rsplit(|c: char| !(c.is_ascii_digit() || c == '.')).find(|s| !s.is_empty()).unwrap().parse::<f32>().unwrap();
         for (i, (a, b)) in whole.iter().zip(&worn).enumerate() {
             assert!(b.contains(&red), "{b}");
             let (a, b) = (num(a), num(b));
             if props[i] == Prop::RechargingTime {
-                assert!((b - a / 0.75).abs() < 0.02, "перезарядка {a} -> {b}");
+                assert!((b - a / k).abs() < 0.02, "перезарядка {a} -> {b}");
             } else {
-                assert!((b - (a * 0.75).floor()).abs() <= 1.0, "{:?} {a} -> {b}", props[i]);
+                assert!((b - (a * k).floor()).abs() <= 1.0, "{:?} {a} -> {b}", props[i]);
             }
         }
     }

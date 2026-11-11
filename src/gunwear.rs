@@ -6,10 +6,15 @@
 //! наибольшему углу `MaxGroupingAngle`). Один расчёт на бой (`Drive::work_guns`) и окно сведений (`ui::iteminfo`).
 
 /// Множитель износа по прочности `cur` из `max`; без прочности (`max` ≤ 0) — 1.
+///
+/// Недостача — в целых единицах ремонта мастерской (`garage::missing`, `lrintf` у `GarageWnd`): аффиксы дают дробную
+/// наибольшую прочность (`advanced_gun` +10–15%: 27,4), а ремонт чинит целыми и недостачу меньше 0,5 не чинит
+/// никогда — без этого починенное «27/27» оставалось изношенным (№245).
 pub fn factor(cur: f32, max: f32) -> f32 {
     if max <= 0.0 {
         return 1.0;
     }
+    let cur = max - (max - cur).round_ties_even();
     0.5 + 0.5 * (cur / max).clamp(0.0, 1.0)
 }
 
@@ -39,6 +44,18 @@ mod tests {
         assert_eq!(factor(150.0, 100.0), 1.0);
         assert_eq!(factor(10.0, 0.0), 1.0);
         assert!(!worn(factor(100.0, 100.0)) && worn(factor(99.0, 100.0)));
+    }
+
+    /// №245: починенное мастерской орудие с дробной наибольшей прочностью (аффикс) — целое.
+    #[test]
+    fn workshop_repaired_gun_is_whole() {
+        let max = 27.4;
+        let mut cur = 13.0;
+        // Ремонт мастерской — целыми единицами недостачи (`garage::missing`), не выше наибольшей.
+        cur = (cur + ((max - cur) as f32).round_ties_even()).min(max);
+        assert_eq!(cur, 27.0);
+        assert!(!worn(factor(cur, max)));
+        assert!(worn(factor(26.0, max)));
     }
 
     #[test]
