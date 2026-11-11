@@ -192,6 +192,28 @@ impl Model {
         crate::perf::file(crate::perf::Disk::Model, path, || Self::load_now(path))
     }
 
+    /// Модель из общего кэша разобранных (№240): сборка машин боя (`vehicle::build_with`) зовётся на каждое появление
+    /// машины, и без кэша банда из трёх машин читала с диска 30 моделей прямо в кадре (колесо — 14 раз). Кэш
+    /// сбрасывается целиком, когда вершины и индексы в нём перерастают `SHARED_LIMIT`.
+    pub fn shared(path: &Path) -> Result<std::sync::Arc<Self>> {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        const SHARED_LIMIT: usize = 192 << 20;
+        static CACHE: Mutex<(BTreeMap<PathBuf, Arc<Model>>, usize)> = Mutex::new((BTreeMap::new(), 0));
+        if let Some(m) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).0.get(path) {
+            return Ok(m.clone());
+        }
+        let model = Arc::new(Self::load(path)?);
+        let bytes: usize = model.meshes.iter().map(|m| m.vertices.len() * std::mem::size_of::<Vertex>() + m.indices.len() * 2).sum();
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.1 + bytes > SHARED_LIMIT {
+            *cache = (BTreeMap::new(), 0);
+        }
+        cache.1 += bytes;
+        cache.0.insert(path.to_path_buf(), model.clone());
+        Ok(model)
+    }
+
     fn load_now(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
         let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();

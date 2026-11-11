@@ -268,7 +268,7 @@ fn flag(text: Option<&str>) -> Option<bool> {
 
 /// Собрать дерево частей прототипа (`MainPartDescription` + `Parts`); возвращает и модель
 /// главной части — на ней ищутся точки крепления колёс.
-fn assemble(game: &Game, prototype: &str, refit: &[(String, String)]) -> Result<(VehicleSpec, gam::Model)> {
+fn assemble(game: &Game, prototype: &str, refit: &[(String, String)]) -> Result<(VehicleSpec, std::sync::Arc<gam::Model>)> {
     let chain = game.prototype_chain(prototype);
     if chain.is_empty() {
         bail!("нет прототипа {prototype}");
@@ -358,7 +358,7 @@ pub fn build_with(game: &Game, prototype: &str, refit: &[(String, String)]) -> R
         let Some(mut mount) = chassis.load_point(&format!("LP_WHL{axle:02}{side}")) else { continue };
         mount.w_axis.y -= hover;
         let Some(model_id) = game.prototype_model(proto) else { continue };
-        let Some(model) = game.model_file(model_id).and_then(|f| gam::Model::load(&f).ok()) else { continue };
+        let Some(model) = game.model_file(model_id).and_then(|f| gam::Model::shared(&f).ok()) else { continue };
         spec.mass += game.prototype_f32(proto, "Mass").unwrap_or(0.0);
         // Подвеска — деталь шасси; её анимацию ведёт ход колеса (`Wheel::CreateSuspensionNode`).
         let mut suspension = None;
@@ -403,7 +403,7 @@ fn detail(model: &str, local: Mat4, parent: usize) -> Part {
 }
 
 /// Поставить часть из описания `desc` и все вложенные в неё; возвращает модель этой части.
-fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, parent_index: Option<usize>, slots: &HashMap<String, String>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<gam::Model>> {
+fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&gam::Model>, parent_index: Option<usize>, slots: &HashMap<String, String>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<std::sync::Arc<gam::Model>>> {
     let Some(slot) = desc.attr("id") else { return Ok(None) };
     let Some(proto) = slots.get(slot) else { return Ok(None) };
     let points: Vec<&str> = desc.attr("lpName").unwrap_or("").split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
@@ -429,19 +429,19 @@ fn attach(game: &Game, desc: &xml::Element, parent: Mat4, parent_model: Option<&
 
     let Some((index, model, local)) = place(game, proto, slot, points.first().copied(), parent, parent_model, parent_index, spec, depth)? else { return Ok(None) };
     for child in desc.children_named("PartDescription") {
-        attach(game, child, local, Some(&model), Some(index), slots, spec, depth + 1)?;
+        attach(game, child, local, Some(&*model), Some(index), slots, spec, depth + 1)?;
     }
     Ok(Some(model))
 }
 
 /// Поставить одну часть прототипа `proto` в точку `point` родителя; возвращает её номер, модель
 /// и положение.
-fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4, parent_model: Option<&gam::Model>, parent_index: Option<usize>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<(usize, gam::Model, Mat4)>> {
+fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4, parent_model: Option<&gam::Model>, parent_index: Option<usize>, spec: &mut VehicleSpec, depth: usize) -> Result<Option<(usize, std::sync::Arc<gam::Model>, Mat4)>> {
     let Some(model_id) = game.prototype_model(proto) else { return Ok(None) };
     let Some(file) = game.model_file(model_id) else { return Ok(None) };
-    let model = gam::Model::load(&file)?;
+    let model = gam::Model::shared(&file)?;
     let barrel_id = format!("{model_id}Gun");
-    let barrel_model = game.model_file(&barrel_id).and_then(|f| gam::Model::load(&f).ok());
+    let barrel_model = game.model_file(&barrel_id).and_then(|f| gam::Model::shared(&f).ok());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
     let kind = match class {
         "BulletLauncher" => Some(GunKind::Bullet),

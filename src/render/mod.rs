@@ -227,6 +227,15 @@ enum Shading {
     Ground { distance: f32 },
 }
 
+/// Общее у всех ключей кэша подвижных одной модели (`Renderer::dynamic_parts`).
+struct DynamicParts {
+    model: std::sync::Arc<gam::Model>,
+    /// Скин (уже без `SKIN_WRECK`) → материалы и номер материала логотипа.
+    skins: HashMap<usize, (Vec<MaterialGpu>, usize)>,
+    /// Буферы вершин и индексов по номеру меша модели.
+    buffers: Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>,
+}
+
 #[derive(Clone)]
 struct MeshGpu {
     vertices: wgpu::Buffer,
@@ -689,6 +698,10 @@ pub struct Renderer {
     pub collect_effects: bool,
     /// Загруженные модели для подвижных: геометрия и материалы общие у всех экземпляров.
     dynamic_cache: HashMap<ModelKey, (Vec<MeshGpu>, Vec<MaterialGpu>, f32, std::sync::Arc<gam::Model>)>,
+    /// Под ключами `dynamic_cache` одной модели (№240): разобранный `.gam`, материалы по скину, буферы мешей. Новый
+    /// вариант повреждений (`cfg`) или скин остова берёт их отсюда — иначе каждый отбитый кусок в бою перечитывал модель
+    /// с диска и строил её заново (шаг 3–11 мс).
+    dynamic_parts: HashMap<String, DynamicParts>,
     /// Логотипы: модель, группировка → номер логотипа, логотип подвижной по её номеру.
     logos: Option<std::sync::Arc<gam::Model>>,
     belong_logos: HashMap<i32, usize>,
@@ -1248,6 +1261,13 @@ impl MaterialFactory<'_> {
 
     /// То же с конфигурацией мешей (`Configuration`).
     fn model_cfg(&mut self, model: &gam::Model, skin: usize, cfg: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
+        let (materials, logo) = self.skin_materials(model, skin, shading, stats)?;
+        let meshes = self.cfg_meshes(model, cfg, materials.len(), logo, &mut Vec::new());
+        Some((meshes, materials))
+    }
+
+    /// Материалы скина модели (последним — логотип, если у модели есть его меши) и номер материала логотипа.
+    fn skin_materials(&mut self, model: &gam::Model, skin: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MaterialGpu>, usize)> {
         // Скин больше последнего — последний (`SgAnimatedModelNode::SetProperty(PROP_DM_SKIN)`).
         let skin = model.skins.get(skin.min(model.skins.len().saturating_sub(1)))?;
         let mut materials = Vec::with_capacity(skin.len() + 1);
@@ -1262,23 +1282,26 @@ impl MaterialFactory<'_> {
                 materials.push(self.material(logos, mat, shading, stats));
             }
         }
+        Some((materials, logo))
+    }
+
+    /// Меши варианта `cfg` (`Configuration`). Буферы исходных мешей берутся из `buffers` (по номеру меша модели) и
+    /// заводятся там, где их нет: варианты повреждений одной модели делят их, как экземпляры одного ключа кэша (№240).
+    fn cfg_meshes(&mut self, model: &gam::Model, cfg: usize, materials: usize, logo: usize, buffers: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>) -> Vec<MeshGpu> {
+        buffers.resize(model.meshes.len(), None);
         let visible = model.visible_cfg(cfg);
-        let meshes = model
+        model
             .meshes
             .iter()
             .zip(&visible)
             .enumerate()
             .map(|(source, (mesh, &v))| (source, mesh, v, if mesh.logo { logo } else { mesh.material }))
-            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials.len())
-            .map(|(source, mesh, _, material)| MeshGpu {
-                vertices: vertex_buffer(self.device, &mesh.vertices),
-                indices: index_buffer(self.device, &mesh.indices),
-                index_count: mesh.indices.len() as u32,
-                material,
-                source,
+            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials)
+            .map(|(source, mesh, _, material)| {
+                let (vertices, indices) = buffers[source].get_or_insert_with(|| (vertex_buffer(self.device, &mesh.vertices), index_buffer(self.device, &mesh.indices))).clone();
+                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source }
             })
-            .collect();
-        Some((meshes, materials))
+            .collect()
     }
 
     /// Материал модели в видеопамяти: диффуз, у `Skinned` — детали и карта параметров, флаги шейдера.
@@ -1931,6 +1954,7 @@ impl Renderer {
             effect_events: Vec::new(),
             collect_effects: false,
             dynamic_cache: HashMap::new(),
+            dynamic_parts: HashMap::new(),
             logos,
             belong_logos,
             dynamic_logo: HashMap::new(),
@@ -2491,12 +2515,18 @@ impl Renderer {
     fn cached(&mut self, game: &Game, key: &ModelKey) -> Option<()> {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
-            let file = game.model_file(model_id)?;
-            let mut model = match loader::take_model(&file) {
-                Some(m) => m.ok()?,
-                None => gam::Model::load(&file).ok()?,
-            };
-            submarine_clip_speed(game, model_id, &mut model);
+            if !self.dynamic_parts.contains_key(model_id) {
+                let file = game.model_file(model_id)?;
+                let mut model = match loader::take_model(&file) {
+                    Some(m) => m.ok()?,
+                    None => gam::Model::load(&file).ok()?,
+                };
+                submarine_clip_speed(game, model_id, &mut model);
+                let parts = DynamicParts { model: std::sync::Arc::new(model), skins: HashMap::new(), buffers: Vec::new() };
+                self.dynamic_parts.insert(model_id.to_string(), parts);
+            }
+            let parts = self.dynamic_parts.get_mut(model_id)?;
+            let model = parts.model.clone();
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 grass: &self.grass_press,
@@ -2509,9 +2539,14 @@ impl Renderer {
                 textures: &mut self.textures,
                 logos: self.logos.as_deref(),
             };
-            let (meshes, materials) = factory.model_cfg(&model, skin, cfg, Shading::Lit, &mut self.stats)?;
+            if !parts.skins.contains_key(&skin) {
+                let built = factory.skin_materials(&model, skin, Shading::Lit, &mut self.stats)?;
+                parts.skins.insert(skin, built);
+            }
+            let (materials, logo) = parts.skins[&skin].clone();
+            let meshes = factory.cfg_meshes(&model, cfg, materials.len(), logo, &mut parts.buffers);
             let radius = model_radius(&model);
-            self.dynamic_cache.insert(key.clone(), (meshes, materials, radius, std::sync::Arc::new(model)));
+            self.dynamic_cache.insert(key.clone(), (meshes, materials, radius, model));
         }
         Some(())
     }
@@ -3581,7 +3616,8 @@ impl Renderer {
         let (layout, repeat, clamp) = (&self.material_layout, &self.repeat_sampler, &self.clamp_sampler);
         let models = self.models.iter_mut().chain(self.dynamic.iter_mut()).chain(self.grass.iter_mut()).flat_map(|m| m.materials.iter_mut());
         let cached = self.dynamic_cache.values_mut().flat_map(|c| c.1.iter_mut());
-        for m in models.chain(cached) {
+        let parts = self.dynamic_parts.values_mut().flat_map(|p| p.skins.values_mut()).flat_map(|s| s.0.iter_mut());
+        for m in models.chain(cached).chain(parts) {
             m.bind_group.rebuild(device, layout, repeat, clamp);
         }
         for b in self.roads.iter_mut().chain(self.cliffs.iter_mut()) {
