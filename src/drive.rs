@@ -7575,6 +7575,8 @@ impl Drive {
     /// Погода — рендереру: свет и туман каждый кадр, лайтмап, облака и звёзды — когда сменились.
     fn sync_weather(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         let Some(w) = self.weather.as_mut() else { return };
+        // Солнце по опции «Солнце» (№232): из ключей карты или переопределённое — и для теней, лучей, облаков.
+        w.sun_override = renderer.graphics.sun_override;
         let stale = std::mem::take(&mut w.stale);
         if let Some(s) = w.smooth() {
             // Смена на весь цикл (issue #72): лайтмап и облака опоры `a` — прежние, опоры `b` — новые, их смешивает

@@ -107,8 +107,12 @@ pub struct Graphics {
     pub lights: Lights,
     /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок; рисует рендер [`Graphics::samples`].
     pub antialiasing: u32,
-    /// Солнце на небе: диск и ореол, за облаками тускнеет.
+    /// Солнце на небе: диск и ореол, за облаками тускнеет (флажок строки «Солнце»).
     pub sun: bool,
+    /// Где солнце (№232, решение пользователя 11.11.2026; список справа от флажка «Солнце»): `false` — из погоды карты
+    /// (ключи `SUN_*` её `.ssl`, как у оригинала), `true` — переопределённое, одно для всех карт и ниже оригинала
+    /// (`weather::temperate_sun`). По умолчанию — переопределённое. От него — тени, сумеречные лучи, тени облаков.
+    pub sun_override: bool,
     /// Блум постэффектов (`g_postEffectBloom` оригинала): 0 — нет, 1 — размытие в четверть экрана, 2 — в половину.
     pub bloom: u32,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
@@ -171,7 +175,7 @@ impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true }
+        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true }
     }
 }
 
@@ -269,7 +273,8 @@ pub const CHOICES: &[Choice] = &[
         set: |g, i| g.fog = match i { 1 => Fog::Volumetric, 2 => Fog::Froxel, _ => Fog::Original },
         allowed: always,
     },
-    Choice { key: "exm_sun", text: "exm_sun", values: &["Выкл", "Вкл"], get: |g| g.sun as usize, set: |g, i| g.sun = i == 1, allowed: always },
+    // Строка «Солнце» (№232): флажок `exm_sun` (диск на небе) и справа — этот список, откуда солнце.
+    Choice { key: "exm_sun_path", text: "gfx.sun", values: &["Из погоды", "Переопределить"], get: |g| g.sun_override as usize, set: |g, i| g.sun_override = i == 1, allowed: always },
     Choice { key: "exm_bloom", text: "exm_bloom", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
 ];
 
@@ -326,9 +331,10 @@ impl Graphics {
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             "exm_ray_tracing" => self.ray_tracing = n.unwrap_or(0) != 0,
             "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
+            "exm_sun" => self.sun = n.unwrap_or(1) != 0,
             _ => {}
         }
-        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" || key == "exm_vol_clouds" {
+        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" || key == "exm_vol_clouds" || key == "exm_sun" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -351,6 +357,7 @@ impl Graphics {
         s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
         s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
         s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
+        s += &format!("\n\texm_sun=\"{}\"", self.sun as u8);
         s
     }
 

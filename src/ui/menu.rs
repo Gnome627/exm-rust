@@ -172,7 +172,7 @@ const GFX_SLOTS: [(&str, &str, &str); 9] = [
 /// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, объёмные облака (№226, только флажок) и
 /// Ground Ambient — под тенями от облаков, трассировка отражений (№209, только флажок — `NO_SLIDER`) — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
-const INLINE_ROWS: [(&str, &str); 5] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun")];
+const INLINE_ROWS: [(&str, &str); 5] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path")];
 const CHECK_ROWS: [&str; 7] = ["Ambient", "GodRays", "ShadowDist", "RayTrace", "VolClouds", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
@@ -190,6 +190,11 @@ fn gfx_order() -> Vec<Result<usize, &'static str>> {
         v.extend(INLINE_ROWS.iter().filter(|r| r.1 == c.key).map(|r| Err(r.0)));
     }
     v
+}
+
+/// Место строки «Солнце» в `GFX_SLOTS` (список `exm_sun_path`, слева от него — флажок `checkSun`, №232).
+fn sun_slot() -> Option<&'static (&'static str, &'static str, &'static str)> {
+    crate::graphics::CHOICES.iter().position(|c| c.key == "exm_sun_path").and_then(|i| GFX_SLOTS.get(i))
 }
 
 /// Номер строки (от первой строки опций) опции или строки «флажок + ползунок» из `INLINE_ROWS`.
@@ -1405,6 +1410,27 @@ impl Menu {
                 self.ui.add(wnd, video);
             }
         }
+        // Строка «Солнце» (№232, решение пользователя 11.11.2026): флажок (диск на небе) — на месте начала списка шириной
+        // флажка строк выше, список «откуда солнце» сдвинут вправо и ужат на неё же (как ползунок в `slider_row_places`).
+        if let Some(&(cb, _, emboss)) = sun_slot() {
+            if let Some(list) = src(self, video, cb) {
+                for (from, name) in [("checkAutoHelp", "checkSun"), ("emboss_checkAutoHelp", "emboss_checkSun")] {
+                    let Some(s) = src(self, game_page, from) else { continue };
+                    let mut wnd = self.ui.wnds[s].clone();
+                    (wnd.name, wnd.children) = (name.into(), Vec::new());
+                    (wnd.bounds.x, wnd.bounds.w) = c;
+                    self.ui.add(wnd, video);
+                }
+                // Левый край списка — сразу за флажком (колонка флажков строк выше), правый — прежний.
+                let shift = c.0 + c.1 - self.ui.wnds[list].bounds.x;
+                for name in [cb, emboss] {
+                    if let Some(l) = src(self, video, name) {
+                        self.ui.wnds[l].bounds.x += shift;
+                        self.ui.wnds[l].bounds.w -= shift;
+                    }
+                }
+            }
+        }
         // Восьмое и девятое места списка опций (`GFX_SLOTS`): копии строки сглаживания, место ставит `update_page`.
         for slot in ["Fog", "CloudShadows"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
@@ -1607,7 +1633,14 @@ impl Menu {
         // Строки опций — в порядке мест (`gfx_order`).
         for row in gfx_order() {
             names.push(match row {
-                Ok(i) => GFX_SLOTS.get(i).map_or(Vec::new(), |(cb, lbl, emboss)| vec![*cb, *lbl, *emboss]),
+                // У строки «Солнце» — ещё флажок (№232).
+                Ok(i) => GFX_SLOTS.get(i).map_or(Vec::new(), |s| {
+                    let mut v = vec![s.0, s.1, s.2];
+                    if Some(s) == sun_slot() {
+                        v.extend(["checkSun", "emboss_checkSun"]);
+                    }
+                    v
+                }),
                 Err(name) => check(name),
             });
         }
@@ -1763,6 +1796,16 @@ impl Menu {
                     let Some(c) = choice else { continue };
                     if let Some(l) = self.page_child(0, lbl) {
                         self.ui.wnds[l].caption = tr(c.text).into();
+                    }
+                    // Флажок строки «Солнце» (№232) — на её высоте.
+                    if Some(&GFX_SLOTS[i]) == sun_slot() {
+                        let y = top(self, lbl);
+                        for name in ["checkSun", "emboss_checkSun"] {
+                            if let (Some(w), Some(y)) = (self.page_child(0, name), y) {
+                                self.ui.wnds[w].bounds.y = y;
+                            }
+                        }
+                        self.set_check(self.page_child(0, "checkSun"), s.graphics.sun);
                     }
                     let shown = c.shown();
                     let at = shown.iter().position(|&v| v == (c.get)(&s.graphics)).unwrap_or(0);
@@ -2421,6 +2464,7 @@ impl Menu {
                 self.update_fps_rows();
             }
             "checkGodRays" => self.settings.graphics.god_rays = on,
+            "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => self.settings.graphics.vol_clouds = on,
             "checkRayTrace" => {
                 self.settings.graphics.ray_tracing = on;
@@ -4256,7 +4300,7 @@ mod tests {
         assert_eq!(m.settings.graphics.fps, 140);
         assert_eq!(m.ui.wnds[m.page_child(0, "lblFpsLimit").unwrap()].caption, "Огран. FPS: 140");
         // Сумеречные лучи — та же строка, сразу под «Солнцем» (просьба пользователя 02.11.2026).
-        let sun = GFX_SLOTS[crate::graphics::CHOICES.iter().position(|c| c.key == "exm_sun").unwrap()].1;
+        let sun = sun_slot().unwrap().1;
         assert_eq!(y(&m, "lblGodRays"), y(&m, sun) + step);
         // Тени от облаков — сразу под «Детальными тенями» (просьба пользователя 05.11.2026, №170).
         assert_eq!(y(&m, "lblCloudShadows"), y(&m, "lblShadowDist") + step);
@@ -4390,8 +4434,15 @@ mod tests {
         m.step_slider(&game, "sliderAmbient", 0, -5);
         assert_eq!(m.settings.graphics.lighting_power, crate::graphics::AMBIENT_DEFAULT - 5);
         m.take_acts();
+        // Строка «Солнце» (№232): список — откуда солнце, флажок слева — диск; список правее флажка, в одной строке.
         let cb = m.page_child(0, "cbGraphicQuality").unwrap();
+        assert!(m.settings.graphics.sun_override);
         m.on_combo(cb, 0);
+        assert!(!m.settings.graphics.sun_override && m.settings.graphics.sun);
+        let check = m.page_child(0, "checkSun").unwrap();
+        let (cbb, chb) = (m.ui.wnds[cb].bounds, m.ui.wnds[check].bounds);
+        assert!(chb.x + chb.w <= cbb.x + 0.5 && (chb.y - cbb.y).abs() < cbb.h, "флажок {chb:?} и список {cbb:?}");
+        m.on_check(check, false);
         assert!(!m.settings.graphics.sun);
         let cb = m.page_child(0, "cbWaterQuality").unwrap();
         m.on_combo(cb, 2);
@@ -4402,7 +4453,8 @@ mod tests {
         assert_eq!(m.settings.graphics.antialiasing, 1);
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.antialiasing, 4);
-        assert_eq!(m.take_acts(), vec![Act::Settings; 4]);
+        // Список и флажок «Солнца», вода, два раза сглаживание.
+        assert_eq!(m.take_acts(), vec![Act::Settings; 5]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

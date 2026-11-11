@@ -4,6 +4,9 @@
 	<string id="exm_sun" value="Sun" />
 	<string id="exm_sun.0" value="Off" />
 	<string id="exm_sun.1" value="On" />
+	<string id="gfx.sun" value="Sun" />
+	<string id="gfx.sun.0" value="From weather" />
+	<string id="gfx.sun.1" value="Override" />
 	<string id="exm_reflections" value="Reflections" />
 	<string id="exm_reflections.0" value="Cubemap" />
 	<string id="exm_reflections.1" value="Sky" />
