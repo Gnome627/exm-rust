@@ -260,6 +260,10 @@ struct Animated {
     uploaded: Vec<Mat4>,
     /// Вмятины поверх позы (`Renderer::set_dynamic_dents`).
     dents: Option<crate::deform::Dents>,
+    /// Вершины меша (номер в `meshes` модели GPU) в позе последней выгрузки, до вмятин (№241): кости модели сменились,
+    /// а вершины этого меша — нет (кузов, пока шевелятся колёса), — в буфере уже ровно нужное: ни позы с вмятинами, ни
+    /// выгрузки. Смена вмятин сбрасывает (`apply_dents`).
+    posed: HashMap<usize, Vec<gam::Vertex>>,
 }
 
 impl Animated {
@@ -271,7 +275,7 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dents: None })
+        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dents: None, posed: HashMap::new() })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -294,11 +298,16 @@ impl Animated {
             return Vec::new();
         }
         let dents = self.dents.as_ref();
+        let posed = &mut self.posed;
         let out = self
             .meshes
             .iter()
             .filter_map(|&i| {
                 let mut v = crate::anim::deform(&self.model, gpu[i].source, &bones)?;
+                if posed.get(&i).is_some_and(|p| bytemuck::cast_slice::<_, u8>(p) == bytemuck::cast_slice::<_, u8>(&v)) {
+                    return None;
+                }
+                posed.insert(i, v.clone());
                 if let Some(d) = dents {
                     d.deform(&mut v);
                 }
@@ -2714,6 +2723,7 @@ impl Renderer {
         if let Some(a) = d.anim.as_mut() {
             a.dents = dents.cloned();
             a.uploaded.clear();
+            a.posed.clear();
             a.upload(&self.queue, &d.meshes);
         }
         for (i, mesh) in d.meshes.iter_mut().enumerate() {
