@@ -115,7 +115,7 @@ fn ground_color(in: VsOut) -> vec3<f32> {
     if (away > 0.0) {
         light = mix(light, ground_light_level(inner, 5.0), smoothstep(0.0, 96.0, away));
     }
-    let color = tile * light * shade(sun_visibility(in.world) * cloud_light_ground(in.world, light));
+    let color = tile * light * shade(ground_visibility(in.world, in.world, light));
     return ground_with_lights(color, tile, in.world, in.world);
 }
 
@@ -218,6 +218,6 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     }
     let tile = tile_color(under);
     let lit = ground_light(under);
-    let color = tile * lit * shade(sun_visibility(in.world) * cloud_light_ground(under, lit));
+    let color = tile * lit * shade(ground_visibility(in.world, under, lit));
     return vec4<f32>(ground_with_lights(color, tile, under, in.world), 1.0);
 }
