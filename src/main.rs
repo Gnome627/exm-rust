@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.8.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.8.1";
 
 mod camera;
 mod cinematic;
@@ -625,12 +625,30 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Под Wine/Proton используем Vulkan: встроенный D3DCompile не компилирует шейдеры движка.
+fn graphics_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::default();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // wine_get_version существует в ntdll Wine, но отсутствует в Windows.
+        let wine = unsafe {
+            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            !ntdll.is_null() && GetProcAddress(ntdll, b"wine_get_version\0".as_ptr()).is_some()
+        };
+        if wine {
+            desc.backends = wgpu::Backends::VULKAN;
+        }
+    }
+    wgpu::Instance::new(&desc)
+}
+
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
 fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings, mut net: Option<sim::Net>) -> Result<()> {
     let (width, height) = args.size;
     ui::text::set_screen_height(height);
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let instance = graphics_instance();
     let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
     let started = Instant::now();
     let mut renderer = Renderer::new(device, queue, format, width, height, game, &level, args.fog)?;
@@ -1711,7 +1729,7 @@ impl App {
         self.menu = Some(menu);
         // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`).
         self.next_intro_video();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = graphics_instance();
         let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
         let caps = surface.get_capabilities(&adapter);
