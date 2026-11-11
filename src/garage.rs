@@ -1242,6 +1242,78 @@ mod tests {
         assert!((crate::affix::get(&w, gun, crate::affix::RECHARGING_TIME) - before).abs() < 1e-3);
     }
 
+    /// Все перестановки `0..n`.
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![Vec::new()];
+        }
+        let mut out = Vec::new();
+        for p in permutations(n - 1) {
+            for i in 0..=p.len() {
+                let mut q = p.clone();
+                q.insert(i, n - 1);
+                out.push(q);
+            }
+        }
+        out
+    }
+
+    /// №239 (решение пользователя): гаджеты одного свойства — сложным процентом. −20% и −40% вместе — ×0,8·0,6 =
+    /// ×0,48 (−52%, а не −60%), третий −20% — ×0,384. Каждый порядок установки и каждый порядок снятия: на любом шаге
+    /// значение — исходное × произведение стоящих, база без гаджетов — исходная, после снятия всех — ровно исходное.
+    /// Смена орудия в гнезде с гаджетами переносит правки тем же итогом.
+    #[test]
+    fn gadgets_stack_as_compound_percent() {
+        use crate::affix::RECHARGING_TIME;
+        let (game, mut w, v) = world_with_parts();
+        let big = game.prototype_names().into_iter().find(|n| w.gadget_db.cabin_slots(n).iter().any(|(r, a, b)| r.eq_ignore_ascii_case("GADGET_WEAPON") && b - a >= 2)).expect("кабина с тремя гнёздами").to_string();
+        let cab = w.create(&big);
+        w.set_part(v, "CABIN", Some(cab));
+        let (_, first, _) = crate::gadgets::slots(&w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).unwrap();
+        let gun = w.parts_of(v).into_iter().find(|(s, _)| s.contains("GUN")).map(|(_, o)| o).expect("орудие");
+        let before = crate::affix::get(&w, gun, RECHARGING_TIME);
+        let check = |w: &World, gun: i32, factor: f32, what: &str| {
+            let now = crate::affix::get(w, gun, RECHARGING_TIME);
+            assert!((now - before * factor).abs() < 1e-3, "{what}: {now}, ждали {} (×{factor})", before * factor);
+            assert!((crate::gadgets::base_value(w, v, gun, RECHARGING_TIME) - before).abs() < 1e-3, "{what}: база");
+        };
+        for set in [&["cooling_system_guns", "cooling_system_guns2"][..], &["cooling_system_guns", "cooling_system_guns2", "cooling_system_guns"][..]] {
+            let gs: Vec<(i32, f32)> = set.iter().map(|p| (w.create(p), if p.ends_with('2') { 0.6 } else { 0.8 })).collect();
+            for put in permutations(gs.len()) {
+                for take in permutations(gs.len()) {
+                    let mut on = Vec::new();
+                    for &i in &put {
+                        assert!(crate::gadgets::add(&mut w, v, gs[i].0, first + i as i32));
+                        on.push(i);
+                        check(&w, gun, on.iter().map(|&j| gs[j].1).product(), &format!("{set:?} ставим {put:?}, стоят {on:?}"));
+                    }
+                    if set.len() == 2 {
+                        check(&w, gun, 0.48, "−20% и −40%");
+                    }
+                    for &i in &take {
+                        crate::gadgets::remove(&mut w, v, first + i as i32);
+                        on.retain(|&j| j != i);
+                        check(&w, gun, on.iter().map(|&j| gs[j].1).product(), &format!("{set:?} ставили {put:?}, снимаем {take:?}, стоят {on:?}"));
+                    }
+                }
+            }
+        }
+        // Другое орудие в то же гнездо при −20% и −40%: правки уходят со старого и ложатся на новое.
+        let g20 = w.create("cooling_system_guns");
+        let g40 = w.create("cooling_system_guns2");
+        assert!(crate::gadgets::add(&mut w, v, g40, first));
+        assert!(crate::gadgets::add(&mut w, v, g20, first + 1));
+        let slot = w.get(gun).and_then(|e| e.slot.clone()).unwrap();
+        let other = w.create(&w.get(gun).unwrap().prototype.clone());
+        w.set_part(v, &slot, Some(other));
+        check(&w, other, 0.48, "новое орудие");
+        assert!((crate::affix::get(&w, gun, RECHARGING_TIME) - before).abs() < 1e-3, "снятое орудие не вернулось");
+        crate::gadgets::remove(&mut w, v, first);
+        check(&w, other, 0.8, "сняли −40%");
+        crate::gadgets::remove(&mut w, v, first + 1);
+        check(&w, other, 1.0, "сняли всё");
+    }
+
     fn world_with_parts() -> (Game, World, i32) {
         let root = Game::locate(None).expect("папка игры");
         let game = Game::open(root).expect("игра");
@@ -1366,7 +1438,8 @@ mod tests {
             for &g in &guns {
                 let base = crate::affix::default(&w, &proto, RECHARGING_TIME).unwrap().0;
                 let installed = w.get(g).unwrap().slot.is_some();
-                let want = if installed { base * (1.0 - 0.2 * k) } else { base };
+                // Сложный процент (№239): −20% k раз — ×0,8^k.
+                let want = if installed { base * 0.8f32.powf(k) } else { base };
                 let now = crate::affix::get(&w, g, RECHARGING_TIME);
                 assert!((now - want).abs() < 1e-3, "шаг {step}: орудие {g} ({}) {now} вместо {want}\n{}", if installed { "в гнезде" } else { "снято" }, log[log.len().saturating_sub(12)..].join("\n"));
             }

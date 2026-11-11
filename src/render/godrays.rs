@@ -14,6 +14,10 @@
 //! воздуха — полоса `(1 − e^(−t/NEAR))·e^(−t/DECAY)`: камера, стоящая в тени, не темнит весь кадр своими ближними
 //! метрами, а дальний воздух (там туман оригинала) почти не трогается.
 //!
+//! Отсечение (#102, всё плавно): лучи — только от того, что отбрасывает тень (предметы и гребни; открытый воздух без
+//! тени на луче не светится), только в конусе вокруг солнца ([`CONE_FULL`]…[`CONE_EDGE`]; кадр целиком вне конуса — прохода нет), а тень
+//! машины игрока в воздухе тает за полтора её радиуса (`own_shadow`) — иначе с камеры за машиной она шла через кадр.
+//!
 //! Марш — в половину кадра ([`FORMAT`]: r — затенённый воздух, g — освещённый, оба с фазовой функцией; b — глубина вдоль
 //! взгляда для апскейла), с неподвижным дрожанием начала шага (шум градиента Хименеса). Сведение в полный кадр —
 //! двусторонним фильтром 3×3 по глубине (шум сглаживается, край предмета не размывается на небо) и смешиванием
@@ -39,6 +43,10 @@ const DIV: u32 = 4;
 /// Затемнение кадра за полностью затенённым воздухом в сторону солнца и свечение полностью освещённого — при силе 1 (ползунок опции на 100%).
 const DARKEN: f32 = 0.8;
 const GLOW: f32 = 1.0;
+/// Конус лучей вокруг солнца, градусы (#102): ближе [`CONE_FULL`] к солнцу — в полную силу, дальше [`CONE_EDGE`] — нет,
+/// между — плавно. Кадр, весь лежащий дальше `CONE_EDGE`, проход не рисует.
+pub const CONE_FULL: f32 = 35.0;
+pub const CONE_EDGE: f32 = 75.0;
 
 /// Общее начало обоих шейдеров: полноэкранный треугольник и данные прохода.
 const COMMON: &str = r#"
@@ -50,6 +58,8 @@ struct Rays {
     color: vec4<f32>,
     // x — затемнение, y — свечение (с силой лучей кадра).
     amount: vec4<f32>,
+    // Машина игрока (#102): середина и `IntersectionRadius` (w = 0 — нет).
+    player: vec4<f32>,
 };
 
 @vertex
@@ -104,6 +114,22 @@ fn air_terrain(p: vec3<f32>) -> f32 {
     let reach = max(h.g, cell);
     let soft = max(SUN_RADIUS, cell / reach);
     return smoothstep(-soft, soft, s.y / across - (h.r - lift / reach));
+}
+
+// Насколько тень воздуха в `p` — хвост машины игрока, который надо погасить (#102): заслонитель — точка на луче к
+// солнцу на расстоянии, которое даёт глубина каскада (`q.z` точки против глубины в карте; метры — через глубину на
+// метр, строку z матрицы, как запас `SHADOW_BIAS_TEXELS`). Если он в шаре машины, тень тает от половины до полутора
+// её радиусов позади неё: у камеры, стоящей за машиной, её тень иначе тянулась через весь кадр.
+fn own_shadow(p: vec3<f32>, q: vec4<f32>, uv: vec2<f32>, index: i32) -> f32 {
+    let dims = vec2<i32>(textureDimensions(shadow_map));
+    let texel = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
+    let caster = textureLoad(shadow_map, texel, index, 0);
+    let m = g.shadow_vp[index];
+    let behind = max(q.z - caster, 0.0) / length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+    let radius = r.player.w;
+    let at = p + normalize(g.sun.xyz) * behind;
+    let inside = 1.0 - smoothstep(radius, radius * 1.25, distance(at, r.player.xyz));
+    return inside * smoothstep(radius * 0.5, radius * 1.5, behind);
 }
 
 // Хеньи — Гринстейн, доведённая до 1 в сторону солнца.
@@ -168,6 +194,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let q = q0 + qd * t;
             let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
             v = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);
+            if (v < 1.0 && r.player.w > 0.0) {
+                v = mix(v, 1.0, own_shadow(r.camera.xyz + dir * t, q, uv, index));
+            }
         }
         let sunny = air_terrain(r.camera.xyz + dir * t) * w;
         lit = lit + v * sunny;
@@ -177,13 +206,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Доли всего воздуха марша: перед близкой поверхностью воздуха мало, и затемнять почти нечем.
     let full = band(r.color.w);
     let c = dot(dir, normalize(g.sun.xyz));
-    // Тень и свет видны и сбоку от солнца (широкая фаза), к солнцу — сильнее. Свечение — там, где на луче свет
-    // чередуется с тенью (`4·l·(1 − l)`: ноль в открытом небе и в сплошной тени, наибольшее — на просвет сквозь крону);
-    // открытый воздух светится только узкой дымкой у самого солнца, иначе небо у солнца выбивается в белое.
+    // Тень и свет — только в конусе вокруг солнца (#102), к солнцу — сильнее. Свечение — там, где на луче свет
+    // чередуется с тенью предметов или гребня (доля тени — от всего воздуха: воздух в тени рельефа — тоже тень, лучи от
+    // гребней остаются, №236). Открытый воздух без тени на луче не светится (#102: нет заслонителя — нет лучей; ореол у
+    // солнца рисует небо).
+    let cone = smoothstep(CONE_EDGE_COS, CONE_FULL_COS, c);
     let l = lit / max(air, 1e-4);
-    let mixed = lit / full * smoothstep(0.0, 0.3, 1.0 - l) * (0.3 + 0.7 * hg(c, 0.6));
-    let shadowed = dark / full * (0.35 + 0.65 * hg(c, 0.5));
-    let glow = mixed + lit / full * hg(c, 0.85) * 0.06;
+    let glow = lit / full * smoothstep(0.0, 0.3, 1.0 - l) * (0.3 + 0.7 * hg(c, 0.6)) * cone;
+    let shadowed = dark / full * (0.35 + 0.65 * hg(c, 0.5)) * cone;
     let ld = select(dot(to, r.forward.xyz), SKY, sky);
     return vec4<f32>(shadowed, glow, ld, 0.0);
 }
@@ -256,6 +286,7 @@ struct Params {
     forward: [f32; 4],
     color: [f32; 4],
     amount: [f32; 4],
+    player: [f32; 4],
 }
 
 pub struct GodRays {
@@ -312,7 +343,7 @@ impl GodRays {
     /// многовыборочной, без — простой. Группа 0 марша — данные кадра (`globals_layout`).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst STEPS: u32 = {STEPS}u;\nconst DIV: i32 = {DIV};\nconst NEAR: f32 = {NEAR:.1};\nconst DECAY: f32 = {DECAY:.1};\n");
+        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst STEPS: u32 = {STEPS}u;\nconst DIV: i32 = {DIV};\nconst NEAR: f32 = {NEAR:.1};\nconst DECAY: f32 = {DECAY:.1};\nconst CONE_FULL_COS: f32 = {:.6};\nconst CONE_EDGE_COS: f32 = {:.6};\n", CONE_FULL.to_radians().cos(), CONE_EDGE.to_radians().cos());
         let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("god rays march"), entries: &[
                 depth_entry(0, samples),
                 params_entry(1),
@@ -392,7 +423,7 @@ impl GodRays {
 
     /// Лучи кадра — в `target` (сведённая цель сцены, без выборок): свечение и затемнение. `depth` — глубина сцены (с
     /// выборками, как у `new`), `heights` — сетка высот рельефа (`TerrainShadow::heights`), `globals` — группа 0 кадра, `color` — цвет света солнца, `strength` — сила лучей кадра
-    /// (1 — полная).
+    /// (1 — полная), `player` — середина и радиус машины игрока, чья тень в воздухе короткая (#102).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -408,6 +439,7 @@ impl GodRays {
         forward: glam::Vec3,
         color: glam::Vec3,
         strength: f32,
+        player: Option<(glam::Vec3, f32)>,
     ) {
         let params = Params {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -415,6 +447,7 @@ impl GodRays {
             forward: forward.extend(0.0).into(),
             color: color.extend(MARCH_LENGTH).into(),
             amount: [DARKEN * strength, GLOW * strength, 0.0, 0.0],
+            player: player.filter(|&(_, r)| r > 0.0).map_or([0.0; 4], |(c, r)| c.extend(r).into()),
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let mut cached = self.binds.borrow_mut();

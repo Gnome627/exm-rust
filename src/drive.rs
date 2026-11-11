@@ -225,10 +225,18 @@ struct Gun {
     pending_elapsed: Option<i32>,
     /// Сдвиг гнезда в осях машины: точка крепления на мятой части (`deform.rs`).
     shift: Vec3,
+    /// Множитель износа по прочности (`gunwear::factor`, №238): ставит `work_guns` каждый шаг, 1 — целое.
+    wear: f32,
 }
 
 impl Gun {
     fn charge_state(&self) -> i32 { self.charge_state_override.unwrap_or(self.charging.is_some() as i32) }
+
+    /// Темп с износом, выстрелов в минуту (№238).
+    fn firing_rate(&self) -> f32 { self.spec.firing_rate * self.wear }
+
+    /// Перезарядка с износом, секунды (№238).
+    fn recharging_time(&self) -> f32 { self.spec.recharging_time / self.wear.max(0.01) }
 
     fn set_script_state(&mut self, prop: world::GunProperty, value: i32) {
         match prop {
@@ -242,7 +250,7 @@ impl Gun {
         }
     }
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO, wear: 1.0 }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
@@ -277,7 +285,7 @@ impl Gun {
                     self.set_node_action(crate::anim::MOVE1);
                 }
             }
-        } else if self.was_shot && (self.since_shot >= 60.0 / self.spec.firing_rate.max(1e-3) || self.charging.is_some()) {
+        } else if self.was_shot && (self.since_shot >= 60.0 / self.firing_rate().max(1e-3) || self.charging.is_some()) {
             self.was_shot = false;
             self.set_node_action(crate::anim::STAND1);
         }
@@ -350,7 +358,7 @@ impl Gun {
         let Some(time) = self.charging.as_mut() else { return };
         *time += physics::STEP;
         self.saved_charge_time = *time;
-        if *time > self.spec.recharging_time {
+        if *time > self.recharging_time() {
             match self.pool.as_mut() {
                 Some(pool) => {
                     let n = (self.spec.charge_size - self.shells).min(*pool);
@@ -363,7 +371,7 @@ impl Gun {
             // Отступление от оригинала (решение пользователя 04.11.2026): первый выстрел перезаряженной обоймы темпа
             // не ждёт. У однозарядных (Шторм: `FiringRate` 20 — 3 с, `RechargingTime` 3) темп и перезарядка отсчитываются
             // от одного выстрела и равны, и у оригинала гаджет на перезарядку их не ускорял — упирался в темп.
-            self.since_shot = self.since_shot.max(60.0 / self.spec.firing_rate.max(1e-3));
+            self.since_shot = self.since_shot.max(60.0 / self.firing_rate().max(1e-3));
         }
     }
 
@@ -389,7 +397,7 @@ impl Gun {
     /// Выстрел, если подошёл темп (`Gun::_DoFire`): расход обоймы и переход к следующему дулу.
     /// Возвращает дуло, из которого вылетает снаряд: точку и направление.
     fn fire(&mut self, owner: Mat4) -> Option<(Vec3, Vec3)> {
-        if 60.0 / self.spec.firing_rate > self.since_shot {
+        if 60.0 / self.firing_rate() > self.since_shot {
             return None;
         }
         let shot = (self.fire_point(owner), self.fire_dir(owner));
@@ -4853,6 +4861,12 @@ impl Drive {
                 let p = &u.parts[u.guns[index].base];
                 p.attached() && (p.max_durability <= 0.0 || p.durability > 0.0)
             });
+            // Износ снижает характеристики (решение пользователя 11.11.2026, №238, `gunwear.rs`).
+            let wear = self.unit(who).map_or(1.0, |u| {
+                let p = &u.parts[u.guns[index].base];
+                crate::gunwear::factor(p.durability, p.max_durability)
+            });
+            self.gun_mut(who, index).wear = wear;
             let action_dist = self.gun(who, index).spec.action_dist;
             let kind = self.gun(who, index).spec.kind;
             // Залповая установка и молния сами ищут врагов вокруг.
@@ -4929,7 +4943,9 @@ impl Drive {
                     self.gun_names.len() - 1
                 }
             };
-            let shot = Shot { who, belong, damage: spec.damage, kind: spec.damage_type, gun_blast: spec.blast, shell_blast: spec.shell.blast, gun: gun_id };
+            // Износ (№238): урон попадания и урон волн выстрела × k; радиус и толчок волны — прежние.
+            let worn_blast = |b: Option<crate::game::Blast>| b.map(|b| crate::game::Blast { damage: b.damage * wear, ..b });
+            let shot = Shot { who, belong, damage: spec.damage * wear, kind: spec.damage_type, gun_blast: worn_blast(spec.blast), shell_blast: worn_blast(spec.shell.blast), gun: gun_id };
             if who == Who::Player {
                 if let Some(script) = self.script.as_ref() {
                     let mut sh = script.shared.borrow_mut();
@@ -4974,7 +4990,7 @@ impl Drive {
             match kind {
                 GunKind::Bullet => {
                     for _ in 0..spec.pellets {
-                        let way = deviate(dir, spec.grouping_angle, &mut self.seed);
+                        let way = deviate(dir, crate::gunwear::grouping_angle(spec.grouping_angle, game.death.max_grouping_angle, wear), &mut self.seed);
                         let mut hit = self.ray(who, from, way, spec.firing_range);
                         // Вода — первая на пути луча (`TraceLine` пули с водой, `CollideShellAndWater`): всплеск, пуля гаснет.
                         let wet = water_entry(&level.water, from, way, hit.map_or(spec.firing_range, |h| h.0));
@@ -8396,6 +8412,8 @@ impl Drive {
         // Куб окружения динамических отражений (№208) — над машиной игрока, без неё самой.
         let probe = self.physics.car_transform(&self.player.car).w_axis.truncate() + Vec3::Y * 1.5;
         renderer.set_env_probe((!self.player.hidden).then(|| (probe, self.player.car.body().into_raw_parts().0)));
+        // Сумеречные лучи (#102): тень машины игрока в воздухе — короткая.
+        renderer.set_rays_player((!self.player.hidden).then(|| (probe - Vec3::Y * 1.5, self.player.radius)));
         for unit in &mut self.others {
             unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
@@ -8681,7 +8699,13 @@ impl Drive {
     pub fn player_gun_summary(&self) -> Vec<String> {
         self.player.guns.iter().filter(|g| self.player.parts[g.base].attached()).map(|g| {
             let s = &g.spec;
-            format!("{} в {}: урон {:.1}, темп {:.1}/мин, дальность {:.0}, разброс {:.3}°, обойма {}, перезарядка {:.2} с", s.prototype, s.slot, s.damage * s.pellets as f32, s.firing_rate, s.firing_range, s.grouping_angle.to_degrees(), s.charge_size, s.recharging_time)
+            let p = &self.player.parts[g.base];
+            let wear = if crate::gunwear::worn(g.wear) {
+                format!("; износ: прочность {:.0} из {:.0}, ×{:.3} — урон {:.1}, темп {:.1}/мин, перезарядка {:.2} с", p.durability, p.max_durability, g.wear, s.damage * s.pellets as f32 * g.wear, g.firing_rate(), g.recharging_time())
+            } else {
+                String::new()
+            };
+            format!("{} в {}: урон {:.1}, темп {:.1}/мин, дальность {:.0}, разброс {:.3}°, обойма {}, перезарядка {:.2} с{wear}", s.prototype, s.slot, s.damage * s.pellets as f32, s.firing_rate, s.firing_range, s.grouping_angle.to_degrees(), s.charge_size, s.recharging_time)
         }).collect()
     }
 
@@ -11691,7 +11715,7 @@ impl Drive {
                     ready: !g.spec.with_charging || g.charging.is_none(),
                     charge_size: g.spec.charge_size,
                     shells: g.shells,
-                    recharging_time: g.spec.recharging_time,
+                    recharging_time: g.recharging_time(),
                     recharging: g.charging.unwrap_or(0.0),
                     with_charging: g.spec.with_charging,
                     pool: g.pool,
@@ -12710,6 +12734,36 @@ mod reload_gadget_tests {
         for gap in gaps(shots(3.0)) {
             assert!((gap - 3.0).abs() < 0.05, "{gap}");
         }
+    }
+
+    /// №238: изношенное орудие (k = 0,75 при половине прочности) стреляет реже и перезаряжается дольше. Шторм: у
+    /// целого — раз в 3 с, у изношенного — раз в 4 с; пулемёт без перезарядки в обойме — промежуток 60/(темп·k).
+    #[test]
+    fn worn_gun_fires_slower_and_reloads_longer() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let k = crate::gunwear::factor(50.0, 100.0);
+        assert_eq!(k, 0.75);
+        let gaps = |proto: &str, wear: f32| {
+            let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), proto.into())]).unwrap();
+            let g = spec.guns.iter().find(|g| g.prototype == proto).unwrap().clone();
+            let mut gun = Gun::new(&g, 0, 0);
+            gun.wear = wear;
+            let mut at = Vec::new();
+            for i in 0..(12.0 / physics::STEP) as usize {
+                gun.step();
+                if gun.can_fire(true) && gun.fire(Mat4::IDENTITY).is_some() {
+                    at.push(i as f32 * physics::STEP);
+                }
+            }
+            (g, at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>())
+        };
+        let (_, whole) = gaps("storm01", 1.0);
+        let (_, worn) = gaps("storm01", k);
+        assert!(whole.iter().all(|g| (g - 3.0).abs() < 0.05), "{whole:?}");
+        assert!(worn.iter().all(|g| (g - 4.0).abs() < 0.05), "{worn:?}");
+        let (maxim, worn) = gaps("pkt01", k);
+        let first = worn[0];
+        assert!((first - 60.0 / (maxim.firing_rate * k)).abs() < 0.02, "{first} при темпе {}", maxim.firing_rate);
     }
 
     #[test]

@@ -227,6 +227,15 @@ enum Shading {
     Ground { distance: f32 },
 }
 
+/// Общее у всех ключей кэша подвижных одной модели (`Renderer::dynamic_parts`).
+struct DynamicParts {
+    model: std::sync::Arc<gam::Model>,
+    /// Скин (уже без `SKIN_WRECK`) → материалы и номер материала логотипа.
+    skins: HashMap<usize, (Vec<MaterialGpu>, usize)>,
+    /// Буферы вершин и индексов по номеру меша модели.
+    buffers: Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>,
+}
+
 #[derive(Clone)]
 struct MeshGpu {
     vertices: wgpu::Buffer,
@@ -249,8 +258,32 @@ struct Animated {
     manual: bool,
     /// Поза костей последней выгрузки вершин: та же — пересчитывать нечего.
     uploaded: Vec<Mat4>,
-    /// Вмятины поверх позы (`Renderer::set_dynamic_dents`).
-    dents: Option<crate::deform::Dents>,
+    /// Меши под вмятинами (`Renderer::set_dynamic_dents`), смятые в покое (№242, `anim::dent_mesh`), по номеру меша в
+    /// модели (`MeshGpu::source`, переживает смену `cfg`). Поза берёт их вместо мешей модели: вмятина считается раз на
+    /// смену вмятин, а не на каждый кадр (было до 3 мс на кузов Sml3 с десятком вмятин, клип `STAND1` шевелит весь кузов).
+    dented: HashMap<usize, crate::anim::Dented>,
+    /// Вершины меша (номер в `meshes` модели GPU) в позе последней выгрузки (№241): кости модели сменились, а вершины
+    /// этого меша — нет (кузов, пока шевелятся колёса), — в буфере уже ровно нужное. Смена вмятин сбрасывает
+    /// (`apply_dents`).
+    posed: HashMap<usize, Vec<gam::Vertex>>,
+}
+
+/// Анимированные меши `meshes` (номера в модели) под вмятинами `dents`, смятые в покое: вершины покоя — через
+/// `Dents::deform`, как у неподвижных мешей, сдвиг — в оси костей (`anim::dent_mesh`). Меш, которого вмятины не
+/// задели, остаётся мешем модели.
+fn dent_animated(model: &gam::Model, meshes: impl Iterator<Item = usize>, dents: &crate::deform::Dents) -> HashMap<usize, crate::anim::Dented> {
+    let rest = crate::anim::rest_pose(model);
+    meshes
+        .filter_map(|s| {
+            let m = model.meshes.get(s)?;
+            let mut v = m.vertices.clone();
+            dents.deform(&mut v);
+            if bytemuck::cast_slice::<_, u8>(&v) == bytemuck::cast_slice::<_, u8>(&m.vertices) {
+                return None;
+            }
+            Some((s, crate::anim::dent_mesh(model, s, &rest, &v)?))
+        })
+        .collect()
 }
 
 impl Animated {
@@ -262,7 +295,7 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dents: None })
+        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dented: HashMap::new(), posed: HashMap::new() })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -284,15 +317,16 @@ impl Animated {
         if bones == self.uploaded {
             return Vec::new();
         }
-        let dents = self.dents.as_ref();
+        let (dented, posed) = (&self.dented, &mut self.posed);
         let out = self
             .meshes
             .iter()
             .filter_map(|&i| {
-                let mut v = crate::anim::deform(&self.model, gpu[i].source, &bones)?;
-                if let Some(d) = dents {
-                    d.deform(&mut v);
+                let v = crate::anim::deform(&self.model, gpu[i].source, &bones, dented.get(&gpu[i].source))?;
+                if posed.get(&i).is_some_and(|p| bytemuck::cast_slice::<_, u8>(p) == bytemuck::cast_slice::<_, u8>(&v)) {
+                    return None;
                 }
+                posed.insert(i, v.clone());
                 Some((i, v))
             })
             .collect();
@@ -689,6 +723,10 @@ pub struct Renderer {
     pub collect_effects: bool,
     /// Загруженные модели для подвижных: геометрия и материалы общие у всех экземпляров.
     dynamic_cache: HashMap<ModelKey, (Vec<MeshGpu>, Vec<MaterialGpu>, f32, std::sync::Arc<gam::Model>)>,
+    /// Под ключами `dynamic_cache` одной модели (№240): разобранный `.gam`, материалы по скину, буферы мешей. Новый
+    /// вариант повреждений (`cfg`) или скин остова берёт их отсюда — иначе каждый отбитый кусок в бою перечитывал модель
+    /// с диска и строил её заново (шаг 3–11 мс).
+    dynamic_parts: HashMap<String, DynamicParts>,
     /// Логотипы: модель, группировка → номер логотипа, логотип подвижной по её номеру.
     logos: Option<std::sync::Arc<gam::Model>>,
     belong_logos: HashMap<i32, usize>,
@@ -718,6 +756,8 @@ pub struct Renderer {
     ray: Option<raytrace::RayTrace>,
     /// Откуда снимать куб окружения и чья машина в него не идёт (`set_env_probe`).
     env_probe: Option<(Vec3, u32)>,
+    /// Машина игрока для сумеречных лучей — середина и `IntersectionRadius` (`set_rays_player`, #102).
+    rays_player: Option<(Vec3, f32)>,
     /// Конвейеры моделей собраны с лучами (`raytrace::model_source`).
     rt_shaders: bool,
     /// Кадр и глубина под улучшенной водой (`refraction.rs`).
@@ -1248,6 +1288,13 @@ impl MaterialFactory<'_> {
 
     /// То же с конфигурацией мешей (`Configuration`).
     fn model_cfg(&mut self, model: &gam::Model, skin: usize, cfg: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
+        let (materials, logo) = self.skin_materials(model, skin, shading, stats)?;
+        let meshes = self.cfg_meshes(model, cfg, materials.len(), logo, &mut Vec::new());
+        Some((meshes, materials))
+    }
+
+    /// Материалы скина модели (последним — логотип, если у модели есть его меши) и номер материала логотипа.
+    fn skin_materials(&mut self, model: &gam::Model, skin: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MaterialGpu>, usize)> {
         // Скин больше последнего — последний (`SgAnimatedModelNode::SetProperty(PROP_DM_SKIN)`).
         let skin = model.skins.get(skin.min(model.skins.len().saturating_sub(1)))?;
         let mut materials = Vec::with_capacity(skin.len() + 1);
@@ -1262,23 +1309,26 @@ impl MaterialFactory<'_> {
                 materials.push(self.material(logos, mat, shading, stats));
             }
         }
+        Some((materials, logo))
+    }
+
+    /// Меши варианта `cfg` (`Configuration`). Буферы исходных мешей берутся из `buffers` (по номеру меша модели) и
+    /// заводятся там, где их нет: варианты повреждений одной модели делят их, как экземпляры одного ключа кэша (№240).
+    fn cfg_meshes(&mut self, model: &gam::Model, cfg: usize, materials: usize, logo: usize, buffers: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>) -> Vec<MeshGpu> {
+        buffers.resize(model.meshes.len(), None);
         let visible = model.visible_cfg(cfg);
-        let meshes = model
+        model
             .meshes
             .iter()
             .zip(&visible)
             .enumerate()
             .map(|(source, (mesh, &v))| (source, mesh, v, if mesh.logo { logo } else { mesh.material }))
-            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials.len())
-            .map(|(source, mesh, _, material)| MeshGpu {
-                vertices: vertex_buffer(self.device, &mesh.vertices),
-                indices: index_buffer(self.device, &mesh.indices),
-                index_count: mesh.indices.len() as u32,
-                material,
-                source,
+            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials)
+            .map(|(source, mesh, _, material)| {
+                let (vertices, indices) = buffers[source].get_or_insert_with(|| (vertex_buffer(self.device, &mesh.vertices), index_buffer(self.device, &mesh.indices))).clone();
+                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source }
             })
-            .collect();
-        Some((meshes, materials))
+            .collect()
     }
 
     /// Материал модели в видеопамяти: диффуз, у `Skinned` — детали и карта параметров, флаги шейдера.
@@ -1931,6 +1981,7 @@ impl Renderer {
             effect_events: Vec::new(),
             collect_effects: false,
             dynamic_cache: HashMap::new(),
+            dynamic_parts: HashMap::new(),
             logos,
             belong_logos,
             dynamic_logo: HashMap::new(),
@@ -1963,6 +2014,7 @@ impl Renderer {
             env_cube,
             ray,
             env_probe: None,
+            rays_player: None,
             rt_shaders: false,
             refraction,
             stats,
@@ -2117,6 +2169,11 @@ impl Renderer {
     /// идут — это машина игрока. `None` — машины нет (главное меню): из камеры.
     pub fn set_env_probe(&mut self, probe: Option<(Vec3, u32)>) {
         self.env_probe = probe;
+    }
+
+    /// Машина игрока (середина, `IntersectionRadius`), чья тень в воздухе сумеречных лучей короткая (#102); `None` — нет.
+    pub fn set_rays_player(&mut self, player: Option<(Vec3, f32)>) {
+        self.rays_player = player;
     }
 
     /// Отражения ещё набираются (куб окружения снят не целиком, BLAS лучей собраны не все): снимок дорисовывает кадры.
@@ -2321,11 +2378,10 @@ impl Renderer {
                         }
                     };
                     if let Some(bones) = it.bones.as_ref() {
+                        // Смятые в покое, как у подвижной в мире (`Animated::dented`).
+                        let dented = dents.map(|d| dent_animated(model, mine.iter().map(|g| g.source).filter(|s| moving.contains(s)), d)).unwrap_or_default();
                         for g in mine.iter().filter(|g| moving.contains(&g.source)) {
-                            if let Some(mut v) = crate::anim::deform(model, g.source, bones) {
-                                if let Some(d) = dents {
-                                    d.deform(&mut v);
-                                }
+                            if let Some(v) = crate::anim::deform(model, g.source, bones, dented.get(&g.source)) {
                                 self.queue.write_buffer(&g.vertices, 0, bytemuck::cast_slice(&v));
                             }
                         }
@@ -2491,12 +2547,18 @@ impl Renderer {
     fn cached(&mut self, game: &Game, key: &ModelKey) -> Option<()> {
         let (model_id, skin, cfg) = (key.0.as_str(), key.1, key.2);
         if !self.dynamic_cache.contains_key(key) {
-            let file = game.model_file(model_id)?;
-            let mut model = match loader::take_model(&file) {
-                Some(m) => m.ok()?,
-                None => gam::Model::load(&file).ok()?,
-            };
-            submarine_clip_speed(game, model_id, &mut model);
+            if !self.dynamic_parts.contains_key(model_id) {
+                let file = game.model_file(model_id)?;
+                let mut model = match loader::take_model(&file) {
+                    Some(m) => m.ok()?,
+                    None => gam::Model::load(&file).ok()?,
+                };
+                submarine_clip_speed(game, model_id, &mut model);
+                let parts = DynamicParts { model: std::sync::Arc::new(model), skins: HashMap::new(), buffers: Vec::new() };
+                self.dynamic_parts.insert(model_id.to_string(), parts);
+            }
+            let parts = self.dynamic_parts.get_mut(model_id)?;
+            let model = parts.model.clone();
             let skin = if skin == SKIN_WRECK { game.wreck_skin(model_id, model.skins.len()) } else { skin };
             let mut factory = MaterialFactory {
                 grass: &self.grass_press,
@@ -2509,9 +2571,14 @@ impl Renderer {
                 textures: &mut self.textures,
                 logos: self.logos.as_deref(),
             };
-            let (meshes, materials) = factory.model_cfg(&model, skin, cfg, Shading::Lit, &mut self.stats)?;
+            if !parts.skins.contains_key(&skin) {
+                let built = factory.skin_materials(&model, skin, Shading::Lit, &mut self.stats)?;
+                parts.skins.insert(skin, built);
+            }
+            let (materials, logo) = parts.skins[&skin].clone();
+            let meshes = factory.cfg_meshes(&model, cfg, materials.len(), logo, &mut parts.buffers);
             let radius = model_radius(&model);
-            self.dynamic_cache.insert(key.clone(), (meshes, materials, radius, std::sync::Arc::new(model)));
+            self.dynamic_cache.insert(key.clone(), (meshes, materials, radius, model));
         }
         Some(())
     }
@@ -2677,8 +2744,12 @@ impl Renderer {
         let d = &mut self.dynamic[handle];
         let animated: Vec<usize> = d.anim.as_ref().map(|a| a.meshes.clone()).unwrap_or_default();
         if let Some(a) = d.anim.as_mut() {
-            a.dents = dents.cloned();
+            a.dented = match dents {
+                Some(dents) => dent_animated(model, a.meshes.iter().filter_map(|&i| d.meshes.get(i).map(|m| m.source)), dents),
+                None => HashMap::new(),
+            };
             a.uploaded.clear();
+            a.posed.clear();
             a.upload(&self.queue, &d.meshes);
         }
         for (i, mesh) in d.meshes.iter_mut().enumerate() {
@@ -3050,7 +3121,7 @@ impl Renderer {
             }
             n.info = a.info;
             n.manual = a.manual;
-            n.dents = a.dents;
+            n.dented = a.dented;
             Some(Box::new(n))
         });
         let d = &mut self.dynamic[handle];
@@ -3581,7 +3652,8 @@ impl Renderer {
         let (layout, repeat, clamp) = (&self.material_layout, &self.repeat_sampler, &self.clamp_sampler);
         let models = self.models.iter_mut().chain(self.dynamic.iter_mut()).chain(self.grass.iter_mut()).flat_map(|m| m.materials.iter_mut());
         let cached = self.dynamic_cache.values_mut().flat_map(|c| c.1.iter_mut());
-        for m in models.chain(cached) {
+        let parts = self.dynamic_parts.values_mut().flat_map(|p| p.skins.values_mut()).flat_map(|s| s.0.iter_mut());
+        for m in models.chain(cached).chain(parts) {
             m.bind_group.rebuild(device, layout, repeat, clamp);
         }
         for b in self.roads.iter_mut().chain(self.cliffs.iter_mut()) {
@@ -3710,10 +3782,15 @@ impl Renderer {
 
     /// Сумеречные лучи кадра: цвет света солнца погоды (доведённый до яркости 1, как у диска солнца в `sky.wgsl`) и сила,
     /// или `None` — лучей нет: опция выключена, солнце за горизонтом, теней погоды нет. Сила — доля теней в плавной
-    /// смене времени суток; в ненастье втрое слабее (как солнце на небе), у горизонта гаснут.
-    fn god_rays_color(&self) -> Option<(Vec3, f32)> {
+    /// смене времени суток; в ненастье втрое слабее (как солнце на небе), у горизонта гаснут. Кадр, весь лежащий дальше
+    /// `godrays::CONE_EDGE` от солнца (угол взгляда минус полудиагональ обзора), лучей не рисует: там их и так нет (#102).
+    fn god_rays_color(&self, camera: &Camera, aspect: f32) -> Option<(Vec3, f32)> {
         let sun = self.sun_dir.normalize_or_zero();
         if !self.graphics.god_rays || !self.shadows_on || sun.y <= 0.0 {
+            return None;
+        }
+        let half_diagonal = ((camera.fov_y().to_radians() * 0.5).tan() * (1.0 + aspect * aspect).sqrt()).atan();
+        if camera.forward().dot(sun).clamp(-1.0, 1.0).acos() - half_diagonal > godrays::CONE_EDGE.to_radians() {
             return None;
         }
         let horizon = (sun.y / 0.12).clamp(0.0, 1.0);
@@ -4321,7 +4398,7 @@ impl Renderer {
         }
         // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
         // берёт и их. Без теней погоды (ночь, ненастье) каскадов нет — нет и лучей.
-        let rays = self.god_rays_color();
+        let rays = self.god_rays_color(&camera, aspect);
         self.god_rays.ensure(&self.device, rays.is_some().then_some(self.size));
         if let Some((color, strength)) = rays {
             let out = if post_on {
@@ -4332,7 +4409,7 @@ impl Renderer {
                 target
             };
             let vp = camera.view_proj(aspect);
-            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength);
+            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength, self.rays_player);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "сумеречные лучи");
             }

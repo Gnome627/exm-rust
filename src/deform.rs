@@ -169,38 +169,40 @@ impl Dents {
 
     /// Смещение точки части.
     pub fn offset(&self, p: Vec3) -> Vec3 {
-        let mut d = Vec3::ZERO;
-        for dent in &self.list {
-            let r = p - dent.center;
-            let t2 = r.length_squared() / (dent.radius * dent.radius);
-            if t2 >= 1.0 {
-                continue;
-            }
-            // Рябь жести: ±25% по точке, неподвижная на детали; у мятой складками — сильнее.
-            let k = bump(t2);
-            let w = 1.0 + (0.25 + 0.35 * dent.fold) * (r.x * 11.0 + r.z * 7.0).sin() * (r.y * 9.0 - r.x * 5.0).sin();
-            d += dent.push * k * w;
-            if dent.fold > 0.0 {
-                d += fold(dent, r) * k;
-            }
-        }
-        d.clamp_length_max(self.limit)
+        offset_in(&self.list, self.limit, p)
     }
 
     /// Вершины меша под вмятинами: место и нормаль (нормаль — по смещённым соседним точкам касательной плоскости).
+    /// Считаются только вмятины, чей шар задевает рамку вершин меша (№241): остальные дают точкам меша ровно ноль
+    /// (`t2 >= 1`) — итог тот же побитно, порядок сложения прежний. Анимированный меш мнётся так же в покое, один раз на
+    /// смену вмятин (№242, `anim::dent_mesh`).
     pub fn deform(&self, vertices: &mut [gam::Vertex]) {
         const E: f32 = 0.03;
+        let Some(first) = vertices.first() else { return };
+        let (mut lo, mut hi) = (Vec3::from(first.pos), Vec3::from(first.pos));
+        for v in vertices.iter() {
+            let p = Vec3::from(v.pos);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        // Точки нормали отстоят от вершины на `E`; запас порога — чтобы округление не отбросило касающуюся вмятину.
+        let (lo, hi) = (lo - Vec3::splat(E), hi + Vec3::splat(E));
+        let near: Vec<Dent> = self.list.iter().filter(|d| (d.center.clamp(lo, hi) - d.center).length_squared() < d.radius * d.radius * 1.001 + 1e-6).copied().collect();
+        if near.is_empty() {
+            return;
+        }
+        let offset = |p: Vec3| offset_in(&near, self.limit, p);
         for v in vertices {
             let p = Vec3::from(v.pos);
-            let d = self.offset(p);
+            let d = offset(p);
             if d.length_squared() < 1e-10 {
                 continue;
             }
             let n = Vec3::from(v.normal);
             if let Some(n) = n.try_normalize() {
                 let (t1, t2) = n.any_orthonormal_pair();
-                let a = t1 * E + self.offset(p + t1 * E) - d;
-                let b = t2 * E + self.offset(p + t2 * E) - d;
+                let a = t1 * E + offset(p + t1 * E) - d;
+                let b = t2 * E + offset(p + t2 * E) - d;
                 if let Some(m) = a.cross(b).try_normalize() {
                     v.normal = (if m.dot(n) < 0.0 { -m } else { m }).into();
                 }
@@ -208,6 +210,26 @@ impl Dents {
             v.pos = (p + d).into();
         }
     }
+}
+
+/// Смещение точки от вмятин `list` (`Dents::offset`).
+fn offset_in(list: &[Dent], limit: f32, p: Vec3) -> Vec3 {
+    let mut d = Vec3::ZERO;
+    for dent in list {
+        let r = p - dent.center;
+        let t2 = r.length_squared() / (dent.radius * dent.radius);
+        if t2 >= 1.0 {
+            continue;
+        }
+        // Рябь жести: ±25% по точке, неподвижная на детали; у мятой складками — сильнее.
+        let k = bump(t2);
+        let w = 1.0 + (0.25 + 0.35 * dent.fold) * (r.x * 11.0 + r.z * 7.0).sin() * (r.y * 9.0 - r.x * 5.0).sin();
+        d += dent.push * k * w;
+        if dent.fold > 0.0 {
+            d += fold(dent, r) * k;
+        }
+    }
+    d.clamp_length_max(limit)
 }
 
 /// Коробка корпуса части после вмятин: середина и полуразмеры в осях машины. `local` — место части в машине. Каждая
@@ -276,6 +298,57 @@ pub fn read(rt: &crate::formats::xml::Element) -> Dents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Отбор вмятин по рамке меша (№241) не меняет ни одного бита: сверка с полным перебором `offset` на мешах, задетых
+    /// вмятинами целиком (мелком и большом), краем и не задетых вовсе.
+    #[test]
+    fn deform_culling_is_exact() {
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut dents = Dents::new(Vec3::new(1.2, 0.8, 2.0));
+        for _ in 0..MAX_DENTS {
+            let c = Vec3::new(rnd() * 4.0 - 2.0, rnd() * 3.0 - 1.5, rnd() * 6.0 - 3.0);
+            dents.add(c, Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.3, 0.2 + rnd() * 0.8, if rnd() > 0.5 { rnd() } else { 0.0 });
+        }
+        for (shift, size, count) in [(Vec3::ZERO, 2.0, 400), (Vec3::ZERO, 3.0, 4103), (Vec3::new(1.5, 0.0, 2.5), 0.4, 400), (Vec3::new(0.0, 9.0, 0.0), 0.5, 400)] {
+            let mut verts: Vec<gam::Vertex> = (0..count)
+                .map(|_| gam::Vertex {
+                    pos: (shift + Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * size).into(),
+                    normal: Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalize_or(Vec3::Y).into(),
+                    uv: [0.0; 2],
+                    color: [0; 4],
+                    uv1: [0.0; 2],
+                })
+                .collect();
+            let mut full = verts.clone();
+            // Прежний `deform`: все вмятины для каждой точки.
+            const E: f32 = 0.03;
+            for v in &mut full {
+                let p = Vec3::from(v.pos);
+                let d = dents.offset(p);
+                if d.length_squared() < 1e-10 {
+                    continue;
+                }
+                let n = Vec3::from(v.normal);
+                if let Some(n) = n.try_normalize() {
+                    let (t1, t2) = n.any_orthonormal_pair();
+                    let a = t1 * E + dents.offset(p + t1 * E) - d;
+                    let b = t2 * E + dents.offset(p + t2 * E) - d;
+                    if let Some(m) = a.cross(b).try_normalize() {
+                        v.normal = (if m.dot(n) < 0.0 { -m } else { m }).into();
+                    }
+                }
+                v.pos = (p + d).into();
+            }
+            dents.deform(&mut verts);
+            for (a, b) in verts.iter().zip(&full) {
+                assert_eq!((a.pos.map(f32::to_bits), a.normal.map(f32::to_bits)), (b.pos.map(f32::to_bits), b.normal.map(f32::to_bits)), "сдвиг {shift}");
+            }
+        }
+    }
 
     #[test]
     fn dent_is_limited_and_local() {

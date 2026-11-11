@@ -323,6 +323,9 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
     let name = |id: &str| prefix(loc(ui, id));
     let units = |id: &str, u: &str| prefix(with_units(ui, id, u));
     let gun = is_gun(class);
+    // Износ орудия (решение пользователя 11.11.2026, №238, `gunwear.rs`): числа — как в бою, сниженное — красным.
+    let k = if gun { crate::gunwear::factor(cur, max) } else { 1.0 };
+    let worn = |whole: String, now: String| if now != whole { format!("@{COLOR_RED:08x}{now}") } else { now };
     let text = match prop {
         Prop::FullName => return None,
         Prop::Armor if is_part(class) => format!("{}{}/{}", units("Armor", "CurMax"), cur as i32, max as i32),
@@ -336,9 +339,12 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
             }
             let attr = game.prototype_attr(gun_proto(world, proto), "DamageType").unwrap_or("");
             let kind = if attr.is_empty() { Some("Piercing") } else { DAMAGE_TYPES.iter().find(|d| d.0 == attr).map(|d| d.1) };
-            format!("{}{}", prefix(format!("{} ({})", loc(ui, "Damage"), loc(ui, kind.unwrap_or("")))), damage as i32)
+            format!("{}{}", prefix(format!("{} ({})", loc(ui, "Damage"), loc(ui, kind.unwrap_or("")))), worn((damage as i32).to_string(), ((damage * k) as i32).to_string()))
         }
-        Prop::FiringRate if gun => format!("{}{}", units("FiringRate", "ShotInMinute"), gun_num(world, obj, proto, affix::FIRING_RATE) as i32),
+        Prop::FiringRate if gun => {
+            let rate = gun_num(world, obj, proto, affix::FIRING_RATE);
+            format!("{}{}", units("FiringRate", "ShotInMinute"), worn((rate as i32).to_string(), ((rate * k) as i32).to_string()))
+        }
         Prop::FiringRange if gun => format!("{}{}", units("FiringRange", "Meter"), gun_num(world, obj, proto, affix::FIRING_RANGE) as i32),
         Prop::Price => {
             let price = price_smart(game, world, ctx, obj);
@@ -384,7 +390,7 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
             let per_shell = game.prototype_f32(gun_proto(world, proto), "ReChargingTimePerShell").unwrap_or(0.0);
             let time = shells as f32 * per_shell + gun_num(world, obj, proto, affix::RECHARGING_TIME);
             let precision = game.config_str("guiFloatPrecision").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(0, 10) as usize;
-            format!("{}{time:.precision$}", units("RechargingTime", "Secunde"))
+            format!("{}{}", units("RechargingTime", "Secunde"), worn(format!("{time:.precision$}"), format!("{:.precision$}", time / k)))
         }
         Prop::RepositoryCapacity if class == "Basket" => format!("{}{}", name("BasketCapacity"), world.items.basket_capacity(proto)),
         Prop::Description => return Some(Row { prop, flags: ROW_SPACED, text: loc(ui, &format!("{proto}_diz")) }),
@@ -416,7 +422,9 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
         Prop::Accuracy => {
             // `help::GetGunAccuracy`: точность есть только у пулемётов, у прочих — 100.
             let accuracy = if class == "BulletLauncher" { affix::get(world, obj, affix::ACCURACY).clamp(0.0, 100.0) } else { 100.0 };
-            format!("{}{}", units("Accuracy", "percent"), accuracy as i32)
+            // Износ — только у пулемётов: разброс есть только у них (как в бою, `gunwear::grouping_angle`).
+            let now = if class == "BulletLauncher" { accuracy * k } else { accuracy };
+            format!("{}{}", units("Accuracy", "percent"), worn((accuracy as i32).to_string(), (now as i32).to_string()))
         }
         // `CompoundGunPrototypeInfo::GetFiringType` — тип первой половинки.
         Prop::FiringType if gun => format!("{}{}", name("GunType"), loc(ui, firing_type(game, gun_proto(world, proto)).unwrap_or(""))),
@@ -525,6 +533,40 @@ mod tests {
     use super::*;
     use crate::combat::Rand;
     use crate::world::Counter;
+
+    /// №238: у изношенного пулемёта урон, темп, точность ниже, перезарядка дольше — числа × k (k = 0,75 при половине
+    /// прочности) и красным; у целого — прежние строки без цвета.
+    #[test]
+    fn worn_gun_rows_are_lower_and_red() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut world = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
+        let parts = HashMap::new();
+        let ctx = Context { town: None, vehicle: None, vehicle_proto: "", parts: &parts, money: 0 };
+        let gun = world.create("pkt01");
+        assert_eq!(world.get(gun).unwrap().class, "BulletLauncher");
+        let max = world.get(gun).unwrap().health.expect("прочность орудия").1;
+        let text = |w: &World, p: Prop| row(&ui, &game, w, &ctx, gun, p).map(|r| r.text).unwrap_or_default();
+        let props = [Prop::Damage, Prop::FiringRate, Prop::Accuracy, Prop::RechargingTime];
+        let red = format!("@{COLOR_RED:08x}");
+        let whole: Vec<String> = props.iter().map(|&p| text(&world, p)).collect();
+        assert!(whole.iter().all(|t| !t.is_empty() && !t.contains(&red)), "{whole:?}");
+        world.get_mut(gun).unwrap().health = Some((max * 0.5, max));
+        // Около 0,75: недостача — целыми единицами ремонта (№245).
+        let k = crate::gunwear::factor(max * 0.5, max);
+        assert!((k - 0.75).abs() < 0.03, "{k}");
+        let worn: Vec<String> = props.iter().map(|&p| text(&world, p)).collect();
+        let num = |t: &str| t.replace(&red, " ").rsplit(|c: char| !(c.is_ascii_digit() || c == '.')).find(|s| !s.is_empty()).unwrap().parse::<f32>().unwrap();
+        for (i, (a, b)) in whole.iter().zip(&worn).enumerate() {
+            assert!(b.contains(&red), "{b}");
+            let (a, b) = (num(a), num(b));
+            if props[i] == Prop::RechargingTime {
+                assert!((b - a / k).abs() < 0.02, "перезарядка {a} -> {b}");
+            } else {
+                assert!((b - (a * k).floor()).abs() <= 1.0, "{:?} {a} -> {b}", props[i]);
+            }
+        }
+    }
 
     /// Прилавок орудий Южного: у орудия с аффиксом имя — приставка в форме прототипа и имя, цена —
     /// почём город продаёт; у гаджета — описание и тип.

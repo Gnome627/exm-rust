@@ -500,7 +500,7 @@ fn fog_color_dir(dir: vec3<f32>) -> vec3<f32> {
     return mix(g.fog.rgb, tint, 0.4 * m);
 }
 
-// С сеткой (`fog_froxel`) цвет — такой, что `mix(c, fog_color, fog_amount)` даёт то же, что `apply_fog`.
+// С сеткой цвет — такой, что `mix(c, fog_color, fog_amount)` даёт то же, что `apply_fog`.
 fn fog_color(world: vec3<f32>) -> vec3<f32> {
     let v = fog_volume_at(world);
     if (v.a >= 0.0) {
@@ -509,25 +509,27 @@ fn fog_color(world: vec3<f32>) -> vec3<f32> {
     return fog_color_dir(world - g.camera.xyz);
 }
 
-// `fog_color` со светом фонарей в воздухе, посчитанным заранее (трава — по вершине).
+// `fog_color` со светом фонарей в воздухе, посчитанным заранее (трава — по вершине). Свет — поверх края тумана, как в
+// `apply_fog`: `mix(c, F, A) + glow = mix(c, F + glow/A, A)`.
 fn fog_color_glow(world: vec3<f32>, glow: vec3<f32>) -> vec3<f32> {
-    var v = fog_volume_at(world);
+    let v = fog_volume_at(world);
     if (v.a >= 0.0) {
-        v = vec4<f32>(v.rgb + glow, v.a);
         let r2 = fog_range(world) * fog_range(world);
         let haze = 1.0 - v.a * (1.0 - r2);
-        return (v.rgb * (1.0 - r2) + fog_color_dir(world - g.camera.xyz) * r2) / max(haze, 1.0e-4);
+        return (v.rgb * (1.0 - r2) + fog_color_dir(world - g.camera.xyz) * r2 + glow) / max(haze, 1.0e-4);
     }
     return fog_color_dir(world - g.camera.xyz);
 }
 
-// Туман «Ультра»: свет воздуха до точки и доля, что доходит сквозь него, — поверх тот же край тумана погоды
-// (`range²`, как у «Объёмного»: к концу тумана всё в нём, отсечение кадра прежнее).
+// Туман «Ультра»: свет воздуха до точки (сетка `froxel.rs`: rgb — свет воздуха, a — доля, что доходит) и поверх тот же
+// край тумана погоды (`range²`, как у «Объёмного»: к концу тумана всё в нём, отсечение кадра прежнее); свет фонарей и
+// фар в воздухе (`air_glow`) — поверх, свой край тумана у каждого источника. Точка вне кадра (отражение лучом за краем
+// экрана) — сетки нет (a < 0), туман по формуле «Объёмного».
 fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let v = fog_froxel(world);
+    let v = fog_volume_at(world);
     if (v.a >= 0.0) {
         let r = fog_range(world);
-        return mix(color * v.a + v.rgb, fog_color_dir(world - g.camera.xyz), r * r);
+        return mix(color * v.a + v.rgb, fog_color_dir(world - g.camera.xyz), r * r) + air_glow(world);
     }
     return mix(color, fog_color(world), fog_amount(world));
 }
@@ -538,17 +540,6 @@ const FROXEL_NEAR: f32 = 0.5;
 // Край тумана погоды по расстоянию: 0 — у начала, 1 — у конца.
 fn fog_range(world: vec3<f32>) -> f32 {
     return clamp((length(world - g.camera.xyz) - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
-}
-
-// Сетка воздуха в точке (`froxel.rs`) со светом фонарей и фар в воздухе до неё (`air_glow`): rgb — свет воздуха до
-// неё, a — доля, что доходит. Нет опции или точка вне кадра (отражение лучом за краем экрана) — a < 0, туман по
-// формуле «Объёмного». Без производных.
-fn fog_froxel(world: vec3<f32>) -> vec4<f32> {
-    let v = fog_volume_at(world);
-    if (v.a < 0.0) {
-        return v;
-    }
-    return vec4<f32>(v.rgb + air_glow(world), v.a);
 }
 
 // Рассеяние воздуха для света фонарей и фар, на метр, и ореол `h²/(d² + h²)` у источника, м: огни и фары (в конусе
@@ -568,6 +559,9 @@ const AIR_SAMPLES_SPOT: u32 = 2u;
 // Ореол вдоль луча интегрируется точно: выборки — равномерно по `atan` (по значимости ореола), в каждой — окно радиуса,
 // пятно фары, тень источника (одна выборка) и затухание от камеры; ослабление туманом — до ближайшей к источнику точки.
 // Клочьев шума у света нет (у сетки они множили его, в среднем на 1).
+// Край тумана погоды (`range²`) — у каждого источника по расстоянию до него (№246), а не у точки: иначе ореол
+// фонаря зависел от того, что за ним, — на дальнем хребте у конца тумана гас, на небе не считался вовсе, и свет
+// обрывался по силуэту. Поэтому `apply_fog` кладёт его поверх края тумана, а не внутри смеси.
 fn air_glow(world: vec3<f32>) -> vec3<f32> {
     let count = u32(g.lights.x);
     let ray = world - g.camera.xyz;
@@ -630,9 +624,19 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
             let win = 1.0 - k * k;
             light = light + color * (win * win * ff * air_light_visibility(i, p));
         }
-        sum = sum + light * (part * through);
+        let rr = clamp((clamp(t0, 0.0, len) - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
+        sum = sum + light * (part * through * (1.0 - rr * rr));
     }
     return sum * AIR_LIGHT;
+}
+
+// Свет фонарей и фар в воздухе на фоне неба (№246): поверхности за куполом нет, луч — до конца затухания света
+// (`g.lights.z`, дальше ореола нет). Только туман «Ультра» с источниками в кадре: иначе небо его не платит.
+fn air_glow_sky(dir: vec3<f32>) -> vec3<f32> {
+    if (g.fog_opts.x < 1.5 || g.lights.x < 0.5) {
+        return vec3<f32>(0.0);
+    }
+    return air_glow(g.camera.xyz + normalize(dir) * g.lights.z);
 }
 
 // Доля света источника `i` в точке воздуха — одна выборка его карты теней (сравнение и так берёт четыре текселя), как
