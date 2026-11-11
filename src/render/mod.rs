@@ -756,6 +756,8 @@ pub struct Renderer {
     ray: Option<raytrace::RayTrace>,
     /// Откуда снимать куб окружения и чья машина в него не идёт (`set_env_probe`).
     env_probe: Option<(Vec3, u32)>,
+    /// Машина игрока для сумеречных лучей — середина и `IntersectionRadius` (`set_rays_player`, #102).
+    rays_player: Option<(Vec3, f32)>,
     /// Конвейеры моделей собраны с лучами (`raytrace::model_source`).
     rt_shaders: bool,
     /// Кадр и глубина под улучшенной водой (`refraction.rs`).
@@ -2012,6 +2014,7 @@ impl Renderer {
             env_cube,
             ray,
             env_probe: None,
+            rays_player: None,
             rt_shaders: false,
             refraction,
             stats,
@@ -2166,6 +2169,11 @@ impl Renderer {
     /// идут — это машина игрока. `None` — машины нет (главное меню): из камеры.
     pub fn set_env_probe(&mut self, probe: Option<(Vec3, u32)>) {
         self.env_probe = probe;
+    }
+
+    /// Машина игрока (середина, `IntersectionRadius`), чья тень в воздухе сумеречных лучей короткая (#102); `None` — нет.
+    pub fn set_rays_player(&mut self, player: Option<(Vec3, f32)>) {
+        self.rays_player = player;
     }
 
     /// Отражения ещё набираются (куб окружения снят не целиком, BLAS лучей собраны не все): снимок дорисовывает кадры.
@@ -3774,10 +3782,15 @@ impl Renderer {
 
     /// Сумеречные лучи кадра: цвет света солнца погоды (доведённый до яркости 1, как у диска солнца в `sky.wgsl`) и сила,
     /// или `None` — лучей нет: опция выключена, солнце за горизонтом, теней погоды нет. Сила — доля теней в плавной
-    /// смене времени суток; в ненастье втрое слабее (как солнце на небе), у горизонта гаснут.
-    fn god_rays_color(&self) -> Option<(Vec3, f32)> {
+    /// смене времени суток; в ненастье втрое слабее (как солнце на небе), у горизонта гаснут. Кадр, весь лежащий дальше
+    /// `godrays::CONE_EDGE` от солнца (угол взгляда минус полудиагональ обзора), лучей не рисует: там их и так нет (#102).
+    fn god_rays_color(&self, camera: &Camera, aspect: f32) -> Option<(Vec3, f32)> {
         let sun = self.sun_dir.normalize_or_zero();
         if !self.graphics.god_rays || !self.shadows_on || sun.y <= 0.0 {
+            return None;
+        }
+        let half_diagonal = ((camera.fov_y().to_radians() * 0.5).tan() * (1.0 + aspect * aspect).sqrt()).atan();
+        if camera.forward().dot(sun).clamp(-1.0, 1.0).acos() - half_diagonal > godrays::CONE_EDGE.to_radians() {
             return None;
         }
         let horizon = (sun.y / 0.12).clamp(0.0, 1.0);
@@ -4385,7 +4398,7 @@ impl Renderer {
         }
         // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
         // берёт и их. Без теней погоды (ночь, ненастье) каскадов нет — нет и лучей.
-        let rays = self.god_rays_color();
+        let rays = self.god_rays_color(&camera, aspect);
         self.god_rays.ensure(&self.device, rays.is_some().then_some(self.size));
         if let Some((color, strength)) = rays {
             let out = if post_on {
@@ -4396,7 +4409,7 @@ impl Renderer {
                 target
             };
             let vp = camera.view_proj(aspect);
-            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength);
+            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength, self.rays_player);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "сумеречные лучи");
             }
