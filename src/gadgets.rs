@@ -167,64 +167,95 @@ pub fn recalc(world: &mut World, vehicle: i32) {
 
 /// Правки гаджета частям после смены части (`Vehicle::SetPartByName`: со старой — снять, на новую — наложить).
 pub fn part_changed(world: &mut World, vehicle: i32, old: Option<i32>, new: Option<i32>) {
-    for (_, g) in of(world, vehicle) {
+    let gs: Vec<i32> = of(world, vehicle).into_values().collect();
+    // Сложный процент (№239): снимая со старой части, «прочие» — ещё не снятые; кладя на новую — уже положенные.
+    for (i, &g) in gs.iter().enumerate() {
         let Some(proto) = world.get(g).map(|e| e.prototype.clone()) else { continue };
         if let Some(o) = old {
-            apply_to_part(world, &proto, o, false);
+            apply_to_part(world, vehicle, &gs[i + 1..], &proto, o, false);
         }
+    }
+    for (i, &g) in gs.iter().enumerate() {
+        let Some(proto) = world.get(g).map(|e| e.prototype.clone()) else { continue };
         if let Some(n) = new {
-            apply_to_part(world, &proto, n, true);
+            apply_to_part(world, vehicle, &gs[..i], &proto, n, true);
         }
     }
 }
 
-/// `GadgetPrototypeInfo::ApplyToVehicle`.
+/// `GadgetPrototypeInfo::ApplyToVehicle`. Прочие гаджеты машины (для сложного процента) — все, кроме этого: при
+/// установке он уже в гнезде, при снятии — уже вынут.
 fn apply(world: &mut World, vehicle: i32, gadget: i32, enable: bool) {
     let Some(proto) = world.get(gadget).map(|e| e.prototype.clone()) else { return };
+    let others: Vec<i32> = of(world, vehicle).into_values().filter(|&g| g != gadget).collect();
     let mods = world.gadget_db.mods.get(&proto.to_ascii_lowercase()).cloned().unwrap_or_default();
     for m in mods.iter().filter(|m| matches!(m.target, Target::Vehicle)) {
-        apply_obj(world, vehicle, m, enable);
+        apply_obj(world, vehicle, &others, vehicle, m, enable);
     }
     for (_, part) in world.parts_of(vehicle) {
-        apply_to_part(world, &proto, part, enable);
+        apply_to_part(world, vehicle, &others, &proto, part, enable);
     }
 }
 
 /// `GadgetPrototypeInfo::ApplyToVp`: правки по типу ресурса части и по типу стрельбы орудия (у составного — его
 /// орудиям).
-fn apply_to_part(world: &mut World, gadget_proto: &str, part: i32, enable: bool) {
+fn apply_to_part(world: &mut World, vehicle: i32, others: &[i32], gadget_proto: &str, part: i32, enable: bool) {
     let mods = world.gadget_db.mods.get(&gadget_proto.to_ascii_lowercase()).cloned().unwrap_or_default();
-    let Some(e) = world.get(part) else { return };
-    let (proto, class) = (e.prototype.clone(), e.class.clone());
-    let res = world.items.resource_of(&proto).map(str::to_string);
-    for m in &mods {
-        match &m.target {
-            Target::Resource(r) => {
-                if res.as_deref().is_some_and(|x| world.items.resources.kind_of(x, r)) {
-                    apply_obj(world, part, m, enable);
-                }
-            }
-            Target::Firing(f) => {
-                if crate::affix::GUN_CLASSES.contains(&class.as_str()) {
-                    if world.gadget_db.firing.get(&proto.to_ascii_lowercase()) == Some(f) {
-                        apply_obj(world, part, m, enable);
-                    }
-                } else if class == "CompoundGun" {
-                    let compound_firing = world.items.compound_parts(&proto).first().and_then(|(_, p)| world.gadget_db.firing.get(&p.to_ascii_lowercase())).cloned();
-                    if compound_firing.as_ref() == Some(f) {
-                        // Половинки боя читают свойства общего гнезда (`apply_part_values`).
-                        apply_obj(world, part, m, enable);
-                    }
-                }
-            }
-            Target::Vehicle => {}
+    for m in mods.iter().filter(|m| !matches!(m.target, Target::Vehicle)) {
+        if fits(world, m, part, vehicle) {
+            apply_obj(world, vehicle, others, part, m, enable);
         }
     }
 }
 
-/// `ModificationInfo::ApplyToObj`: множитель — прибавка доли значения прототипа (у наибольшей прочности и
+/// Касается ли правка объекта: машины — правка машины; части — по типу ресурса части и по типу стрельбы орудия (у
+/// составной установки — первой половинки; половинки боя читают свойства общего гнезда, `apply_part_values`).
+fn fits(world: &World, m: &Mod, obj: i32, vehicle: i32) -> bool {
+    let Some(e) = world.get(obj) else { return false };
+    match &m.target {
+        Target::Vehicle => obj == vehicle,
+        Target::Resource(r) => world.items.resource_of(&e.prototype).is_some_and(|x| world.items.resources.kind_of(x, r)),
+        Target::Firing(f) => {
+            let firing = if crate::affix::GUN_CLASSES.contains(&e.class.as_str()) {
+                world.gadget_db.firing.get(&e.prototype.to_ascii_lowercase())
+            } else if e.class == "CompoundGun" {
+                world.items.compound_parts(&e.prototype).first().and_then(|(_, p)| world.gadget_db.firing.get(&p.to_ascii_lowercase()))
+            } else {
+                None
+            };
+            firing == Some(f)
+        }
+    }
+}
+
+/// Правки гаджетов `gadgets` свойству `id` объекта: произведение множителей `1 + доля` и сумма прибавок.
+fn stacked(world: &World, vehicle: i32, gadgets: &[i32], obj: i32, class: &str, id: u8) -> (f32, f32) {
+    let (mut factor, mut add) = (1.0, 0.0);
+    for &g in gadgets {
+        let Some(gp) = world.get(g).map(|x| x.prototype.to_ascii_lowercase()) else { continue };
+        for m in world.gadget_db.mods.get(&gp).into_iter().flatten() {
+            if crate::affix::property_id(class, &m.property) != Some(id) || !fits(world, m, obj, vehicle) {
+                continue;
+            }
+            if m.add {
+                add += m.value;
+            } else {
+                factor *= 1.0 + m.value;
+            }
+        }
+    }
+    (factor, add)
+}
+
+/// `ModificationInfo::ApplyToObj`: множитель — доля значения прототипа (у наибольшей прочности и
 /// наибольшего здоровья текущее растёт в той же доле), прибавка — к значению (и к текущему).
-fn apply_obj(world: &mut World, obj: i32, m: &Mod, enable: bool) {
+///
+/// Отступление от оригинала (решение пользователя 11.11.2026, №239): множители гаджетов — сложным процентом.
+/// У оригинала каждый прибавлял долю прототипа, и три гаджета −40% перезарядки давали −120% (мгновенная
+/// перезарядка). Теперь правка гаджетов в сумме — `база · (Π(1 + доля) − 1)`: эта правка добавляет
+/// `база · П · доля`, где П — произведение множителей прочих гаджетов на свойстве (`others`), и итог не зависит
+/// от порядка установки и снятия.
+fn apply_obj(world: &mut World, vehicle: i32, others: &[i32], obj: i32, m: &Mod, enable: bool) {
     use crate::affix::{get, set, DURABILITY, HEALTH, MAX_DURABILITY, MAX_HEALTH};
     let Some((proto, class)) = property_target(world, obj, &m.property) else { return };
     let Some(id) = crate::affix::property_id(&class, &m.property) else {
@@ -243,7 +274,8 @@ fn apply_obj(world: &mut World, obj: i32, m: &Mod, enable: bool) {
     let sign = if enable { 1.0 } else { -1.0 };
     let old = get(world, obj, id);
     let new = if !m.add {
-        let new = base * m.value * sign + old;
+        let (factor, _) = stacked(world, vehicle, others, obj, &class, id);
+        let new = base * factor * m.value * sign + old;
         if let Some(p) = paired.filter(|_| old.abs() > 0.000_01) {
             let other = new * (get(world, obj, p) / old);
             set(world, obj, p, other);
@@ -272,29 +304,14 @@ fn property_target(world: &World, obj: i32, property: &str) -> Option<(String, S
 }
 
 /// Значение свойства без правок гаджетов машины (`GetBasePropertyValFromObjImpl`): из значения вычитается каждая
-/// применимая правка (множитель — доля значения прототипа).
+/// применимая правка (множители — сложным процентом от значения прототипа, №239).
 pub fn base_value(world: &World, vehicle: i32, obj: i32, id: u8) -> f32 {
-    let mut value = crate::affix::get(world, obj, id);
+    let value = crate::affix::get(world, obj, id);
     let Some((proto, class)) = property_target(world, obj, crate::affix::property_name(id)) else { return value };
     let base = crate::affix::default(world, &proto, id).map_or(0.0, |d| d.0);
-    let res = world.items.resource_of(&proto).map(str::to_string);
-    for (_, g) in of(world, vehicle) {
-        let Some(gp) = world.get(g).map(|x| x.prototype.to_ascii_lowercase()) else { continue };
-        for m in world.gadget_db.mods.get(&gp).into_iter().flatten() {
-            if crate::affix::property_id(&class, &m.property) != Some(id) {
-                continue;
-            }
-            let fits = match &m.target {
-                Target::Vehicle => obj == vehicle,
-                Target::Resource(r) => res.as_deref().is_some_and(|x| world.items.resources.kind_of(x, r)),
-                Target::Firing(f) => world.gadget_db.firing.get(&proto.to_ascii_lowercase()) == Some(f),
-            };
-            if fits {
-                value -= if m.add { m.value } else { m.value * base };
-            }
-        }
-    }
-    value
+    let gs: Vec<i32> = of(world, vehicle).into_values().collect();
+    let (factor, add) = stacked(world, vehicle, &gs, obj, &class, id);
+    value - base * (factor - 1.0) - add
 }
 
 /// Гнездо гаджета в окне: `GADGET<номер>`.
