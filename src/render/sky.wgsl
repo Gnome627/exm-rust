@@ -97,7 +97,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let color = (g.vsky.rgb * g.sky.rgb * 2.0 + s.rgb) * c.a + c.rgb;
         let a = max(in.alpha, s.a * c.a);
         if (g.fog_opts.x > 0.5) {
-            return vec4<f32>(mix(fog_color_dir(in.dir), color, a), 1.0);
+            return vec4<f32>(mix(fog_color_dir(in.dir), color, a) + air_glow_sky(in.dir), 1.0);
         }
         return vec4<f32>(color, a);
     }
@@ -107,7 +107,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     if (g.fog_opts.x > 0.5) {
         // Объёмный туман светлее к солнцу, а фон кадра — ровный цвет тумана: край купола растворяется в цвете тумана
         // своего направления, иначе у горизонта шов с далёкой землёй.
-        return vec4<f32>(mix(fog_color_dir(in.dir), tex * g.sky.rgb * 2.0 + s.rgb, a), 1.0);
+        // Свет фонарей и фар в воздухе перед небом (туман «Ультра», №246): у поверхностей его кладёт `apply_fog`.
+        return vec4<f32>(mix(fog_color_dir(in.dir), tex * g.sky.rgb * 2.0 + s.rgb, a) + air_glow_sky(in.dir), 1.0);
     }
     return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, a);
 }
