@@ -3,7 +3,9 @@
 //!
 //! Воздух маршем луча по каскадам солнечных теней (`globals.wgsl`, привязки 3–4 группы 0): из каждой точки кадра луч
 //! идёт от камеры вдоль взгляда до поверхности (у неба — на [`MARCH_LENGTH`]), и в [`STEPS`] точках каскад отвечает,
-//! освещён ли там воздух. Рельеф каскадов не пишет (его тени — в лайтмапе), поэтому лучи дают только предметы.
+//! освещён ли там воздух. Рельеф каскадов не пишет (его тени — в лайтмапе); при переопределённом солнце тень рельефа
+//! под него (№233) марш спрашивает у текстуры горизонта (`air_terrain`, №236): воздух за гребнем не светится и не
+//! темнит, лучи дают предметы на солнце и сами гребни.
 //!
 //! Чистая прибавка рассеянного света (как у физической дымки) заливает кадр белёсой пеленой, а полос почти не видно:
 //! на открытом месте весь воздух на солнце. Поэтому иначе: **затенённый воздух гасит то, что за ним** (за кроной, стеной,
@@ -67,6 +69,42 @@ fn unproject(uv: vec2<f32>, d: f32) -> vec3<f32> {
 const MARCH: &str = r#"
 @group(1) @binding(0) var depth: DEPTH_TYPE;
 @group(1) @binding(1) var<uniform> r: Rays;
+// Сетка высот рельефа (`TerrainShadow::heights`): подъём точки воздуха над землёй.
+@group(1) @binding(2) var heights: texture_2d<f32>;
+
+// Высота земли — по тем же треугольникам, что рельеф отрисовки и физики (как `height_at` в `terrainshadow.rs`);
+// `q` — в клетках сетки.
+fn ground_at(q: vec2<f32>) -> f32 {
+    let n = i32(textureDimensions(heights).x);
+    let c = clamp(vec2<i32>(floor(q)), vec2<i32>(0), vec2<i32>(n - 2));
+    let f = clamp(q - vec2<f32>(c), vec2<f32>(0.0), vec2<f32>(1.0));
+    let h00 = textureLoad(heights, c, 0).r;
+    let h10 = textureLoad(heights, c + vec2<i32>(1, 0), 0).r;
+    let h01 = textureLoad(heights, c + vec2<i32>(0, 1), 0).r;
+    if (f.x + f.y <= 1.0) {
+        return h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
+    }
+    let h11 = textureLoad(heights, c + vec2<i32>(1, 1), 0).r;
+    return h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
+}
+
+// Тень рельефа в точке воздуха (№236): `terrain_sun`, но горизонт — у точки, а не у земли под ней: гребень, давший
+// горизонт, из точки на `подъём` выше виден ниже на `подъём / расстояние до гребня`. Без этого тень гребня в воздухе
+// стояла бы столбами над своим краем на земле. Без тени рельефа (солнце «Из погоды») — 1.
+fn air_terrain(p: vec3<f32>) -> f32 {
+    let n = textureDimensions(terrain_horizon).x;
+    let s = g.sun.xyz;
+    let across = length(s.xz);
+    if (n < 2u || across < 1.0e-4) {
+        return 1.0;
+    }
+    let cell = g.params.x / f32(n);
+    let h = textureSampleLevel(terrain_horizon, lightmap_sampler, p.xz / g.params.x + vec2<f32>(0.5 / f32(n)), 0.0);
+    let lift = max(p.y - ground_at(p.xz / cell), 0.0);
+    let reach = max(h.g, cell);
+    let soft = max(SUN_RADIUS, cell / reach);
+    return smoothstep(-soft, soft, s.y / across - (h.r - lift / reach));
+}
 
 // Хеньи — Гринстейн, доведённая до 1 в сторону солнца.
 fn hg(c: f32, k: f32) -> f32 {
@@ -93,7 +131,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Шум градиента Хименеса: соседние точки начинают шаг со сдвигом, фильтр сведения их усредняет.
     let jitter = fract(52.9829189 * fract(dot(pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     // Точки чаще у камеры (t = len·f²): ближние тени крупнее на экране.
+    // Воздух в тени рельефа (№236) — ни освещённый, ни «тёмная плита»: поверхности за ним уже темнит тень рельефа
+    // (`ground_visibility`, `sun_visibility`), и долина в тени горы иначе темнела бы второй раз. Он не светится и не
+    // гасит — лучи от гребня дают освещённые просветы рядом с его тенью, а предметы в тени горы лучей не дают.
     var lit = 0.0;
+    var dark = 0.0;
     var air = 0.0;
     // Точка луча в осях каскада линейна по `t`, а каскад вдоль луча только растёт (глубина — `t·dot(dir, forward)`):
     // матрица каскада и поиск его — при смене каскада, а не на каждом шаге (№197). Освещён ли воздух в точке — одна
@@ -127,7 +169,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
             v = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);
         }
-        lit = lit + v * w;
+        let sunny = air_terrain(r.camera.xyz + dir * t) * w;
+        lit = lit + v * sunny;
+        dark = dark + (1.0 - v) * sunny;
         air = air + w;
     }
     // Доли всего воздуха марша: перед близкой поверхностью воздуха мало, и затемнять почти нечем.
@@ -138,7 +182,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // открытый воздух светится только узкой дымкой у самого солнца, иначе небо у солнца выбивается в белое.
     let l = lit / max(air, 1e-4);
     let mixed = lit / full * smoothstep(0.0, 0.3, 1.0 - l) * (0.3 + 0.7 * hg(c, 0.6));
-    let shadowed = max(air - lit, 0.0) / full * (0.35 + 0.65 * hg(c, 0.5));
+    let shadowed = dark / full * (0.35 + 0.65 * hg(c, 0.5));
     let glow = mixed + lit / full * hg(c, 0.85) * 0.06;
     let ld = select(dot(to, r.forward.xyz), SKY, sky);
     return vec4<f32>(shadowed, glow, ld, 0.0);
@@ -227,7 +271,7 @@ pub struct GodRays {
     params: wgpu::Buffer,
     /// Группы марша, размытия и сведения и виды глубины и малого кадра, по которым они собраны (№197: группа стоит
     /// процессору 10–25 мкс, а виды меняются только со сменой размера или MSAA).
-    binds: std::cell::RefCell<Option<(wgpu::TextureView, wgpu::TextureView, [wgpu::BindGroup; 3])>>,
+    binds: std::cell::RefCell<Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, [wgpu::BindGroup; 3])>>,
 }
 
 fn rays_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
@@ -269,7 +313,17 @@ impl GodRays {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
         let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst STEPS: u32 = {STEPS}u;\nconst DIV: i32 = {DIV};\nconst NEAR: f32 = {NEAR:.1};\nconst DECAY: f32 = {DECAY:.1};\n");
-        let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("god rays march"), entries: &[depth_entry(0, samples), params_entry(1)] });
+        let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("god rays march"), entries: &[
+                depth_entry(0, samples),
+                params_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
+        });
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("god rays composite"),
             entries: &[
@@ -337,7 +391,7 @@ impl GodRays {
     }
 
     /// Лучи кадра — в `target` (сведённая цель сцены, без выборок): свечение и затемнение. `depth` — глубина сцены (с
-    /// выборками, как у `new`), `globals` — группа 0 кадра, `color` — цвет света солнца, `strength` — сила лучей кадра
+    /// выборками, как у `new`), `heights` — сетка высот рельефа (`TerrainShadow::heights`), `globals` — группа 0 кадра, `color` — цвет света солнца, `strength` — сила лучей кадра
     /// (1 — полная).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -347,6 +401,7 @@ impl GodRays {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
+        heights: &wgpu::TextureView,
         globals: &wgpu::BindGroup,
         inv_view_proj: glam::Mat4,
         camera: glam::Vec3,
@@ -363,11 +418,15 @@ impl GodRays {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let mut cached = self.binds.borrow_mut();
-        if cached.as_ref().is_none_or(|(d, v, _)| d != depth || *v != self.view) {
+        if cached.as_ref().is_none_or(|(d, v, h, _)| d != depth || *v != self.view || h != heights) {
             let march_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("god rays march"),
                 layout: &self.march_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: self.params.as_entire_binding() }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(heights) },
+                ],
             });
             let bind = |label, rays: &wgpu::TextureView| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -380,9 +439,9 @@ impl GodRays {
                     ],
                 })
             };
-            *cached = Some((depth.clone(), self.view.clone(), [march_bind, bind("god rays blur", &self.view), bind("god rays composite", &self.blurred)]));
+            *cached = Some((depth.clone(), self.view.clone(), heights.clone(), [march_bind, bind("god rays blur", &self.view), bind("god rays composite", &self.blurred)]));
         }
-        let [march_bind, blur_bind, composite_bind] = cached.as_ref().map(|c| c.2.clone()).unwrap();
+        let [march_bind, blur_bind, composite_bind] = cached.as_ref().map(|c| c.3.clone()).unwrap();
         drop(cached);
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         for (label, view, load, pipeline, binds) in [

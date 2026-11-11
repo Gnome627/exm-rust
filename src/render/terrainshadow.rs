@@ -189,6 +189,12 @@ impl TerrainShadow {
             .create_view(&Default::default())
     }
 
+    /// Сетка высот рельефа (`R32Float`, вершины через `CELL`): сумеречные лучи по ней поднимают горизонт к точке
+    /// воздуха (`godrays.rs`, №236).
+    pub fn heights(&self) -> &wgpu::TextureView {
+        &self.heights
+    }
+
     /// Текстура для привязки 21 группы 0.
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
