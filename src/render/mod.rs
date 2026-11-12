@@ -4031,14 +4031,15 @@ impl Renderer {
         let vol_shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
         self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
-        // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье небо — сплошь
-        // тучи, пятен нет: выключены, солнце и так притушено.
+        // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
+        // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
+        // пропадают. x — доля проявления, w — сила опции (`cloud_light`: плотное облако гасит солнце целиком при любой).
         let cloud_power = crate::graphics::CLOUD_SHADOWS[(self.graphics.cloud_shadows as usize).min(crate::graphics::CLOUD_SHADOWS.len() - 1)];
         let low_sun = ((sun_dir.y - 0.08) / 0.17).clamp(0.0, 1.0);
-        self.globals.clouds[0] = if self.shadows_on && !self.inclement { cloud_power * low_sun * self.globals.blend[2] } else { 0.0 };
+        self.globals.clouds[0] = if self.shadows_on && cloud_power > 0.0 { low_sun * self.globals.blend[2] } else { 0.0 };
         // С опцией узор купола привязан к миру (решение пользователя 05.11.2026) — и ночью, и в ненастье, чтобы небо не
-        // прыгало при смене погоды; без опции — как у оригинала, за камерой.
-        self.globals.clouds[3] = (cloud_power > 0.0) as u8 as f32;
+        // прыгало при смене погоды (`clouds.w > 0`); без опции — как у оригинала, за камерой.
+        self.globals.clouds[3] = cloud_power;
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let improved = self.graphics.lights == crate::graphics::Lights::Improved;

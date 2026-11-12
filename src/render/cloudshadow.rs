@@ -40,7 +40,22 @@ pub fn density(sky: &dds::Texture) -> dds::Texture {
     }
     let mean = white.iter().sum::<f32>() / white.len() as f32;
     let spread = (white.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / white.len() as f32).sqrt().max(MIN_SPREAD);
-    let raw: Vec<f32> = white.iter().map(|&v| smoothstep(LOW, HIGH, (v - mean) / spread)).collect();
+    // Порог от средней находит облака на синем небе, а сплошной слой туч (дождь, гроза) — «средний» везде, и тени не
+    // выходило вовсе (№254). Где чистого неба в текстуре нет, плотность — покрытие разбора объёмных облаков
+    // (`vclouds::analyze`: у сплошного слоя 0,7…1), с той же долей «небо видно», что и у них.
+    // Карта разбора — той же стороны.
+    const _: () = assert!(super::vclouds::MAP_SIDE == SIDE);
+    let (cover, parsed) = super::vclouds::analyze(sky);
+    let cover = &cover.mips[0];
+    let raw: Vec<f32> = white
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let spots = smoothstep(LOW, HIGH, (v - mean) / spread);
+            let solid = cover[i * 4 + 3] as f32 / 255.0;
+            solid + (spots - solid) * parsed.seen
+        })
+        .collect();
     // Размытие коробкой с повтором по краям — небо повторяется, тень тоже.
     let blurred = blur(&raw, n, BLUR);
     let mut out = Vec::with_capacity(n * n * 4);
