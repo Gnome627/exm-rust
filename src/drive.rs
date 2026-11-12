@@ -208,6 +208,10 @@ struct Gun {
     /// SetChargeState допускает любое целое; таймер сохраняется и при выключенной перезарядке.
     charge_state_override: Option<i32>,
     saved_charge_time: f32,
+    /// Перезарядка началась выстрелом (`Gun::BeginReCharge` из `_DoFire`) — для звука `PlaySoundOnRechargeWeapon`;
+    /// забирает шаг боя. Подсчёт «перезаряжающихся стало больше» её не видит: при зажатом огне прежняя перезарядка
+    /// кончается и новая начинается в одном шаге (№253).
+    recharge_began: bool,
     /// Из какого дула следующий выстрел; счётчик пуль до трассера; сколько ракет залпа осталось.
     muzzle: usize,
     tracer: u32,
@@ -250,7 +254,7 @@ impl Gun {
         }
     }
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO, wear: 1.0 }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, recharge_began: false, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO, wear: 1.0 }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
@@ -408,6 +412,7 @@ impl Gun {
             } else if self.pool.is_none_or(|p| p > 0) {
                 self.charging = Some(0.0);
                 self.saved_charge_time = 0.0;
+                self.recharge_began = true;
             }
         }
         self.since_shot = 0.0;
@@ -7956,7 +7961,6 @@ impl Drive {
         // камера летает сама, а орудия держат прежний угол к корпусу.
         let drives = drives && !self.net_cine_on();
         let pointing = drives && !self.cinematic_mode();
-        let charging_before = self.player.guns.iter().filter(|g| g.charging.is_some()).count();
         let scripted = self.script.as_ref().and_then(|s| {
             let sh = s.shared.borrow();
             let id = self.entity_of(Who::Player)?;
@@ -7965,9 +7969,12 @@ impl Drive {
             point.map(|(_, p)| p).or(target)
         });
         self.work_guns(game, level, Who::Player, chassis, scripted.filter(|_| alive).or_else(|| (alive && pointing).then_some(self.aim)), alive && (scripted.is_some() || (self.input.firing && drives)), None);
-        // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon`.
-        if self.player.guns.iter().filter(|g| g.charging.is_some()).count() > charging_before {
-            self.recharge_sound = true;
+        // `Gun::BeginReCharge` у машины игрока → `PlaySoundOnRechargeWeapon` — на каждое начало, даже если прежняя
+        // перезарядка кончилась в этом же шаге.
+        for g in &mut self.player.guns {
+            if std::mem::take(&mut g.recharge_began) {
+                self.recharge_sound = true;
+            }
         }
         lap(3, &mut self.prof);
 
@@ -12742,6 +12749,29 @@ mod reload_gadget_tests {
         for gap in gaps(shots(3.0)) {
             assert!((gap - 3.0).abs() < 0.05, "{gap}");
         }
+    }
+
+    /// №253: при зажатом огне Шторм кончает перезарядку и начинает новую в одном шаге — число перезаряжающихся орудий
+    /// не растёт, но каждая новая перезарядка отмечена (`recharge_began`) и звук `S_RECHARGE_WEAPON` просится.
+    #[test]
+    fn held_fire_marks_every_reload() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "storm01".into())]).unwrap();
+        let mut g = spec.guns.iter().find(|g| g.prototype == "storm01").unwrap().clone();
+        g.recharging_time = 2.4;
+        let mut gun = Gun::new(&g, 0, 0);
+        let (mut shots, mut marks, mut same_step) = (0, 0, 0);
+        for _ in 0..(10.0 / physics::STEP) as usize {
+            let before = gun.charging.is_some();
+            gun.step();
+            if gun.can_fire(true) && gun.fire(Mat4::IDENTITY).is_some() {
+                shots += 1;
+                same_step += usize::from(before && gun.charging.is_some());
+            }
+            marks += usize::from(std::mem::take(&mut gun.recharge_began));
+        }
+        assert!(same_step > 0, "перезарядка не перекрылась в шаге — тест ничего не проверяет");
+        assert_eq!(marks, shots);
     }
 
     /// №238: изношенное орудие (k = 0,75 при половине прочности) стреляет реже и перезаряжается дольше. Шторм: у
