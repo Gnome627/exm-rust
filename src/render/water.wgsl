@@ -1,5 +1,5 @@
 // Вода: плоские квадраты по тайлам 32x32 на своём уровне. Пока без волн и отражений.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var big_wave: texture_2d<f32>;
 @group(1) @binding(2) var small_wave: texture_2d<f32>;
@@ -186,8 +186,23 @@ struct VsOut {
 @vertex
 fn vs(@location(0) pos: vec3<f32>) -> VsOut {
     var out: VsOut;
-    out.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    out.world = pos;
+    var world = pos;
+    if (w.clock.y > 0.5) {
+        // На мелководье и на границе карты волна затухает: прибой и внешнее море остаются состыкованы.
+        let edge = min(min(pos.x, pos.z), min(g.params.x - pos.x, g.params.x - pos.z));
+        let fade = smoothstep(0.0, 16.0, edge) * smoothstep(0.0, 3.0, water_depth(pos));
+        let t = w.motion.x;
+        // Длинные независимые колебания меняют фазу гребней: регулярная решётка не проступает на расстоянии.
+        let warp = 1.2 * sin(dot(pos.xz, vec2<f32>(0.025, -0.034)) + t * 0.17);
+        let a = sin(dot(pos.xz, vec2<f32>(0.19, 0.11)) - t * 2.5 + warp);
+        let b = sin(dot(pos.xz, vec2<f32>(-0.10, 0.23)) - t * 3.2 - warp * 0.6);
+        let c = sin(dot(pos.xz, vec2<f32>(0.08, -0.14)) - t * 1.8 + 1.7);
+        let d = sin(dot(pos.xz, vec2<f32>(-0.16, -0.07)) - t * 2.1 + 3.1);
+        let strength = smoothstep(0.0, 0.8, w.motion.y);
+        world.y += fade * strength * (0.27 * a + 0.14 * b + 0.16 * c + 0.10 * d);
+    }
+    out.clip = g.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
     return out;
 }
 
@@ -211,7 +226,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let improved_slope = (original_slope * 0.65 + detail * w.heights.x * 0.035 * close) * smoothstep(0.0, 1.5, depth);
     // Наклон ряби от объектов — нормаль высот (−dh/dx, −dh/dz).
     let ripple = select(vec3<f32>(0.0), ripple_at(in.world.xz), w.clock.y > 0.5);
-    let slope = select(original_slope, improved_slope, w.clock.y > 0.5) - ripple.yz;
+    // Наклон самой поверхности добавляется к нормалям ряби, чтобы освещение следовало геометрии.
+    let geometric = cross(dpdx(in.world), dpdy(in.world));
+    let geometric_slope = -geometric.xz / select(-max(abs(geometric.y), 0.0001), max(abs(geometric.y), 0.0001), geometric.y >= 0.0);
+    let slope = select(original_slope, improved_slope + geometric_slope, w.clock.y > 0.5) - ripple.yz;
     let normal = normalize(vec3<f32>(slope.x, 1.0, slope.y));
     let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(view, normal), 0.0, 1.0), 5.0);
     let deep = vec3<f32>(0.10, 0.20, 0.22) * min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb);
@@ -219,7 +237,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let ray = reflect(-view, normal);
     var env = sky_env(ray, in.world);
     if (g.options.z > 1.5) {
-        let planar = w.heights.z > 0.5 && abs(in.world.y - w.heights.w) < 0.12;
+        let planar = w.heights.z > 0.5 && abs(in.world.y - w.heights.w) < 0.65;
         if (planar) {
             let clip = g.view_proj * vec4<f32>(in.world, 1.0);
             let uv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);

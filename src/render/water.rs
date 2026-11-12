@@ -10,6 +10,7 @@ pub struct Waves {
     pub heights: [f32; 2],
     pub sizes: [f32; 2],
     pub course: f32,
+    pub speed: f32,
     pub specular: [f32; 2],
 }
 
@@ -19,6 +20,7 @@ impl Default for Waves {
             heights: [0.0; 2],
             sizes: [0.0; 2],
             course: 0.0,
+            speed: 0.0,
             specular: [0.005, 200.0],
         }
     }
@@ -32,6 +34,7 @@ impl Waves {
             heights: [f("waterWaveHSmall", 0.0), f("waterWaveHBig", 0.0)],
             sizes: [f("waterWaveSizeSmall", 0.0), f("waterWaveSizeBig", 0.0)],
             course: f("waterCourseAngle", 0.0),
+            speed: f("waterSpeed", 0.0).clamp(0.0, 2.0),
             specular: [
                 f("waterSpecularS", d.specular[0]),
                 f("waterSpecularM", d.specular[1]),
@@ -51,6 +54,8 @@ struct Params {
     surf: [f32; 4],
     // Рябь от объектов (`ripples.rs`): угол сетки (x, z), 1 / размер сетки, есть ли рябь.
     ripple: [f32; 4],
+    // Накопленная фаза и сглаженная скорость волн погоды.
+    motion: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +116,8 @@ pub struct WaterPass {
     layers: Vec<Layer>,
     waves: Waves,
     seconds: f32,
+    wave_phase: f32,
+    wave_speed: f32,
     cells: Vec<Vec3>,
     /// Середины и полуразмеры всех кусков воды (тайлы и продление за краем) — отбор камерой (`screen_rect`).
     tiles: Vec<(Vec3, glam::Vec2)>,
@@ -162,11 +169,10 @@ impl WaterPass {
                     wgpu::TextureViewDimension::D2,
                     wgpu::TextureSampleType::Float { filterable: true },
                 ),
-                texture_entry(
-                    4,
-                    wgpu::TextureViewDimension::D2,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                ),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..texture_entry(4, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: false })
+                },
                 texture_entry(
                     6,
                     wgpu::TextureViewDimension::D2,
@@ -322,6 +328,8 @@ impl WaterPass {
             layers,
             waves,
             seconds: 0.0,
+            wave_phase: 0.0,
+            wave_speed: waves.speed,
             cells: level
                 .water
                 .levels
@@ -438,7 +446,7 @@ impl WaterPass {
                     buffers,
                     cull: false,
                     blend: true,
-                    bias: false,
+                    bias: label == "прибой",
                     underlay: false,
                     coverage: None,
                 },
@@ -462,6 +470,10 @@ impl WaterPass {
     }
 
     pub fn weather(&mut self, waves: Waves, seconds: f32) {
+        let dt = (seconds - self.seconds).clamp(0.0, 1.0);
+        // Накопленная фаза не скачет при смене погоды; сила меняется плавно.
+        self.wave_speed += (waves.speed - self.wave_speed) * (1.0 - (-dt / 3.0).exp());
+        self.wave_phase += dt * self.wave_speed;
         self.waves = waves;
         self.seconds = seconds;
     }
@@ -516,6 +528,7 @@ impl WaterPass {
             sizes: [w.sizes[0], w.sizes[1], w.course.cos(), w.course.sin()],
             surf: [1.0, 0.0, 192.0 / 255.0, 0.0],
             ripple: if improved { self.ripples.params() } else { [0.0; 4] },
+            motion: [self.wave_phase, self.wave_speed, 0.0, 0.0],
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
         // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.

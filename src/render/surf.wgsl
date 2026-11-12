@@ -1,5 +1,5 @@
 // Полосы прибоя: ReBuildShoresVb, DrawShoresLayer и surf.fx оригинала.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var foam_tex: texture_2d<f32>;
 @group(1) @binding(2) var unused_tex: texture_2d<f32>;
@@ -20,7 +20,8 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>
 }
 @fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(select(in.uv.x, 1.0 - abs(1.0 - (in.uv.x - 2.0 * floor(in.uv.x / 2.0))), w.clock.y > 0.5), in.uv.y);
-    let tex = textureSample(foam_tex, foam_sampler, uv);
+    // Производные до зеркального повторения: на шве разворот U не должен выбирать грубый mip.
+    let tex = textureSampleGrad(foam_tex, foam_sampler, uv, dpdx(in.uv), dpdy(in.uv));
     let edge = select(in.edge, smoothstep(0.0, 0.8, in.edge), w.clock.y > 0.5);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
     return vec4<f32>(apply_fog(tex.rgb * light, in.world), tex.a * edge * w.surf.z);

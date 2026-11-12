@@ -4656,9 +4656,15 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32
             }
             let y = level_q as f32 * WATER_STEP;
             let (x0, z0) = (col as f32 * TILE, row as f32 * TILE);
-            let (x1, z1) = (x0 + TILE, z0 + TILE);
-            for (x, z) in [(x0, z0), (x0, z1), (x1, z0), (x1, z0), (x0, z1), (x1, z1)] {
-                vertices.extend_from_slice(&[x, y, z]);
+            // Вершины через 4 м позволяют шейдеру приподнимать поверхность волн.
+            for dz in 0..8 {
+                for dx in 0..8 {
+                    let (x, z) = (x0 + dx as f32 * TILE / 8.0, z0 + dz as f32 * TILE / 8.0);
+                    let (x1, z1) = (x + TILE / 8.0, z + TILE / 8.0);
+                    for (vx, vz) in [(x, z), (x, z1), (x1, z), (x1, z), (x, z1), (x1, z1)] {
+                        vertices.extend_from_slice(&[vx, y, vz]);
+                    }
+                }
             }
         }
     }
