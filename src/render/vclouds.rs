@@ -53,11 +53,13 @@ pub struct Sky {
     pub clear: [f32; 3],
     /// Толщина слоя, доля высоты купола.
     pub thickness: f32,
+    /// Насколько в текстуре видно чистое небо (0 — сплошной слой туч, 1 — облака на синем небе).
+    pub seen: f32,
 }
 
 impl Sky {
     /// Без разбора (карта — плотность теней, объёмных облаков нет).
-    pub const NONE: Sky = Sky { clear: [0.5; 3], thickness: THIN };
+    pub const NONE: Sky = Sky { clear: [0.5; 3], thickness: THIN, seen: 1.0 };
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -179,7 +181,7 @@ pub fn analyze(sky: &dds::Texture) -> (dds::Texture, Sky) {
     let soft = blur(&raw, n, 4, 2);
     let cloudiness = soft.chunks(4).map(|p| p[3]).sum::<f32>() / (n * n) as f32;
     let bytes: Vec<u8> = soft.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
-    let stats = Sky { clear, thickness: THIN + (THICK - THIN) * cloudiness.clamp(0.0, 1.0) };
+    let stats = Sky { clear, thickness: THIN + (THICK - THIN) * cloudiness.clamp(0.0, 1.0), seen: sky_seen };
     (dds::Texture::from_rgba(MAP_SIDE, MAP_SIDE, bytes), stats)
 }
 
