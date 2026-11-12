@@ -10426,7 +10426,14 @@ impl Drive {
             let center = if lo.x <= hi.x { (lo + hi) * 0.5 } else { rg.origin.w_axis.truncate() };
             if std::env::var_os("EXM_DEBUG_RAGDOLL").is_some() && (self.clock * 60.0).round() as u64 % 60 == 0 {
                 let ground = level.terrain.height(center.x, center.z);
-                println!("кукла {r} ({}): середина {center:.2?} над землёй {:.2} размах {:.2?} тел {} якорей {} включена {}", rg.model_name, center.y - ground, hi - lo, rg.members.len(), rg.extras.len(), rg.enabled);
+                // Наибольшая скорость звена и самое глубокое под рельефом (№251: провода «летают»).
+                let (mut fast, mut deep) = (0.0f32, 0.0f32);
+                for m in rg.members.iter().filter(|m| m.1) {
+                    let p = self.physics.body_transform(m.0).w_axis.truncate();
+                    fast = fast.max(self.physics.body_velocities(m.0).0.length());
+                    deep = deep.max(level.terrain.height(p.x, p.z) - p.y);
+                }
+                println!("кукла {r} ({}): середина {center:.2?} над землёй {:.2} размах {:.2?} тел {} якорей {} включена {} быстрейшее звено {fast:.1} м/с глубже всех под землёй {deep:.2}", rg.model_name, center.y - ground, hi - lo, rg.members.len(), rg.extras.len(), rg.enabled);
             }
             if rg.enabled {
                 let pose = crate::ragdoll::pose(&rg.model, &bodies, rg.origin, &rg.splines);
