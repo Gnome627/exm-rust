@@ -19,10 +19,15 @@ pub const PARALLAX_RADIUS: f32 = 40.0;
 const AXES: [(Vec3, Vec3); 6] = [(Vec3::X, Vec3::Y), (Vec3::NEG_X, Vec3::Y), (Vec3::Y, Vec3::NEG_Z), (Vec3::NEG_Y, Vec3::Z), (Vec3::Z, Vec3::Y), (Vec3::NEG_Z, Vec3::Y)];
 
 pub struct EnvCube {
-    /// Куб для выборки (привязка 14 группы 0 кадра).
+    /// Куб для выборки (привязка 14 группы 0 кадра) — последний снятый целиком (№250).
     pub view: wgpu::TextureView,
     /// Пустой куб 1×1: в группе 0 самих граней (куб не читает себя) и без динамических отражений.
     pub dummy: wgpu::TextureView,
+    /// Рабочий куб, в который снимаются грани круга, и показываемый: по концу круга рабочий копируется в показываемый.
+    /// Показывать грани по мере съёмки нельзя (№250): за круг машина уезжает, грани сняты из разных точек, а поправка
+    /// параллакса — от одной; отражение рядом стоящего дёргалось при каждой смене грани.
+    work: wgpu::Texture,
+    shown: wgpu::Texture,
     faces: Vec<wgpu::TextureView>,
     depth: wgpu::TextureView,
     format: wgpu::TextureFormat,
@@ -35,10 +40,11 @@ pub struct EnvCube {
     /// Группы 0 граней и основная группа кадра, по которой они собраны (как у `planar.rs`).
     binds: std::cell::RefCell<Option<(wgpu::BindGroup, Vec<wgpu::BindGroup>)>>,
     commands: std::cell::RefCell<Vec<bundle::Cache>>,
-    /// Следующая грань по очереди и сколько граней нарисовано с тех пор, как куб начат заново.
+    /// Следующая грань круга (0 — круг начинается).
     next: std::cell::Cell<usize>,
-    drawn: std::cell::Cell<usize>,
-    /// Середина, из которой снят куб, — шейдерам (`Globals::probe`).
+    /// Точка съёмки нынешнего круга: одна на все шесть граней (№250).
+    cycle: std::cell::Cell<Option<Vec3>>,
+    /// Точка, из которой снят показываемый куб, — шейдерам (`Globals::probe`); нет — куб ещё не снят целиком.
     center: std::cell::Cell<Option<Vec3>>,
 }
 
@@ -60,7 +66,7 @@ pub fn empty_cube(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::T
 
 impl EnvCube {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, layouts: &SceneLayouts) -> Self {
-        let cube = |size| {
+        let cube = |size, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("куб окружения"),
                 size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
@@ -68,15 +74,16 @@ impl EnvCube {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage,
                 view_formats: &[],
             })
         };
-        let texture = cube(SIZE);
+        let work = cube(SIZE, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let shown = cube(SIZE, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let cube_view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() });
         let faces = (0..6)
             .map(|layer| {
-                texture.create_view(&wgpu::TextureViewDescriptor {
+                work.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2),
                     base_array_layer: layer,
                     array_layer_count: Some(1),
@@ -104,8 +111,10 @@ impl EnvCube {
             .replace("fn vs_stars(", "fn vs(")
             .replace("fn fs_stars(", "fn fs(");
         EnvCube {
-            view: cube_view(&texture),
+            view: cube_view(&shown),
             dummy: empty_cube(device, format),
+            work,
+            shown,
             faces,
             depth: attachment(device, DEPTH_FORMAT, SIZE, SIZE, 1),
             format,
@@ -118,29 +127,41 @@ impl EnvCube {
             binds: Default::default(),
             commands: std::cell::RefCell::new((0..6).map(|_| bundle::Cache::default()).collect()),
             next: Default::default(),
-            drawn: Default::default(),
+            cycle: Default::default(),
             center: Default::default(),
         }
     }
 
     /// Куб ещё не снят целиком с тех пор, как начат (снимок `--shot` дорисовывает кадры).
     pub fn building(&self) -> bool {
-        self.drawn.get() < 6
+        self.center.get().is_none()
     }
 
-    /// Середина снятого куба.
-    pub fn center(&self) -> Option<Vec3> {
-        self.center.get()
+    /// Кадр с кубом: в начале круга запоминает его точку съёмки `at`; отдаёт точку куба, который будет показан после
+    /// `draw` этого кадра (круг кончается в нём — новую, иначе прежнюю). Зовётся до записи `Globals`, `draw` — после.
+    pub fn begin(&self, at: Vec3) -> Option<Vec3> {
+        if self.next.get() == 0 || self.cycle.get().is_none() {
+            self.next.set(0);
+            self.cycle.set(Some(at));
+        }
+        if self.next.get() + FACES_PER_FRAME >= 6 {
+            self.cycle.get()
+        } else {
+            self.center.get()
+        }
     }
 
     /// Куб не нужен (другая опция): следующий раз — заново, пока не снят целиком — без него.
     pub fn reset(&self) {
-        self.drawn.set(0);
+        self.next.set(0);
+        self.cycle.set(None);
         self.center.set(None);
     }
 
-    /// Очередные грани из `center`; своя машина (`skip` — её группа подвижных) не рисуется.
-    pub fn draw(&self, scene: &Renderer, encoder: &mut wgpu::CommandEncoder, center: Vec3, skip: Option<u32>) {
+    /// Очередные грани круга из его точки (`begin`); своя машина (`skip` — её группа подвижных) не рисуется. Снята
+    /// последняя грань — рабочий куб копируется в показываемый.
+    pub fn draw(&self, scene: &Renderer, encoder: &mut wgpu::CommandEncoder, skip: Option<u32>) {
+        let Some(center) = self.cycle.get() else { return };
         // Группы 0 граней — заново при новой основной (смена лайтмапа, истории SSR и т. п.).
         let mut cached = self.binds.borrow_mut();
         if cached.as_ref().is_none_or(|(main, _)| *main != scene.globals_bind) {
@@ -154,7 +175,7 @@ impl EnvCube {
         let proj = Mat4::perspective_lh(std::f32::consts::FRAC_PI_2, 1.0, 0.3, far);
         for _ in 0..FACES_PER_FRAME {
             let face = self.next.get();
-            self.next.set((face + 1) % 6);
+            self.next.set(face + 1);
             let (fwd, up) = AXES[face];
             let vp = proj * Mat4::look_to_lh(center, fwd, up);
             let mut globals = scene.globals;
@@ -249,8 +270,15 @@ impl EnvCube {
             let bundle = commands[face].prepare(&scene.device, "куб окружения", (Some(self.format), DEPTH_FORMAT, 1), &bind, models.chain(ground).chain(batches));
             pass.execute_bundles(std::iter::once(bundle));
             drop(pass);
-            self.drawn.set((self.drawn.get() + 1).min(6));
+            if face == 5 {
+                break;
+            }
         }
-        self.center.set(Some(center));
+        if self.next.get() >= 6 {
+            let size = wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 6 };
+            encoder.copy_texture_to_texture(self.work.as_image_copy(), self.shown.as_image_copy(), size);
+            self.center.set(Some(center));
+            self.next.set(0);
+        }
     }
 }

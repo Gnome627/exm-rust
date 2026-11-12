@@ -3977,10 +3977,11 @@ impl Renderer {
         if !dynamic {
             self.env_cube.reset();
         }
+        // Точка куба, который увидят шейдеры кадра: `draw` ниже может закончить круг и показать новый (№250).
         let probe_at = self.env_probe.map_or(camera.pos, |(p, _)| p);
-        self.globals.probe = match (dynamic, self.env_cube.center()) {
-            (true, Some(c)) if !self.env_cube.building() => [c.x, c.y, c.z, envcube::PARALLAX_RADIUS],
-            _ => [0.0; 4],
+        self.globals.probe = match dynamic.then(|| self.env_cube.begin(probe_at)).flatten() {
+            Some(c) => [c.x, c.y, c.z, envcube::PARALLAX_RADIUS],
+            None => [0.0; 4],
         };
         static MIRROR: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mirror = *MIRROR.get_or_init(|| std::env::var("EXM_DEBUG_MIRROR").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0));
@@ -4134,7 +4135,7 @@ impl Renderer {
         lap(6, &mut self.prof);
         // Куб окружения (№208) — очередные грани до кадра; лучи (№209) — сцена кадра.
         if dynamic {
-            self.env_cube.draw(self, &mut encoder, probe_at, self.env_probe.map(|(_, g)| g));
+            self.env_cube.draw(self, &mut encoder, self.env_probe.map(|(_, g)| g));
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "куб окружения"); }
         }
         if rays {
