@@ -162,11 +162,10 @@ impl WaterPass {
                     wgpu::TextureViewDimension::D2,
                     wgpu::TextureSampleType::Float { filterable: true },
                 ),
-                texture_entry(
-                    4,
-                    wgpu::TextureViewDimension::D2,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                ),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..texture_entry(4, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: false })
+                },
                 texture_entry(
                     6,
                     wgpu::TextureViewDimension::D2,
@@ -438,7 +437,7 @@ impl WaterPass {
                     buffers,
                     cull: false,
                     blend: true,
-                    bias: false,
+                    bias: label == "прибой",
                     underlay: false,
                     coverage: None,
                 },
