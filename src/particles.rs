@@ -413,6 +413,18 @@ pub const LENS_SHADER: f32 = 5.0;
 /// тумана.
 pub const DECAL_SHADER: f32 = 7.0;
 
+/// Вид вершин занимает остаток от деления на `NEAR_FADE_STEP`, а частное — радиус гашения у камеры в дециметрах
+/// (`particles.wgsl`, №249): лента `Poly`, выпущенная кольцом (`Mesh Radius`, луч фары `hlight_sm_vol.psys`), тает к
+/// камере внутри кольца — от половины радиуса до нуля, как клубы завесы. Иначе камера в луче фары (свободная камера,
+/// катсцена у машин ночью) видит ленты, срезанные ближней плоскостью, — клин света на полкадра, а при малейшем сдвиге
+/// камеры полосы то входят в кадр, то нет. Снаружи кольца ленты как у оригинала.
+pub const NEAR_FADE_STEP: f32 = 8.0;
+
+/// `shader` вершины с радиусом гашения у камеры `near` (м), см. [`NEAR_FADE_STEP`].
+fn with_near_fade(shader: f32, near: f32) -> f32 {
+    shader + NEAR_FADE_STEP * (near * 10.0).round().max(0.0)
+}
+
 fn scan_f(e: &xml::Element, k: &str) -> Option<f32> {
     let v = e.attr(k)?.trim();
     // `sscanf("%f")`: число в начале строки.
@@ -1692,6 +1704,13 @@ impl Particles {
                         uv[4 * i + 3] = [u1, 0.0];
                     }
                 }
+                // Ленты кольца гаснут у камеры внутри кольца (`NEAR_FADE_STEP`, №249); радиус — в мире.
+                let ring = if sys.auto_mesh && sys.mesh_radius > 0.0 {
+                    sys.mesh_radius * if local { m.x_axis.truncate().length() } else { 1.0 }
+                } else {
+                    0.0
+                };
+                let sh = with_near_fade(sh, ring);
                 for i in 0..(2 * n).saturating_sub(2) {
                     let tri = if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] };
                     for t in tri {

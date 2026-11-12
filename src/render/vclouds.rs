@@ -315,6 +315,10 @@ struct Params {
     light: [f32; 4],
     /// x, y — размер повтора шума формы и краёв, м; z, w — снос шума с картой, м.
     noise: [f32; 4],
+    /// Цвет неба без вспышки молнии (№248): карта хранит свет облаков, делённый на него, купол умножает на нынешний.
+    sky: [f32; 4],
+    /// Цвет солнца без вспышки.
+    diffuse: [f32; 4],
 }
 
 const MARCH: &str = r#"
@@ -324,6 +328,8 @@ struct Vc {
     slab: vec4<f32>,
     light: vec4<f32>,
     noise: vec4<f32>,
+    sky: vec4<f32>,
+    diffuse: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> vc: Vc;
 @group(1) @binding(1) var vol_out: texture_storage_2d<rgba16float, write>;
@@ -400,7 +406,9 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     let t_in = dome_t(dir, vc.slab.x);
     if (t_in > 0.0 && length(dir.xz) * t_in < vc.slab.w) {
         let sun = normalize(g.sun.xyz);
-        let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
+        // Цвета — без вспышки молнии (№248): карта пересчитывается по 1/32 строк за кадр, и строки, посчитанные во
+        // вспышке, ложились на купол светлыми полосами к точке схода (строки — линии мира). Вспышку даёт купол.
+        let tint = vc.diffuse.rgb / max(max(vc.diffuse.r, vc.diffuse.g), max(vc.diffuse.b, 0.001));
         let sun_k = vc.light.x;
         var dists = array<f32, 3>(15.0, 55.0, 160.0);
         // Отрезки — между оболочками слоя, точка — посередине (без случайного сдвига: он давал зерно, мерцавшее при езде).
@@ -442,7 +450,7 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
             // снизу чуть темнее, сверху светлее; солнце высветляет освещённые бока. Рассеяние солнца — равномерное во все
             // стороны: лепесток вперёд (Хеньи — Гринстейн 0,6, у солнца ×5) давал облакам в стороне солнца пересвет
             // (пользователь 11.11.2026).
-            let base = m.rgb * g.sky.rgb * 2.0;
+            let base = m.rgb * vc.sky.rgb * 2.0;
             let lit = no_glare(base * (mix(0.95, 1.25, hf) * (1.0 - 0.2 * sun_k) + tint * (sun_k * 0.5 * ms)), base);
             let a = exp(-d * vc.light.y * dt);
             light = light + trans * (1.0 - a) * lit;
@@ -452,7 +460,8 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    textureStore(vol_out, texel, vec4<f32>(light, trans));
+    // Свет — в долях цвета неба: купол умножает на нынешний (`sky.wgsl`), со вспышкой — у всей карты разом.
+    textureStore(vol_out, texel, vec4<f32>(light / max(vc.sky.rgb, vec3<f32>(1.0e-3)), trans));
 }
 "#;
 
@@ -618,9 +627,9 @@ impl VClouds {
 
     /// Очередные строки карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над камерой
     /// ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `sun` — сила солнца;
-    /// `shift` — снос узора купола, м.
+    /// `shift` — снос узора купола, м; `calm` — цвета неба и солнца без вспышки молнии.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32, calm: (glam::Vec3, glam::Vec3)) {
         if self.on && self.noise.is_none() {
             // Шум досчитан фоном — на видеокарту; до того облаков нет (карта пуста — небо чистое).
             let Some(ready) = noise_ready() else { return };
@@ -638,6 +647,8 @@ impl VClouds {
             slab: [slab.0, slab.1, fade.0, fade.1],
             light: [sun, EXTINCTION, 0.0, 0.0],
             noise: [NOISE_SCALE, DETAIL_SCALE, shift, shift],
+            sky: calm.0.extend(1.0).into(),
+            diffuse: calm.1.extend(1.0).into(),
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let bind = self.bind.get_or_insert_with(|| {

@@ -61,6 +61,8 @@ struct BreakableBody {
     half: Vector3<f32>,
     /// Высота шарнира сорванного над землёй — половина толщины первой формы (`GetBounds`).
     hinge: f32,
+    /// Формы — геомы модели (`GEOM_TYPE_FROM_MODEL`, правка CR), а не коробка `Size`: от этого зависит инерция.
+    model_shapes: bool,
     /// Номер расстановки в уровне — по нему рендер двигает модель.
     placement: usize,
     critical_energy: f32,
@@ -305,6 +307,8 @@ pub struct Physics {
     /// Сорванные на последних шагах (номера расстановок), пока бой их не забрал.
     broken_now: Vec<(usize, bool)>,
     breakable_colliders: HashMap<ColliderHandle, usize>,
+    /// Сорванные на шарнире у основания (№251): тело → ось шарнира в мире и радиус «стопы» вокруг неё (`Hooks::pivots`).
+    breakable_pivots: HashMap<RigidBodyHandle, (Point3<f32>, f32)>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
     solid_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры моделей городов -> `NumCollisionLayersBelowVehicle` прототипа (`ground_for_vehicle`).
@@ -379,6 +383,8 @@ struct Hooks<'a> {
     /// Тело невидимых стен и коллайдеры машины игрока (корпус и колёса) на этом шаге.
     pass_body: Option<RigidBodyHandle>,
     player: &'a [ColliderHandle],
+    /// Сорванные ломаемые на шарнире: ось и радиус «стопы» (`Physics::breakable_pivots`).
+    pivots: &'a HashMap<RigidBodyHandle, (Point3<f32>, f32)>,
 }
 
 impl Hooks<'_> {
@@ -428,6 +434,19 @@ impl PhysicsHooks for Hooks<'_> {
                 sc.restitution = 0.0;
             }
             return;
+        }
+        // Сорванное дерево или столб на шарнире у основания (№251). Шарнир — на половине толщины ствола над землёй
+        // (`SetJointAnchor`), и низ ствола при наклоне уходит в землю. У оригинала шарнир мягкий (ERP мира 0,1,
+        // CFM 1e-4 — `dWorldSetERP`, `dWorldSetCFM`; своих ERP/CFM у оси нет) и уступает земле; жёсткий шарнир rapier с
+        // ней боролся — дерево застревало стоя и билось со скоростью верхушки до 70 м/с, а провода на столбах трепало.
+        // Повторить мягкость оси нельзя: в rapier 0.22 она общая на мир (колёса, куклы), а пружина по формуле ODE
+        // возвращала дерево стоймя. Поэтому касания с неподвижным миром у самой оси (ближе нижних углов форм —
+        // «стопы») гасятся: их у оригинала поглощает шарнир; крона и ствол дальше от оси ложатся на землю как прежде.
+        for (body, other) in [(c.rigid_body1, c.rigid_body2), (c.rigid_body2, c.rigid_body1)] {
+            let Some(&(pivot, foot)) = body.and_then(|b| self.pivots.get(&b)) else { continue };
+            if other.map_or(true, |o| !c.bodies[o].is_dynamic()) {
+                c.solver_contacts.retain(|sc| (sc.point - pivot).norm() > foot);
+            }
         }
         // Рельеф выталкивает только вверх, как рельеф ODE оригинала (нормаль — нормаль поверхности, глубина — под
         // высотой). Треугольники heightfield двусторонние: тело, чья середина ушла под поверхность, rapier толкал вниз,
@@ -680,6 +699,7 @@ impl Physics {
             broken_now: Vec::new(),
             prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
+            breakable_pivots: HashMap::new(),
             solid_colliders: HashMap::new(),
             town_layers: HashMap::new(),
             impacts: Vec::new(),
@@ -903,6 +923,7 @@ impl Physics {
             let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
             let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
+            let model_shapes = !shapes.is_empty();
             if shapes.is_empty() {
                 shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
             }
@@ -917,7 +938,7 @@ impl Physics {
                     handle
                 })
                 .collect();
-            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
+            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, model_shapes, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
             // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
             if p.loose {
                 self.break_loose(self.breakables.len() - 1, false);
@@ -1225,6 +1246,8 @@ impl Physics {
         match b.body {
             Some(body) => {
                 b.place = *self.bodies[body].position();
+                b.joint = None;
+                self.breakable_pivots.remove(&body);
                 self.bodies.remove(body, &mut self.islands, &mut self.colliders, &mut self.impulse_joints, &mut self.multibody_joints, true);
             }
             None => {
@@ -2961,7 +2984,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player, pivots: &self.breakable_pivots },
             &(),
         );
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
@@ -3031,10 +3054,24 @@ impl Physics {
             }
             (b.place, b.half, b.mass, b.hinge)
         };
-        // Масса и инерция — коробки `Size` прототипа, стоящей на земле (как прежде); формы — без своей массы.
+        // Масса — как у оригинала (№251). Центр масс — на половине высоты середины первой формы
+        // (`BreakableObject::_Construct`: `m_collisionInfos.front().m_relTranslation.y * 0.5`): у дуба ствол серединой на
+        // 8,3 м — центр масс на 4,15 м. Инерция тела с геомами модели — шар радиусом в половину большей стороны первой
+        // формы (`GenericBody::SetMass`: `dMassSetSphereTotal`), у коробки `Size` — коробка (`BoxyBody`). До №251 центр
+        // масс стоял в середине коробки `Size` (у дуба 17 м — выше шара кроны): упавшее дерево качелями на кроне
+        // переваливалось стволом вверх. Формы — без своей массы.
         let m = mass.max(1e-3) * MASS_SCALE;
-        let volume = 8.0 * half.x * half.y * half.z;
-        let props = MassProperties::from_cuboid(m / volume.max(1e-6), half).transform_by(&Isometry3::translation(0.0, half.y, 0.0));
+        let first = self.breakables[index].colliders[0];
+        let local = place.inverse() * *self.colliders[first].position();
+        let center = Point3::new(0.0, local.translation.y * 0.5, 0.0);
+        let props = if self.breakables[index].model_shapes {
+            let aabb = self.colliders[first].shape().compute_aabb(&local);
+            let r = (aabb.extents().max() * 0.5).max(1e-3);
+            MassProperties::from_ball(m / (4.0 / 3.0 * std::f32::consts::PI * r * r * r), r)
+        } else {
+            MassProperties::from_cuboid(m / (8.0 * half.x * half.y * half.z).max(1e-6), half)
+        };
+        let props = MassProperties::new(center, props.mass(), props.principal_inertia());
         let body = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .position(place)
@@ -3059,6 +3096,21 @@ impl Physics {
             let now = self.body_transform(body);
             let joint = self.universal_joint(self.world_body, body, frame, now, None);
             self.breakables[index].joint = Some(joint);
+            // «Стопа» — дальний от оси нижний угол форм ниже шарнира: ближе него касания с неподвижным миром гасятся
+            // (`Hooks::pivots`, №251).
+            let mut foot: f32 = 0.0;
+            for &c in &self.breakables[index].colliders {
+                let co = &self.colliders[c];
+                let Some(local) = co.position_wrt_parent() else { continue };
+                let aabb = co.shape().compute_aabb(local);
+                if aabb.mins.y < hinge {
+                    for (x, z) in [(aabb.mins.x, aabb.mins.z), (aabb.mins.x, aabb.maxs.z), (aabb.maxs.x, aabb.mins.z), (aabb.maxs.x, aabb.maxs.z)] {
+                        foot = foot.max(Vector3::new(x, aabb.mins.y - hinge, z).norm());
+                    }
+                }
+                self.colliders[c].set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+            }
+            self.breakable_pivots.insert(body, (Point3::from(base), foot));
             // На шарнире весь удар уходит во вращение: верхушка бьёт в землю быстро и без этого прошивает рельеф.
             self.bodies[body].enable_ccd(true);
         }
@@ -3091,6 +3143,21 @@ impl Physics {
     /// `BreakableObject::DoTouch`: сорванный объект на шарнире улёгся (почти не движется) — шарнир снимается, тело
     /// засыпает.
     fn settle_breakables(&mut self) {
+        // `EXM_DEBUG_BREAK`: раз в 15 шагов — каждый сорванный неспящий объект: основание, «верх» модели, скорости, шарнир.
+        if self.advances % 15 == 0 && std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            for b in self.breakables.iter().filter(|b| b.broken && !b.removed) {
+                let Some(rb) = b.body.and_then(|h| self.bodies.get(h)) else { continue };
+                if rb.is_sleeping() {
+                    continue;
+                }
+                let (t, up) = (rb.translation(), rb.rotation() * Vector3::y());
+                let ground = self.ground.surface(t.x, t.z);
+                println!(
+                    "ломаемый {}: основание ({:.2} {:.2} {:.2}), над рельефом {:.2}, верх ({:.2} {:.2} {:.2}), v {:.2}, w {:.2}, шарнир {}",
+                    b.placement, t.x, t.y, t.z, t.y - ground, up.x, up.y, up.z, rb.linvel().norm(), rb.angvel().norm(), b.joint.is_some()
+                );
+            }
+        }
         for i in 0..self.breakables.len() {
             let b = &mut self.breakables[i];
             let (Some(joint), Some(body)) = (b.joint, b.body) else { continue };
@@ -3103,7 +3170,11 @@ impl Physics {
                 continue;
             }
             self.breakables[i].joint = None;
-            self.impulse_joints.remove(joint, true);
+            self.breakable_pivots.remove(&body);
+            // Без побудки: тело тут же засыпает до касания (`DisablePhysicsWithAutoEnable`). Снятый с побудкой шарнир
+            // будил его на следующем шаге, и низ ствола, ушедший в землю у оси, выталкивало — дерево подскакивало
+            // на 1,5–2,8 м (№251).
+            self.impulse_joints.remove(joint, false);
             self.bodies[body].sleep();
         }
     }
@@ -3716,5 +3787,53 @@ mod tests {
         }
         println!("объект {placement} «{}» в {}, порог {:.0}, сорвано {broken:?}", p.prototype, p.pos, p.breakable.unwrap().critical_energy);
         assert!(broken.contains(&(placement, true)), "машина ИИ не сорвала объект: {broken:?}");
+    }
+
+    /// №251: сорванное дерево на шарнире у основания падает, а не бьётся о землю. Шарнир — на половине толщины ствола, и
+    /// низ ствола при наклоне уходит в землю: жёсткий шарнир rapier с ней боролся, дуб `dub21` на `r1m2` стоял и бился
+    /// со скоростью верхушки до 70 м/с. Центр масс — как у оригинала (`BreakableObject::_Construct`): упавшее дерево
+    /// не переваливается на кроне стволом вверх, а засыпает лёжа, без подскока при снятии шарнира.
+    #[test]
+    fn broken_tree_falls_and_settles() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r1m2").unwrap();
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        physics.refresh_queries(true);
+        let placement = level.placements.iter().position(|p| p.object == "dub21").expect("dub21");
+        let mut player = physics.add_car(&crate::vehicle::build(&game, "Bug").unwrap(), level.placements[placement].pos + Vec3::new(300.0, 2.0, 300.0), Quat::IDENTITY);
+        for (k, dir) in [Vector3::new(0.0, 0.0, 1.0), Vector3::new(1.0, 0.0, 0.0), Vector3::new(-0.6, 0.0, -0.8)].into_iter().enumerate() {
+            if k > 0 {
+                // Каждый раз — с целого дерева на месте.
+                let mut fresh = Physics::new(&level.terrain);
+                fresh.add_statics(&game, &level);
+                fresh.refresh_queries(true);
+                player = fresh.add_car(&crate::vehicle::build(&game, "Bug").unwrap(), level.placements[placement].pos + Vec3::new(300.0, 2.0, 300.0), Quat::IDENTITY);
+                physics = fresh;
+            }
+            physics.break_placement(placement);
+            let body = physics.breakable_body(placement).expect("тело");
+            physics.bodies[body].set_angvel(dir * 0.8, true);
+            let mut late_spin: f32 = 0.0;
+            let mut highest: f32 = f32::MIN;
+            for s in 0..480 {
+                physics.step(&mut [(&mut player, Input::default())], &mut []);
+                let rb = &physics.bodies[body];
+                let t = rb.translation();
+                highest = highest.max(t.y - physics.ground.surface(t.x, t.z));
+                if s >= 240 {
+                    late_spin = late_spin.max(rb.angvel().norm());
+                }
+            }
+            let rb = &physics.bodies[body];
+            let (t, up) = (rb.translation(), rb.rotation() * Vector3::y());
+            let ground = physics.ground.surface(t.x, t.z);
+            let b = physics.breakables.iter().find(|b| b.placement == placement).unwrap();
+            println!("толчок {dir:?}: верх {up:?}, основание над рельефом {:.2} (выше всего {highest:.2}), вращение после 4 с до {late_spin:.2}, шарнир {}, спит {}", t.y - ground, b.joint.is_some(), rb.is_sleeping());
+            assert!(up.y.abs() < 0.7, "дерево не упало: верх {up:?}");
+            assert!(b.joint.is_none() && rb.is_sleeping(), "дерево не улеглось за 8 с");
+            assert!(late_spin < 0.5, "дерево бьётся после 4 с: {late_spin:.2} рад/с");
+            assert!(highest < 1.2 && t.y - ground > -0.3, "основание ушло от земли: выше всего {highest:.2}, сейчас {:.2}", t.y - ground);
+        }
     }
 }

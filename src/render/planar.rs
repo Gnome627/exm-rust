@@ -166,7 +166,7 @@ impl Planar {
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let mut cached = self.bind.borrow_mut();
         if cached.as_ref().is_none_or(|(main, _)| *main != scene.globals_bind) {
-            let bind = scene.globals_group(&self.globals, &scene.env_cube.dummy);
+            let bind = scene.globals_group(&self.globals, false);
             *cached = Some((scene.globals_bind.clone(), bind));
         }
         let bind = cached.as_ref().map(|(_, bind)| bind.clone()).unwrap();
