@@ -72,6 +72,8 @@ fn vol_clouds(in: VsOut) -> vec4<f32> {
         if (t > 0.0 && r < g.vclouds.w) {
             let p = g.camera.xz + d.xz * t + vec2<f32>(g.vsky.w);
             c = textureSampleLevel(clouds_vol, clouds_sampler, p / g.vclouds.z, 0.0);
+            // Карта — в долях цвета неба (№248): нынешний цвет со вспышкой молнии ложится на все облака разом.
+            c = vec4<f32>(c.rgb * g.sky.rgb, c.a);
             // К краю круга облака тают в чистое небо: слой выше купола, и его край виден раньше, чем купол растворится
             // в тумане (пользователь 11.11.2026: «шов между небом с облаками и туманом»).
             let k = 1.0 - smoothstep(0.45 * g.vclouds.w, g.vclouds.w, r);

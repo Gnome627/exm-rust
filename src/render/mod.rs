@@ -166,6 +166,8 @@ pub struct Look {
     pub fog: Vec3,
     pub ambient: Vec3,
     pub diffuse: Vec3,
+    /// Цвета неба и солнца без вспышки молнии (№248): по ним считается карта объёмных облаков.
+    pub calm: (Vec3, Vec3),
     /// Цвет растений (`CI_PLANT`): им умножаются деревья и кусты без освещения (`tree_nolights.fx`: `tex × LIGHT_PLANT`).
     pub plant: Vec3,
     /// Цвет блика моделей (`CI_SPECULAR`): у погод днём белый, утром и вечером вполовину, ночью в четверть.
@@ -674,6 +676,8 @@ pub struct Renderer {
     /// (нынешняя и прежняя в плавной смене — для пересчёта карт при смене флажка) и их цвет неба и толщина слоя.
     vclouds: vclouds::VClouds,
     vol_on: bool,
+    /// Цвета неба и солнца без вспышки молнии (`Look::calm`) — для карты объёмных облаков.
+    calm_light: (Vec3, Vec3),
     cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     cloud_skies: (vclouds::Sky, vclouds::Sky),
     show_stars: bool,
@@ -1947,6 +1951,7 @@ impl Renderer {
             stars_view: None,
             vclouds,
             vol_on: false,
+            calm_light: (light.sky, light.diffuse),
             cloud_paths,
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
             show_stars: false,
@@ -2107,6 +2112,7 @@ impl Renderer {
         self.globals.specular = look.specular.extend(1.0).into();
         self.globals.fog = look.fog.extend(1.0).into();
         self.globals.sky = look.sky.extend(1.0).into();
+        self.calm_light = look.calm;
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
         self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
         self.clouds_offset = look.clouds_offset;
@@ -4122,7 +4128,7 @@ impl Renderer {
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
         if vol {
-            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift);
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(6, &mut self.prof);

@@ -641,6 +641,12 @@ impl Weather {
         self.colors[item] / 255.0
     }
 
+    /// Цвет без вспышки молнии (№248): для того, что считается не за кадр (карта объёмных облаков — по строкам), а
+    /// вспышку получает потом общим множителем.
+    pub fn calm_color(&self, item: usize) -> Vec3 {
+        self.base_color(item) / 255.0
+    }
+
     pub fn sun_dir(&self) -> Vec3 {
         if let Some(s) = self.smooth {
             return if self.sun_override { temperate_smooth(s) } else { self.smooth_sun(s) };
