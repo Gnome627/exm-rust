@@ -50,6 +50,13 @@
 Так как модификация не предполагает изменения файлов игры, новые строковые значения вынесены отдельно и сохраняются в `exm-rust_strings.xml` при первом запуске.
 English variant with every release: download `exm-rust_strings_en.xml` and save it like `exm-rust_strings.xml` next to exm-rust.exe in the game folder root.
 
+## Рекомендуемые системные требования
+
+**CPU**: Intel Core I5 2400 или аналогичные AMD и лучше
+**GPU**: NVIDIA GeForce GTX 750 2GB и лучше, NVIDIA RTX/AMD RX 6000+ для поддержки трассировки отражений
+**RAM**: 2GB DDR4
+Рекомендуется ставить игру на SSD
+
 ## Авторы
 
 - **Дмитрий Сащенко** ([Gnome627](https://github.com/Gnome627)) — главный вайбкодер
