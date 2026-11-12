@@ -12,6 +12,8 @@ struct Out {
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
     @location(3) @interpolate(flat) kind: i32,
+    // Радиус гашения у камеры, м (`particles::NEAR_FADE_STEP`, №249); 0 — не гаснет.
+    @location(4) @interpolate(flat) near: f32,
 };
 
 @vertex
@@ -21,8 +23,10 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
     o.uv = uv;
     o.world = pos;
     var c = bgra.zyxw;
-    let kind = i32(shader + 0.5);
+    let packed = i32(shader + 0.5);
+    let kind = packed % 8;
     o.kind = kind;
+    o.near = f32(packed / 8) * 0.1;
     if (kind == 4) {
         c = vec4<f32>(c.rgb * 2.0, c.a);
     }
@@ -51,19 +55,30 @@ fn outside_land(i: Out) -> bool {
     return i.kind == 6 && (any(i.uv < vec2<f32>(0.0)) || any(i.uv > vec2<f32>(1.0)));
 }
 
+// Гашение у камеры: от половины радиуса до нуля (`particles::NEAR_FADE_STEP`) — по точке, а не по вершине: лента
+// длинная, и её край у камеры — посреди треугольника.
+fn near_fade(i: Out) -> f32 {
+    if (i.near <= 0.0) {
+        return 1.0;
+    }
+    let half = i.near * 0.5;
+    return clamp((distance(i.world, g.camera.xyz) - half) / half, 0.0, 1.0);
+}
+
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let c = textureSample(tex, tex_sampler, i.uv) * i.color;
     if (outside_land(i)) {
         return vec4<f32>(0.0);
     }
-    return c;
+    return c * near_fade(i);
 }
 
 // `BM_ALPHA` с альфа-тестом `SetAlphaTest(1)`: `ALPHAREF` 1, `GREATEREQUAL` — не рисуется альфа, округлённая до 0 из 255.
 @fragment
 fn fs_alpha(i: Out) -> @location(0) vec4<f32> {
     var c = textureSample(tex, tex_sampler, i.uv) * i.color;
+    c = vec4<f32>(c.rgb, c.a * near_fade(i));
     if (c.a < 0.5 / 255.0 || outside_land(i)) {
         discard;
     }
