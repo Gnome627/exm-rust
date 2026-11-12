@@ -1,5 +1,5 @@
 // Полосы прибоя: ReBuildShoresVb, DrawShoresLayer и surf.fx оригинала.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var foam_tex: texture_2d<f32>;
 @group(1) @binding(2) var unused_tex: texture_2d<f32>;

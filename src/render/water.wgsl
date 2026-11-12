@@ -1,5 +1,5 @@
 // Вода: плоские квадраты по тайлам 32x32 на своём уровне. Пока без волн и отражений.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var big_wave: texture_2d<f32>;
 @group(1) @binding(2) var small_wave: texture_2d<f32>;
@@ -191,10 +191,15 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
         // На мелководье и на границе карты волна затухает: прибой и внешнее море остаются состыкованы.
         let edge = min(min(pos.x, pos.z), min(g.params.x - pos.x, g.params.x - pos.z));
         let fade = smoothstep(0.0, 16.0, edge) * smoothstep(0.0, 3.0, water_depth(pos));
-        let t = w.clock.x;
-        let phase = dot(pos.xz, vec2<f32>(0.19, 0.11)) - t * 0.8;
-        let phase2 = dot(pos.xz, vec2<f32>(-0.10, 0.23)) - t * 1.1;
-        world.y += fade * (0.35 * sin(phase) + 0.15 * sin(phase2));
+        let t = w.motion.x;
+        // Длинные независимые колебания меняют фазу гребней: регулярная решётка не проступает на расстоянии.
+        let warp = 1.2 * sin(dot(pos.xz, vec2<f32>(0.025, -0.034)) + t * 0.17);
+        let a = sin(dot(pos.xz, vec2<f32>(0.19, 0.11)) - t * 2.5 + warp);
+        let b = sin(dot(pos.xz, vec2<f32>(-0.10, 0.23)) - t * 3.2 - warp * 0.6);
+        let c = sin(dot(pos.xz, vec2<f32>(0.08, -0.14)) - t * 1.8 + 1.7);
+        let d = sin(dot(pos.xz, vec2<f32>(-0.16, -0.07)) - t * 2.1 + 3.1);
+        let strength = smoothstep(0.0, 0.8, w.motion.y);
+        world.y += fade * strength * (0.27 * a + 0.14 * b + 0.16 * c + 0.10 * d);
     }
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
