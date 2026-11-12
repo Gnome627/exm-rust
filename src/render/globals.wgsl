@@ -60,6 +60,8 @@ struct Globals {
     // Солнце карты (№233), под которое запечён лайтмап: xyz — направление на него (при переопределённом солнце
     // отличается от `sun`).
     map_sun: vec4<f32>,
+    // Второй куб динамических отражений (№250, `env_cube_b`): xyz — его середина, w — его доля в отражении.
+    probe_b: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -92,6 +94,8 @@ const LIGHT_TILES: i32 = 7;
 @group(0) @binding(13) var cloud_sampler: sampler;
 // Кубическая карта окружения динамических отражений (`envcube.rs`); без них — пустая 1×1.
 @group(0) @binding(14) var env_cube: texture_cube<f32>;
+// Второй куб (№250): кубы снимаются по очереди, и отражение за круг съёмки переходит со старого на новый (`probe_b.w`).
+@group(0) @binding(22) var env_cube_b: texture_cube<f32>;
 // Сетка воздуха тумана «Ультра» (№210, `froxel.rs`): rgb — свет воздуха от камеры до дальнего края слоя, a — доля,
 // что доходит сквозь него. Без опции — 1×1×1, и её не читают (`fog_opts.x` < 2).
 @group(0) @binding(20) var fog_volume: texture_3d<f32>;
@@ -247,13 +251,18 @@ fn sky_env(r: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 // — поправка параллакса: машина в метрах от середины видит постройки рядом там же, где они стоят, а не сдвинутыми.
 // Без производных — можно звать в неоднородном ветвлении.
 fn env_probe(p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
-    let d = p - g.probe.xyz;
+    let a = textureSampleLevel(env_cube, lightmap_sampler, env_probe_dir(p - g.probe.xyz, r), 0.0).rgb;
+    let b = textureSampleLevel(env_cube_b, lightmap_sampler, env_probe_dir(p - g.probe_b.xyz, r), 0.0).rgb;
+    return mix(a, b, g.probe_b.w);
+}
+
+// Направление выборки куба с поправкой параллакса: `d` — точка от середины куба, луч `r` до шара радиуса `probe.w`.
+fn env_probe_dir(d: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     let b = dot(d, r);
     let c = dot(d, d) - g.probe.w * g.probe.w;
     let t = -b + sqrt(max(b * b - c, 0.0));
     // Точка вне шара (чужая машина вдалеке) — без поправки: куб для неё снят не оттуда, параллакс только навредит.
-    let dir = select(normalize(d + r * max(t, 0.0) + r * 1.0e-3), r, c > 0.0);
-    return textureSampleLevel(env_cube, lightmap_sampler, dir, 0.0).rgb;
+    return select(normalize(d + r * max(t, 0.0) + r * 1.0e-3), r, c > 0.0);
 }
 
 // Каскад солнечных теней на глубине вдоль взгляда: первый, чья дальняя граница не ближе точки.
