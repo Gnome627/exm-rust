@@ -53,8 +53,11 @@ English variant with every release: download `exm-rust_strings_en.xml` and save 
 ## Рекомендуемые системные требования
 
 **CPU**: Intel Core I5 2400 или аналогичные AMD и лучше
+
 **GPU**: NVIDIA GeForce GTX 750 2GB и лучше, NVIDIA RTX/AMD RX 6000+ для поддержки трассировки отражений
+
 **RAM**: 2GB DDR4
+
 Рекомендуется ставить игру на SSD
 
 ## Авторы
