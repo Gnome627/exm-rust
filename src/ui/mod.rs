@@ -1372,7 +1372,8 @@ impl Ui {
         // `RepositoryWnd::OnPaint` (склад: кузов, «земля», прилавок) базовый `Wnd::OnPaint` не зовёт — ни подложки, ни рамки
         // панели: клетки, подсветку и контур по клеткам (`IzvratRepositoryWnd::DrawFrame`) рисует сама панель снаряжения.
         // Раньше прямоугольник панели оставался вокруг кузова с вырезанным под орудие углом.
-        if w.class == "RepositoryWnd" {
+        // `BuyServiceSlider::OnPaint` тоже рисует себя целиком, без базовой панели окна.
+        if w.class == "RepositoryWnd" || w.class == "BuyServiceSlider" {
             return;
         }
         // `TwinklingLampWnd` (лампы топлива и здоровья) — наследник `ImageWnd` со своим `OnTick`, рисуется так же.
