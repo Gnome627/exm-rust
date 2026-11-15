@@ -88,6 +88,9 @@ impl Net {
                 net::Event::Snapshot(b) => {
                     // Итог сюжета, принятый до снимка, старше его.
                     self.world = None;
+                    self.queued.clear();
+                    self.broke.clear();
+                    self.busy_list = None;
                     self.snapshot = Some(b);
                 }
                 net::Event::World(b) => self.world = Some(b),
@@ -98,6 +101,9 @@ impl Net {
                     self.snapshot = None;
                     self.world = None;
                     self.ops.clear();
+                    self.queued.clear();
+                    self.broke.clear();
+                    self.busy_list = None;
                     self.reset = true;
                 }
                 net::Event::Ops(map, ops) => self.ops.push((map, ops)),
@@ -119,6 +125,10 @@ impl Net {
     /// отдать события бою.
     pub fn frame(&mut self, drive: &mut Drive, map: &str, game: &Game) {
         self.poll(map);
+        // Сброшенный мир не должен получать события, пока меню не начнёт загрузку нового снимка.
+        if !self.session.is_host() && self.reset {
+            return;
+        }
         let now = self.now();
         let fresh = drive.net.is_none();
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
