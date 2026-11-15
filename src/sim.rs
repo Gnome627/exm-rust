@@ -94,7 +94,12 @@ impl Net {
                 net::Event::Trade(id, b) => self.trades.push((id, b)),
                 net::Event::BusyReq(id, key) => self.busy_reqs.push((id, key)),
                 net::Event::BusyList(locks, refused) => self.busy_list = Some((locks, refused)),
-                net::Event::WorldReset(_) => self.reset = true,
+                net::Event::WorldReset(_) => {
+                    self.snapshot = None;
+                    self.world = None;
+                    self.ops.clear();
+                    self.reset = true;
+                }
                 net::Event::Ops(map, ops) => self.ops.push((map, ops)),
                 // Снимок несёт всё принятое до него.
                 net::Event::OpsBase => self.ops.clear(),
@@ -494,6 +499,12 @@ impl Join {
 
     pub fn tick(&mut self) -> JoinStep {
         self.net.poll("");
+        // Хост мог снова загрузить игру, пока принимался предыдущий снимок.
+        if self.net.take_reset() {
+            self.asked = false;
+            self.got = 0;
+            self.since = Instant::now();
+        }
         if let Some(b) = self.net.snapshot.take() {
             return JoinStep::Done(b);
         }

@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 21;
+pub const VERSION: u16 = 22;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -380,11 +380,11 @@ pub enum Message {
     /// (возрождение), тот же — `SnapInfo` потерялся.
     SnapReq { nonce: u32 },
     /// Хост: снимок готов, столько байт; последний номер действий скриптов, который он уже несёт.
-    SnapInfo { size: u32, ops: u32 },
+    SnapInfo { nonce: u32, size: u32, ops: u32 },
     /// Гость: пришлите кусок номер `index`.
-    SnapGet { index: u32 },
+    SnapGet { nonce: u32, index: u32 },
     /// Хост: кусок снимка.
-    SnapChunk { index: u32, data: Vec<u8> },
+    SnapChunk { nonce: u32, index: u32, data: Vec<u8> },
     /// Хост: мир сменился (загрузил сейв, начал сначала после гибели) — на такой карте; гости берут снимок заново.
     /// Номер сброса отсекает повторы (хост шлёт трижды).
     WorldReset { epoch: u32, map: String },
@@ -929,8 +929,9 @@ impl Message {
                 o.u32(*nonce);
                 o.0
             }
-            Message::SnapInfo { size, ops } => {
+            Message::SnapInfo { nonce, size, ops } => {
                 let mut o = Out::new(T_SNAP_INFO);
+                o.u32(*nonce);
                 o.u32(*size);
                 o.u32(*ops);
                 o.0
@@ -941,13 +942,15 @@ impl Message {
                 o.str(map);
                 o.0
             }
-            Message::SnapGet { index } => {
+            Message::SnapGet { nonce, index } => {
                 let mut o = Out::new(T_SNAP_GET);
+                o.u32(*nonce);
                 o.u32(*index);
                 o.0
             }
-            Message::SnapChunk { index, data } => {
+            Message::SnapChunk { nonce, index, data } => {
                 let mut o = Out::new(T_SNAP_CHUNK);
+                o.u32(*nonce);
                 o.u32(*index);
                 let data = &data[..data.len().min(SNAP_CHUNK)];
                 o.u16(data.len() as u16);
@@ -1250,19 +1253,20 @@ impl Message {
             T_PING => Message::Ping,
             T_BYE => Message::Bye,
             T_SNAP_REQ => Message::SnapReq { nonce: i.u32()? },
-            T_SNAP_INFO => Message::SnapInfo { size: i.u32()?, ops: i.u32()? },
-            T_SNAP_GET => Message::SnapGet { index: i.u32()? },
+            T_SNAP_INFO => Message::SnapInfo { nonce: i.u32()?, size: i.u32()?, ops: i.u32()? },
+            T_SNAP_GET => Message::SnapGet { nonce: i.u32()?, index: i.u32()? },
             T_WORLD_RESET => {
                 let epoch = i.u32()?;
                 Message::WorldReset { epoch, map: i.str()? }
             }
             T_SNAP_CHUNK => {
+                let nonce = i.u32()?;
                 let index = i.u32()?;
                 let n = i.u16()? as usize;
                 if n > SNAP_CHUNK {
                     return None;
                 }
-                Message::SnapChunk { index, data: i.take(n)?.to_vec() }
+                Message::SnapChunk { nonce, index, data: i.take(n)?.to_vec() }
             }
             T_WORLD => {
                 let rev = i.u32()?;
@@ -1773,7 +1777,7 @@ impl Session {
         // И все действия скриптов до сих пор: гостю — следующие.
         self.ops_acked.insert(id, self.ops_seq);
         self.ops_sent.remove(&id);
-        self.send(to, &Message::SnapInfo { size: data.len() as u32, ops: self.ops_seq });
+        self.send(to, &Message::SnapInfo { nonce, size: data.len() as u32, ops: self.ops_seq });
         self.offers.insert(id, (nonce, data, self.ops_seq));
     }
 
@@ -2224,7 +2228,7 @@ impl Session {
                 let id = self.peers[i].info.id;
                 match self.offers.get(&id) {
                     // `SnapInfo` потерялся.
-                    Some((n, data, ops)) if *n == nonce => self.send(from, &Message::SnapInfo { size: data.len() as u32, ops: *ops }),
+                    Some((n, data, ops)) if *n == nonce => self.send(from, &Message::SnapInfo { nonce, size: data.len() as u32, ops: *ops }),
                     // Новая просьба (вход, возрождение) — мир собирается заново.
                     _ if self.wanted.get(&id) != Some(&nonce) => {
                         self.offers.remove(&id);
@@ -2234,10 +2238,11 @@ impl Session {
                     _ => {}
                 }
             }
-            Message::SnapGet { index } => {
+            Message::SnapGet { nonce, index } => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
-                let Some((_, data, _)) = self.offers.get(&self.peers[i].info.id) else { return };
+                let Some((offered, data, _)) = self.offers.get(&self.peers[i].info.id) else { return };
+                if *offered != nonce { return; }
                 let at = index as usize * SNAP_CHUNK;
                 #[cfg(test)]
                 if self.snap_lose.remove(&index) {
@@ -2245,7 +2250,7 @@ impl Session {
                 }
                 if at < data.len() {
                     let chunk = data[at..(at + SNAP_CHUNK).min(data.len())].to_vec();
-                    self.send(from, &Message::SnapChunk { index, data: chunk });
+                    self.send(from, &Message::SnapChunk { nonce, index, data: chunk });
                 }
             }
             Message::WorldAck { rev } => {
@@ -2417,9 +2422,9 @@ impl Session {
                     events.push(Event::Disconnected("хост закрыл игру".to_string()));
                 }
             }
-            Message::SnapInfo { size, ops } => {
+            Message::SnapInfo { nonce, size, ops } => {
                 let size = size as usize;
-                if self.snap_req.is_none() || self.snap_in.is_some() || size == 0 || size > SNAP_MAX {
+                if nonce != self.snap_nonce || self.snap_req.is_none() || self.snap_in.is_some() || size == 0 || size > SNAP_MAX {
                     return;
                 }
                 // Снимок несёт действия скриптов по номер `ops`: принятые до него не делать, ждать следующих.
@@ -2429,7 +2434,8 @@ impl Session {
                 self.snap_in = Some(SnapIn { data: vec![0; size], have: vec![false; n], asked: vec![None; n], got: 0 });
                 self.snap_timers(now);
             }
-            Message::SnapChunk { index, data } => {
+            Message::SnapChunk { nonce, index, data } => {
+                if nonce != self.snap_nonce { return; }
                 let Some(s) = self.snap_in.as_mut() else { return };
                 let i = index as usize;
                 let at = i * SNAP_CHUNK;
@@ -2449,9 +2455,11 @@ impl Session {
                 }
             }
             Message::WorldReset { epoch, map } => {
-                if self.state == State::Connected && epoch != self.epoch {
+                if self.state == State::Connected && (epoch.wrapping_sub(self.epoch) as i32) > 0 {
                     self.epoch = epoch;
                     self.map = map.clone();
+                    self.snap_in = None;
+                    self.snap_req = None;
                     // Дальше — своя загрузка мира хоста.
                     self.grace = Some(now + LOAD_GRACE);
                     events.push(Event::WorldReset(map));
@@ -2514,7 +2522,7 @@ impl Session {
             }
         }
         for index in ask {
-            self.send(to, &Message::SnapGet { index });
+            self.send(to, &Message::SnapGet { nonce: self.snap_nonce, index });
         }
     }
 
@@ -2609,7 +2617,7 @@ mod tests {
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
             Message::WorldReset { epoch: 7, map: "r1m2".into() },
-            Message::SnapInfo { size: 1_234_567, ops: 42 },
+            Message::SnapInfo { nonce: 3, size: 1_234_567, ops: 42 },
             Message::Ops {
                 map: "r1m1".into(),
                 first: 7,
@@ -2634,9 +2642,9 @@ mod tests {
             Message::Broke { index: 4321, removed: true },
             Message::Turrets(vec![TurretState { target: 7, aim: [1.0, 2.0, 3.0], firing: true, health: 250.5 }]),
             Message::Ops { map: "r1m1".into(), first: 9, ops: vec![Op::Turret { target: 12 }, Op::Credit { to: id("AB12"), belong: 1002 }] },
-            Message::SnapGet { index: 99 },
-            Message::SnapChunk { index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
-            Message::SnapChunk { index: 0, data: vec![] },
+            Message::SnapGet { nonce: 3, index: 99 },
+            Message::SnapChunk { nonce: 3, index: 7, data: (0..SNAP_CHUNK as u32).map(|x| x as u8).collect() },
+            Message::SnapChunk { nonce: 3, index: 0, data: vec![] },
             Message::World { rev: 5, index: 2, total: 3, data: vec![1, 2, 3] },
             Message::WorldAck { rev: u32::MAX },
             Message::Trade { seq: 9, data: vec![7; 300] },
@@ -2988,6 +2996,32 @@ mod tests {
         assert_eq!(ev, vec![Event::Disconnected("хост не отвечает".into())]);
         assert_eq!(client.state(), State::Closed);
         assert!(client.poll_at(later).is_empty());
+    }
+
+    #[test]
+    fn reload_rejects_old_snapshot_packets_and_resets() {
+        let (mut host, mut client) = pair("secret");
+        pump(&mut [&mut host, &mut client], 100);
+        let from = client.host_addr.unwrap();
+        let now = Instant::now();
+        let mut events = Vec::new();
+        client.request_snapshot();
+        let old = client.snap_nonce;
+        client.client_handle(Message::SnapInfo { nonce: old, size: 3, ops: 0 }, from, now, &mut events);
+        assert!(client.snap_in.is_some());
+        client.client_handle(Message::WorldReset { epoch: 2, map: "r1m1".into() }, from, now, &mut events);
+        assert!(client.snap_in.is_none());
+        client.request_snapshot();
+        let current = client.snap_nonce;
+        client.client_handle(Message::SnapInfo { nonce: old, size: 3, ops: 0 }, from, now, &mut events);
+        assert!(client.snap_in.is_none());
+        client.client_handle(Message::SnapInfo { nonce: current, size: 3, ops: 0 }, from, now, &mut events);
+        client.client_handle(Message::SnapChunk { nonce: old, index: 0, data: vec![1, 2, 3] }, from, now, &mut events);
+        assert!(client.snap_in.is_some());
+        client.client_handle(Message::WorldReset { epoch: 1, map: "old".into() }, from, now, &mut events);
+        assert_eq!(client.map, "r1m1");
+        client.client_handle(Message::SnapChunk { nonce: current, index: 0, data: vec![4, 5, 6] }, from, now, &mut events);
+        assert!(events.contains(&Event::Snapshot(vec![4, 5, 6])));
     }
 
     /// Переезд: хост сказал «едем» — пока он и гости грузят карту (опроса нет), тишина до `LOAD_GRACE` не разрыв, дальше — разрыв.
