@@ -154,8 +154,8 @@ pub fn read_campaign(dir: &Path) -> Option<u64> {
 }
 
 /// Старые сохранения без идентификатора остаются совместимыми; новая кампания — отдельная от прошлой.
-pub fn own_in_campaign(own: &Path, campaign: Option<u64>, initial: bool) -> bool {
-    !initial || campaign.is_none() || read_campaign(own) == campaign
+pub fn own_in_campaign(own: &Path, campaign: Option<u64>, require_match: bool) -> bool {
+    !require_match || campaign.is_none() || read_campaign(own) == campaign
 }
 
 pub fn write_lineage(dir: &Path, lineage: (u64, u32)) -> Result<()> {

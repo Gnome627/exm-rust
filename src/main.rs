@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.1";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.2";
 
 mod camera;
 mod cinematic;
@@ -424,7 +424,7 @@ fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restor
     // Возрождение — без своего прошлого: ресурсы потеряны, место — у хоста.
     let campaign = netsave::read_campaign(&dir);
     let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h))
-        .filter(|own| netsave::own_in_campaign(own, campaign, initial));
+        .filter(|own| netsave::own_in_campaign(own, campaign, initial || restore));
     net.campaign = campaign;
     let me = net.session.id().as_str().to_string();
     let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
@@ -956,6 +956,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
                                         if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p, net.is_some()), "quick_")) {
                                             (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
+                                            if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&si.dir); }
                                             hud = ui::hud::Hud::new(game, &level.name);
                                             announce_world(&mut net, &level.name, true);
                                         }
@@ -1165,6 +1166,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                             ui::menu::Act::Load(dir) => {
                                 (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
+                                if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&dir); }
                                 hud = ui::hud::Hud::new(game, &level.name);
                                 death_shown = false;
                                 menu.start_game();
@@ -3106,6 +3108,7 @@ impl App {
                     match splash_load(&self.game, state, &map, LOAD_STAGES + 1, |r| load_game(&self.game, r, &dir, fog)) {
                         Ok((level, drive)) => {
                             self.level = level;
+                            if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&dir); }
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
                             if let Some(sc) = drive.script.as_ref() {
                                 let name = save::read(&dir).ok().map(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
