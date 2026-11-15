@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.1";
 
 mod camera;
 mod cinematic;
@@ -395,6 +395,7 @@ fn open_host(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::
         }
     }
     let (mut n, _) = open_coop(game, &c)?;
+    n.campaign = netsave::read_campaign(&dir);
     n.known = session.map(|s| s.players).unwrap_or_default();
     if let Ok(saved) = save::read(&dir) {
         n.session.set_map(&saved.map);
@@ -421,15 +422,17 @@ fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restor
     let dir = netsave::joined_dir(&game.root);
     netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
     // Возрождение — без своего прошлого: ресурсы потеряны, место — у хоста.
-    let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h));
+    let campaign = netsave::read_campaign(&dir);
+    let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h))
+        .filter(|own| netsave::own_in_campaign(own, campaign, initial));
+    net.campaign = campaign;
     let me = net.session.id().as_str().to_string();
     let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
     let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
     net.own_place = placed;
     println!(
-        "сеть: мир хоста принят ({} байт), своя машина — {}, место — {}",
+        "сеть: мир хоста принят ({} байт), место — {}",
         blob.len(),
-        if own.as_deref().is_some_and(netsave::has_save) { "из прошлого входа" } else { netsave::GUEST_CAR },
         if placed { "своё" } else { "у хоста" }
     );
     Ok(dir)
@@ -447,6 +450,7 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
     let anims = drive.part_anims(renderer);
     drive.save_game(game, &dir, strings::tr("menu.net_save"), cam, None, &anims)?;
+    netsave::write_campaign(&dir, net.campaign)?;
     // Автосейв сессии не является согласованным сохранением всех игроков: их последние
     // согласованные данные могли устареть. После перезапуска брать личный сейв гостя.
     if net.session.is_host() {
@@ -567,7 +571,7 @@ fn net_save_chores(game: &Game, drive: &mut Drive, renderer: &mut Renderer, came
             let old = drive.net_players.replace(pending.players);
             let r = &pending.request;
             let anims = drive.part_anims(renderer);
-            if let Err(e) = drive.save_game(game, &r.dir, &r.name, r.camera, Some((&r.rgba, r.width, r.height)), &anims) {
+            if let Err(e) = drive.save_game(game, &r.dir, &r.name, r.camera, Some((&r.rgba, r.width, r.height)), &anims).and_then(|_| netsave::write_campaign(&r.dir, net.campaign)) {
                 drive.net_players = old;
                 eprintln!("сеть: сохранение не записано: {e:#}");
                 if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Сетевое сохранение не записано".into(), params: Vec::new() }); }
@@ -800,8 +804,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 let mut quit = false;
                 if let Some(dir) = &args.load {
                     (level, drive) = load_game(game, &mut renderer, dir, args.fog)?;
+                    if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(dir); }
                     hud = ui::hud::Hud::new(game, &level.name);
                     menu.start_game();
+                } else if net.as_ref().is_some_and(|n| n.session.is_host()) {
+                    drive.net_players = Some(netsave::PlayerStates::default());
                 }
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
                 // Импульсы раскладки (`GameImpulse`): `--press` нажимает их так же, как клавиши в окне.
@@ -1137,13 +1144,14 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 let to_main = act == ui::menu::Act::QuitToMainMenu;
                                 let name = if to_main { main_menu_level(game) } else { first_level(game) };
                                 (level, drive) = start_level(game, &mut renderer, &name, args.fog)?;
+                                if !to_main { begin_network_campaign(&mut net); }
                                 hud = ui::hud::Hud::new(game, &level.name);
                                 death_shown = false;
                                 if to_main {
                                     menu.open_main(game);
                                 } else {
                                     menu.start_game();
-                                    announce_world(&mut net, &level.name, false);
+                                    announce_world(&mut net, &level.name, true);
                                 }
                                 print_difficulty(game);
                             }
@@ -1854,6 +1862,9 @@ impl App {
         let mut camera = start_camera(&self.args, &self.level);
         let mut drive = drive;
         if let Some(drive) = &mut drive {
+            if self.args.load.is_none() && self.net.as_ref().is_some_and(|n| n.session.is_host()) {
+                drive.net_players = Some(netsave::PlayerStates::default());
+            }
             drive.skip_intro = self.args.skip_intro.then_some(self.args.car);
             drive.start_scripts(&self.game, &self.level);
             drive.run_lua(&self.args.lua);
@@ -2700,6 +2711,14 @@ fn announce_world(net: &mut Option<sim::Net>, map: &str, restore: bool) {
     }
 }
 
+/// «Начать сначала» создаёт новую кампанию даже в уже открытой сетевой сессии.
+fn begin_network_campaign(net: &mut Option<sim::Net>) {
+    if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) {
+        let (run, epoch) = n.session.lineage();
+        n.campaign = Some(run ^ (u64::from(epoch).wrapping_add(1)).rotate_left(32));
+    }
+}
+
 impl App {
     /// Уйти из сетевой игры: сохраниться (хост — мир, гость — своё) и `Bye`. Выход в главное меню, новая игра, закрытие.
     fn net_leave(&mut self) {
@@ -3115,7 +3134,8 @@ impl App {
                             state.drive = Some(drive);
                             state.free = false;
                             self.death_shown = false;
-                            announce_world(&mut self.net, &self.level.name, false);
+                            begin_network_campaign(&mut self.net);
+                            announce_world(&mut self.net, &self.level.name, true);
                         }
                         Err(e) => eprintln!("загрузка карты: {e:#}"),
                     }
@@ -3445,6 +3465,9 @@ fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)
     *renderer = renderer.for_level(game, &level, fog)?;
     stage_world();
     let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
+    // Пустой список означает новую кампанию: локальный сейв гостя от прежней игры не подходит.
+    // Отсутствующий список зарезервирован для совместимости со старыми сохранениями.
+    drive.net_players = Some(netsave::PlayerStates::default());
     stage_init();
     drive.start_scripts(game, &level);
     drive.sync(game, &level, renderer);
