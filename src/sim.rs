@@ -26,6 +26,8 @@ pub struct PlayerInput {
 /// Сетевая сессия игры (`--host`/`--join`) и её часы: живёт весь запуск, карта за картой.
 pub struct Net {
     pub session: net::Session,
+    /// Кампания хоста; `None` — совместимость с сохранениями без идентификатора.
+    pub campaign: Option<u64>,
     started: Instant,
     /// Шагов мира с начала сессии: номер шага в позе (по нему приёмник выстраивает позы во времени).
     steps: u32,
@@ -99,7 +101,8 @@ pub struct SaveRequest {
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, reset_restore: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false, save_requests: Vec::new(), save_data: Vec::new(), save_releases: Vec::new(), save_pending: None, save_hold: None, save_sent: None, save_seq: 0, load_preparing: false, load_ready: false, load_failed: false }
+        let campaign = session.is_host().then(|| session.lineage().0);
+        Net { session, campaign, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, reset_restore: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false, save_requests: Vec::new(), save_data: Vec::new(), save_releases: Vec::new(), save_pending: None, save_hold: None, save_sent: None, save_seq: 0, load_preparing: false, load_ready: false, load_failed: false }
     }
 
     pub fn reset_world(&mut self, map: &str, restore: bool) {

@@ -139,6 +139,24 @@ fn player_of(doc: &Element) -> Option<&Element> {
 /// Отдельный файл попадает в снимок через `pack` и не зависит от последнего входа гостя.
 pub const PLAYERS_FILE: &str = "netpersonal.xml";
 const LINEAGE_FILE: &str = "net-lineage";
+const CAMPAIGN_FILE: &str = "net-campaign";
+
+/// Идентификатор кампании отличает новый мир от продолжения после перезапуска хоста.
+pub fn write_campaign(dir: &Path, campaign: Option<u64>) -> Result<()> {
+    let path = dir.join(CAMPAIGN_FILE);
+    if let Some(id) = campaign { std::fs::write(path, id.to_string())?; }
+    else if path.exists() { std::fs::remove_file(path)?; }
+    Ok(())
+}
+
+pub fn read_campaign(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join(CAMPAIGN_FILE)).ok()?.trim().parse().ok()
+}
+
+/// Старые сохранения без идентификатора остаются совместимыми; новая кампания — отдельная от прошлой.
+pub fn own_in_campaign(own: &Path, campaign: Option<u64>, require_match: bool) -> bool {
+    !require_match || campaign.is_none() || read_campaign(own) == campaign
+}
 
 pub fn write_lineage(dir: &Path, lineage: (u64, u32)) -> Result<()> {
     std::fs::write(dir.join(LINEAGE_FILE), format!("{} {}", lineage.0, lineage.1))?;
@@ -520,6 +538,11 @@ mod tests {
         states.save(&snap).unwrap();
         write_lineage(&own, (123456789, 7)).unwrap();
         assert_eq!(read_lineage(&own), Some((123456789, 7)));
+        write_campaign(&own, Some(42)).unwrap();
+        assert!(own_in_campaign(&own, Some(42), true));
+        assert!(!own_in_campaign(&own, Some(43), true));
+        assert!(own_in_campaign(&own, Some(43), false));
+        assert!(own_in_campaign(&own, None, true));
         // Локальное состояние успело уйти вперёд, но сейв должен восстановить своё.
         std::fs::write(own.join("maps/currentmap.xml"), SCENE.replace("Money=\"439\"", "Money=\"9000\"").replace("Kamaz", "LateCar")).unwrap();
         std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
@@ -545,6 +568,13 @@ mod tests {
         personalize(&snap, Some(&own), Some("GST2")).unwrap();
         let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
         assert_eq!(player_of(&doc).unwrap().attr("Money"), Some("100"));
+        // Новая игра хоста: даже тот же ID не получает локальный сейв прошлой кампании.
+        PlayerStates::default().save(&snap).unwrap();
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        personalize(&snap, Some(&own), Some("GST1")).unwrap();
+        let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+        assert_eq!(player_of(&doc).unwrap().attr("Money"), Some("100"));
+        assert_eq!(player_of(&doc).unwrap().child("Object").unwrap().attr("Prototype"), Some(GUEST_CAR));
         let _ = (std::fs::remove_dir_all(&snap), std::fs::remove_dir_all(&own));
     }
 
