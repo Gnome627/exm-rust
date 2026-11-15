@@ -39,6 +39,7 @@ pub struct Net {
     /// Гость: принятый снимок мира; хост сменил мир (`WorldReset`).
     snapshot: Option<Vec<u8>>,
     reset: bool,
+    reset_restore: bool,
     /// Все игроки, которых сессия видела (идентификатор, ник, аватар): у хоста, продолжившего игру, — и из `session.xml`.
     pub known: Vec<(String, String, String)>,
     /// Итог сюжета (`worldsync`): у хоста — когда собирали, свёртка и когда слали последний; у гостя — принятый, ещё
@@ -65,11 +66,47 @@ pub struct Net {
     broke: Vec<(u32, bool)>,
     /// Гость: машина снимка стоит на своём месте из мира хоста (`netsave::personalize`) — к хосту не переставлять.
     pub own_place: bool,
+    pub save_requests: Vec<u32>,
+    pub save_data: Vec<(net::NetId, u32, Vec<u8>)>,
+    pub save_releases: Vec<u32>,
+    pub save_pending: Option<SavePending>,
+    pub save_hold: Option<u32>,
+    pub save_sent: Option<u32>,
+    pub save_seq: u32,
+    pub load_preparing: bool,
+    pub load_ready: bool,
+    pub load_failed: bool,
+}
+
+pub struct SavePending {
+    pub seq: u32,
+    pub request: SaveRequest,
+    pub waiting: std::collections::HashSet<net::NetId>,
+    pub players: crate::netsave::PlayerStates,
+    pub last_request: Instant,
+    pub started: Instant,
+}
+
+pub struct SaveRequest {
+    pub dir: std::path::PathBuf,
+    pub name: String,
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub camera: (glam::Vec3, f32, f32),
+    pub for_load: bool,
 }
 
 impl Net {
     pub fn new(session: net::Session) -> Net {
-        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false }
+        Net { session, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, reset_restore: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false, save_requests: Vec::new(), save_data: Vec::new(), save_releases: Vec::new(), save_pending: None, save_hold: None, save_sent: None, save_seq: 0, load_preparing: false, load_ready: false, load_failed: false }
+    }
+
+    pub fn reset_world(&mut self, map: &str, restore: bool) {
+        self.world_hash = None;
+        self.world_at = f64::MIN;
+        self.session.set_map(map);
+        self.session.world_reset(restore);
     }
 
     /// Часы сессии, секунды.
@@ -88,18 +125,36 @@ impl Net {
                 net::Event::Snapshot(b) => {
                     // Итог сюжета, принятый до снимка, старше его.
                     self.world = None;
+                    self.queued.clear();
+                    self.broke.clear();
+                    self.busy_list = None;
                     self.snapshot = Some(b);
                 }
                 net::Event::World(b) => self.world = Some(b),
                 net::Event::Trade(id, b) => self.trades.push((id, b)),
                 net::Event::BusyReq(id, key) => self.busy_reqs.push((id, key)),
                 net::Event::BusyList(locks, refused) => self.busy_list = Some((locks, refused)),
-                net::Event::WorldReset(_) => self.reset = true,
+                net::Event::WorldReset(_, restore) => {
+                    self.snapshot = None;
+                    self.world = None;
+                    self.ops.clear();
+                    self.queued.clear();
+                    self.broke.clear();
+                    self.busy_list = None;
+                    self.save_hold = None;
+                    self.save_requests.clear();
+                    self.reset = true;
+                    self.reset_restore = restore;
+                }
                 net::Event::Ops(map, ops) => self.ops.push((map, ops)),
                 // Снимок несёт всё принятое до него.
                 net::Event::OpsBase => self.ops.clear(),
                 net::Event::Broke(_, index, removed) => self.broke.push((index, removed)),
+                net::Event::SaveRequest(seq) => self.save_requests.push(seq),
+                net::Event::SaveData(id, seq, data) => self.save_data.push((id, seq, data)),
+                net::Event::SaveRelease(seq) => self.save_releases.push(seq),
                 e => {
+                    if matches!(e, net::Event::Disconnected(_)) { self.save_hold = None; }
                     self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
                     if let net::Event::Left(p) = &e {
                         self.gone.push(p.id);
@@ -114,6 +169,10 @@ impl Net {
     /// отдать события бою.
     pub fn frame(&mut self, drive: &mut Drive, map: &str, game: &Game) {
         self.poll(map);
+        // Сброшенный мир не должен получать события, пока меню не начнёт загрузку нового снимка.
+        if !self.session.is_host() && self.reset {
+            return;
+        }
         let now = self.now();
         let fresh = drive.net.is_none();
         let role = drive.net.get_or_insert_with(|| NetRole::new(self.session.is_host(), self.session.id()));
@@ -457,6 +516,8 @@ pub struct Join {
     pub net: Net,
     /// Возрождение: мир без своего прошлого (`netsave::personalize` без своего сейва — Bug01 и 100 монет).
     pub fresh: bool,
+    pub restore: bool,
+    pub initial: bool,
     /// С какого времени ждём: ответа хоста (`Welcome`) или, после просьбы снимка, — очередного куска.
     since: Instant,
     asked: bool,
@@ -478,22 +539,31 @@ const SNAP_STALL: Duration = Duration::from_secs(15);
 
 impl Join {
     pub fn new(net: Net) -> Join {
-        Join { net, fresh: false, since: Instant::now(), asked: false, got: 0 }
+        Join { net, fresh: false, restore: true, initial: true, since: Instant::now(), asked: false, got: 0 }
     }
 
     /// Хост сменил мир (загрузил сейв, начал сначала после гибели): сессия есть, мир хоста — заново, своё — из своего
     /// сетевого сохранения (его пишут перед этим).
     pub fn reload(net: Net) -> Join {
-        Join::new(net)
+        let restore = net.reset_restore;
+        Join { restore, initial: false, ..Join::new(net) }
     }
 
     /// Возрождение гостя (`MULTYPLAYER-TODO.md`, «Респавн»): сессия уже есть, мир хоста — заново, как при первом входе.
     pub fn respawn(net: Net) -> Join {
-        Join { fresh: true, ..Join::new(net) }
+        Join { fresh: true, restore: false, initial: false, ..Join::new(net) }
     }
 
     pub fn tick(&mut self) -> JoinStep {
         self.net.poll("");
+        // Хост мог снова загрузить игру, пока принимался предыдущий снимок.
+        if self.net.take_reset() {
+            self.restore = self.net.reset_restore;
+            self.initial = false;
+            self.asked = false;
+            self.got = 0;
+            self.since = Instant::now();
+        }
         if let Some(b) = self.net.snapshot.take() {
             return JoinStep::Done(b);
         }
@@ -551,7 +621,7 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Damage(_) => {}
         net::Event::SnapshotWanted(id) => println!("сеть {now:.1} с: {id} просит снимок мира"),
         net::Event::Snapshot(b) => println!("сеть {now:.1} с: снимок мира принят, {} байт", b.len()),
-        net::Event::WorldReset(m) => println!("сеть {now:.1} с: хост сменил мир, карта {m}"),
+        net::Event::WorldReset(m, _) => println!("сеть {now:.1} с: хост сменил мир, карта {m}"),
         net::Event::Cine(c) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: катсцена хоста {}, камера {}", c.active, c.zoom > 0.0),
         net::Event::Cine(_) => {}
         net::Event::World(b) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: итог сюжета принят, {} байт", b.len()),
@@ -568,6 +638,9 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Ask { seq, text, .. } => println!("сеть {now:.1} с: вопрос хоста №{seq}: {text}"),
         net::Event::Answer(id, seq, r) => println!("сеть {now:.1} с: {id} ответил на №{seq}: {r}"),
         net::Event::PassCancel(id) => println!("сеть {now:.1} с: {id} отменил свой переезд"),
+        net::Event::SaveRequest(seq) => println!("сеть {now:.1} с: запрос сохранения {seq}"),
+        net::Event::SaveData(id, seq, data) => println!("сеть {now:.1} с: данные игрока {id} для сохранения {seq}, {} байт", data.len()),
+        net::Event::SaveRelease(seq) => println!("сеть {now:.1} с: сохранение {seq} завершено"),
         net::Event::Turrets(list) => {
             if std::env::var("EXM_DEBUG_NET").is_ok() {
                 println!("сеть {now:.1} с: турели хоста {:?}", list.iter().map(|t| (t.target, t.firing, t.health as i32)).collect::<Vec<_>>());

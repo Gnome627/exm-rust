@@ -188,6 +188,9 @@ pub struct Shared {
     pub radar: RadarSettings,
     /// Скрипт попросил автосохранение (`SavesManager:AutoSave(имя)`): имя сейва (пусто — имя карты).
     pub autosave: Option<String>,
+    /// Ожидающие сбора личных данных сетевые сохранения хоста.
+    pub net_save_paths: Vec<crate::sim::SaveRequest>,
+    pub net_save_busy: bool,
     /// Можно ли сохраняться (`ObjContainer::m_bSaveAllowed`, `AllowSave` скриптов; каждая загрузка карты —
     /// снова можно, `CServer::Init`).
     pub save_allowed: bool,
@@ -2888,6 +2891,8 @@ impl Script {
             effects: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
+            net_save_paths: Vec::new(),
+            net_save_busy: false,
             help: HelpState::default(),
             net_shop: Default::default(),
             skin_preview: None,

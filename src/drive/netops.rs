@@ -125,13 +125,24 @@ impl Drive {
     /// скриптов хоста.
     pub fn net_take_ops(&mut self) -> (Vec<net::Op>, Vec<(u32, bool)>) {
         let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().net_ops)).unwrap_or_default();
+        let boss = self.script.as_ref().map(|s| s.shared.borrow().boss_indicator);
+        let boss_bar = self.boss_status();
         let Some(n) = self.net.as_mut() else { return Default::default() };
         n.ops_out.extend(scripted);
+        if n.host && boss.is_some() && n.boss_indicator_sent != boss {
+            n.boss_indicator_sent = boss;
+            n.ops_out.push(net::Op::BossIndicator { id: boss.unwrap() });
+        }
+        if n.host && (n.boss_bar_sent != boss_bar || n.now - n.boss_bar_at >= 2.0) {
+            n.boss_bar_at = n.now;
+            n.boss_bar_sent = boss_bar.clone();
+            n.ops_out.push(net::Op::BossBar { status: boss_bar.map(|b| (b.prototype, b.name, b.health.0, b.health.1)) });
+        }
         (std::mem::take(&mut n.ops_out), std::mem::take(&mut n.broke_out))
     }
 
     /// Номер своего объекта для номера хоста: поставленный после снимка — по таблице, из снимка — тот же, если он есть.
-    fn op_id(&self, id: i32) -> Option<i32> {
+    pub(super) fn op_id(&self, id: i32) -> Option<i32> {
         let n = self.net.as_ref()?;
         match n.op_ids.get(&id) {
             Some(&own) => Some(own),
@@ -176,6 +187,13 @@ impl Drive {
                 }
                 net::Op::Move { id, pos, rot } => {
                     let Some(own) = self.op_id(id) else { continue };
+                    if let Some(load) = self.arm_loads.iter().find(|l| l.id == own && !l.gone) {
+                        let p = Vec3::from_array(pos);
+                        let r = Quat::from_array(rot);
+                        if p.is_finite() && r.is_finite() && r.length_squared() > 0.01 {
+                            self.physics.place_car(load.body, p, Some(r.normalize()));
+                        }
+                    }
                     let mut sh = script.borrow_mut();
                     let Some(e) = sh.world.get_mut(own).filter(|e| e.alive) else { continue };
                     e.pos = Vec3::from_array(pos);
@@ -184,6 +202,16 @@ impl Drive {
                 }
                 net::Op::Kill { id } => {
                     let Some(own) = self.op_id(id) else { continue };
+                    if let Some(l) = self.arm_loads.iter().position(|l| l.id == own && !l.gone) {
+                        // Взрыв и волна уже рассчитаны у хоста; здесь только визуальное удаление.
+                        let load = &mut self.arm_loads[l];
+                        load.gone = true;
+                        let at = self.physics.body_transform(load.body).w_axis.truncate();
+                        let (body, effect) = (load.body, load.effect.clone());
+                        self.physics.remove_body(body);
+                        self.effect(&effect, at);
+                    }
+                    if let Some(a) = self.arms.iter().position(|a| a.id == own && a.platform.is_none()) { self.arm_die(a); }
                     let mut sh = script.borrow_mut();
                     if sh.world.get(own).is_some_and(|e| e.alive) {
                         sh.world.remove(own);
@@ -234,6 +262,50 @@ impl Drive {
                         sh.world.add_money(p, amount as i64);
                         println!("сеть: награда хоста — {amount}");
                     }
+                }
+                net::Op::BossIndicator { id } => {
+                    let own = if id < 0 { -1 } else { self.op_id(id).unwrap_or(-1) };
+                    script.borrow_mut().boss_indicator = own;
+                }
+                net::Op::ArmState { id, dir, action, elapsed, exploded, load } => {
+                    let Some(own) = self.op_id(id) else { continue };
+                    let mapped_load = if load < 0 { None } else { self.op_id(load) };
+                    let previous = self.net.as_mut().unwrap().arm_anim_received.insert(own, (action, elapsed));
+                    let restart = previous.is_none_or(|(a, t)| a != action || elapsed < t);
+                    if let Some(arm) = self.arms.iter_mut().find(|a| a.id == own && !a.dead && !a.dying) {
+                        if std::env::var_os("EXM_DEBUG_BOSS").is_some() && (restart || arm.logic.exploded != exploded || arm.logic.load != mapped_load) {
+                            println!("сеть: кран {own}: действие {action}, взорвано {exploded}, груз {mapped_load:?}");
+                        }
+                        let dir = Vec3::from_array(dir);
+                        if dir.is_finite() && dir.length_squared() > 0.01 { arm.logic.dir = dir.normalize(); }
+                        arm.logic.exploded = exploded;
+                        arm.logic.load = mapped_load;
+                        if restart || arm.action != action as usize { arm.pending = Some(action as usize); }
+                        if restart || arm.elapsed.abs_diff(elapsed) > 200 { arm.net_elapsed = Some(elapsed); }
+                        let rot = Quat::from_rotation_y(arm.logic.dir.x.atan2(arm.logic.dir.z));
+                        self.physics.place_car(arm.body, arm.pos, Some(rot));
+                    }
+                }
+                net::Op::PlatformState { id, pos, rot, action, elapsed, stage, dead } => {
+                    let Some(own) = self.op_id(id) else { continue };
+                    let previous = self.net.as_mut().unwrap().platform_anim_received.insert(own, (action, elapsed));
+                    let restart = previous.is_none_or(|(a, t)| a != action || elapsed < t);
+                    if let Some(pl) = self.platforms.iter_mut().find(|p| p.id == own) {
+                        let (pos, rot) = (Vec3::from_array(pos), Quat::from_array(rot));
+                        if pos.is_finite() && rot.is_finite() && rot.length_squared() > 0.01 {
+                            (pl.pos, pl.rot) = (pos, rot.normalize());
+                            self.physics.place_car(pl.body, pl.pos, Some(pl.rot));
+                        }
+                        pl.logic.num_state = stage;
+                        pl.dead = dead;
+                        if restart || pl.action != action as usize { pl.pending = Some(action as usize); }
+                        if restart || pl.elapsed.abs_diff(elapsed) > 200 { pl.net_elapsed = Some(elapsed); }
+                    }
+                }
+                net::Op::BossBar { status } => {
+                    self.net.as_mut().unwrap().boss_bar = status.and_then(|(prototype, name, cur, max)| {
+                        (cur.is_finite() && max.is_finite() && max >= 0.0).then_some(super::BossStatus { prototype, name, health: (cur.max(0.0), max) })
+                    });
                 }
             }
         }

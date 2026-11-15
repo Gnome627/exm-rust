@@ -135,6 +135,92 @@ fn player_of(doc: &Element) -> Option<&Element> {
     general.child("DynamicScene")?.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
 }
 
+/// Личные данные участников, сохранённые вместе с конкретным миром хоста.
+/// Отдельный файл попадает в снимок через `pack` и не зависит от последнего входа гостя.
+pub const PLAYERS_FILE: &str = "netpersonal.xml";
+const LINEAGE_FILE: &str = "net-lineage";
+
+pub fn write_lineage(dir: &Path, lineage: (u64, u32)) -> Result<()> {
+    std::fs::write(dir.join(LINEAGE_FILE), format!("{} {}", lineage.0, lineage.1))?;
+    Ok(())
+}
+
+pub fn read_lineage(dir: &Path) -> Option<(u64, u32)> {
+    let text = std::fs::read_to_string(dir.join(LINEAGE_FILE)).ok()?;
+    let mut parts = text.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+#[derive(Clone, Default)]
+pub struct PlayerStates {
+    players: Vec<(String, String, Element)>,
+}
+
+impl PlayerStates {
+    pub fn load(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join(PLAYERS_FILE);
+        if !path.exists() { return Ok(None); }
+        let doc = xml::load(&path)?;
+        if doc.name != "NetPersonal" { bail!("неверный файл личных данных игроков"); }
+        let mut result = Self::default();
+        for entry in doc.children_named("Player") {
+            let id = entry.attr("Id").context("нет идентификатора игрока")?;
+            let map = entry.attr("Map").context("нет карты игрока")?;
+            let player = entry.child("Object").context("нет данных игрока")?;
+            result.set(id, map, player.clone())?;
+        }
+        Ok(Some(result))
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        let mut doc = Element::new("NetPersonal");
+        for (id, map, player) in &self.players {
+            doc.add(Element::new("Player")).set("Id", id).set("Map", map).children.push(player.clone());
+        }
+        xml::save(&doc, &dir.join(PLAYERS_FILE))
+    }
+
+    pub fn set(&mut self, id: &str, map: &str, player: Element) -> Result<()> {
+        if crate::net::NetId::parse(id).is_none() || map.is_empty() || !player.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")) || player.child("Object").is_none() {
+            bail!("неверные личные данные игрока");
+        }
+        self.players.retain(|(old, _, _)| old != id);
+        self.players.push((id.to_string(), map.to_string(), player));
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Element> {
+        self.players.iter().find(|(key, _, _)| key == id).map(|(_, _, p)| p)
+    }
+
+    pub fn on_map(&self, id: &str, map: &str) -> bool {
+        self.players.iter().any(|(key, m, _)| key == id && m.eq_ignore_ascii_case(map))
+    }
+}
+
+/// Из личного сейва берётся только игрок, без чужого мира и путей.
+pub fn personal_player(dir: &Path) -> Result<Element> {
+    let doc = xml::load(&dir.join("maps").join("currentmap.xml"))?;
+    player_of(&doc).cloned().context("в личном сохранении нет игрока")
+}
+
+pub fn pack_personal(dir: &Path) -> Result<Vec<u8>> {
+    let source = xml::load(&dir.join("maps").join("currentmap.xml"))?;
+    let mut doc = Element::new("PersonalPlayer");
+    doc.set("Map", map_of(&source).context("в сохранении нет карты")?);
+    doc.children.push(player_of(&source).cloned().context("в сохранении нет игрока")?);
+    Ok(miniz_oxide::deflate::compress_to_vec(xml::write(&doc).as_bytes(), 6))
+}
+
+pub fn unpack_personal(data: &[u8]) -> Result<(String, Element)> {
+    let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(data, 2 << 20).map_err(|e| anyhow::anyhow!("данные игрока не распаковались: {e:?}"))?;
+    let doc = xml::parse(std::str::from_utf8(&raw)?)?;
+    if doc.name != "PersonalPlayer" { bail!("неверный формат данных игрока"); }
+    let map = doc.attr("Map").context("нет карты игрока")?.to_string();
+    let player = doc.child("Object").cloned().context("нет объекта игрока")?;
+    Ok((map, player))
+}
+
 /// Личное — в снимок хоста: машина хоста в нём заменяется машиной гостя. `own` — свой прошлый сейв в мире этого хоста
 /// (машина с частями, грузом и состоянием, деньги); нет — `GUEST_CAR` с частями по умолчанию и `GUEST_MONEY`.
 /// Номер, имя и группировка машины остаются хоста: на них ссылаются скрипты мира. Место — своё: `me` — свой
@@ -152,16 +238,29 @@ fn without_motion(car: &mut xml::Element) {
 }
 
 pub fn personalize(dir: &Path, own: Option<&Path>, me: Option<&str>) -> Result<bool> {
+    personalize_mode(dir, own, me, true)
+}
+
+pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restore: bool) -> Result<bool> {
     let path = dir.join("maps").join("currentmap.xml");
     let mut doc = xml::load(&path)?;
     let map = map_of(&doc).unwrap_or("").to_string();
-    let mine = match own.filter(|o| has_save(o)) {
-        Some(o) => player_of(&xml::load(&o.join("maps").join("currentmap.xml"))?).cloned(),
-        None => None,
+    let states = if restore { PlayerStates::load(dir)? } else { None };
+    let mine = if let Some(states) = &states {
+        me.and_then(|id| states.get(id)).cloned()
+    } else {
+        // Старые сохранения не содержали личных данных: совместимость с прежним входом.
+        match own.filter(|o| has_save(o)) {
+            Some(o) => Some(personal_player(o)?),
+            None => None,
+        }
     };
     // Своё место — из мест хоста этой карты.
     let fmt = |v: &[f32]| v.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(" ");
-    let place = me.and_then(|id| Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&map))?.get(id)).map(|(p, r)| (fmt(&p), fmt(&r)));
+    let personal_place = states.as_ref().filter(|s| me.is_some_and(|id| s.on_map(id, &map))).and_then(|_| mine.as_ref())
+        .and_then(|p| p.child("Object"))
+        .and_then(|car| Some((car.attr("Pos")?.to_string(), car.attr("Rot")?.to_string())));
+    let place = personal_place.or_else(|| me.and_then(|id| Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&map))?.get(id)).map(|(p, r)| (fmt(&p), fmt(&r))));
     let player = player_mut(&mut doc).context("в снимке нет игрока")?;
     let Some(car) = player.children.iter_mut().find(|c| c.name == "Object") else { bail!("в снимке у игрока нет машины") };
     if let Some((pos, rot)) = &place {
@@ -405,6 +504,47 @@ mod tests {
         let car = p.child("Object").unwrap();
         assert_eq!((p.attr("Money"), car.attr("Prototype"), car.attr("ObjectId"), car.attr("Pos")), (Some("5000"), Some("Ural"), Some("4377"), Some("1 2 3")));
         assert_eq!(car.child("Repository").unwrap().child("Item").unwrap().attr("Prototype"), Some("vodka"));
+        let _ = (std::fs::remove_dir_all(&snap), std::fs::remove_dir_all(&own));
+    }
+
+    #[test]
+    fn saved_player_state_belongs_to_that_save_and_player() {
+        let (snap, own) = (tmp("personal_snap"), tmp("personal_own"));
+        for d in [&snap, &own] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d.join("maps")).unwrap();
+        }
+        std::fs::write(own.join("maps/currentmap.xml"), SCENE.replace("Money=\"439\"", "Money=\"5000\"").replace("Kamaz", "Ural").replace("Pos=\"1 2 3\"", "Pos=\"10 20 30\" Rot=\"0 0 0 1\"")).unwrap();
+        let mut states = PlayerStates::default();
+        states.set("GST1", "r1m1", personal_player(&own).unwrap()).unwrap();
+        states.save(&snap).unwrap();
+        write_lineage(&own, (123456789, 7)).unwrap();
+        assert_eq!(read_lineage(&own), Some((123456789, 7)));
+        // Локальное состояние успело уйти вперёд, но сейв должен восстановить своё.
+        std::fs::write(own.join("maps/currentmap.xml"), SCENE.replace("Money=\"439\"", "Money=\"9000\"").replace("Kamaz", "LateCar")).unwrap();
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        assert!(personalize(&snap, Some(&own), Some("GST1")).unwrap());
+        let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+        let p = player_of(&doc).unwrap();
+        assert_eq!(p.attr("Money"), Some("5000"));
+        assert_eq!(p.child("Object").unwrap().attr("Prototype"), Some("Ural"));
+        assert_eq!(p.child("Object").unwrap().attr("Pos"), Some("10 20 30"));
+        // На сюжетном переезде берётся текущее личное состояние, а не старый контрольный пункт.
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        personalize_mode(&snap, Some(&own), Some("GST1"), false).unwrap();
+        let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+        assert_eq!(player_of(&doc).unwrap().attr("Money"), Some("9000"));
+        let mut other_map = PlayerStates::default();
+        other_map.set("GST1", "r1m2", personal_player(&own).unwrap()).unwrap();
+        other_map.save(&snap).unwrap();
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        assert!(!personalize(&snap, Some(&own), Some("GST1")).unwrap());
+        states.save(&snap).unwrap();
+        // Новому игроку не выдаются ни чужие данные, ни локальный сейв из другого момента.
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        personalize(&snap, Some(&own), Some("GST2")).unwrap();
+        let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+        assert_eq!(player_of(&doc).unwrap().attr("Money"), Some("100"));
         let _ = (std::fs::remove_dir_all(&snap), std::fs::remove_dir_all(&own));
     }
 
