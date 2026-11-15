@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.9.5";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.9.6";
 
 mod camera;
 mod cinematic;
@@ -417,13 +417,14 @@ fn host_id(net: &sim::Net) -> Option<String> {
 }
 
 /// Снимок мира хоста — в `exm_net/joined`, машина и деньги — свои (`netsave::personalize`). Папка сейва для загрузки.
-fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool) -> std::result::Result<std::path::PathBuf, String> {
+fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restore: bool, initial: bool) -> std::result::Result<std::path::PathBuf, String> {
     let dir = netsave::joined_dir(&game.root);
     netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
     // Возрождение — без своего прошлого: ресурсы потеряны, место — у хоста.
     let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h));
     let me = net.session.id().as_str().to_string();
-    let placed = netsave::personalize(&dir, own.as_deref(), (!fresh).then_some(me.as_str())).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
+    let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
+    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
     net.own_place = placed;
     println!(
         "сеть: мир хоста принят ({} байт), своя машина — {}, место — {}",
@@ -446,6 +447,13 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
     let anims = drive.part_anims(renderer);
     drive.save_game(game, &dir, strings::tr("menu.net_save"), cam, None, &anims)?;
+    // Автосейв сессии не является согласованным сохранением всех игроков: их последние
+    // согласованные данные могли устареть. После перезапуска брать личный сейв гостя.
+    if net.session.is_host() {
+        let personal = dir.join(netsave::PLAYERS_FILE);
+        if personal.exists() { std::fs::remove_file(personal)?; }
+    }
+    netsave::write_lineage(&dir, net.session.lineage())?;
     if net.session.is_host() {
         let mut s = netsave::Session::load(root).unwrap_or_default();
         s.password = net.session.password().to_string();
@@ -464,7 +472,10 @@ const NET_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Сетевые дела кадра (`MULTYPLAYER-TODO.md`, «Сохранения»): хост, когда игрок просит снимок мира, сохраняется и отдаёт
 /// этот сейв снимком (вход игрока), сохраняется, когда игрок ушёл, и раз в `NET_AUTOSAVE`; гость — раз в `NET_AUTOSAVE`.
-fn net_chores(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera, net: &mut sim::Net, last: &mut Instant) {
+fn net_chores(game: &Game, level: &Level, drive: &mut Drive, renderer: &mut Renderer, camera: &Camera, net: &mut sim::Net, last: &mut Instant) {
+    if net.session.is_host() { drive.apply_net_damage(game, level); }
+    net_save_chores(game, drive, renderer, camera, net);
+    if net.save_pending.is_some() || net.save_hold.is_some() { return; }
     let wanted = net.take_wanted();
     let left = net.take_left();
     if wanted.is_empty() && !left && last.elapsed() < NET_AUTOSAVE {
@@ -472,7 +483,15 @@ fn net_chores(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Came
     }
     *last = Instant::now();
     match net_save(game, drive, renderer, camera, net) {
-        Ok(dir) if !wanted.is_empty() => match netsave::pack(&dir) {
+        Ok(dir) if !wanted.is_empty() => match (|| -> Result<_> {
+            // Для снимка после загрузки нужны данные именно загруженного сейва; на диске
+            // автосейва они не остаются, чтобы не откатить гостя при новом запуске хоста.
+            if let Some(players) = drive.net_players.as_ref() { players.save(&dir)?; }
+            let packed = netsave::pack(&dir);
+            let personal = dir.join(netsave::PLAYERS_FILE);
+            if personal.exists() { std::fs::remove_file(personal)?; }
+            packed
+        })() {
             Ok(blob) => {
                 for id in wanted {
                     println!("сеть: снимок мира для {id} — {} байт", blob.len());
@@ -483,6 +502,83 @@ fn net_chores(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Came
         },
         Ok(_) => {}
         Err(e) => eprintln!("сеть: не сохранено: {e:#}"),
+    }
+}
+
+/// Согласовать личные данные до записи общего сохранения; сеть продолжает опрашиваться в паузе.
+fn net_save_chores(game: &Game, drive: &mut Drive, renderer: &mut Renderer, camera: &Camera, net: &mut sim::Net) {
+    for seq in std::mem::take(&mut net.save_releases) {
+        if net.save_hold == Some(seq) { net.save_hold = None; }
+    }
+    if !net.session.is_host() {
+        for seq in std::mem::take(&mut net.save_requests) {
+            net.save_hold = Some(seq);
+            net.save_sent = None;
+        }
+        if let Some(seq) = net.save_hold.filter(|seq| net.save_sent != Some(*seq) && !net.session.save_actions_pending()) {
+            let result = net_save(game, drive, renderer, camera, net).and_then(|dir| netsave::pack_personal(&dir));
+            match result {
+                Ok(data) if net.session.send_save(seq, &data) => { net.save_sent = Some(seq); }
+                Ok(_) => eprintln!("сеть: личное сохранение слишком велико"),
+                Err(e) => eprintln!("сеть: не сохранить личные данные: {e:#}"),
+            }
+        }
+        return;
+    }
+    if net.save_pending.is_none() && net.session.save_release_done() {
+        let request = drive.script.as_ref().and_then(|sc| {
+            let mut sh = sc.shared.borrow_mut();
+            if sh.net_save_paths.is_empty() { None } else { Some(sh.net_save_paths.remove(0)) }
+        });
+        if let Some(request) = request {
+            if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().net_save_busy = true; }
+            net.save_seq = net.save_seq.wrapping_add(1);
+            let seq = net.save_seq;
+            let me = net.session.id();
+            let waiting = net.session.players().filter(|p| p.id != me).map(|p| p.id).collect();
+            let now = Instant::now();
+            net.session.request_save(seq, request.for_load);
+            net.save_pending = Some(sim::SavePending { seq, request, waiting, players: drive.net_players.clone().unwrap_or_default(), last_request: now, started: now });
+        }
+    }
+    if let Some(pending) = net.save_pending.as_mut() {
+        for (id, seq, data) in std::mem::take(&mut net.save_data) {
+            if seq != pending.seq || !pending.waiting.contains(&id) { continue; }
+            match netsave::unpack_personal(&data).and_then(|(map, player)| pending.players.set(id.as_str(), &map, player)) {
+                Ok(()) => { pending.waiting.remove(&id); }
+                Err(e) => eprintln!("сеть: неверные данные игрока {id}: {e:#}"),
+            }
+        }
+        if pending.last_request.elapsed() >= std::time::Duration::from_secs(1) {
+            net.session.request_save(pending.seq, pending.request.for_load);
+            pending.last_request = Instant::now();
+        }
+    }
+    let ready = net.save_pending.as_ref().is_some_and(|p| p.waiting.is_empty());
+    let expired = net.save_pending.as_ref().is_some_and(|p| p.started.elapsed() > std::time::Duration::from_secs(20));
+    if ready || expired {
+        let pending = net.save_pending.take().unwrap();
+        if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().net_save_busy = false; }
+        if pending.request.for_load {
+            net.load_preparing = false;
+            net.load_ready = ready;
+            net.load_failed = !ready;
+        } else if ready {
+            let old = drive.net_players.replace(pending.players);
+            let r = &pending.request;
+            let anims = drive.part_anims(renderer);
+            if let Err(e) = drive.save_game(game, &r.dir, &r.name, r.camera, Some((&r.rgba, r.width, r.height)), &anims) {
+                drive.net_players = old;
+                eprintln!("сеть: сохранение не записано: {e:#}");
+                if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Сетевое сохранение не записано".into(), params: Vec::new() }); }
+            } else if let Some(sc) = drive.script.as_ref() {
+                sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasSaved".into(), params: vec![script::MsgParam::Str(r.name.clone())] });
+            }
+        } else {
+            eprintln!("сеть: сохранение отменено — не ответили {:?}", pending.waiting);
+            if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Сетевое сохранение отменено: игрок не ответил".into(), params: Vec::new() }); }
+        }
+        net.session.release_save(pending.seq);
     }
 }
 
@@ -849,10 +945,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                         slot_save(game, &root, profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, None);
                                     }
                                     ImpulseAsk::QuickLoad => {
+                                        if net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some()) || drive.script.as_ref().is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty()) { continue; }
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
                                         if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p, net.is_some()), "quick_")) {
                                             (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
                                             hud = ui::hud::Hud::new(game, &level.name);
+                                            announce_world(&mut net, &level.name, true);
                                         }
                                     }
                                     ImpulseAsk::GameMenu => {
@@ -968,13 +1066,14 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                             sim::JoinStep::Done(blob) => {
                                 let mut j = join.take().unwrap();
-                                match guest_world(game, &mut j.net, &blob, j.fresh) {
+                                match guest_world(game, &mut j.net, &blob, j.fresh, j.restore, j.initial) {
                                     Ok(dir) => {
                                         (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
                                         hud = ui::hud::Hud::new(game, &level.name);
                                         death_shown = false;
                                         menu.start_game();
                                         net = Some(j.net);
+                                        net_autosave = Instant::now() - NET_AUTOSAVE;
                                     }
                                     Err(e) => menu.coop_failed(game, &e),
                                 }
@@ -988,8 +1087,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     menu.net_host = net.as_ref().is_some_and(|n| n.session.is_host());
                     if net.as_mut().is_some_and(|n| n.take_reset()) {
                         if let Some(n) = net.as_ref() {
-                            if let Err(e) = net_save(game, &drive, &mut renderer, &camera, n) {
-                                eprintln!("сеть: не сохранено: {e:#}");
+                            match net_save(game, &drive, &mut renderer, &camera, n).and_then(|dir| netsave::write_lineage(&dir, n.session.previous_lineage())) {
+                                Ok(()) => {}
+                                Err(e) => eprintln!("сеть: не сохранено: {e:#}"),
                             }
                         }
                         join = net.take().map(sim::Join::reload);
@@ -1043,7 +1143,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                     menu.open_main(game);
                                 } else {
                                     menu.start_game();
-                                    announce_world(&mut net, &level.name);
+                                    announce_world(&mut net, &level.name, false);
                                 }
                                 print_difficulty(game);
                             }
@@ -1060,7 +1160,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 hud = ui::hud::Hud::new(game, &level.name);
                                 death_shown = false;
                                 menu.start_game();
-                                announce_world(&mut net, &level.name);
+                                announce_world(&mut net, &level.name, true);
                             }
                             _ => {}
                         }
@@ -1111,7 +1211,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.cinematic_frame(if paused && !drive.cinematic_exit_fade() { 0.0 } else { physics::STEP }, false);
                     if let Some(net) = &mut net {
                         net.frame(&mut drive, &level.name, game);
-                        net_chores(game, &drive, &mut renderer, &camera, net, &mut net_autosave);
+                        net_chores(game, &level, &mut drive, &mut renderer, &camera, net, &mut net_autosave);
                     }
                     drive.talk_stop = hud.talking();
                     drive.day_cycle = menu.settings.day_cycle;
@@ -1119,7 +1219,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.fov = menu.settings.fov;
                     drive.deform = deform_power(&menu.settings);
                     (drive.coop_teleport, drive.coop_triggers) = (menu.settings.coop_teleport, menu.settings.coop_triggers);
-                    if !held && !modal {
+                    let saving = net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some());
+                    if !held && !modal && !saving {
                         sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     } else if held && !modal {
                         drive.paused_tick(game, &level);
@@ -1186,7 +1287,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             hud = ui::hud::Hud::new(game, &level.name);
                             println!("t={now:.1} с: карта {}", level.name);
                             // Сеть: гости берут мир хоста на новой карте.
-                            announce_world(&mut net, &level.name);
+                            announce_world(&mut net, &level.name, false);
                         }
                     }
                     step_time += (t1 - t0).as_secs_f64();
@@ -1990,11 +2091,11 @@ impl App {
                 }
                 sim::JoinStep::Done(blob) => {
                     let mut j = self.join.take().unwrap();
-                    match guest_world(&self.game, &mut j.net, &blob, j.fresh) {
+                    match guest_world(&self.game, &mut j.net, &blob, j.fresh, j.restore, j.initial) {
                         Ok(dir) => {
                             menu.start_game();
                             self.net = Some(j.net);
-                            self.net_autosave = Instant::now();
+                            self.net_autosave = Instant::now() - NET_AUTOSAVE;
                             if let Some(s) = self.state.as_mut() {
                                 s.load_save = Some(dir);
                             }
@@ -2013,8 +2114,9 @@ impl App {
         if self.net.as_mut().is_some_and(|n| n.take_reset()) {
             if let (Some(n), Some(st)) = (self.net.as_ref(), self.state.as_mut()) {
                 if let Some(d) = st.drive.as_ref() {
-                    if let Err(e) = net_save(&self.game, d, &mut st.renderer, &st.camera, n) {
-                        eprintln!("сеть: не сохранено: {e:#}");
+                    match net_save(&self.game, d, &mut st.renderer, &st.camera, n).and_then(|dir| netsave::write_lineage(&dir, n.session.previous_lineage())) {
+                        Ok(()) => {}
+                        Err(e) => eprintln!("сеть: не сохранено: {e:#}"),
                     }
                 }
             }
@@ -2502,7 +2604,8 @@ impl App {
             let t = Instant::now();
             if let Some(net) = &mut self.net {
                 net.frame(drive, &self.level.name, &self.game);
-                net_chores(&self.game, drive, &mut state.renderer, &state.camera, net, &mut self.net_autosave);
+                net_chores(&self.game, &self.level, drive, &mut state.renderer, &state.camera, net, &mut self.net_autosave);
+                if net.save_pending.is_some() || net.save_hold.is_some() { state.pending = 0.0; }
             }
             self.parts[0] += t.elapsed().as_secs_f64();
             let t = Instant::now();
@@ -2589,10 +2692,10 @@ impl App {
 
 /// Хост собрал новый мир (загрузил сейв, начал сначала): гостям — `WorldReset`, они возьмут снимок заново. Своё начало
 /// сетевой игры (гостей ещё нет) — то же, без последствий.
-fn announce_world(net: &mut Option<sim::Net>, map: &str) {
+fn announce_world(net: &mut Option<sim::Net>, map: &str, restore: bool) {
     if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) {
-        n.session.set_map(map);
-        n.session.world_reset();
+        n.load_ready = false;
+        n.reset_world(map, restore);
         println!("сеть: мир сменился, карта {map}");
     }
 }
@@ -2702,6 +2805,12 @@ impl App {
                 WindowEvent::RedrawRequested => self.discard_input = false,
                 _ => {}
             }
+        }
+        if (self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some())
+            || self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()).is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty()))
+            && matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
+            self.release_input();
+            return;
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -2951,7 +3060,28 @@ impl App {
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
                 // Загрузка сейва (`LoadSavedGame`): кадр заставки карты сейва, игра из сейва.
-                if let Some(dir) = state.load_save.take() {
+                if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) {
+                    if n.load_failed {
+                        n.load_failed = false;
+                        state.load_save = None;
+                        if let Some(sc) = state.drive.as_ref().and_then(|d| d.script.as_ref()) {
+                            sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Загрузка отменена: игрок не ответил".into(), params: Vec::new() });
+                        }
+                    }
+                    if state.load_save.is_some() && n.session.connected() && !n.load_preparing && !n.load_ready && n.save_pending.is_none() {
+                        if let Some(sc) = state.drive.as_ref().and_then(|d| d.script.as_ref()) {
+                            let mut sh = sc.shared.borrow_mut();
+                            if sh.net_save_paths.is_empty() {
+                                sh.net_save_paths.push(sim::SaveRequest { dir: PathBuf::new(), name: String::new(), rgba: Vec::new(), width: 0, height: 0, camera: (Vec3::ZERO, 0.0, 0.0), for_load: true });
+                                n.load_preparing = true;
+                            }
+                        }
+                    }
+                }
+                let saving = self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some() || n.load_preparing)
+                    || state.drive.as_ref().and_then(|d| d.script.as_ref()).is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty());
+                if let Some(dir) = if saving { None } else { state.load_save.take() } {
+                    if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) { n.load_ready = false; }
                     let map = save::read(&dir).map(|l| l.map).unwrap_or_default();
                     let fog = self.args.fog;
                     match splash_load(&self.game, state, &map, LOAD_STAGES + 1, |r| load_game(&self.game, r, &dir, fog)) {
@@ -2966,7 +3096,7 @@ impl App {
                             state.drive = Some(drive);
                             state.free = false;
                             self.death_shown = false;
-                            announce_world(&mut self.net, &self.level.name);
+                            announce_world(&mut self.net, &self.level.name, true);
                         }
                         Err(e) => eprintln!("загрузка сейва: {e:#}"),
                     }
@@ -2985,7 +3115,7 @@ impl App {
                             state.drive = Some(drive);
                             state.free = false;
                             self.death_shown = false;
-                            announce_world(&mut self.net, &self.level.name);
+                            announce_world(&mut self.net, &self.level.name, false);
                         }
                         Err(e) => eprintln!("загрузка карты: {e:#}"),
                     }
@@ -3004,7 +3134,7 @@ impl App {
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
                             state.drive = Some(drive);
                             // Сеть: гости берут мир хоста на новой карте.
-                            announce_world(&mut self.net, &self.level.name);
+                            announce_world(&mut self.net, &self.level.name, false);
                         }
                         Err(e) => eprintln!("переезд: {e:#}"),
                     }
@@ -3372,6 +3502,7 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     }
     // Места машин игроков сети (сейв хоста): вернувшиеся встанут на свои (`netsave::personalize`).
     drive.net_places = netsave::Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&saved.map)).unwrap_or_default();
+    drive.net_players = netsave::PlayerStates::load(dir)?;
     drive.sync(game, &level, renderer);
     println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);
     Ok((level, drive))
@@ -3402,9 +3533,21 @@ fn prepare_menu_save(game: &Game, menu: &mut ui::menu::Menu, drive: &Drive, rend
 fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bool, drive: &Drive, renderer: &mut Renderer, camera: &Camera, folder: &str, name: &str) -> Result<std::path::PathBuf> {
     let profile = profile.unwrap_or("default");
     let dir = save::own_dir(root, profile, net).join(folder);
+    if net && drive.net.as_ref().is_some_and(|role| role.host) && drive.script.as_ref().is_some_and(|sc| {
+        let sh = sc.shared.borrow();
+        sh.net_save_busy || !sh.net_save_paths.is_empty()
+    }) { anyhow::bail!("сетевое сохранение ещё выполняется"); }
     let (w, h) = screenshot_size(game);
     let rgba = renderer.capture(camera, w, h);
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
+    if net && drive.net.as_ref().is_some_and(|role| role.host) {
+        if let Some(sc) = drive.script.as_ref() {
+            let mut sh = sc.shared.borrow_mut();
+            if sh.net_save_busy || !sh.net_save_paths.is_empty() { anyhow::bail!("сетевое сохранение ещё выполняется"); }
+            sh.net_save_paths.push(sim::SaveRequest { dir: dir.clone(), name: name.to_string(), rgba, width: w, height: h, camera: cam, for_load: false });
+            return Ok(dir);
+        }
+    }
     let anims = drive.part_anims(renderer);
     drive.save_game(game, &dir, name, cam, Some((&rgba, w, h)), &anims)?;
     if let Some(sc) = drive.script.as_ref() {

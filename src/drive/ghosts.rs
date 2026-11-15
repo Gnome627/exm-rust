@@ -128,13 +128,19 @@ pub struct NetRole {
     pub remote_breaks: std::collections::HashSet<(usize, bool)>,
     pub op_ids: HashMap<i32, i32>,
     pub op_base: i32,
+    pub boss_indicator_sent: Option<i32>,
+    pub boss_bar: Option<super::BossStatus>,
+    pub boss_bar_sent: Option<super::BossStatus>,
+    pub boss_bar_at: f64,
+    pub arm_anim_received: HashMap<i32, (u16, i32)>,
+    pub platform_anim_received: HashMap<i32, (u16, i32)>,
     /// Гость: турели хоста рядом (`netturrets.rs`) — что прислано и когда.
     pub turrets: HashMap<usize, (net::TurretState, f64)>,
 }
 
 impl NetRole {
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, boss_indicator_sent: None, boss_bar: None, boss_bar_sent: None, boss_bar_at: f64::MIN, arm_anim_received: HashMap::new(), platform_anim_received: HashMap::new(), turrets: HashMap::new() }
     }
 }
 
@@ -408,6 +414,22 @@ fn release_unit(physics: &mut physics::Physics, renderer: &mut Renderer, unit: &
 }
 
 impl Drive {
+    /// Груз крана принадлежит хосту; попадание гостя передаётся по номеру объекта хоста.
+    pub(super) fn net_arm_hurt(&mut self, load: usize, raw: f32, attacker: Option<Who>) -> bool {
+        let remote_attacker = self.remote(attacker);
+        let Some(role) = self.net.as_mut() else { return false };
+        if role.applying { return false; }
+        if role.host { return remote_attacker; }
+        if attacker == Some(Who::Player) && raw.is_finite() && raw > 0.0 {
+            let own = self.arm_loads[load].id;
+            let host_id = role.op_ids.iter().find_map(|(&host, &local)| (local == own).then_some(host))
+                .or_else(|| (own >= 0 && own < role.op_base).then_some(own));
+            if let (Some(id), Some(to)) = (host_id.filter(|id| *id >= 0 && (*id as u32) < net::ARM_LOAD_KEY), role.host_id) {
+                role.outbox.push(net::Damage { epoch: 0, from: role.me, to, key: net::ARM_LOAD_KEY | id as u32, by: 0, seq: 0, part: 0, raw, kind: 0, agent: 0, hit: None, decal: None });
+            }
+        }
+        true
+    }
     /// Сообщение панели езды (`AddFadingMsg`) без строки из файла.
     pub(super) fn net_message(&mut self, text: String) {
         println!("сообщение: {text}");
@@ -452,13 +474,14 @@ impl Drive {
                 }
                 if let Some(n) = self.net.as_mut() {
                     n.cine = None;
+                    n.boss_bar = None;
                 }
             }
             net::Event::Rejected(text) => self.net_message(trf("net.rejected", &[("text", &text)])),
             net::Event::PassWait(p) => self.net_pass_event(p),
             net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
-            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(_) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(..) | net::Event::Ops(..) | net::Event::OpsBase | net::Event::Broke(..) => {}
+            net::Event::SnapshotWanted(_) | net::Event::Snapshot(_) | net::Event::WorldReset(..) | net::Event::World(_) | net::Event::Trade(..) | net::Event::BusyReq(..) | net::Event::BusyList(..) | net::Event::Ops(..) | net::Event::OpsBase | net::Event::Broke(..) | net::Event::SaveRequest(..) | net::Event::SaveData(..) | net::Event::SaveRelease(..) => {}
             net::Event::Outfit(o) => {
                 let i = self.ghost_at(o.id, o.key);
                 self.ghosts[i].outfit = Some(o);
@@ -639,8 +662,8 @@ impl Drive {
     }
 
     /// Износ своей машины для сети: прочность частей (целыми — мелочь не шлётся), варианты групп мешей, дым.
-    fn wear_of(&self, me: net::NetId) -> Option<net::Wear> {
-        let u = self.unit(Who::Player)?;
+    fn wear_of(&self, me: net::NetId, who: Who, key: u32) -> Option<net::Wear> {
+        let u = self.unit(who)?;
         let parts = u
             .parts
             .iter()
@@ -656,7 +679,7 @@ impl Drive {
                 dents: p.dents.list.iter().take(net::MAX_WEAR_DENTS).map(dent_code).collect(),
             })
             .collect();
-        Some(net::Wear { id: me, key: 0, parts })
+        Some(net::Wear { id: me, key, parts })
     }
 
     /// После шага: что отправить — своя поза, у хоста позы машин ИИ рядом с другими игроками, снаряжение при смене,
@@ -712,7 +735,8 @@ impl Drive {
             if due {
                 let name = if key == 0 { String::new() } else { self.entity_of(who).and_then(|id| self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()))).unwrap_or_default() };
                 let u = self.unit(who).unwrap();
-                out.outfits.push(net::Outfit { id: me, key, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin, name });
+                let entity = if host && key != 0 { self.entity_of(who).unwrap_or(-1) } else { -1 };
+                out.outfits.push(net::Outfit { id: me, key, entity, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin, name });
                 self.net.as_mut().unwrap().sent_outfit.insert(key, (sent, step));
             }
             out.poses.push(p);
@@ -746,12 +770,19 @@ impl Drive {
         }
         // Износ своей машины: сменился — сразу, иначе — повтором.
         if step % WEAR_EVERY == 0 {
-            if let Some(w) = self.wear_of(me) {
+            if let Some(w) = self.wear_of(me, Who::Player, 0) {
                 let h = fnv(&net::Message::Wear(w.clone()).encode());
                 let role = self.net.as_mut().unwrap();
                 if role.sent_wear.is_none_or(|(sent, at)| sent != h || step.wrapping_sub(at) >= OUTFIT_EVERY) {
                     role.sent_wear = Some((h, step));
                     out.wears.push(w);
+                }
+            }
+        }
+        if host && !self.net.as_ref().unwrap().guests.is_empty() && step % 30 == 0 {
+            for (i, u) in self.others.iter().enumerate() {
+                if !u.remote && !u.gone && (u.boss.is_some() || u.ufo.is_some()) {
+                    if let Some(w) = self.wear_of(me, Who::Other(i), i as u32 + 1) { out.wears.push(w); }
                 }
             }
         }
@@ -795,7 +826,7 @@ impl Drive {
                 let (p, d, n) = (inv.transform_point3(p), inv.transform_vector3(d), inv.transform_vector3(n));
                 [p.x, p.y, p.z, d.x, d.y, d.z, n.x, n.y, n.z]
             });
-            let d = net::Damage { from: me, to, key, by, seq: 0, part: part.min(u16::MAX as usize) as u16, raw, kind: kind.min(255) as u8, agent: agent_code(agent), hit, decal };
+            let d = net::Damage { epoch: 0, from: me, to, key, by, seq: 0, part: part.min(u16::MAX as usize) as u16, raw, kind: kind.min(255) as u8, agent: agent_code(agent), hit, decal };
             self.net.as_mut().unwrap().outbox.push(d);
             return false;
         }
@@ -1009,14 +1040,20 @@ impl Drive {
         self.net.as_ref().is_some_and(|n| !n.host) && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over
     }
 
-    /// Перед шагом мира: пришедший урон — своим машинам; призраки — к позе на время `now - DELAY` по часам владельца,
-    /// орудия — в точку владельца по его спуску; гибель по позе.
-    pub fn move_ghosts(&mut self, now: f64, game: &Game, level: &Level) {
-        self.net_host_death();
+    /// Принятый до контрольной точки урон применяется до записи мира, даже пока шаг мира остановлен.
+    pub fn apply_net_damage(&mut self, game: &Game, level: &Level) {
         let Some(role) = self.net.as_mut() else { return };
-        role.now = now;
         let host = role.host;
         for d in std::mem::take(&mut role.inbox) {
+            if host && d.key & net::ARM_LOAD_KEY != 0 {
+                let id = (d.key & !net::ARM_LOAD_KEY) as i32;
+                if d.raw.is_finite() && d.raw > 0.0 {
+                    if let Some(l) = self.arm_loads.iter().position(|l| l.id == id && !l.gone) {
+                        self.hurt_arm_load(game, l, d.raw);
+                    }
+                }
+                continue;
+            }
             // Урон гостя по турели (`netturrets.rs`).
             if host && d.key & net::TURRET_KEY != 0 {
                 self.net_turret_damage(level, &d);
@@ -1035,6 +1072,15 @@ impl Drive {
             self.hurt_unit(game, level, victim, part, d.raw, d.kind as usize, attacker, agent_of(d.agent), true, hit);
             self.net.as_mut().unwrap().applying = false;
         }
+    }
+
+    /// Перед шагом мира: пришедший урон — своим машинам; призраки — к позе на время `now - DELAY` по часам владельца,
+    /// орудия — в точку владельца по его спуску; гибель по позе.
+    pub fn move_ghosts(&mut self, now: f64, game: &Game, level: &Level) {
+        self.net_host_death();
+        let Some(role) = self.net.as_mut() else { return };
+        role.now = now;
+        self.apply_net_damage(game, level);
         self.join_near_host(level);
         let cine_was = self.net.as_ref().unwrap().cine_hide;
         self.cine_hide_cars();
@@ -1099,12 +1145,17 @@ impl Drive {
                 let (armor, dents) = (unit.durability(), unit.parts.iter().map(|p| p.dents.list.len()).sum::<usize>());
                 println!("сеть {now:.2} с: призрак {}:{} в ({:.1} {:.1} {:.1}), поза ({:.1} {:.1} {:.1}), расхождение {:.2} м, скорость {:.1} м/с, здоровье {:.0}, броня {:.0}/{:.0}, вмятин {dents}{}", g.id, g.key, at.x, at.y, at.z, s.pos.x, s.pos.y, s.pos.z, at.distance(s.pos), s.vel.length(), unit.health, armor.0, armor.1, if jump { ", скачок" } else { "" });
             }
-            self.physics.drive_remote(&unit.car, s.pos, s.rot, s.vel, s.ang, jump);
+            let special = unit.boss.is_some() || unit.ufo.is_some();
+            if special {
+                self.physics.place_car(unit.car.body(), s.pos, Some(s.rot));
+            } else {
+                self.physics.drive_remote(&unit.car, s.pos, s.rot, s.vel, s.ang, jump);
+            }
             self.ghosts[gi].placed = true;
             let near = own.map(|p| p.distance(s.pos));
             let pass = self.ghosts[gi].pass;
             let want = if (jump || own_jump) && near.is_some_and(|d| d < PASS) { true } else if near.is_none_or(|d| d > PASS + 2.0) { false } else { pass };
-            if want != pass {
+            if !special && want != pass {
                 self.ghosts[gi].pass = want;
                 self.physics.set_car_solid(&self.others[slot].car, !want);
             }
@@ -1118,6 +1169,10 @@ impl Drive {
             let chassis = self.physics.car_transform(&self.others[slot].car);
             self.work_guns(game, level, Who::Other(slot), chassis, s.aim, s.fire != 0, None);
             if !alive {
+                if self.others[slot].boss.is_some() {
+                    self.boss_die(slot);
+                    continue;
+                }
                 // Гибель владельца (`kill_unit` без ящика и волны: их считает владелец): эффект по виду урона и разлёт.
                 let u = &mut self.others[slot];
                 u.last_damage = damage as usize;
@@ -1200,6 +1255,24 @@ impl Drive {
             let parts = outfit.map(|o| o.parts.clone());
             let props = outfit.map(|o| o.props.clone()).unwrap_or_default();
             let want = (p.proto.clone(), if parts.is_some() { p.outfit } else { 0 });
+            // Составные боссы не машины с колёсами: используем их экземпляр из снимка, а не `vehicle::build_with`.
+            let special = !host && g.key != 0 && game.prototype_attr(&want.0, "Class").is_some_and(|c| matches!(c, "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone"));
+            if special {
+                let entity = outfit.and_then(|o| self.op_id(o.entity));
+                let slot = g.slot.or_else(|| entity.and_then(|id| self.entities.iter().position(|e| *e == Some(id))).and_then(|i| i.checked_sub(1)));
+                if let Some(slot) = slot.filter(|&s| s < self.others.len()) {
+                    let u = &mut self.others[slot];
+                    if !u.remote {
+                        u.remote = true;
+                        u.hidden = false;
+                        u.frozen = false;
+                        self.physics.enable_car(&u.car);
+                    }
+                    self.ghosts[gi].slot = Some(slot);
+                    self.ghosts[gi].built = Some(want);
+                }
+                continue;
+            }
             let revived = g.slot.is_some_and(|s| self.others[s].dead) && p.alive;
             let rebuild = g.built.as_ref() != Some(&want) && (g.built.as_ref().is_none_or(|b| b.0 != want.0) || parts.is_some());
             // Скин владельца — призраку (и записи реестра у хоста: `sync_skins` надевает её номер).
@@ -1296,6 +1369,13 @@ impl Drive {
         for g in self.ghosts.iter_mut().filter(|g| g.wear_dirty) {
             let (Some(slot), Some(w)) = (g.slot, g.wear.as_ref()) else { continue };
             if !self.others[slot].dead {
+                let unit = &mut self.others[slot];
+                let special = unit.boss.is_some() || unit.ufo.is_some();
+                if special && unit.parts.iter().filter(|p| !p.slot.is_empty() && p.role != vehicle::Role::Detail).count() <= net::MAX_PARTS {
+                    let removed: Vec<usize> = unit.parts.iter().enumerate().filter(|(_, p)| p.attached() && !p.slot.is_empty() && p.role != vehicle::Role::Detail && !w.parts.iter().any(|x| x.slot.eq_ignore_ascii_case(&p.slot))).map(|(i, _)| i).collect();
+                    let chassis = self.physics.car_transform(&unit.car);
+                    for part in removed { unit.shed(&mut self.physics, part, None, chassis, &mut self.seed); }
+                }
                 apply_wear(game, renderer, &mut self.others[slot], w, self.deform > 0.0);
             }
             g.wear_dirty = false;
@@ -1315,6 +1395,13 @@ impl Drive {
         g.gone = true;
         let Some(slot) = g.slot.take() else { return };
         let u = &mut self.others[slot];
+        if u.boss.is_some() || u.ufo.is_some() {
+            u.remote = false;
+            u.hidden = true;
+            u.frozen = true;
+            self.physics.disable_car(&u.car);
+            return;
+        }
         (u.hidden, u.dead, u.gone) = (true, true, true);
         self.physics.disable_car(&u.car);
         if let (Some(id), Some(script)) = (g.entity.take(), self.script.as_ref()) {

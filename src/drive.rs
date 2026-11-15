@@ -721,6 +721,7 @@ pub struct VehicleLook {
 static LOOK_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Босс в окне здоровья (`BossIndicatorWnd`): прототип, имя объекта, здоровье — сейчас и наибольшее (`GetBossHealth`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct BossStatus {
     pub prototype: String,
     pub name: String,
@@ -1984,6 +1985,7 @@ struct Arm {
     effects: bool,
     effects_pending: bool,
     frame_to: Option<usize>,
+    net_elapsed: Option<i32>,
 }
 
 impl Arm {
@@ -2012,6 +2014,7 @@ struct Platform {
     pending: Option<usize>,
     action: usize,
     elapsed: i32,
+    net_elapsed: Option<i32>,
     dead: bool,
     /// Прототипы платформы и руки (для сейва частей).
     protos: (String, String),
@@ -2330,6 +2333,8 @@ pub struct Drive {
     /// Места машин игроков сети в этом мире (`netsave::Places`, `netplayers.xml` сейва хоста): прочитаны загрузкой, у
     /// хоста дополняются ушедшими (`drop_ghost`) и пишутся в каждый его сейв (`save_game`) вместе с живыми призраками.
     pub net_places: crate::netsave::Places,
+    /// Личные данные игроков последнего согласованного сетевого сохранения.
+    pub net_players: Option<crate::netsave::PlayerStates>,
     /// Идёт разговор (окно разговора открыто): в сети мир под ним идёт, и машина игрока стоит на тормозе (issue #21).
     pub talk_stop: bool,
     /// Опция «Динамическая смена времени суток» (`Settings::day_cycle`): время суток сменяется само и плавно, не
@@ -2666,6 +2671,7 @@ const TUTORIAL_QUESTION: i32 = 90000;
 /// поставить.
 pub struct Carry {
     pub script: Script,
+    pub net_players: Option<crate::netsave::PlayerStates>,
     pub passed: Option<world::Passed>,
     pub passage: crate::script::Passage,
     /// Карта, на которой игрок уже был: её сцена — записанная при отъезде (`LoadVisitedMap`, `SAVE_LEVEL`).
@@ -2814,6 +2820,7 @@ impl Drive {
             ghosts: Vec::new(),
             net: None,
             net_places: Default::default(),
+            net_players: None,
             talk_stop: false,
             turrets,
             arms: Vec::new(),
@@ -4529,7 +4536,7 @@ impl Drive {
             physics::Hit::Car(collider) => {
                 // Груз крана (`Obj::InflictDamage`: здоровье — на весь урон).
                 if let Some(l) = self.arm_loads.iter().position(|l| !l.gone && l.collider == collider) {
-                    self.hurt_arm_load(game, l, shot.damage);
+                    if !self.net_arm_hurt(l, shot.damage, Some(shot.who)) { self.hurt_arm_load(game, l, shot.damage); }
                     return;
                 }
                 // Пешеход (`CollidePhysicUnitAndShell`): гибнет, засчитан стрелку, кукла летит от пули с силой
@@ -4613,7 +4620,8 @@ impl Drive {
                 physics::Hit::Car(collider) => {
                     if let Some(l) = self.arm_loads.iter().position(|l| !l.gone && l.collider == collider) {
                         let dist = self.physics.body_transform(self.arm_loads[l].body).w_axis.truncate().distance(at);
-                        self.hurt_arm_load(game, l, blast.damage_at(dist));
+                        let damage = blast.damage_at(dist);
+                        if !self.net_arm_hurt(l, damage, attacker) { self.hurt_arm_load(game, l, damage); }
                         continue;
                     }
                     let Some((victim, part)) = self.owner_of(collider) else { continue };
@@ -5651,6 +5659,7 @@ impl Drive {
         let map_dir = game.root.join("data/maps").join(&level.name);
         let mut carry = carry;
         if let Some(c) = carry.as_mut() {
+            self.net_players = c.net_players.take();
             (self.rho, self.desired) = c.camera;
             self.player.set_headlights(c.headlights);
             self.pending_groups = std::mem::take(&mut c.groups);
@@ -5997,7 +6006,14 @@ impl Drive {
         crate::save::write(&snapshot, dir, name, screenshot)?;
         drop(sh);
         // Места машин игроков сети (`netsave::Places`): у хоста — с сейвом, у гостя и без сети — файла нет.
-        self.net_places_now().save(dir)
+        self.net_places_now().save(dir)?;
+        if let Some(players) = self.net_players.as_ref().filter(|_| self.net.as_ref().is_some_and(|n| n.host)) {
+            players.save(dir)?;
+        } else {
+            let file = dir.join(crate::netsave::PLAYERS_FILE);
+            if file.exists() { std::fs::remove_file(file)?; }
+        }
+        Ok(())
     }
 
     /// Что пишется о текущей карте (`ObjContainer::SaveToXML`): реестр и скрипты, а из боя — части и остовы
@@ -7719,10 +7735,12 @@ impl Drive {
                 continue;
             }
             if game.prototype_attr(&proto, "Class") == Some("BossMetalArmLoad") {
+                self.net_op_spawn(id);
                 self.restore_arm_load(game, renderer, id, &proto, pos, rot);
                 continue;
             }
             if let Some(class @ ("Boss04" | "Boss04Station" | "Boss04Drone")) = game.prototype_attr(&proto, "Class") {
+                self.net_op_spawn(id);
                 self.spawn_ufo(game, renderer, id, &proto, pos, rot, belong, class);
                 continue;
             }
@@ -7746,6 +7764,7 @@ impl Drive {
                 continue;
             }
             if game.prototype_attr(&proto, "Class") == Some("Boss03") {
+                self.net_op_spawn(id);
                 self.spawn_boss03(game, level, renderer, id, &proto, pos, rot, belong);
                 continue;
             }
@@ -9030,7 +9049,7 @@ impl Drive {
         }
         let body = self.physics.add_kinematic_model(&gam, pos, rot);
         let mass = game.prototype_f32(proto, "Mass").unwrap_or(1.0);
-        self.arms.push(Arm { id, model, handle, body, pos, belong, mass, logic, anim: None, lp: None, pending: None, action, elapsed, dying: false, dead: false, platform: None, load_velocity: Vec3::ZERO, effects: true, effects_pending: false, frame_to: None });
+        self.arms.push(Arm { id, model, handle, body, pos, belong, mass, logic, anim: None, lp: None, pending: None, action, elapsed, dying: false, dead: false, platform: None, load_velocity: Vec3::ZERO, effects: true, effects_pending: false, frame_to: None, net_elapsed: None });
     }
 
     /// Груз крана (`CreateNewObject` прототипа груза): объект реестра, модель, коробка по её габаритам.
@@ -9082,7 +9101,11 @@ impl Drive {
     fn step_arms(&mut self, game: &Game) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        let guest = self.net.as_ref().is_some_and(|n| !n.host);
+        let mut spawned = Vec::new();
+        let network_players = self.net_player_cars();
         for a in 0..self.arms.len() {
+            if guest { continue; }
             if self.arms[a].dead || self.arms[a].dying {
                 continue;
             }
@@ -9092,7 +9115,9 @@ impl Drive {
                 (self.arms[a].pos, self.arms[a].logic.rest_dir) = (pl.gun.map_or(pl.pos, |m| m.w_axis.truncate()), pl.rot * Vec3::Z);
             }
             // Игрок — только враждебный (`CheckTolerance(…) >= RS_NEUTRAL` — кран стоит).
-            let enemy = player.filter(|_| self.tolerance(self.arms[a].belong, self.player.belong) <= game::ENEMY);
+            let arm_pos = self.arms[a].pos;
+            let enemy = player.into_iter().chain(network_players.iter().copied()).filter(|_| self.tolerance(self.arms[a].belong, self.player.belong) <= game::ENEMY)
+                .min_by(|x, y| x.distance_squared(arm_pos).total_cmp(&y.distance_squared(arm_pos)));
             let (real_action, frame, frames) = self.arms[a].anim_now();
             let arm = &mut self.arms[a];
             let out = {
@@ -9126,6 +9151,7 @@ impl Drive {
                 };
                 self.pick_ups.push((a, id, proto));
                 self.arms[a].logic.load = Some(id);
+                spawned.push(id);
             }
             if out.hold || out.throw_at.is_some() {
                 self.hold_on_arm(a);
@@ -9155,10 +9181,26 @@ impl Drive {
                 self.apply_platform_out(p, pout);
             }
         }
+        for id in spawned { self.net_op_spawn(id); }
+        if self.net.as_ref().is_some_and(|n| n.host && !n.guests.is_empty()) && (self.clock / physics::STEP as f64) as u64 % 4 == 0 {
+            let mut ops = Vec::new();
+            for arm in self.arms.iter().filter(|a| !a.dead && !a.dying) {
+                ops.push(crate::net::Op::ArmState { id: arm.id, dir: arm.logic.dir.to_array(), action: arm.pending.unwrap_or(arm.action).min(u16::MAX as usize) as u16, elapsed: if arm.pending.is_some() { 0 } else { arm.elapsed }, exploded: arm.logic.exploded, load: arm.logic.load.unwrap_or(-1) });
+            }
+            for pl in &self.platforms {
+                ops.push(crate::net::Op::PlatformState { id: pl.id, pos: pl.pos.to_array(), rot: pl.rot.to_array(), action: pl.pending.unwrap_or(pl.action).min(u16::MAX as usize) as u16, elapsed: if pl.pending.is_some() { 0 } else { pl.elapsed }, stage: pl.logic.num_state, dead: pl.dead });
+            }
+            for load in self.arm_loads.iter().filter(|l| !l.gone) {
+                let (_, rot, pos) = self.physics.body_transform(load.body).to_scale_rotation_translation();
+                ops.push(crate::net::Op::Move { id: load.id, pos: pos.to_array(), rot: rot.to_array() });
+            }
+            self.net.as_mut().unwrap().ops_out.extend(ops);
+        }
         for l in 0..self.arm_loads.len() {
             if self.arm_loads[l].gone {
                 continue;
             }
+            if guest { continue; }
             match self.arm_loads[l].mode {
                 LOAD_EXPLODE if self.physics.touching(self.arm_loads[l].collider) => self.explode_arm_load(game, l),
                 // Искры (`CalcContactDeltaSpeed`: скорость сближения по нормали, своя — до шага; не чаще раза в 0,1 с).
@@ -9390,11 +9432,12 @@ impl Drive {
             effects,
             effects_pending: false,
             frame_to: None,
+            net_elapsed: None,
         });
         if let Some(e) = shared.borrow_mut().world.get_mut(id) {
             e.pos = pos;
         }
-        self.platforms.push(Platform { id, handle, body, pos, rot, logic, arm: self.arms.len() - 1, gun, pending: None, action, elapsed, dead, protos: (platform_proto, arm_proto) });
+        self.platforms.push(Platform { id, handle, body, pos, rot, logic, arm: self.arms.len() - 1, gun, pending: None, action, elapsed, net_elapsed: None, dead, protos: (platform_proto, arm_proto) });
     }
 
     /// Приказ платформе: `NextState` (скрипт и `GE_BOSS_CRITICAL_LOADS_EXPLODED`), `SetJustMovedContainerToBlock`.
@@ -9620,6 +9663,7 @@ impl Drive {
     /// (`SetPosition`, `SetRotation`), дроны выпускаются по таймеру, летят своим путём и бьют по игроку; сломанная
     /// станция роняет свои части; сбитый дрон разваливается.
     fn step_ufos(&mut self) {
+        if self.net.as_ref().is_some_and(|n| !n.host) { return; }
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
         for i in 0..self.others.len() {
@@ -9871,13 +9915,17 @@ impl Drive {
 
     /// Шаг платформ (`Boss02::Update`): ждут игрока, едут к точке стадии — по земле, без поворота.
     fn step_platforms(&mut self, level: &Level) {
+        if self.net.as_ref().is_some_and(|n| !n.host) { return; }
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        let network_players = self.net_player_cars();
         for p in 0..self.platforms.len() {
             if self.platforms[p].dead {
                 continue;
             }
             let a = self.platforms[p].arm;
+            let origin = self.platforms[p].pos;
+            let player = player.into_iter().chain(network_players.iter().copied()).min_by(|a, b| a.distance_squared(origin).total_cmp(&b.distance_squared(origin)));
             let (_, frame, _) = self.arms[a].anim_now();
             let mut out = {
                 let mut sh = shared.borrow_mut();
@@ -9969,6 +10017,7 @@ impl Drive {
         load.gone = true;
         let at = self.physics.body_transform(load.body).w_axis.truncate();
         let (effect, blast, arm, id, body) = (load.effect.clone(), load.blast, load.arm, load.id, load.body);
+        if let Some(net) = self.net.as_mut().filter(|n| n.host) { net.ops_out.push(crate::net::Op::Kill { id }); }
         self.effect(&effect, at);
         if let Some(blast) = blast {
             self.waves.push(Wave { at, blast, attacker: None, gun: None });
@@ -9999,6 +10048,7 @@ impl Drive {
         }
         arm.dying = true;
         let (pos, effect, id, body) = (arm.pos, arm.logic.props.explosion_effect.clone(), arm.id, arm.body);
+        if let Some(net) = self.net.as_mut().filter(|n| n.host) { net.ops_out.push(crate::net::Op::Kill { id }); }
         self.effect(&effect, pos);
         self.physics.remove_body(body);
         if let Some(script) = self.script.as_ref() {
@@ -10022,8 +10072,18 @@ impl Drive {
                 renderer.set_dynamic_action(game, h, act, true);
                 pl.action = act;
             }
+            if let Some(ms) = pl.net_elapsed.take() { renderer.set_dynamic_elapsed(h, ms.max(0)); }
             pl.elapsed = renderer.dynamic_elapsed(h);
             pl.gun = renderer.dynamic_lp_pose(h, "LP_GUN").or(pl.gun);
+        }
+        if self.net.as_ref().is_some_and(|n| !n.host) {
+            for arm in &mut self.arms {
+                if let Some(pl) = arm.platform.and_then(|i| self.platforms.get(i)) {
+                    arm.pos = pl.gun.map_or(pl.pos, |m| m.w_axis.truncate());
+                    let rot = Quat::from_rotation_y(arm.logic.dir.x.atan2(arm.logic.dir.z));
+                    self.physics.place_car(arm.body, arm.pos, Some(rot));
+                }
+            }
         }
         for (a, proto) in std::mem::take(&mut self.pick_ups).into_iter().map(|(a, id, p)| ((a, id), p)) {
             let (a, id) = a;
@@ -10055,6 +10115,7 @@ impl Drive {
             if let Some(f) = arm.frame_to.take() {
                 renderer.set_dynamic_frame(h, f);
             }
+            if let Some(ms) = arm.net_elapsed.take() { renderer.set_dynamic_elapsed(h, ms.max(0)); }
             arm.anim = renderer.dynamic_anim(h);
             arm.elapsed = renderer.dynamic_elapsed(h);
             arm.lp = renderer.dynamic_lp_pose(h, &arm.logic.props.load_point);
@@ -10846,7 +10907,7 @@ impl Drive {
         }
         let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
         for i in 0..self.others.len() {
-            if self.others[i].dead || self.others[i].hidden {
+            if self.others[i].dead || self.others[i].hidden || self.others[i].remote {
                 continue;
             }
             let Some(mut boss) = self.others[i].boss.take() else { continue };
@@ -11083,6 +11144,7 @@ impl Drive {
     /// Окно босса (`BossIndicatorWnd`): босс, которого держит скрипт (`SetupForBoss`), пока он в мире (`GetBoss`: не
     /// убран, не в складе): прототип (для значка), имя объекта и здоровье.
     pub fn boss_status(&self) -> Option<BossStatus> {
+        if let Some(net) = self.net.as_ref().filter(|n| !n.host) { return net.boss_bar.clone(); }
         let sh = self.script.as_ref()?.shared.borrow();
         let id = sh.boss_indicator;
         if !self.boss_indicator_valid(&sh.world, id) {
@@ -11211,7 +11273,7 @@ impl Drive {
                 Some((id, u.part_groups(game).into_iter().map(|(s, h, c, j, d, v)| (s, h.into_iter().map(Some).collect(), c, j, d, v)).collect()))
             })
             .collect();
-        Some(Carry { script, passed, passage, revisit: false, camera: (self.rho, self.desired), headlights: self.player.headlights(), groups })
+        Some(Carry { script, net_players: self.net_players.take(), passed, passage, revisit: false, camera: (self.rho, self.desired), headlights: self.player.headlights(), groups })
     }
 
     /// Машина игрока на новой карте (`PassageData::SetPositionToPlayerVehicle`): в локации прибытия, на
