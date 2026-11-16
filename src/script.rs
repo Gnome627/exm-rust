@@ -2460,9 +2460,9 @@ fn new_cinematic(root: &Path, map_dir: &Path) -> crate::cinematic::Cinematic {
     let config = crate::game::read_config(root);
     let f = |k: &str, d: f32| config.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
     let global = config.get("ui_pathtostrings").map_or_else(|| root.join("data/if/diz/strings.xml"), |p| root.join(p.replace('\\', "/")));
-    let panel = crate::cinematic::Panel::load(&[global, map_dir.join("strings.xml")]);
+    let panel = crate::cinematic::Panel::load(&[global, crate::level::map_file(map_dir, "strings.xml")]);
     let mut c = crate::cinematic::Cinematic::new(f("cinematicfadeperiod", 1.0), f("cinematic_spring_coeff", 0.7), panel);
-    c.set_folder(map_dir);
+    c.set_folder(&crate::level::MapFiles::of(map_dir).dir);
     c
 }
 
@@ -2913,7 +2913,7 @@ impl Script {
         {
             let mut sh = shared.borrow_mut();
             let (size, cell) = (sh.world.level_size, sh.world.pass_cell);
-            sh.passmap = crate::squad::PassMap::load(&map_dir.join("passmap.raw"), size, cell);
+            sh.passmap = crate::squad::PassMap::load(&crate::level::map_file(map_dir, "passmap.raw"), size, cell);
         }
         // Квесты (`Server::Init`): описания из `Quests` в `globalproperties.xml`.
         let quests_path = xml::load(&root.join("data/gamedata/globalproperties.xml"))
@@ -2930,7 +2930,7 @@ impl Script {
         script.run_file("data\\scripts\\server.lua");
         // Состояния квестов карты (`Server::Load`, до сцены и триггеров): обработчики «можно дать»
         // квестов без предшественников исполняются уже здесь.
-        let states = xml::load(&map_dir.join("QuestStates.xml")).ok();
+        let states = xml::load(&crate::level::map_file(map_dir, "QuestStates.xml")).ok();
         script.quests.load(&LuaEnv(&script.lua), states.as_ref());
         {
             let q = &script.quests;
@@ -2948,7 +2948,7 @@ impl Script {
     /// Ход триггеров посещённой карты и сейва ложится потом (`apply_saved_triggers`).
     fn load_map_scripts(&mut self, map_dir: &Path) {
         for f in ["triggers.xml", "cinematriggers.xml"] {
-            self.load_triggers(&map_dir.join(f));
+            self.load_triggers(&crate::level::map_file(map_dir, f));
         }
         if let Ok(init) = self.lua.globals().get::<mlua::Function>("InitPlayer") {
             if let Err(e) = init.call::<()>(()) {
@@ -3253,7 +3253,7 @@ impl Script {
             sh.talk = Talk::default();
             (sh.ask, sh.passage) = (None, None);
             let (size, cell) = (sh.world.level_size, sh.world.pass_cell);
-            sh.passmap = crate::squad::PassMap::load(&map_dir.join("passmap.raw"), size, cell);
+            sh.passmap = crate::squad::PassMap::load(&crate::level::map_file(map_dir, "passmap.raw"), size, cell);
         }
         self.waiting = None;
         self.load_map_scripts(map_dir);

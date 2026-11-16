@@ -708,7 +708,7 @@ impl World {
                 (n.to_ascii_lowercase(), crate::walkers::Props { walk_speed: f("WalkSpeed", d.walk_speed), turn_speed: f("TurnSpeed", 1.0).to_radians(), max_stand: f("MaxStandTime", d.max_stand) })
             })
             .collect();
-        let scene = crate::level::read_scene(game, &map_dir.join("dynamicscene.xml")).ok();
+        let scene = crate::level::read_scene(game, &crate::level::map_file(map_dir, "dynamicscene.xml")).ok();
         w.dynamic = crate::dynquests::Manager::load(game, map_dir, scene.as_ref());
         w.schwarz_money = game.config_str("cp_schwarzIncludesMoney").is_none_or(|v| !matches!(v.trim(), "no" | "0" | "false"));
         w.pad_ids(first_id);
@@ -735,7 +735,7 @@ impl World {
         // ошибки, и его возвращает сцена карты (#61: без `Set_Bar_Customer1` триггер выезда к Оракулу
         // умирал ошибкой скрипта, и окно переезда больше не появлялось).
         if w.from_save {
-            if let Ok(doc) = xml::load(&map_dir.join("dynamicscene.xml")) {
+            if let Ok(doc) = xml::load(&crate::level::map_file(map_dir, "dynamicscene.xml")) {
                 fn npcs<'a>(e: &'a xml::Element, parent: Option<&'a str>, game: &Game, out: &mut Vec<(&'a str, Option<&'a str>, &'a xml::Element)>) {
                     for o in e.children_named("Object") {
                         let name = o.attr("Name").unwrap_or("");
@@ -761,7 +761,7 @@ impl World {
         }
         w.hire_barmen(game);
         // `ExternalPaths::Load`: путь без имени и повтор имени пропускаются.
-        if let Ok(doc) = xml::load(&map_dir.join("external_paths.xml")) {
+        if let Ok(doc) = xml::load(&crate::level::map_file(map_dir, "external_paths.xml")) {
             for p in doc.children_named("Path") {
                 let Some(name) = p.attr("Name").map(str::trim).filter(|n| !n.is_empty()) else { continue };
                 let points = p.children_named("Point").filter_map(|pt| pt.attr_floats("coord").filter(|c| c.len() >= 2).map(|c| glam::Vec2::new(c[0], c[1]))).collect();

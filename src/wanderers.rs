@@ -131,7 +131,7 @@ pub fn load(game: &Game, map_dir: &Path) -> Vec<Manager> {
         }
     }
     let mut out = Vec::new();
-    if let Ok(doc) = crate::level::read_scene(game, &map_dir.join("dynamicscene.xml")) {
+    if let Ok(doc) = crate::level::read_scene(game, &crate::level::map_file(map_dir, "dynamicscene.xml")) {
         walk(game, &doc, &mut out);
     }
     out

@@ -459,6 +459,76 @@ pub fn scene_parts(obj: &xml::Element) -> (Vec<(String, String)>, Option<f32>) {
     (parts, health)
 }
 
+/// Файлы карты по её `.ssl`, как их ищет `CLevel` оригинала. Папка карты — ключ `PATH`, а свои файлы карта
+/// называет ключами (`SERVERDYN`, `TRIGGERSNAME`, `DLGSTRINGS`...): миссии ARMADA живут на чужом рельефе
+/// (`tutorial` — `PATH = data\maps\archipelago`, `TRIGGERSNAME = tutorial\triggers.xml`), и папки
+/// `data/maps/<карта>` у них нет вовсе. Значение ключа — от `PATH`, а начатое с `data\` — от корня игры
+/// (`SERVERS = data\maps\archipelago\servers.xml`).
+pub struct MapFiles {
+    root: PathBuf,
+    /// Папка `PATH`: рельеф, `world.xml`, пути камер.
+    pub dir: PathBuf,
+    keys: HashMap<String, String>,
+}
+
+impl MapFiles {
+    /// По папке `data/maps/<карта>`, как её передают загрузчики (её может и не быть — `.ssl` лежит рядом).
+    pub fn of(map_dir: &std::path::Path) -> MapFiles {
+        let root = map_dir.ancestors().nth(3).unwrap_or(map_dir).to_path_buf();
+        let name = map_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let ssl = map_dir.with_file_name(format!("{name}.ssl"));
+        let mut keys = HashMap::new();
+        if let Ok(ini) = xml::load(&ssl) {
+            for section in ini.children_named("Section").filter(|s| s.attr("name") == Some("LEVEL")) {
+                for key in section.children_named("Key") {
+                    if let Some(k) = key.attr("name") {
+                        keys.insert(k.to_ascii_uppercase(), key.text.trim().to_string());
+                    }
+                }
+            }
+        }
+        let dir = match keys.get("PATH") {
+            Some(p) if !p.is_empty() => root.join(p.replace('\\', "/")),
+            _ => map_dir.to_path_buf(),
+        };
+        MapFiles { root, dir, keys }
+    }
+
+    /// Файл карты по имени, под которым он лежит у обычной карты (`triggers.xml`): из ключа `.ssl`, если
+    /// он задан, иначе в папке `PATH`.
+    pub fn file(&self, default: &str) -> PathBuf {
+        let key = match default.to_ascii_lowercase().as_str() {
+            "dynamicscene.xml" => "SERVERDYN",
+            "triggers.xml" => "TRIGGERSNAME",
+            "cinematriggers.xml" => "CINEMATRIGGERSNAME",
+            "strings.xml" => "DLGSTRINGS",
+            "icons.xml" => "ICONS",
+            "object_names.xml" => "OBJECTNAMES",
+            "external_paths.xml" => "SERVEREXTERNALPATHS",
+            "queststates.xml" => "SERVERQUESTSTATES",
+            "servers.xml" => "SERVERS",
+            "passmap.raw" => "PASSMAP",
+            "player_passmap.bin" => "PLAYERPASSMAP",
+            "static_obstacles.xml" => "STATICOBSTACLES",
+            "weatherdetail.xml" => "WEATHERDETAIL",
+            _ => "",
+        };
+        match self.keys.get(key).filter(|v| !v.is_empty()) {
+            Some(v) => {
+                let v = v.replace('\\', "/");
+                let from_root = v.split('/').next().is_some_and(|c| c.eq_ignore_ascii_case("data"));
+                if from_root { self.root.join(v) } else { self.dir.join(v) }
+            }
+            None => self.dir.join(default),
+        }
+    }
+}
+
+/// Файл карты `map_dir` (`data/maps/<карта>`) по имени у обычной карты — см. [`MapFiles`].
+pub fn map_file(map_dir: &std::path::Path, default: &str) -> PathBuf {
+    MapFiles::of(map_dir).file(default)
+}
+
 thread_local! {
     /// Сцены, подменяющие `dynamicscene.xml` карт (загрузка сейва: `LoadMap` со сценой из
     /// `currentmap.xml`), по папке карты.
@@ -470,14 +540,21 @@ fn scene_key(path: &std::path::Path) -> PathBuf {
     PathBuf::from(path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default())
 }
 
+/// Ключ сцены карты `map_dir` — по папке её `SERVERDYN` (так же, как его найдёт [`read_scene`] по файлу).
+fn scene_dir_key(map_dir: &std::path::Path) -> PathBuf {
+    let file = map_file(map_dir, "dynamicscene.xml");
+    scene_key(file.parent().unwrap_or(map_dir))
+}
+
 /// Подменить сцену карты `map_dir` (папка с `dynamicscene.xml`); `None` — вернуть сцену карты.
 pub fn set_scene(map_dir: &std::path::Path, scene: Option<xml::Element>) {
+    let key = scene_dir_key(map_dir);
     SCENES.with(|s| match scene {
         Some(e) => {
-            s.borrow_mut().insert(scene_key(map_dir), e);
+            s.borrow_mut().insert(key, e);
         }
         None => {
-            s.borrow_mut().remove(&scene_key(map_dir));
+            s.borrow_mut().remove(&key);
         }
     });
 }
@@ -487,7 +564,7 @@ pub fn set_scene(map_dir: &std::path::Path, scene: Option<xml::Element>) {
 pub fn visited_scene(game: &crate::game::Game, map_dir: &std::path::Path, mut saved: xml::Element) -> xml::Element {
     let barricade = |o: &xml::Element| o.name == "Object" && o.attr("Prototype").and_then(|p| game.prototype_attr(p, "Class")) == Some("Barricade");
     saved.children.retain(|o| !barricade(o));
-    if let Ok(own) = xml::load(&map_dir.join("dynamicscene.xml")) {
+    if let Ok(own) = xml::load(&map_file(map_dir, "dynamicscene.xml")) {
         saved.children.extend(own.children.into_iter().filter(|o| barricade(o)));
     }
     saved
@@ -495,7 +572,7 @@ pub fn visited_scene(game: &crate::game::Game, map_dir: &std::path::Path, mut sa
 
 /// Сцена карты подменена сейвом (загрузка `SAVE_FULL`), а не своя (`SAVE_LEVEL`).
 pub fn scene_is_saved(map_dir: &std::path::Path) -> bool {
-    SCENES.with(|s| s.borrow().contains_key(&scene_key(map_dir)))
+    SCENES.with(|s| s.borrow().contains_key(&scene_dir_key(map_dir)))
 }
 
 /// Сцена карты (`dynamicscene.xml` или подменённая сейвом): её читают уровень, реестр, города,

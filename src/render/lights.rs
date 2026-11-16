@@ -212,7 +212,7 @@ pub struct LightPass {
 pub(crate) fn server_items(game: &Game, map_dir: Option<&std::path::Path>, server: &str, node: &str) -> Vec<(String, xml::Element)> {
     let mut paths = vec![game.root.join("data/models/commonservers.xml")];
     if let Some(d) = map_dir {
-        paths.push(d.join("servers.xml"));
+        paths.push(crate::level::map_file(d, "servers.xml"));
     }
     let mut out: Vec<(String, xml::Element)> = Vec::new();
     for p in paths {

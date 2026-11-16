@@ -497,7 +497,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, tip_areas: Vec::new(), cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&game.root.join("data/maps").join(level).join("object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
+        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, tip_areas: Vec::new(), cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&crate::level::map_file(&game.root.join("data/maps").join(level), "object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -1665,7 +1665,7 @@ fn load_strings(game: &Game, level: &str) -> HashMap<String, String> {
     if let Some(doc) = game_path(game, &list).and_then(|p| xml::load(&p).ok()) {
         files.extend(doc.children_named("Item").filter_map(|i| i.attr("file")).filter_map(|f| game_path(game, f)));
     }
-    files.push(game.root.join("data/maps").join(level).join("strings.xml"));
+    files.push(crate::level::map_file(&game.root.join("data/maps").join(level), "strings.xml"));
     for f in files {
         let Ok(doc) = xml::load(&f) else { continue };
         for s in doc.children_named("string") {
