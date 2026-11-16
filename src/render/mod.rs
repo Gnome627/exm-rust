@@ -3868,13 +3868,13 @@ impl Renderer {
         }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
-        let refract_on = self.graphics.water_improved && self.water.has_surface();
+        let refract_on = self.graphics.water_improved() && self.water.has_surface();
         let refract_rect = refract_on
             .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
             .flatten();
         // Зеркальная сцена воды (`planar.rs`) нужна только там, где на экране вода: её читают по точке кадра, поэтому
         // нет воды в кадре — нет и прохода, а сам проход режется тем же прямоугольником (№196).
-        let water_plane = (self.graphics.water_improved && self.ssr_wanted() && refract_rect.is_some())
+        let water_plane = (self.graphics.water_improved() && self.ssr_wanted() && refract_rect.is_some())
             .then(|| self.water.plane(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3])).flatten();
         let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
         if water_plane.is_some() {
@@ -3893,7 +3893,7 @@ impl Renderer {
             .filter(|(_, (m, _))| m.instance_count == 1)
             .map(|(i, (m, w))| (i, *w, m.bounds));
         self.water.ripple_frame(&self.queue, camera, bodies, refract);
-        self.water.prepare(&self.queue, self.graphics.water_improved, water_plane, refract);
+        self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
         self.globals.forward = camera.forward().extend(0.0).into();

@@ -50,6 +50,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("gfx.quality.water", "Качество воды"),
     ("gfx.quality.water.0", "Низкое"),
     ("gfx.quality.water.1", "Высокое"),
+    ("gfx.quality.water.2", "Ультра"),
     ("gfx.quality.fog", "Качество тумана"),
     ("gfx.quality.fog.0", "Низкое"),
     ("gfx.quality.fog.1", "Высокое"),

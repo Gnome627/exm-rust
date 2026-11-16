@@ -34,6 +34,7 @@
 	<string id="gfx.quality.water" value="Water quality" />
 	<string id="gfx.quality.water.0" value="Low" />
 	<string id="gfx.quality.water.1" value="High" />
+	<string id="gfx.quality.water.2" value="Ultra" />
 	<string id="gfx.quality.fog" value="Fog quality" />
 	<string id="gfx.quality.fog.0" value="Low" />
 	<string id="gfx.quality.fog.1" value="High" />
