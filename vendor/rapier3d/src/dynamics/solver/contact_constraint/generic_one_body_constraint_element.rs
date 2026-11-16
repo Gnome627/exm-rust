@@ -48,6 +48,7 @@ impl OneBodyConstraintTangentPart<Real> {
         jacobians: &DVector<Real>,
         ndofs2: usize,
         limit: Real,
+        limit2: Option<Real>,
         solver_vel2: usize,
         solver_vels: &mut DVector<Real>,
     ) {
@@ -85,7 +86,11 @@ impl OneBodyConstraintTangentPart<Real> {
                 self.impulse[0] - self.r[0] * dvel_0,
                 self.impulse[1] - self.r[1] * dvel_1,
             );
-            let new_impulse = new_impulse.cap_magnitude(limit);
+            // exm: ODE box friction when the second coefficient is given.
+            let new_impulse = match limit2 {
+                Some(limit2) => na::Vector2::new(new_impulse[0].clamp(-limit, limit), new_impulse[1].clamp(-limit2, limit2)),
+                None => new_impulse.cap_magnitude(limit),
+            };
 
             let dlambda = new_impulse - self.impulse;
             self.impulse = new_impulse;
@@ -191,6 +196,7 @@ impl OneBodyConstraintElement<Real> {
         elements: &mut [Self],
         jacobians: &DVector<Real>,
         limit: Real,
+        limit2: Option<Real>,
         ndofs2: usize,
         // Jacobian index of the first constraint.
         j_id: usize,
@@ -224,8 +230,9 @@ impl OneBodyConstraintElement<Real> {
 
             for element in elements.iter_mut() {
                 let limit = limit * element.normal_part.impulse;
+                let limit2 = limit2.map(|l| l * element.normal_part.impulse);
                 let part = &mut element.tangent_part;
-                part.generic_solve(tng_j_id, jacobians, ndofs2, limit, solver_vel2, solver_vels);
+                part.generic_solve(tng_j_id, jacobians, ndofs2, limit, limit2, solver_vel2, solver_vels);
                 tng_j_id += j_step;
             }
         }

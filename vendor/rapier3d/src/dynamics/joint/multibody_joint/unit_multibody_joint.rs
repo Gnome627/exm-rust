@@ -115,9 +115,11 @@ pub fn unit_joint_motor_constraint(
         joint_id: usize::MAX,
         impulse: 0.0,
         impulse_bounds,
+        // Мягкость мотора входит в знаменатель, как у шарниров-ограничений (`finalize_generic_constraints`):
+        // без неё мягкая пружина на лёгком звене раскачивается.
         cfm_coeff: motor_params.cfm_coeff,
-        cfm_gain: motor_params.cfm_gain,
-        inv_lhs: crate::utils::inv(lhs),
+        cfm_gain: lhs * motor_params.cfm_coeff + motor_params.cfm_gain,
+        inv_lhs: crate::utils::inv(lhs + lhs * motor_params.cfm_coeff + motor_params.cfm_gain),
         rhs: rhs_wo_bias,
         rhs_wo_bias,
         writeback_id: WritebackId::Limit(dof_id),

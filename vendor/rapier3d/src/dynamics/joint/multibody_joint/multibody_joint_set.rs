@@ -235,12 +235,19 @@ impl MultibodyJointSet {
                 for multibody in multibodies {
                     if multibody.num_links() == 1 {
                         // We don’t have any multibody_joint attached to this body, remove it.
+                        // Запись тела убирается: иначе она указывает на удалённую связь, и решатель
+                        // падает на ней (`init_solver_velocities_and_solver_bodies`).
                         let isolated_link = multibody.link(0).unwrap();
-                        let isolated_graph_id =
-                            self.rb2mb.get(isolated_link.rigid_body.0).unwrap().graph_id;
+                        let isolated_graph_id = self
+                            .rb2mb
+                            .remove(isolated_link.rigid_body.0, Default::default())
+                            .unwrap()
+                            .graph_id;
                         if let Some(other) = self.connectivity_graph.remove_node(isolated_graph_id)
                         {
-                            self.rb2mb.get_mut(other.0).unwrap().graph_id = isolated_graph_id;
+                            if let Some(ids) = self.rb2mb.get_mut(other.0) {
+                                ids.graph_id = isolated_graph_id;
+                            }
                         }
                     } else {
                         let mb_id = self.multibodies.insert(multibody);

@@ -490,10 +490,17 @@ impl PhysicsHooks for Hooks<'_> {
 /// крепления (`Vehicle::_AdjustWheel` каждый шаг), вдоль «вверх» корпуса ходит на пружине подвески (`SuspensionCFM`,
 /// `SuspensionERP`), руль поворачивает его вокруг «вверх» (`_TurnWheelByAngle`), вокруг своей оси оно крутится
 /// свободно, а мотор (`dParamVel2`, `dParamFMax2`) гонит его к оборотам двигателя.
+///
+/// Шарнир — звено многозвенной связи rapier (корпус — корень, колёса — звенья): запертые оси не догоняются
+/// решателем, а исключены из движения совсем, и связь держится при любом соотношении масс и плеч. Шарниры-ограничения
+/// при колесе на плече 120 м и корпусе с почти нулевой инерцией (`HQVehicle01` ARMADA) раскачивались и разносили
+/// машину (№270). У замороженной машины (`set_body_updating`) шарнира нет — `None`.
 struct WheelBody {
     body: RigidBodyHandle,
     collider: ColliderHandle,
-    joint: ImpulseJointHandle,
+    joint: Option<MultibodyJointHandle>,
+    /// Шарнир колеса — им колесо снова крепится после заморозки.
+    data: GenericJoint,
     /// Точка крепления и поворот модели колеса в осях машины (`m_initialPos`, `m_initialRot`).
     mount: Mat4,
 }
@@ -1303,6 +1310,80 @@ impl Physics {
         self.spaces.remove(&chassis);
     }
 
+    /// Прикрепить колёса машины к корпусу шарнирами многозвенной связи (`WheelBody`). Затухание связи — своё у каждого
+    /// тела, как у оригинала (`sync_wheel_joints`), поэтому собственное затухание связи rapier снято.
+    fn attach_wheels(&mut self, chassis: RigidBodyHandle) {
+        if !self.bodies.get(chassis).is_some_and(|b| b.is_dynamic()) {
+            return;
+        }
+        let Some(ws) = self.car_wheels.get_mut(&chassis) else { return };
+        for w in ws.iter_mut().flatten().filter(|w| w.joint.is_none()) {
+            w.joint = self.multibody_joints.insert(chassis, w.body, w.data, true);
+        }
+        if let Some(link) = self.multibody_joints.rigid_body_link(chassis).copied() {
+            if let Some(mb) = self.multibody_joints.get_multibody_mut(link.multibody) {
+                mb.set_self_contacts_enabled(false);
+                mb.damping_mut().fill(0.0);
+            }
+        }
+    }
+
+    /// Снять шарниры колёс (машина заморожена): звеном связи может быть только подвижное тело.
+    fn detach_wheels(&mut self, chassis: RigidBodyHandle) {
+        let Some(ws) = self.car_wheels.get_mut(&chassis) else { return };
+        for w in ws.iter_mut().flatten() {
+            if let Some(j) = w.joint.take() {
+                self.multibody_joints.remove(j, false);
+            }
+        }
+    }
+
+    /// Шарнир колеса для руля и мотора.
+    fn wheel_joint(&mut self, joint: Option<MultibodyJointHandle>) -> Option<&mut GenericJoint> {
+        let (mb, link) = self.multibody_joints.get_mut(joint?)?;
+        Some(&mut mb.link_mut(link)?.joint.data)
+    }
+
+    /// Перед шагом: затухание каждого тела машины — как у оригинала (`dxStepBody`: скорость × (1 − затухание · шаг) до
+    /// интегрирования), и скорости, заданные телам напрямую (скрипт, телепорт, толчок взрыва), — в координаты связи:
+    /// корень — скорость корпуса, колесо — ход подвески вдоль «вверх» шарнира и вращение вокруг его оси. Скорость в
+    /// связи и есть то, что решатель продолжит; без переноса заданная телу скорость пропала бы.
+    fn sync_wheel_joints(&mut self) {
+        let h = self.params.dt;
+        for &chassis in self.car_wheels.keys() {
+            let Some(link) = self.multibody_joints.rigid_body_link(chassis).copied() else { continue };
+            let Some(mb) = self.multibody_joints.get_multibody_mut_internal(link.multibody) else { continue };
+            if link.id != 0 || self.bodies.get(chassis).map_or(true, |b| b.is_sleeping() || !b.is_dynamic()) {
+                continue;
+            }
+            for l in mb.links() {
+                let b = &mut self.bodies[l.rigid_body_handle()];
+                let (lin, ang) = (*b.linvel() * (1.0 - LINEAR_DAMPING * h), *b.angvel() * (1.0 - ANGULAR_DAMPING * h));
+                b.set_linvel(lin, false);
+                b.set_angvel(ang, false);
+            }
+            let mut coords = Vec::new();
+            for l in mb.links() {
+                let b = &self.bodies[l.rigid_body_handle()];
+                let Some(parent) = l.parent_id().and_then(|p| mb.link(p)) else {
+                    coords.push((0, [b.linvel().x, b.linvel().y, b.linvel().z, b.angvel().x, b.angvel().y, b.angvel().z].to_vec()));
+                    continue;
+                };
+                let p = &self.bodies[parent.rigid_body_handle()];
+                let frame = parent.local_to_world().rotation * l.joint().data.local_frame1.rotation;
+                let lin = frame.inverse() * (b.linvel() - p.linvel() - p.angvel().cross(&(b.center_of_mass() - p.center_of_mass())));
+                let ang = frame.inverse() * (b.angvel() - p.angvel());
+                coords.push((l.assembly_id(), vec![lin.y, ang.x]));
+            }
+            let mut v = mb.generalized_velocity_mut();
+            for (at, values) in coords {
+                for (i, x) in values.into_iter().enumerate() {
+                    v[at + i] = x;
+                }
+            }
+        }
+    }
+
     /// Корпус разнесло взрывом: остова нет, тело остаётся на месте пустым и неподвижным.
     pub fn vanish_car(&mut self, car: &mut Car) {
         car.dead = true;
@@ -2071,6 +2152,10 @@ impl Physics {
         // Кинематические тела сохраняют геометрию вне интегратора. Они остаются в малом дереве
         // запросов: превращение дальних машин в static заставило бы пересобирать дерево всей карты.
         let want = if updating { RigidBodyType::Dynamic } else if car { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Fixed };
+        let roots: Vec<RigidBodyHandle> = std::iter::once(body).chain(trailer).collect();
+        if !updating {
+            roots.iter().for_each(|&r| self.detach_wheels(r));
+        }
         for body in bodies {
             if let Some(b) = self.bodies.get_mut(body) {
                 if b.body_type() != want {
@@ -2081,6 +2166,9 @@ impl Physics {
                     }
                 }
             }
+        }
+        if updating {
+            roots.iter().for_each(|&r| self.attach_wheels(r));
         }
     }
 
@@ -2187,13 +2275,13 @@ impl Physics {
     fn coast(&mut self, car: &mut Car, steer: f32, rotation: UnitQuaternion<f32>) {
         car.steer = steer;
         car.on_ground = 0;
-        let wheels: Vec<(usize, ColliderHandle, ImpulseJointHandle, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
+        let wheels: Vec<(usize, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
         for (i, collider, joint, mount) in wheels {
             let steering = car.wheels[i].1;
-            if let Some(j) = self.impulse_joints.get_mut(joint) {
-                j.data.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
-                j.data.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
-                j.data.set_motor_max_force(JointAxis::AngX, 0.0);
+            if let Some(j) = self.wheel_joint(joint) {
+                j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
+                j.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
+                j.set_motor_max_force(JointAxis::AngX, 0.0);
             }
             self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer * steering) * Vector3::x()));
             if self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact) {
@@ -2393,12 +2481,12 @@ impl Physics {
                 .motor_velocity(JointAxis::AngX, 0.0, f32::INFINITY)
                 .motor_max_force(JointAxis::AngX, 0.0)
                 .build();
-            let joint = self.impulse_joints.insert(body, wb, joint, true);
             self.spaces.insert(wb, body);
-            bodies.push(Some(WheelBody { body: wb, collider, joint, mount: wheel.mount }));
+            bodies.push(Some(WheelBody { body: wb, collider, joint: None, data: joint, mount: wheel.mount }));
             wheels.push((wheel.mount, wheel.steering));
         }
         self.car_wheels.insert(body, bodies);
+        self.attach_wheels(body);
         self.spaces.insert(body, body);
         Car {
             body,
@@ -2832,7 +2920,7 @@ impl Physics {
         // колёс — для прижима и доворота (`m_numWheelsTouchingGround`).
         car.on_ground = 0;
         let mut drags = Vec::new();
-        let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, ImpulseJointHandle, Mat4)> = self
+        let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self
             .car_wheels
             .get(&car.body)
             .map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.body, w.collider, w.joint, w.mount))).collect());
@@ -2843,10 +2931,10 @@ impl Physics {
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
             let max_torque = gear_ratio * torque * 1.8 / (driven * etalon) * MASS_SCALE;
             let spin = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
-            if let Some(j) = self.impulse_joints.get_mut(joint) {
-                j.data.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
-                j.data.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
-                j.data.set_motor_max_force(JointAxis::AngX, max_torque);
+            if let Some(j) = self.wheel_joint(joint) {
+                j.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
+                j.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
+                j.set_motor_max_force(JointAxis::AngX, max_torque);
             }
             // Ось колеса в мире (`Wheel::GetDirection`): ось X корпуса, повёрнутая рулём.
             self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), car.steer * steering) * Vector3::x()));
@@ -2971,6 +3059,7 @@ impl Physics {
                 &merged
             }
         };
+        self.sync_wheel_joints();
         let t = std::time::Instant::now();
         self.pipeline.step(
             &self.gravity,
