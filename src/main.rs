@@ -15,6 +15,7 @@ mod camera;
 mod cinematic;
 mod drive;
 mod sim;
+mod worker;
 mod net;
 mod netsave;
 mod worldsync;
@@ -1478,7 +1479,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let dt = 1.0 / 144.0;
                     let mut pending = 0.0f32;
                     // Части: шаги, синхронизация, анимации, интерфейс, отрисовка (процессор), видеокарта.
-                    let mut frames: Vec<[f64; 6]> = Vec::new();
+                    // Седьмая часть — время шагов и отрисовки вместе: с шагами в другом потоке (№266) — сколько шли
+                    // одновременно, по-старому (`EXM_SERIAL=1`, сетевая игра) — их сумма.
+                    let mut frames: Vec<[f64; 7]> = Vec::new();
+                    let overlap = overlap_sim() && net.is_none();
                     let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
                     let (render_before, sync_before) = (renderer.prof, drive.sync_prof);
                     let mut prof_mark = drive.prof;
@@ -1494,16 +1498,18 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let _ = perf::take();
                     let bench_clock = (steps + 1) as f32 * physics::STEP;
                     for k in 0..(bench / dt) as usize {
-                        let mut f = [0.0f64; 6];
+                        let mut f = [0.0f64; 7];
                         let mut t = Instant::now();
-                        let mut lap = |slot: usize, f: &mut [f64; 6]| {
+                        let mut lap = |slot: usize, f: &mut [f64; 7]| {
                             let now = Instant::now();
                             f[slot] += (now - t).as_secs_f64() * 1000.0;
                             t = now;
                         };
                         pending += dt;
-                        renderer.stepped = sim::advance(&mut drive, net.as_mut(), &mut pending, input, game, &level) > 0;
-                        drive.physics.render_alpha = Some(pending / physics::STEP);
+                        if !overlap {
+                            renderer.stepped = sim::advance(&mut drive, net.as_mut(), &mut pending, input, game, &level) > 0;
+                            drive.physics.render_alpha = Some(pending / physics::STEP);
+                        }
                         lap(0, &mut f);
                         drive.sync(game, &level, &mut renderer);
                         lap(1, &mut f);
@@ -1519,7 +1525,29 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         renderer.ui.sprites = hud.sprites();
                         post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
                         lap(3, &mut f);
-                        renderer.render(&view, &camera);
+                        if overlap {
+                            // Как в окне (`render_with_sim`): кадр — в другом потоке, шаги мира — здесь же.
+                            renderer.stepped = pending >= physics::STEP;
+                            let (drive, pending, renderer, camera) = (&mut drive, &mut pending, &mut renderer, &camera);
+                            let (draw_ms, sim_ms) = worker::run(
+                                || {
+                                    let t = Instant::now();
+                                    renderer.render(&view, camera);
+                                    t.elapsed().as_secs_f64() * 1000.0
+                                },
+                                || {
+                                    let t = Instant::now();
+                                    sim::advance(drive, None, pending, input, game, &level);
+                                    drive.physics.render_alpha = Some(*pending / physics::STEP);
+                                    t.elapsed().as_secs_f64() * 1000.0
+                                },
+                            );
+                            f[0] = sim_ms;
+                            f[4] = draw_ms;
+                            lap(6, &mut f);
+                        } else {
+                            renderer.render(&view, &camera);
+                        }
                         // `EXM_BENCH_DUMP=папка`: каждый кадр стенда — в PNG (кадры подряд как в окне: мерцание, №158).
                         if let Ok(dir) = std::env::var("EXM_BENCH_DUMP") {
                             save_target(&renderer, &target, width, height, &std::path::Path::new(&dir).join(format!("{k:04}.png")))?;
@@ -1535,8 +1563,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             o.collect(&renderer.device);
                             renderer.overdraw = Some(o);
                         }
+                        if !overlap {
+                            f[6] = f[0] + f[4];
+                        }
                         let (disk_ms, disk) = perf::take();
-                        let work: f64 = f[..5].iter().sum();
+                        let work: f64 = f[1] + f[2] + f[3] + f[6];
                         if work > 8.0 {
                             let parts: Vec<String> = drive.prof.iter().zip(&prof_mark).zip(drive::PROF_NAMES).map(|((a, b), n)| ((a - b) * 1000.0, n)).filter(|p| p.0 > 0.5).map(|(ms, n)| format!("{n} {ms:.1}")).collect();
                             let phys: Vec<String> = drive.physics.prof.iter().zip(&phys_mark).map(|(a, b)| format!("{:.1}", (a - b) * 1000.0)).collect();
@@ -1550,7 +1581,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         frames.push(f);
                     }
                     let names = ["шаги мира", "синхронизация", "анимации", "камера и интерфейс", "отрисовка (процессор)", "видеокарта"];
-                    let work = |f: &[f64; 6]| f[..5].iter().sum::<f64>();
+                    let work = |f: &[f64; 7]| f[1] + f[2] + f[3] + f[6];
+                    println!("стенд: шаги мира {}", if overlap { "одновременно с отрисовкой (№266)" } else { "до отрисовки" });
                     let mut works: Vec<f64> = frames.iter().map(work).collect();
                     works.sort_by(f64::total_cmp);
                     let n = works.len().max(1);
@@ -1717,6 +1749,59 @@ struct State {
     restart: Option<String>,
     /// Меню или быстрая загрузка велели загрузить сейв: следующий кадр — заставка и игра из сейва.
     load_save: Option<std::path::PathBuf>,
+    /// №266: шаги мира этого кадра, отложенные до отрисовки — они идут в главном потоке, пока кадр рисуется в другом.
+    sim_job: Option<SimJob>,
+    /// Доля шага для рисования тел (`Physics::render_alpha`) от отложенных шагов: ставится перед синхронизацией
+    /// следующего кадра, чтобы всё до неё (ввод, сеть) видело тела как прежде — без доли.
+    sim_alpha: Option<f32>,
+}
+
+/// Что нужно шагам мира кадра (`run_sim`): педали, время кадра, держит ли мир модальное окно, открыто ли снаряжение.
+#[derive(Clone, Copy)]
+struct SimJob {
+    input: physics::Input,
+    dt: f32,
+    waits: bool,
+    inventory: bool,
+    net_live: bool,
+}
+
+/// Шаги мира кадра и то, что сразу за ними (`App::update`): шаги по накопленному времени, тик скриптов под панелью
+/// снаряжения, доля шага для рисования тел, катсцена после шага. Возвращает, был ли шаг, и время самих шагов, с.
+fn run_sim(drive: &mut Drive, net: Option<&mut sim::Net>, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (bool, f64) {
+    let t = Instant::now();
+    let stepped = sim::advance(drive, net, pending, job.input, game, level) > 0;
+    let world = t.elapsed().as_secs_f64();
+    // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
+    if job.inventory && !job.waits && !drive.paused && !job.net_live {
+        drive.paused_tick(game, level);
+    }
+    // Кадр рисует тела между последними двумя шагами: на доле накопленного времени. Катсцена после шага
+    // наводит камеру уже на них.
+    drive.physics.render_alpha = Some(*pending / physics::STEP);
+    drive.cinematic_frame(if job.waits { 0.0 } else { job.dt }, true);
+    (stepped, world)
+}
+
+/// №266: шаги мира одновременно с отрисовкой (`EXM_SERIAL=1` — по-старому, шаги до отрисовки: для сравнения A/B).
+fn overlap_sim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EXM_SERIAL").is_none())
+}
+
+/// Отрисовать кадр в другом потоке, пока главный делает шаги мира `job` (Lua и всё, что не `Send`, — в главном).
+/// Кадр рисует то, что синхронизация уже отдала рендеру, шаги меняют только мир — общего у них нет. Возвращает время
+/// шагов, с, и долю шага для рисования тел следующего кадра.
+fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
+    renderer.stepped = *pending >= physics::STEP;
+    let ((), out) = worker::run(
+        || renderer.render(view, camera),
+        || {
+            let (_, world) = run_sim(drive, None, pending, job, game, level);
+            (world, drive.physics.render_alpha.take())
+        },
+    );
+    out
 }
 
 struct App {
@@ -1884,7 +1969,7 @@ impl App {
         }
         let free = drive.is_none() || self.args.cam.is_some();
         let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
-        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None })
+        Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None, sim_job: None, sim_alpha: None })
     }
 
     /// Режим игры для раскладки (`GetCurGameMode`, номер в `input::MODES`): главное меню, катсцена, игра.
@@ -2625,7 +2710,6 @@ impl App {
                 if net.save_pending.is_some() || net.save_hold.is_some() { state.pending = 0.0; }
             }
             self.parts[0] += t.elapsed().as_secs_f64();
-            let t = Instant::now();
             drive.talk_stop = state.hud.as_ref().is_some_and(|h| h.talking());
             drive.day_cycle = self.menu.as_ref().is_none_or(|m| m.settings.day_cycle);
             drive.day_smooth = self.menu.as_ref().is_some_and(|m| m.settings.day_smooth);
@@ -2634,16 +2718,21 @@ impl App {
                 drive.deform = deform_power(&m.settings);
                 (drive.coop_teleport, drive.coop_triggers) = (m.settings.coop_teleport, m.settings.coop_triggers);
             }
-            state.renderer.stepped = sim::advance(drive, self.net.as_mut(), &mut state.pending, input, &self.game, &self.level) > 0;
-            self.parts[1] += t.elapsed().as_secs_f64();
-            // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
-            if state.hud.as_ref().is_some_and(|h| h.inventory_open()) && !waits && !drive.paused && !net_live {
-                drive.paused_tick(&self.game, &self.level);
+            let job = SimJob { input, dt, waits, inventory: state.hud.as_ref().is_some_and(|h| h.inventory_open()), net_live };
+            // №266: шаги мира — в главном потоке одновременно с отрисовкой кадра в другом (`render_with_sim`): кадр
+            // стоит не суммой шагов и отрисовки, а большим из них. Кадр показывает шаги прошлого кадра (+1 кадр к
+            // отклику). Катсцена и сетевая игра — по-старому, шаги до отрисовки: у катсцены свой порядок «до шага, шаг,
+            // после шага» с камерой, у сети — пакеты по шагам.
+            state.sim_job = None;
+            if overlap_sim() && !net_live && !drive.in_cinematic() {
+                state.sim_job = Some(job);
+                drive.physics.render_alpha = state.sim_alpha.take();
+            } else {
+                state.sim_alpha = None;
+                let (stepped, world) = run_sim(drive, self.net.as_mut(), &mut state.pending, &job, &self.game, &self.level);
+                state.renderer.stepped = stepped;
+                self.parts[1] += world;
             }
-            // Кадр рисует тела между последними двумя шагами: на доле накопленного времени. Катсцена после шага
-            // наводит камеру уже на них.
-            drive.physics.render_alpha = Some(state.pending / physics::STEP);
-            drive.cinematic_frame(if waits { 0.0 } else { dt }, true);
             let t = Instant::now();
             drive.sync(&self.game, &self.level, &mut state.renderer);
             self.parts[2] += t.elapsed().as_secs_f64();
@@ -3222,7 +3311,14 @@ impl App {
                         let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
                         post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         let before_draw = state.renderer.prof;
-                        state.renderer.render(&view, &state.camera);
+                        match (state.sim_job.take(), state.drive.as_mut()) {
+                            (Some(job), Some(drive)) => {
+                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, &mut state.pending, &job, &self.game, &self.level);
+                                self.parts[1] += world;
+                                state.sim_alpha = alpha;
+                            }
+                            _ => state.renderer.render(&view, &state.camera),
+                        }
                         for (sum, (now, before)) in self.draw_diag.0.iter_mut().zip(state.renderer.prof.iter().zip(before_draw)) {
                             *sum += now - before;
                         }
@@ -3257,6 +3353,13 @@ impl App {
                         eprintln!("кадр: {e}");
                         state.renderer.flush();
                     }
+                }
+                // Кадр не нарисован, а шаги отложены до отрисовки (№266) — мир идёт и без кадра, как раньше.
+                if let (Some(job), Some(drive)) = (state.sim_job.take(), state.drive.as_mut()) {
+                    let (stepped, world) = run_sim(drive, None, &mut state.pending, &job, &self.game, &self.level);
+                    state.renderer.stepped = stepped;
+                    self.parts[1] += world;
+                    state.sim_alpha = drive.physics.render_alpha.take();
                 }
                 // Раз в секунду — частота кадров и куда уходит кадр, в заголовок окна.
                 self.meter.0 += 1;
