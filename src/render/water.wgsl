@@ -1,5 +1,5 @@
 // Вода: плоские квадраты по тайлам 32x32 на своём уровне. Пока без волн и отражений.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32>, sea: vec4<f32>, cascades: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var big_wave: texture_2d<f32>;
 @group(1) @binding(2) var small_wave: texture_2d<f32>;

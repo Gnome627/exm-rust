@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod ripples;
+mod ocean;
 mod instances;
 mod shadow;
 mod bundle;
@@ -4158,6 +4159,11 @@ impl Renderer {
         if let Some(height) = water_plane {
             self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }
+        }
+        // Волны «Ультра» (`ocean.rs`) — только когда вода в кадре.
+        if refract && self.graphics.water == crate::graphics::Water::Ultra {
+            self.water.ocean.compute(&mut encoder);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "волны"); }
         }
         lap(7, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
