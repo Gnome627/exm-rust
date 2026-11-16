@@ -62,6 +62,18 @@ pub enum Fog {
     Froxel,
 }
 
+/// «Качество воды» (`exm_water`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Water {
+    /// Как у оригинала: две карты нормалей, полупрозрачная поверхность (`waterTest_ps20`).
+    Original,
+    /// Улучшенная в стиле оригинала: прозрачность и преломление по глубине, волны сеткой, рябь от машин.
+    Improved,
+    /// «Ультра» (№263, решение пользователя 16.11.2026: «просто красивая вода», без оглядки на ванильный стиль): волны
+    /// Герстнера по ветру погоды, блик GGX, просвет гребней, барашки (`render/water_ultra.wgsl`).
+    Ultra,
+}
+
 /// Значения опции «Сглаживание» по порядку: выборок на точку (1 — выкл). У оригинала — `r_multiSamplesNum` до 8.
 pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
@@ -92,7 +104,7 @@ pub fn ray_tracing_supported() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Graphics {
-    pub water_improved: bool,
+    pub water: Water,
     /// Сумеречные лучи: объёмный свет солнца между предметами (`render/godrays.rs`) — флажок и сила в процентах
     /// ([`GOD_RAYS_MIN`]…[`GOD_RAYS_MAX`]; строка окна видео — как у ограничителя кадров, под «Солнцем»).
     pub god_rays: bool,
@@ -176,7 +188,7 @@ impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
-        Graphics { water_improved: true, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true }
+        Graphics { water: Water::Improved, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true }
     }
 }
 
@@ -240,7 +252,8 @@ pub const CHOICES: &[Choice] = &[
         set: |g, i| g.cloud_shadows = i.min(CLOUD_SHADOWS.len() - 1) as u32,
         allowed: always,
     },
-    // «Качество …» (№211): «Низкое» — как у оригинала, «Высокое» — улучшенное, «Ультра» — у тумана сетка воздуха.
+    // «Качество …» (№211): «Низкое» — как у оригинала, «Высокое» — улучшенное, «Ультра» — у тумана сетка воздуха, у воды
+    // — своя, без ванильного стиля (№263).
     // Подписи — свои номера строк (`text`), ключ настройки прежний: сохранённый выбор не сбивается.
     Choice {
         key: "exm_lights",
@@ -265,7 +278,14 @@ pub const CHOICES: &[Choice] = &[
         },
         allowed: always,
     },
-    Choice { key: "exm_water", text: "gfx.quality.water", values: &["Низкое", "Высокое"], get: |g| g.water_improved as usize, set: |g, i| g.water_improved = i == 1, allowed: always },
+    Choice {
+        key: "exm_water",
+        text: "gfx.quality.water",
+        values: &["Низкое", "Высокое", "Ультра"],
+        get: |g| g.water as usize,
+        set: |g, i| g.water = match i { 1 => Water::Improved, 2 => Water::Ultra, _ => Water::Original },
+        allowed: always,
+    },
     Choice {
         key: "exm_fog",
         text: "gfx.quality.fog",
@@ -290,6 +310,11 @@ impl Graphics {
     /// Трассировка отражений идёт: выбрана и видеокарта умеет (настройки с другого компьютера её не включат).
     pub fn ray_traced(&self) -> bool {
         self.ray_tracing && ray_tracing_supported()
+    }
+
+    /// Вода не оригинальная: преломление, рябь от объектов, зеркальная сцена.
+    pub fn water_improved(&self) -> bool {
+        self.water != Water::Original
     }
 
     pub fn samples(&self) -> u32 {
@@ -389,7 +414,10 @@ mod tests {
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
         g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0");
-        assert!(g.water_improved);
+        assert_eq!(g.water, Water::Improved);
+        g.apply_str("water=2");
+        assert_eq!(g.water, Water::Ultra);
+        g.apply_str("water=1");
         assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1));
         assert!((g.brightness - 0.7).abs() < 1e-6);
         let mut back = Graphics::default();

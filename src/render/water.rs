@@ -54,7 +54,7 @@ struct Params {
     surf: [f32; 4],
     // Рябь от объектов (`ripples.rs`): угол сетки (x, z), 1 / размер сетки, есть ли рябь.
     ripple: [f32; 4],
-    // Накопленная фаза и сглаженная скорость волн погоды.
+    // Накопленная фаза и сглаженная скорость волн погоды; z — «Ультра» (1, `water_ultra.wgsl`).
     motion: [f32; 4],
 }
 
@@ -398,8 +398,8 @@ impl WaterPass {
         let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
         let mut any = false;
         for &(c, half) in &self.tiles {
-            // Полудиагональ куска плюс запас на волны.
-            let radius = half.length() * 1.06;
+            // Полудиагональ куска плюс запас на волны (у «Ультра» гребни сходятся до ~2 м по высоте и вбок).
+            let radius = half.length() * 1.06 + 2.0;
             if !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -radius) || (c - at).dot(forward) - radius > far {
                 continue;
             }
@@ -453,7 +453,8 @@ impl WaterPass {
             )
         };
         (
-            make("вода", include_str!("water.wgsl"), &[POSITION_LAYOUT]),
+            // «Ультра» — отдельным модулем в той же программе (№263).
+            make("вода", concat!(include_str!("water.wgsl"), "\n", include_str!("water_ultra.wgsl")), &[POSITION_LAYOUT]),
             make("прибой", include_str!("surf.wgsl"), &[SURF_LAYOUT]),
         )
     }
@@ -510,7 +511,9 @@ impl WaterPass {
     }
 
     /// `refracted` — в этом кадре под воду снято преломление (`refraction.rs`): режим 2 шейдера вместо альфы.
-    pub fn prepare(&self, queue: &wgpu::Queue, improved: bool, plane: Option<f32>, refracted: bool) {
+    pub fn prepare(&self, queue: &wgpu::Queue, quality: crate::graphics::Water, plane: Option<f32>, refracted: bool) {
+        let improved = quality != crate::graphics::Water::Original;
+        let ultra = quality == crate::graphics::Water::Ultra;
         let w = self.waves;
         let mut p = Params {
             clock: [
@@ -528,7 +531,7 @@ impl WaterPass {
             sizes: [w.sizes[0], w.sizes[1], w.course.cos(), w.course.sin()],
             surf: [1.0, 0.0, 192.0 / 255.0, 0.0],
             ripple: if improved { self.ripples.params() } else { [0.0; 4] },
-            motion: [self.wave_phase, self.wave_speed, 0.0, 0.0],
+            motion: [self.wave_phase, self.wave_speed, ultra as u8 as f32, 0.0],
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
         // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.
