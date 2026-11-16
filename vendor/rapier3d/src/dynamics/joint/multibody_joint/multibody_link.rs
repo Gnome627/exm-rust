@@ -79,6 +79,12 @@ impl MultibodyLink {
         self.internal_id
     }
 
+    /// Index of this link's first degree of freedom in the multibody's generalized velocities.
+    #[inline]
+    pub fn assembly_id(&self) -> usize {
+        self.assembly_id
+    }
+
     /// The handle of the parent link.
     #[inline]
     pub fn parent_id(&self) -> Option<usize> {
