@@ -244,7 +244,7 @@ impl Manager {
         if let Some(n) = scene.and_then(|s| s.child("TargetNamesForDestroy")).and_then(|n| n.attr("Names")) {
             m.names = n.split_whitespace().map(str::to_string).collect();
         }
-        if let Ok(doc) = xml::load(&map_dir.join("object_names.xml")) {
+        if let Ok(doc) = xml::load(&crate::level::map_file(map_dir, "object_names.xml")) {
             fn walk(e: &xml::Element, out: &mut HashMap<String, String>) {
                 for o in e.children_named("Object") {
                     if let (Some(n), Some(f)) = (o.attr("Name"), o.attr("FullName")) {

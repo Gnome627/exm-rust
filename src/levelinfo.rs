@@ -478,7 +478,7 @@ impl LevelInfos {
         let level = world.level_name.clone();
         self.add_visited(&level);
         self.vis_map(&level);
-        let names = full_names(&map_dir.join("object_names.xml"));
+        let names = full_names(&crate::level::map_file(map_dir, "object_names.xml"));
         for e in world.entities.iter().filter(|e| e.alive && !e.name.is_empty()) {
             if !charted(world, e) {
                 continue;

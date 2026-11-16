@@ -42,7 +42,7 @@ impl Graph {
                 if let Some(id) = m.attr("name") { g.models.insert(id.to_ascii_lowercase(), "SgNode".into()); }
             }
         }
-        for path in [root.join("data/models/commonservers.xml"), map.join("servers.xml")] {
+        for path in [root.join("data/models/commonservers.xml"), crate::level::map_file(map, "servers.xml")] {
             if let Ok(doc) = xml::load(&path) {
                 for server in std::iter::once(&doc).chain(doc.children.iter()) {
                     let class = match server.name.as_str() {
@@ -55,7 +55,7 @@ impl Graph {
                 }
             }
         }
-        if let Ok(world) = xml::load(&map.join("world.xml")) {
+        if let Ok(world) = xml::load(&crate::level::MapFiles::of(map).dir.join("world.xml")) {
             fn visit(g: &mut Graph, node: &xml::Element, counts: &mut [usize; 3]) -> u64 {
                 let class = node.attr("class").unwrap_or("SgNode").to_string();
                 let model = node.attr("id").unwrap_or("").to_ascii_lowercase();

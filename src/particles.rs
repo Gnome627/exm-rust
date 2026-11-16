@@ -1211,7 +1211,7 @@ impl Particles {
         let mut files = HashMap::new();
         let mut paths = vec![game.root.join("data/models/commonservers.xml")];
         if let Some(d) = map_dir {
-            paths.push(d.join("servers.xml"));
+            paths.push(crate::level::map_file(d, "servers.xml"));
         }
         for p in paths {
             let Ok(doc) = xml::load(&p) else { continue };
