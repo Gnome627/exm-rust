@@ -7,6 +7,10 @@
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
 pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.5";
 
+/// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod camera;
 mod cinematic;
 mod drive;
