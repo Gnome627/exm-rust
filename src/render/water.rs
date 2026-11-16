@@ -111,7 +111,7 @@ pub struct WaterPass {
     layout: wgpu::BindGroupLayout,
     surface_pipeline: wgpu::RenderPipeline,
     surf_pipeline: wgpu::RenderPipeline,
-    surface: Option<(wgpu::Buffer, u32)>,
+    surface: Option<super::WaterMesh>,
     /// Вода за краем карты (`beyond_edge`) — тем же конвейером, что поверхность.
     beyond: Option<(wgpu::Buffer, u32)>,
     shores: Option<(wgpu::Buffer, u32)>,
@@ -568,11 +568,12 @@ impl WaterPass {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some((vertices, count)) = &self.surface {
+        if let Some((vertices, indices, count)) = &self.surface {
             pass.set_pipeline(&self.surface_pipeline);
             pass.set_bind_group(1, &self.bind, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..*count, 0..1);
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*count, 0, 0..1);
         }
         if let Some((vertices, count)) = &self.beyond {
             pass.set_pipeline(&self.surface_pipeline);

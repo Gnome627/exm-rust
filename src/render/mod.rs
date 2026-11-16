@@ -4735,9 +4735,18 @@ fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Bu
     (vertex_buffer(device, &vertices), index_buffer(device, &indices), chunks)
 }
 
-fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32)> {
-    let water = &level.water;
-    let mut vertices: Vec<f32> = Vec::new();
+/// Поверхность воды: вершины, индексы, число индексов.
+pub(crate) type WaterMesh = (wgpu::Buffer, wgpu::Buffer, u32);
+
+/// Сетка воды тайла: вершины через `TILE / 8` (4 м) позволяют шейдеру приподнимать поверхность волн.
+const WATER_GRID: usize = 8;
+
+/// Вершины (`[x, y, z]`) и индексы воды: в каждом тайле с водой сетка `WATER_GRID`² квадратов на общих вершинах
+/// (№267: раньше 6 своих вершин на квадрат — 4,6 КБ на тайл, карта 256×256 из воды просила буфер 302 МБ при пределе
+/// 256 МБ). Треугольники и их порядок прежние.
+fn water_geometry(water: &crate::level::Water) -> (Vec<f32>, Vec<u32>) {
+    const ROW: usize = WATER_GRID + 1;
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     for row in 0..water.side {
         for col in 0..water.side {
             let level_q = water.levels[row * water.side + col];
@@ -4746,22 +4755,32 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32
             }
             let y = level_q as f32 * WATER_STEP;
             let (x0, z0) = (col as f32 * TILE, row as f32 * TILE);
-            // Вершины через 4 м позволяют шейдеру приподнимать поверхность волн.
-            for dz in 0..8 {
-                for dx in 0..8 {
-                    let (x, z) = (x0 + dx as f32 * TILE / 8.0, z0 + dz as f32 * TILE / 8.0);
-                    let (x1, z1) = (x + TILE / 8.0, z + TILE / 8.0);
-                    for (vx, vz) in [(x, z), (x, z1), (x1, z), (x1, z), (x, z1), (x1, z1)] {
-                        vertices.extend_from_slice(&[vx, y, vz]);
-                    }
+            let base = (vertices.len() / 3) as u32;
+            for dz in 0..ROW {
+                for dx in 0..ROW {
+                    // Целые метры — точны в f32, общая вершина та же, что у каждого из соседних квадратов.
+                    let step = TILE / WATER_GRID as f32;
+                    vertices.extend_from_slice(&[x0 + dx as f32 * step, y, z0 + dz as f32 * step]);
+                }
+            }
+            for dz in 0..WATER_GRID {
+                for dx in 0..WATER_GRID {
+                    let at = |x: usize, z: usize| base + (z * ROW + x) as u32;
+                    let (a, b, c, d) = (at(dx, dz), at(dx, dz + 1), at(dx + 1, dz), at(dx + 1, dz + 1));
+                    indices.extend_from_slice(&[a, b, c, c, b, d]);
                 }
             }
         }
     }
-    if vertices.is_empty() {
+    (vertices, indices)
+}
+
+fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
+    let (vertices, indices) = water_geometry(&level.water);
+    if indices.is_empty() {
         return None;
     }
-    Some((vertex_buffer(device, &vertices), (vertices.len() / 3) as u32))
+    Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
 }
 
 fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
@@ -4860,4 +4879,53 @@ fn tile_array_texture(device: &wgpu::Device, queue: &wgpu::Queue, game: &Game, l
 pub fn look_dir(yaw: f32, pitch: f32) -> Vec3 {
     let (y, p) = (yaw.to_radians(), pitch.to_radians());
     Vec3::new(y.sin() * p.cos(), p.sin(), y.cos() * p.cos())
+}
+
+#[cfg(test)]
+mod water_mesh_tests {
+    use super::*;
+
+    /// Прежнее построение (до №267): 6 своих вершин на квадрат.
+    fn old(water: &crate::level::Water) -> Vec<f32> {
+        let mut vertices = Vec::new();
+        for row in 0..water.side {
+            for col in 0..water.side {
+                let level_q = water.levels[row * water.side + col];
+                if level_q == 0 {
+                    continue;
+                }
+                let y = level_q as f32 * WATER_STEP;
+                let (x0, z0) = (col as f32 * TILE, row as f32 * TILE);
+                for dz in 0..8 {
+                    for dx in 0..8 {
+                        let (x, z) = (x0 + dx as f32 * TILE / 8.0, z0 + dz as f32 * TILE / 8.0);
+                        let (x1, z1) = (x + TILE / 8.0, z + TILE / 8.0);
+                        for (vx, vz) in [(x, z), (x, z1), (x1, z), (x1, z), (x, z1), (x1, z1)] {
+                            vertices.extend_from_slice(&[vx, y, vz]);
+                        }
+                    }
+                }
+            }
+        }
+        vertices
+    }
+
+    #[test]
+    fn indexed_water_same_triangles_and_fits() {
+        // Край самой большой карты и тайлы разной высоты рядом: общие вершины — только внутри тайла.
+        let side = 256;
+        let levels = (0..side * side).map(|i| if i % 7 == 3 { 0 } else { 1 + (i % 5) as u16 * 40 }).collect();
+        let water = crate::level::Water { side, levels };
+        let (vertices, indices) = water_geometry(&water);
+        let unrolled: Vec<f32> =
+            indices.iter().flat_map(|&i| vertices[i as usize * 3..i as usize * 3 + 3].iter().copied()).collect();
+        let before = old(&water);
+        assert_eq!(unrolled.len(), before.len());
+        assert!(unrolled.iter().zip(&before).all(|(a, b)| a.to_bits() == b.to_bits()), "треугольники воды другие");
+        // Вся карта из воды укладывается в предел буфера wgpu по умолчанию (256 МБ).
+        let full = 65536usize;
+        let per_tile = |n: usize| n / (side * side - (0..side * side).filter(|i| i % 7 == 3).count());
+        let (v, i) = (per_tile(vertices.len() * 4), per_tile(indices.len() * 4));
+        assert!(full * v < 256 << 20 && full * i < 256 << 20, "вершины {} МБ, индексы {} МБ", full * v >> 20, full * i >> 20);
+    }
 }
