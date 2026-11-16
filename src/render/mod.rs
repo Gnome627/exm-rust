@@ -4068,57 +4068,39 @@ impl Renderer {
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
         // каскады не рисуются.
-        for (ci, ((layer, bind), cascade)) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).enumerate() {
-            if !redraw[ci] {
-                continue;
-            }
-            let cascade_clock = std::time::Instant::now();
-            let planes = side_planes(*cascade);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: layer,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
-            // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
-            let shown: Vec<shadow::Shown<'_>> = self
-                .models
-                .iter()
-                .filter(|m| m.casts_shadow && !m.thin_shadow)
-                .map(|m| (false, None, m))
-                .chain(self.dynamic.iter().enumerate().filter(|(_, m)| m.casts_shadow && !m.thin_shadow).map(|(h, m)| (false, Some(h), m)))
-                .chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, None, m)))
-                .map(|(thin, handle, m)| (thin, handle, m, visible_ranges(m, &planes, None)))
-                .filter(|(_, _, _, r)| !r.is_empty())
-                .collect();
-            let (bundle, draws, rebuilt, packing_ms) = self.shadow_bundles[ci].prepare(&self.device, &self.queue, bind,
-                [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline], &shown, &self.dynamic_world);
-            self.shadow_packing_prof += packing_ms;
-            self.shadow_draws += draws;
-            if rebuilt { self.shadow_bundle_builds += 1; } else { self.shadow_bundle_hits += 1; }
-            pass.execute_bundles(std::iter::once(bundle));
-            // execute_bundles сбрасывает состояние прохода; обрывы ниже рисуются обычными командами.
-            pass.set_bind_group(0, bind, &[]);
-            pass.set_pipeline(&self.shadow_pipeline);
-            pass.set_vertex_buffer(1, self.identity.slice(..));
-            for batch in &self.cliffs {
-                pass.set_bind_group(1, &batch.bind_group.group, &[]);
-                pass.set_vertex_buffer(0, batch.vertices.slice(..));
-                pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..batch.index_count, 0, 0..1);
-            }
-            drop(pass);
-            self.cascade_prof[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
-            if let Some(t) = self.gpu_timer.as_mut() {
-                t.mark(&mut encoder, "тени");
-            }
-        }
+        // №266: каскады пишутся в потоке теней своим набором команд, пока этот поток пишет весь остальной кадр; набор
+        // теней уходит видеокарте первым (`submit` ниже), так что всё, что их читает, видит их готовыми. С замером
+        // видеокарты — в общем наборе, по-старому: метки замера идут одной очередью.
+        let mut shadow_caches = std::mem::take(&mut self.shadow_bundles);
+        let shadow_work = ShadowWork {
+            device: &self.device,
+            queue: &self.queue,
+            layers: &self.shadow_layers,
+            binds: &self.cascade_binds,
+            cascades: &cascades,
+            redraw: &redraw,
+            models: &self.models,
+            dynamic: &self.dynamic,
+            world: &self.dynamic_world,
+            pipelines: [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline],
+            cliffs: &self.cliffs,
+            identity: &self.identity,
+        };
+        let mut shadow_stats = None;
+        let shadows_pending = if self.gpu_timer.is_none() && redraw.iter().any(|&r| r) {
+            let (work, caches) = (&shadow_work, &mut shadow_caches);
+            // SAFETY: `shadows_pending` ждётся ниже (`join` до `submit`) в этой же функции и не утекает.
+            Some(unsafe {
+                crate::worker::start(crate::worker::SHADOWS, move || {
+                    let mut enc = work.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sun shadows") });
+                    let stats = encode_shadows(work, caches, &mut enc, None);
+                    (enc.finish(), stats)
+                })
+            })
+        } else {
+            shadow_stats = Some(encode_shadows(&shadow_work, &mut shadow_caches, &mut encoder, self.gpu_timer.as_mut()));
+            None
+        };
         lap(2, &mut self.prof);
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
@@ -4151,7 +4133,9 @@ impl Renderer {
                 let rebind = ray.update(self, &mut encoder, camera.pos, radius);
                 self.ray = Some(ray);
                 if rebind {
-                    self.rebuild_globals_bind();
+                    // Как `rebuild_globals_bind`, но полем: поток теней (№266) держит чтения других полей.
+                    let bind = self.globals_group(&self.globals_buffer, true);
+                    self.globals_bind = bind;
                 }
             }
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "сцена для лучей"); }
@@ -4470,9 +4454,109 @@ impl Renderer {
         if let Some(o) = self.overdraw.as_ref() {
             o.resolve(&mut encoder);
         }
-        self.queue.submit([encoder.finish()]);
+        let shadow_buffer = shadows_pending.map(|p| {
+            let (buffer, stats) = p.join();
+            shadow_stats = Some(stats);
+            buffer
+        });
+        drop(shadow_work);
+        self.shadow_bundles = shadow_caches;
+        if let Some(s) = shadow_stats {
+            self.shadow_packing_prof += s.packing;
+            self.shadow_draws += s.draws;
+            self.shadow_bundle_builds += s.builds;
+            self.shadow_bundle_hits += s.hits;
+            for (sum, ms) in self.cascade_prof.iter_mut().zip(s.cascade_ms) {
+                *sum += ms;
+            }
+        }
+        self.queue.submit(shadow_buffer.into_iter().chain(std::iter::once(encoder.finish())));
         lap(5, &mut self.prof);
     }
+}
+
+/// Что нужно записи каскадов теней солнца — одни чтения из `Renderer` (№266: пишется в потоке теней).
+struct ShadowWork<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    layers: &'a [wgpu::TextureView],
+    binds: &'a [wgpu::BindGroup],
+    cascades: &'a [Mat4],
+    redraw: &'a [bool],
+    models: &'a [ModelGpu],
+    dynamic: &'a [ModelGpu],
+    world: &'a [Mat4],
+    /// Глубина, обычный, тонкий (провода) — порядок `shadow::Cache::prepare`.
+    pipelines: [&'a wgpu::RenderPipeline; 3],
+    cliffs: &'a [BatchGpu],
+    identity: &'a wgpu::Buffer,
+}
+
+/// Счётчики записи теней для стенда.
+#[derive(Default)]
+struct ShadowStats {
+    packing: f64,
+    draws: u64,
+    builds: u64,
+    hits: u64,
+    cascade_ms: [f64; CASCADES],
+}
+
+/// Сцена со стороны солнца — в каждый перерисовываемый каскад. Тени отбрасывают модели и обрывы; тени рельефа уже
+/// нарисованы в лайтмапе, трава слишком мелкая.
+fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wgpu::CommandEncoder, mut timer: Option<&mut gputime::GpuTimer>) -> ShadowStats {
+    let mut st = ShadowStats::default();
+    for (ci, ((layer, bind), cascade)) in w.layers.iter().zip(w.binds).zip(w.cascades).enumerate() {
+        if !w.redraw[ci] {
+            continue;
+        }
+        let cascade_clock = std::time::Instant::now();
+        let planes = side_planes(*cascade);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: layer,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
+        // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
+        let shown: Vec<shadow::Shown<'_>> = w
+            .models
+            .iter()
+            .filter(|m| m.casts_shadow && !m.thin_shadow)
+            .map(|m| (false, None, m))
+            .chain(w.dynamic.iter().enumerate().filter(|(_, m)| m.casts_shadow && !m.thin_shadow).map(|(h, m)| (false, Some(h), m)))
+            .chain(w.models.iter().filter(|m| m.thin_shadow && ci + 1 < w.cascades.len()).map(|m| (true, None, m)))
+            .map(|(thin, handle, m)| (thin, handle, m, visible_ranges(m, &planes, None)))
+            .filter(|(_, _, _, r)| !r.is_empty())
+            .collect();
+        let (bundle, draws, rebuilt, packing_ms) = caches[ci].prepare(w.device, w.queue, bind, w.pipelines, &shown, w.world);
+        st.packing += packing_ms;
+        st.draws += draws;
+        if rebuilt { st.builds += 1; } else { st.hits += 1; }
+        pass.execute_bundles(std::iter::once(bundle));
+        // execute_bundles сбрасывает состояние прохода; обрывы ниже рисуются обычными командами.
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_pipeline(w.pipelines[1]);
+        pass.set_vertex_buffer(1, w.identity.slice(..));
+        for batch in w.cliffs {
+            pass.set_bind_group(1, &batch.bind_group.group, &[]);
+            pass.set_vertex_buffer(0, batch.vertices.slice(..));
+            pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..batch.index_count, 0, 0..1);
+        }
+        drop(pass);
+        st.cascade_ms[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
+        if let Some(t) = timer.as_deref_mut() {
+            t.mark(encoder, "тени");
+        }
+    }
+    st
 }
 
 struct TextureCache {
