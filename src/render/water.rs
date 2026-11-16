@@ -56,6 +56,10 @@ struct Params {
     ripple: [f32; 4],
     // Накопленная фаза и сглаженная скорость волн погоды; z — «Ультра» (1, `water_ultra.wgsl`).
     motion: [f32; 4],
+    // Море «Ультра» (`ocean::Sea`): x — шероховатость ряби мельче каскадов.
+    sea: [f32; 4],
+    // Стороны каскадов волн «Ультра», м (`ocean::CASCADES`).
+    cascades: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +133,8 @@ pub struct WaterPass {
     heights: wgpu::TextureView,
     /// Рябь улучшенной воды от объектов (№144).
     pub ripples: super::ripples::RipplePass,
+    /// Волны «Ультра» спектром (№264).
+    pub ocean: super::ocean::Ocean,
 }
 
 const SURF_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
@@ -188,6 +194,14 @@ impl WaterPass {
                     wgpu::TextureViewDimension::D2,
                     wgpu::TextureSampleType::Float { filterable: true },
                 ),
+                // Волны «Ультра» (`ocean.rs`): ход двигает сетку — и в вершинах.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..texture_entry(9, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true })
+                },
+                texture_entry(10, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true }),
+                texture_entry(11, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true }),
+                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..sampler_entry(12) },
             ],
         });
         let (surface_pipeline, surf_pipeline) =
@@ -246,8 +260,9 @@ impl WaterPass {
         let buffer = params_buffer(device);
         let heights = super::height_texture(device, queue, level);
         let ripples = super::ripples::RipplePass::new(device, &level.water);
+        let ocean = super::ocean::Ocean::new(device);
         let surface_bind = bind(
-            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction, &ripples.view,
+            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction, &ripples.view, &ocean,
         );
         let beach = xml::load(&level.dir.join(key("BEACHSETS", "Beachsets.xml")))
             .or_else(|_| xml::load(&game.root.join("data/Beachsets.xml")));
@@ -270,6 +285,7 @@ impl WaterPass {
                     reflection,
                     refraction,
                     &ripples.view,
+                    &ocean,
                 );
                 layers.push(Layer {
                     buffer,
@@ -364,6 +380,7 @@ impl WaterPass {
             surf_sampler,
             heights,
             ripples,
+            ocean,
         }
     }
 
@@ -376,12 +393,12 @@ impl WaterPass {
     ) {
         self.bind = bind(
             device, &self.layout, &self.buffer, &self.big, &self.small, &self.sampler, &self.heights,
-            reflection, refraction, &self.ripples.view,
+            reflection, refraction, &self.ripples.view, &self.ocean,
         );
         for layer in &mut self.layers {
             layer.bind = bind(
                 device, &self.layout, &layer.buffer, &layer.texture, &layer.texture, &self.surf_sampler,
-                &self.heights, reflection, refraction, &self.ripples.view,
+                &self.heights, reflection, refraction, &self.ripples.view, &self.ocean,
             );
         }
     }
@@ -511,10 +528,14 @@ impl WaterPass {
     }
 
     /// `refracted` — в этом кадре под воду снято преломление (`refraction.rs`): режим 2 шейдера вместо альфы.
-    pub fn prepare(&self, queue: &wgpu::Queue, quality: crate::graphics::Water, plane: Option<f32>, refracted: bool) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, quality: crate::graphics::Water, plane: Option<f32>, refracted: bool) {
         let improved = quality != crate::graphics::Water::Original;
         let ultra = quality == crate::graphics::Water::Ultra;
         let w = self.waves;
+        let sea = super::ocean::Sea::new(self.wave_speed);
+        if ultra && refracted {
+            self.ocean.prepare(queue, self.seconds, &sea, w.course);
+        }
         let mut p = Params {
             clock: [
                 self.seconds,
@@ -532,6 +553,8 @@ impl WaterPass {
             surf: [1.0, 0.0, 192.0 / 255.0, 0.0],
             ripple: if improved { self.ripples.params() } else { [0.0; 4] },
             motion: [self.wave_phase, self.wave_speed, ultra as u8 as f32, 0.0],
+            sea: [sea.micro, 0.0, 0.0, 0.0],
+            cascades: [super::ocean::CASCADES[0], super::ocean::CASCADES[1], super::ocean::CASCADES[2], 0.0],
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
         // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.
@@ -587,6 +610,7 @@ fn bind(
     reflection: &wgpu::TextureView,
     refraction: &super::refraction::Refraction,
     ripples: &wgpu::TextureView,
+    ocean: &super::ocean::Ocean,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("вода"),
@@ -628,6 +652,10 @@ fn bind(
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(ripples),
             },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ocean.disp) },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&ocean.slope) },
+            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&ocean.jac) },
+            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&ocean.sampler) },
         ],
     })
 }
