@@ -813,16 +813,29 @@ impl Weather {
     /// смене или на весь цикл (№279) — дождь новой разгорается по доле перехода, прежней — стихает (решение
     /// пользователя 17.11.2026). Ненастье на ненастье — сразу новое целиком.
     pub fn rain(&self) -> Option<(&Inclement, f32)> {
-        let (from, t) = match (self.smooth, self.fade.as_ref()) {
-            (Some(s), _) => (s.from, s.t),
-            (None, Some(f)) => (f.kind, f.t),
-            _ => (self.current, 1.0),
-        };
+        let (from, t) = self.change();
         match (self.kinds[from].inclement.as_ref(), self.kinds[self.current].inclement.as_ref()) {
             (old, Some(new)) => Some((new, if old.is_some() { 1.0 } else { t })),
             (Some(old), None) => Some((old, 1.0 - t)),
             _ => None,
         }
+    }
+
+    /// Погода, от которой идёт переход, и доля новой (`current`): без смены погоды — `current` и 1.
+    fn change(&self) -> (usize, f32) {
+        match (self.smooth, self.fade.as_ref()) {
+            (Some(s), _) => (s.from, s.t),
+            (None, Some(f)) => (f.kind, f.t),
+            _ => (self.current, 1.0),
+        }
+    }
+
+    /// Во сколько раз погода сокращает туман (`reduceDistFactor`) — долей перехода, если на нём сменилась погода
+    /// (№279): иначе дальность прорисовки менялась скачком (на весь цикл — на середине пары).
+    pub fn fog_reduce(&self) -> f32 {
+        let (from, t) = self.change();
+        let (a, b) = (self.kinds[from].reduce, self.kinds[self.current].reduce);
+        a + (b - a) * t
     }
 
     /// Звёзды ночью (0…1): в плавной смене они проявляются и гаснут.
@@ -1050,6 +1063,7 @@ mod tests {
         assert!(w.fade_day_time([10, 0, 10, 9, 2234]));
         w.switch(rain);
         assert!((w.color(SKY) - night).length() < 1e-5 && w.fade() == 0.0);
+        assert_eq!(w.fog_reduce(), w.kinds[calm].reduce, "туман в начале — прежней погоды");
         assert_eq!(w.rain().map(|(_, s)| s), Some(0.0));
         let steps = (FADE_SECONDS / 2.0 / 0.02).round() as usize;
         for _ in 0..steps {
@@ -1078,11 +1092,13 @@ mod tests {
         let s = w.smooth().unwrap();
         assert_eq!((s.from, s.kind, s.a), (calm, rain, DAY));
         assert!(w.rain().unwrap().1 < 0.01 && w.shown() == calm);
-        let mut prev = w.color(SKY);
+        let (mut prev, mut fog) = (w.color(SKY), w.fog_reduce());
+        let step = (w.kinds[rain].reduce - w.kinds[calm].reduce).abs() / 100.0 + 1e-6;
         for minute in 2..6 * 60 + 30 {
             w.set_smooth(Some(15.5 * 3600.0 + minute as f32 * 60.0));
             assert!((w.color(SKY) - prev).length() < 0.01, "скачок через {minute} мин");
-            prev = w.color(SKY);
+            assert!((w.fog_reduce() - fog).abs() <= step, "скачок тумана через {minute} мин");
+            (prev, fog) = (w.color(SKY), w.fog_reduce());
         }
         let s = w.smooth().unwrap();
         assert_eq!((s.from, s.kind, s.a), (rain, rain, SUNSET), "следующая пара — от новой погоды");
