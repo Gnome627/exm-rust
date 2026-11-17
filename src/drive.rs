@@ -6344,6 +6344,7 @@ impl Drive {
         }
         deaths.append(&mut self.dead_names);
         script.muted = self.net.as_ref().is_some_and(|n| !n.host);
+        script.net = self.net.is_some();
         self.ai_prof[5] += profile_started.elapsed().as_secs_f64();
         let profile_lua = std::time::Instant::now();
         script.update(dt, &deaths, &mut self.inside);

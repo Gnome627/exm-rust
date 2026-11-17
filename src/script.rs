@@ -60,6 +60,14 @@ pub enum State {
     Action,
 }
 
+/// Личное гостя сети, снятое до итога хоста (`Script::personal_keep`, №282): ход личных триггеров (имя, состояние,
+/// счётчик, от чьего лица) и значения личных переменных (номер триггера, имя, значение Lua).
+#[derive(Default)]
+pub struct PersonalKept {
+    triggers: Vec<(String, State, i32, Option<i32>)>,
+    vars: Vec<(i32, String, Value)>,
+}
+
 /// Триггер карты: события, при которых он срабатывает, и его функция.
 pub struct Trigger {
     pub name: String,
@@ -209,6 +217,9 @@ pub struct Shared {
     /// `g_Player:GetVehicle()` отдаёт её, окно сообщения уходит ему, `PassToMap` — с ним инициатором (решение
     /// пользователя 27.10.2026, issue #34: выезд гостя с карты).
     pub acting: Option<i32>,
+    /// Сеть: с прошлого раза выполнялся личный триггер (`netpersonal`, №282) — скачок своей машины от него (переезд
+    /// Пешта) не сюжетный, хост не собирает к себе гостей (`Drive::net_place_host` забирает флажок).
+    pub personal_ran: bool,
     /// Сеть, хост: замечают ли локации машины других игроков («Активация триггеров гостями», пожелание #34).
     pub remote_triggers: bool,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
@@ -2762,6 +2773,8 @@ pub struct Script {
     /// Сеть, гость: сюжет общий и идёт у хоста (`MULTYPLAYER-TODO.md`, «Сюжет и катсцены») — триггеры карты не
     /// срабатывают. Города, торговля, реплики и квесты бармена — не триггеры карты, они идут.
     pub muted: bool,
+    /// Сетевая игра (хост или гость): действуют личные триггеры (`netpersonal`, №282).
+    pub net: bool,
 }
 
 
@@ -2906,6 +2919,7 @@ impl Script {
             levels: crate::levelinfo::LevelInfos::load(root),
             ask: None,
             acting: None,
+            personal_ran: false,
             remote_triggers: true,
             passage: None,
         }));
@@ -2922,7 +2936,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new(), muted: false };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new(), muted: false, net: false };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -4064,6 +4078,7 @@ impl Script {
                 }
             }
             let sh = &mut *sh;
+            let personal = self.personal_rules(&sh.world.level_name);
             let net_passing = !sh.world.remote.is_empty() && sh.passage.as_ref().is_some_and(|p| !p.immediate);
             for t in sh.triggers.iter_mut() {
                 if t.state != State::Wait {
@@ -4116,6 +4131,11 @@ impl Script {
                             }
                         }
                     }
+                }
+                // Личный триггер сети (№282) — только от своей машины: чужая в локации его не будит.
+                if fire.is_some() && acting.is_some() && personal.is_some_and(|p| p.triggers.contains(&t.name)) {
+                    t.obj_ids.retain(|w| !sh.world.remote.contains(w));
+                    continue;
                 }
                 if let Some(by) = fire {
                     t.state = State::Action;
@@ -4218,6 +4238,87 @@ impl Script {
         }
         if !self.muted {
             self.run_triggers(due);
+            return;
+        }
+        // Гость сети: свои — только личные триггеры (№282).
+        let level = self.shared.borrow().world.level_name.clone();
+        if let Some(p) = self.personal_rules(&level) {
+            self.run_triggers(due.into_iter().filter(|d| p.triggers.contains(&d.1)).collect());
+        }
+    }
+
+    /// Личные триггеры и переменные карты `level` в сетевой игре (`netpersonal`, №282); вне сети — нет.
+    pub fn personal_rules(&self, level: &str) -> Option<&'static crate::netpersonal::Rules> {
+        if !self.net {
+            return None;
+        }
+        crate::netpersonal::get(&self.root).map(level)
+    }
+
+    /// Гость сети: ход личных триггеров и значения личных переменных — до наложения итога хоста, чтобы вернуть их после.
+    pub fn personal_keep(&self) -> PersonalKept {
+        let level = self.shared.borrow().world.level_name.clone();
+        let Some(p) = self.personal_rules(&level) else { return PersonalKept::default() };
+        let sh = self.shared.borrow();
+        let triggers = sh.triggers.iter().filter(|t| p.triggers.contains(&t.name)).map(|t| (t.name.clone(), t.state, t.count, t.inherit)).collect();
+        let mut vars = Vec::new();
+        if let Ok(all) = self.lua.globals().get::<Table>("__TriggerVars") {
+            for t in sh.triggers.iter() {
+                let Ok(table) = all.get::<Table>(t.entity) else { continue };
+                for name in &p.vars {
+                    if let Ok(v) = table.get::<Value>(name.as_str()) {
+                        if !v.is_nil() {
+                            vars.push((t.entity, name.clone(), v));
+                        }
+                    }
+                }
+            }
+        }
+        PersonalKept { triggers, vars }
+    }
+
+    fn cine_running(&self) -> bool {
+        self.shared.borrow().cine.mode == crate::cinematic::Mode::Cinematic
+    }
+
+    /// Выполнился личный триггер (`netpersonal`, №282): `personal_ran`, а начатая им катсцена — своя
+    /// (`Cinematic::personal`).
+    fn mark_personal_cine(&self, trigger: &str, was_cine: bool) {
+        let level = self.shared.borrow().world.level_name.clone();
+        if !self.personal_rules(&level).is_some_and(|p| p.triggers.contains(trigger)) {
+            return;
+        }
+        let started = !was_cine && self.cine_running();
+        let mut sh = self.shared.borrow_mut();
+        sh.personal_ran = true;
+        if started {
+            sh.cine.personal = true;
+        }
+    }
+
+    /// Вернуть личное, снятое `personal_keep`, после итога хоста.
+    pub fn personal_restore(&self, kept: PersonalKept) {
+        {
+            let mut sh = self.shared.borrow_mut();
+            for (name, state, count, inherit) in kept.triggers {
+                if let Some(t) = sh.triggers.iter_mut().find(|t| t.name == name) {
+                    (t.state, t.count, t.inherit) = (state, count, inherit);
+                }
+            }
+        }
+        let Ok(all) = self.lua.globals().get::<Table>("__TriggerVars") else { return };
+        for (entity, name, v) in kept.vars {
+            let table = match all.get::<Table>(entity) {
+                Ok(t) => t,
+                Err(_) => match self.lua.create_table() {
+                    Ok(t) => {
+                        let _ = all.set(entity, t.clone());
+                        t
+                    }
+                    Err(_) => continue,
+                },
+            };
+            let _ = table.set(name.as_str(), v);
         }
     }
 
@@ -4231,6 +4332,7 @@ impl Script {
                 println!("триггер {name} (время {:.2} с)", self.shared.borrow().world.clock);
             }
             self.shared.borrow_mut().acting = acting;
+            let was_cine = self.cine_running();
             let result = self.lua.globals().get::<Function>(format!("trigger{name}")).and_then(|f| {
                 let this = self.lua.create_userdata(Handle::Entity(entity))?;
                 let thread = self.lua.create_thread(f)?;
@@ -4238,6 +4340,7 @@ impl Script {
                 Ok(thread)
             });
             self.shared.borrow_mut().acting = None;
+            self.mark_personal_cine(&name, was_cine);
             match result {
                 Ok(thread) if thread.status() == mlua::ThreadStatus::Resumable => {
                     due.reverse();
@@ -4278,8 +4381,10 @@ impl Script {
         let Some((thread, i, name, acting, rest)) = self.waiting.take() else { return };
         println!("окно сообщения: ответ {r}");
         self.shared.borrow_mut().acting = acting;
+        let was_cine = self.cine_running();
         let result = thread.resume::<()>(r);
         self.shared.borrow_mut().acting = None;
+        self.mark_personal_cine(&name, was_cine);
         match result {
             Ok(()) if thread.status() == mlua::ThreadStatus::Resumable => {
                 self.waiting = Some((thread, i, name, acting, rest));
@@ -4748,6 +4853,36 @@ mod tests {
         let world = World::load(&game, &dir, "r1m1", 4096.0);
         let script = Script::new(&game.root, world, &dir).expect("скрипты");
         (game, script)
+    }
+
+    /// №282 (issue #114): итог сюжета хоста у гостя не затирает личное (`netpersonal`: переменная берега Пешта, ход
+    /// триггеров переезда), а общее — переменные, ход прочих триггеров, ворота городов (Пешт открывается по сюжету) —
+    /// доходит.
+    #[test]
+    fn guest_keeps_personal_triggers_under_host_world() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let load = || {
+            let dir = game.root.join("data/maps/r1m3");
+            let world = World::load(&game, &dir, "r1m3", 8192.0);
+            Script::new(&game.root, world, &dir).expect("скрипты")
+        };
+        let mut host = load();
+        host.net = true;
+        let mut guest = load();
+        (guest.net, guest.muted) = (true, true);
+        host.exec(r#"SetVar("globalEnterToPesht", 1) SetVar("exmShared", 5) TActivate("tr_RolikAndPosLeavePesht") TActivate("tr_OpenTownAndShowButtonInPesht") GetEntityByName("Pesht"):SetOpenGateToPlayer(false)"#);
+        guest.exec(r#"SetVar("globalEnterToPesht", -1) SetVar("exmShared", 0)"#);
+        let doc = crate::worldsync::collect(&game, &host);
+        crate::worldsync::apply(&game, &guest, &doc, 0.0);
+        let int = |code: &str| guest.lua.load(code).eval::<i64>().expect(code);
+        assert_eq!(int(r#"return GetVar("globalEnterToPesht").AsInt"#), -1, "личная переменная гостя");
+        assert_eq!(int(r#"return GetVar("exmShared").AsInt"#), 5, "общая переменная — хоста");
+        let on = |name: &str| guest.shared.borrow().triggers.iter().find(|t| t.name == name).map(|t| t.state != State::Off).expect(name);
+        assert!(!on("tr_RolikAndPosLeavePesht"), "личный триггер хост не включает");
+        assert!(on("tr_OpenTownAndShowButtonInPesht"), "общий триггер — как у хоста");
+        let sh = guest.shared.borrow();
+        let pesht = sh.world.find("Pesht").expect("Пешт");
+        assert!(sh.world.closed_gates.contains(&pesht), "ворота Пешта — как у хоста");
     }
 
     /// Настоящие скрипты r4m1: выезд из Кефа создаёт нефтевоз, конец пути запускает ролик,

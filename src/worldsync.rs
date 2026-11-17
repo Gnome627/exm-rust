@@ -6,6 +6,8 @@
 //! - состояния квестов (`QuestManager`) — без обработчиков (награды и последствия — у хоста), журналу — события смен:
 //!   список взятых и метки на карте встают, как у хоста;
 //! - ход и переменные триггеров по имени (`Variable`, `__TriggerVars`) — их читают условия реплик и скрипты городов;
+//!   личные триггеры и переменные гостя (`netpersonal`, №282) остаются его;
+//! - ворота городов, закрытые скриптами (`ClosedGates`, `SetOpenGateToPlayer`);
 //! - журнал: изменённые цели квестов, история, книги (`GUI`);
 //! - условные выезды городов (`TownDlg`) и отношения группировок (`relationship`);
 //! - известные карты, разрушенные города и активность выездов на карте интерфейса (`LevelObjects`), разрушенные города
@@ -71,6 +73,10 @@ pub fn collect(game: &crate::game::Game, script: &Script) -> Element {
     let mut ruined: Vec<&str> = sh.world.ruined.iter().filter_map(|&id| sh.world.get(id)).map(|e| e.name.as_str()).filter(|n| !n.is_empty()).collect();
     ruined.sort_unstable();
     doc.add(Element::new("Ruined")).set("Names", ruined.join(" "));
+    // Ворота, закрытые скриптами (`SetOpenGateToPlayer`): Пешт открывается по сюжету у всех (№282, issue #114).
+    let mut closed: Vec<&str> = sh.world.closed_gates.iter().filter_map(|&id| sh.world.get(id)).map(|e| e.name.as_str()).filter(|n| !n.is_empty()).collect();
+    closed.sort_unstable();
+    doc.add(Element::new("ClosedGates")).set("Names", closed.join(" "));
     doc.children.push(crate::netshop::counters_node(game, &sh.world, sh.net_shop.trade_obj.as_ref()));
     doc.children.push(crate::netchest::chests_node(&sh.world, &sh.net_chest));
     doc.children.push(sh.world.dynamic.mirror_node());
@@ -110,8 +116,11 @@ pub fn apply(game: &crate::game::Game, script: &Script, doc: &Element, now: f64)
     }
     if let Some(tn) = doc.child("Triggers") {
         let saved: std::collections::HashMap<String, crate::save::TriggerState> = tn.children_named("Trigger").map(|t| (t.attr("Name").unwrap_or("").to_string(), crate::save::trigger_state(t))).collect();
+        // Личные триггеры и переменные гостя (`netpersonal`, №282) итог хоста не трогает.
+        let kept = script.personal_keep();
         script.shared.borrow_mut().world.saved_triggers = saved;
         script.apply_saved_triggers();
+        script.personal_restore(kept);
     }
     {
         let mut sh = script.shared.borrow_mut();
@@ -154,6 +163,13 @@ pub fn apply(game: &crate::game::Game, script: &Script, doc: &Element, now: f64)
             if ruined != sh.world.ruined {
                 sh.world.ruined = ruined;
                 out.push("разрушенные города".into());
+            }
+        }
+        if let Some(g) = doc.child("ClosedGates") {
+            let closed: std::collections::HashSet<i32> = g.attr("Names").unwrap_or("").split_whitespace().filter_map(|n| sh.world.find(n)).collect();
+            if closed != sh.world.closed_gates {
+                sh.world.closed_gates = closed;
+                out.push("ворота городов".into());
             }
         }
         if let Some(c) = doc.child("Counters") {
