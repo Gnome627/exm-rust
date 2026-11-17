@@ -35,6 +35,7 @@ mod netkeys;
 mod nodes;
 mod refit;
 mod distance;
+mod unstuck;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -4278,32 +4279,19 @@ impl Drive {
         self.unstuck = true;
     }
 
-    /// `_GetOutOfDifficlultPlaceInternal`: ближайшее свободное место для шара машины (`GetValidPosition` без себя);
-    /// перевёрнутую (верх ниже −0,2) или сдвинутую дальше метра машину ставят туда на землю.
-    fn get_out_of_difficult_place(&mut self, level: &Level) {
-        let place = self.physics.car_transform(&self.player.car);
-        let my = place.w_axis.truncate();
-        let radius = self.player.radius;
-        let taken: Vec<pilot::Obstacle> = match self.script.as_ref() {
-            Some(s) => {
-                let sh = s.shared.borrow();
-                collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world).into_iter().filter(|o| o.owner != Some(0)).collect()
-            }
-            None => Vec::new(),
-        };
-        let found = self.valid_position_obstacles(level, my, radius, &taken, true);
-        let overturned = place.y_axis.truncate().y < -0.2;
-        let pos = found.unwrap_or(my);
-        if (found.is_some() || overturned) && ((my.x - pos.x).hypot(my.z - pos.z) > 1.0 || overturned) {
-            self.put_on_ground(level, 0, pos);
-        }
-    }
-
     /// `Vehicle::SetGamePositionOnGround(pos, true, false)` машине по номеру связи (0 — игрок): высота точки не важна —
     /// земля под ней лучом сверху (`GetHeightWithCollisions`: с 3000 м, с постройками и дорогами), над ней — высота
     /// колеса (`hover_height`, без колёс — половина высоты машины), курс прежний, наклон — по нормали рельефа (`getNormal`).
     fn put_on_ground(&mut self, level: &Level, n: usize, pos: Vec3) {
-        let Some(unit) = self.unit_by_link(n) else { return };
+        let ground = self.physics.ground_for_vehicle(pos.x, pos.z).unwrap_or_else(|| level.terrain.height(pos.x, pos.z));
+        if let Some((body, at, rot)) = self.ground_pose(level, n, pos, ground) {
+            self.physics.place_car(body, at, rot);
+        }
+    }
+
+    /// Поза `put_on_ground` над опорой `ground`: тело машины, место и поворот (`None` — прежний).
+    fn ground_pose(&self, level: &Level, n: usize, pos: Vec3, ground: f32) -> Option<(physics::RigidBodyHandle, Vec3, Option<Quat>)> {
+        let unit = self.unit_by_link(n)?;
         let hover = unit.car.hover_height().unwrap_or(unit.size.y * 0.5);
         let h = |x: f32, z: f32| level.terrain.height(x, z);
         let normal = Vec3::new(h(pos.x - 1.0, pos.z) - h(pos.x + 1.0, pos.z), 2.0, h(pos.x, pos.z - 1.0) - h(pos.x, pos.z + 1.0)).normalize();
@@ -4314,7 +4302,6 @@ impl Drive {
             let z = projected.normalize();
             Quat::from_mat3(&Mat3::from_cols(normal.cross(z), normal, z))
         });
-        let ground = self.physics.ground_for_vehicle(pos.x, pos.z).unwrap_or_else(|| level.terrain.height(pos.x, pos.z));
         let body = unit.car.body();
         // Высота — как у оригинала (колесо + 0,1 м над опорой в точке), без прежнего метра запаса (issue #45): он ронял
         // машину в катсценах, а тягач с прицепом гремел о землю (решение пользователя 03.11.2026, #78). Опора по правилу
@@ -4333,7 +4320,7 @@ impl Drive {
                 self.physics.ray_distance(&unit.car, top, -Vec3::Y, 2.0 * r).map(|d| 2.0 * r - d)
             })
             .fold(0.0f32, f32::max);
-        self.physics.place_car(body, at + Vec3::Y * lift, rot);
+        Some((body, at + Vec3::Y * lift, rot))
     }
 
     /// Машина игрока едет по внешнему пути (`bIsMovingAlongExternalPath`): клавиши её не ведут.
