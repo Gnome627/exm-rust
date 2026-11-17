@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.18";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.10.19";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1231,6 +1231,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.talk_stop = hud.talking();
                     drive.day_cycle = menu.settings.day_cycle;
                     drive.day_smooth = menu.settings.day_smooth;
+                    drive.weather_change = menu.settings.weather_change;
                     drive.fov = menu.settings.fov;
                     drive.deform = deform_power(&menu.settings);
                     (drive.coop_teleport, drive.coop_triggers) = (menu.settings.coop_teleport, menu.settings.coop_triggers);
@@ -2713,6 +2714,7 @@ impl App {
             drive.talk_stop = state.hud.as_ref().is_some_and(|h| h.talking());
             drive.day_cycle = self.menu.as_ref().is_none_or(|m| m.settings.day_cycle);
             drive.day_smooth = self.menu.as_ref().is_some_and(|m| m.settings.day_smooth);
+            drive.weather_change = self.menu.as_ref().is_some_and(|m| m.settings.weather_change);
             if let Some(m) = self.menu.as_ref() {
                 drive.fov = m.settings.fov;
                 drive.deform = deform_power(&m.settings);

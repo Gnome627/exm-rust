@@ -192,8 +192,9 @@ pub struct Look {
     pub shadow_presence: f32,
     /// Накал фонарей (`Weather::lamp_glow`): в плавной смене их свет разгорается и меркнет.
     pub lamp_glow: f32,
-    /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет.
-    pub inclement: bool,
+    /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет; доля — сила
+    /// ненастья при смене погоды (`Weather::rain`, №279), без смены — 0 или 1.
+    pub inclement: f32,
 }
 
 #[repr(C)]
@@ -684,7 +685,7 @@ pub struct Renderer {
     cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     cloud_skies: (vclouds::Sky, vclouds::Sky),
     show_stars: bool,
-    inclement: bool,
+    inclement: f32,
     sky_width: f32,
     sky_layout: wgpu::BindGroupLayout,
     /// Чем перестраивать привязку общих данных при смене лайтмапа.
@@ -1962,7 +1963,7 @@ impl Renderer {
             cloud_paths,
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
             show_stars: false,
-            inclement: false,
+            inclement: 0.0,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
             sky_layout,
             globals_layout,
@@ -2700,7 +2701,7 @@ impl Renderer {
                 }
                 crate::effects::Event::Restart { key } => self.particles.restart(*key),
                 crate::effects::Event::Stop { key, immediate } => self.particles.stop(*key, *immediate),
-                crate::effects::Event::Move { .. } | crate::effects::Event::Attach { .. } | crate::effects::Event::Parent { .. } => {}
+                crate::effects::Event::Move { .. } | crate::effects::Event::Attach { .. } | crate::effects::Event::Parent { .. } | crate::effects::Event::Volume { .. } => {}
             }
         }
         if self.collect_effects {
@@ -2978,6 +2979,18 @@ impl Renderer {
         }
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Move { key, at: at.w_axis.truncate() });
+        }
+    }
+
+    /// Доля рождения частиц узла `start_node` (сила дождя, №279).
+    pub fn node_density(&mut self, key: u64, density: f32) {
+        self.particles.set_density(key, density);
+    }
+
+    /// Громкость звука узла `start_node` (0…1; сила дождя, №279).
+    pub fn node_volume(&mut self, key: u64, volume: f32) {
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Volume { key, volume });
         }
     }
 
@@ -3812,7 +3825,7 @@ impl Renderer {
         let horizon = (sun.y / 0.12).clamp(0.0, 1.0);
         let weather = self.globals.blend[2] * (1.0 - self.globals.blend[1]);
         let power = self.graphics.god_rays_power.clamp(crate::graphics::GOD_RAYS_MIN, crate::graphics::GOD_RAYS_MAX) as f32 * 0.01;
-        let strength = horizon * weather * power * if self.inclement { 0.35 } else { 1.0 };
+        let strength = horizon * weather * power * (1.0 - 0.65 * self.inclement);
         let light = Vec3::from_slice(&self.globals.diffuse[..3]);
         (strength > 0.001).then(|| (light / light.max_element().max(0.001), strength))
     }
@@ -3948,10 +3961,8 @@ impl Renderer {
         // и под звёздами, а в смене на весь цикл — часами.
         let sun = if !self.graphics.sun {
             0.0
-        } else if self.inclement {
-            0.35
         } else {
-            1.0
+            1.0 - 0.65 * self.inclement
         };
         if self.graphics.samples() != self.samples {
             self.set_samples(self.graphics.samples());
@@ -3996,7 +4007,7 @@ impl Renderer {
         // Объёмный туман (№124): свет солнца в нём — как у лучей: нет теней погоды (ночь) или солнце под горизонтом —
         // нет, в ненастье втрое слабее, у горизонта гаснет.
         let sun_dir = self.sun_dir.normalize_or_zero();
-        let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * if self.inclement { 0.35 } else { 1.0 } } else { 0.0 };
+        let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * (1.0 - 0.65 * self.inclement) } else { 0.0 };
         // x — 0 оригинальный, 1 объёмный, 2 «Объёмный+» (сетка воздуха, №210).
         self.globals.fog_opts[0] = match self.graphics.fog {
             crate::graphics::Fog::Original => 0.0,

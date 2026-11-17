@@ -80,6 +80,8 @@ pub enum Event {
     Restart { key: u64 },
     /// Эффект уходит: сразу (`RemoveNode`) или доиграв (`CanBeFree`: у звука из частей — последняя часть).
     Stop { key: u64, immediate: bool },
+    /// Громкость звуков узла (0…1): сила дождя при смене погоды (№279).
+    Volume { key: u64, volume: f32 },
 }
 
 pub struct Library {
