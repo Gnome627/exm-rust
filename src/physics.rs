@@ -3838,6 +3838,57 @@ mod tests {
         }
     }
 
+    /// После №270 (колёса — звенья связи): всё, что делает с машиной бой и скрипты, не роняет шаг rapier и не
+    /// разносит машину — спрятать и вернуть, телепорт, перенос хода с колёсами, сцепка и отцепка, заморозка и
+    /// закрепление вперемешку, гибель, разнос корпуса, удаление.
+    #[test]
+    fn car_lifecycle_with_multibody_wheels() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let trailer_spec = crate::vehicle::build(&game, "MolokovozTrailer").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut a = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        let mut b = p.add_car(&spec, Vec3::new(120.0, 2.0, 100.0), Quat::IDENTITY);
+        let mut t = p.add_car(&trailer_spec, Vec3::new(100.0, 2.0, 90.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        let run = |p: &mut Physics, cars: &mut [&mut Car], n: usize| {
+            for _ in 0..n {
+                p.step(&mut [], cars);
+            }
+        };
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 120);
+        let rest = p.bodies[a.body].translation().y;
+        p.disable_car(&a);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 20);
+        p.enable_car(&a);
+        p.place_car(a.body, Vec3::new(140.0, 2.0, 100.0), Some(Quat::from_rotation_y(1.0)));
+        p.pin_car(&b, true);
+        p.set_body_updating(a.body, false);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 20);
+        p.set_body_updating(a.body, true);
+        p.pin_car(&b, false);
+        p.set_body_updating(a.body, false);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
+        p.set_body_updating(a.body, true);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 60);
+        let m = p.motion(&a);
+        p.set_motion(&mut a, &m, true);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 120);
+        let y = p.bodies[a.body].translation().y;
+        assert!((y - rest).abs() < 0.3, "машина после всего не стоит на колёсах: {rest} -> {y}");
+        for c in [&a, &b, &t] {
+            let v = p.bodies[c.body].linvel().norm();
+            assert!(v.is_finite() && v < 5.0, "машину разнесло: {v} м/с");
+        }
+        p.kill_car(&mut b, 1.0);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
+        p.vanish_car(&mut b);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
+        p.remove_car(&a);
+        run(&mut p, &mut [&mut b, &mut t], 10);
+    }
+
     /// #113: хост в сети закрепляет свою машину (`pin_car`) у выезда, пока ждёт гостей, и у ворот города. С колёсами —
     /// звеньями связи (№270) кинематическое колесо роняло шаг rapier («not at the root of a multibody must be dynamic»).
     /// Закреплённая стоит, отпущенная едет на колёсах.
