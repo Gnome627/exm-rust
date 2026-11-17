@@ -86,6 +86,31 @@ mod tests {
         broad.update(1.0/60.0,0.0,&mut colliders,&bodies,&handles,&[],&mut events);
         assert_eq!(broad.pairs.len(),2);
     }
+
+    /// №278: в паре с подвижным неподвижный и кинематический — всегда первые, сколько бы ни был номер; смена вида тела
+    /// разворачивает пару — удаление старой раньше добавления новой.
+    #[test]
+    fn static_and_kinematic_go_first_in_pairs() {
+        let mut bodies = RigidBodySet::new();
+        let mut colliders = ColliderSet::new();
+        let moving = bodies.insert(RigidBodyBuilder::dynamic());
+        let other = bodies.insert(RigidBodyBuilder::dynamic());
+        let ground = bodies.insert(RigidBodyBuilder::fixed());
+        // Подвижные заведены раньше — номера их коллайдеров меньше, чем у земли.
+        let handles: Vec<_> = [moving, other, ground].into_iter().map(|b| colliders.insert_with_parent(ColliderBuilder::cuboid(1.0,1.0,1.0),b,&mut bodies)).collect();
+        let mut broad = GridBroadPhase::default();
+        let mut events = Vec::new();
+        broad.update(1.0/60.0,0.0,&mut colliders,&bodies,&handles,&[],&mut events);
+        assert!(broad.pairs.contains(&(handles[2], handles[0])), "неподвижный не первый: {:?}", broad.pairs);
+        assert!(broad.pairs.contains(&(handles[2], handles[1])));
+        bodies[other].set_body_type(RigidBodyType::KinematicPositionBased,true);
+        events.clear();
+        broad.update(1.0/60.0,0.0,&mut colliders,&bodies,&handles,&[],&mut events);
+        assert!(broad.pairs.contains(&(handles[1], handles[0])), "кинематический не первый: {:?}", broad.pairs);
+        let kinds: Vec<bool> = events.iter().map(|e| matches!(e, BroadPhasePairEvent::AddPair(_))).collect();
+        // Уходят развёрнутая пара и «кинематический — неподвижный» (такие не сталкиваются), приходит одна.
+        assert_eq!(kinds, vec![false, false, true], "сначала удаления, потом добавление развёрнутой пары");
+    }
 }
 
 impl BroadPhase for GridBroadPhase {
@@ -141,15 +166,20 @@ impl BroadPhase for GridBroadPhase {
         movers.sort_unstable_by(|a, b| a.1.mins.x.total_cmp(&b.1.mins.x).then_with(|| a.0.into_raw_parts().cmp(&b.0.into_raw_parts())));
         let mut current: Vec<(ColliderHandle, ColliderHandle)> = Vec::new();
         for (i, &(a, box_a)) in movers.iter().enumerate() {
+            // Неподвижный — всегда первым в паре, по номерам не упорядочивать (№278): номера rapier раздаёт заново из
+            // освободившихся, и после переезда колёса с номерами ниже дорог оказывались первыми. rapier тогда
+            // разворачивает касание (`relative_dominance < 0`), и у колёс-звеньев связи (№270) многозвенный контакт с
+            // дорогой держал хуже — колёса проседали в полотно до 0,1 м и прыгали. Загрузка сейва раздавала номера
+            // заново, и всё проходило.
             for &b in &self.huge {
                 if self.aabbs.get(&b).is_some_and(|box_b| box_a.intersects(box_b)) {
-                    current.push(key(a, b));
+                    current.push((b, a));
                 }
             }
             for cell in Self::cells(&box_a) {
                 for &b in self.grid.get(&cell).into_iter().flatten() {
                     if self.aabbs.get(&b).is_some_and(|box_b| box_a.intersects(box_b)) {
-                        current.push(key(a, b));
+                        current.push((b, a));
                     }
                 }
             }
@@ -158,7 +188,13 @@ impl BroadPhase for GridBroadPhase {
                     break;
                 }
                 if box_a.intersects(&box_b) {
-                    current.push(key(a, b));
+                    // Кинематический (дальняя машина, №182) — тоже первым против подвижного, как неподвижный выше.
+                    let dynamic = |h: ColliderHandle| colliders.get(h).and_then(|c| c.parent()).and_then(|p| bodies.get(p)).is_some_and(|b| b.is_dynamic());
+                    current.push(match (dynamic(a), dynamic(b)) {
+                        (true, false) => (b, a),
+                        (false, true) => (a, b),
+                        _ => key(a, b),
+                    });
                 }
             }
         }
@@ -176,8 +212,10 @@ impl BroadPhase for GridBroadPhase {
         current.dedup();
 
         // Разница с прошлым шагом — слиянием двух упорядоченных списков; события — по номерам.
+        // Удаления — раньше добавлений: пара, сменившая порядок (тело стало подвижным или кинематическим), уходит и
+        // приходит в одном шаге, и добавление до удаления узкая фаза пропустила бы как уже известное — пара пропала бы.
         let (mut i, mut j) = (0, 0);
-        let mut gone = Vec::new();
+        let (mut gone, mut added) = (Vec::new(), Vec::new());
         while i < self.pairs.len() || j < current.len() {
             match (self.pairs.get(i), current.get(j)) {
                 (Some(p), Some(c)) if order(p) == order(c) => {
@@ -189,7 +227,7 @@ impl BroadPhase for GridBroadPhase {
                     i += 1;
                 }
                 (Some(_), Some(c)) | (None, Some(c)) => {
-                    events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(c.0, c.1)));
+                    added.push(*c);
                     j += 1;
                 }
                 (Some(p), None) => {
@@ -204,6 +242,7 @@ impl BroadPhase for GridBroadPhase {
                 events.push(BroadPhasePairEvent::DeletePair(ColliderPair::new(a, b)));
             }
         }
+        events.extend(added.into_iter().map(|(a, b)| BroadPhasePairEvent::AddPair(ColliderPair::new(a, b))));
         self.pairs = current;
     }
 }
