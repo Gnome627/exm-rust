@@ -50,7 +50,7 @@ impl Physics {
             if let Some(c) = terrain {
                 let center = at.translation.vector;
                 let from = Ray::new(Point3::new(center.x, center.y + 5000.0, center.z), -Vector3::y());
-                if c.shape().cast_ray(c.position(), &from, 10_000.0, true).is_some_and(|t| 5000.0 - t > center.y) {
+                if super::ray_ok(&from, 10_000.0) && c.shape().cast_ray(c.position(), &from, 10_000.0, true).is_some_and(|t| 5000.0 - t > center.y) {
                     return true;
                 }
                 if let Some(hf) = c.shape().as_heightfield() {
