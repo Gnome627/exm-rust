@@ -74,6 +74,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     // Вкладка «Игра».
     ("game.day_cycle", "Динамическая смена времени суток"),
     ("game.day_smooth", "Постоянная смена времени суток"),
+    ("game.weather_change", "Смена погоды"),
     ("game.deform", "Деформация машин: {v}%"),
     ("sound.gear_volume", "Звук передач: {v}%"),
     ("game.fov", "Угол обзора: {v}°"),

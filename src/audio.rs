@@ -319,6 +319,11 @@ impl Audio {
                     }
                 }
                 Event::Stop { key, immediate } => self.stop_node(key, immediate),
+                Event::Volume { key, volume } => {
+                    for ch in self.nodes.get(&key).into_iter().flat_map(|n| n.srcs.iter().filter_map(|s| s.ch)) {
+                        self.sound.set_volume(ch, volume);
+                    }
+                }
                 Event::Attach { key, owner, local } => {
                     if let Some(n) = self.nodes.get_mut(&key) {
                         n.parent = Some((owner, local));

@@ -1277,13 +1277,13 @@ impl Menu {
         [(p.x, p.w), (p.x + p.w, p.w), (s.x + p.w, s.w - p.w), (n.x, n.w)]
     }
 
-    /// Свои строки вкладки «Игра» под «Автоподсказками» — флажки «Динамическая смена времени суток» и под ней «Постоянная
-    /// смена времени суток» (issue #72; у оригинала нет): копии флажка, его тиснения и подписи на шаг и два шага строк
+    /// Свои строки вкладки «Игра» под «Автоподсказками» — флажки «Динамическая смена времени суток», под ней «Постоянная
+    /// смена времени суток» (issue #72) и «Смена погоды» (№279; у оригинала нет): копии флажка, тиснения и подписи на 1–3 шага строк
     /// ниже (шаг — от «Реплик в бою» до «Автоподсказок»).
     fn add_day_cycle_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let dy = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
-        for (row, caption, k) in [("DayCycle", tr("game.day_cycle"), 1.0), ("DaySmooth", tr("game.day_smooth"), 2.0)] {
+        for (row, caption, k) in [("DayCycle", tr("game.day_cycle"), 1.0), ("DaySmooth", tr("game.day_smooth"), 2.0), ("WeatherChange", tr("game.weather_change"), 3.0)] {
             // Флажок — раньше тиснения, как в `gameoptionswnd.xml`: первый ребёнок рисуется сверху, а тиснение поверх
             // непрозрачного флажка легло бы на него светлым квадратом (issue #25).
             for (from, prefix) in [("checkAutoHelp", "check"), ("emboss_checkAutoHelp", "emboss_check"), ("lblAutoHelp", "lbl")] {
@@ -1303,9 +1303,10 @@ impl Menu {
     /// ограничителя кадров).
     fn update_day_rows(&mut self) {
         let s = &self.settings;
-        let (cycle, smooth) = (s.day_cycle, s.day_smooth);
+        let (cycle, smooth, change) = (s.day_cycle, s.day_smooth, s.weather_change);
         self.set_check(self.page_child(3, "checkDayCycle"), cycle);
         self.set_check(self.page_child(3, "checkDaySmooth"), smooth);
+        self.set_check(self.page_child(3, "checkWeatherChange"), change);
         if let Some(w) = self.page_child(3, "checkDaySmooth") {
             if cycle {
                 self.ui.wnds[w].style &= !WS_DISABLE;
@@ -1316,10 +1317,10 @@ impl Menu {
     }
 
     /// Своя строка вкладки «Игра» под «сменой суток» — ползунок угла обзора камеры игрока (issue #67, у оригинала нет):
-    /// копии строки «Реплик в бою» (ползунок, кнопки, подпись) на четыре шага строк ниже, подпись — с числом.
+    /// копии строки «Реплик в бою» (ползунок, кнопки, подпись) на пять шагов строк ниже, подпись — с числом.
     fn add_fov_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
-        let dy = (self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y) * 4.0;
+        let dy = (self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y) * 5.0;
         for (from, name) in [("sliderNumReplies", "sliderFov"), ("btnNumRepliesPrev", "btnFovPrev"), ("btnNumRepliesNext", "btnFovNext"), ("lblNumReplies", "lblFov")] {
             let Some(src) = self.ui.find(page, from) else { continue };
             let mut w = self.ui.wnds[src].clone();
@@ -1331,11 +1332,11 @@ impl Menu {
 
     /// Своя строка вкладки «Игра» под углом обзора — «Деформация машин» (`deform.rs`, решение пользователя 02.11.2026, у
     /// оригинала нет): флажок и ползунок силы, как строки «Графики» (`add_fps_rows`): флажок — копия «Автоподсказок»,
-    /// кнопки и ползунок — копии «Реплик в бою», сдвинутые вправо на ширину флажка; на пять шагов строк ниже «Реплик».
+    /// кнопки и ползунок — копии «Реплик в бою», сдвинутые вправо на ширину флажка; на шесть шагов строк ниже «Реплик».
     fn add_deform_row(&mut self, page: usize) {
         let (Some(check), Some(replies)) = (self.ui.find(page, "checkAutoHelp"), self.ui.find(page, "lblNumReplies")) else { return };
         let step = self.ui.wnds[check].bounds.y - self.ui.wnds[replies].bounds.y;
-        let y = self.ui.wnds[replies].bounds.y + step * 5.0;
+        let y = self.ui.wnds[replies].bounds.y + step * 6.0;
         let [c, p, s, n] = self.slider_row_places(page, "btnNumRepliesPrev", "sliderNumReplies", "btnNumRepliesNext");
         // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: флажок — раньше тиснения (первый ребёнок рисуется сверху).
         let parts = [
@@ -2449,6 +2450,7 @@ impl Menu {
                 self.update_day_rows();
             }
             "checkDaySmooth" => self.settings.day_smooth = on,
+            "checkWeatherChange" => self.settings.weather_change = on,
             "checkDeform" => self.settings.deform = on,
             "checkGearSound" => self.settings.gear_sound = on,
             "checkCoopTeleport" => self.settings.coop_teleport = on,

@@ -56,6 +56,7 @@
 	<string id="gfx.brightness" value="Brightness" />
 	<string id="game.day_cycle" value="Dynamic time of day" />
 	<string id="game.day_smooth" value="Continuous time of day" />
+	<string id="game.weather_change" value="Weather changes" />
 	<string id="game.deform" value="Vehicle deformation: {v}%" />
 	<string id="sound.gear_volume" value="Gear shift sound: {v}%" />
 	<string id="game.fov" value="Field of view: {v}°" />

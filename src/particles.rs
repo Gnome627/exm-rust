@@ -816,7 +816,7 @@ impl System {
         }
         self.attrs = attrs;
         l.step(dt);
-        let emit = self.emitter.emit(l.time as f64, dt);
+        let emit = l.thin(self.emitter.emit(l.time as f64, dt));
         let target = l.particles.len() as u32 + emit;
         if (l.particles.len() as u32) < l.max_particles {
             loop {
@@ -1016,6 +1016,9 @@ struct List {
     /// успевает сделать `Reset` первым `Think`, а пуля добавляет частицы потом. Здесь узел и просьба приходят в одном
     /// `sync` — ход применяет их после своего `Reset`, иначе он бы их выбросил.
     pending: Vec<(bool, Vec<Vec3>)>,
+    /// Доля рождения частиц (`Particles::set_density`, сила дождя при смене погоды, №279) и дробный остаток рождений.
+    density: f32,
+    born_carry: f32,
 }
 
 impl List {
@@ -1048,7 +1051,19 @@ impl List {
             glow_age: f32::INFINITY,
             bounds: (xform.w_axis.truncate(), f32::INFINITY),
             pending: Vec::new(),
+            density: 1.0,
+            born_carry: 0.0,
         }
+    }
+
+    /// Рождений за ход с долей `density` (при 1 — как у оригинала).
+    fn thin(&mut self, emit: u32) -> u32 {
+        if self.density >= 1.0 {
+            return emit;
+        }
+        let born = emit as f32 * self.density.max(0.0) + self.born_carry;
+        self.born_carry = born.fract();
+        born as u32
     }
 
     /// Шар частиц в мире (как их ставит `Particles::render`): середина коробки и радиус до дальнего угла плюс самая
@@ -1417,6 +1432,15 @@ impl Particles {
                 l.max_particles = 0;
             }
             n.remove_if_free = true;
+        }
+    }
+
+    /// Доля рождения частиц узла (0…1): сила дождя при смене погоды (№279).
+    pub fn set_density(&mut self, key: u64, density: f32) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            for (_, l) in &mut n.lists {
+                l.density = density;
+            }
         }
     }
 
