@@ -209,6 +209,31 @@ fn keep_steer(current: f32, target: f32, speed: f32) -> f32 {
     if sign(next - target) * sign(current - target) <= 0 { target } else { next }
 }
 
+/// Годен ли луч для parry (№280). `clip_aabb_line` parry 0.17 (луч по рельефу — всегда, по коробке — с нормалью) не
+/// выходит ни одной проверкой, если начало внутри коробки, а направление нулевое, или в числах NaN, или пересечения
+/// уходят в бесконечность (огромные координаты): сторона входа остаётся 0, индекс −1 — паника «Matrix index out of
+/// bounds» (`clip_aabb_line.rs:141`). Нулевое направление даёт `normalize_or_zero()`; начало внутри коробки рельефа —
+/// любая точка над низиной ниже высшей горы карты. У ODE оригинала такой луч ничего не находит — так и здесь. Первый
+/// плохой луч запуска пишется в `exm_crash.log` (в stderr — тоже), со стеком: по нему искать, откуда он.
+fn ray_ok(ray: &Ray, max: f32) -> bool {
+    const FAR: f32 = 1.0e9;
+    let ok = ray.origin.coords.iter().all(|v| v.is_finite() && v.abs() < FAR) && ray.dir.iter().all(|v| v.is_finite()) && ray.dir.norm_squared() > 1.0e-12 && !max.is_nan();
+    if !ok {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            use std::io::Write;
+            let text = format!("=== физика: плохой луч из {:?} по {:?} (до {max}) пропущен (№280)\n{}\n", ray.origin.coords, ray.dir, std::backtrace::Backtrace::force_capture());
+            eprintln!("{text}");
+            if !cfg!(test) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("exm_crash.log") {
+                    let _ = writeln!(f, "{text}");
+                }
+            }
+        });
+    }
+    ok
+}
+
 fn iso(pos: Vec3, rot: Quat) -> Isometry3<f32> {
     Isometry3::from_parts(Translation3::new(pos.x, pos.y, pos.z), UnitQuaternion::from_quaternion(Quaternion::new(rot.w, rot.x, rot.y, rot.z)))
 }
@@ -1012,6 +1037,9 @@ impl Physics {
     /// Расстояние от точки вдоль луча до первой преграды (рельеф, обстановка), не считая машины.
     pub fn ray_distance(&self, car: &Car, from: Vec3, dir: Vec3, max: f32) -> Option<f32> {
         let ray = Ray::new(Point3::new(from.x, from.y, from.z), Vector3::new(dir.x, dir.y, dir.z));
+        if !ray_ok(&ray, max) {
+            return None;
+        }
         self.query
             .cast_ray(
                 &self.bodies,
@@ -1632,6 +1660,9 @@ impl Physics {
             let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
             let center = *b.translation();
             let ray = Ray::new(Point::from(center), -Vector3::y());
+            if !ray_ok(&ray, radius + reach) {
+                continue;
+            }
             let Some(t) = ground.shape().cast_ray(ground.position(), &ray, radius + reach, true) else { continue };
             let point = ray.point_at(t);
             let v = *b.linvel();
@@ -3053,6 +3084,9 @@ impl Physics {
 
     /// Ближайшее касание луча в обоих деревьях запросов.
     fn q_cast_ray(&self, ray: &Ray, max: f32, solid: bool, filter: QueryFilter) -> Option<(ColliderHandle, f32)> {
+        if !ray_ok(ray, max) {
+            return None;
+        }
         let fixed = self.query.cast_ray(&self.bodies, &self.colliders, ray, max, solid, filter);
         let moving = self.query_moving.cast_ray(&self.bodies, &self.colliders, ray, fixed.map_or(max, |h| h.1), solid, filter);
         moving.or(fixed)
@@ -3060,6 +3094,9 @@ impl Physics {
 
     /// Все касания луча в обоих деревьях (по одному на коллайдер).
     fn q_intersections_with_ray(&self, ray: &Ray, max: f32, solid: bool, filter: QueryFilter, mut f: impl FnMut(ColliderHandle, RayIntersection) -> bool) {
+        if !ray_ok(ray, max) {
+            return;
+        }
         let mut go = true;
         self.query.intersections_with_ray(&self.bodies, &self.colliders, ray, max, solid, filter, |h, i| {
             go = f(h, i);
@@ -3463,6 +3500,33 @@ fn heard_shift((avg, heard): &mut (f32, usize), gear: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// №280: луч с NaN или нулевым направлением parry роняет паникой в `clip_aabb_line`; лучи физики его пропускают.
+    #[test]
+    fn bad_rays_find_nothing_instead_of_panicking() {
+        use super::*;
+        let nan = f32::NAN;
+        // Сама причина: у parry 0.17 такой луч по коробке — паника.
+        let cuboid = Cuboid::new(Vector3::new(1.0, 1.0, 1.0));
+        let bad = Ray::new(Point3::new(0.0, nan, 0.0), -Vector3::y());
+        assert!(std::panic::catch_unwind(|| cuboid.cast_local_ray_and_get_normal(&bad, 10.0, true)).is_err());
+        let zero = Ray::new(Point3::new(0.0, 0.0, 0.0), Vector3::zeros());
+        assert!(std::panic::catch_unwind(|| cuboid.cast_local_ray_and_get_normal(&zero, 10.0, true)).is_err());
+
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        p.refresh_queries(true);
+        let from = Vec3::new(100.0, 10.0, 100.0);
+        assert!(p.static_ray(from, -Vec3::Y, 50.0).is_some());
+        assert!(p.static_ray(Vec3::new(100.0, nan, 100.0), -Vec3::Y, 50.0).is_none());
+        assert!(p.static_ray(from, Vec3::new(nan, nan, nan), 50.0).is_none());
+        assert!(p.static_ray(from, Vec3::ZERO, 50.0).is_none());
+        // Нулевое направление из точки внутри коробки рельефа — как раз то, что parry роняет.
+        assert!(p.static_ray(Vec3::new(100.0, 0.0, 100.0), Vec3::ZERO, 50.0).is_none());
+        assert!(p.static_ray(Vec3::new(3.0e10, 10.0, 100.0), Vec3::new(-1.0, -0.1, 0.0), 50.0).is_none());
+        assert!(p.static_ray(from, -Vec3::Y, nan).is_none());
+        assert!(p.ground_for_vehicle(nan, nan).is_none());
+    }
+
     /// `CollideWheelAndWater`/`CollideVehicleAndWater`: колесо, пересекающее воду, вода подталкивает по ходу (от 1 м/с),
     /// коробку корпуса — тормозит; целиком под водой касаний нет.
     #[test]
