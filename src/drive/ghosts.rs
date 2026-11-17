@@ -746,8 +746,9 @@ impl Drive {
             if let Some(script) = self.script.as_ref() {
                 let sh = script.shared.borrow();
                 let owns = sh.cine.owns_camera();
-                // Облёт остова после гибели (`PlayerDead`) — личный: гостю не показывается.
-                let active = !self.game_over && (sh.cine.mode == crate::cinematic::Mode::Cinematic || owns);
+                // Облёт остова после гибели (`PlayerDead`) и катсцена личного триггера (№282, выезд из Пешта) — свои:
+                // гостю не показываются.
+                let active = !self.game_over && !sh.cine.personal && (sh.cine.mode == crate::cinematic::Mode::Cinematic || owns);
                 if step % if active { 2 } else { 30 } == 0 {
                     let v = sh.cine.view();
                     let cam = sh.cine.cam;
@@ -940,7 +941,7 @@ impl Drive {
     fn cine_hide_cars(&mut self) {
         let Some(role) = self.net.as_ref() else { return };
         let (host, host_id, was) = (role.host, role.host_id, role.cine_hide);
-        let want = if host { self.cinematic_mode() && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over } else { self.net_cine_on() };
+        let want = if host { self.cinematic_mode() && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over && !self.personal_cine() } else { self.net_cine_on() };
         for g in self.ghosts.iter_mut().filter(|g| g.key == 0 && !g.gone && (host || Some(g.id) != host_id)) {
             let Some(slot) = g.slot else { continue };
             let u = &mut self.others[slot];
@@ -1034,10 +1035,15 @@ impl Drive {
             .collect()
     }
 
-    /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, и облёта
-    /// своего остова после гибели.
+    /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, облёта
+    /// своего остова после гибели и катсцены личного триггера (№282, выезд из Пешта).
     pub(super) fn net_skip_own_cine(&self) -> bool {
-        self.net.as_ref().is_some_and(|n| !n.host) && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over
+        self.net.as_ref().is_some_and(|n| !n.host) && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over && !self.personal_cine()
+    }
+
+    /// Идёт катсцена личного триггера (`Cinematic::personal`, №282).
+    fn personal_cine(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.personal)
     }
 
     /// Принятый до контрольной точки урон применяется до записи мира, даже пока шаг мира остановлен.
