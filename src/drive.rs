@@ -8448,7 +8448,13 @@ impl Drive {
                     key: (key, t.wheel), point: t.point,
                     direction: glam::Vec2::new(t.velocity.x, t.velocity.z), width: t.width,
                 });
-                let hull = self.physics.hull_touches(&u.car).into_iter().map(move |t| crate::render::grasspress::Contact {
+                // Колесо, подпрыгнувшее на кочке, траву под собой не отпускает (№277): иначе колея шла пунктиром.
+                let lifted = self.physics.wheels_near_terrain(&u.car, crate::render::grasspress::REACH).into_iter()
+                    .map(move |(wheel, point, v, width)| crate::render::grasspress::Contact {
+                        key: (key, wheel), point, direction: glam::Vec2::new(v.x, v.z), width,
+                    });
+                let wheels = wheels.chain(lifted);
+                let hull =self.physics.hull_touches(&u.car).into_iter().map(move |t| crate::render::grasspress::Contact {
                     key: (key, usize::MAX - t.spot), point: t.point,
                     direction: glam::Vec2::new(t.velocity.x, t.velocity.z), width: t.width,
                 });

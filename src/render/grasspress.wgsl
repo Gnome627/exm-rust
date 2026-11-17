@@ -15,6 +15,20 @@ fn grass_pressure(root: vec3<f32>) -> vec4<f32> {
     let edge = min(min(p.x, p.y), min(r.w - p.x, r.w - p.y));
     return v * smoothstep(1.0, 8.0, edge);
 }
+// №277: верхняя вершина листа берёт наибольшую примятость вдоль листа до его дальнего конца (`span` — смещение в
+// мире, из `uv1` вершины, `grasspress::mark_leaves`), шагом не длиннее 0,4 м (клетка следа 0,5 м, край колеи — 0,5 м):
+// колея через середину листа гнёт его целиком. Нижние вершины не гнутся — им хватает своей точки.
+fn grass_pressure_leaf(root: vec3<f32>, span: vec3<f32>, height: f32) -> vec4<f32> {
+    var best = grass_pressure(root);
+    let len = length(span.xz);
+    if (height <= 0.0 || grass_rect.rect.z == 0.0 || len < 0.01) { return best; }
+    let n = min(i32(ceil(len / 0.4)), 16);
+    for (var i = 1; i <= n; i++) {
+        let s = grass_pressure(root + span * (f32(i) / f32(n)));
+        if (s.z > best.z) { best = s; }
+    }
+    return best;
+}
 fn grass_bend(world: vec3<f32>, height: f32, x: vec3<f32>, y: vec3<f32>, z: vec3<f32>, pressure: vec4<f32>) -> vec3<f32> {
     let det = x.x * z.z - z.x * x.z;
     if (abs(det) < 0.000001) { return world; }

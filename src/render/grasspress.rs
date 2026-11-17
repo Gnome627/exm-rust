@@ -8,6 +8,12 @@ use wgpu::util::DeviceExt;
 const CELL: f32 = 0.5;
 const SIDE: u32 = 256;
 const RECOVER: f32 = 8.0;
+/// Колесо в воздухе ниже этого (низ колеса над рельефом, м) мнёт траву как касание (№277): примятый лист опущен на
+/// 0,85 высоты (`grass_bend`), у листов 1,8–3 м остаётся 0,3–0,45 м — колесо ниже этого в лежащую траву упирается.
+pub(crate) const REACH: f32 = 0.3;
+/// Сколько касание может пропадать (колесо подпрыгнуло на кочке, кадр пришёлся на отрыв), чтобы след продолжился
+/// от прежней точки, а не начался заново с разрывом (№277: на скорости колея шла пятнами).
+const GAP: f32 = 0.25;
 /// Кто мнёт траву: тело машины и номер точки касания у него (колесо или точка коробки корпуса).
 type Presser = ((u32, u32), usize);
 type Cell = (i32, i32);
@@ -21,7 +27,8 @@ pub(crate) struct Contact {
 struct Bent { direction: Vec2, strength: f32, touched: f32, ground: f32, shadow: u8 }
 pub(super) struct Press {
     cells: HashMap<Cell, Bent>,
-    previous: HashMap<Presser, Vec3>,
+    /// Последняя точка каждого касания и когда оно было.
+    previous: HashMap<Presser, (Vec3, f32)>,
     seconds: Option<f32>,
     uploaded: Option<(Cell, f32)>,
     texture: wgpu::Texture,
@@ -41,6 +48,48 @@ fn nearest(a: Vec3, b: Vec3, p: Vec2) -> Vec3 {
 fn strength(age: f32) -> f32 {
     let t = ((age - 0.6) / RECOVER).clamp(0.0, 1.0);
     1.0 - t * t * (3.0 - 2.0 * t)
+}
+/// Протяжённость листа травы для шейдера (№277). Кустик — 20–40 вертикальных листов-четырёхугольников по 2–4,6 м, а
+/// поле следа читается в вершине: лист, через середину которого прошла колея 0,5 м, с углами вне её стоял нетронутым
+/// («травинки по бокам»). Верхней вершине листа (y > 0; нижние уходят в землю и не гнутся) в `uv1` кладётся смещение
+/// (x, z) в осях модели до самой дальней верхней вершины её листа (связной группы треугольников; нет такой — до самой
+/// дальней любой), и шейдер берёт наибольшую примятость вдоль этого отрезка (`grass_pressure_leaf`): обе вершины
+/// листа видят одну и ту же колею и гнутся вместе. `uv1` трава не читает — у неё свой путь цвета (`grass_color`).
+pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
+    for mesh in &mut model.meshes {
+        let n = mesh.vertices.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn root(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x { p[x] = p[p[x]]; x = p[x]; }
+            x
+        }
+        for t in mesh.indices.chunks(3) {
+            let a = root(&mut parent, t[0] as usize);
+            for &j in &t[1..] {
+                let b = root(&mut parent, j as usize);
+                parent[b] = a;
+            }
+        }
+        let mut leaves: HashMap<usize, Vec<usize>> = HashMap::new();
+        for v in 0..n {
+            let r = root(&mut parent, v);
+            leaves.entry(r).or_default().push(v);
+        }
+        let at = |v: usize| Vec2::new(mesh.vertices[v].pos[0], mesh.vertices[v].pos[2]);
+        let mut spans = vec![[0.0_f32; 2]; n];
+        for leaf in leaves.values() {
+            for &v in leaf.iter().filter(|&&v| mesh.vertices[v].pos[1] > 0.0) {
+                let farthest = |top: bool| leaf.iter().copied().filter(|&o| o != v && (!top || mesh.vertices[o].pos[1] > 0.0))
+                    .max_by(|&a, &b| at(a).distance_squared(at(v)).total_cmp(&at(b).distance_squared(at(v))));
+                if let Some(o) = farthest(true).or_else(|| farthest(false)) {
+                    spans[v] = (at(o) - at(v)).to_array();
+                }
+            }
+        }
+        for (vertex, span) in mesh.vertices.iter_mut().zip(spans) {
+            vertex.uv1 = span;
+        }
+    }
 }
 pub(super) fn layout() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::VERTEX,
@@ -65,12 +114,14 @@ impl Press {
         if self.seconds == Some(seconds) { return Vec::new(); }
         let report = self.seconds.is_none_or(|s| s.floor() != seconds.floor());
         self.seconds = Some(seconds);
-        let mut previous = HashMap::new();
+        // Касание, пропавшее ненадолго (`GAP`), помнится: вернувшись, оно продолжит след от прежней точки.
+        let mut previous: HashMap<Presser, (Vec3, f32)> = self.previous.iter().filter(|(_, &(_, t))| seconds - t <= GAP)
+            .map(|(&k, &v)| (k, v)).collect();
         for c in contacts.into_iter().filter(|_| self.enabled) {
             let b = c.point;
-            // Телепорт не прокладывает след между старым и новым местом. Пропавшее касание обрывает его.
-            let a = self.previous.get(&c.key).copied().filter(|p| p.distance(b) < 8.0).unwrap_or(b);
-            previous.insert(c.key, b);
+            // Телепорт не прокладывает след между старым и новым местом. Касание, пропавшее дольше `GAP`, обрывает его.
+            let a = previous.get(&c.key).map(|&(p, _)| p).filter(|p| p.distance(b) < 8.0).unwrap_or(b);
+            previous.insert(c.key, (b, seconds));
             let travel = xz(b - a);
             let moving = if travel.length_squared() > 0.0025 { Some(travel.normalize()) }
                 else if c.direction.length_squared() > 0.04 { Some(c.direction.normalize()) } else { None };
@@ -94,7 +145,7 @@ impl Press {
             }
         }
         self.previous = previous;
-        self.peak = self.peak.max(self.previous.len());
+        self.peak = self.peak.max(self.previous.values().filter(|&&(_, t)| t == seconds).count());
         // Тени фонарей кэшируются. При заметном изгибе обновляем только соседние фонари; клетки по 8 м объединены.
         let mut changed = HashMap::new();
         self.cells.retain(|&(x, z), b| {
@@ -146,5 +197,30 @@ mod tests {
         assert!((strength(4.6) - 0.5).abs() < 1e-5);
         assert_eq!(strength(8.6), 0.0);
         assert_eq!(cell(Vec3::new(-0.1, 0.0, 0.6)), (-1, 1));
+    }
+    /// №277: у листа-четырёхугольника настоящей травы верхние вершины смотрят друг на друга на всю ширину листа,
+    /// нижние (в земле) — без отрезка.
+    #[test]
+    fn leaf_tops_span_the_whole_leaf() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut model = crate::formats::gam::Model::load(&game.root.join("data/models/grass/region1/dry_grass.gam")).unwrap();
+        mark_leaves(&mut model);
+        let mesh = &model.meshes[0];
+        let at = |v: &crate::formats::gam::Vertex| Vec2::new(v.pos[0], v.pos[2]);
+        let mut tops = 0;
+        for v in &mesh.vertices {
+            let span = Vec2::from(v.uv1);
+            if v.pos[1] <= 0.0 {
+                assert_eq!(span, Vec2::ZERO);
+                continue;
+            }
+            tops += 1;
+            assert!(span.length() > 1.0, "лист короче метра: {span}");
+            // На другом конце отрезка — другая верхняя вершина, и её отрезок ведёт обратно.
+            let end = at(v) + span;
+            let other = mesh.vertices.iter().find(|o| o.pos[1] > 0.0 && at(o).distance(end) < 1e-4).expect("конец отрезка — вершина листа");
+            assert!((Vec2::from(other.uv1) + span).length() < 1e-4);
+        }
+        assert_eq!(tops, 74);
     }
 }
