@@ -43,8 +43,12 @@ const FORGET: f64 = 30.0;
 /// Позы своей машины — каждый второй шаг (30 в секунду), машин ИИ хоста — каждый четвёртый.
 pub const SEND_EVERY: u32 = 2;
 pub(super) const AI_EVERY: u32 = 4;
-/// Машины ИИ хоста дальше этого (м) от всех других игроков не шлются.
+/// Машины ИИ хоста ближе этого (м) к другому игроку шлются каждые `AI_EVERY` шагов, дальше — до конца тумана
+/// (`AI_FAR_RANGE`, видны) — каждые `AI_EVERY * AI_FAR_EVERY` (№283, issue #116: до того дальше 450 м не шлись вовсе, и у
+/// гостя машины возникали и пропадали на глазах).
 pub(super) const AI_RANGE: f32 = 450.0;
+pub(super) const AI_FAR_RANGE: f32 = crate::render::FOG_END;
+pub(super) const AI_FAR_EVERY: u32 = 3;
 /// Остов машины ИИ шлётся ещё столько секунд после гибели (чтобы гибель дошла).
 const AI_DEAD_SEND: f32 = 3.0;
 /// Снаряжение повторяется раз в столько шагов (пакет мог потеряться).
@@ -606,7 +610,19 @@ impl Drive {
             lights: u.headlights(),
             // Гудок — у машины игрока (`horn_sound`: держится, жива, не в городе, не на пути города).
             horn: who == Who::Player && key == 0 && self.horn_held && !u.dead && self.in_town.is_none(),
+            // Своя камера — хосту для видимости клеток (№283, issue #116).
+            cam: (who == Who::Player && key == 0).then(|| (self.camera_pos.to_array(), self.look_dir.normalize_or_zero().to_array())),
         })
+    }
+
+    /// Хост: камеры других игроков на этой карте (место, взгляд) — из их поз (№283): что видит любой из них, «видно»
+    /// (`cell_visible`).
+    pub(super) fn net_player_cams(&self) -> Vec<(Vec3, Vec3)> {
+        if !self.net.as_ref().is_some_and(|r| r.host) { return Vec::new() }
+        self.ghosts.iter().filter(|g| g.key == 0 && g.shown()).filter_map(|g| g.last()?.cam)
+            .map(|(at, dir)| (Vec3::from_array(at), Vec3::from_array(dir)))
+            .filter(|(at, dir)| at.is_finite() && dir.is_finite() && dir.length_squared() > 0.5)
+            .collect()
     }
 
     /// Гудки призраков машин игроков (issue #34): номер места и эффект с точкой, пока владелец держит гудок.
@@ -719,7 +735,8 @@ impl Drive {
                         continue;
                     }
                     let at = self.physics.car_transform(&u.car).w_axis.truncate();
-                    if near.iter().any(|p| p.distance(at) < AI_RANGE) {
+                    let d = near.iter().map(|p| p.distance(at)).fold(f32::MAX, f32::min);
+                    if d < AI_RANGE || (d < AI_FAR_RANGE && step % (AI_EVERY * AI_FAR_EVERY) == 0) {
                         send.push((Who::Other(i), i as u32 + 1));
                     }
                 }

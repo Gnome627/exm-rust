@@ -1557,12 +1557,23 @@ impl Physics {
 
     /// Твёрда ли машина (корпус и колёса): выключенные коллайдеры не сталкиваются и не ловят лучи. Сеть: призрак, возникший
     /// внутри своей машины, проходим, пока они не разъедутся.
+    /// Масса колеса — его коллайдера (`.mass`), а rapier считает массу тела только по включённым коллайдерам: колесо без
+    /// коллайдера — невесомое звено многозвенной связи (№270), и машина уходила в NaN (№281, №283: призрак гостя на старте
+    /// внутри машины хоста). Проходимое колесо держит ту же массу добавочной.
     pub fn set_car_solid(&mut self, car: &Car, solid: bool) {
-        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
+        let wheels = self.wheel_bodies(car.body);
+        for b in std::iter::once(car.body).chain(wheels.iter().copied()) {
             let colliders: Vec<ColliderHandle> = self.bodies.get(b).map_or(Vec::new(), |b| b.colliders().to_vec());
+            let mut mass = MassProperties::default();
             for c in colliders {
                 if let Some(c) = self.colliders.get_mut(c) {
+                    mass += c.mass_properties().transform_by(&c.position_wrt_parent().copied().unwrap_or_else(Isometry::identity));
                     c.set_enabled(solid);
+                }
+            }
+            if wheels.contains(&b) {
+                if let Some(body) = self.bodies.get_mut(b) {
+                    body.set_additional_mass_properties(if solid { MassProperties::default() } else { mass }, true);
                 }
             }
         }
@@ -4032,6 +4043,37 @@ mod tests {
         assert!(p.car_wheels[&car.body].iter().flatten().all(|w| w.joint.is_some()), "колёса не вернулись в связь");
         let y = p.bodies[car.body].translation().y;
         assert!((y - at).abs() < 0.05, "отпущенная провалилась или подлетела: {at} -> {y}");
+    }
+
+    /// №281/№283: призрак сети, возникший внутри другой машины, проходим (`set_car_solid(false)`) — коллайдеры выключены,
+    /// а масса колеса — его коллайдера. Без добавочной массы колёса-звенья связи становились невесомыми, и машина уходила в
+    /// NaN на первых шагах (у хоста — призрак гостя на старте: глох звук, гость пропадал для зон и ИИ).
+    #[test]
+    fn passable_car_keeps_finite_multibody() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Ural01").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let at = Vec3::new(100.0, 2.0, 100.0);
+        let mut car = p.add_car(&spec, at, Quat::IDENTITY);
+        p.refresh_queries(true);
+        for _ in 0..120 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let chassis = car.body;
+        let finite = |p: &Physics| std::iter::once(chassis).chain(p.wheel_bodies(chassis)).all(|b| p.bodies[b].translation().iter().all(|v| v.is_finite()));
+        p.set_car_solid(&car, false);
+        for _ in 0..120 {
+            p.drive_remote(&car, at, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO, false);
+            p.step(&mut [], &mut [&mut car]);
+            assert!(finite(&p), "проходимая машина ушла в NaN");
+        }
+        p.set_car_solid(&car, true);
+        for _ in 0..120 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!(finite(&p), "твёрдая снова машина ушла в NaN");
+        assert!(p.bodies[car.body].translation().y > 0.3, "снова твёрдая провалилась сквозь землю");
     }
 
     /// №278 на настоящем просёлке r3m2 (место из жалобы): колёса с номерами коллайдеров ниже дорог (после переезда
