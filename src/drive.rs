@@ -8386,6 +8386,35 @@ impl Drive {
         }
     }
 
+    /// Первая за запуск машина, чей корпус или колесо ушли в NaN, — в `exm_crash.log` (№281: в сети так глох звук, а
+    /// лучи из NaN ловил №280). Кто это (игрок, ИИ, призрак сети), прототип и места колёс — чтобы найти причину.
+    fn report_nan_car(&self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if ONCE.is_completed() {
+            return;
+        }
+        for (i, u) in std::iter::once(&self.player).chain(&self.others).enumerate() {
+            let body = self.physics.car_transform(&u.car).w_axis.truncate();
+            let wheels: Vec<Vec3> = self.physics.wheel_transforms(&u.car).iter().map(|m| m.w_axis.truncate()).collect();
+            if body.is_finite() && wheels.iter().all(|w| w.is_finite()) {
+                continue;
+            }
+            ONCE.call_once(|| {
+                use std::io::Write;
+                let who = if i == 0 { "игрок" } else if u.remote { "призрак сети" } else { "ИИ" };
+                let text = format!(
+                    "=== физика: машина в NaN (№281), t={:.1} с: {who} №{i} {}, убрана {}, мертва {}, скрыта {}; корпус {body:?}, колёса {wheels:?}",
+                    self.clock, u.prototype, u.gone, u.dead, u.hidden,
+                );
+                eprintln!("{text}");
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("exm_crash.log") {
+                    let _ = writeln!(f, "{text}\n");
+                }
+            });
+            return;
+        }
+    }
+
     pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         let mut clock = std::time::Instant::now();
         let mut lap = |slot: usize, prof: &mut [f64; SYNC_PARTS]| {
@@ -8479,6 +8508,7 @@ impl Drive {
             unit.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         }
         self.sync_ghosts(game, renderer);
+        self.report_nan_car();
         // Приминание травы (№173, решение пользователя 06.11.2026): реальные касания земли — колёсами
         // и любой коробкой корпуса (№193, решение пользователя 08.11.2026).
         // В том числе машины ИИ, прицепы и сетевые машины; скрытые и убранные траву не трогают.

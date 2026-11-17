@@ -227,7 +227,9 @@ impl Mixer {
             let (gl, gr) = self.gains(&self.voices[i]);
             let all_paused = self.all_paused;
             let v = &mut self.voices[i];
-            if v.paused || (all_paused && !v.raw) {
+            // Голос с NaN в громкости (место или слушатель в NaN, №281) молчит: иначе сумма всех голосов — NaN, и
+            // устройство молчит целиком, пока такой голос не на паузе.
+            if v.paused || (all_paused && !v.raw) || !(gl.is_finite() && gr.is_finite()) {
                 continue;
             }
             for f in 0..frames {
@@ -335,7 +337,8 @@ impl Mixer {
             self.voices.retain(|v| !done.contains(&v.id));
         }
         for s in out.iter_mut() {
-            *s = s.clamp(-1.0, 1.0);
+            // `clamp` NaN пропускает: последняя защита вывода (№281).
+            *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
         }
     }
 }
@@ -543,17 +546,24 @@ impl Sound {
         Some(ch)
     }
 
+    /// Место не из чисел (тело в NaN, №281) не ставится — голос остаётся, где был.
     pub fn set_position(&self, ch: u64, at: Vec3) {
-        self.with(ch, |v| v.at = Some(at));
+        if at.is_finite() {
+            self.with(ch, |v| v.at = Some(at));
+        }
     }
 
     /// Частота канала множителем от базовой (`SetChannelFrequency`).
     pub fn set_frequency(&self, ch: u64, freq: f32) {
-        self.with(ch, |v| v.freq = freq.max(0.01));
+        if freq.is_finite() {
+            self.with(ch, |v| v.freq = freq.max(0.01));
+        }
     }
 
     pub fn set_volume(&self, ch: u64, volume: f32) {
-        self.with(ch, |v| v.volume = volume.clamp(0.0, 1.0));
+        if volume.is_finite() {
+            self.with(ch, |v| v.volume = volume.clamp(0.0, 1.0));
+        }
     }
 
     /// `SetChannelLoopMode`.
@@ -628,6 +638,10 @@ impl Sound {
 
     /// `SetListenerPosition`: камера — место, взгляд, верх.
     pub fn set_listener(&self, pos: Vec3, forward: Vec3, up: Vec3) {
+        // Камера в NaN оглушила бы все звуки в мире (№281): слушатель остаётся на прежнем месте.
+        if !(pos.is_finite() && forward.is_finite() && up.is_finite()) {
+            return;
+        }
         if let Some(m) = &self.mixer {
             m.lock().unwrap().listener = (pos, forward.normalize_or(Vec3::Z), up.normalize_or(Vec3::Y));
         }
@@ -864,6 +878,24 @@ mod tests {
         let steps: Vec<f32> = out.chunks(2).map(|c| c[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).collect();
         let max = steps.iter().cloned().fold(0.0, f32::max);
         assert!(max < ideal * 1.15, "шаг {max} при идеале {ideal}");
+    }
+
+    /// Голос в NaN (мотор призрака, чьё тело ушло в NaN, №281) не глушит остальные: без защиты сумма вывода — NaN, и
+    /// весь звук мира молчал, пока игра не вставала на паузу (меню, город).
+    #[test]
+    fn nan_voice_does_not_silence_the_mix() {
+        let feed = |x: f32| {
+            let f = Arc::new(Mutex::new(Feed { rate: 48000, channels: 1, ..Default::default() }));
+            f.lock().unwrap().data.extend(std::iter::repeat(x).take(4800));
+            Source::Queue(f)
+        };
+        let voice = |id, x, at| Voice { id, source: feed(x), pos: 0.0, looped: false, group: 0, volume: 1.0, freq: 1.0, at: Some(at), paused: false, raw: false, pair: None };
+        let group = Group { name: "3D".into(), parent: None, mult: 1.0, min_dist: 10.0, max_dist: 100.0, unlimited: false, volume: 255 };
+        let mut m = Mixer { rate: 48000, voices: vec![voice(1, 0.5, Vec3::new(0.0, 0.0, 5.0)), voice(2, 0.5, Vec3::NAN)], groups: vec![group], listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false };
+        let mut out = vec![0.0f32; 2 * 480];
+        m.render(&mut out, 2);
+        assert!(out.iter().all(|s| s.is_finite()), "в выводе NaN");
+        assert!(out[200] > 0.1 && out[201] > 0.1, "живой голос не слышен: {} {}", out[200], out[201]);
     }
 
     /// Группы и звуки игры читаются; громкость группы — настройка × множитель; WAV читается.
