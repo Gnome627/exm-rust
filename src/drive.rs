@@ -7168,19 +7168,24 @@ impl Drive {
     }
 
     /// Видна ли игроку клетка 128 м (`SceneGraph::IsCellVisible`): шар клетки в пирамиде камеры
-    /// (вертикальный угол 60°, кадр 16:9) не дальше конца тумана.
+    /// (вертикальный угол 60°, кадр 16:9) не дальше конца тумана. Хост сети — камерой любого игрока (№283, issue #116:
+    /// оригинал знает одного игрока, и банды зон, странники и ящики появлялись и пропадали у гостя на глазах).
     fn cell_visible(&self, level: &Level, x: f32, z: f32) -> bool {
         let (cx, cz) = ((x / 128.0).floor() * 128.0 + 64.0, (z / 128.0).floor() * 128.0 + 64.0);
         let center = Vec3::new(cx, level.terrain.height(cx, cz), cz);
-        let to = center - self.camera_pos;
+        Self::cell_seen_from(center, self.camera_pos, self.look_dir) || self.net_player_cams().into_iter().any(|(at, dir)| Self::cell_seen_from(center, at, dir))
+    }
+
+    fn cell_seen_from(center: Vec3, camera: Vec3, look: Vec3) -> bool {
+        let to = center - camera;
         let d = to.length();
         let radius = 128.0 * 0.75;
         if d <= radius {
             return true;
         }
         let half = (30f32.to_radians().tan() * 16.0 / 9.0).hypot(30f32.to_radians().tan()).atan();
-        let angle = (to / d).dot(self.look_dir).clamp(-1.0, 1.0).acos();
-        angle - (radius / d).asin() <= half && to.dot(self.look_dir) - radius <= render::FOG_END
+        let angle = (to / d).dot(look).clamp(-1.0, 1.0).acos();
+        angle - (radius / d).asin() <= half && to.dot(look) - radius <= render::FOG_END
     }
 
     /// Свободное место для шара (`GetValidPosition`): сама точка или первая свободная из 8 сторон
@@ -7290,7 +7295,10 @@ impl Drive {
                 }
             }
             if let Some(team) = zone.team {
-                let dist = team_vehicles.iter().filter_map(|&v| shared.borrow().world.get(v).map(|e| e.pos)).map(|p| p.distance(player_pos)).reduce(f32::min);
+                // Отстала ли банда (`BlindTeamDist`, `CriticalTeamDist`) — от ближайшего игрока сети (№283, issue #116: банду,
+                // с которой дрался гость, убирало по расстоянию до хоста).
+                let players: Vec<Vec3> = std::iter::once(host_pos).chain(remote.iter().map(|r| r.2)).collect();
+                let dist = team_vehicles.iter().filter_map(|&v| shared.borrow().world.get(v).map(|e| e.pos)).flat_map(|p| players.iter().map(move |q| p.distance(*q))).reduce(f32::min);
                 match zone.watch_team(physics::STEP, dist) {
                     Some(zones::Ask::Stop) => {
                         if let Some(ai) = shared.borrow_mut().ais.get_mut(&team) {
@@ -7336,7 +7344,7 @@ impl Drive {
                 zone.update(physics::STEP, player_pos, team_vehicles.len(), strength, props, &mut rand01)
             };
             if let Some(zones::Ask::DropOut { rest }) = ask {
-                if self.drop_out(game, level, zone, rest, player_pos, player_dir, focus == Who::Player) {
+                if self.drop_out(game, level, zone, rest, player_pos, player_dir) {
                     zone.dropped(props);
                     self.zone_waves += 1;
                 }
@@ -7355,9 +7363,8 @@ impl Drive {
     /// заводится при первой надобности; если она пуста и группировка зоны враг игроку — из одной-двух
     /// точек высадки, которые игрок не видит, дальше `MinDistToPlayer` и впереди него, выезжают
     /// машины прототипа банды и генератора на силу `rest`. Возвращает, вышла ли волна.
-    /// `seen` — проверять видимость точек камерой (игрок зоны — хост; гостя камера хоста не видит).
-    #[allow(clippy::too_many_arguments)]
-    fn drop_out(&mut self, game: &Game, level: &Level, zone: &mut zones::Zone, rest: f32, player_pos: Vec3, player_dir: Vec3, seen: bool) -> bool {
+    /// Видимость точек — камерой любого игрока сети (`cell_visible`, №283).
+    fn drop_out(&mut self, game: &Game, level: &Level, zone: &mut zones::Zone, rest: f32, player_pos: Vec3, player_dir: Vec3) -> bool {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return false };
         let team_alive = zone.team.is_some_and(|t| shared.borrow().world.get(t).is_some_and(|e| e.alive));
         if !team_alive {
@@ -7391,7 +7398,7 @@ impl Drive {
             .drops
             .iter()
             .map(|d| Vec3::new(d.x, level.terrain.height(d.x, d.y), d.y))
-            .filter(|p| !seen || !self.cell_visible(level, p.x, p.z))
+            .filter(|p| !self.cell_visible(level, p.x, p.z))
             .filter(|p| {
                 let dist = p.distance(player_pos);
                 dist > zone.min_dist && player_dir.dot(*p - player_pos) / (player_dir.length() * dist) > zone.drop_cos
@@ -7453,7 +7460,9 @@ impl Drive {
         let state = sh.team_state(team);
         state.need_adjust = true;
         zone.pending_attack = true;
-        println!("зона {}: волна на силу {rest:.0}, точка {:.0} {:.0}", zone.name, first.x, first.z);
+        let cams = self.net_player_cams().len();
+        let others = if cams > 0 { format!(", не видна и {cams} другим игрокам") } else { String::new() };
+        println!("зона {}: волна на силу {rest:.0}, точка {:.0} {:.0}{others}", zone.name, first.x, first.z);
         true
     }
 
@@ -12486,6 +12495,8 @@ impl Drive {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let mut managers = std::mem::take(&mut self.wanderers);
         let player = (!self.player.dead).then(|| self.physics.car_transform(&self.player.car).w_axis.truncate());
+        // Хост сети: и машины других игроков (`net_player_cars`, №283).
+        let players: Vec<Vec3> = player.into_iter().chain(self.net_player_cars()).collect();
         let (hits, destroyed, reached) = {
             let mut sh = shared.borrow_mut();
             sh.forced_fire.clear();
@@ -12594,9 +12605,11 @@ impl Drive {
                 }
                 continue;
             }
-            let near = |v: &i32| shared.borrow().world.get(*v).map_or(f32::MAX, |e| player.map_or(f32::MAX, |p| e.pos.distance(p)));
+            // Отъехал ли игрок (`DistanceFromPlayerToMoveout`) — все игроки сети (№283, issue #116: караван исчезал у гостя на
+            // глазах, когда отъезжал хост).
+            let near = |v: &i32| shared.borrow().world.get(*v).map_or(f32::MAX, |e| players.iter().map(|p| e.pos.distance(*p)).fold(f32::MAX, f32::min));
             let far = members.iter().map(near).fold(1.0e10f32, f32::min) > host.drive.moveout;
-            if waiting && (player.is_none() || far) {
+            if waiting && (players.is_empty() || far) {
                 for &v in &members {
                     match host.drive.who_of(v) {
                         Some(Who::Other(i)) => host.drive.vanish(i),

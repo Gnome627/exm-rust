@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 22;
+pub const VERSION: u16 = 23;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -147,6 +147,9 @@ pub struct Pose {
     pub lights: bool,
     /// Гудок держится (у призрака звучит там же).
     pub horn: bool,
+    /// Камера игрока — место и направление взгляда (только у машины игрока, ключ 0; протокол 23, №283): хост по ней
+    /// решает, видит ли игрок клетку (`Drive::cell_visible`), — банды и странники не появляются у гостя на глазах.
+    pub cam: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Снаряжение машины: прототип и части по гнёздам — у приёмника машина собирается так же (`vehicle::build_with`), с
@@ -862,7 +865,11 @@ impl Message {
                 if let Some(a) = &p.aim {
                     o.f32s(a);
                 }
-                o.u8(p.lights as u8 | (p.horn as u8) << 1);
+                o.u8(p.lights as u8 | (p.horn as u8) << 1 | (p.cam.is_some() as u8) << 2);
+                if let Some((at, dir)) = &p.cam {
+                    o.f32s(at);
+                    o.f32s(dir);
+                }
                 o.0
             }
             Message::Outfit(f) => {
@@ -1200,7 +1207,8 @@ impl Message {
                 let outfit = i.u32()?;
                 let aim = if i.flag()? { Some(i.f32s()?) } else { None };
                 let flags = i.u8()?;
-                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0 })
+                let cam = if flags & 4 != 0 { Some((i.f32s()?, i.f32s()?)) } else { None };
+                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0, cam })
             }
             T_OUTFIT => {
                 let id = i.id()?;
@@ -2870,7 +2878,7 @@ mod tests {
     }
 
     fn pose(owner: &str, step: u32) -> Pose {
-        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true, lights: true, horn: true, ..Default::default() }
+        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true, lights: true, horn: true, cam: Some(([1.0, 6.0, -12.0], [0.0, -0.2, 0.98])), ..Default::default() }
     }
 
     fn info(slot: u8, nick: &str, i: &str) -> PlayerInfo {
