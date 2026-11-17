@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use crate::vehicle::{Engine, VehicleSpec};
 #[path = "physics/distance.rs"]
 mod distance;
+#[path = "physics/unstuck.rs"]
+mod unstuck;
 
 /// Передаточные числа пяти передач (`Vehicle::GEAR_RATIOS`).
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
