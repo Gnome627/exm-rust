@@ -2351,8 +2351,8 @@ pub struct Drive {
     day_mode: Option<(bool, bool)>,
     /// Смена на весь цикл: опоры, чьи лайтмапы и облака стоят в рендере, и опоры с долей, что ушли в постэффекты
     /// (`None` — после `Reload` погоды поставить заново).
-    smooth_drawn: Option<(usize, usize, usize, usize)>,
-    smooth_posted: Option<((usize, usize, usize, usize), f32)>,
+    smooth_drawn: Option<((usize, usize), (usize, usize))>,
+    smooth_posted: Option<(((usize, usize), (usize, usize)), f32)>,
     /// Опция «Смена погоды» (`Settings::weather_change`, №279): на смене времени суток с шансом другая погода карты.
     pub weather_change: bool,
     /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
@@ -7577,8 +7577,8 @@ impl Drive {
         // Флажок доступен только при включённой динамической (в сети она идёт и без флажка — тогда смена обычная).
         let pair = w.smooth().map(|s| (s.a, s.b));
         w.set_smooth((self.day_cycle && self.day_smooth).then(|| sh.world.time.day_seconds()));
-        // Смена погоды на весь цикл — на следующей паре опор (не на скачке часов): вид идёт от прежней погоды опоры `a`
-        // к новой у `b`, ненастье сменяется на середине пары, вместе с меткой времени суток.
+        // Смена погоды на весь цикл — на следующей паре опор (не на скачке часов), там вид — опора `a`: за
+        // `FADE_SECONDS`, как в плавной смене (`Smooth::blend`).
         let next = pair.zip(w.smooth()).is_some_and(|((a, b), s)| s.a != a && s.a == b);
         if roll && next && w.roll(&mut sh.rand) {
             println!("t={:.1} с: смена погоды на весь цикл: {}", self.clock, w.kinds[w.current].name);
@@ -7617,22 +7617,24 @@ impl Drive {
         // (за период — меньше секунды настоящего времени на шаг), чтобы не слать просьбу каждый шаг.
         if let Some(s) = w.smooth().filter(|_| self.in_town.is_none()) {
             use crate::posteffects::Ask;
-            let key = (s.from, s.kind, s.a, s.b);
-            let (names_a, names_b) = (&w.kinds[s.from].post_effects, &w.kinds[s.kind].post_effects);
+            // Смена погоды (№279) — те же два постэффекта: опоры `a` прежней и новой погоды (`Smooth::slots`).
+            let (from, to, share) = s.slots();
+            let key = (from, to);
+            let name = |(k, d): (usize, usize)| &w.kinds[k].post_effects[d];
             match self.smooth_posted {
                 Some((k, t)) if k == key => {
-                    if (s.t - t).abs() >= 0.002 {
-                        self.post_asks.push(Ask::GlideAt(s.t));
-                        self.smooth_posted = Some((key, s.t));
+                    if (share - t).abs() >= 0.002 {
+                        self.post_asks.push(Ask::GlideAt(share));
+                        self.smooth_posted = Some((key, share));
                     }
                 }
                 posted => {
-                    if !posted.is_some_and(|((_, k, _, b), _)| k == s.from && b == s.a) {
-                        self.post_asks.extend(crate::posteffects::weather(&names_a[s.a]));
+                    if !posted.is_some_and(|((_, b), _)| b == from) {
+                        self.post_asks.extend(crate::posteffects::weather(name(from)));
                     }
-                    self.post_asks.push(Ask::Glide(names_b[s.b].clone(), u32::MAX));
-                    self.post_asks.push(Ask::GlideAt(s.t));
-                    self.smooth_posted = Some((key, s.t));
+                    self.post_asks.push(Ask::Glide(name(to).clone(), u32::MAX));
+                    self.post_asks.push(Ask::GlideAt(share));
+                    self.smooth_posted = Some((key, share));
                 }
             }
         }
@@ -7648,23 +7650,24 @@ impl Drive {
         if let Some(s) = w.smooth() {
             // Смена на весь цикл (issue #72): лайтмап и облака опоры `a` — прежние, опоры `b` — новые, их смешивает
             // доля. Следующая пара сдвигает `b` в прежние; иначе (загрузка, другая погода, скачок часов) — обе заново.
-            // У опоры `a` — погода `from`, у `b` — `kind` (смена погоды, №279).
-            let key = (s.from, s.kind, s.a, s.b);
+            // Пока идёт смена погоды (№279) — опора `a` прежней и новой погоды (`Smooth::slots`).
+            let (from, to, _) = s.slots();
+            let key = (from, to);
             if self.smooth_drawn != Some(key) {
-                let next = self.smooth_drawn.is_some_and(|(_, k, _, b)| k == s.from && b == s.a);
+                let next = self.smooth_drawn.is_some_and(|(_, b)| b == from);
                 let dome = self.sky_dome_base / w.kind().sky_dome_factor;
                 if !next {
-                    if let Some(path) = w.lightmap_at(&level.dir, s.from, s.a) {
+                    if let Some(path) = w.lightmap_at(&level.dir, from.0, from.1) {
                         renderer.set_lightmap(&path);
                     }
-                    if let Some(path) = w.clouds_at(game, s.from, s.a) {
+                    if let Some(path) = w.clouds_at(game, from.0, from.1) {
                         renderer.set_clouds(&path, dome, false);
                     }
                 }
-                if let Some(path) = w.lightmap_at(&level.dir, s.kind, s.b) {
+                if let Some(path) = w.lightmap_at(&level.dir, to.0, to.1) {
                     renderer.fade_lightmap(&path);
                 }
-                if let Some(path) = w.clouds_at(game, s.kind, s.b) {
+                if let Some(path) = w.clouds_at(game, to.0, to.1) {
                     renderer.set_clouds(&path, dome, true);
                 }
                 self.smooth_drawn = Some(key);
