@@ -15,6 +15,8 @@ const RING_STEP: f32 = 2.0;
 const MAX_SPEED_KMH: f32 = 10.0;
 /// Подброс стоящей машины, которой ничто не мешает: прирост скорости вверх, м/с (подскок на ~0,8 м).
 const HOP: f32 = 4.0;
+/// Подброс — не чаще, с.
+const HOP_PAUSE: f64 = 2.0;
 /// Запас коробок корпуса при проверке «застряла»: rapier держит тела в касании с проникновением в сантиметры.
 const TOUCH: f32 = 0.05;
 /// Низ коробок корпуса, который не проверяется: опора под днищем не держит (см. `Physics::car_hull_blocked`), м.
@@ -47,8 +49,7 @@ impl Drive {
             if debug {
                 eprintln!("выбраться: ничто не держит — подброс");
             }
-            let v = self.physics.car_velocity(car);
-            self.physics.set_car_linvel(car.body(), v + Vec3::Y * HOP);
+            self.hop(my, rot, debug);
             return;
         }
         if let Some((body, at, rot)) = self.free_place_near(level, my, place.z_axis.truncate(), overturned) {
@@ -63,9 +64,29 @@ impl Drive {
             if debug {
                 eprintln!("выбраться: места в {REACH} м нет — подброс");
             }
-            let v = self.physics.car_velocity(car);
-            self.physics.set_car_linvel(car.body(), v + Vec3::Y * HOP);
+            self.hop(my, rot, debug);
         }
+    }
+
+    /// Подброс вверх — только с опоры (колесо на земле или корпус чего-то касается, днище тоже) и не чаще `HOP_PAUSE`:
+    /// в верхней точке подскока скорость ниже `MAX_SPEED_KMH`, и без этого кнопкой можно было взлетать (№273).
+    fn hop(&mut self, my: Vec3, rot: Quat, debug: bool) {
+        let car = &self.player.car;
+        if self.clock - self.unstuck_hop_at < HOP_PAUSE {
+            if debug {
+                eprintln!("выбраться: подброс был {:.1} с назад — нет", self.clock - self.unstuck_hop_at);
+            }
+            return;
+        }
+        if self.physics.wheels_on_ground(car) == 0 && !self.physics.car_hull_blocked(car, my, rot, TOUCH, 0.0) {
+            if debug {
+                eprintln!("выбраться: в воздухе — нет");
+            }
+            return;
+        }
+        let v = self.physics.car_velocity(car);
+        self.physics.set_car_linvel(car.body(), v + Vec3::Y * HOP);
+        self.unstuck_hop_at = self.clock;
     }
 
     /// Ближайшее место машины игрока, где корпус ничего не задевает: на месте (только перевёрнутой), потом кольцами через
