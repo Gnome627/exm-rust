@@ -78,13 +78,18 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
                         match rb.body_type {
                             RigidBodyType::Dynamic => {
                                 // Remove from the active kinematic set if it was there.
-                                if islands.active_kinematic_set.get(ids.active_set_id)
+                                // exm (№271): номер мог принадлежать динамическому списку — тогда поиском.
+                                let at = if islands.active_kinematic_set.get(ids.active_set_id)
                                     == Some(handle)
                                 {
-                                    islands.active_kinematic_set.swap_remove(ids.active_set_id);
-                                    final_action = Some(FinalAction::UpdateActiveKinematicSetId(
-                                        ids.active_set_id,
-                                    ));
+                                    Some(ids.active_set_id)
+                                } else {
+                                    islands.active_kinematic_set.iter().position(|h| h == handle)
+                                };
+                                if let Some(at) = at {
+                                    islands.active_kinematic_set.swap_remove(at);
+                                    final_action =
+                                        Some(FinalAction::UpdateActiveKinematicSetId(at));
                                 }
                             }
                             RigidBodyType::KinematicVelocityBased
@@ -222,15 +227,22 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
                         islands.rigid_body_removed(*handle, &ids, bodies);
                     }
                     FinalAction::UpdateActiveKinematicSetId(id) => {
+                        // exm (№271): номер — только телу этого вида, а не задержавшемуся в списке.
                         let active_set = &mut islands.active_kinematic_set;
                         if id < active_set.len() {
-                            bodies.index_mut_internal(active_set[id]).ids.active_set_id = id;
+                            let moved = bodies.index_mut_internal(active_set[id]);
+                            if moved.is_kinematic() {
+                                moved.ids.active_set_id = id;
+                            }
                         }
                     }
                     FinalAction::UpdateActiveDynamicSetId(id) => {
                         let active_set = &mut islands.active_dynamic_set;
                         if id < active_set.len() {
-                            bodies.index_mut_internal(active_set[id]).ids.active_set_id = id;
+                            let moved = bodies.index_mut_internal(active_set[id]);
+                            if !moved.is_kinematic() {
+                                moved.ids.active_set_id = id;
+                            }
                         }
                     }
                 };

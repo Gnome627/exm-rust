@@ -1356,6 +1356,10 @@ impl Physics {
             if link.id != 0 || self.bodies.get(chassis).map_or(true, |b| b.is_sleeping() || !b.is_dynamic()) {
                 continue;
             }
+            // После отрыва колеса (`drop_wheel`) rapier делит связь, и корень остатка — закреплённый, без степеней
+            // свободы; свободным его делает только начало шага. Привести корень к виду тела сейчас, иначе скорости
+            // корпуса легли бы на места колёс и за конец вектора (вылет при взрыве машины, №271).
+            mb.forward_kinematics(&self.bodies, false);
             for l in mb.links() {
                 let b = &mut self.bodies[l.rigid_body_handle()];
                 let (lin, ang) = (*b.linvel() * (1.0 - LINEAR_DAMPING * h), *b.angvel() * (1.0 - ANGULAR_DAMPING * h));
@@ -1377,6 +1381,9 @@ impl Physics {
             }
             let mut v = mb.generalized_velocity_mut();
             for (at, values) in coords {
+                if at + values.len() > v.len() {
+                    continue;
+                }
                 for (i, x) in values.into_iter().enumerate() {
                     v[at + i] = x;
                 }
@@ -3787,6 +3794,74 @@ mod tests {
         let Hit::Car(c) = hit else { panic!("луч в низ шасси попал не в машину") };
         // У Sml301 кабина шире шасси и тоже уходит ниже пола: сбоку первой встречается она.
         assert!(car.part_of(c).is_some(), "низ корпуса — не часть машины");
+    }
+
+    /// №271: оторванные взрывом колёса делят связь rapier, корень остатка до шага закреплён (0 степеней свободы).
+    /// Перенос скоростей перед шагом не должен выходить за вектор связи, а корпус — терять скорость.
+    #[test]
+    fn dropped_wheels_keep_multibody_consistent() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        // Машина побывала дальней (кинематика, №182) и вернулась в полную физику.
+        p.set_body_updating(car.body, false);
+        p.step(&mut [], &mut [&mut car]);
+        p.set_body_updating(car.body, true);
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let n = spec.wheels.len();
+        for dropped in 0..n {
+            p.bodies[car.body].set_linvel(Vector3::new(0.0, 0.0, 15.0), true);
+            p.drop_wheel(&mut car, dropped);
+            let stale = |p: &Physics| p.islands.active_kinematic_bodies().iter().chain(p.islands.active_dynamic_bodies()).any(|&b| p.bodies.get(b).is_none());
+            assert!(!stale(&p), "удалённое колесо {dropped} осталось в активных телах rapier");
+            p.step(&mut [], &mut [&mut car]);
+            let v = p.bodies[car.body].linvel().z;
+            assert!(v > 10.0, "корпус потерял скорость после отрыва колеса {dropped}: {v}");
+        }
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+    }
+
+    /// №271: машины банды появляются дальними (кинематика, №182), потом подъезжают — и взрыв отрывает колёса. rapier
+    /// оставлял колёса в списке кинематических тел (номер `active_set_id` один на оба списка), удалённое колесо
+    /// оставалось там, и следующий шаг падал (`interpolate_kinematic_velocities`).
+    #[test]
+    fn wheels_of_returned_far_cars_leave_kinematic_set() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut cars: Vec<Car> = (0..3).map(|i| p.add_car(&spec, Vec3::new(100.0 + 10.0 * i as f32, 2.0, 100.0), Quat::IDENTITY)).collect();
+        p.refresh_queries(true);
+        for c in &cars {
+            p.set_body_updating(c.body, false);
+        }
+        for _ in 0..3 {
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
+        for i in 0..cars.len() {
+            p.set_body_updating(cars[i].body, true);
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
+        for _ in 0..10 {
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
+        let stale = |p: &Physics| p.islands.active_kinematic_bodies().iter().any(|&b| p.bodies.get(b).map_or(true, |b| !b.is_kinematic()));
+        assert!(!stale(&p), "в списке кинематических — не кинематические тела");
+        for c in cars.iter_mut() {
+            for w in 0..spec.wheels.len() {
+                p.drop_wheel(c, w);
+            }
+        }
+        for _ in 0..5 {
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
     }
 
     /// Ручник при зажатых педалях и руле (`CMiracle3d::Controls`): после `SetThrottle` идёт
