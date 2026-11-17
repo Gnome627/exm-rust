@@ -1544,6 +1544,11 @@ impl Physics {
     /// стоит у ворот, пока мир идёт, — его не сдвинуть (`MULTYPLAYER-TODO.md`, «Синхронизация мира»).
     pub fn pin_car(&mut self, car: &Car, pinned: bool) {
         let kind = if pinned { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Dynamic };
+        // Звеном многозвенной связи может быть только подвижное тело (№270): закреплённая машина — без связи колёс,
+        // как замороженная дистанционной физикой (`set_body_updating`), иначе rapier падает на шаге (#113, сбор у выезда).
+        if pinned {
+            self.detach_wheels(car.body);
+        }
         for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
             if let Some(b) = self.bodies.get_mut(b) {
                 if b.body_type() != kind {
@@ -1552,6 +1557,9 @@ impl Physics {
                     b.set_body_type(kind, true);
                 }
             }
+        }
+        if !pinned {
+            self.attach_wheels(car.body);
         }
         self.static_version += 1;
     }
@@ -3828,6 +3836,35 @@ mod tests {
         for _ in 0..30 {
             p.step(&mut [], &mut [&mut car]);
         }
+    }
+
+    /// #113: хост в сети закрепляет свою машину (`pin_car`) у выезда, пока ждёт гостей, и у ворот города. С колёсами —
+    /// звеньями связи (№270) кинематическое колесо роняло шаг rapier («not at the root of a multibody must be dynamic»).
+    /// Закреплённая стоит, отпущенная едет на колёсах.
+    #[test]
+    fn pinned_car_steps_and_rejoins_wheels() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        for _ in 0..240 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let at = p.bodies[car.body].translation().y;
+        p.pin_car(&car, true);
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!((p.bodies[car.body].translation().y - at).abs() < 1e-4, "закреплённая сдвинулась");
+        p.pin_car(&car, false);
+        for _ in 0..60 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!(p.car_wheels[&car.body].iter().flatten().all(|w| w.joint.is_some()), "колёса не вернулись в связь");
+        let y = p.bodies[car.body].translation().y;
+        assert!((y - at).abs() < 0.05, "отпущенная провалилась или подлетела: {at} -> {y}");
     }
 
     /// №271: машины банды появляются дальними (кинематика, №182), потом подъезжают — и взрыв отрывает колёса. rapier
