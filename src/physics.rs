@@ -900,60 +900,6 @@ impl Physics {
                 }
             }
         }
-        // Ломаемые объекты: геомы модели (правка CR «Treecollisionfix», `BreakableObjectPrototypeInfo::RefreshFromXml`:
-        // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
-        // Сетку столкновений ломаемым не дают: `CollisionTrimeshAllowed` ни у одного прототипа нет. Отдельная группа
-        // столкновений — чтобы камера не дёргалась от каждого дерева между ней и машиной.
-        // Спящий ломаемый объект при постановке садится на землю (`BreakableObject::SetPositionSelf` → `GetGroundPos(pos,
-        // true)`: луч сверху по рельефу, дорогам и постройкам). Другие ломаемые луч не видит: `GetHeightWithCollisions`
-        // зовёт `TraceLine` с `dontCollideWithDynamic`, а он берёт из ячеек только объекты с битом 4 (`_SetStatic` —
-        // поселения), у ломаемых его нет (№131: записанные трижды в одну точку поддоны и ящики r4m2 у машины отца
-        // вставали столбиком, а у оригинала совпадают). `static_ray` группу ломаемых и так пропускает. Высоты в
-        // сцене записаны оригиналом, но CR местами сменил рельеф, и объекты висели в воздухе. Луч — не с 3000 м, как у
-        // `GetHeightWithCollisions`, а с 5 м над записанным местом: иначе бочки баррикады под кроной огромного дерева r3m1
-        // садились на ветви в 25 м над дорогой.
-        self.refresh_queries(true);
-        for (index, p) in level.placements.iter().enumerate() {
-            let Some(b) = p.breakable else { continue };
-            let mut pos = p.pos;
-            if !p.loose {
-                let top = pos.y + 5.0;
-                let best = self.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top + 100.0);
-                // Луч, начатый внутри скалы или постройки (касание сразу), места не знает — объект остаётся, где записан.
-                if let Some(t) = best.filter(|&t| t > 0.01) {
-                    let y = top - t;
-                    if (y - pos.y).abs() > 0.01 {
-                        pos.y = y;
-                        self.grounded.push(index);
-                    }
-                }
-            }
-            let place = iso(pos, p.rot);
-            let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
-            let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
-            let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
-            let model_shapes = !shapes.is_empty();
-            if shapes.is_empty() {
-                shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
-            }
-            // `GetBounds` — полные размеры первой формы (коробки); половина большей из X и Z — высота шарнира.
-            let hinge = shapes[0].0.as_cuboid().map_or(half.x.max(half.z), |c| c.half_extents.x.max(c.half_extents.z));
-            let colliders: Vec<ColliderHandle> = shapes
-                .into_iter()
-                .map(|(shape, local)| {
-                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).mass_properties(NO_MASS).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
-                    let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
-                    self.breakable_colliders.insert(handle, self.breakables.len());
-                    handle
-                })
-                .collect();
-            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, model_shapes, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
-            // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
-            if p.loose {
-                self.break_loose(self.breakables.len() - 1, false);
-            }
-        }
-
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
         // тоже отдельная сетка столкновений. Мосты из дорожных кусков держат машину именно так.
         // Следы на дорогах: номера после палитры тайлов, по одному на каждую текстуру следа наборов (по порядку имён).
@@ -1002,8 +948,62 @@ impl Physics {
                 count += 1;
             }
         }
-        // Дерево запросов — по всему неподвижному миру, с дорогами: перестройка выше (посадка ломаемых) их ещё не знала,
-        // а до первого шага физики (там `refresh_queries(false)`) лучи ставят машины — прибытие с другой карты
+
+        // Ломаемые объекты: геомы модели (правка CR «Treecollisionfix», `BreakableObjectPrototypeInfo::RefreshFromXml`:
+        // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
+        // Сетку столкновений ломаемым не дают: `CollisionTrimeshAllowed` ни у одного прототипа нет. Отдельная группа
+        // столкновений — чтобы камера не дёргалась от каждого дерева между ней и машиной.
+        // Спящий ломаемый объект при постановке садится на землю (`BreakableObject::SetPositionSelf` → `GetGroundPos(pos,
+        // true)`: луч сверху по рельефу, дорогам и постройкам). Другие ломаемые луч не видит: `GetHeightWithCollisions`
+        // зовёт `TraceLine` с `dontCollideWithDynamic`, а он берёт из ячеек только объекты с битом 4 (`_SetStatic` —
+        // поселения), у ломаемых его нет (№131: записанные трижды в одну точку поддоны и ящики r4m2 у машины отца
+        // вставали столбиком, а у оригинала совпадают). `static_ray` группу ломаемых и так пропускает. Высоты в
+        // сцене записаны оригиналом, но CR местами сменил рельеф, и объекты висели в воздухе. Луч — не с 3000 м, как у
+        // `GetHeightWithCollisions`, а с 5 м над записанным местом: иначе бочки баррикады под кроной огромного дерева r3m1
+        // садились на ветви в 25 м над дорогой. Дороги — выше, до этой перестройки дерева: прежде они ставились после
+        // посадки, луч их не видел, и ломаемые на полотне садились на рельеф под ним — в дорогу на 0,2–0,4 м (№278).
+        self.refresh_queries(true);
+        for (index, p) in level.placements.iter().enumerate() {
+            let Some(b) = p.breakable else { continue };
+            let mut pos = p.pos;
+            if !p.loose {
+                let top = pos.y + 5.0;
+                let best = self.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top + 100.0);
+                // Луч, начатый внутри скалы или постройки (касание сразу), места не знает — объект остаётся, где записан.
+                if let Some(t) = best.filter(|&t| t > 0.01) {
+                    let y = top - t;
+                    if (y - pos.y).abs() > 0.01 {
+                        pos.y = y;
+                        self.grounded.push(index);
+                    }
+                }
+            }
+            let place = iso(pos, p.rot);
+            let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
+            let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
+            let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
+            let model_shapes = !shapes.is_empty();
+            if shapes.is_empty() {
+                shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
+            }
+            // `GetBounds` — полные размеры первой формы (коробки); половина большей из X и Z — высота шарнира.
+            let hinge = shapes[0].0.as_cuboid().map_or(half.x.max(half.z), |c| c.half_extents.x.max(c.half_extents.z));
+            let colliders: Vec<ColliderHandle> = shapes
+                .into_iter()
+                .map(|(shape, local)| {
+                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).mass_properties(NO_MASS).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+                    let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
+                    self.breakable_colliders.insert(handle, self.breakables.len());
+                    handle
+                })
+                .collect();
+            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, model_shapes, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
+            // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
+            if p.loose {
+                self.break_loose(self.breakables.len() - 1, false);
+            }
+        }
+        // Дерево запросов — по всему неподвижному миру, с ломаемыми на посаженных местах: до первого шага физики (там `refresh_queries(false)`) лучи ставят машины — прибытие с другой карты
         // (`Drive::arrive` → `put_on_ground`) вставало на рельеф под полотном, колёсами в асфальт (№155).
         self.refresh_queries(true);
         count
@@ -3758,6 +3758,35 @@ mod tests {
         }
     }
 
+    /// №278: ломаемый на дороге садится на полотно (`GetGroundPos` видит дороги), а не на рельеф под ним. Луч посадки
+    /// шёл до того, как дороги вставали в мир, — бочки и ящики на дорогах стояли в полотне на его толщину.
+    #[test]
+    fn breakables_on_roads_stand_on_the_road() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let level = Level::load(&game, "r3m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        let road_only = |h: ColliderHandle, _: &Collider| physics.roads.contains(&h);
+        let (mut on_road, mut sunk) = (0, Vec::new());
+        for (i, p) in level.placements.iter().enumerate().filter(|(_, p)| p.breakable.is_some() && !p.loose) {
+            let Some(place) = physics.breakable_place(i) else { continue };
+            let at = place.w_axis.truncate();
+            let ray = Ray::new(Point3::new(at.x, at.y + 3.0, at.z), Vector3::new(0.0, -1.0, 0.0));
+            let Some((_, t)) = physics.q_cast_ray(&ray, 6.0, true, QueryFilter::default().predicate(&road_only)) else { continue };
+            let road = at.y + 3.0 - t;
+            // Полотно выше рельефа — объект над дорогой, а не дорога под мостом или в стороне.
+            if road < level.terrain.height(at.x, at.z) + 0.05 || (road - p.pos.y).abs() > 1.0 {
+                continue;
+            }
+            on_road += 1;
+            if at.y < road - 0.02 {
+                sunk.push((p.object.clone(), road - at.y));
+            }
+        }
+        assert!(on_road > 0, "на r3m1 нет ломаемых на дорогах — тест ничего не проверяет");
+        assert!(sunk.is_empty(), "из {on_road} ломаемых на дорогах в полотне стоят: {sunk:?}");
+    }
+
     /// Невидимые стены `player_passmap.bin` на `r1m1`: читаются, держат машину игрока, а чужую пропускают. Машина ставится
     /// на проходимую клетку у стены и разгоняется в неё.
     #[test]
@@ -3939,6 +3968,57 @@ mod tests {
         assert!(p.car_wheels[&car.body].iter().flatten().all(|w| w.joint.is_some()), "колёса не вернулись в связь");
         let y = p.bodies[car.body].translation().y;
         assert!((y - at).abs() < 0.05, "отпущенная провалилась или подлетела: {at} -> {y}");
+    }
+
+    /// №278 на настоящем просёлке r3m2 (место из жалобы): колёса с номерами коллайдеров ниже дорог (после переезда
+    /// так выходит, когда скрипты убрали что-то из обстановки) не должны проседать в полотно сильнее обычного. До
+    /// правки широкой фазы колесо в такой паре было первым, rapier разворачивал касание, и в игре колёса уходили в
+    /// полотно до 0,18 м против 0,02.
+    #[test]
+    fn wheels_hold_r3m2_road_with_low_collider_numbers() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r3m2").unwrap();
+        let ural = crate::vehicle::build(&game, "UralForSale").unwrap();
+        let run = |free_low: bool| {
+            let mut p = Physics::new(&level.terrain);
+            p.add_statics(&game, &level);
+            let first_road = p.roads.iter().map(|r| r.into_raw_parts().0).min().unwrap();
+            if free_low {
+                let mut low: Vec<ColliderHandle> = p.solid_colliders.keys().copied().filter(|c| c.into_raw_parts().0 < first_road).collect();
+                low.sort_by_key(|c| c.into_raw_parts());
+                for c in low.into_iter().rev().take(20) {
+                    p.solid_colliders.remove(&c);
+                    p.colliders.remove(c, &mut p.islands, &mut p.bodies, false);
+                }
+                p.refresh_queries(true);
+            }
+            let (x, z) = (2894.2, 186.4);
+            let ground = p.static_ray(Vec3::new(x, 1000.0, z), -Vec3::Y, 2000.0).map(|d| 1000.0 - d).unwrap();
+            let mut car = p.add_car(&ural, Vec3::new(x, ground + 1.6, z), Quat::from_xyzw(0.0, -0.799, 0.0, 0.602));
+            let below = p.car_wheels[&car.body].iter().flatten().filter(|w| w.collider.into_raw_parts().0 < first_road).count();
+            p.refresh_queries(true);
+            let input = Input { throttle: 0.5, ..Default::default() };
+            let mut deepest = 0.0f32;
+            for i in 0..420 {
+                p.step(&mut [(&mut car, input)], &mut []);
+                if i < 120 {
+                    continue;
+                }
+                for w in p.car_wheels[&car.body].iter().flatten() {
+                    for pair in p.narrow.contact_pairs_with(w.collider).filter(|c| c.has_any_active_contact) {
+                        for pt in pair.manifolds.iter().flat_map(|m| m.points.iter()) {
+                            deepest = deepest.min(pt.dist);
+                        }
+                    }
+                }
+            }
+            (below, deepest)
+        };
+        let (fresh, low) = (run(false), run(true));
+        println!("как после загрузки: колёс ниже дорог {}, глубже всего {:.3} м", fresh.0, fresh.1);
+        println!("как после переезда: колёс ниже дорог {}, глубже всего {:.3} м", low.0, low.1);
+        assert!(low.0 > 0, "колёса не встали номерами ниже дорог — тест ничего не проверяет");
+        assert!((low.1 - fresh.1).abs() < 0.005, "проседание колёс в дорогу зависит от номеров: {:.3} против {:.3} м", low.1, fresh.1);
     }
 
     /// №271: машины банды появляются дальними (кинематика, №182), потом подъезжают — и взрыв отрывает колёса. rapier
