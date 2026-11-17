@@ -1398,6 +1398,9 @@ impl Unit {
             return;
         }
         let place = physics.wheel_transforms(&self.car)[index];
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("колесо {index} {}", if speed.is_some() { "отлетело" } else { "взорвалось" });
+        }
         physics.drop_wheel(&mut self.car, index);
         let Some(speed) = speed else {
             self.wheels[index].fate = Fate::Gone;
