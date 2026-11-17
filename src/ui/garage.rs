@@ -1358,7 +1358,9 @@ impl GarageView {
 fn service_label(ui: &Ui, game: &Game, world: &World, vehicle: i32, s: Service, obj: i32) -> (String, Option<PathBuf>) {
     let gun = |obj: i32| {
         let Some(e) = world.get(obj).filter(|e| crate::affix::GUN_CLASSES.contains(&e.class.as_str()) || e.class == "CompoundGun") else { return (String::new(), None) };
-        let name = ui.model_names.get(&e.prototype).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| e.prototype.clone());
+        // `GetPrototypeFullName`: ключи `model_names` — в нижнем регистре (бортовые `mrakSideGun` и спецоружие с
+        // заглавной выходили именем прототипа, #110).
+        let name = ui.model_names.get(&e.prototype.to_ascii_lowercase()).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| e.prototype.clone());
         // Значок составного — по типу стрельбы первой половинки (`CompoundGunPrototypeInfo::GetFiringType`).
         let fire = world.items.compound_parts(&e.prototype).first().map_or(e.prototype.as_str(), |(_, p)| p.as_str());
         (name, super::iteminfo::firing_type(game, fire).and_then(|t| ui.icon(t)))
@@ -1397,6 +1399,26 @@ fn on_screen(ui: &Ui, mut w: usize) -> bool {
         match ui.wnds[w].parent {
             Some(p) => w = p,
             None => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #110: строки перезарядки бортовых орудий и спецоружия (прототипы `hailSideGun`, `engineOilPusher` с заглавной
+    /// внутри) — полным именем из `model_names.xml`, как `GetPrototypeFullName`, а не именем прототипа.
+    #[test]
+    fn recharge_rows_use_full_names_for_mixed_case_prototypes() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut world = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
+        for proto in ["hailSideGun", "mrakSideGun", "engineOilPusher", "nailsPusher", "minePusher", "hornet01"] {
+            let gun = world.create(proto);
+            let want = ui.model_names.get(&proto.to_ascii_lowercase()).cloned().filter(|v| !v.is_empty()).expect(proto);
+            let (name, _) = service_label(&ui, &game, &world, -1, Service::Recharge, gun);
+            assert_eq!(name, want, "{proto}");
         }
     }
 }

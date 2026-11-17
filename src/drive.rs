@@ -35,6 +35,7 @@ mod netkeys;
 mod nodes;
 mod refit;
 mod distance;
+mod unstuck;
 pub use ghosts::{Ghost, NetRole};
 
 /// Состояния боя игрока (`Player::PlayerFightState`) и пауза после боя (`m_timeOfNoBattle`, 7 с).
@@ -1398,6 +1399,9 @@ impl Unit {
             return;
         }
         let place = physics.wheel_transforms(&self.car)[index];
+        if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
+            println!("колесо {index} {}", if speed.is_some() { "отлетело" } else { "взорвалось" });
+        }
         physics.drop_wheel(&mut self.car, index);
         let Some(speed) = speed else {
             self.wheels[index].fate = Fate::Gone;
@@ -2347,8 +2351,10 @@ pub struct Drive {
     day_mode: Option<(bool, bool)>,
     /// Смена на весь цикл: опоры, чьи лайтмапы и облака стоят в рендере, и опоры с долей, что ушли в постэффекты
     /// (`None` — после `Reload` погоды поставить заново).
-    smooth_drawn: Option<(usize, usize, usize)>,
-    smooth_posted: Option<((usize, usize, usize), f32)>,
+    smooth_drawn: Option<((usize, usize), (usize, usize))>,
+    smooth_posted: Option<(((usize, usize), (usize, usize)), f32)>,
+    /// Опция «Смена погоды» (`Settings::weather_change`, №279): на смене времени суток с шансом другая погода карты.
+    pub weather_change: bool,
     /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
     pub fov: f32,
     /// Опция «Деформация машин» (`Settings::deform`, `deform.rs`): сила вмятин, 0 — выключена.
@@ -2490,7 +2496,9 @@ pub struct Drive {
     traces: crate::traces::WheelTraces,
     /// Узлы ненастья (частицы и звук) и для какой погоды они заведены.
     rain_nodes: Vec<u64>,
-    rain_for: Option<usize>,
+    /// Узел звука ненастья (`soundName`) и эффект ненастья, чьи узлы стоят.
+    rain_sound: Option<u64>,
+    rain_for: Option<String>,
     trace_step: u64,
     wheel_hit_timer: HashMap<(physics::RigidBodyHandle, usize), f32>,
     /// Трассеры: концы, жизнь и тело машины стрелка. Узел трассера оригинала — ребёнок узла ствола
@@ -2605,6 +2613,8 @@ pub struct Drive {
     /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
     /// `GE_UNDER_ATTACK`; сколько раз машины ИИ заметили врага.
     clock: f64,
+    /// Когда кнопка «выбраться» последний раз подбросила машину (`clock`), №273.
+    unstuck_hop_at: f64,
     under_fire: Vec<(Who, Who)>,
     pub ai_shots: u32,
     /// Бой игрока для музыки (`Player::m_playerFightState`, `m_prevPlayerFightState`, `m_timeOfNoBattle`):
@@ -2882,6 +2892,7 @@ impl Drive {
                 .unwrap_or(300.0),
             relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())),
             clock: 0.0,
+            unstuck_hop_at: f64::NEG_INFINITY,
             under_fire: Vec::new(),
             fight_state: FIGHT_NONE,
             fight_prev: FIGHT_NONE,
@@ -2967,6 +2978,7 @@ impl Drive {
             day_mode: None,
             smooth_drawn: None,
             smooth_posted: None,
+            weather_change: false,
             deform: crate::deform::POWER_DEFAULT as f32 / 100.0,
             fov: game.config_f32("fov", 90.0),
             cine_fov: game.config_f32("fov", 90.0),
@@ -2976,6 +2988,7 @@ impl Drive {
             splash_free: Vec::new(),
             traces: Default::default(),
             rain_nodes: Vec::new(),
+            rain_sound: None,
             rain_for: None,
             trace_step: 0,
             wheel_hit_timer: HashMap::new(),
@@ -3654,6 +3667,10 @@ impl Drive {
             // `66563` с номером 10 + время суток (`fm_sunrise`, `fm_day`, `fm_sunset`, `fm_night`).
             if let Some(w) = self.weather.as_mut() {
                 let changed = w.update_day_time(sh.world.time.list());
+                // Смена погоды (№279) — ступенью с временем суток, как у оригинала оно само.
+                if changed && self.weather_change && self.net.as_ref().is_none_or(|n| n.host) && w.roll(&mut sh.rand) {
+                    println!("смена погоды при выезде: {}", w.kind().name);
+                }
                 self.post_asks.extend(w.post_asks());
                 self.smooth_posted = None;
                 if changed {
@@ -4275,32 +4292,19 @@ impl Drive {
         self.unstuck = true;
     }
 
-    /// `_GetOutOfDifficlultPlaceInternal`: ближайшее свободное место для шара машины (`GetValidPosition` без себя);
-    /// перевёрнутую (верх ниже −0,2) или сдвинутую дальше метра машину ставят туда на землю.
-    fn get_out_of_difficult_place(&mut self, level: &Level) {
-        let place = self.physics.car_transform(&self.player.car);
-        let my = place.w_axis.truncate();
-        let radius = self.player.radius;
-        let taken: Vec<pilot::Obstacle> = match self.script.as_ref() {
-            Some(s) => {
-                let sh = s.shared.borrow();
-                collect_obstacles(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world).into_iter().filter(|o| o.owner != Some(0)).collect()
-            }
-            None => Vec::new(),
-        };
-        let found = self.valid_position_obstacles(level, my, radius, &taken, true);
-        let overturned = place.y_axis.truncate().y < -0.2;
-        let pos = found.unwrap_or(my);
-        if (found.is_some() || overturned) && ((my.x - pos.x).hypot(my.z - pos.z) > 1.0 || overturned) {
-            self.put_on_ground(level, 0, pos);
-        }
-    }
-
     /// `Vehicle::SetGamePositionOnGround(pos, true, false)` машине по номеру связи (0 — игрок): высота точки не важна —
     /// земля под ней лучом сверху (`GetHeightWithCollisions`: с 3000 м, с постройками и дорогами), над ней — высота
     /// колеса (`hover_height`, без колёс — половина высоты машины), курс прежний, наклон — по нормали рельефа (`getNormal`).
     fn put_on_ground(&mut self, level: &Level, n: usize, pos: Vec3) {
-        let Some(unit) = self.unit_by_link(n) else { return };
+        let ground = self.physics.ground_for_vehicle(pos.x, pos.z).unwrap_or_else(|| level.terrain.height(pos.x, pos.z));
+        if let Some((body, at, rot)) = self.ground_pose(level, n, pos, ground) {
+            self.physics.place_car(body, at, rot);
+        }
+    }
+
+    /// Поза `put_on_ground` над опорой `ground`: тело машины, место и поворот (`None` — прежний).
+    fn ground_pose(&self, level: &Level, n: usize, pos: Vec3, ground: f32) -> Option<(physics::RigidBodyHandle, Vec3, Option<Quat>)> {
+        let unit = self.unit_by_link(n)?;
         let hover = unit.car.hover_height().unwrap_or(unit.size.y * 0.5);
         let h = |x: f32, z: f32| level.terrain.height(x, z);
         let normal = Vec3::new(h(pos.x - 1.0, pos.z) - h(pos.x + 1.0, pos.z), 2.0, h(pos.x, pos.z - 1.0) - h(pos.x, pos.z + 1.0)).normalize();
@@ -4311,7 +4315,6 @@ impl Drive {
             let z = projected.normalize();
             Quat::from_mat3(&Mat3::from_cols(normal.cross(z), normal, z))
         });
-        let ground = self.physics.ground_for_vehicle(pos.x, pos.z).unwrap_or_else(|| level.terrain.height(pos.x, pos.z));
         let body = unit.car.body();
         // Высота — как у оригинала (колесо + 0,1 м над опорой в точке), без прежнего метра запаса (issue #45): он ронял
         // машину в катсценах, а тягач с прицепом гремел о землю (решение пользователя 03.11.2026, #78). Опора по правилу
@@ -4330,7 +4333,7 @@ impl Drive {
                 self.physics.ray_distance(&unit.car, top, -Vec3::Y, 2.0 * r).map(|d| 2.0 * r - d)
             })
             .fold(0.0f32, f32::max);
-        self.physics.place_car(body, at + Vec3::Y * lift, rot);
+        Some((body, at + Vec3::Y * lift, rot))
     }
 
     /// Машина игрока едет по внешнему пути (`bIsMovingAlongExternalPath`): клавиши её не ведут.
@@ -7462,31 +7465,40 @@ impl Drive {
     /// `servers.xml` карт `S_THUNDER` записан без файла), здесь звуки берутся из `sounds.xml` — по просьбе пользователя
     /// гром звучит.
     fn sync_inclement(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
-        let current = self.weather.as_ref().map(|w| w.current);
-        if self.rain_for != current {
-            for key in std::mem::take(&mut self.rain_nodes) {
+        let rain = self.weather.as_ref().and_then(|w| w.rain()).map(|(inc, share)| (inc.clone(), share));
+        let effect = rain.as_ref().map(|(inc, _)| inc.effect.clone());
+        if self.rain_for != effect {
+            for key in std::mem::take(&mut self.rain_nodes).into_iter().chain(self.rain_sound.take()) {
                 renderer.remove_node(key);
             }
-            self.rain_for = current;
-            if let Some(inc) = self.weather.as_ref().and_then(|w| w.kind().inclement.clone()) {
+            self.rain_for = effect;
+        }
+        if let Some((inc, share)) = rain {
+            let at = renderer.screen_ray(0.5, 0.0).map(|(eye, finger)| Mat4::from_translation(eye + finger * inc.distance.clamp(0.0, 100.0)));
+            if self.rain_nodes.is_empty() && self.rain_sound.is_none() {
+                let start = at.unwrap_or(Mat4::IDENTITY);
                 if renderer.has_effect(&inc.effect) {
-                    for _ in 0..inc.density {
-                        self.rain_nodes.push(renderer.start_node(game, &inc.effect, Mat4::IDENTITY));
-                    }
+                    self.rain_nodes = (0..inc.density).map(|_| renderer.start_node(game, &inc.effect, start)).collect();
                 }
                 if renderer.has_effect(&inc.sound) {
-                    self.rain_nodes.push(renderer.start_node(game, &inc.sound, Mat4::IDENTITY));
+                    self.rain_sound = Some(renderer.start_node(game, &inc.sound, start));
+                }
+            }
+            // Сила дождя (смена погоды, №279): долей рождения капель и громкостью звука; без смены — 1, как у оригинала.
+            for &key in &self.rain_nodes {
+                renderer.node_density(key, share);
+            }
+            if let Some(key) = self.rain_sound {
+                renderer.node_volume(key, share);
+            }
+            if let Some(at) = at {
+                for &key in self.rain_nodes.iter().chain(&self.rain_sound) {
+                    renderer.move_node(key, at);
                 }
             }
         }
         let Some(w) = self.weather.as_mut() else { return };
         w.screen_width = renderer.width();
-        if let (Some(inc), Some((eye, finger))) = (w.kind().inclement.as_ref(), renderer.screen_ray(0.5, 0.0)) {
-            let at = Mat4::from_translation(eye + finger * inc.distance.clamp(0.0, 100.0));
-            for &key in &self.rain_nodes {
-                renderer.move_node(key, at);
-            }
-        }
         let lightning = std::mem::take(&mut w.lightning);
         if lightning.is_empty() {
             return;
@@ -7513,9 +7525,14 @@ impl Drive {
         let sh = &mut *sh;
         // Сеть: погода хоста (итог сюжета) у гостя — как у хоста.
         if let Some(i) = sh.net_weather.take().filter(|&i| i != w.current) {
-            w.set_active(i);
-            w.update_day_time(sh.world.time.list());
-            self.post_asks.extend(w.post_asks());
+            // Посреди плавной смены (смена погоды хоста, №279) — без сброса перехода.
+            if w.fade() < 1.0 {
+                w.switch(i);
+            } else {
+                w.set_active(i);
+                w.update_day_time(sh.world.time.list());
+                self.post_asks.extend(w.post_asks());
+            }
             self.smooth_posted = None;
             println!("погода хоста: {}", w.kind().name);
         }
@@ -7541,6 +7558,8 @@ impl Drive {
         // плавной смене загрузка сразу ставит время суток по часам, без перехода и сообщения: иначе сейв в городе под утро
         // начинал с «Наступило утро» и перехода от ночи (№54).
         let dynamic = self.net.is_some() || self.day_cycle;
+        // Смена погоды (№279) — у одиночной игры и хоста; гостю погоду шлёт хост (`net_weather`).
+        let roll = self.weather_change && self.net.as_ref().is_none_or(|n| n.host);
         if std::mem::take(&mut w.from_save) {
             let changed = dynamic && w.update_day_time(sh.world.time.list());
             // `LoadWeatherStateFromXMLNode`: постэффекты заново и последовательность времени суток сейва — всегда. Без
@@ -7556,7 +7575,14 @@ impl Drive {
         }
         // «Постоянная смена времени суток» (issue #72): вид по часам между серединами периодов, переход на весь цикл.
         // Флажок доступен только при включённой динамической (в сети она идёт и без флажка — тогда смена обычная).
+        let pair = w.smooth().map(|s| (s.a, s.b));
         w.set_smooth((self.day_cycle && self.day_smooth).then(|| sh.world.time.day_seconds()));
+        // Смена погоды на весь цикл — на следующей паре опор (не на скачке часов), там вид — опора `a`: за
+        // `FADE_SECONDS`, как в плавной смене (`Smooth::blend`).
+        let next = pair.zip(w.smooth()).is_some_and(|((a, b), s)| s.a != a && s.a == b);
+        if roll && next && w.roll(&mut sh.rand) {
+            println!("t={:.1} с: смена погоды на весь цикл: {}", self.clock, w.kinds[w.current].name);
+        }
         // Смена опций в настройках — сразу верный вид (решение пользователя 03.11.2026, №122): при динамической — время
         // суток по часам без перехода и сообщения, солнце, лайтмап и постэффекты погоды заново; без неё метка остаётся.
         // Раньше вид доходил до верного только переходом, со сменой суток, въездом в город или загрузкой.
@@ -7573,6 +7599,10 @@ impl Drive {
             println!("t={:.1} с: опции времени суток: динамическая {}, постоянная {} — {}", self.clock, mode.0, mode.1, ["восход", "день", "закат", "ночь"][w.day_time]);
         }
         if dynamic && w.fade_day_time(sh.world.time.list()) {
+            // Смена погоды в плавной смене: переход уже начат от того, что видно, — к новой погоде.
+            if roll && w.smooth().is_none() && w.roll(&mut sh.rand) {
+                println!("t={:.1} с: смена погоды: {}", self.clock, w.kind().name);
+            }
             // Постэффекты погоды — тоже переходом; в городе их не трогать (там плёнка города), при выезде погода
             // перезапускает их сама (`leave_town`). В смене на весь цикл они идут по доле опор (ниже).
             if self.in_town.is_none() && w.smooth().is_none() {
@@ -7587,22 +7617,24 @@ impl Drive {
         // (за период — меньше секунды настоящего времени на шаг), чтобы не слать просьбу каждый шаг.
         if let Some(s) = w.smooth().filter(|_| self.in_town.is_none()) {
             use crate::posteffects::Ask;
-            let key = (s.kind, s.a, s.b);
-            let names = &w.kind().post_effects;
+            // Смена погоды (№279) — те же два постэффекта: опоры `a` прежней и новой погоды (`Smooth::slots`).
+            let (from, to, share) = s.slots();
+            let key = (from, to);
+            let name = |(k, d): (usize, usize)| &w.kinds[k].post_effects[d];
             match self.smooth_posted {
                 Some((k, t)) if k == key => {
-                    if (s.t - t).abs() >= 0.002 {
-                        self.post_asks.push(Ask::GlideAt(s.t));
-                        self.smooth_posted = Some((key, s.t));
+                    if (share - t).abs() >= 0.002 {
+                        self.post_asks.push(Ask::GlideAt(share));
+                        self.smooth_posted = Some((key, share));
                     }
                 }
                 posted => {
-                    if !posted.is_some_and(|((k, _, b), _)| k == s.kind && b == s.a) {
-                        self.post_asks.extend(crate::posteffects::weather(&names[s.a]));
+                    if !posted.is_some_and(|((_, b), _)| b == from) {
+                        self.post_asks.extend(crate::posteffects::weather(name(from)));
                     }
-                    self.post_asks.push(Ask::Glide(names[s.b].clone(), u32::MAX));
-                    self.post_asks.push(Ask::GlideAt(s.t));
-                    self.smooth_posted = Some((key, s.t));
+                    self.post_asks.push(Ask::Glide(name(to).clone(), u32::MAX));
+                    self.post_asks.push(Ask::GlideAt(share));
+                    self.smooth_posted = Some((key, share));
                 }
             }
         }
@@ -7618,22 +7650,24 @@ impl Drive {
         if let Some(s) = w.smooth() {
             // Смена на весь цикл (issue #72): лайтмап и облака опоры `a` — прежние, опоры `b` — новые, их смешивает
             // доля. Следующая пара сдвигает `b` в прежние; иначе (загрузка, другая погода, скачок часов) — обе заново.
-            let key = (s.kind, s.a, s.b);
+            // Пока идёт смена погоды (№279) — опора `a` прежней и новой погоды (`Smooth::slots`).
+            let (from, to, _) = s.slots();
+            let key = (from, to);
             if self.smooth_drawn != Some(key) {
-                let next = self.smooth_drawn.is_some_and(|(k, _, b)| k == s.kind && b == s.a);
+                let next = self.smooth_drawn.is_some_and(|(_, b)| b == from);
                 let dome = self.sky_dome_base / w.kind().sky_dome_factor;
                 if !next {
-                    if let Some(path) = w.lightmap_at(&level.dir, s.a) {
+                    if let Some(path) = w.lightmap_at(&level.dir, from.0, from.1) {
                         renderer.set_lightmap(&path);
                     }
-                    if let Some(path) = w.clouds_at(game, s.a) {
+                    if let Some(path) = w.clouds_at(game, from.0, from.1) {
                         renderer.set_clouds(&path, dome, false);
                     }
                 }
-                if let Some(path) = w.lightmap_at(&level.dir, s.b) {
+                if let Some(path) = w.lightmap_at(&level.dir, to.0, to.1) {
                     renderer.fade_lightmap(&path);
                 }
-                if let Some(path) = w.clouds_at(game, s.b) {
+                if let Some(path) = w.clouds_at(game, to.0, to.1) {
                     renderer.set_clouds(&path, dome, true);
                 }
                 self.smooth_drawn = Some(key);
@@ -7677,13 +7711,13 @@ impl Drive {
             map_sun: w.map_sun_dir(),
             shadows,
             shadow_transparency,
-            fog_reduce: w.kind().reduce,
+            fog_reduce: w.fog_reduce(),
             clouds_offset: w.clouds_drawn(self.physics.render_alpha),
             stars: w.stars_alpha(),
             fade: w.fade(),
             shadow_presence: w.shadow_presence(),
             lamp_glow: w.lamp_glow(),
-            inclement: w.kind().inclement.is_some(),
+            inclement: w.rain().map_or(0.0, |(_, share)| share),
         });
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
         // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
@@ -8455,7 +8489,13 @@ impl Drive {
                     key: (key, t.wheel), point: t.point,
                     direction: glam::Vec2::new(t.velocity.x, t.velocity.z), width: t.width,
                 });
-                let hull = self.physics.hull_touches(&u.car).into_iter().map(move |t| crate::render::grasspress::Contact {
+                // Колесо, подпрыгнувшее на кочке, траву под собой не отпускает (№277): иначе колея шла пунктиром.
+                let lifted = self.physics.wheels_near_terrain(&u.car, crate::render::grasspress::REACH).into_iter()
+                    .map(move |(wheel, point, v, width)| crate::render::grasspress::Contact {
+                        key: (key, wheel), point, direction: glam::Vec2::new(v.x, v.z), width,
+                    });
+                let wheels = wheels.chain(lifted);
+                let hull =self.physics.hull_touches(&u.car).into_iter().map(move |t| crate::render::grasspress::Contact {
                     key: (key, usize::MAX - t.spot), point: t.point,
                     direction: glam::Vec2::new(t.velocity.x, t.velocity.z), width: t.width,
                 });

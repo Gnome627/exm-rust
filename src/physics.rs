@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use crate::vehicle::{Engine, VehicleSpec};
 #[path = "physics/distance.rs"]
 mod distance;
+#[path = "physics/unstuck.rs"]
+mod unstuck;
 
 /// Передаточные числа пяти передач (`Vehicle::GEAR_RATIOS`).
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
@@ -490,10 +492,17 @@ impl PhysicsHooks for Hooks<'_> {
 /// крепления (`Vehicle::_AdjustWheel` каждый шаг), вдоль «вверх» корпуса ходит на пружине подвески (`SuspensionCFM`,
 /// `SuspensionERP`), руль поворачивает его вокруг «вверх» (`_TurnWheelByAngle`), вокруг своей оси оно крутится
 /// свободно, а мотор (`dParamVel2`, `dParamFMax2`) гонит его к оборотам двигателя.
+///
+/// Шарнир — звено многозвенной связи rapier (корпус — корень, колёса — звенья): запертые оси не догоняются
+/// решателем, а исключены из движения совсем, и связь держится при любом соотношении масс и плеч. Шарниры-ограничения
+/// при колесе на плече 120 м и корпусе с почти нулевой инерцией (`HQVehicle01` ARMADA) раскачивались и разносили
+/// машину (№270). У замороженной машины (`set_body_updating`) шарнира нет — `None`.
 struct WheelBody {
     body: RigidBodyHandle,
     collider: ColliderHandle,
-    joint: ImpulseJointHandle,
+    joint: Option<MultibodyJointHandle>,
+    /// Шарнир колеса — им колесо снова крепится после заморозки.
+    data: GenericJoint,
     /// Точка крепления и поворот модели колеса в осях машины (`m_initialPos`, `m_initialRot`).
     mount: Mat4,
 }
@@ -891,60 +900,6 @@ impl Physics {
                 }
             }
         }
-        // Ломаемые объекты: геомы модели (правка CR «Treecollisionfix», `BreakableObjectPrototypeInfo::RefreshFromXml`:
-        // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
-        // Сетку столкновений ломаемым не дают: `CollisionTrimeshAllowed` ни у одного прототипа нет. Отдельная группа
-        // столкновений — чтобы камера не дёргалась от каждого дерева между ней и машиной.
-        // Спящий ломаемый объект при постановке садится на землю (`BreakableObject::SetPositionSelf` → `GetGroundPos(pos,
-        // true)`: луч сверху по рельефу, дорогам и постройкам). Другие ломаемые луч не видит: `GetHeightWithCollisions`
-        // зовёт `TraceLine` с `dontCollideWithDynamic`, а он берёт из ячеек только объекты с битом 4 (`_SetStatic` —
-        // поселения), у ломаемых его нет (№131: записанные трижды в одну точку поддоны и ящики r4m2 у машины отца
-        // вставали столбиком, а у оригинала совпадают). `static_ray` группу ломаемых и так пропускает. Высоты в
-        // сцене записаны оригиналом, но CR местами сменил рельеф, и объекты висели в воздухе. Луч — не с 3000 м, как у
-        // `GetHeightWithCollisions`, а с 5 м над записанным местом: иначе бочки баррикады под кроной огромного дерева r3m1
-        // садились на ветви в 25 м над дорогой.
-        self.refresh_queries(true);
-        for (index, p) in level.placements.iter().enumerate() {
-            let Some(b) = p.breakable else { continue };
-            let mut pos = p.pos;
-            if !p.loose {
-                let top = pos.y + 5.0;
-                let best = self.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top + 100.0);
-                // Луч, начатый внутри скалы или постройки (касание сразу), места не знает — объект остаётся, где записан.
-                if let Some(t) = best.filter(|&t| t > 0.01) {
-                    let y = top - t;
-                    if (y - pos.y).abs() > 0.01 {
-                        pos.y = y;
-                        self.grounded.push(index);
-                    }
-                }
-            }
-            let place = iso(pos, p.rot);
-            let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
-            let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
-            let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
-            let model_shapes = !shapes.is_empty();
-            if shapes.is_empty() {
-                shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
-            }
-            // `GetBounds` — полные размеры первой формы (коробки); половина большей из X и Z — высота шарнира.
-            let hinge = shapes[0].0.as_cuboid().map_or(half.x.max(half.z), |c| c.half_extents.x.max(c.half_extents.z));
-            let colliders: Vec<ColliderHandle> = shapes
-                .into_iter()
-                .map(|(shape, local)| {
-                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).mass_properties(NO_MASS).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
-                    let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
-                    self.breakable_colliders.insert(handle, self.breakables.len());
-                    handle
-                })
-                .collect();
-            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, model_shapes, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
-            // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
-            if p.loose {
-                self.break_loose(self.breakables.len() - 1, false);
-            }
-        }
-
         // Дороги и обрывы — той же геометрией, что на экране: в оригинале каждый кусок дороги
         // тоже отдельная сетка столкновений. Мосты из дорожных кусков держат машину именно так.
         // Следы на дорогах: номера после палитры тайлов, по одному на каждую текстуру следа наборов (по порядку имён).
@@ -993,8 +948,62 @@ impl Physics {
                 count += 1;
             }
         }
-        // Дерево запросов — по всему неподвижному миру, с дорогами: перестройка выше (посадка ломаемых) их ещё не знала,
-        // а до первого шага физики (там `refresh_queries(false)`) лучи ставят машины — прибытие с другой карты
+
+        // Ломаемые объекты: геомы модели (правка CR «Treecollisionfix», `BreakableObjectPrototypeInfo::RefreshFromXml`:
+        // ствол и крона дерева, а не коробка по всей высоте), а без них — коробка `Size` прототипа, стоящая на земле.
+        // Сетку столкновений ломаемым не дают: `CollisionTrimeshAllowed` ни у одного прототипа нет. Отдельная группа
+        // столкновений — чтобы камера не дёргалась от каждого дерева между ней и машиной.
+        // Спящий ломаемый объект при постановке садится на землю (`BreakableObject::SetPositionSelf` → `GetGroundPos(pos,
+        // true)`: луч сверху по рельефу, дорогам и постройкам). Другие ломаемые луч не видит: `GetHeightWithCollisions`
+        // зовёт `TraceLine` с `dontCollideWithDynamic`, а он берёт из ячеек только объекты с битом 4 (`_SetStatic` —
+        // поселения), у ломаемых его нет (№131: записанные трижды в одну точку поддоны и ящики r4m2 у машины отца
+        // вставали столбиком, а у оригинала совпадают). `static_ray` группу ломаемых и так пропускает. Высоты в
+        // сцене записаны оригиналом, но CR местами сменил рельеф, и объекты висели в воздухе. Луч — не с 3000 м, как у
+        // `GetHeightWithCollisions`, а с 5 м над записанным местом: иначе бочки баррикады под кроной огромного дерева r3m1
+        // садились на ветви в 25 м над дорогой. Дороги — выше, до этой перестройки дерева: прежде они ставились после
+        // посадки, луч их не видел, и ломаемые на полотне садились на рельеф под ним — в дорогу на 0,2–0,4 м (№278).
+        self.refresh_queries(true);
+        for (index, p) in level.placements.iter().enumerate() {
+            let Some(b) = p.breakable else { continue };
+            let mut pos = p.pos;
+            if !p.loose {
+                let top = pos.y + 5.0;
+                let best = self.static_ray(Vec3::new(pos.x, top, pos.z), -Vec3::Y, top + 100.0);
+                // Луч, начатый внутри скалы или постройки (касание сразу), места не знает — объект остаётся, где записан.
+                if let Some(t) = best.filter(|&t| t > 0.01) {
+                    let y = top - t;
+                    if (y - pos.y).abs() > 0.01 {
+                        pos.y = y;
+                        self.grounded.push(index);
+                    }
+                }
+            }
+            let place = iso(pos, p.rot);
+            let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
+            let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
+            let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
+            let model_shapes = !shapes.is_empty();
+            if shapes.is_empty() {
+                shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
+            }
+            // `GetBounds` — полные размеры первой формы (коробки); половина большей из X и Z — высота шарнира.
+            let hinge = shapes[0].0.as_cuboid().map_or(half.x.max(half.z), |c| c.half_extents.x.max(c.half_extents.z));
+            let colliders: Vec<ColliderHandle> = shapes
+                .into_iter()
+                .map(|(shape, local)| {
+                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).mass_properties(NO_MASS).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+                    let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
+                    self.breakable_colliders.insert(handle, self.breakables.len());
+                    handle
+                })
+                .collect();
+            self.breakables.push(BreakableBody { body: None, colliders, place, half, hinge, model_shapes, placement: index, critical_energy: b.critical_energy, broken: false, removed: false, mass: b.mass, destroyable: b.destroyable, radius: b.intersection, joint: None, loose_steps: 0 });
+            // Сорванный в сейве лежит, где лежал: шарнира у него уже нет (`DoTouch`), провода с него уже оборваны.
+            if p.loose {
+                self.break_loose(self.breakables.len() - 1, false);
+            }
+        }
+        // Дерево запросов — по всему неподвижному миру, с ломаемыми на посаженных местах: до первого шага физики (там `refresh_queries(false)`) лучи ставят машины — прибытие с другой карты
         // (`Drive::arrive` → `put_on_ground`) вставало на рельеф под полотном, колёсами в асфальт (№155).
         self.refresh_queries(true);
         count
@@ -1303,6 +1312,87 @@ impl Physics {
         self.spaces.remove(&chassis);
     }
 
+    /// Прикрепить колёса машины к корпусу шарнирами многозвенной связи (`WheelBody`). Затухание связи — своё у каждого
+    /// тела, как у оригинала (`sync_wheel_joints`), поэтому собственное затухание связи rapier снято.
+    fn attach_wheels(&mut self, chassis: RigidBodyHandle) {
+        if !self.bodies.get(chassis).is_some_and(|b| b.is_dynamic()) {
+            return;
+        }
+        let Some(ws) = self.car_wheels.get_mut(&chassis) else { return };
+        for w in ws.iter_mut().flatten().filter(|w| w.joint.is_none()) {
+            w.joint = self.multibody_joints.insert(chassis, w.body, w.data, true);
+        }
+        if let Some(link) = self.multibody_joints.rigid_body_link(chassis).copied() {
+            if let Some(mb) = self.multibody_joints.get_multibody_mut(link.multibody) {
+                mb.set_self_contacts_enabled(false);
+                mb.damping_mut().fill(0.0);
+            }
+        }
+    }
+
+    /// Снять шарниры колёс (машина заморожена): звеном связи может быть только подвижное тело.
+    fn detach_wheels(&mut self, chassis: RigidBodyHandle) {
+        let Some(ws) = self.car_wheels.get_mut(&chassis) else { return };
+        for w in ws.iter_mut().flatten() {
+            if let Some(j) = w.joint.take() {
+                self.multibody_joints.remove(j, false);
+            }
+        }
+    }
+
+    /// Шарнир колеса для руля и мотора.
+    fn wheel_joint(&mut self, joint: Option<MultibodyJointHandle>) -> Option<&mut GenericJoint> {
+        let (mb, link) = self.multibody_joints.get_mut(joint?)?;
+        Some(&mut mb.link_mut(link)?.joint.data)
+    }
+
+    /// Перед шагом: затухание каждого тела машины — как у оригинала (`dxStepBody`: скорость × (1 − затухание · шаг) до
+    /// интегрирования), и скорости, заданные телам напрямую (скрипт, телепорт, толчок взрыва), — в координаты связи:
+    /// корень — скорость корпуса, колесо — ход подвески вдоль «вверх» шарнира и вращение вокруг его оси. Скорость в
+    /// связи и есть то, что решатель продолжит; без переноса заданная телу скорость пропала бы.
+    fn sync_wheel_joints(&mut self) {
+        let h = self.params.dt;
+        for &chassis in self.car_wheels.keys() {
+            let Some(link) = self.multibody_joints.rigid_body_link(chassis).copied() else { continue };
+            let Some(mb) = self.multibody_joints.get_multibody_mut_internal(link.multibody) else { continue };
+            if link.id != 0 || self.bodies.get(chassis).map_or(true, |b| b.is_sleeping() || !b.is_dynamic()) {
+                continue;
+            }
+            // После отрыва колеса (`drop_wheel`) rapier делит связь, и корень остатка — закреплённый, без степеней
+            // свободы; свободным его делает только начало шага. Привести корень к виду тела сейчас, иначе скорости
+            // корпуса легли бы на места колёс и за конец вектора (вылет при взрыве машины, №271).
+            mb.forward_kinematics(&self.bodies, false);
+            for l in mb.links() {
+                let b = &mut self.bodies[l.rigid_body_handle()];
+                let (lin, ang) = (*b.linvel() * (1.0 - LINEAR_DAMPING * h), *b.angvel() * (1.0 - ANGULAR_DAMPING * h));
+                b.set_linvel(lin, false);
+                b.set_angvel(ang, false);
+            }
+            let mut coords = Vec::new();
+            for l in mb.links() {
+                let b = &self.bodies[l.rigid_body_handle()];
+                let Some(parent) = l.parent_id().and_then(|p| mb.link(p)) else {
+                    coords.push((0, [b.linvel().x, b.linvel().y, b.linvel().z, b.angvel().x, b.angvel().y, b.angvel().z].to_vec()));
+                    continue;
+                };
+                let p = &self.bodies[parent.rigid_body_handle()];
+                let frame = parent.local_to_world().rotation * l.joint().data.local_frame1.rotation;
+                let lin = frame.inverse() * (b.linvel() - p.linvel() - p.angvel().cross(&(b.center_of_mass() - p.center_of_mass())));
+                let ang = frame.inverse() * (b.angvel() - p.angvel());
+                coords.push((l.assembly_id(), vec![lin.y, ang.x]));
+            }
+            let mut v = mb.generalized_velocity_mut();
+            for (at, values) in coords {
+                if at + values.len() > v.len() {
+                    continue;
+                }
+                for (i, x) in values.into_iter().enumerate() {
+                    v[at + i] = x;
+                }
+            }
+        }
+    }
+
     /// Корпус разнесло взрывом: остова нет, тело остаётся на месте пустым и неподвижным.
     pub fn vanish_car(&mut self, car: &mut Car) {
         car.dead = true;
@@ -1454,6 +1544,11 @@ impl Physics {
     /// стоит у ворот, пока мир идёт, — его не сдвинуть (`MULTYPLAYER-TODO.md`, «Синхронизация мира»).
     pub fn pin_car(&mut self, car: &Car, pinned: bool) {
         let kind = if pinned { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Dynamic };
+        // Звеном многозвенной связи может быть только подвижное тело (№270): закреплённая машина — без связи колёс,
+        // как замороженная дистанционной физикой (`set_body_updating`), иначе rapier падает на шаге (#113, сбор у выезда).
+        if pinned {
+            self.detach_wheels(car.body);
+        }
         for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
             if let Some(b) = self.bodies.get_mut(b) {
                 if b.body_type() != kind {
@@ -1462,6 +1557,9 @@ impl Physics {
                     b.set_body_type(kind, true);
                 }
             }
+        }
+        if !pinned {
+            self.attach_wheels(car.body);
         }
         self.static_version += 1;
     }
@@ -1518,6 +1616,29 @@ impl Physics {
         out
     }
 
+    /// Колёса без касания земли, но не выше `reach` над рельефом (низ колеса; приминание травы, №277): номер колеса,
+    /// точка рельефа под ним, скорость и ширина. На кочках колёса машины отрываются на десятые доли секунды (Урал на
+    /// поле r1m2 — до 5 раз за 4 с дольше 0,25 с), а трава в 2–3 м высотой под ними всё равно лежит.
+    pub fn wheels_near_terrain(&self, car: &Car, reach: f32) -> Vec<(usize, Vec3, Vec3, f32)> {
+        let mut out = Vec::new();
+        let (Some(ws), Some(terrain)) = (self.car_wheels.get(&car.body), self.terrain) else { return out };
+        let Some(ground) = self.colliders.get(terrain) else { return out };
+        for (i, w) in ws.iter().enumerate() {
+            let Some(w) = w else { continue };
+            if self.narrow.contact_pairs_with(w.collider).any(|p| p.has_any_active_contact) {
+                continue;
+            }
+            let b = &self.bodies[w.body];
+            let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
+            let center = *b.translation();
+            let ray = Ray::new(Point::from(center), -Vector3::y());
+            let Some(t) = ground.shape().cast_ray(ground.position(), &ray, radius + reach, true) else { continue };
+            let point = ray.point_at(t);
+            let v = *b.linvel();
+            out.push((i, Vec3::new(point.x, point.y, point.z), Vec3::new(v.x, v.y, v.z), car.wheel_widths.get(i).copied().unwrap_or(radius)));
+        }
+        out
+    }
     /// Касания земли коробками корпуса (приминание травы любой частью машины, №193, решение
     /// пользователя 08.11.2026): каждая точка касания с рельефом (дорога не считается) со
     /// скоростью корпуса и поперечником коробки поперёк хода.
@@ -2071,6 +2192,10 @@ impl Physics {
         // Кинематические тела сохраняют геометрию вне интегратора. Они остаются в малом дереве
         // запросов: превращение дальних машин в static заставило бы пересобирать дерево всей карты.
         let want = if updating { RigidBodyType::Dynamic } else if car { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Fixed };
+        let roots: Vec<RigidBodyHandle> = std::iter::once(body).chain(trailer).collect();
+        if !updating {
+            roots.iter().for_each(|&r| self.detach_wheels(r));
+        }
         for body in bodies {
             if let Some(b) = self.bodies.get_mut(body) {
                 if b.body_type() != want {
@@ -2081,6 +2206,9 @@ impl Physics {
                     }
                 }
             }
+        }
+        if updating {
+            roots.iter().for_each(|&r| self.attach_wheels(r));
         }
     }
 
@@ -2187,13 +2315,13 @@ impl Physics {
     fn coast(&mut self, car: &mut Car, steer: f32, rotation: UnitQuaternion<f32>) {
         car.steer = steer;
         car.on_ground = 0;
-        let wheels: Vec<(usize, ColliderHandle, ImpulseJointHandle, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
+        let wheels: Vec<(usize, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
         for (i, collider, joint, mount) in wheels {
             let steering = car.wheels[i].1;
-            if let Some(j) = self.impulse_joints.get_mut(joint) {
-                j.data.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
-                j.data.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
-                j.data.set_motor_max_force(JointAxis::AngX, 0.0);
+            if let Some(j) = self.wheel_joint(joint) {
+                j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
+                j.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
+                j.set_motor_max_force(JointAxis::AngX, 0.0);
             }
             self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer * steering) * Vector3::x()));
             if self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact) {
@@ -2393,12 +2521,12 @@ impl Physics {
                 .motor_velocity(JointAxis::AngX, 0.0, f32::INFINITY)
                 .motor_max_force(JointAxis::AngX, 0.0)
                 .build();
-            let joint = self.impulse_joints.insert(body, wb, joint, true);
             self.spaces.insert(wb, body);
-            bodies.push(Some(WheelBody { body: wb, collider, joint, mount: wheel.mount }));
+            bodies.push(Some(WheelBody { body: wb, collider, joint: None, data: joint, mount: wheel.mount }));
             wheels.push((wheel.mount, wheel.steering));
         }
         self.car_wheels.insert(body, bodies);
+        self.attach_wheels(body);
         self.spaces.insert(body, body);
         Car {
             body,
@@ -2832,7 +2960,7 @@ impl Physics {
         // колёс — для прижима и доворота (`m_numWheelsTouchingGround`).
         car.on_ground = 0;
         let mut drags = Vec::new();
-        let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, ImpulseJointHandle, Mat4)> = self
+        let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self
             .car_wheels
             .get(&car.body)
             .map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.body, w.collider, w.joint, w.mount))).collect());
@@ -2843,10 +2971,10 @@ impl Physics {
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
             let max_torque = gear_ratio * torque * 1.8 / (driven * etalon) * MASS_SCALE;
             let spin = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
-            if let Some(j) = self.impulse_joints.get_mut(joint) {
-                j.data.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
-                j.data.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
-                j.data.set_motor_max_force(JointAxis::AngX, max_torque);
+            if let Some(j) = self.wheel_joint(joint) {
+                j.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
+                j.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
+                j.set_motor_max_force(JointAxis::AngX, max_torque);
             }
             // Ось колеса в мире (`Wheel::GetDirection`): ось X корпуса, повёрнутая рулём.
             self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), car.steer * steering) * Vector3::x()));
@@ -2971,6 +3099,7 @@ impl Physics {
                 &merged
             }
         };
+        self.sync_wheel_joints();
         let t = std::time::Instant::now();
         self.pipeline.step(
             &self.gravity,
@@ -3629,6 +3758,35 @@ mod tests {
         }
     }
 
+    /// №278: ломаемый на дороге садится на полотно (`GetGroundPos` видит дороги), а не на рельеф под ним. Луч посадки
+    /// шёл до того, как дороги вставали в мир, — бочки и ящики на дорогах стояли в полотне на его толщину.
+    #[test]
+    fn breakables_on_roads_stand_on_the_road() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let level = Level::load(&game, "r3m1").expect("карта");
+        let mut physics = Physics::new(&level.terrain);
+        physics.add_statics(&game, &level);
+        let road_only = |h: ColliderHandle, _: &Collider| physics.roads.contains(&h);
+        let (mut on_road, mut sunk) = (0, Vec::new());
+        for (i, p) in level.placements.iter().enumerate().filter(|(_, p)| p.breakable.is_some() && !p.loose) {
+            let Some(place) = physics.breakable_place(i) else { continue };
+            let at = place.w_axis.truncate();
+            let ray = Ray::new(Point3::new(at.x, at.y + 3.0, at.z), Vector3::new(0.0, -1.0, 0.0));
+            let Some((_, t)) = physics.q_cast_ray(&ray, 6.0, true, QueryFilter::default().predicate(&road_only)) else { continue };
+            let road = at.y + 3.0 - t;
+            // Полотно выше рельефа — объект над дорогой, а не дорога под мостом или в стороне.
+            if road < level.terrain.height(at.x, at.z) + 0.05 || (road - p.pos.y).abs() > 1.0 {
+                continue;
+            }
+            on_road += 1;
+            if at.y < road - 0.02 {
+                sunk.push((p.object.clone(), road - at.y));
+            }
+        }
+        assert!(on_road > 0, "на r3m1 нет ломаемых на дорогах — тест ничего не проверяет");
+        assert!(sunk.is_empty(), "из {on_road} ломаемых на дорогах в полотне стоят: {sunk:?}");
+    }
+
     /// Невидимые стены `player_passmap.bin` на `r1m1`: читаются, держат машину игрока, а чужую пропускают. Машина ставится
     /// на проходимую клетку у стены и разгоняется в неё.
     #[test]
@@ -3698,6 +3856,205 @@ mod tests {
         let Hit::Car(c) = hit else { panic!("луч в низ шасси попал не в машину") };
         // У Sml301 кабина шире шасси и тоже уходит ниже пола: сбоку первой встречается она.
         assert!(car.part_of(c).is_some(), "низ корпуса — не часть машины");
+    }
+
+    /// №271: оторванные взрывом колёса делят связь rapier, корень остатка до шага закреплён (0 степеней свободы).
+    /// Перенос скоростей перед шагом не должен выходить за вектор связи, а корпус — терять скорость.
+    #[test]
+    fn dropped_wheels_keep_multibody_consistent() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        // Машина побывала дальней (кинематика, №182) и вернулась в полную физику.
+        p.set_body_updating(car.body, false);
+        p.step(&mut [], &mut [&mut car]);
+        p.set_body_updating(car.body, true);
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let n = spec.wheels.len();
+        for dropped in 0..n {
+            p.bodies[car.body].set_linvel(Vector3::new(0.0, 0.0, 15.0), true);
+            p.drop_wheel(&mut car, dropped);
+            let stale = |p: &Physics| p.islands.active_kinematic_bodies().iter().chain(p.islands.active_dynamic_bodies()).any(|&b| p.bodies.get(b).is_none());
+            assert!(!stale(&p), "удалённое колесо {dropped} осталось в активных телах rapier");
+            p.step(&mut [], &mut [&mut car]);
+            let v = p.bodies[car.body].linvel().z;
+            assert!(v > 10.0, "корпус потерял скорость после отрыва колеса {dropped}: {v}");
+        }
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+    }
+
+    /// После №270 (колёса — звенья связи): всё, что делает с машиной бой и скрипты, не роняет шаг rapier и не
+    /// разносит машину — спрятать и вернуть, телепорт, перенос хода с колёсами, сцепка и отцепка, заморозка и
+    /// закрепление вперемешку, гибель, разнос корпуса, удаление.
+    #[test]
+    fn car_lifecycle_with_multibody_wheels() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let trailer_spec = crate::vehicle::build(&game, "MolokovozTrailer").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut a = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        let mut b = p.add_car(&spec, Vec3::new(120.0, 2.0, 100.0), Quat::IDENTITY);
+        let mut t = p.add_car(&trailer_spec, Vec3::new(100.0, 2.0, 90.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        let run = |p: &mut Physics, cars: &mut [&mut Car], n: usize| {
+            for _ in 0..n {
+                p.step(&mut [], cars);
+            }
+        };
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 120);
+        let rest = p.bodies[a.body].translation().y;
+        p.disable_car(&a);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 20);
+        p.enable_car(&a);
+        p.place_car(a.body, Vec3::new(140.0, 2.0, 100.0), Some(Quat::from_rotation_y(1.0)));
+        p.pin_car(&b, true);
+        p.set_body_updating(a.body, false);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 20);
+        p.set_body_updating(a.body, true);
+        p.pin_car(&b, false);
+        p.set_body_updating(a.body, false);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
+        p.set_body_updating(a.body, true);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 60);
+        let m = p.motion(&a);
+        p.set_motion(&mut a, &m, true);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 120);
+        let y = p.bodies[a.body].translation().y;
+        assert!((y - rest).abs() < 0.3, "машина после всего не стоит на колёсах: {rest} -> {y}");
+        for c in [&a, &b, &t] {
+            let v = p.bodies[c.body].linvel().norm();
+            assert!(v.is_finite() && v < 5.0, "машину разнесло: {v} м/с");
+        }
+        p.kill_car(&mut b, 1.0);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
+        p.vanish_car(&mut b);
+        run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
+        p.remove_car(&a);
+        run(&mut p, &mut [&mut b, &mut t], 10);
+    }
+
+    /// #113: хост в сети закрепляет свою машину (`pin_car`) у выезда, пока ждёт гостей, и у ворот города. С колёсами —
+    /// звеньями связи (№270) кинематическое колесо роняло шаг rapier («not at the root of a multibody must be dynamic»).
+    /// Закреплённая стоит, отпущенная едет на колёсах.
+    #[test]
+    fn pinned_car_steps_and_rejoins_wheels() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        for _ in 0..240 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let at = p.bodies[car.body].translation().y;
+        p.pin_car(&car, true);
+        for _ in 0..30 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!((p.bodies[car.body].translation().y - at).abs() < 1e-4, "закреплённая сдвинулась");
+        p.pin_car(&car, false);
+        for _ in 0..60 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!(p.car_wheels[&car.body].iter().flatten().all(|w| w.joint.is_some()), "колёса не вернулись в связь");
+        let y = p.bodies[car.body].translation().y;
+        assert!((y - at).abs() < 0.05, "отпущенная провалилась или подлетела: {at} -> {y}");
+    }
+
+    /// №278 на настоящем просёлке r3m2 (место из жалобы): колёса с номерами коллайдеров ниже дорог (после переезда
+    /// так выходит, когда скрипты убрали что-то из обстановки) не должны проседать в полотно сильнее обычного. До
+    /// правки широкой фазы колесо в такой паре было первым, rapier разворачивал касание, и в игре колёса уходили в
+    /// полотно до 0,18 м против 0,02.
+    #[test]
+    fn wheels_hold_r3m2_road_with_low_collider_numbers() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r3m2").unwrap();
+        let ural = crate::vehicle::build(&game, "UralForSale").unwrap();
+        let run = |free_low: bool| {
+            let mut p = Physics::new(&level.terrain);
+            p.add_statics(&game, &level);
+            let first_road = p.roads.iter().map(|r| r.into_raw_parts().0).min().unwrap();
+            if free_low {
+                let mut low: Vec<ColliderHandle> = p.solid_colliders.keys().copied().filter(|c| c.into_raw_parts().0 < first_road).collect();
+                low.sort_by_key(|c| c.into_raw_parts());
+                for c in low.into_iter().rev().take(20) {
+                    p.solid_colliders.remove(&c);
+                    p.colliders.remove(c, &mut p.islands, &mut p.bodies, false);
+                }
+                p.refresh_queries(true);
+            }
+            let (x, z) = (2894.2, 186.4);
+            let ground = p.static_ray(Vec3::new(x, 1000.0, z), -Vec3::Y, 2000.0).map(|d| 1000.0 - d).unwrap();
+            let mut car = p.add_car(&ural, Vec3::new(x, ground + 1.6, z), Quat::from_xyzw(0.0, -0.799, 0.0, 0.602));
+            let below = p.car_wheels[&car.body].iter().flatten().filter(|w| w.collider.into_raw_parts().0 < first_road).count();
+            p.refresh_queries(true);
+            let input = Input { throttle: 0.5, ..Default::default() };
+            let mut deepest = 0.0f32;
+            for i in 0..420 {
+                p.step(&mut [(&mut car, input)], &mut []);
+                if i < 120 {
+                    continue;
+                }
+                for w in p.car_wheels[&car.body].iter().flatten() {
+                    for pair in p.narrow.contact_pairs_with(w.collider).filter(|c| c.has_any_active_contact) {
+                        for pt in pair.manifolds.iter().flat_map(|m| m.points.iter()) {
+                            deepest = deepest.min(pt.dist);
+                        }
+                    }
+                }
+            }
+            (below, deepest)
+        };
+        let (fresh, low) = (run(false), run(true));
+        println!("как после загрузки: колёс ниже дорог {}, глубже всего {:.3} м", fresh.0, fresh.1);
+        println!("как после переезда: колёс ниже дорог {}, глубже всего {:.3} м", low.0, low.1);
+        assert!(low.0 > 0, "колёса не встали номерами ниже дорог — тест ничего не проверяет");
+        assert!((low.1 - fresh.1).abs() < 0.005, "проседание колёс в дорогу зависит от номеров: {:.3} против {:.3} м", low.1, fresh.1);
+    }
+
+    /// №271: машины банды появляются дальними (кинематика, №182), потом подъезжают — и взрыв отрывает колёса. rapier
+    /// оставлял колёса в списке кинематических тел (номер `active_set_id` один на оба списка), удалённое колесо
+    /// оставалось там, и следующий шаг падал (`interpolate_kinematic_velocities`).
+    #[test]
+    fn wheels_of_returned_far_cars_leave_kinematic_set() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut cars: Vec<Car> = (0..3).map(|i| p.add_car(&spec, Vec3::new(100.0 + 10.0 * i as f32, 2.0, 100.0), Quat::IDENTITY)).collect();
+        p.refresh_queries(true);
+        for c in &cars {
+            p.set_body_updating(c.body, false);
+        }
+        for _ in 0..3 {
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
+        for i in 0..cars.len() {
+            p.set_body_updating(cars[i].body, true);
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
+        for _ in 0..10 {
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
+        let stale = |p: &Physics| p.islands.active_kinematic_bodies().iter().any(|&b| p.bodies.get(b).map_or(true, |b| !b.is_kinematic()));
+        assert!(!stale(&p), "в списке кинематических — не кинематические тела");
+        for c in cars.iter_mut() {
+            for w in 0..spec.wheels.len() {
+                p.drop_wheel(c, w);
+            }
+        }
+        for _ in 0..5 {
+            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+        }
     }
 
     /// Ручник при зажатых педалях и руле (`CMiracle3d::Controls`): после `SetThrottle` идёт

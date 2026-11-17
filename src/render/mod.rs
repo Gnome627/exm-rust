@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod ripples;
+mod ocean;
 mod instances;
 mod shadow;
 mod bundle;
@@ -191,8 +192,9 @@ pub struct Look {
     pub shadow_presence: f32,
     /// Накал фонарей (`Weather::lamp_glow`): в плавной смене их свет разгорается и меркнет.
     pub lamp_glow: f32,
-    /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет.
-    pub inclement: bool,
+    /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет; доля — сила
+    /// ненастья при смене погоды (`Weather::rain`, №279), без смены — 0 или 1.
+    pub inclement: f32,
 }
 
 #[repr(C)]
@@ -683,7 +685,7 @@ pub struct Renderer {
     cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     cloud_skies: (vclouds::Sky, vclouds::Sky),
     show_stars: bool,
-    inclement: bool,
+    inclement: f32,
     sky_width: f32,
     sky_layout: wgpu::BindGroupLayout,
     /// Чем перестраивать привязку общих данных при смене лайтмапа.
@@ -1600,7 +1602,7 @@ impl Renderer {
         // Сглаживание по умолчанию; выбранное игроком рендер ставит в первом кадре (`set_samples`), когда окно отдаст опции.
         let samples = crate::graphics::Graphics::default().samples();
         let ssr = ssr::SsrPass::new(&device, samples);
-        let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&level.dir), &cascade_layout);
+        let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&game.root.join("data/maps").join(&level.name)), &cascade_layout);
         // Облака неба: текстура купола и карта плотности для теней от облаков (`cloudshadow.rs`); без облаков — белая
         // (тени от облаков тогда выключены силой 0).
         let clouds_tex = level.clouds.as_deref().map(|path| (path, dds::load(path)));
@@ -1829,7 +1831,8 @@ impl Renderer {
         match grass::load(game, &level.grass, &level.terrain, &level.roads) {
             Ok(kinds) => {
                 for kind in kinds {
-                    let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|model| {
+                    let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
+                        grasspress::mark_leaves(&mut model);
                         let radius = model_radius(&model);
                         factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
                     });
@@ -1960,7 +1963,7 @@ impl Renderer {
             cloud_paths,
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
             show_stars: false,
-            inclement: false,
+            inclement: 0.0,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
             sky_layout,
             globals_layout,
@@ -2698,7 +2701,7 @@ impl Renderer {
                 }
                 crate::effects::Event::Restart { key } => self.particles.restart(*key),
                 crate::effects::Event::Stop { key, immediate } => self.particles.stop(*key, *immediate),
-                crate::effects::Event::Move { .. } | crate::effects::Event::Attach { .. } | crate::effects::Event::Parent { .. } => {}
+                crate::effects::Event::Move { .. } | crate::effects::Event::Attach { .. } | crate::effects::Event::Parent { .. } | crate::effects::Event::Volume { .. } => {}
             }
         }
         if self.collect_effects {
@@ -2976,6 +2979,18 @@ impl Renderer {
         }
         if self.collect_effects {
             self.effect_events.push(crate::effects::Event::Move { key, at: at.w_axis.truncate() });
+        }
+    }
+
+    /// Доля рождения частиц узла `start_node` (сила дождя, №279).
+    pub fn node_density(&mut self, key: u64, density: f32) {
+        self.particles.set_density(key, density);
+    }
+
+    /// Громкость звука узла `start_node` (0…1; сила дождя, №279).
+    pub fn node_volume(&mut self, key: u64, volume: f32) {
+        if self.collect_effects {
+            self.effect_events.push(crate::effects::Event::Volume { key, volume });
         }
     }
 
@@ -3810,7 +3825,7 @@ impl Renderer {
         let horizon = (sun.y / 0.12).clamp(0.0, 1.0);
         let weather = self.globals.blend[2] * (1.0 - self.globals.blend[1]);
         let power = self.graphics.god_rays_power.clamp(crate::graphics::GOD_RAYS_MIN, crate::graphics::GOD_RAYS_MAX) as f32 * 0.01;
-        let strength = horizon * weather * power * if self.inclement { 0.35 } else { 1.0 };
+        let strength = horizon * weather * power * (1.0 - 0.65 * self.inclement);
         let light = Vec3::from_slice(&self.globals.diffuse[..3]);
         (strength > 0.001).then(|| (light / light.max_element().max(0.001), strength))
     }
@@ -3868,13 +3883,13 @@ impl Renderer {
         }
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
-        let refract_on = self.graphics.water_improved && self.water.has_surface();
+        let refract_on = self.graphics.water_improved() && self.water.has_surface();
         let refract_rect = refract_on
             .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
             .flatten();
         // Зеркальная сцена воды (`planar.rs`) нужна только там, где на экране вода: её читают по точке кадра, поэтому
         // нет воды в кадре — нет и прохода, а сам проход режется тем же прямоугольником (№196).
-        let water_plane = (self.graphics.water_improved && self.ssr_wanted() && refract_rect.is_some())
+        let water_plane = (self.graphics.water_improved() && self.ssr_wanted() && refract_rect.is_some())
             .then(|| self.water.plane(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3])).flatten();
         let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
         if water_plane.is_some() {
@@ -3893,7 +3908,7 @@ impl Renderer {
             .filter(|(_, (m, _))| m.instance_count == 1)
             .map(|(i, (m, w))| (i, *w, m.bounds));
         self.water.ripple_frame(&self.queue, camera, bodies, refract);
-        self.water.prepare(&self.queue, self.graphics.water_improved, water_plane, refract);
+        self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
         self.globals.forward = camera.forward().extend(0.0).into();
@@ -3946,10 +3961,8 @@ impl Renderer {
         // и под звёздами, а в смене на весь цикл — часами.
         let sun = if !self.graphics.sun {
             0.0
-        } else if self.inclement {
-            0.35
         } else {
-            1.0
+            1.0 - 0.65 * self.inclement
         };
         if self.graphics.samples() != self.samples {
             self.set_samples(self.graphics.samples());
@@ -3994,7 +4007,7 @@ impl Renderer {
         // Объёмный туман (№124): свет солнца в нём — как у лучей: нет теней погоды (ночь) или солнце под горизонтом —
         // нет, в ненастье втрое слабее, у горизонта гаснет.
         let sun_dir = self.sun_dir.normalize_or_zero();
-        let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * if self.inclement { 0.35 } else { 1.0 } } else { 0.0 };
+        let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * (1.0 - 0.65 * self.inclement) } else { 0.0 };
         // x — 0 оригинальный, 1 объёмный, 2 «Объёмный+» (сетка воздуха, №210).
         self.globals.fog_opts[0] = match self.graphics.fog {
             crate::graphics::Fog::Original => 0.0,
@@ -4067,57 +4080,39 @@ impl Renderer {
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
         // каскады не рисуются.
-        for (ci, ((layer, bind), cascade)) in self.shadow_layers.iter().zip(&self.cascade_binds).zip(&cascades).enumerate() {
-            if !redraw[ci] {
-                continue;
-            }
-            let cascade_clock = std::time::Instant::now();
-            let planes = side_planes(*cascade);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: layer,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
-            // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
-            let shown: Vec<shadow::Shown<'_>> = self
-                .models
-                .iter()
-                .filter(|m| m.casts_shadow && !m.thin_shadow)
-                .map(|m| (false, None, m))
-                .chain(self.dynamic.iter().enumerate().filter(|(_, m)| m.casts_shadow && !m.thin_shadow).map(|(h, m)| (false, Some(h), m)))
-                .chain(self.models.iter().filter(|m| m.thin_shadow && ci + 1 < cascades.len()).map(|m| (true, None, m)))
-                .map(|(thin, handle, m)| (thin, handle, m, visible_ranges(m, &planes, None)))
-                .filter(|(_, _, _, r)| !r.is_empty())
-                .collect();
-            let (bundle, draws, rebuilt, packing_ms) = self.shadow_bundles[ci].prepare(&self.device, &self.queue, bind,
-                [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline], &shown, &self.dynamic_world);
-            self.shadow_packing_prof += packing_ms;
-            self.shadow_draws += draws;
-            if rebuilt { self.shadow_bundle_builds += 1; } else { self.shadow_bundle_hits += 1; }
-            pass.execute_bundles(std::iter::once(bundle));
-            // execute_bundles сбрасывает состояние прохода; обрывы ниже рисуются обычными командами.
-            pass.set_bind_group(0, bind, &[]);
-            pass.set_pipeline(&self.shadow_pipeline);
-            pass.set_vertex_buffer(1, self.identity.slice(..));
-            for batch in &self.cliffs {
-                pass.set_bind_group(1, &batch.bind_group.group, &[]);
-                pass.set_vertex_buffer(0, batch.vertices.slice(..));
-                pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..batch.index_count, 0, 0..1);
-            }
-            drop(pass);
-            self.cascade_prof[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
-            if let Some(t) = self.gpu_timer.as_mut() {
-                t.mark(&mut encoder, "тени");
-            }
-        }
+        // №266: каскады пишутся в потоке теней своим набором команд, пока этот поток пишет весь остальной кадр; набор
+        // теней уходит видеокарте первым (`submit` ниже), так что всё, что их читает, видит их готовыми. С замером
+        // видеокарты — в общем наборе, по-старому: метки замера идут одной очередью.
+        let mut shadow_caches = std::mem::take(&mut self.shadow_bundles);
+        let shadow_work = ShadowWork {
+            device: &self.device,
+            queue: &self.queue,
+            layers: &self.shadow_layers,
+            binds: &self.cascade_binds,
+            cascades: &cascades,
+            redraw: &redraw,
+            models: &self.models,
+            dynamic: &self.dynamic,
+            world: &self.dynamic_world,
+            pipelines: [&self.shadow_depth_pipeline, &self.shadow_pipeline, &self.shadow_thin_pipeline],
+            cliffs: &self.cliffs,
+            identity: &self.identity,
+        };
+        let mut shadow_stats = None;
+        let shadows_pending = if self.gpu_timer.is_none() && redraw.iter().any(|&r| r) {
+            let (work, caches) = (&shadow_work, &mut shadow_caches);
+            // SAFETY: `shadows_pending` ждётся ниже (`join` до `submit`) в этой же функции и не утекает.
+            Some(unsafe {
+                crate::worker::start(crate::worker::SHADOWS, move || {
+                    let mut enc = work.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sun shadows") });
+                    let stats = encode_shadows(work, caches, &mut enc, None);
+                    (enc.finish(), stats)
+                })
+            })
+        } else {
+            shadow_stats = Some(encode_shadows(&shadow_work, &mut shadow_caches, &mut encoder, self.gpu_timer.as_mut()));
+            None
+        };
         lap(2, &mut self.prof);
         if !light_views.is_empty() {
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
@@ -4150,7 +4145,9 @@ impl Renderer {
                 let rebind = ray.update(self, &mut encoder, camera.pos, radius);
                 self.ray = Some(ray);
                 if rebind {
-                    self.rebuild_globals_bind();
+                    // Как `rebuild_globals_bind`, но полем: поток теней (№266) держит чтения других полей.
+                    let bind = self.globals_group(&self.globals_buffer, true);
+                    self.globals_bind = bind;
                 }
             }
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "сцена для лучей"); }
@@ -4158,6 +4155,11 @@ impl Renderer {
         if let Some(height) = water_plane {
             self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }
+        }
+        // Волны «Ультра» (`ocean.rs`) — только когда вода в кадре.
+        if refract && self.graphics.water == crate::graphics::Water::Ultra {
+            self.water.ocean.compute(&mut encoder);
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "волны"); }
         }
         lap(7, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
@@ -4464,9 +4466,109 @@ impl Renderer {
         if let Some(o) = self.overdraw.as_ref() {
             o.resolve(&mut encoder);
         }
-        self.queue.submit([encoder.finish()]);
+        let shadow_buffer = shadows_pending.map(|p| {
+            let (buffer, stats) = p.join();
+            shadow_stats = Some(stats);
+            buffer
+        });
+        drop(shadow_work);
+        self.shadow_bundles = shadow_caches;
+        if let Some(s) = shadow_stats {
+            self.shadow_packing_prof += s.packing;
+            self.shadow_draws += s.draws;
+            self.shadow_bundle_builds += s.builds;
+            self.shadow_bundle_hits += s.hits;
+            for (sum, ms) in self.cascade_prof.iter_mut().zip(s.cascade_ms) {
+                *sum += ms;
+            }
+        }
+        self.queue.submit(shadow_buffer.into_iter().chain(std::iter::once(encoder.finish())));
         lap(5, &mut self.prof);
     }
+}
+
+/// Что нужно записи каскадов теней солнца — одни чтения из `Renderer` (№266: пишется в потоке теней).
+struct ShadowWork<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    layers: &'a [wgpu::TextureView],
+    binds: &'a [wgpu::BindGroup],
+    cascades: &'a [Mat4],
+    redraw: &'a [bool],
+    models: &'a [ModelGpu],
+    dynamic: &'a [ModelGpu],
+    world: &'a [Mat4],
+    /// Глубина, обычный, тонкий (провода) — порядок `shadow::Cache::prepare`.
+    pipelines: [&'a wgpu::RenderPipeline; 3],
+    cliffs: &'a [BatchGpu],
+    identity: &'a wgpu::Buffer,
+}
+
+/// Счётчики записи теней для стенда.
+#[derive(Default)]
+struct ShadowStats {
+    packing: f64,
+    draws: u64,
+    builds: u64,
+    hits: u64,
+    cascade_ms: [f64; CASCADES],
+}
+
+/// Сцена со стороны солнца — в каждый перерисовываемый каскад. Тени отбрасывают модели и обрывы; тени рельефа уже
+/// нарисованы в лайтмапе, трава слишком мелкая.
+fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wgpu::CommandEncoder, mut timer: Option<&mut gputime::GpuTimer>) -> ShadowStats {
+    let mut st = ShadowStats::default();
+    for (ci, ((layer, bind), cascade)) in w.layers.iter().zip(w.binds).zip(w.cascades).enumerate() {
+        if !w.redraw[ci] {
+            continue;
+        }
+        let cascade_clock = std::time::Instant::now();
+        let planes = side_planes(*cascade);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: layer,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        // Видимые в каскаде модели — один раз: обычные, потом тонкие (провода). В дальнем каскаде провода нет:
+        // тексель там 0,6 м, и расширенная тень легла бы полосой шире самого провода на экране.
+        let shown: Vec<shadow::Shown<'_>> = w
+            .models
+            .iter()
+            .filter(|m| m.casts_shadow && !m.thin_shadow)
+            .map(|m| (false, None, m))
+            .chain(w.dynamic.iter().enumerate().filter(|(_, m)| m.casts_shadow && !m.thin_shadow).map(|(h, m)| (false, Some(h), m)))
+            .chain(w.models.iter().filter(|m| m.thin_shadow && ci + 1 < w.cascades.len()).map(|m| (true, None, m)))
+            .map(|(thin, handle, m)| (thin, handle, m, visible_ranges(m, &planes, None)))
+            .filter(|(_, _, _, r)| !r.is_empty())
+            .collect();
+        let (bundle, draws, rebuilt, packing_ms) = caches[ci].prepare(w.device, w.queue, bind, w.pipelines, &shown, w.world);
+        st.packing += packing_ms;
+        st.draws += draws;
+        if rebuilt { st.builds += 1; } else { st.hits += 1; }
+        pass.execute_bundles(std::iter::once(bundle));
+        // execute_bundles сбрасывает состояние прохода; обрывы ниже рисуются обычными командами.
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_pipeline(w.pipelines[1]);
+        pass.set_vertex_buffer(1, w.identity.slice(..));
+        for batch in w.cliffs {
+            pass.set_bind_group(1, &batch.bind_group.group, &[]);
+            pass.set_vertex_buffer(0, batch.vertices.slice(..));
+            pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..batch.index_count, 0, 0..1);
+        }
+        drop(pass);
+        st.cascade_ms[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
+        if let Some(t) = timer.as_deref_mut() {
+            t.mark(encoder, "тени");
+        }
+    }
+    st
 }
 
 struct TextureCache {
@@ -4645,9 +4747,18 @@ fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Bu
     (vertex_buffer(device, &vertices), index_buffer(device, &indices), chunks)
 }
 
-fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32)> {
-    let water = &level.water;
-    let mut vertices: Vec<f32> = Vec::new();
+/// Поверхность воды: вершины, индексы, число индексов.
+pub(crate) type WaterMesh = (wgpu::Buffer, wgpu::Buffer, u32);
+
+/// Сетка воды тайла: вершины через `TILE / 8` (4 м) позволяют шейдеру приподнимать поверхность волн.
+const WATER_GRID: usize = 8;
+
+/// Вершины (`[x, y, z]`) и индексы воды: в каждом тайле с водой сетка `WATER_GRID`² квадратов на общих вершинах
+/// (№267: раньше 6 своих вершин на квадрат — 4,6 КБ на тайл, карта 256×256 из воды просила буфер 302 МБ при пределе
+/// 256 МБ). Треугольники и их порядок прежние.
+fn water_geometry(water: &crate::level::Water) -> (Vec<f32>, Vec<u32>) {
+    const ROW: usize = WATER_GRID + 1;
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     for row in 0..water.side {
         for col in 0..water.side {
             let level_q = water.levels[row * water.side + col];
@@ -4656,22 +4767,32 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<(wgpu::Buffer, u32
             }
             let y = level_q as f32 * WATER_STEP;
             let (x0, z0) = (col as f32 * TILE, row as f32 * TILE);
-            // Вершины через 4 м позволяют шейдеру приподнимать поверхность волн.
-            for dz in 0..8 {
-                for dx in 0..8 {
-                    let (x, z) = (x0 + dx as f32 * TILE / 8.0, z0 + dz as f32 * TILE / 8.0);
-                    let (x1, z1) = (x + TILE / 8.0, z + TILE / 8.0);
-                    for (vx, vz) in [(x, z), (x, z1), (x1, z), (x1, z), (x, z1), (x1, z1)] {
-                        vertices.extend_from_slice(&[vx, y, vz]);
-                    }
+            let base = (vertices.len() / 3) as u32;
+            for dz in 0..ROW {
+                for dx in 0..ROW {
+                    // Целые метры — точны в f32, общая вершина та же, что у каждого из соседних квадратов.
+                    let step = TILE / WATER_GRID as f32;
+                    vertices.extend_from_slice(&[x0 + dx as f32 * step, y, z0 + dz as f32 * step]);
+                }
+            }
+            for dz in 0..WATER_GRID {
+                for dx in 0..WATER_GRID {
+                    let at = |x: usize, z: usize| base + (z * ROW + x) as u32;
+                    let (a, b, c, d) = (at(dx, dz), at(dx, dz + 1), at(dx + 1, dz), at(dx + 1, dz + 1));
+                    indices.extend_from_slice(&[a, b, c, c, b, d]);
                 }
             }
         }
     }
-    if vertices.is_empty() {
+    (vertices, indices)
+}
+
+fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
+    let (vertices, indices) = water_geometry(&level.water);
+    if indices.is_empty() {
         return None;
     }
-    Some((vertex_buffer(device, &vertices), (vertices.len() / 3) as u32))
+    Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
 }
 
 fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
@@ -4770,4 +4891,53 @@ fn tile_array_texture(device: &wgpu::Device, queue: &wgpu::Queue, game: &Game, l
 pub fn look_dir(yaw: f32, pitch: f32) -> Vec3 {
     let (y, p) = (yaw.to_radians(), pitch.to_radians());
     Vec3::new(y.sin() * p.cos(), p.sin(), y.cos() * p.cos())
+}
+
+#[cfg(test)]
+mod water_mesh_tests {
+    use super::*;
+
+    /// Прежнее построение (до №267): 6 своих вершин на квадрат.
+    fn old(water: &crate::level::Water) -> Vec<f32> {
+        let mut vertices = Vec::new();
+        for row in 0..water.side {
+            for col in 0..water.side {
+                let level_q = water.levels[row * water.side + col];
+                if level_q == 0 {
+                    continue;
+                }
+                let y = level_q as f32 * WATER_STEP;
+                let (x0, z0) = (col as f32 * TILE, row as f32 * TILE);
+                for dz in 0..8 {
+                    for dx in 0..8 {
+                        let (x, z) = (x0 + dx as f32 * TILE / 8.0, z0 + dz as f32 * TILE / 8.0);
+                        let (x1, z1) = (x + TILE / 8.0, z + TILE / 8.0);
+                        for (vx, vz) in [(x, z), (x, z1), (x1, z), (x1, z), (x, z1), (x1, z1)] {
+                            vertices.extend_from_slice(&[vx, y, vz]);
+                        }
+                    }
+                }
+            }
+        }
+        vertices
+    }
+
+    #[test]
+    fn indexed_water_same_triangles_and_fits() {
+        // Край самой большой карты и тайлы разной высоты рядом: общие вершины — только внутри тайла.
+        let side = 256;
+        let levels = (0..side * side).map(|i| if i % 7 == 3 { 0 } else { 1 + (i % 5) as u16 * 40 }).collect();
+        let water = crate::level::Water { side, levels };
+        let (vertices, indices) = water_geometry(&water);
+        let unrolled: Vec<f32> =
+            indices.iter().flat_map(|&i| vertices[i as usize * 3..i as usize * 3 + 3].iter().copied()).collect();
+        let before = old(&water);
+        assert_eq!(unrolled.len(), before.len());
+        assert!(unrolled.iter().zip(&before).all(|(a, b)| a.to_bits() == b.to_bits()), "треугольники воды другие");
+        // Вся карта из воды укладывается в предел буфера wgpu по умолчанию (256 МБ).
+        let full = 65536usize;
+        let per_tile = |n: usize| n / (side * side - (0..side * side).filter(|i| i % 7 == 3).count());
+        let (v, i) = (per_tile(vertices.len() * 4), per_tile(indices.len() * 4));
+        assert!(full * v < 256 << 20 && full * i < 256 << 20, "вершины {} МБ, индексы {} МБ", full * v >> 20, full * i >> 20);
+    }
 }

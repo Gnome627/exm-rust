@@ -76,6 +76,21 @@ impl GenericTwoBodyConstraintBuilder {
         #[cfg(feature = "dim3")]
         let tangents1 =
             super::compute_tangent_contact_directions(&force_dir1, &vels1.linvel, &vels2.linvel);
+        // exm: the first friction direction given by the contact (ODE `fdir1`), as in `OneBodyConstraintBuilder`.
+        #[cfg(feature = "dim3")]
+        let tangents1 = match manifold.data.solver_contacts.first().map(|c| c.friction_dir) {
+            Some(d) if d.norm_squared() > 0.0 => {
+                let t = d - force_dir1 * force_dir1.dot(&d);
+                let len = t.norm();
+                if len > 1.0e-6 {
+                    let t = t / len;
+                    [t, force_dir1.cross(&t)]
+                } else {
+                    tangents1
+                }
+            }
+            _ => tangents1,
+        };
 
         let multibodies_ndof = multibody1.map(|m| m.0.ndofs()).unwrap_or(0)
             + multibody2.map(|m| m.0.ndofs()).unwrap_or(0);
@@ -128,6 +143,7 @@ impl GenericTwoBodyConstraintBuilder {
                 let vel2 = vels2.linvel + vels2.angvel.gcross(dp2);
 
                 constraint.inner.limit = manifold_point.friction;
+                constraint.inner.limit2 = manifold_point.friction2;
                 constraint.inner.manifold_contact_id[k] = manifold_point.contact_id;
 
                 // Normal part.
@@ -444,6 +460,7 @@ impl GenericTwoBodyConstraint {
             &self.inner.im1,
             &self.inner.im2,
             self.inner.limit,
+            (self.inner.limit2 >= 0.0).then_some(self.inner.limit2),
             self.ndofs1,
             self.ndofs2,
             self.j_id,

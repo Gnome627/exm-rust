@@ -109,7 +109,7 @@ fn vs(in: VsIn) -> VsOut {
     }
     var world = m * vec4<f32>(pos, 1.0);
     if (material.flags.z > 1.5) {
-        let pressure = grass_pressure(world.xyz - in.m1.xyz * in.pos.y);
+        let pressure = grass_pressure_leaf(world.xyz - in.m1.xyz * in.pos.y, in.m0.xyz * in.uv1.x + in.m2.xyz * in.uv1.y, in.pos.y);
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
     }

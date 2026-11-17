@@ -54,8 +54,12 @@ struct Params {
     surf: [f32; 4],
     // Рябь от объектов (`ripples.rs`): угол сетки (x, z), 1 / размер сетки, есть ли рябь.
     ripple: [f32; 4],
-    // Накопленная фаза и сглаженная скорость волн погоды.
+    // Накопленная фаза и сглаженная скорость волн погоды; z — «Ультра» (1, `water_ultra.wgsl`).
     motion: [f32; 4],
+    // Море «Ультра» (`ocean::Sea`): x — шероховатость ряби мельче каскадов.
+    sea: [f32; 4],
+    // Стороны каскадов волн «Ультра», м (`ocean::CASCADES`).
+    cascades: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +111,7 @@ pub struct WaterPass {
     layout: wgpu::BindGroupLayout,
     surface_pipeline: wgpu::RenderPipeline,
     surf_pipeline: wgpu::RenderPipeline,
-    surface: Option<(wgpu::Buffer, u32)>,
+    surface: Option<super::WaterMesh>,
     /// Вода за краем карты (`beyond_edge`) — тем же конвейером, что поверхность.
     beyond: Option<(wgpu::Buffer, u32)>,
     shores: Option<(wgpu::Buffer, u32)>,
@@ -129,6 +133,8 @@ pub struct WaterPass {
     heights: wgpu::TextureView,
     /// Рябь улучшенной воды от объектов (№144).
     pub ripples: super::ripples::RipplePass,
+    /// Волны «Ультра» спектром (№264).
+    pub ocean: super::ocean::Ocean,
 }
 
 const SURF_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
@@ -188,6 +194,14 @@ impl WaterPass {
                     wgpu::TextureViewDimension::D2,
                     wgpu::TextureSampleType::Float { filterable: true },
                 ),
+                // Волны «Ультра» (`ocean.rs`): ход двигает сетку — и в вершинах.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..texture_entry(9, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true })
+                },
+                texture_entry(10, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true }),
+                texture_entry(11, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true }),
+                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..sampler_entry(12) },
             ],
         });
         let (surface_pipeline, surf_pipeline) =
@@ -246,8 +260,9 @@ impl WaterPass {
         let buffer = params_buffer(device);
         let heights = super::height_texture(device, queue, level);
         let ripples = super::ripples::RipplePass::new(device, &level.water);
+        let ocean = super::ocean::Ocean::new(device);
         let surface_bind = bind(
-            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction, &ripples.view,
+            device, &layout, &buffer, &big, &small, &sampler, &heights, reflection, refraction, &ripples.view, &ocean,
         );
         let beach = xml::load(&level.dir.join(key("BEACHSETS", "Beachsets.xml")))
             .or_else(|_| xml::load(&game.root.join("data/Beachsets.xml")));
@@ -270,6 +285,7 @@ impl WaterPass {
                     reflection,
                     refraction,
                     &ripples.view,
+                    &ocean,
                 );
                 layers.push(Layer {
                     buffer,
@@ -364,6 +380,7 @@ impl WaterPass {
             surf_sampler,
             heights,
             ripples,
+            ocean,
         }
     }
 
@@ -376,12 +393,12 @@ impl WaterPass {
     ) {
         self.bind = bind(
             device, &self.layout, &self.buffer, &self.big, &self.small, &self.sampler, &self.heights,
-            reflection, refraction, &self.ripples.view,
+            reflection, refraction, &self.ripples.view, &self.ocean,
         );
         for layer in &mut self.layers {
             layer.bind = bind(
                 device, &self.layout, &layer.buffer, &layer.texture, &layer.texture, &self.surf_sampler,
-                &self.heights, reflection, refraction, &self.ripples.view,
+                &self.heights, reflection, refraction, &self.ripples.view, &self.ocean,
             );
         }
     }
@@ -398,8 +415,8 @@ impl WaterPass {
         let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
         let mut any = false;
         for &(c, half) in &self.tiles {
-            // Полудиагональ куска плюс запас на волны.
-            let radius = half.length() * 1.06;
+            // Полудиагональ куска плюс запас на волны (у «Ультра» гребни сходятся до ~2 м по высоте и вбок).
+            let radius = half.length() * 1.06 + 2.0;
             if !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -radius) || (c - at).dot(forward) - radius > far {
                 continue;
             }
@@ -453,7 +470,8 @@ impl WaterPass {
             )
         };
         (
-            make("вода", include_str!("water.wgsl"), &[POSITION_LAYOUT]),
+            // «Ультра» — отдельным модулем в той же программе (№263).
+            make("вода", concat!(include_str!("water.wgsl"), "\n", include_str!("water_ultra.wgsl")), &[POSITION_LAYOUT]),
             make("прибой", include_str!("surf.wgsl"), &[SURF_LAYOUT]),
         )
     }
@@ -510,8 +528,14 @@ impl WaterPass {
     }
 
     /// `refracted` — в этом кадре под воду снято преломление (`refraction.rs`): режим 2 шейдера вместо альфы.
-    pub fn prepare(&self, queue: &wgpu::Queue, improved: bool, plane: Option<f32>, refracted: bool) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, quality: crate::graphics::Water, plane: Option<f32>, refracted: bool) {
+        let improved = quality != crate::graphics::Water::Original;
+        let ultra = quality == crate::graphics::Water::Ultra;
         let w = self.waves;
+        let sea = super::ocean::Sea::new(self.wave_speed);
+        if ultra && refracted {
+            self.ocean.prepare(queue, self.seconds, &sea, w.course);
+        }
         let mut p = Params {
             clock: [
                 self.seconds,
@@ -528,7 +552,9 @@ impl WaterPass {
             sizes: [w.sizes[0], w.sizes[1], w.course.cos(), w.course.sin()],
             surf: [1.0, 0.0, 192.0 / 255.0, 0.0],
             ripple: if improved { self.ripples.params() } else { [0.0; 4] },
-            motion: [self.wave_phase, self.wave_speed, 0.0, 0.0],
+            motion: [self.wave_phase, self.wave_speed, ultra as u8 as f32, 0.0],
+            sea: [sea.micro, 0.0, 0.0, 0.0],
+            cascades: [super::ocean::CASCADES[0], super::ocean::CASCADES[1], super::ocean::CASCADES[2], 0.0],
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
         // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.
@@ -542,11 +568,12 @@ impl WaterPass {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some((vertices, count)) = &self.surface {
+        if let Some((vertices, indices, count)) = &self.surface {
             pass.set_pipeline(&self.surface_pipeline);
             pass.set_bind_group(1, &self.bind, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..*count, 0..1);
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*count, 0, 0..1);
         }
         if let Some((vertices, count)) = &self.beyond {
             pass.set_pipeline(&self.surface_pipeline);
@@ -584,6 +611,7 @@ fn bind(
     reflection: &wgpu::TextureView,
     refraction: &super::refraction::Refraction,
     ripples: &wgpu::TextureView,
+    ocean: &super::ocean::Ocean,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("вода"),
@@ -625,6 +653,10 @@ fn bind(
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(ripples),
             },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ocean.disp) },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&ocean.slope) },
+            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&ocean.jac) },
+            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&ocean.sampler) },
         ],
     })
 }

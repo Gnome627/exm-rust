@@ -21,6 +21,8 @@ lewton = "0.10"
 # Снимок мира для сетевой игры — сжатый сейв хоста (`netsave.rs`); уже есть в сборке через `png`.
 miniz_oxide = "0.8"
 mlua = { version = "0.10", features = ["lua51", "vendored"] }
+# №266: распределитель памяти быстрее системного Windows на мелких выделениях кадра (частицы, команды, строки).
+mimalloc = { version = "0.1", default-features = false }
 pollster = "0.4"
 rapier3d = "0.22"
 regex = "1"
@@ -41,6 +43,19 @@ opt-level = 3
 
 [profile.release]
 debug = 1
+# №266: сборка целиком одной единицей с межмодульным встраиванием — кадр упирается в процессор, а движок, wgpu,
+# rapier и glam через границы крейтов без LTO не встраиваются. Сборка дольше, код быстрее.
+lto = "fat"
+codegen-units = 1
+
+# Сборка для проверок агентов (прогоны `--shot`, тесты): оптимизация release без LTO, кусками и инкрементально —
+# правка пересобирается за минуты, а не 8–10. Скорость кадра и стенд (`EXM_BENCH`) мерить только `release`.
+# `cargo build --profile fast` → `target/fast/exm-rust.exe` (с `--target-dir target/agent` — `target/agent/fast/`).
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # rapier со своей правкой решателя: трение контакта «коробкой» с разными коэффициентами по двум направлениям
 # (`mu`/`mu2` и `fdir1` ODE, `dContactApprox1`) — колесо держит вдоль хода и поперёк по-разному, как у оригинала.

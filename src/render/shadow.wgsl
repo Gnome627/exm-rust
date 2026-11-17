@@ -43,7 +43,7 @@ fn vs(in: VsIn) -> VsOut {
 // Конвейер с материалом: дерево (`flags.z` = 1) гнётся, как в `model.wgsl` (`tree_bend`), — тень идёт за кроной.
 // Траву солнечные каскады не рисуют, а тени света не качаются (`cascade.wind.w`).
 @vertex
-fn vs_mat(in: VsIn) -> VsOut {
+fn vs_mat(in: VsIn, @location(8) span: vec2<f32>) -> VsOut {
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var p = in.pos;
     if (cascade.wind.w > 0.5 && material.flags.z > 0.5 && material.flags.z < 1.5 && p.y >= 0.0) {
@@ -52,7 +52,7 @@ fn vs_mat(in: VsIn) -> VsOut {
     var out: VsOut;
     var world = (m * vec4<f32>(p, 1.0)).xyz;
     if (material.flags.z > 1.5) {
-        let pressure = grass_pressure(world - in.m1.xyz * p.y);
+        let pressure = grass_pressure_leaf(world - in.m1.xyz * p.y, in.m0.xyz * span.x + in.m2.xyz * span.y, p.y);
         world = grass_bend(world, p.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
     }
     out.clip = cascade.view_proj * vec4<f32>(world, 1.0);

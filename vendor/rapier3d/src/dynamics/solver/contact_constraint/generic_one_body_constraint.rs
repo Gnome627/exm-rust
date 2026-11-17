@@ -73,6 +73,21 @@ impl GenericOneBodyConstraintBuilder {
         #[cfg(feature = "dim3")]
         let tangents1 =
             super::compute_tangent_contact_directions(&force_dir1, &vels1.linvel, &vels2.linvel);
+        // exm: the first friction direction given by the contact (ODE `fdir1`), as in `OneBodyConstraintBuilder`.
+        #[cfg(feature = "dim3")]
+        let tangents1 = match manifold.data.solver_contacts.first().map(|c| c.friction_dir) {
+            Some(d) if d.norm_squared() > 0.0 => {
+                let t = d - force_dir1 * force_dir1.dot(&d);
+                let len = t.norm();
+                if len > 1.0e-6 {
+                    let t = t / len;
+                    [t, force_dir1.cross(&t)]
+                } else {
+                    tangents1
+                }
+            }
+            _ => tangents1,
+        };
 
         let multibodies_ndof = mb2.ndofs();
         // For each solver contact we generate DIM constraints, and each constraints appends
@@ -118,6 +133,7 @@ impl GenericOneBodyConstraintBuilder {
                 let vel2 = vels2.linvel + vels2.angvel.gcross(dp2);
 
                 constraint.inner.limit = manifold_point.friction;
+                constraint.inner.limit2 = manifold_point.friction2;
                 constraint.inner.manifold_contact_id[k] = manifold_point.contact_id;
 
                 // Normal part.
@@ -287,6 +303,7 @@ impl GenericOneBodyConstraint {
             elements,
             jacobians,
             self.inner.limit,
+            (self.inner.limit2 >= 0.0).then_some(self.inner.limit2),
             self.ndofs2,
             self.j_id,
             solver_vel2,

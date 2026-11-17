@@ -1,5 +1,5 @@
 // Вода: плоские квадраты по тайлам 32x32 на своём уровне. Пока без волн и отражений.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32>, sea: vec4<f32>, cascades: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var big_wave: texture_2d<f32>;
 @group(1) @binding(2) var small_wave: texture_2d<f32>;
@@ -58,6 +58,9 @@ fn scene_depth(px: vec2<f32>) -> f32 {
 }
 
 
+// Поглощение света водой, 1/м по каналам: мутная озёрная вода — красный гаснет за ~2 м, зелёный и синий — за 5–6.
+const WATER_ABSORB: vec3<f32> = vec3<f32>(0.55, 0.20, 0.16);
+
 // Каустики: две бегущие навстречу выборки карты мелких волн; где их наклоны гасят друг друга, волны
 // фокусируют солнце — светлые жилки. Плотность сетки — масштаб узора, не физика.
 fn caustics(p: vec2<f32>, t: f32) -> f32 {
@@ -69,8 +72,9 @@ fn caustics(p: vec2<f32>, t: f32) -> f32 {
 // Улучшенная вода с преломлением (решение пользователя 02.11.2026). Дно (всё непрозрачное под водой) берётся из кадра
 // со смещением по наклону волн; свет гаснет по Беру — Ламберту отдельно по каналам на пути луча в воде и солнца до
 // дна; погасшее заменяет цвет толщи. У кромки толща стремится к нулю — вода сходит на нет без шва.
-// `wake` — рябь от объектов (`ripple_at`): высота и наклоны.
-fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, deep: vec3<f32>, env: vec3<f32>, spec: vec3<f32>, t: f32, wake: vec3<f32>) -> vec3<f32> {
+// `wake` — рябь от объектов (`ripple_at`): высота и наклоны. `glow` — свет из толщи поверх (просвет гребней), `cap` —
+// доля пены на поверхности (барашки); у высокой воды — нули (`water_ultra.wgsl`).
+fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, deep: vec3<f32>, env: vec3<f32>, spec: vec3<f32>, t: f32, wake: vec3<f32>, glow: vec3<f32>, cap: f32) -> vec3<f32> {
     // Вода целиком в тумане — цвет тумана (дно под ней тоже в тумане). Куски за концом тумана кадр под воду не копирует
     // (`WaterPass::screen_rect`): там пусто — чёрный цвет и глубина 0, и далёкая вода за краем карты с высоты ложилась
     // чёрной полосой без тумана (№123).
@@ -111,17 +115,17 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     // Мутная озёрная вода: красный гаснет за ~2 м, зелёный и синий — за 5–6.
     // Взвесь у берега (решение пользователя 02.11.2026: мелководье было прозрачным до самой кромки): даже тонкий
     // слой немного мутный, поверхность с отражением держится до берега и гаснет только в последние сантиметры.
-    let transmit = exp(-vec3<f32>(0.55, 0.20, 0.16) * (thick + below)) * mix(1.0, 0.7, smoothstep(0.0, 0.25, thick));
+    let transmit = exp(-WATER_ABSORB * (thick + below)) * mix(1.0, 0.7, smoothstep(0.0, 0.25, thick));
     let edge = smoothstep(0.0, 0.06, thick);
     let f = fresnel * edge;
     let keep = transmit * (1.0 - f);
     // Дно в кадре уже в тумане своей глубины — туман поверхности ложится только на свою долю.
-    let rest = deep * (1.0 - transmit) * (1.0 - f) + env * f + spec * edge;
+    let rest = deep * (1.0 - transmit) * (1.0 - f) + env * f + spec * edge + glow * (1.0 - f) * edge;
     var color = bottom * keep + rest * (1.0 - haze) + fog_color(world) * haze * (1.0 - keep);
     // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
     let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
     let ripple = textureSample(small_wave, wave_sampler, world.xz * 0.45 + vec2<f32>(t * 0.05, -t * 0.03)).rg;
-    let foam = object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6;
+    let foam = max(object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6, cap * edge);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
     color = mix(color, apply_fog(light * 0.92, world), foam);
     return color;
@@ -178,19 +182,51 @@ fn water_reflection(p: vec3<f32>, view: vec3<f32>, slope: vec2<f32>) -> vec4<f32
     }
     return vec4<f32>(0.0);
 }
+// Отражение по нормали `normal`: небо погоды; с SSR (опция «Отражения») — зеркальная сцена (`planar.rs`) у водоёма на
+// уровне `level` или берега, постройки и машины прошлого кадра поверх неба.
+fn reflected(world: vec3<f32>, level: f32, view: vec3<f32>, normal: vec3<f32>, slope: vec2<f32>) -> vec3<f32> {
+    let ray = reflect(-view, normal);
+    var env = sky_env(ray, world);
+    if (g.options.z > 1.5) {
+        let planar = w.heights.z > 0.5 && abs(level - w.heights.w) < 0.65;
+        if (planar) {
+            let clip = g.view_proj * vec4<f32>(world, 1.0);
+            let uv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+            // Плавное ограничение искажения у края: отражение сцены продолжается до рамки кадра.
+            let edge = smoothstep(0.0, 0.04, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+            let distorted = clamp(uv + slope * 0.018 * edge, vec2<f32>(0.001), vec2<f32>(0.999));
+            env = textureSampleLevel(planar_reflection, wave_sampler, distorted, 0.0).rgb;
+        }
+        if (!planar) {
+            let s = water_reflection(world, view, slope);
+            env = mix(env, s.rgb, s.a);
+        }
+    }
+    return env;
+}
+
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
+    // Точка покоя (до волн): по ней «Ультра» считает волны в точке экрана и уровень водоёма.
+    @location(1) base: vec3<f32>,
 };
 
 @vertex
 fn vs(@location(0) pos: vec3<f32>) -> VsOut {
     var out: VsOut;
     var world = pos;
+    out.base = pos;
     if (w.clock.y > 0.5) {
         // На мелководье и на границе карты волна затухает: прибой и внешнее море остаются состыкованы.
         let edge = min(min(pos.x, pos.z), min(g.params.x - pos.x, g.params.x - pos.z));
         let fade = smoothstep(0.0, 16.0, edge) * smoothstep(0.0, 3.0, water_depth(pos));
+        if (w.motion.z > 0.5) {
+            world = pos + sea_vertex(pos, fade);
+            out.clip = g.view_proj * vec4<f32>(world, 1.0);
+            out.world = world;
+            return out;
+        }
         let t = w.motion.x;
         // Длинные независимые колебания меняют фазу гребней: регулярная решётка не проступает на расстоянии.
         let warp = 1.2 * sin(dot(pos.xz, vec2<f32>(0.025, -0.034)) + t * 0.17);
@@ -208,6 +244,10 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    // «Ультра» (`water_ultra.wgsl`) — только с преломлением: без него воды в кадре нет.
+    if (w.motion.z > 0.5 && w.clock.y > 1.5) {
+        return vec4<f32>(sea_fs(in.clip.xy, in.world, in.base), 1.0);
+    }
     let view = normalize(g.camera.xyz - in.world);
     // Ход двух карт нормалей — waterTest_ps20.vs/.ps оригинала.
     let t = w.clock.x * 0.25;
@@ -233,24 +273,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let normal = normalize(vec3<f32>(slope.x, 1.0, slope.y));
     let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(view, normal), 0.0, 1.0), 5.0);
     let deep = vec3<f32>(0.10, 0.20, 0.22) * min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb);
-    // Отражение — небо погоды; с SSR (опция «Отражения») — берега, постройки и машины прошлого кадра поверх него.
-    let ray = reflect(-view, normal);
-    var env = sky_env(ray, in.world);
-    if (g.options.z > 1.5) {
-        let planar = w.heights.z > 0.5 && abs(in.world.y - w.heights.w) < 0.65;
-        if (planar) {
-            let clip = g.view_proj * vec4<f32>(in.world, 1.0);
-            let uv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
-            // Плавное ограничение искажения у края: отражение сцены продолжается до рамки кадра.
-            let edge = smoothstep(0.0, 0.04, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-            let distorted = clamp(uv + slope * 0.018 * edge, vec2<f32>(0.001), vec2<f32>(0.999));
-            env = textureSampleLevel(planar_reflection, wave_sampler, distorted, 0.0).rgb;
-        }
-        if (!planar) {
-            let s = water_reflection(in.world, view, slope);
-            env = mix(env, s.rgb, s.a);
-        }
-    }
+    let env = reflected(in.world, in.world.y, view, normal, slope);
     let broadening = select(1.0, 1.0 + distance(g.camera.xyz, in.world) * 0.005, w.clock.y > 0.5);
     let power = max(1.0, w.clock.w / broadening);
     let sun = max(dot(reflect(-normalize(g.sun.xyz), normal), view), 0.0);
@@ -261,7 +284,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         if (max(spec.r, max(spec.g, spec.b)) > 0.002 && g.weather.z > 0.5) {
             lit = spec * sun_visibility(in.world) * cloud_light(in.world);
         }
-        return vec4<f32>(refracted(in.clip.xy, in.world, normal, fresnel, deep, env, lit, t, ripple), 1.0);
+        return vec4<f32>(refracted(in.clip.xy, in.world, normal, fresnel, deep, env, lit, t, ripple, vec3<f32>(0.0), 0.0), 1.0);
     }
     let color = mix(deep, env, fresnel) + spec;
     // Улучшенный режим (решение пользователя 29.10.2026): поглощение света толщей воды.

@@ -311,13 +311,32 @@ fn temperate_smooth(s: Smooth) -> Vec3 {
 /// Сколько секунд идёт плавная смена времени суток в сети.
 pub const FADE_SECONDS: f32 = 30.0;
 
+/// Смена погоды (№279): шанс другой погоды на смене времени суток — один из `CHANGE_ODDS`.
+const CHANGE_ODDS: u32 = 3;
+
 /// Смена времени суток на весь цикл (issue #72): соседние опоры (время суток `a` → `b`, погода `kind`) и доля `b`.
+/// Пока идёт смена погоды (№279) — ещё прежняя погода `from` и доля новой `blend` (0…1 за [`FADE_SECONDS`], как в
+/// плавной смене: за весь период дождь часами падал редкими каплями — пользователь 17.11.2026); иначе `from == kind`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Smooth {
+    pub from: usize,
     pub kind: usize,
+    pub blend: Option<f32>,
     pub a: usize,
     pub b: usize,
     pub t: f32,
+}
+
+impl Smooth {
+    /// Что смешивает рендер (лайтмап, облака, постэффект): (погода, время суток) прежнего и нового и доля нового. Пока
+    /// идёт смена погоды — опора `a` прежней и новой погоды (смена начинается на новой паре, где вид — опора `a`: двух
+    /// слотов рендера хватает), иначе опоры `a` и `b`.
+    pub fn slots(&self) -> ((usize, usize), (usize, usize), f32) {
+        match self.blend {
+            Some(w) => ((self.from, self.a), (self.kind, self.a), w),
+            None => ((self.kind, self.a), (self.kind, self.b), self.t),
+        }
+    }
 }
 
 /// Плавная смена времени суток: то, что было видно в её начале, и доля нового (0…1).
@@ -332,6 +351,8 @@ struct Fade {
     presence: f32,
     glow: f32,
     stars: f32,
+    /// Погода в начале смены: если на ней сменилась погода (№279), дождь прежней стихает, новой — разгорается.
+    kind: usize,
     t: f32,
 }
 
@@ -411,8 +432,14 @@ impl Weather {
         self.from_save = true;
     }
 
+    /// Видимая погода (её ненастье, гроза, ветер, вода): в смене на весь цикл после смены погоды — прежняя до середины
+    /// пары, где сменяется метка времени суток (№279), потом новая `current`.
     pub fn kind(&self) -> &Kind {
-        &self.kinds[self.current]
+        &self.kinds[self.shown()]
+    }
+
+    pub fn shown(&self) -> usize {
+        self.smooth.and_then(|s| s.blend.filter(|&w| w < 0.5).map(|_| s.from)).unwrap_or(self.current)
     }
 
     /// Постэффекты погоды на время суток (`m_PostEffectName[m_curDayTime]`): `UpdateDayTime` перезагружает постэффекты и
@@ -438,11 +465,43 @@ impl Weather {
         if index != self.current {
             self.stale = true;
             self.fade = None;
+            if let Some(s) = self.smooth.as_mut() {
+                (s.from, s.kind, s.blend) = (index, index, None);
+            }
         }
         self.current = index;
         if let Some(t) = self.kinds[index].thunder.as_mut() {
             t.timeout = 0;
         }
+    }
+
+    /// Смена погоды (№279, решение пользователя 17.11.2026; у оригинала погоду меняют только скрипты `SetWeather`): на
+    /// смене времени суток с шансом [`CHANGE_ODDS`] — другая погода карты. Ступенью не идёт: начатая плавная смена
+    /// (`Fade`) ведёт от того, что было видно, к новой погоде, а в смене на весь цикл новая — у опоры `b`. Звать сразу
+    /// после смены: при выезде — после `update_day_time`, в плавной — после `fade_day_time`, на весь цикл — на новой паре.
+    pub fn roll(&mut self, rand: &mut Rand) -> bool {
+        let n = self.kinds.len();
+        if n < 2 || rand.next() % CHANGE_ODDS != 0 {
+            return false;
+        }
+        self.switch((self.current + 1 + rand.next() as usize % (n - 1)) % n);
+        true
+    }
+
+    /// Другая погода без сброса перехода (смена погоды, погода хоста у гостя).
+    pub fn switch(&mut self, index: usize) {
+        if index >= self.kinds.len() || index == self.current {
+            return;
+        }
+        self.current = index;
+        self.stale = true;
+        if let Some(s) = self.smooth.as_mut() {
+            (s.kind, s.blend) = (index, Some(0.0));
+        }
+        if let Some(t) = self.kinds[index].thunder.as_mut() {
+            t.timeout = 0;
+        }
+        self.update_colors();
     }
 
     /// `UpdateDayTime`: время суток по игровому времени (час, минута, день — третье число списка
@@ -491,7 +550,7 @@ impl Weather {
             (true, s) => s,
             _ => 0.0,
         };
-        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), t: 0.0 });
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), kind: self.current, t: 0.0 });
         self.day_time = next;
         self.stale = true;
         self.update_colors();
@@ -502,7 +561,7 @@ impl Weather {
     /// (в смене на весь цикл — опоры `b` с опорой `a`).
     pub fn fade(&self) -> f32 {
         if let Some(s) = self.smooth {
-            return s.t;
+            return s.slots().2;
         }
         self.fade.as_ref().map_or(1.0, |f| f.t)
     }
@@ -526,7 +585,12 @@ impl Weather {
         match secs {
             Some(secs) => {
                 let (a, b, t) = self.smooth_keys(secs);
-                self.smooth = Some(Smooth { kind: self.current, a, b, t });
+                // Смена погоды идёт, пока пара та же; на другой паре она кончена.
+                let (from, blend) = match self.smooth {
+                    Some(p) if (p.a, p.b) == (a, b) => (p.from, p.blend),
+                    _ => (self.current, None),
+                };
+                self.smooth = Some(Smooth { from, kind: self.current, blend, a, b, t });
                 self.fade = None;
             }
             None => {
@@ -560,18 +624,23 @@ impl Weather {
         (self.day_time, self.day_time, 1.0)
     }
 
-    /// Смешать по смене на весь цикл: значение опоры `a` с опорой `b`.
-    fn mix(&self, of: impl Fn(usize) -> f32) -> Option<f32> {
-        self.smooth.map(|s| of(s.a) + (of(s.b) - of(s.a)) * s.t)
+    /// Смешать по смене на весь цикл: значение опоры `a` с опорой `b` (`of(погода, время суток)`).
+    fn mix(&self, of: impl Fn(usize, usize) -> f32) -> Option<f32> {
+        self.smooth.map(|s| {
+            let w = s.blend.unwrap_or(1.0);
+            let at = |d: usize| of(s.from, d) + (of(s.kind, d) - of(s.from, d)) * w;
+            at(s.a) + (at(s.b) - at(s.a)) * s.t
+        })
     }
 
     /// Цвет погоды без вспышки молнии, с плавной сменой времени суток.
     fn base_color(&self, item: usize) -> Vec3 {
-        let colors = &self.kinds[self.current].colors[item];
         if let Some(s) = self.smooth {
-            return colors[s.a].lerp(colors[s.b], s.t);
+            let w = s.blend.unwrap_or(1.0);
+            let at = |d: usize| self.kinds[s.from].colors[item][d].lerp(self.kinds[s.kind].colors[item][d], w);
+            return at(s.a).lerp(at(s.b), s.t);
         }
-        let c = colors[self.day_time];
+        let c = self.kinds[self.current].colors[item][self.day_time];
         self.fade.as_ref().map_or(c, |f| f.colors[item].lerp(c, f.t))
     }
 
@@ -579,7 +648,7 @@ impl Weather {
     fn update_colors(&mut self) {
         for i in 0..7 {
             let mut c = self.base_color(i);
-            let kind = &self.kinds[self.current];
+            let kind = self.kind();
             if let Some(t) = kind.thunder.as_ref().filter(|t| t.active) {
                 c = (c - Vec3::splat(255.0)) * t.lerp + Vec3::splat(255.0);
             }
@@ -602,7 +671,8 @@ impl Weather {
     pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
         self.water_seconds = now_ms as f32 * 0.001;
         let day_time = self.day_time;
-        let kind = &mut self.kinds[self.current];
+        let shown = self.shown();
+        let kind = &mut self.kinds[shown];
         kind.wind.update(dt, rand);
         if let Some(t) = kind.thunder.as_mut() {
             if now_ms - t.last > t.timeout as i64 {
@@ -631,6 +701,15 @@ impl Weather {
             f.t += dt / FADE_SECONDS;
             if f.t >= 1.0 {
                 self.fade = None;
+            }
+        }
+        if let Some(s) = self.smooth.as_mut() {
+            if let Some(w) = s.blend.as_mut() {
+                *w += dt / FADE_SECONDS;
+                if *w >= 1.0 {
+                    (s.from, s.blend) = (s.kind, None);
+                    self.stale = true;
+                }
             }
         }
         self.update_colors();
@@ -696,7 +775,7 @@ impl Weather {
     /// у `r1m2_rain` в `weather.xml` ночью `ShadowVisibility="1"`, а ночное солнце лежит на горизонте, и тени
     /// тянулись через весь кадр. В плавной смене невидимые тени — это сила 0: они проявляются и гаснут.
     pub fn shadow(&self) -> (bool, f32) {
-        if let Some(s) = self.mix(|d| self.shadow_at(d)) {
+        if let Some(s) = self.mix(|k, d| self.shadow_at(k, d)) {
             let s = s * self.horizon();
             return (s > 0.0, s);
         }
@@ -724,24 +803,24 @@ impl Weather {
 
     /// Погода на время суток не показывает теней (ночь, ненастье с `ShadowVisibility="0"`).
     fn shadows_hidden(&self) -> bool {
-        self.hidden_at(self.day_time)
+        self.hidden_at(self.current, self.day_time)
     }
 
-    fn hidden_at(&self, day_time: usize) -> bool {
-        let k = self.kind();
+    fn hidden_at(&self, kind: usize, day_time: usize) -> bool {
+        let k = &self.kinds[kind];
         !(k.shadow_visible[day_time] && day_time != NIGHT)
     }
 
-    /// Сила теней времени суток без перехода (невидимые — 0).
-    fn shadow_at(&self, day_time: usize) -> f32 {
-        if self.hidden_at(day_time) { 0.0 } else { self.kind().shadow_transparency[day_time] }
+    /// Сила теней погоды `kind` на время суток без перехода (невидимые — 0).
+    fn shadow_at(&self, kind: usize, day_time: usize) -> f32 {
+        if self.hidden_at(kind, day_time) { 0.0 } else { self.kinds[kind].shadow_transparency[day_time] }
     }
 
     /// Насколько тени гасят солнечный свет моделей (0…1). Вне смены — 1: у оригинала тень на модели — это просто нет
     /// солнца. В плавной смене тени проявляются и гаснут вместе с силой теней земли (`shadow`); без этой доли модели в
     /// первый же кадр перехода к утру теряли солнце в тени целиком, и тени появлялись разом (№55).
     pub fn shadow_presence(&self) -> f32 {
-        if let Some(v) = self.mix(|d| if self.hidden_at(d) { 0.0 } else { 1.0 }) {
+        if let Some(v) = self.mix(|k, d| if self.hidden_at(k, d) { 0.0 } else { 1.0 }) {
             return v * self.horizon();
         }
         let s = if self.shadows_hidden() { 0.0 } else { 1.0 };
@@ -751,16 +830,48 @@ impl Weather {
     /// Накал фонарей (0…1): у оригинала они зажигаются и гаснут ступенью; в плавной смене их свет разгорается за
     /// переход к темноте и меркнет за переход к свету, а сами фонари горят, пока накал не дошёл до нуля (`lamps`, №55).
     pub fn lamp_glow(&self) -> f32 {
-        if let Some(v) = self.mix(|d| if self.hidden_at(d) { 1.0 } else { 0.0 }) {
+        if let Some(v) = self.mix(|k, d| if self.hidden_at(k, d) { 1.0 } else { 0.0 }) {
             return v;
         }
         let s = if self.shadows_hidden() { 1.0 } else { 0.0 };
         self.fade.as_ref().map_or(s, |f| f.glow + (s - f.glow) * f.t)
     }
 
+    /// Ненастье и его сила (0…1). Ступенью (выезд, скрипт) — сразу целиком, как у оригинала; сменилась погода в плавной
+    /// смене или на весь цикл (№279) — дождь новой разгорается по доле перехода, прежней — стихает (решение
+    /// пользователя 17.11.2026). Ненастье на ненастье — сразу новое целиком. Сила — S-кривой по середине перехода
+    /// (0 до четверти, 1 после трёх четвертей): по прямой дождь секундами падал редкими каплями, как артефакт.
+    pub fn rain(&self) -> Option<(&Inclement, f32)> {
+        let (from, t) = self.change();
+        let x = ((t - 0.25) * 2.0).clamp(0.0, 1.0);
+        let t = x * x * (3.0 - 2.0 * x);
+        match (self.kinds[from].inclement.as_ref(), self.kinds[self.current].inclement.as_ref()) {
+            (old, Some(new)) => Some((new, if old.is_some() { 1.0 } else { t })),
+            (Some(old), None) => Some((old, 1.0 - t)),
+            _ => None,
+        }
+    }
+
+    /// Погода, от которой идёт переход, и доля новой (`current`): без смены погоды — `current` и 1.
+    fn change(&self) -> (usize, f32) {
+        match (self.smooth, self.fade.as_ref()) {
+            (Some(s), _) => (s.from, s.blend.unwrap_or(1.0)),
+            (None, Some(f)) => (f.kind, f.t),
+            _ => (self.current, 1.0),
+        }
+    }
+
+    /// Во сколько раз погода сокращает туман (`reduceDistFactor`) — долей перехода, если на нём сменилась погода
+    /// (№279): иначе дальность прорисовки менялась скачком (на весь цикл — на середине пары).
+    pub fn fog_reduce(&self) -> f32 {
+        let (from, t) = self.change();
+        let (a, b) = (self.kinds[from].reduce, self.kinds[self.current].reduce);
+        a + (b - a) * t
+    }
+
     /// Звёзды ночью (0…1): в плавной смене они проявляются и гаснут.
     pub fn stars_alpha(&self) -> f32 {
-        if let Some(v) = self.mix(|d| if d == NIGHT { 1.0 } else { 0.0 }) {
+        if let Some(v) = self.mix(|_, d| if d == NIGHT { 1.0 } else { 0.0 }) {
             return v;
         }
         let s = if self.day_time == NIGHT { 1.0 } else { 0.0 };
@@ -768,20 +879,21 @@ impl Weather {
     }
 
     pub fn lightmap(&self, level_dir: &Path) -> Option<PathBuf> {
-        self.lightmap_at(level_dir, self.day_time)
+        self.lightmap_at(level_dir, self.current, self.day_time)
     }
 
-    pub fn lightmap_at(&self, level_dir: &Path, day_time: usize) -> Option<PathBuf> {
-        let name = &self.kind().lightmaps[day_time];
+    /// Лайтмап погоды `kind` на время суток.
+    pub fn lightmap_at(&self, level_dir: &Path, kind: usize, day_time: usize) -> Option<PathBuf> {
+        let name = &self.kinds[kind].lightmaps[day_time];
         Some(level_dir.join(name)).filter(|p| !name.is_empty() && p.is_file())
     }
 
     pub fn clouds(&self, game: &Game) -> Option<PathBuf> {
-        self.clouds_at(game, self.day_time)
+        self.clouds_at(game, self.current, self.day_time)
     }
 
-    pub fn clouds_at(&self, game: &Game, day_time: usize) -> Option<PathBuf> {
-        let name = &self.kind().clouds[day_time];
+    pub fn clouds_at(&self, game: &Game, kind: usize, day_time: usize) -> Option<PathBuf> {
+        let name = &self.kinds[kind].clouds[day_time];
         Some(game.root.join("data/weathertexs").join(name)).filter(|p| !name.is_empty() && p.is_file())
     }
 
@@ -811,7 +923,7 @@ mod tests {
         let mut prev: Option<f32> = None;
         for (a, b) in [(SUNRISE, DAY), (DAY, SUNSET), (SUNSET, NIGHT), (NIGHT, SUNRISE)] {
             for i in 0..=10 {
-                let v = temperate_smooth(Smooth { kind: 0, a, b, t: i as f32 / 10.0 });
+                let v = temperate_smooth(Smooth { from: 0, kind: 0, blend: None, a, b, t: i as f32 / 10.0 });
                 assert!((v.length() - 1.0).abs() < 1e-4 && v.y >= 0.0);
                 let now = bearing(v);
                 if let Some(p) = prev {
@@ -961,5 +1073,85 @@ mod tests {
         assert!(w.smooth().is_none() && w.fade() == 1.0 && w.stale);
         assert_eq!(w.color(SKY), w.kind().colors[SKY][NIGHT] / 255.0);
         assert_eq!(w.sun_dir(), w.sun.direction(NIGHT));
+    }
+
+    /// Смена погоды (№279): вид не скачет ни в плавной смене, ни на весь цикл, дождь разгорается и стихает долей
+    /// перехода, `roll` выбирает только другую погоду.
+    #[test]
+    fn weather_change_is_smooth() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
+        let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
+        let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).expect("погода r1m1");
+        let rain = w.kinds.iter().position(|k| k.inclement.is_some()).expect("дождь на r1m1");
+        w.set_calm();
+        let calm = w.current;
+        let mut rand = Rand::new(2);
+        // Плавная смена: переход начат от ночи ясной погоды, погода сменилась — цвет тот же, дождя ещё нет.
+        w.update_day_time([2, 0, 10, 9, 2234]);
+        let night = w.color(SKY);
+        assert!(w.fade_day_time([10, 0, 10, 9, 2234]));
+        w.switch(rain);
+        assert!((w.color(SKY) - night).length() < 1e-5 && w.fade() == 0.0);
+        assert_eq!(w.fog_reduce(), w.kinds[calm].reduce, "туман в начале — прежней погоды");
+        assert_eq!(w.rain().map(|(_, s)| s), Some(0.0));
+        let steps = (FADE_SECONDS / 2.0 / 0.02).round() as usize;
+        for _ in 0..steps {
+            w.frame(0.02, 0, &mut rand);
+        }
+        assert!((w.rain().unwrap().1 - 0.5).abs() < 1e-3, "дождь на полпути");
+        for _ in 0..steps + 1 {
+            w.frame(0.02, 0, &mut rand);
+        }
+        assert_eq!(w.rain().map(|(_, s)| s), Some(1.0));
+        assert_eq!(w.color(SKY), w.kinds[rain].colors[SKY][SUNRISE] / 255.0);
+        // Дождь → ясно: стихает.
+        assert!(w.fade_day_time([16, 0, 10, 9, 2234]));
+        w.switch(calm);
+        assert_eq!(w.rain().map(|(_, s)| s), Some(1.0));
+        for _ in 0..steps {
+            w.frame(0.02, 0, &mut rand);
+        }
+        assert!((w.rain().unwrap().1 - 0.5).abs() < 1e-3, "стихает на полпути");
+        // На весь цикл: погода сменилась на новой паре — вид без скачка, переход за `FADE_SECONDS`, как в плавной
+        // смене (за весь период дождь часами падал редкими каплями), ненастье — с его середины.
+        w.set_smooth(Some(15.5 * 3600.0));
+        w.set_smooth(Some(15.5 * 3600.0 + 1.0));
+        let before = w.color(SKY);
+        w.switch(rain);
+        assert!((w.color(SKY) - before).length() < 1e-5, "скачок при смене погоды");
+        let s = w.smooth().unwrap();
+        assert_eq!((s.from, s.kind, s.a, s.blend), (calm, rain, DAY, Some(0.0)));
+        assert_eq!(s.slots(), ((calm, DAY), (rain, DAY), 0.0), "рендеру — опора `a` прежней и новой погоды");
+        assert!(w.rain().unwrap().1 == 0.0 && w.shown() == calm && w.fog_reduce() == w.kinds[calm].reduce);
+        let (mut prev, mut fog) = (w.color(SKY), w.fog_reduce());
+        let step = (w.kinds[rain].reduce - w.kinds[calm].reduce).abs() / 100.0 + 1e-6;
+        for _ in 0..steps {
+            w.frame(0.02, 0, &mut rand);
+            assert!((w.color(SKY) - prev).length() < 0.01 && (w.fog_reduce() - fog).abs() <= step, "скачок в смене погоды");
+            (prev, fog) = (w.color(SKY), w.fog_reduce());
+        }
+        assert!((w.rain().unwrap().1 - 0.5).abs() < 1e-3 && (w.fade() - 0.5).abs() < 1e-3, "на полпути за {} с", FADE_SECONDS / 2.0);
+        for _ in 0..steps + 1 {
+            w.frame(0.02, 0, &mut rand);
+            assert!((w.color(SKY) - prev).length() < 0.01, "скачок в смене погоды");
+            prev = w.color(SKY);
+        }
+        let s = w.smooth().unwrap();
+        assert_eq!((s.from, s.kind, s.blend), (rain, rain, None), "смена погоды кончилась");
+        assert_eq!(s.slots().0, (rain, DAY));
+        assert!(w.shown() == rain && w.rain().unwrap().1 == 1.0 && w.fog_reduce() == w.kinds[rain].reduce);
+        // `roll` — только другая погода и не всегда.
+        let (mut changed, n) = (0, w.kinds.len());
+        for _ in 0..300 {
+            let was = w.current;
+            if w.roll(&mut rand) {
+                assert_ne!(w.current, was);
+                changed += 1;
+            }
+            assert!(w.current < n);
+        }
+        assert!((60..140).contains(&changed), "сменилась {changed} раз из 300");
     }
 }

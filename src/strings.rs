@@ -50,6 +50,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("gfx.quality.water", "Качество воды"),
     ("gfx.quality.water.0", "Низкое"),
     ("gfx.quality.water.1", "Высокое"),
+    ("gfx.quality.water.2", "Ультра"),
     ("gfx.quality.fog", "Качество тумана"),
     ("gfx.quality.fog.0", "Низкое"),
     ("gfx.quality.fog.1", "Высокое"),
@@ -73,6 +74,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     // Вкладка «Игра».
     ("game.day_cycle", "Динамическая смена времени суток"),
     ("game.day_smooth", "Постоянная смена времени суток"),
+    ("game.weather_change", "Смена погоды"),
     ("game.deform", "Деформация машин: {v}%"),
     ("sound.gear_volume", "Звук передач: {v}%"),
     ("game.fov", "Угол обзора: {v}°"),

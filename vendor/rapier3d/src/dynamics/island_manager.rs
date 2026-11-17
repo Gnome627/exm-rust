@@ -72,20 +72,34 @@ impl IslandManager {
         removed_ids: &RigidBodyIds,
         bodies: &mut RigidBodySet,
     ) {
-        let mut active_sets = [&mut self.active_kinematic_set, &mut self.active_dynamic_set];
+        // exm (№271): `active_set_id` у тела один на оба списка, и тело, сменившее тип (кинематика ↔ динамика), может
+        // остаться в прежнем списке под чужим номером. Тогда ищем его по хэндлу, а номер переставленному телу пишем,
+        // только если список — его вида: иначе удалённое тело оставалось в списке, и следующий шаг падал на нём.
+        Self::remove_from_set(&mut self.active_kinematic_set, removed_handle, removed_ids.active_set_id, bodies, true);
+        Self::remove_from_set(&mut self.active_dynamic_set, removed_handle, removed_ids.active_set_id, bodies, false);
+    }
 
-        for active_set in &mut active_sets {
-            if active_set.get(removed_ids.active_set_id) == Some(&removed_handle) {
-                active_set.swap_remove(removed_ids.active_set_id);
-
-                if let Some(replacement) = active_set
-                    .get(removed_ids.active_set_id)
-                    .and_then(|h| bodies.get_mut_internal(*h))
-                {
-                    replacement.ids.active_set_id = removed_ids.active_set_id;
-                }
+    /// exm (№271): убрать тело из активного списка — по номеру, а не совпал он — поиском по хэндлу.
+    pub(crate) fn remove_from_set(
+        active_set: &mut Vec<RigidBodyHandle>,
+        handle: RigidBodyHandle,
+        hint: usize,
+        bodies: &mut RigidBodySet,
+        kinematic: bool,
+    ) -> bool {
+        let at = if active_set.get(hint) == Some(&handle) {
+            Some(hint)
+        } else {
+            active_set.iter().position(|h| *h == handle)
+        };
+        let Some(at) = at else { return false };
+        active_set.swap_remove(at);
+        if let Some(replacement) = active_set.get(at).and_then(|h| bodies.get_mut_internal(*h)) {
+            if replacement.is_kinematic() == kinematic {
+                replacement.ids.active_set_id = at;
             }
         }
+        true
     }
 
     /// Forces the specified rigid-body to wake up if it is dynamic.
