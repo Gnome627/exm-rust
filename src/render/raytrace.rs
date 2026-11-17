@@ -82,7 +82,7 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
 /// Шейдер моделей с лучами: вызов в метке `model.wgsl` и сам `raytrace.wgsl`.
 pub fn model_source(base: &str) -> String {
     assert!(base.contains("// @RT_REFLECT"), "в шейдере моделей нет метки трассировки");
-    format!("{}\n{}", include_str!("raytrace.wgsl"), base.replace("// @RT_REFLECT", "env = rt_reflect(in.world, r, vn);"))
+    format!("{}\n{}", crate::render::wgsl::RAYTRACE, base.replace("// @RT_REFLECT", "env = rt_reflect(in.world, r, vn);"))
 }
 
 /// Меш для BLAS: буферы, сколько вершин и индексов, шаг вершины, где uv, текстура цвета и вид.
@@ -160,7 +160,7 @@ impl RayTrace {
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("свойства треугольников для лучей"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("raytrace_attrs.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::render::wgsl::RAYTRACE_ATTRS.into()),
         });
         let read = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
@@ -652,13 +652,13 @@ mod tests {
     #[test]
     fn model_source_with_rays_parses() {
         let base = format!("{}
-{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
+{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
         let source = format!("{}
-{}", include_str!("globals.wgsl"), model_source(&base));
+{}", crate::render::wgsl::GLOBALS, model_source(&base));
         assert!(source.contains("env = rt_reflect(in.world, r, vn);") && !source.contains("// @RT_REFLECT"));
         let module = wgpu::naga::front::wgsl::parse_str(&source).expect("шейдер моделей с лучами");
         assert!(module.entry_points.iter().any(|e| e.name == "fs"));
-        wgpu::naga::front::wgsl::parse_str(include_str!("raytrace_attrs.wgsl")).expect("шейдер свойств треугольников");
+        wgpu::naga::front::wgsl::parse_str(crate::render::wgsl::RAYTRACE_ATTRS).expect("шейдер свойств треугольников");
     }
 
     /// Матрица экземпляра по столбцам — строками 3×4: перенос в четвёртом столбце, поворот строками.

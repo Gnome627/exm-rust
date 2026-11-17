@@ -3,6 +3,7 @@
 //! Оси и порядок обхода — как в Direct3D оригинала: левая система, лицевые грани по часовой.
 
 mod ripples;
+mod wgsl;
 mod ocean;
 mod instances;
 mod shadow;
@@ -1136,7 +1137,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
     let options = wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(spec.label),
-        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("globals.wgsl"), spec.source).into()),
+        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::render::wgsl::GLOBALS, spec.source).into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(spec.label),
@@ -1222,27 +1223,27 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
         PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
     }
-    let stars_source = include_str!("sky.wgsl").replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
+    let stars_source = crate::render::wgsl::SKY.replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
     let model_layouts = [l.globals, l.material];
     // Модели, дороги, трава: один шейдер, разные режимы. Покрытием выборок — только непрозрачные: у полотна дорог
     // альфа — смешивание.
-    let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
+    let model_source = format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
     // Трассировка отражений (№209): вариант с лучами — только при включённой опции.
     let model_source = if rays { raytrace::model_source(&model_source) } else { model_source };
     let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", &model_source, &model_layouts, &MODEL_BUFFERS, cull, blend) };
     ScenePipelines {
-        sky: pipeline(device, format, samples, spec("sky", include_str!("sky.wgsl"), &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
+        sky: pipeline(device, format, samples, spec("sky", crate::render::wgsl::SKY, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
         stars: pipeline(device, format, samples, spec("stars", &stars_source, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
-        terrain: pipeline(device, format, samples, spec("terrain", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
+        terrain: pipeline(device, format, samples, spec("terrain", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
         model: pipeline(device, format, samples, model_spec(true, false)),
         model_two_sided: pipeline(device, format, samples, model_spec(false, false)),
         road: pipeline(device, format, samples, model_spec(true, true)),
         road_underlay: pipeline(device, format, samples, PipelineSpec {
             bias: true,
             underlay: true,
-            ..spec("road underlay", include_str!("terrain.wgsl"), &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
+            ..spec("road underlay", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
         }),
-        tracer: pipeline(device, format, samples, spec("tracer", include_str!("tracer.wgsl"), &[l.globals], &[POSITION_LAYOUT], false, true)),
+        tracer: pipeline(device, format, samples, spec("tracer", crate::render::wgsl::TRACER, &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
 }
 
@@ -1683,7 +1684,7 @@ impl Renderer {
         let (shadow_pipeline, shadow_thin_pipeline, shadow_depth_pipeline) = {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("shadow"),
-                source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("shadow.wgsl")).into()),
+                source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::SHADOW).into()),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("shadow"),

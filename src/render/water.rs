@@ -472,7 +472,7 @@ impl WaterPass {
         (
             // «Ультра» — отдельным модулем в той же программе (№263).
             make("вода", concat!(include_str!("water.wgsl"), "\n", include_str!("water_ultra.wgsl")), &[POSITION_LAYOUT]),
-            make("прибой", include_str!("surf.wgsl"), &[SURF_LAYOUT]),
+            make("прибой", crate::render::wgsl::SURF, &[SURF_LAYOUT]),
         )
     }
 

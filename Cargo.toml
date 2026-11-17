@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 # Звук: вывод (вместо FMOD 3 оригинала — свой микшер) и декодер Vorbis.
 cpal = "0.15"
 encoding_rs = "0.8"
@@ -25,7 +25,6 @@ mlua = { version = "0.10", features = ["lua51", "vendored"] }
 mimalloc = { version = "0.1", default-features = false }
 pollster = "0.4"
 rapier3d = "0.22"
-regex = "1"
 wgpu = "24"
 winit = "0.30"
 

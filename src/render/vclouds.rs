@@ -535,7 +535,7 @@ fn map_texture(device: &wgpu::Device, queue: &wgpu::Queue, side: u32) -> wgpu::T
 
 /// Исходник шейдера прохода (после `globals.wgsl`).
 fn source() -> String {
-    format!("{}\nconst STEPS: i32 = {STEPS};\n{MARCH}", include_str!("globals.wgsl"))
+    format!("{}\nconst STEPS: i32 = {STEPS};\n{MARCH}", crate::render::wgsl::GLOBALS)
 }
 
 impl VClouds {

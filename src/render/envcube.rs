@@ -113,8 +113,8 @@ impl EnvCube {
         let make = |label, source: &str, groups: &[&wgpu::BindGroupLayout], buffers: &[wgpu::VertexBufferLayout], blend, coverage| {
             pipeline(device, format, 1, PipelineSpec { label, source, layouts: groups, buffers, cull: false, blend, bias: false, underlay: false, coverage })
         };
-        let model_source = format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl"));
-        let stars_source = include_str!("sky.wgsl")
+        let model_source = format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
+        let stars_source = crate::render::wgsl::SKY
             .replace("fn vs(", "fn vs_clouds(")
             .replace("fn fs(", "fn fs_clouds(")
             .replace("fn vs_stars(", "fn vs(")
@@ -128,10 +128,10 @@ impl EnvCube {
             depth: attachment(device, DEPTH_FORMAT, SIZE, SIZE, 1),
             format,
             globals,
-            terrain: make("земля в кубе окружения", include_str!("terrain.wgsl"), &[layouts.globals, layouts.terrain], &[POSITION_LAYOUT], false, None),
+            terrain: make("земля в кубе окружения", crate::render::wgsl::TERRAIN, &[layouts.globals, layouts.terrain], &[POSITION_LAYOUT], false, None),
             model: make("модели в кубе окружения", &model_source, &[layouts.globals, layouts.material], &MODEL_BUFFERS, false, Some(false)),
             road: make("дороги в кубе окружения", &model_source, &[layouts.globals, layouts.material], &MODEL_BUFFERS, true, Some(false)),
-            sky: make("небо в кубе окружения", include_str!("sky.wgsl"), &[layouts.globals, layouts.sky], &[SKY_LAYOUT], true, None),
+            sky: make("небо в кубе окружения", crate::render::wgsl::SKY, &[layouts.globals, layouts.sky], &[SKY_LAYOUT], true, None),
             stars: make("звёзды в кубе окружения", &stars_source, &[layouts.globals, layouts.sky], &[SKY_LAYOUT], true, None),
             binds: Default::default(),
             commands: std::cell::RefCell::new((0..6).map(|_| bundle::Cache::default()).collect()),

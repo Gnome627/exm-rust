@@ -102,7 +102,7 @@ impl ContourPass {
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("contour"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("globals.wgsl"), SHADER).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::render::wgsl::GLOBALS, SHADER).into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("contour"),
