@@ -1616,6 +1616,29 @@ impl Physics {
         out
     }
 
+    /// Колёса без касания земли, но не выше `reach` над рельефом (низ колеса; приминание травы, №277): номер колеса,
+    /// точка рельефа под ним, скорость и ширина. На кочках колёса машины отрываются на десятые доли секунды (Урал на
+    /// поле r1m2 — до 5 раз за 4 с дольше 0,25 с), а трава в 2–3 м высотой под ними всё равно лежит.
+    pub fn wheels_near_terrain(&self, car: &Car, reach: f32) -> Vec<(usize, Vec3, Vec3, f32)> {
+        let mut out = Vec::new();
+        let (Some(ws), Some(terrain)) = (self.car_wheels.get(&car.body), self.terrain) else { return out };
+        let Some(ground) = self.colliders.get(terrain) else { return out };
+        for (i, w) in ws.iter().enumerate() {
+            let Some(w) = w else { continue };
+            if self.narrow.contact_pairs_with(w.collider).any(|p| p.has_any_active_contact) {
+                continue;
+            }
+            let b = &self.bodies[w.body];
+            let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
+            let center = *b.translation();
+            let ray = Ray::new(Point::from(center), -Vector3::y());
+            let Some(t) = ground.shape().cast_ray(ground.position(), &ray, radius + reach, true) else { continue };
+            let point = ray.point_at(t);
+            let v = *b.linvel();
+            out.push((i, Vec3::new(point.x, point.y, point.z), Vec3::new(v.x, v.y, v.z), car.wheel_widths.get(i).copied().unwrap_or(radius)));
+        }
+        out
+    }
     /// Касания земли коробками корпуса (приминание травы любой частью машины, №193, решение
     /// пользователя 08.11.2026): каждая точка касания с рельефом (дорога не считается) со
     /// скоростью корпуса и поперечником коробки поперёк хода.

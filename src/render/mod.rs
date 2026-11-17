@@ -1830,7 +1830,8 @@ impl Renderer {
         match grass::load(game, &level.grass, &level.terrain, &level.roads) {
             Ok(kinds) => {
                 for kind in kinds {
-                    let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|model| {
+                    let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
+                        grasspress::mark_leaves(&mut model);
                         let radius = model_radius(&model);
                         factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
                     });
