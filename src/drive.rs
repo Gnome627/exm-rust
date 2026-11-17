@@ -2609,6 +2609,8 @@ pub struct Drive {
     /// Секунд с начала прогона; попадания по чужим машинам на этом шаге (жертва и стрелок) — для
     /// `GE_UNDER_ATTACK`; сколько раз машины ИИ заметили врага.
     clock: f64,
+    /// Когда кнопка «выбраться» последний раз подбросила машину (`clock`), №273.
+    unstuck_hop_at: f64,
     under_fire: Vec<(Who, Who)>,
     pub ai_shots: u32,
     /// Бой игрока для музыки (`Player::m_playerFightState`, `m_prevPlayerFightState`, `m_timeOfNoBattle`):
@@ -2886,6 +2888,7 @@ impl Drive {
                 .unwrap_or(300.0),
             relations: std::rc::Rc::new(std::cell::RefCell::new(game.relations().clone())),
             clock: 0.0,
+            unstuck_hop_at: f64::NEG_INFINITY,
             under_fire: Vec::new(),
             fight_state: FIGHT_NONE,
             fight_prev: FIGHT_NONE,
