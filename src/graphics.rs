@@ -150,7 +150,16 @@ pub struct Graphics {
     /// Объёмные облака (№226, решение пользователя 10.11.2026; у оригинала — облака на куполе): флажок под «Тенями от
     /// облаков», по умолчанию включён (решение пользователя 10.11.2026; `render/vclouds.rs`).
     pub vol_clouds: bool,
+    /// Затенение окружения моделей (№307, пользователь 18.11.2026, у оригинала нет; `render/ao.rs`): флажок и сила, %
+    /// ([`AO_MIN`]…[`AO_MAX`]; 100 — видимость неба как есть, больше — её степень). Строка — под Ground Ambient.
+    pub ao: bool,
+    pub ao_power: u32,
 }
+
+/// Пределы силы затенения окружения, %; шаг ползунка — 5.
+pub const AO_MIN: u32 = 25;
+pub const AO_MAX: u32 = 200;
+pub const AO_DEFAULT: u32 = 100;
 
 /// Доля прямого солнца, которую снимает облако, по значениям опции «Тени от облаков» (`render/cloudshadow.rs`).
 pub const CLOUD_SHADOWS: [f32; 3] = [0.0, 0.35, 0.6];
@@ -189,7 +198,7 @@ impl Default for Graphics {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
         // вода «Ультра» — решение пользователя 16.11.2026 (№265, 0.0.10.5).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -359,9 +368,11 @@ impl Graphics {
             "exm_ray_tracing" => self.ray_tracing = n.unwrap_or(0) != 0,
             "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
             "exm_sun" => self.sun = n.unwrap_or(1) != 0,
+            "exm_ao" => self.ao = n.unwrap_or(1) != 0,
+            "exm_ao_power" => self.ao_power = n.unwrap_or(self.ao_power).clamp(AO_MIN, AO_MAX),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" || key == "exm_vol_clouds" || key == "exm_sun" {
+        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" || key == "exm_vol_clouds" || key == "exm_sun" || key == "exm_ao" || key == "exm_ao_power" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -385,6 +396,7 @@ impl Graphics {
         s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
         s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
         s += &format!("\n\texm_sun=\"{}\"", self.sun as u8);
+        s += &format!("\n\texm_ao=\"{}\"\n\texm_ao_power=\"{}\"", self.ao as u8, self.ao_power);
         s
     }
 

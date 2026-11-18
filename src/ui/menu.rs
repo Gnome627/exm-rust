@@ -170,10 +170,10 @@ const GFX_SLOTS: [(&str, &str, &str); 9] = [
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026).
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
 /// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, объёмные облака (№226, только флажок) и
-/// Ground Ambient — под тенями от облаков, трассировка отражений (№209, только флажок — `NO_SLIDER`) — под «Отражениями»,
+/// Ground Ambient и затенение окружения (№307) — под тенями от облаков, трассировка отражений (№209, только флажок — `NO_SLIDER`) — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
-const INLINE_ROWS: [(&str, &str); 5] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path")];
-const CHECK_ROWS: [&str; 7] = ["Ambient", "GodRays", "ShadowDist", "RayTrace", "VolClouds", "FpsLimit", "FpsBg"];
+const INLINE_ROWS: [(&str, &str); 6] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("Ao", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path")];
+const CHECK_ROWS: [&str; 8] = ["Ambient", "Ao", "GodRays", "ShadowDist", "RayTrace", "VolClouds", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
@@ -1384,7 +1384,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("VolClouds", tr("gfx.vol_clouds")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("VolClouds", tr("gfx.vol_clouds")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1545,6 +1545,7 @@ impl Menu {
         let ambient = g.lighting == crate::graphics::Lighting::Enhanced;
         let rows = [
             ("Ambient", tr("gfx.ambient"), ambient, g.lighting_power, true, (amb_min, amb_max), "%"),
+            ("Ao", tr("gfx.ambient_occlusion"), g.ao, g.ao_power, true, (crate::graphics::AO_MIN as i32, crate::graphics::AO_MAX as i32), "%"),
             ("GodRays", tr("gfx.god_rays"), g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
             ("ShadowDist", tr("gfx.shadow_dist"), true, g.shadow_distance, true, (sh_min, sh_max), tr("gfx.metres")),
             // Без лучей у видеокарты флажок погашен и снят.
@@ -2418,6 +2419,7 @@ impl Menu {
             "sliderFpsLimit" => s.graphics.fps = v.max(0) as u32,
             "sliderFpsBg" => s.graphics.bg_fps = v.max(0) as u32,
             "sliderGodRays" => s.graphics.god_rays_power = v.max(0) as u32,
+            "sliderAo" => s.graphics.ao_power = v.max(0) as u32,
             "sliderAmbient" => s.graphics.lighting_power = v.max(0) as u32,
             "sliderShadowDist" => s.graphics.shadow_distance = crate::graphics::shadow_distance(v.max(0) as u32),
             "sliderFov" => s.fov = v as f32,
@@ -2428,7 +2430,7 @@ impl Menu {
         if name == "sliderGearSound" {
             self.update_gear_sound_row();
         }
-        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAmbient" || name == "sliderShadowDist" {
+        if name.starts_with("sliderFps") || name == "sliderGodRays" || name == "sliderAo" || name == "sliderAmbient" || name == "sliderShadowDist" {
             self.update_fps_rows();
         }
         if name == "sliderFov" {
@@ -2466,6 +2468,7 @@ impl Menu {
                 self.update_fps_rows();
             }
             "checkGodRays" => self.settings.graphics.god_rays = on,
+            "checkAo" => self.settings.graphics.ao = on,
             "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => self.settings.graphics.vol_clouds = on,
             "checkRayTrace" => {
@@ -3596,6 +3599,8 @@ impl Menu {
             "btnFpsBgNext" => self.step_slider(game, "sliderFpsBg", 0, 1),
             "btnGodRaysPrev" => self.step_slider(game, "sliderGodRays", 0, -5),
             "btnGodRaysNext" => self.step_slider(game, "sliderGodRays", 0, 5),
+            "btnAoPrev" => self.step_slider(game, "sliderAo", 0, -5),
+            "btnAoNext" => self.step_slider(game, "sliderAo", 0, 5),
             "btnAmbientPrev" => self.step_slider(game, "sliderAmbient", 0, -5),
             "btnAmbientNext" => self.step_slider(game, "sliderAmbient", 0, 5),
             "btnShadowDistPrev" => self.step_slider(game, "sliderShadowDist", 0, -(crate::graphics::SHADOW_DIST_STEP as i32)),

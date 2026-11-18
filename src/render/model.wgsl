@@ -271,6 +271,9 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         n = perturb(vn, in.world, in.uv, bump.rgb);
     }
     let to_view = normalize(g.camera.xyz - in.world);
+    // Перепад глубины вдоль взгляда на точку кадра — допуск сверки с картой затенения (№307) на крутых гранях. До
+    // отбрасывания пикселя: производные — в общем порядке.
+    let depth_slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
     var cube = vec4<f32>(0.0);
     if (material.shade.y > 0.5) {
         cube = textureSample(cube_map, albedo_sampler, reflect(-to_view, n));
@@ -347,7 +350,22 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             let t = ground_tint(in.world, vn);
             ambient_light = ambient_light * mix(vec3<f32>(1.0), t, min(0.5 * g.options.x, 1.0));
         }
-        light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
+        // Затенение окружения (№307): гасит только общий свет, как `ambient · a` у retruxx. Не у качающихся (листва:
+        // её глубина рябит от кадра к кадру) — и не у рельефа, дорог, травы: те его не читают (тёмные рёбра рельефа).
+        if (material.flags.z < 0.5) {
+            let ao = ambient_occlusion(in.world, depth_slope);
+            ambient_light = ambient_light * ao;
+            // Отладка (`EXM_DEBUG_AO=1`): модель — сама видимость.
+            if (g.ao.y > 0.5) {
+                return vec4<f32>(vec3<f32>(ao), 1.0);
+            }
+        }
+        // Без обрезки до 1 (№306, пользователь 18.11.2026): у исходной игры свет `(ambient + cosA·diffuse)·tex` не
+        // обрезается (`bump.fx`, `bumpdiffuse_*.fx` — ps_2_0, `diffuse.fx`, `specular.fx`), как и у retruxx
+        // (`SunLight`); `saturate` добавил `template.fx` CR. С ним днём (`Weather_Clear`: общий 0,74, солнце 0,73
+        // по красному) свет упирался в 1 уже при `cosN > 0,36` — все грани к солнцу одной яркости, машины плоские.
+        // Обрезает цель кадра — уже цвет, а не свет.
+        light = max(ambient_light + sun_light * lum, vec3<f32>(0.0));
     } else {
         // Деревья и кусты без освещения: текстура × цвет растений погоды (`tree_nolights.fx`: `LIGHT_PLANT`), ночью
         // темнеют вместе с миром; в окне модели интерфейса погоды нет.
