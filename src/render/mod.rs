@@ -529,6 +529,35 @@ fn chunk_instances(instances: &[[f32; 16]], radius: f32) -> (Vec<usize>, Vec<Chu
     (order, chunks)
 }
 
+/// Пороги, после которых каскад теней перерисовывается сразу, а не в свою очередь (камера сдвинулась, м; повернулась —
+/// косинус угла взгляда): на них же стоят запасы отбора отбрасывающих тень (`Renderer::cascade_hulls`, №295).
+const CASCADE_MOVE: f32 = 2.0;
+const CASCADE_TURN_COS: f32 = 0.995;
+
+/// Выпуклая оболочка точек (монотонная цепь Эндрю): обход против часовой, первая точка повторена в конце; меньше трёх
+/// разных точек — пусто (отбор тогда не режет).
+fn convex_hull(points: &mut [glam::Vec2]) -> Vec<glam::Vec2> {
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let cross = |o: glam::Vec2, a: glam::Vec2, b: glam::Vec2| (a - o).perp_dot(b - o);
+    let mut hull: Vec<glam::Vec2> = Vec::with_capacity(points.len() + 1);
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &glam::Vec2>> = if pass == 0 { Box::new(points.iter()) } else { Box::new(points.iter().rev()) };
+        for &p in iter {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    if hull.len() < 3 {
+        return Vec::new();
+    }
+    hull.push(hull[0]);
+    hull
+}
+
 /// Плоскости отсечения из матрицы «мир -> экран»: левая, правая, нижняя, верхняя (нормаль внутрь).
 fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
     let (r0, r1, r3) = (m.row(0), m.row(1), m.row(3));
@@ -557,7 +586,7 @@ fn group_commands<'a>(pipelines: [&'a wgpu::RenderPipeline; 2], group: &'a [Mode
     })
 }
 
-fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
+fn visible_ranges(model: &ModelGpu, planes: &[glam::Vec4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
     if model.instance_count == 0 {
         return Vec::new();
     }
@@ -568,7 +597,7 @@ fn visible_ranges(model: &ModelGpu,planes: &[glam::Vec4; 4], eye: Option<(Vec3, 
 }
 
 /// Диапазоны видимых клеток (соседние склеены) — общее у экземпляров и рельефа.
-fn chunk_ranges(chunks: &[Chunk], planes: &[glam::Vec4; 4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
+fn chunk_ranges(chunks: &[Chunk], planes: &[glam::Vec4], eye: Option<(Vec3, Vec3, f32)>) -> Vec<std::ops::Range<u32>> {
     let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
     for c in chunks {
         let inside = planes.iter().all(|p| p.truncate().dot(c.center) + p.w >= -c.radius)
@@ -3810,6 +3839,86 @@ impl Renderer {
         result
     }
 
+    /// Что рисовать в каждый каскад (№295, решение пользователя 18.11.2026): только тень, падающую в срез пирамиды камеры
+    /// от ближней до дальней границы каскада, — его многоугольник на плоскости поперёк солнца. Квадрат каскада описан
+    /// вокруг шара среза и заметно больше его, соседние каскады перекрываются, а цена теней — заполнение (листва с
+    /// альфа-тестом): вне прямоугольника вокруг многоугольника растеризация срезается ножницами, клетки экземпляров вне
+    /// многоугольника не рисуются вовсе (`CascadeCut`). Тени вне пирамиды камеры (их читают зеркало воды и куб отражений)
+    /// от этого пропадают. Ближний каскад рисуется и читается в одном кадре — его срез точный. Прочие живут до двух
+    /// кадров (`cascade_age`): срез — описанный вокруг пирамиды конус, шире на угол, после которого каскад
+    /// перерисовывается сразу (`CASCADE_TURN_COS`; крен камеры катсцены конусу не важен), и толще на сдвиг до
+    /// перерисовки (`CASCADE_MOVE`). Всем — ещё 4 текселя (размытие 4×4 и сдвиг точки по нормали).
+    fn cascade_cuts(&self, camera: &Camera, aspect: f32, cascades: &[Mat4]) -> Vec<CascadeCut> {
+        let forward = camera.forward();
+        let right = camera.right();
+        let up = forward.cross(right);
+        let tan = (camera.fov_y().to_radians() * 0.5).tan();
+        let dir = -self.sun_dir;
+        let axis = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let light_right = axis.cross(dir).normalize();
+        let light_up = dir.cross(light_right);
+        let side = forward.any_orthonormal_vector();
+        let side2 = forward.cross(side);
+        let half = (tan * (1.0 + aspect * aspect).sqrt()).atan() + CASCADE_TURN_COS.acos();
+        // Описанный многоугольник окружности сечения конуса: 8 вершин на радиусе / cos(π/8).
+        const RING: usize = 8;
+        let widen = (half < std::f32::consts::FRAC_PI_2 - 0.05).then(|| half.tan() / (std::f32::consts::PI / RING as f32).cos());
+        let size = SHADOW_SIZE as f32;
+        let mut near = 0.0;
+        self.cascade_far
+            .iter()
+            .zip(cascades)
+            .enumerate()
+            .map(|(i, (&far, c))| {
+                let (d0, d1) = (near, far);
+                near = far;
+                // Тексель каскада, м: у ортогональной матрицы строка x — 1/радиус (как `sun_texel`).
+                let texel = 2.0 / (c.row(0).truncate().length().max(1e-6) * size);
+                let mut points = Vec::with_capacity(2 * RING);
+                let margin = if i == 0 {
+                    for d in [d0, d1] {
+                        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                            points.push(camera.pos + forward * d + right * (sx * d * tan * aspect) + up * (sy * d * tan));
+                        }
+                    }
+                    4.0 * texel
+                } else {
+                    let Some(widen) = widen else { return CascadeCut::whole() };
+                    for d in [d0, d1] {
+                        for k in 0..RING {
+                            let a = k as f32 / RING as f32 * std::f32::consts::TAU;
+                            points.push(camera.pos + forward * d + (side * a.cos() + side2 * a.sin()) * (d * widen));
+                        }
+                    }
+                    CASCADE_MOVE + 4.0 * texel
+                };
+                // Ножницы: прямоугольник точек среза в текселях карты, с запасом.
+                let pad = margin / texel;
+                let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
+                for p in &points {
+                    let q = *c * p.extend(1.0);
+                    let t = glam::Vec2::new((q.x * 0.5 + 0.5) * size, (0.5 - q.y * 0.5) * size);
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+                let lo = (lo - pad).floor().clamp(glam::Vec2::ZERO, glam::Vec2::splat(size));
+                let hi = (hi + pad).ceil().clamp(glam::Vec2::ZERO, glam::Vec2::splat(size));
+                let scissor = (lo.x as u32, lo.y as u32, (hi.x - lo.x) as u32, (hi.y - lo.y) as u32);
+                let mut flat: Vec<glam::Vec2> = points.iter().map(|p| glam::Vec2::new(p.dot(light_right), p.dot(light_up))).collect();
+                let planes = convex_hull(&mut flat)
+                    .windows(2)
+                    .map(|e| {
+                        // Обход против часовой: внутренняя нормаль ребра — поворот на 90° влево.
+                        let edge = (e[1] - e[0]).normalize_or_zero();
+                        let n2 = glam::Vec2::new(-edge.y, edge.x);
+                        (light_right * n2.x + light_up * n2.y).extend(-n2.dot(e[0]) + margin)
+                    })
+                    .collect();
+                CascadeCut { planes, scissor }
+            })
+            .collect()
+    }
+
     /// Сумеречные лучи кадра: цвет света солнца погоды (доведённый до яркости 1, как у диска солнца в `sky.wgsl`) и сила,
     /// или `None` — лучей нет: опция выключена, солнце за горизонтом, теней погоды нет. Сила — доля теней в плавной
     /// смене времени суток; в ненастье втрое слабее (как солнце на небе), у горизонта гаснут. Кадр, весь лежащий дальше
@@ -3929,6 +4038,7 @@ impl Renderer {
             self.globals.splits[1][2] = *self.cascade_far.last().unwrap();
         }
         let cascades = self.cascades(camera, aspect);
+        let cuts = self.cascade_cuts(camera, aspect, &cascades);
         // Сторона текселя каждого каскада в метрах (у ортогональной матрицы строка x — 1/радиус): по ней тени источников
         // света размываются так же, как солнечные (`light_visibility`), и считается она каждый кадр — ночью тоже.
         for (i, c) in cascades.iter().enumerate() {
@@ -3944,7 +4054,7 @@ impl Renderer {
             let due = i == 0 || age >= 2 || (!stepped && self.frame_no % 2 == (i % 2) as u64);
             // Солнце — с допуском (~0,3°): в плавной смене времени суток оно движется каждый шаг (№121), а каскады и
             // так перерисовываются через кадр.
-            let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > 2.0 || f.dot(fwd_now) < 0.995 || s.dot(self.sun_dir) < 0.99999);
+            let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > CASCADE_MOVE || f.dot(fwd_now) < CASCADE_TURN_COS || s.dot(self.sun_dir) < 0.99999);
             redraw[i] = self.shadows_on && (due || jumped || !self.shadows_drawn);
             if redraw[i] {
                 self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
@@ -4091,6 +4201,7 @@ impl Renderer {
             layers: &self.shadow_layers,
             binds: &self.cascade_binds,
             cascades: &cascades,
+            cuts: &cuts,
             redraw: &redraw,
             models: &self.models,
             dynamic: &self.dynamic,
@@ -4502,6 +4613,8 @@ struct ShadowWork<'a> {
     layers: &'a [wgpu::TextureView],
     binds: &'a [wgpu::BindGroup],
     cascades: &'a [Mat4],
+    /// Что рисовать в каждый каскад (`Renderer::cascade_cuts`, №295).
+    cuts: &'a [CascadeCut],
     redraw: &'a [bool],
     models: &'a [ModelGpu],
     dynamic: &'a [ModelGpu],
@@ -4510,6 +4623,19 @@ struct ShadowWork<'a> {
     pipelines: [&'a wgpu::RenderPipeline; 3],
     cliffs: &'a [BatchGpu],
     identity: &'a wgpu::Buffer,
+}
+
+/// Срез каскада теней (`Renderer::cascade_cuts`, №295): грани отбора клеток и ножницы в текселях карты.
+struct CascadeCut {
+    planes: Vec<glam::Vec4>,
+    scissor: (u32, u32, u32, u32),
+}
+
+impl CascadeCut {
+    /// Без среза: весь каскад.
+    fn whole() -> Self {
+        CascadeCut { planes: Vec::new(), scissor: (0, 0, SHADOW_SIZE, SHADOW_SIZE) }
+    }
 }
 
 /// Счётчики записи теней для стенда.
@@ -4531,7 +4657,9 @@ fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wg
             continue;
         }
         let cascade_clock = std::time::Instant::now();
-        let planes = side_planes(*cascade);
+        // Грани квадрата каскада и среза пирамиды камеры (№295).
+        let cut = &w.cuts[ci];
+        let planes: Vec<glam::Vec4> = side_planes(*cascade).into_iter().chain(cut.planes.iter().copied()).collect();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
             color_attachments: &[],
@@ -4555,6 +4683,9 @@ fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wg
             .map(|(thin, handle, m)| (thin, handle, m, visible_ranges(m, &planes, None)))
             .filter(|(_, _, _, r)| !r.is_empty())
             .collect();
+        // Ножницы — состояние прохода: набор команд их не сбрасывает.
+        let (x, y, sw, sh) = cut.scissor;
+        pass.set_scissor_rect(x, y, sw, sh);
         let (bundle, draws, rebuilt, packing_ms) = caches[ci].prepare(w.device, w.queue, bind, w.pipelines, &shown, w.world);
         st.packing += packing_ms;
         st.draws += draws;
@@ -4899,6 +5030,36 @@ fn tile_array_texture(device: &wgpu::Device, queue: &wgpu::Queue, game: &Game, l
 pub fn look_dir(yaw: f32, pitch: f32) -> Vec3 {
     let (y, p) = (yaw.to_radians(), pitch.to_radians());
     Vec3::new(y.sin() * p.cos(), p.sin(), y.cos() * p.cos())
+}
+
+#[cfg(test)]
+mod cascade_cut_tests {
+    use super::*;
+    use glam::Vec2;
+
+    /// Оболочка — против часовой, замкнута, внутренние и повторные точки отброшены; каждая исходная точка — по
+    /// внутреннюю сторону каждого ребра (на ней держится отбор каскадов, №295).
+    #[test]
+    fn convex_hull_keeps_every_point_inside() {
+        let mut points = vec![
+            Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 3.0), Vec2::new(0.0, 3.0),
+            Vec2::new(2.0, 1.0), Vec2::new(4.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(1.0, 2.5),
+        ];
+        let all = points.clone();
+        let hull = convex_hull(&mut points);
+        assert_eq!(hull.len(), 5, "{hull:?}");
+        assert_eq!(hull.first(), hull.last());
+        let area: f32 = hull.windows(2).map(|e| e[0].perp_dot(e[1])).sum::<f32>() * 0.5;
+        assert!((area - 12.0).abs() < 1e-4, "площадь {area} — обход против часовой");
+        for e in hull.windows(2) {
+            let edge = (e[1] - e[0]).normalize();
+            let inward = Vec2::new(-edge.y, edge.x);
+            for p in &all {
+                assert!(inward.dot(*p - e[0]) >= -1e-4, "{p:?} вне ребра {e:?}");
+            }
+        }
+        assert!(convex_hull(&mut [Vec2::ZERO, Vec2::ONE, Vec2::ONE]).is_empty());
+    }
 }
 
 #[cfg(test)]
