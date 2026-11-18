@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.11.7";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.11.8";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -449,6 +449,7 @@ fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restor
 /// Сетевое сохранение: хост — мир в `exm_net/host` и `session.xml` (пароль, все игроки), гость — свой сейв в мире хоста
 /// (`exm_net/guest/<хост>`: личное для следующего входа). Снимка экрана нет. Папка записанного.
 fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera, net: &sim::Net) -> Result<std::path::PathBuf> {
+    let started = Instant::now();
     let root = &game.root;
     let dir = if net.session.is_host() {
         netsave::host_dir(root)
@@ -481,12 +482,14 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
         }
         s.save(root)?;
     }
-    println!("сеть: сохранено в {}", dir.display());
+    println!("сеть: сохранено в {} за {} мс", dir.display(), started.elapsed().as_millis());
     Ok(dir)
 }
 
 /// Как часто сохраняться в сетевой игре без поводов.
 const NET_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(300);
+/// Не чаще стольких — свой сейв по перемене личного (№287); у хоста — вдвое реже.
+const NET_PERSONAL_SAVE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Сетевые дела кадра (`MULTYPLAYER-TODO.md`, «Сохранения»): хост, когда игрок просит снимок мира, сохраняется и отдаёт
 /// этот сейв снимком (вход игрока), сохраняется, когда игрок ушёл, и раз в `NET_AUTOSAVE`; гость — раз в `NET_AUTOSAVE`.
@@ -501,10 +504,16 @@ fn net_chores(game: &Game, level: &Level, drive: &mut Drive, renderer: &mut Rend
     if !drive.game_over {
         net.dead_saved = false;
     }
-    if wanted.is_empty() && !left && !dead_now && last.elapsed() < NET_AUTOSAVE {
+    // Личное сменилось (деньги, машина, части, груз — №287) — сохраниться, не дожидаясь `NET_AUTOSAVE`, но не чаще
+    // `NET_PERSONAL_SAVE` (сейв — десятки мс; у хоста это весь мир).
+    let digest = drive.net_personal_digest();
+    let personal = *net.personal_digest.get_or_insert(digest) != digest
+        && last.elapsed() >= if net.session.is_host() { NET_PERSONAL_SAVE * 2 } else { NET_PERSONAL_SAVE };
+    if wanted.is_empty() && !left && !dead_now && !personal && last.elapsed() < NET_AUTOSAVE {
         return;
     }
     *last = Instant::now();
+    net.personal_digest = Some(digest);
     match net_save(game, drive, renderer, camera, net) {
         Ok(dir) if !wanted.is_empty() => match (|| -> Result<_> {
             // Для снимка после загрузки нужны данные именно загруженного сейва; на диске
