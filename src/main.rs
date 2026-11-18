@@ -2975,13 +2975,13 @@ impl App {
         // него по порядку (#118). Раньше они отпускали всё нажатое, и автоповтор зажатого газа у гостя на сейве хоста
         // отпускал газ, хотя клавиша держалась.
         let input = matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
-        if self.net_saving() {
-            if input && self.held_input.len() < HELD_INPUT_MAX
-                && !matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.repeat) {
+        if input && self.net_saving() {
+            if self.held_input.len() < HELD_INPUT_MAX && !matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.repeat) {
                 self.held_input.push(event);
             }
-            if input { return; }
-        } else if !self.held_input.is_empty() {
+            return;
+        }
+        if !self.held_input.is_empty() && !self.net_saving() {
             for e in std::mem::take(&mut self.held_input) {
                 self.handle_window_event(event_loop, id, e);
             }
