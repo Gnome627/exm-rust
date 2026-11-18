@@ -167,6 +167,8 @@ struct Globals {
     ao_forward: [f32; 4],
     /// x — сила затенения (0 — карты нет или проход с другой камерой).
     ao: [f32; 4],
+    /// Объёмные облака (№309, `VClouds::advance`): x — доля новой карты на куполе, y, z — слои прежней и новой.
+    vblend: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -1533,6 +1535,7 @@ impl Renderer {
             ao_camera: [0.0; 4],
             ao_forward: [0.0, 0.0, 1.0, 0.0],
             ao: [0.0; 4],
+            vblend: [1.0, 0.0, 0.0, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1683,7 +1686,7 @@ impl Renderer {
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
-            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2, float)],
+            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2Array, float)],
         });
         let mut clouds_view = None;
         let sky = clouds_tex.and_then(|(_, loaded)| match loaded {
@@ -2285,6 +2288,8 @@ impl Renderer {
         self.cloud_maps = (map, prev_map);
         self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
         self.cloud_paths = (Some(path.to_path_buf()), if fade { self.cloud_paths.0.clone() } else { Some(path.to_path_buf()) });
+        // Набираемая карта объёмных облаков — заново по новым картам покрытия (№309).
+        self.vclouds.restart();
         self.globals.clouds[2] = dome_height;
         self.rebuild_globals_bind();
         let prev = self.clouds_view.clone().filter(|_| fade).unwrap_or_else(|| view.clone());
@@ -2321,6 +2326,7 @@ impl Renderer {
         let prev = prev.unwrap_or_else(|| cur.clone());
         self.cloud_maps = (cur.0, prev.0);
         self.cloud_skies = (cur.1, prev.1);
+        self.vclouds.restart();
         self.rebuild_globals_bind();
     }
 
@@ -4222,6 +4228,8 @@ impl Renderer {
         // w — снос облаков ветром, м (`m_cloudsOffset` в метрах): карта облаков — в системе облаков (`vclouds.rs`).
         let vol_shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
         self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
+        // Прежняя и новая карты объёмных облаков и доля новой (№309): набранная за круг карта сменяет их до записи кадра.
+        self.globals.vblend = self.vclouds.advance();
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -4310,7 +4318,9 @@ impl Renderer {
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
         if vol {
-            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light);
+            let sun = Vec3::from_slice(&self.globals.sun[..3]);
+            let cover = (self.globals.clouds[1], self.globals.blend[0].clamp(0.0, 1.0));
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light, sun, cover);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(6, &mut self.prof);
