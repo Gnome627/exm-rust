@@ -154,15 +154,34 @@ fn ground_height(xz: vec2<f32>) -> f32 {
 // Точку ищет шаг вдоль луча и уточнение половинным делением. Раньше земля считалась плоской на
 // глубине подъёма вершины: у склона луч входит в землю много ближе, и сквозь полупрозрачный край
 // полотна была видна земля в метрах дальше — «преломление» с зубцами по треугольникам рельефа.
+//
+// Где полотно непрозрачно (альфа 1), подложку оно закрывает целиком (смешивание `One, OneMinusSrcAlpha`): там она не
+// считается (№298). Альфа — как у полотна в `model.wgsl` (`model_color`, ветка `flags.w`): та же текстура и сэмплер
+// материала дороги (группа 2), те же координаты и порядок действий — выборка до ветвлений, производные те же.
+struct RoadMaterial {
+    diffuse: vec4<f32>,
+    flags: vec4<f32>,
+    extra: vec4<f32>,
+    shade: vec4<f32>,
+};
+@group(2) @binding(0) var road_albedo: texture_2d<f32>;
+@group(2) @binding(1) var road_sampler: sampler;
+@group(2) @binding(2) var<uniform> road_material: RoadMaterial;
+@group(2) @binding(3) var road_detail: texture_2d<f32>;
+
 struct RoadIn {
     @location(0) pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+    @location(8) uv1: vec2<f32>,
 };
 
 struct RoadOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) lift: f32,
+    @location(2) uv: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 @vertex
@@ -171,7 +190,20 @@ fn vs_road(in: RoadIn) -> RoadOut {
     out.clip = g.view_proj * vec4<f32>(in.pos, 1.0);
     out.world = in.pos;
     out.lift = in.color.a * 2.0;
+    out.uv = in.uv;
+    out.uv1 = in.uv1;
     return out;
+}
+
+// Альфа полотна дороги в точке — как `model_color` (`tex.a * 2`, у `road_detail.fx` ещё × деталь × 2, не больше 1).
+fn road_alpha(in: RoadOut) -> f32 {
+    let tex = textureSample(road_albedo, road_sampler, in.uv);
+    var a = tex.a * 2.0;
+    if (road_material.extra.w > 0.5 && road_material.extra.w <= 1.5) {
+        let detail = textureSampleGrad(road_detail, road_sampler, fract(in.uv1), dpdx(in.uv1), dpdy(in.uv1));
+        a = a * detail.a * 2.0;
+    }
+    return min(a, 1.0);
 }
 
 // Дальше этого луч за полотном не ищет землю (м): подъём полотна — до 2 м, а земля за ним видна
@@ -182,6 +214,9 @@ const ROAD_REFINE: i32 = 6;
 
 @fragment
 fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
+    if (road_alpha(in) >= 1.0) {
+        discard;
+    }
     let ray = normalize(in.world - g.camera.xyz);
     var under = in.world;
     // Полотно не над землёй (край ушёл в склон) — земля здесь же.
