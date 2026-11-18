@@ -1118,6 +1118,7 @@ impl Drive {
         self.net_host_death();
         let Some(role) = self.net.as_mut() else { return };
         role.now = now;
+        self.net_pass_wrecks_and_chests();
         self.apply_net_damage(game, level);
         self.join_near_host(level);
         let cine_was = self.net.as_ref().unwrap().cine_hide;

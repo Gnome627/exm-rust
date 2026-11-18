@@ -305,6 +305,9 @@ pub struct Physics {
     wheel_grip: HashMap<ColliderHandle, (bool, f32)>,
     /// Пространство машины по телу (корпус, колёса, прицеп): внутри него столкновений нет.
     spaces: HashMap<RigidBodyHandle, RigidBodyHandle>,
+    /// Тела, которые касаются только неподвижного мира (№286: остовы и ящики в сети — их места у игроков расходятся,
+    /// и машина билась о то, чего у другого нет): машины и прочее подвижное проходят сквозь них.
+    passable: HashSet<RigidBodyHandle>,
     /// Прицеп по телу тягача (`m_trailerObjId`): прицеп — ребёнок тягача и переезжает вместе с ним.
     tows: HashMap<RigidBodyHandle, RigidBodyHandle>,
     /// Замер шага (`EXM_PROFILE`): колёса и управление, шаг мира rapier, разбор ударов, секунды.
@@ -400,6 +403,7 @@ struct Hooks<'a> {
     /// друг с другом их геометрии не сталкиваются.
     spaces: &'a HashMap<RigidBodyHandle, RigidBodyHandle>,
     flyers: &'a HashSet<RigidBodyHandle>,
+    passable: &'a HashSet<RigidBodyHandle>,
     /// Оси колёс в мире на этом шаге (`Wheel::GetDirection`) по коллайдеру колеса.
     wheel_axles: &'a HashMap<ColliderHandle, Vector3<f32>>,
     wheel_grip: &'a HashMap<ColliderHandle, (bool, f32)>,
@@ -432,6 +436,10 @@ impl PhysicsHooks for Hooks<'_> {
             return None;
         }
         if let (Some(a), Some(b)) = (c.rigid_body1, c.rigid_body2) {
+            // Проходимое (№286) — только с неподвижным миром: оба подвижны или кинематичны — касания нет.
+            if (self.passable.contains(&a) || self.passable.contains(&b)) && !c.bodies[a].is_fixed() && !c.bodies[b].is_fixed() {
+                return None;
+            }
             if self.spaces.get(&a).is_some_and(|x| self.spaces.get(&b) == Some(x)) {
                 return None;
             }
@@ -715,6 +723,7 @@ impl Physics {
             wheel_axles: HashMap::new(),
             wheel_grip: HashMap::new(),
             spaces: HashMap::new(),
+            passable: HashSet::new(),
             tows: HashMap::new(),
             colliders,
             impulse_joints: ImpulseJointSet::new(),
@@ -1560,6 +1569,27 @@ impl Physics {
     /// Масса колеса — его коллайдера (`.mass`), а rapier считает массу тела только по включённым коллайдерам: колесо без
     /// коллайдера — невесомое звено многозвенной связи (№270), и машина уходила в NaN (№281, №283: призрак гостя на старте
     /// внутри машины хоста). Проходимое колесо держит ту же массу добавочной.
+    /// Тело (у машины — с колёсами) касается только неподвижного мира (№286): лежит на земле и постройках, а машины
+    /// и всё подвижное проходят сквозь него. Касания разбирает `filter_contact_pair` — коллайдерам тела нужен хук.
+    pub fn set_passable(&mut self, body: RigidBodyHandle) {
+        let wheels: Vec<RigidBodyHandle> = self.car_wheels.get(&body).map_or(Vec::new(), |w| w.iter().flatten().map(|w| w.body).collect());
+        for b in std::iter::once(body).chain(wheels) {
+            if !self.passable.insert(b) {
+                continue;
+            }
+            let Some(rb) = self.bodies.get(b) else { continue };
+            for &c in rb.colliders() {
+                if let Some(col) = self.colliders.get_mut(c) {
+                    col.set_active_hooks(col.active_hooks() | ActiveHooks::FILTER_CONTACT_PAIRS);
+                }
+            }
+        }
+    }
+
+    pub fn is_passable(&self, body: RigidBodyHandle) -> bool {
+        self.passable.contains(&body)
+    }
+
     pub fn set_car_solid(&mut self, car: &Car, solid: bool) {
         let wheels = self.wheel_bodies(car.body);
         for b in std::iter::once(car.body).chain(wheels.iter().copied()) {
@@ -3161,7 +3191,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player, pivots: &self.breakable_pivots },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, passable: &self.passable, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player, pivots: &self.breakable_pivots },
             &(),
         );
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
@@ -4074,6 +4104,40 @@ mod tests {
         }
         assert!(finite(&p), "твёрдая снова машина ушла в NaN");
         assert!(p.bodies[car.body].translation().y > 0.3, "снова твёрдая провалилась сквозь землю");
+    }
+
+    /// №286: проходимое тело (остов, ящик в сети) лежит на земле, а машина проезжает сквозь него и не толкает его.
+    #[test]
+    fn passable_rests_on_ground_and_lets_cars_through() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Ural01").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let run = |passable: bool| {
+            let mut p = Physics::new(&terrain);
+            // Как остов поперёк пути: выше днища машины (корпус поднят над землёй на ход колёс).
+            let chest = p.spawn_debris(Mat4::from_translation(Vec3::new(100.0, 1.6, 108.0)), Vec3::ZERO, Vec3::new(2.0, 1.5, 0.6), Vec3::ZERO, Vec3::ZERO, 150.0);
+            let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+            if passable {
+                p.set_passable(chest);
+            }
+            p.refresh_queries(true);
+            // Машина катится на ящик на север.
+            for i in 0..240 {
+                if i >= 60 {
+                    let v = *p.bodies[car.body].linvel();
+                    p.bodies[car.body].set_linvel(Vector3::new(0.0, v.y, 10.0), true);
+                }
+                p.step(&mut [], &mut [&mut car]);
+            }
+            let c = *p.bodies[chest].translation();
+            (Vec3::new(c.x, c.y, c.z), p.bodies[car.body].translation().z)
+        };
+        let (solid_chest, solid_z) = run(false);
+        assert!(solid_chest.distance(Vec3::new(100.0, 1.5, 108.0)) > 1.0, "твёрдый ящик машина должна сдвинуть: {solid_chest}, машина z {solid_z}");
+        let (chest, car_z) = run(true);
+        assert!(chest.distance(Vec3::new(100.0, 1.5, 108.0)) < 0.2, "проходимый ящик сдвинут: {chest}");
+        assert!(chest.y > 1.3, "проходимый ящик провалился под землю: {chest}");
+        assert!(car_z > 110.0, "машина не проехала сквозь ящик: z {car_z}");
     }
 
     /// №278 на настоящем просёлке r3m2 (место из жалобы): колёса с номерами коллайдеров ниже дорог (после переезда

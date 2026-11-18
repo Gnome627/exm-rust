@@ -29,6 +29,7 @@ mod ghosts;
 mod netask;
 mod netpass;
 mod netplace;
+mod netpassable;
 mod netrespawn;
 mod netops;
 mod netturrets;

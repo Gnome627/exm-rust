@@ -1502,6 +1502,10 @@ impl Inventory {
             return;
         }
         let Some(script) = drive.script.as_ref() else { return };
+        // Сеть (№286): выложенное на «землю» — сразу в ящик, а не при закрытии окна (под окном мир идёт).
+        if let (true, Some(v)) = (drive.net.is_some() && self.town.is_none() && self.cur_tab == Some("Inventory"), self.vehicle) {
+            script.shared.borrow_mut().world.ground_bind_dropped(v);
+        }
         let sh = script.shared.borrow();
         if self.in_shop() {
             if let Some(s) = self.shop.as_mut() {

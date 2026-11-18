@@ -328,8 +328,9 @@ pub fn diff(world: &World, state: &mut State, now: f64) -> Option<Element> {
         state.items.remove(&hi);
         state.taking.insert(li, (hi, now));
     }
-    // Вклады — когда «земля» закрыта: тогда ясно, в какой ящик лег предмет.
-    if !world.repos.contains_key(&GROUND) {
+    // Вклады — когда ясно, в какой ящик лёг предмет: в складе ящика или на «земле» с ящиком (`ground_origin`; выложенное
+    // из кузова получает ящик сразу — `World::ground_bind_dropped`, №286). До №286 — только при закрытой «земле».
+    {
         let mapped_items: HashSet<i32> = state.items.values().map(|m| m.0).collect();
         for c in ground_chests(world) {
             let hc = state.chests.iter().find(|(_, &l)| l == c).map(|(&h, _)| h);
@@ -549,6 +550,34 @@ mod tests {
         apply_trade(&mut h, &mut hs, "GGGG", &put);
         apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 1.0);
         assert!(alive_chest(&g, own), "свой ящик узнан по метке");
+        assert_eq!(ground_chests(&g).len(), ground_chests(&h).len(), "ящики сходятся");
+    }
+
+    /// №286: гость выложил вещь на «землю» и держит окно открытым — ящик заводится сразу, вклад уходит хосту, у хоста
+    /// ящик с вещью; закрытие окна потом ничего не дублирует.
+    #[test]
+    fn drop_on_open_ground_reaches_host_before_close() {
+        let root = Game::locate(None).expect("папка игры");
+        let game = Game::open(root).expect("игра");
+        let (mut h, mut g) = (world(&game), world(&game));
+        let (mut hs, mut gs) = (State::default(), State::default());
+        adopt(&g, &mut gs);
+        let car = g.player_vehicle().expect("машина игрока");
+        let gun = g.create("hornet01");
+        assert!(g.repo_add_object(car, gun));
+        let chests_before = ground_chests(&h).len();
+        g.open_ground(&[]);
+        assert!(g.move_item(car, gun, GROUND, (0, 0)), "на «землю»");
+        assert!(g.ground_bind_dropped(car), "новый ящик у машины");
+        assert!(!g.ground_bind_dropped(car), "второй раз — тот же ящик");
+        let put = diff(&g, &mut gs, 0.5).expect("вклад — хосту, не дожидаясь закрытия окна");
+        apply_trade(&mut h, &mut hs, "GGGG", &put);
+        assert_eq!(ground_chests(&h).len(), chests_before + 1, "у хоста — ящик");
+        assert!(h.entities.iter().any(|e| e.alive && e.prototype == "hornet01" && e.holder.is_some_and(|c| ground_chests(&h).contains(&c))));
+        g.close_ground(car);
+        assert!(g.get(gun).and_then(|e| e.holder).is_some_and(|c| ground_chests(&g).contains(&c)), "после закрытия — в том же ящике");
+        assert!(diff(&g, &mut gs, 1.0).is_none(), "закрытие не шлёт нового вклада");
+        apply(&mut g, &mut gs, &chests_node(&h, &hs), "GGGG", 1.5);
         assert_eq!(ground_chests(&g).len(), ground_chests(&h).len(), "ящики сходятся");
     }
 
