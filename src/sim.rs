@@ -160,8 +160,8 @@ impl Net {
                 net::Event::SaveRelease(seq) => self.save_releases.push(seq),
                 e => {
                     if matches!(e, net::Event::Disconnected(_)) { self.save_hold = None; }
-                    self.left |= self.session.is_host() && matches!(e, net::Event::Left(_));
-                    if let net::Event::Left(p) = &e {
+                    self.left |= self.session.is_host() && matches!(e, net::Event::Left(..));
+                    if let net::Event::Left(p, _) = &e {
                         self.gone.push(p.id);
                     }
                     self.queued.push(e);
@@ -614,9 +614,9 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
             }
         }
         net::Event::Joined(p) => println!("сеть {now:.1} с: присоединился {}", who(p)),
-        net::Event::Left(p) => println!("сеть {now:.1} с: {} отключился", who(p)),
+        net::Event::Left(p, why) => println!("сеть {now:.1} с: {} отключился ({why:?})", who(p)),
         net::Event::Rejected(text) => println!("сеть {now:.1} с: хост отказал: {text}"),
-        net::Event::Disconnected(why) => println!("сеть {now:.1} с: связь потеряна: {why}"),
+        net::Event::Disconnected(why) => println!("сеть {now:.1} с: связь потеряна: {why:?}"),
         // `EXM_DEBUG_NET=1`: каждая принятая поза.
         net::Event::Pose(p) if std::env::var("EXM_DEBUG_NET").is_ok() => println!("сеть {now:.2} с: поза {}:{} шаг {} {} ({:.1} {:.1} {:.1}), здоровье {:.0}, броня {:.0}+{:.0}", p.id, p.key, p.step, p.proto, p.pos[0], p.pos[1], p.pos[2], p.health, p.armor[0], p.armor[1]),
         net::Event::Pose(_) => {}

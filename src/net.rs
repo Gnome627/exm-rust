@@ -1455,6 +1455,15 @@ impl Message {
     }
 }
 
+/// Почему игрок или хост пропал (№285: текст сообщения — у получателя, в его строках).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gone {
+    /// Ушёл сам (`Bye`).
+    Quit,
+    /// Замолчал дольше тайм-аута.
+    Timeout,
+}
+
 /// Что сессия сообщает игре на очередном `poll`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -1462,12 +1471,12 @@ pub enum Event {
     Connected { slot: u8, map: String, players: Vec<PlayerInfo> },
     /// Присоединился игрок (у хоста — клиент, у клиента — другой клиент).
     Joined(PlayerInfo),
-    /// Игрок ушёл: `Bye` или тайм-аут.
-    Left(PlayerInfo),
+    /// Игрок ушёл: `Bye` (`Gone::Quit`) или тайм-аут (`Gone::Timeout`; у гостя о другом госте — всегда `Quit`).
+    Left(PlayerInfo, Gone),
     /// Клиент: хост отказал (текст отказа).
     Rejected(String),
     /// Клиент: хоста больше нет (его `Bye` или тайм-аут).
-    Disconnected(String),
+    Disconnected(Gone),
     /// Поза чужого игрока (id — владелец, подставлен хостом, подделать нельзя).
     Pose(Pose),
     /// Снаряжение чужой машины.
@@ -2455,7 +2464,7 @@ impl Session {
             }
             Message::Bye => {
                 if let Some(i) = self.peer_by_addr(from) {
-                    self.drop_peer(i, now, events);
+                    self.drop_peer(i, now, events, Gone::Quit);
                 }
             }
             Message::SnapReq { nonce } => {
@@ -2591,7 +2600,7 @@ impl Session {
     }
 
     /// Убрать игрока у хоста: `Left` остальным (с повторами) и в события.
-    fn drop_peer(&mut self, i: usize, now: Instant, events: &mut Vec<Event>) {
+    fn drop_peer(&mut self, i: usize, now: Instant, events: &mut Vec<Event>, why: Gone) {
         let peer = self.peers.remove(i);
         self.forget_steps(peer.info.id);
         self.offers.remove(&peer.info.id);
@@ -2605,13 +2614,13 @@ impl Session {
         for a in others {
             self.send_repeated(a, &Message::Left(peer.info.clone()), now);
         }
-        events.push(Event::Left(peer.info));
+        events.push(Event::Left(peer.info, why));
     }
 
     fn host_timers(&mut self, now: Instant, events: &mut Vec<Event>) {
         let timeout = self.timeout_at(now);
         while let Some(i) = self.peers.iter().position(|p| p.addr.is_some() && now.saturating_duration_since(p.heard) > if p.joining { timeout.max(LOAD_GRACE) } else { timeout }) {
-            self.drop_peer(i, now, events);
+            self.drop_peer(i, now, events, Gone::Timeout);
         }
         if self.world_out.is_some() && now.saturating_duration_since(self.world_sent) >= WORLD_RETRY {
             self.world_push(now);
@@ -2665,7 +2674,7 @@ impl Session {
                 if let Some(i) = self.peers.iter().position(|p| p.info.id == info.id).filter(|_| info.id != self.id) {
                     let peer = self.peers.remove(i);
                     self.forget_steps(peer.info.id);
-                    events.push(Event::Left(peer.info));
+                    events.push(Event::Left(peer.info, Gone::Quit));
                 }
             }
             Message::Pose(pose) => {
@@ -2701,7 +2710,7 @@ impl Session {
             Message::Bye => {
                 if self.state == State::Connected || self.state == State::Connecting {
                     self.state = State::Closed;
-                    events.push(Event::Disconnected("хост закрыл игру".to_string()));
+                    events.push(Event::Disconnected(Gone::Quit));
                 }
             }
             Message::SnapInfo { nonce, size, ops } => {
@@ -2845,7 +2854,7 @@ impl Session {
             State::Connected => {
                 if now.saturating_duration_since(self.host_heard) > self.timeout_at(now) {
                     self.state = State::Closed;
-                    events.push(Event::Disconnected("хост не отвечает".to_string()));
+                    events.push(Event::Disconnected(Gone::Timeout));
                     return;
                 }
                 if now.saturating_duration_since(self.last_ping) >= KEEPALIVE {
@@ -3274,7 +3283,7 @@ mod tests {
         pump(&mut [&mut host, &mut a, &mut b], 100);
         a.bye();
         let ev = pump(&mut [&mut host, &mut b], 60);
-        let left = Event::Left(info(1, "Анна", "ANNA"));
+        let left = Event::Left(info(1, "Анна", "ANNA"), Gone::Quit);
         // Left идёт трижды, а событие — одно.
         assert_eq!(ev[0].iter().filter(|e| **e == left).count(), 1);
         assert_eq!(ev[1].iter().filter(|e| **e == left).count(), 1);
@@ -3286,7 +3295,7 @@ mod tests {
         assert!(ev[0].contains(&Event::Joined(info(1, "Вера", "VERA"))), "{:?}", ev[0]);
         drop(c);
         let ev = pump(&mut [&mut host, &mut b], 60);
-        assert!(ev[0].contains(&Event::Left(info(1, "Вера", "VERA"))));
+        assert!(ev[0].contains(&Event::Left(info(1, "Вера", "VERA"), Gone::Quit)));
     }
 
     #[test]
@@ -3295,7 +3304,7 @@ mod tests {
         pump(&mut [&mut host, &mut client], 100);
         host.bye();
         let ev = pump(&mut [&mut client], 30);
-        assert_eq!(ev[0], vec![Event::Disconnected("хост закрыл игру".into())]);
+        assert_eq!(ev[0], vec![Event::Disconnected(Gone::Quit)]);
         assert_eq!(client.state(), State::Closed);
     }
 
@@ -3324,11 +3333,11 @@ mod tests {
         let later = Instant::now() + TIMEOUT + Duration::from_secs(1);
         // Хост перестал слышать клиента.
         let ev = host.poll_at(later);
-        assert_eq!(ev, vec![Event::Left(info(1, "Гость", "GST1"))]);
+        assert_eq!(ev, vec![Event::Left(info(1, "Гость", "GST1"), Gone::Timeout)]);
         assert_eq!(host.players().count(), 1);
         // Клиент перестал слышать хост.
         let ev = client.poll_at(later);
-        assert_eq!(ev, vec![Event::Disconnected("хост не отвечает".into())]);
+        assert_eq!(ev, vec![Event::Disconnected(Gone::Timeout)]);
         assert_eq!(client.state(), State::Closed);
         assert!(client.poll_at(later).is_empty());
     }
