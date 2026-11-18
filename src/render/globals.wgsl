@@ -68,6 +68,8 @@ struct Globals {
     ao_camera: vec4<f32>,
     ao_forward: vec4<f32>,
     ao: vec4<f32>,
+    // Объёмные облака (№309): x — доля новой карты на куполе, y, z — слои прежней и новой (`vclouds.rs`).
+    vblend: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;

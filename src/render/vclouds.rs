@@ -321,6 +321,10 @@ struct Params {
     sky: [f32; 4],
     /// Цвет солнца без вспышки.
     diffuse: [f32; 4],
+    /// Направление на солнце (№309: замороженное на круг пересчёта, как и всё здесь).
+    sun: [f32; 4],
+    /// x — масштаб узора купола (`clouds.y`), y — доля новых облаков в плавной смене (`blend.x`).
+    cover: [f32; 4],
 }
 
 const MARCH: &str = r#"
@@ -332,8 +336,21 @@ struct Vc {
     noise: vec4<f32>,
     sky: vec4<f32>,
     diffuse: vec4<f32>,
+    sun: vec4<f32>,
+    cover: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> vc: Vc;
+
+// Покрытие облаков в точке мира `xz` — `cloud_map_at` с долей смены и сносом круга пересчёта (`vc`), а не кадра (№309):
+// иначе строки одного круга, посчитанные в разные кадры, расходились бы.
+fn cover_at(xz: vec2<f32>) -> vec4<f32> {
+    let uv = (xz + vc.noise.zw) * vc.cover.x + vec2<f32>(2.5);
+    let m = textureSampleLevel(cloud_map, cloud_sampler, uv, 0.0);
+    if (vc.cover.y < 1.0) {
+        return mix(textureSampleLevel(cloud_map_prev, cloud_sampler, uv, 0.0), m, vc.cover.y);
+    }
+    return m;
+}
 @group(1) @binding(1) var vol_out: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var noise_tex: texture_3d<f32>;
 @group(1) @binding(3) var noise_sampler: sampler;
@@ -407,7 +424,7 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     var light = vec3<f32>(0.0);
     let t_in = dome_t(dir, vc.slab.x);
     if (t_in > 0.0 && length(dir.xz) * t_in < vc.slab.w) {
-        let sun = normalize(g.sun.xyz);
+        let sun = normalize(vc.sun.xyz);
         // Цвета — без вспышки молнии (№248): карта пересчитывается по 1/32 строк за кадр, и строки, посчитанные во
         // вспышке, ложились на купол светлыми полосами к точке схода (строки — линии мира). Вспышку даёт купол.
         let tint = vc.diffuse.rgb / max(max(vc.diffuse.r, vc.diffuse.g), max(vc.diffuse.b, 0.001));
@@ -430,7 +447,7 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
                 break;
             }
             let h = slab_height(p);
-            let m = cloud_map_at(p.xz);
+            let m = cover_at(p.xz);
             let d = density(p, h, m.a, true);
             if (d <= 0.0) {
                 continue;
@@ -441,7 +458,7 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
             for (var j = 0; j < 3; j = j + 1) {
                 let s = dists[j];
                 let q = p + sun * (0.5 * (s_prev + s));
-                od = od + density(q, slab_height(q), cloud_map_at(q.xz).a, false) * (s - s_prev);
+                od = od + density(q, slab_height(q), cover_at(q.xz).a, false) * (s - s_prev);
                 s_prev = s;
             }
             od = od * vc.light.y;
@@ -473,8 +490,8 @@ pub const MAP_RES: u32 = 1024;
 const SLICES: u32 = 32;
 /// Камера сдвинулась за кадр дальше этого (телепорт, переезд, смена камеры) — карта пересчитывается целиком сразу, м.
 const JUMP: f32 = 40.0;
-/// Запас периода карты сверх видимого круга, м: за круг пересчёта камера не уходит дальше — точка круга не попадёт
-/// на чужой повтор карты.
+/// Запас периода карты сверх видимого круга, м: за два круга пересчёта (купол показывает карту, снятую до двух кругов
+/// назад, №309) камера не уходит дальше — точка круга не попадёт на чужой повтор карты.
 const MARGIN: f32 = 120.0;
 
 /// Период карты по миру, м: видимый круг облаков (`fade_end` — где купол растворяется до конца) с запасом.
@@ -492,10 +509,19 @@ pub fn layer(dome: f32, thickness: f32) -> (f32, f32) {
 /// точка середины слоя в мире (x, z с повтором через [`period`]), значение — луч из камеры через неё. Как текстура
 /// купола у оригинала: купол читает её одной выборкой, поворот камеры ничего не стоит; пересчёт — по строкам,
 /// [`SLICES`] кадров на круг, и при езде узор карты не сдвигается (привязан к миру).
+///
+/// Карт три — слои одной текстуры (№309): прежняя и новая готовые, купол плавно переходит с прежней на новую за круг
+/// ([`VClouds::advance`]), а третья набирается по строкам — вся с одними данными (камера, снос, солнце, цвета,
+/// покрытие), замороженными в начале круга. Раньше строки одной карты считались с данными своего кадра: при быстром
+/// сносе и в смене времени суток соседние строки расходились — полосы и дрожь.
 pub struct VClouds {
-    /// Флажок включён: карта в полный размер, иначе 1×1.
+    /// Флажок включён: карты в полный размер, иначе 1×1.
     on: bool,
+    texture: wgpu::Texture,
+    /// Все три карты — купол читает прежнюю и новую по номерам слоёв (`Globals::vblend`).
     view: wgpu::TextureView,
+    /// Каждая карта отдельно — цель записи прохода.
+    layers: [wgpu::TextureView; 3],
     /// Объёмный шум ([`noise`]) — заводится при первом включении.
     noise: Option<wgpu::TextureView>,
     sampler: wgpu::Sampler,
@@ -504,33 +530,49 @@ pub struct VClouds {
     globals_layout: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    bind: Option<wgpu::BindGroup>,
-    /// Очередная строка круга пересчёта и место камеры прошлого кадра (`None` — карта пуста, пересчёт целиком).
+    /// Привязки прохода по цели записи.
+    binds: [Option<wgpu::BindGroup>; 3],
+    /// Слой прежней карты: новая — следующий, набираемая — за ним (по кругу).
+    turn: usize,
+    /// Очередная строка круга набираемой карты (`SLICES` — набрана, ждёт смены в [`VClouds::advance`]).
     slice: u32,
+    /// Кадров с последней смены карт: доля новой на куполе.
+    since: u32,
+    /// Место камеры прошлого кадра (`None` — карты пусты, пересчёт целиком).
     last: Option<glam::Vec3>,
 }
 
-/// Карта полусферы, заполненная «облаков нет» (свет 0, доля неба 1): до первого пересчёта (шум ещё считается) небо чистое.
-fn map_texture(device: &wgpu::Device, queue: &wgpu::Queue, side: u32) -> wgpu::TextureView {
+/// Карты полусферы (три слоя), заполненные «облаков нет» (свет 0, доля неба 1): до первого пересчёта (шум ещё
+/// считается) небо чистое.
+fn map_texture(device: &wgpu::Device, queue: &wgpu::Queue, side: u32) -> (wgpu::Texture, wgpu::TextureView, [wgpu::TextureView; 3]) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("объёмные облака"),
-        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 3 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: FORMAT,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     // Rgba16Float: 0, 0, 0 и 1,0 (0x3C00).
     let texel: [u8; 8] = [0, 0, 0, 0, 0, 0, 0x00, 0x3C];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        &texel.repeat((side * side) as usize),
+        &texel.repeat((side * side * 3) as usize),
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 8), rows_per_image: Some(side) },
-        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 3 },
     );
-    texture.create_view(&Default::default())
+    let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    let layers = std::array::from_fn(|i| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: i as u32,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    });
+    (texture, view, layers)
 }
 
 /// Исходник шейдера прохода (после `globals.wgsl`).
@@ -562,7 +604,8 @@ impl VClouds {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        VClouds { on: false, view: map_texture(device, queue, 1), noise: None, sampler, pipeline: None, globals_layout: globals_layout.clone(), layout, params, bind: None, slice: 0, last: None }
+        let (texture, view, layers) = map_texture(device, queue, 1);
+        VClouds { on: false, texture, view, layers, noise: None, sampler, pipeline: None, globals_layout: globals_layout.clone(), layout, params, binds: [None, None, None], turn: 0, slice: 0, since: SLICES, last: None }
     }
 
     /// Конвейер прохода.
@@ -601,7 +644,7 @@ impl VClouds {
         noise_tex.create_view(&Default::default())
     }
 
-    /// Карта облаков для привязки 3 купола (`sky.wgsl`).
+    /// Карты облаков (три слоя) для привязки 3 купола (`sky.wgsl`).
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
@@ -621,56 +664,97 @@ impl VClouds {
             }
         }
         self.on = on;
-        self.view = map_texture(device, queue, if on { MAP_RES } else { 1 });
-        self.bind = None;
+        (self.texture, self.view, self.layers) = map_texture(device, queue, if on { MAP_RES } else { 1 });
+        self.binds = [None, None, None];
         self.last = None;
         true
     }
 
-    /// Очередные строки карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над камерой
-    /// ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `sun` — сила солнца;
-    /// `shift` — снос узора купола, м; `calm` — цвета неба и солнца без вспышки молнии.
+    /// Начать набираемую карту заново (сменились карты покрытия: строки, уже посчитанные по прежним, разошлись бы с
+    /// новыми). Купол тем временем доходит до новой готовой и стоит на ней.
+    pub fn restart(&mut self) {
+        self.slice = 0;
+    }
+
+    /// Ход кадра до записи данных кадра: набранная карта становится новой, новая — прежней. Возвращает `vblend` купола:
+    /// x — доля новой карты, y, z — слои прежней и новой.
+    pub fn advance(&mut self) -> [f32; 4] {
+        if self.slice >= SLICES {
+            self.turn = (self.turn + 1) % 3;
+            self.slice = 0;
+            self.since = 0;
+        }
+        self.since = (self.since + 1).min(SLICES);
+        [self.since as f32 / SLICES as f32, self.turn as f32, ((self.turn + 1) % 3) as f32, 0.0]
+    }
+
+    /// Очередные строки набираемой карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над
+    /// камерой ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `sun` — сила солнца;
+    /// `shift` — снос узора купола, м; `calm` — цвета неба и солнца без вспышки молнии; `sun_dir` — на солнце; `cover` —
+    /// масштаб узора купола и доля новых облаков в плавной смене. Всё это берётся в начале круга и держится до конца.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32, calm: (glam::Vec3, glam::Vec3)) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32, calm: (glam::Vec3, glam::Vec3), sun_dir: glam::Vec3, cover: (f32, f32)) {
         if self.on && self.noise.is_none() {
             // Шум досчитан фоном — на видеокарту; до того облаков нет (карта пуста — небо чистое).
             let Some(ready) = noise_ready() else { return };
             self.noise = Some(Self::noise_texture(device, queue, ready));
         }
         let (true, Some(noise), Some(pipeline)) = (self.on, &self.noise, &self.pipeline) else { return };
-        // Пустая карта или скачок камеры — целиком; иначе — очередная строка круга.
+        // Пустая карта или скачок камеры — все три целиком сейчас; иначе — очередная строка круга.
         let full = self.last.is_none_or(|l| l.distance(camera) > JUMP);
         self.last = Some(camera);
+        if !full && self.slice >= SLICES {
+            return;
+        }
+        if full || self.slice == 0 {
+            let params = Params {
+                grid: [period(fade.1), 0.0, 0.0, 0.5 * (slab.0 + slab.1)],
+                camera: camera.extend(1.0).into(),
+                slab: [slab.0, slab.1, fade.0, fade.1],
+                light: [sun, EXTINCTION, 0.0, 0.0],
+                noise: [NOISE_SCALE, DETAIL_SCALE, shift, shift],
+                sky: calm.0.extend(1.0).into(),
+                diffuse: calm.1.extend(1.0).into(),
+                sun: sun_dir.extend(0.0).into(),
+                cover: [cover.0, cover.1, 0.0, 0.0],
+            };
+            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        }
+        // Строки — сдвигом в данных прохода (остальное в них заморожено на круг).
         let (first, stride) = if full { (0, 1) } else { (self.slice, SLICES) };
-        self.slice = (self.slice + 1) % SLICES;
-        let params = Params {
-            grid: [period(fade.1), first as f32, stride as f32, 0.5 * (slab.0 + slab.1)],
-            camera: camera.extend(1.0).into(),
-            slab: [slab.0, slab.1, fade.0, fade.1],
-            light: [sun, EXTINCTION, 0.0, 0.0],
-            noise: [NOISE_SCALE, DETAIL_SCALE, shift, shift],
-            sky: calm.0.extend(1.0).into(),
-            diffuse: calm.1.extend(1.0).into(),
-        };
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        let bind = self.bind.get_or_insert_with(|| {
+        queue.write_buffer(&self.params, 4, bytemuck::cast_slice(&[first as f32, stride as f32]));
+        let work = if full { self.turn } else { (self.turn + 2) % 3 };
+        let bind = self.binds[work].get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("vclouds"),
                 layout: &self.layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.layers[work]) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(noise) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             })
         });
         let rows = MAP_RES.div_ceil(stride);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("vclouds"), timestamp_writes: None });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, globals, &[]);
-        pass.set_bind_group(1, &*bind, &[]);
-        pass.dispatch_workgroups(MAP_RES.div_ceil(8), rows.div_ceil(8), 1);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("vclouds"), timestamp_writes: None });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, globals, &[]);
+            pass.set_bind_group(1, &*bind, &[]);
+            pass.dispatch_workgroups(MAP_RES.div_ceil(8), rows.div_ceil(8), 1);
+        }
+        if full {
+            // Прежняя, новая и набираемая — одна и та же карта: купол стоит на ней, следующий круг набирается с нуля.
+            for layer in 1..3 {
+                let at = |z: usize| wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: ((self.turn + z) % 3) as u32 }, aspect: wgpu::TextureAspect::All };
+                encoder.copy_texture_to_texture(at(0), at(layer), wgpu::Extent3d { width: MAP_RES, height: MAP_RES, depth_or_array_layers: 1 });
+            }
+            self.slice = 0;
+            self.since = SLICES;
+        } else {
+            self.slice += 1;
+        }
     }
 }
 
