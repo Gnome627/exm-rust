@@ -103,6 +103,8 @@ use std::sync::Arc;
 
 /// Больше стольких шагов физики за кадр не делать (см. `App::update`).
 const MAX_STEPS_PER_FRAME: f32 = 4.0;
+/// Сколько нажатий за сетевое сохранение откладывается (без автоповтора; сохранение держит мир не дольше 20 с).
+const HELD_INPUT_MAX: usize = 512;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -748,7 +750,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, was_cinematic: false };
+    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1904,6 +1906,8 @@ struct App {
     console: console::Console,
     /// Клавиши и мышь из очереди окна выбрасываются до следующего кадра: только что грузилась карта.
     discard_input: bool,
+    /// Клавиши и мышь, пришедшие за сетевое сохранение: разбираются после него (#118).
+    held_input: Vec<WindowEvent>,
 }
 
 /// Идущий ролик.
@@ -2017,6 +2021,7 @@ impl App {
 
     /// Всё нажатое отпускается молча и забывается (`ResetAllImpulses(true)`): модальное окно, потеря фокуса.
     fn release_input(&mut self) {
+        self.held_input.clear();
         self.imp.reset_all(true);
         self.keys.clear();
         self.fire = false;
@@ -2930,7 +2935,13 @@ impl ApplicationHandler for App {
 }
 
 impl App {
-    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    /// Идёт сетевое сохранение (хост собирает сейвы гостей, мир стоит у всех).
+    fn net_saving(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some())
+            || self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()).is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty())
+    }
+
+    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // Пока идёт ролик, ввод — только ему: `Esc` при отпускании прерывает его (`EV_KEY_UP` → `M3dVideoPlayer->Stop`).
         if self.video.is_some() {
             match event {
@@ -2960,11 +2971,20 @@ impl App {
                 _ => {}
             }
         }
-        if (self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some())
-            || self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()).is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty()))
-            && matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
-            self.release_input();
-            return;
+        // Сетевое сохранение держит мир у всех: клавиши и мышь за это время откладываются и разбираются после
+        // него по порядку (#118). Раньше они отпускали всё нажатое, и автоповтор зажатого газа у гостя на сейве хоста
+        // отпускал газ, хотя клавиша держалась.
+        let input = matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
+        if self.net_saving() {
+            if input && self.held_input.len() < HELD_INPUT_MAX
+                && !matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.repeat) {
+                self.held_input.push(event);
+            }
+            if input { return; }
+        } else if !self.held_input.is_empty() {
+            for e in std::mem::take(&mut self.held_input) {
+                self.handle_window_event(event_loop, id, e);
+            }
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
