@@ -62,6 +62,12 @@ struct Globals {
     map_sun: vec4<f32>,
     // Второй куб динамических отражений (№250, `env_cube_b`): xyz — его середина, w — его доля в отражении.
     probe_b: vec4<f32>,
+    // Затенение окружения моделей (№307, `ao.rs`): камера, с которой снята карта (привязка 23), — матрица, место, взгляд;
+    // `ao.x` — сила, степень видимости (0 — карты нет или проход с другой камерой), `ao.y` — отладка `EXM_DEBUG_AO`.
+    ao_view_proj: mat4x4<f32>,
+    ao_camera: vec4<f32>,
+    ao_forward: vec4<f32>,
+    ao: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -102,6 +108,53 @@ const LIGHT_TILES: i32 = 7;
 // Горизонт рельефа к солнцу (№233, `terrainshadow.rs`): по вершине сетки высот r — тангенс угла горизонта, g —
 // расстояние до гребня, давшего его, м, ba — x и z нормали земли. Без опции — 1×1, и её не читают.
 @group(0) @binding(21) var terrain_horizon: texture_2d<f32>;
+// Затенение окружения моделей (№307, `ao.rs`): в половину кадра, r — видимость, g — глубина вдоль взгляда. Без него — 1×1.
+@group(0) @binding(23) var ao_map: texture_2d<f32>;
+
+// Карта затенения в точке экрана `uv`, где ожидается глубина `want`: четыре соседних точки карты, каждая с весом
+// близости и совпадения глубины. x — сумма видимостей с весами, y — сумма весов.
+fn ao_taps(uv: vec2<f32>, want: f32, slope: f32) -> vec2<f32> {
+    let size = vec2<i32>(textureDimensions(ao_map));
+    // Точка карты i снята с точки кадра 4i (`ao.rs`, `SCALE`): её середина на экране — i + 0,125 точки карты.
+    let f = uv * vec2<f32>(size) - 0.125;
+    let base = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    // Допуск глубины: перепад грани на две точки карты (8 точек кадра — соседняя точка карты и запас на сдвиг за кадр)
+    // и 2% с 5 см на точность.
+    let tol = want * 0.02 + 0.05 + slope * 8.0;
+    var acc = vec2<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let o = vec2<i32>(i & 1, i >> 1);
+        let px = clamp(base + o, vec2<i32>(0), size - 1);
+        let s = textureLoad(ao_map, px, 0);
+        let bilinear = mix(1.0 - t.x, t.x, f32(o.x)) * mix(1.0 - t.y, t.y, f32(o.y));
+        let w = bilinear * clamp(1.0 - abs(s.g - want) / tol, 0.0, 1.0);
+        acc = acc + vec2<f32>(s.r * w, w);
+    }
+    return acc;
+}
+
+// Видимость неба точки модели `p` по карте прошлого кадра (`ao.rs`): 1 — без затенения. Карта снята прошлой камерой:
+// точка, что едет вместе с камерой (машина под камерой следования), лежит на том же месте экрана с той же глубиной,
+// неподвижная — на месте по камере карты. Берётся то, где глубина совпала лучше; не совпала нигде — 1.
+fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
+    if (g.ao.x <= 0.0) {
+        return 1.0;
+    }
+    let c = g.view_proj * vec4<f32>(p, 1.0);
+    let here = ao_taps(c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.camera.xyz, g.forward.xyz), slope);
+    let q = g.ao_view_proj * vec4<f32>(p, 1.0);
+    var there = vec2<f32>(0.0);
+    if (q.w > 0.0) {
+        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.ao_camera.xyz, g.ao_forward.xyz), slope);
+    }
+    let best = select(here, there, there.y > here.y);
+    if (best.y < 0.05 || c.w <= 0.0) {
+        return 1.0;
+    }
+    // Сила опции — степень видимости: 100% — как есть, 200% — вдвое темнее в логарифме, щель остаётся щелью.
+    return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
+}
 
 // Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).
 fn lightmap_level(uv: vec2<f32>) -> vec3<f32> {
