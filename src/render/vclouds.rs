@@ -16,8 +16,8 @@
 //!   ([`noise`]: Перлин — Ворли и Ворли для краёв), шум плывёт вместе с картой (`m_cloudsOffset`).
 //! * Проход [`VClouds::draw`] (вычислительный, до сцены) считает облака не в кадр, а в карту полусферы неба вокруг
 //!   камеры ([`MAP_RES`]², точка — направление), как текстура купола у оригинала: купол читает её одной выборкой,
-//!   поворот камеры ничего не стоит, цена не зависит от разрешения. Каждый кадр пересчитывается каждая [`SLICES`]-я
-//!   строка (полный круг — за [`SLICES`] кадров: облака плывут медленно); пустая карта и скачок камеры — целиком сразу
+//!   поворот камеры ничего не стоит, цена не зависит от разрешения. Каждый кадр считается очередной кусок строк
+//!   набираемой карты (вся — за [`CYCLE`] с, №309); пустая карта и скачок камеры — целиком сразу
 //!   (мысль пользователя 10.11.2026: «облака только один раз отрисовываются, потом двигаются сами»). Луч идёт по
 //!   [`STEPS`] оболочкам слоя — точки привязаны к высоте в слое, без накопления по кадрам. Свет — солнце погоды сквозь
 //!   облако (несколько шагов к солнцу) с рассеянием вперёд и рассеянный свет неба. Пишет `rgb` — свет облаков, `a` —
@@ -308,7 +308,8 @@ pub fn noise() -> &'static [u8] {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    /// x — период карты по миру, м; y — первая строка этого кадра, z — шаг строк; w — высота середины слоя над камерой, м.
+    /// x — период карты по миру, м; y, z — первая строка этого кадра и строка за последней; w — высота середины слоя над
+    /// камерой, м.
     grid: [f32; 4],
     camera: [f32; 4],
     /// x, y — низ и верх слоя над камерой (по куполу), м; z, w — где купол начинает растворяться и где кончается, м.
@@ -403,9 +404,9 @@ fn no_glare(lit: vec3<f32>, base: vec3<f32>) -> vec3<f32> {
 @compute @workgroup_size(8, 8, 1)
 fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = textureDimensions(vol_out);
-    // Строка карты: каждая `grid.z`-я, начиная с `grid.y`.
-    let texel = vec2<u32>(id.x, id.y * u32(vc.grid.z) + u32(vc.grid.y));
-    if (texel.x >= dims.x || texel.y >= dims.y) {
+    // Строки карты этого кадра — от `grid.y` до `grid.z`.
+    let texel = vec2<u32>(id.x, id.y + u32(vc.grid.y));
+    if (texel.x >= dims.x || texel.y >= min(dims.y, u32(vc.grid.z))) {
         return;
     }
     // Точка карты — точка середины слоя в системе облаков (мир + снос ветром `noise.zw`, x, z с повтором через `grid.x`
@@ -486,8 +487,13 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
 
 /// Сторона карты облаков, точек.
 pub const MAP_RES: u32 = 1024;
-/// За сколько кадров карта пересчитывается целиком: за кадр — каждая `SLICES`-я строка.
-const SLICES: u32 = 32;
+/// За сколько секунд набирается карта, с (№309): темп — по настоящему времени, а не по кадрам, — запаздывание неба
+/// (до двух наборов) ограничено в секундах, а цена кадра падает с частотой кадров (на 144 Гц — ~14 строк за кадр против
+/// прежних 32). Предел — [`MARGIN`]: за 2·`CYCLE` камера в системе облаков (снос ~45 м/с и езда до ~40 м/с) уходит не
+/// дальше ~85 м.
+const CYCLE: f32 = 0.5;
+/// Наибольший шаг часов за кадр, с: после долгого кадра карта не досчитывается рывком.
+const MAX_DT: f32 = 0.1;
 /// Камера сдвинулась за кадр дальше этого (телепорт, переезд, смена камеры) — карта пересчитывается целиком сразу, м.
 const JUMP: f32 = 40.0;
 /// Запас периода карты сверх видимого круга, м: за два круга пересчёта (купол показывает карту, снятую до двух кругов
@@ -508,7 +514,7 @@ pub fn layer(dome: f32, thickness: f32) -> (f32, f32) {
 /// Проход объёмных облаков: карта облаков ([`MAP_RES`]², `rgb` — свет облаков, `a` — доля неба за ними), точка карты —
 /// точка середины слоя в мире (x, z с повтором через [`period`]), значение — луч из камеры через неё. Как текстура
 /// купола у оригинала: купол читает её одной выборкой, поворот камеры ничего не стоит; пересчёт — по строкам,
-/// [`SLICES`] кадров на круг, и при езде узор карты не сдвигается (привязан к миру).
+/// за [`CYCLE`] с, и при езде узор карты не сдвигается (привязан к миру).
 ///
 /// Карт три — слои одной текстуры (№309): прежняя и новая готовые, купол плавно переходит с прежней на новую за круг
 /// ([`VClouds::advance`]), а третья набирается по строкам — вся с одними данными (камера, снос, солнце, цвета,
@@ -534,10 +540,14 @@ pub struct VClouds {
     binds: [Option<wgpu::BindGroup>; 3],
     /// Слой прежней карты: новая — следующий, набираемая — за ним (по кругу).
     turn: usize,
-    /// Очередная строка круга набираемой карты (`SLICES` — набрана, ждёт смены в [`VClouds::advance`]).
-    slice: u32,
-    /// Кадров с последней смены карт: доля новой на куполе.
-    since: u32,
+    /// Очередная строка набираемой карты ([`MAP_RES`] — набрана, ждёт смены в [`VClouds::advance`]).
+    row: u32,
+    /// Строк, причитающихся по часам, но ещё не посчитанных (доли строки копятся).
+    owed: f32,
+    /// Часы прошлого кадра.
+    clock: Option<std::time::Instant>,
+    /// Доля новой карты на куполе: растёт с набором и не убывает до смены карт (после [`VClouds::restart`] стоит).
+    shown: f32,
     /// Место камеры прошлого кадра (`None` — карты пусты, пересчёт целиком).
     last: Option<glam::Vec3>,
 }
@@ -605,7 +615,7 @@ impl VClouds {
             ..Default::default()
         });
         let (texture, view, layers) = map_texture(device, queue, 1);
-        VClouds { on: false, texture, view, layers, noise: None, sampler, pipeline: None, globals_layout: globals_layout.clone(), layout, params, binds: [None, None, None], turn: 0, slice: 0, since: SLICES, last: None }
+        VClouds { on: false, texture, view, layers, noise: None, sampler, pipeline: None, globals_layout: globals_layout.clone(), layout, params, binds: [None, None, None], turn: 0, row: 0, owed: 0.0, clock: None, shown: 1.0, last: None }
     }
 
     /// Конвейер прохода.
@@ -673,19 +683,24 @@ impl VClouds {
     /// Начать набираемую карту заново (сменились карты покрытия: строки, уже посчитанные по прежним, разошлись бы с
     /// новыми). Купол тем временем доходит до новой готовой и стоит на ней.
     pub fn restart(&mut self) {
-        self.slice = 0;
+        self.row = 0;
     }
 
     /// Ход кадра до записи данных кадра: набранная карта становится новой, новая — прежней. Возвращает `vblend` купола:
     /// x — доля новой карты, y, z — слои прежней и новой.
     pub fn advance(&mut self) -> [f32; 4] {
-        if self.slice >= SLICES {
+        if self.row >= MAP_RES {
             self.turn = (self.turn + 1) % 3;
-            self.slice = 0;
-            self.since = 0;
+            self.row = 0;
+            self.shown = 0.0;
         }
-        self.since = (self.since + 1).min(SLICES);
-        [self.since as f32 / SLICES as f32, self.turn as f32, ((self.turn + 1) % 3) as f32, 0.0]
+        // Строки этого кадра — по часам; доля новой — сколько набрано с ними.
+        let now = std::time::Instant::now();
+        let dt = self.clock.map_or(0.0, |c| now.duration_since(c).as_secs_f32().min(MAX_DT));
+        self.clock = Some(now);
+        self.owed = (self.owed + MAP_RES as f32 * dt / CYCLE).min(MAP_RES as f32);
+        self.shown = self.shown.max(((self.row as f32 + self.owed) / MAP_RES as f32).min(1.0));
+        [self.shown, self.turn as f32, ((self.turn + 1) % 3) as f32, 0.0]
     }
 
     /// Очередные строки набираемой карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над
@@ -703,10 +718,12 @@ impl VClouds {
         // Пустая карта или скачок камеры — все три целиком сейчас; иначе — очередная строка круга.
         let full = self.last.is_none_or(|l| l.distance(camera) > JUMP);
         self.last = Some(camera);
-        if !full && self.slice >= SLICES {
+        // Строки этого кадра (сколько причитается по часам, [`VClouds::advance`]).
+        let rows = if full { MAP_RES } else { (self.owed as u32).min(MAP_RES - self.row) };
+        if rows == 0 {
             return;
         }
-        if full || self.slice == 0 {
+        if full || self.row == 0 {
             let params = Params {
                 grid: [period(fade.1), 0.0, 0.0, 0.5 * (slab.0 + slab.1)],
                 camera: camera.extend(1.0).into(),
@@ -720,9 +737,9 @@ impl VClouds {
             };
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         }
-        // Строки — сдвигом в данных прохода (остальное в них заморожено на круг).
-        let (first, stride) = if full { (0, 1) } else { (self.slice, SLICES) };
-        queue.write_buffer(&self.params, 4, bytemuck::cast_slice(&[first as f32, stride as f32]));
+        // Строки — в данных прохода (остальное в них заморожено на набор).
+        let first = if full { 0 } else { self.row };
+        queue.write_buffer(&self.params, 4, bytemuck::cast_slice(&[first as f32, (first + rows) as f32]));
         let work = if full { self.turn } else { (self.turn + 2) % 3 };
         let bind = self.binds[work].get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -736,7 +753,6 @@ impl VClouds {
                 ],
             })
         });
-        let rows = MAP_RES.div_ceil(stride);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("vclouds"), timestamp_writes: None });
             pass.set_pipeline(pipeline);
@@ -750,10 +766,12 @@ impl VClouds {
                 let at = |z: usize| wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: ((self.turn + z) % 3) as u32 }, aspect: wgpu::TextureAspect::All };
                 encoder.copy_texture_to_texture(at(0), at(layer), wgpu::Extent3d { width: MAP_RES, height: MAP_RES, depth_or_array_layers: 1 });
             }
-            self.slice = 0;
-            self.since = SLICES;
+            self.row = 0;
+            self.owed = 0.0;
+            self.shown = 1.0;
         } else {
-            self.slice += 1;
+            self.row += rows;
+            self.owed -= rows as f32;
         }
     }
 }
