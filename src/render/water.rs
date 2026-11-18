@@ -527,6 +527,21 @@ impl WaterPass {
             .map(|p| p.y)
     }
 
+    /// Читает ли вода кадра историю SSR (`water_reflection` в `water.wgsl`): её берут видимые куски воды, которые не
+    /// отражаются зеркальной сценой, — уровень которых дальше 0,65 м от плоскости зеркала `plane` (нет зеркала — любые).
+    /// Видимость — как у `plane`; порог с запасом в сторону «читает» (№296). Кроме «Ультра» уровень точки в шейдере — с
+    /// волнами (`in.world.y`), и гребень основного водоёма тоже уходит в SSR: там порог меньше на высоту волн.
+    pub fn needs_ssr(&self, camera: &Camera, planes: &[glam::Vec4; 4], far: f32, plane: Option<f32>, ultra: bool) -> bool {
+        let forward = camera.forward();
+        let radius = TILE * std::f32::consts::FRAC_1_SQRT_2 + 2.0;
+        let waves = if ultra { 0.0 } else { self.waves.heights[0].abs() + self.waves.heights[1].abs() };
+        self.cells.iter().any(|p| {
+            (*p - camera.pos).dot(forward) - radius <= far
+                && planes.iter().all(|pl| pl.truncate().dot(*p) + pl.w >= -radius)
+                && plane.is_none_or(|h| (p.y - h).abs() + waves >= 0.6)
+        })
+    }
+
     /// `refracted` — в этом кадре под воду снято преломление (`refraction.rs`): режим 2 шейдера вместо альфы.
     pub fn prepare(&mut self, queue: &wgpu::Queue, quality: crate::graphics::Water, plane: Option<f32>, refracted: bool) {
         let improved = quality != crate::graphics::Water::Original;
