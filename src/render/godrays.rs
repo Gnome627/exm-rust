@@ -60,6 +60,8 @@ struct Rays {
     amount: vec4<f32>,
     // Машина игрока (#102): середина и `IntersectionRadius` (w = 0 — нет).
     player: vec4<f32>,
+    // Направление на солнце (`g.sun` кадра) — сведению, у которого группы кадра нет.
+    sun: vec4<f32>,
 };
 
 @vertex
@@ -154,6 +156,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let to = p - r.camera.xyz;
     let dir = normalize(to);
     let len = select(min(length(to), r.color.w), r.color.w, sky);
+    let ld = select(dot(to, r.forward.xyz), SKY, sky);
+    // Тень и свет — только в конусе вокруг солнца (#102): вне него итог марша — нули (№293: марш сорока шагов там не
+    // считается; кадр целиком вне конуса проход и так не рисует).
+    let c = dot(dir, normalize(g.sun.xyz));
+    let cone = smoothstep(CONE_EDGE_COS, CONE_FULL_COS, c);
+    if (cone <= 0.0) {
+        return vec4<f32>(0.0, 0.0, ld, 0.0);
+    }
     // Шум градиента Хименеса: соседние точки начинают шаг со сдвигом, фильтр сведения их усредняет.
     let jitter = fract(52.9829189 * fract(dot(pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     // Точки чаще у камеры (t = len·f²): ближние тени крупнее на экране.
@@ -205,19 +215,20 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // Доли всего воздуха марша: перед близкой поверхностью воздуха мало, и затемнять почти нечем.
     let full = band(r.color.w);
-    let c = dot(dir, normalize(g.sun.xyz));
-    // Тень и свет — только в конусе вокруг солнца (#102), к солнцу — сильнее. Свечение — там, где на луче свет
+    // К солнцу — сильнее. Свечение — там, где на луче свет
     // чередуется с тенью предметов или гребня (доля тени — от всего воздуха: воздух в тени рельефа — тоже тень, лучи от
     // гребней остаются, №236). Открытый воздух без тени на луче не светится (#102: нет заслонителя — нет лучей; ореол у
     // солнца рисует небо).
-    let cone = smoothstep(CONE_EDGE_COS, CONE_FULL_COS, c);
     let l = lit / max(air, 1e-4);
     let glow = lit / full * smoothstep(0.0, 0.3, 1.0 - l) * (0.3 + 0.7 * hg(c, 0.6)) * cone;
     let shadowed = dark / full * (0.35 + 0.65 * hg(c, 0.5)) * cone;
-    let ld = select(dot(to, r.forward.xyz), SKY, sky);
     return vec4<f32>(shadowed, glow, ld, 0.0);
 }
 "#;
+
+/// Запас конуса у сведения, градусы (№293): точка кадра берёт соседние точки малого кадра и их размытие — до ~9 точек
+/// кадра в сторону; 2° хватает до 0,2° на точку (обзор 120° на 640 точек).
+const CONE_MARGIN: f32 = 2.0;
 
 /// Размытие малого кадра (`fs_blur`: двусторонний 3×3 по глубине — шум дрожания) и сведение (`fs`: четыре соседние точки
 /// малого кадра с билинейными весами и проверкой глубины; rgb — свечение, a — затемнение цели).
@@ -253,6 +264,12 @@ fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(pos.xy);
     let size = vec2<f32>(textureDimensions(depth));
+    // Вне конуса вокруг солнца (с запасом на соседей) все точки малого кадра — нули, а нули смешивание оставляет целью
+    // как есть (№293): точку не считать и не писать.
+    let look = normalize(unproject((vec2<f32>(px) + 0.5) / size, 0.5) - r.camera.xyz);
+    if (dot(look, r.sun.xyz) < CONE_OUTER_COS) {
+        discard;
+    }
     let d = textureLoad(depth, px, 0);
     var ld = SKY;
     if (d < 1.0) {
@@ -287,6 +304,7 @@ struct Params {
     color: [f32; 4],
     amount: [f32; 4],
     player: [f32; 4],
+    sun: [f32; 4],
 }
 
 pub struct GodRays {
@@ -343,7 +361,7 @@ impl GodRays {
     /// многовыборочной, без — простой. Группа 0 марша — данные кадра (`globals_layout`).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst STEPS: u32 = {STEPS}u;\nconst DIV: i32 = {DIV};\nconst NEAR: f32 = {NEAR:.1};\nconst DECAY: f32 = {DECAY:.1};\nconst CONE_FULL_COS: f32 = {:.6};\nconst CONE_EDGE_COS: f32 = {:.6};\n", CONE_FULL.to_radians().cos(), CONE_EDGE.to_radians().cos());
+        let consts = format!("const SKY: f32 = {SKY_DEPTH:.1};\nconst STEPS: u32 = {STEPS}u;\nconst DIV: i32 = {DIV};\nconst NEAR: f32 = {NEAR:.1};\nconst DECAY: f32 = {DECAY:.1};\nconst CONE_FULL_COS: f32 = {:.6};\nconst CONE_EDGE_COS: f32 = {:.6};\nconst CONE_OUTER_COS: f32 = {:.6};\n", CONE_FULL.to_radians().cos(), CONE_EDGE.to_radians().cos(), (CONE_EDGE + CONE_MARGIN).to_radians().cos());
         let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("god rays march"), entries: &[
                 depth_entry(0, samples),
                 params_entry(1),
@@ -440,6 +458,7 @@ impl GodRays {
         color: glam::Vec3,
         strength: f32,
         player: Option<(glam::Vec3, f32)>,
+        sun: glam::Vec3,
     ) {
         let params = Params {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -448,6 +467,7 @@ impl GodRays {
             color: color.extend(MARCH_LENGTH).into(),
             amount: [DARKEN * strength, GLOW * strength, 0.0, 0.0],
             player: player.filter(|&(_, r)| r > 0.0).map_or([0.0; 4], |(c, r)| c.extend(r).into()),
+            sun: sun.normalize_or_zero().extend(0.0).into(),
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let mut cached = self.binds.borrow_mut();
