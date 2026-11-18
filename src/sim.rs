@@ -276,6 +276,20 @@ impl Net {
             let sent = self.session.send_trade(&data);
             println!("сеть {now:.1} с: прошу поручение {q}{}", if sent { "" } else { " — не послано" });
         }
+        // Свои личные отклонения отношений из сейва (#115) — хосту раз за мир: дальше их ведёт он.
+        let seed = {
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            (!w.net_relations_sent && !w.net_relations.is_empty()).then(|| {
+                w.net_relations_sent = true;
+                crate::world::net_relations_node(&w.net_relations)
+            })
+        };
+        if let Some(doc) = seed {
+            let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
+            let sent = self.session.send_trade(&data);
+            println!("сеть {now:.1} с: свои отношения хосту ({}){}", doc.children.len(), if sent { "" } else { " — не послано" });
+        }
     }
 
     /// Переезд вместе (`drive/netpass.rs`): хост ведёт ожидание у выезда и рассылает его при перемене и раз в
@@ -347,6 +361,15 @@ impl Net {
                         continue;
                     }
                     // Поручение бармена (№220): гость берёт своё — решает хост, ответ — зеркалом в итоге сюжета.
+                    // Личные отношения гостя из его сейва (#115): первые за мир хоста — его, дальше ведёт хост.
+                    Some(doc) if doc.name == "NetRelations" => {
+                        let Some(base) = sh.world.player_belong() else { continue };
+                        let values = crate::world::parse_net_relations(&doc);
+                        let n = values.len();
+                        let ok = sh.world.relations.borrow_mut().seed(id.as_str(), base, values);
+                        println!("сеть {now:.1} с: личные отношения {id}: {n}{}", if ok { "" } else { " — уже есть, не беру" });
+                        continue;
+                    }
                     Some(doc) if doc.name == "DynTake" => {
                         let q = doc.attr("Quest").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(-1);
                         let ok = crate::dynquests::take_foreign(sh, id.as_str(), q);

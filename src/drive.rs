@@ -3260,9 +3260,9 @@ impl Drive {
             self.player_hits.push(PlayerHit { seq, ms: self.clock_ms(), from, kind, damage: lost });
         }
         // Урон от игрока портит отношение группировки жертвы к нему (`Chassis::_OnHealth…`).
-        if self.credited(attacker) && victim != Who::Player && victim_belong != self.player.belong && lost > 0.0 {
+        if let Some(me) = self.credit_belong(attacker).filter(|&me| victim != Who::Player && self.tolerance(victim_belong, me) != game::OWN && lost > 0.0) {
             let victim_id = self.entity_of(victim);
-            self.lose_reputation(victim_belong, share, victim_id);
+            self.lose_reputation(victim_belong, share, victim_id, me);
         }
         if died {
             self.kill_unit(game, victim, attacker);
@@ -4482,10 +4482,10 @@ impl Drive {
             return;
         }
         let belong = level.targets[target].belong;
-        if self.credited(attacker) && belong != self.player.belong && self.target_health[target] > 0.0 {
+        if let Some(me) = self.credit_belong(attacker).filter(|&me| self.tolerance(belong, me) != game::OWN && self.target_health[target] > 0.0) {
             let lost = raw.min(self.target_health[target]);
             let victim_id = self.turret_ids.get(target).copied().flatten();
-            self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0), victim_id);
+            self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0), victim_id, me);
         }
         let health = &mut self.target_health[target];
         if *health > 0.0 {
@@ -6816,12 +6816,15 @@ impl Drive {
     /// нему падает на 4 × долю снятого здоровья. Стала врагом та, что по умолчанию врагом не была, —
     /// `GE_RELATION_CHANGED` для триггеров и поручений (провал квестов её городов), а первый город,
     /// где игрока терпят, даёт квест на мир с ней.
-    fn lose_reputation(&mut self, victim: i32, share: f32, victim_id: Option<i32>) {
+    /// `me` — группировка игрока, нанёсшего урон: своя или (у хоста) двойник другого игрока сети — тогда отношение
+    /// портится только ему (#115, решение пользователя 18.11.2026), и последствия — его: провал его поручений и мир с
+    /// группировкой для него.
+    fn lose_reputation(&mut self, victim: i32, share: f32, victim_id: Option<i32>, me: i32) {
         // Союзника игрока (`RS_ALLY`) урон от игрока не портит — отступление от оригинала по образцу Community
         // Remaster (решение пользователя 05.11.2026, #95): у оригинала `DecToleranceWhenDamageFromPlayerInflicted`
         // списывает и с союзника, и волна своих ракет (она бьёт всех) роняла Серсери (1026) в нейтралы, а там и во
         // враги. Скрипты (`SetTolerance`, `IncTolerance`) отношения союзника меняют, как прежде.
-        if self.tolerance(victim, self.player.belong) >= game::ALLY {
+        if self.tolerance(victim, me) >= game::ALLY {
             return;
         }
         // В катсцене урон репутацию не трогает: `Chassis::_OnHealthValueBeforeApplyModifier` и
@@ -6830,7 +6833,6 @@ impl Drive {
         if self.cinematic_mode() {
             return;
         }
-        let me = self.player.belong;
         let (before, after, pristine) = {
             let mut r = self.relations.borrow_mut();
             let before = r.tolerance(victim, me);
@@ -6838,6 +6840,14 @@ impl Drive {
             (before, r.tolerance(victim, me), r.default_tolerance(victim, me))
         };
         if pristine <= game::ENEMY || before <= game::ENEMY || after > game::ENEMY {
+            return;
+        }
+        if me != self.player.belong {
+            let Some(owner) = self.alias_owner(me) else { return };
+            println!("отношения: группировка {victim} теперь враг игроку {owner}");
+            if let Some(script) = self.script.as_ref() {
+                crate::dynquests::relation_turned_guest(&mut script.shared.borrow_mut(), victim, victim_id, &owner);
+            }
             return;
         }
         println!("отношения: группировка {victim} теперь враг игроку");
@@ -6855,7 +6865,7 @@ impl Drive {
                     let who = sh.world.host();
                     crate::dynquests::relation_turned(&mut sh, v, who);
                 }
-                None => sh.world.dynamic.relation_changes.push(victim),
+                None => sh.world.dynamic.relation_changes.push((victim, None)),
             }
         }
     }
@@ -6864,7 +6874,7 @@ impl Drive {
     /// группировок, союзных ему (`RS_ALLY` и свои). Отступление от оригинала (решение пользователя 05.11.2026, #95):
     /// у оригинала волна `BlastWave` бьёт всех, и своя ракета вплотную ранила игрока и союзников.
     fn player_wave_spares(&self, attacker: Option<Who>, victim_belong: i32) -> bool {
-        self.credited(attacker) && self.tolerance(victim_belong, self.player.belong) >= game::ALLY
+        self.credit_belong(attacker).is_some_and(|me| self.tolerance(victim_belong, me) >= game::ALLY)
     }
 
     /// Кто это в бою: машина по номеру реестра.

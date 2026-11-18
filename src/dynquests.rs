@@ -204,7 +204,9 @@ pub struct Manager {
     /// Что пришло из боя: группировки убитых игроком машин (`ConsiderPlayerKill`), группировки,
     /// ставшие врагами игроку (`GE_RELATION_CHANGED`) — у второго ещё и квест на мир.
     pub kills: Vec<i32>,
-    pub relation_changes: Vec<i32>,
+    /// Группировка и чей разрыв: `None` — хоста (одиночной игры), `Some` — гостя (#115: отношения личные, проваливаются
+    /// только его поручения).
+    pub relation_changes: Vec<(i32, Option<String>)>,
     /// Полные имена объектов карты (`object_names.xml`): цель уничтожения должна его иметь.
     full_names: HashMap<String, String>,
     /// Цена мира от силы игрока, а не от денег (`cp_peacePriceBase = schwarz`).
@@ -1245,8 +1247,8 @@ pub fn update(sh: &mut Shared, dt: f32, deaths: &[String], events: &[(String, i3
         if m.net.mirror {
             m.relation_changes.clear();
         }
-        for belong in std::mem::take(&mut m.relation_changes) {
-            let ids: Vec<i32> = m.quests.values().filter(|q| q.status == Status::Processing && sh.world.get(q.hirer).is_some_and(|h| h.belong == belong)).map(|q| q.id).collect();
+        for (belong, owner) in std::mem::take(&mut m.relation_changes) {
+            let ids: Vec<i32> = m.quests.values().filter(|q| q.status == Status::Processing && q.owner == owner && sh.world.get(q.hirer).is_some_and(|h| h.belong == belong)).map(|q| q.id).collect();
             for id in ids {
                 m.hirer_became_enemy(sh, id);
             }
@@ -1331,11 +1333,23 @@ pub fn relation_turned(sh: &mut Shared, victim: i32, who: i32) {
         return;
     }
     let Some(belong) = sh.world.get(victim).map(|e| e.belong) else { return };
-    sh.world.dynamic.relation_changes.push(belong);
+    sh.world.dynamic.relation_changes.push((belong, None));
     let Some(me) = sh.world.player_vehicle_of(who).and_then(|v| sh.world.get(v)).map(|e| e.belong) else { return };
     let town = sh.world.entities.iter().find(|e| e.class == "Town" && sh.world.relations.borrow().tolerance(e.belong, me) > crate::game::ENEMY).map(|e| e.id);
     if let Some(town) = town {
         with(sh, |m, sh| m.create(sh, Type::Peace, victim, town));
+    }
+}
+
+/// Хост: группировка стала врагом гостю `owner` от его урона (#115, отношения личные) — проваливаются его поручения её
+/// городов, а первый город, где его терпят, даёт ему поручение на мир (как `relation_turned` хосту).
+pub fn relation_turned_guest(sh: &mut Shared, victim_belong: i32, victim: Option<i32>, owner: &str) {
+    sh.world.dynamic.relation_changes.push((victim_belong, Some(owner.to_string())));
+    let Some(victim) = victim.filter(|&v| sh.world.get(v).is_some()) else { return };
+    let Some(me) = sh.world.dynamic.net.guests.get(owner).copied().flatten().and_then(|v| sh.world.get(v)).map(|e| e.belong) else { return };
+    let town = sh.world.entities.iter().find(|e| e.class == "Town" && sh.world.relations.borrow().tolerance(e.belong, me) > crate::game::ENEMY).map(|e| e.id);
+    if let Some(town) = town {
+        with(sh, |m, sh| m.create_for(sh, Type::Peace, victim, town, Some(owner.to_string())));
     }
 }
 
@@ -1690,7 +1704,11 @@ mod tests {
         assert!(take_foreign(hs, "GST1", reach));
         hs.messages.clear();
         let belong = hs.world.get(town).unwrap().belong;
-        hs.world.dynamic.relation_changes.push(belong);
+        // Разрыв хоста чужое не трогает (#115).
+        hs.world.dynamic.relation_changes.push((belong, None));
+        update(hs, 0.0, &[], &[]);
+        assert_eq!(hs.world.dynamic.quests[&reach].status, Status::Processing);
+        hs.world.dynamic.relation_changes.push((belong, Some("GST1".into())));
         update(hs, 0.0, &[], &[]);
         assert_eq!(hs.world.dynamic.quests[&reach].status, Status::Failed);
         assert!(hs.messages.is_empty(), "хосту о чужом провале не пишут");

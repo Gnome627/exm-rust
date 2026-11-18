@@ -210,6 +210,9 @@ struct MaterialUniform {
     /// 3 R² карты параметров), y — откуда отражение (0 нет, 1 альфа карты нормалей, 2 G² карты параметров), z — откуда
     /// затенение `Ambient` (0 нет, 1 R цвета вершины^1,25, 2 R лайтмапа^1,25, 3 B карты параметров), w — нормаль из карты.
     shade: [f32; 4],
+    /// Свет материалов исходной игры (№305): x — формула блика (0 — `template.fx` CR, 1 — Фонг `bump.fx` ps_2_0, 2 —
+    /// Блинн `bump_vc.fx`, 3 — блик по взгляду `specular.fx`), y — 1: вес отражения — альфа диффуза (`envalphagloss`).
+    light: [f32; 4],
 }
 
 #[repr(C)]
@@ -1389,7 +1392,9 @@ impl MaterialFactory<'_> {
             let shade: [f32; 4] = match shader.as_str() {
                 _ if !lit => [0.0; 4],
                 "skinned" => [3.0, 2.0, 3.0, 1.0],
-                "bumpdiffuse_envalphagloss_spec" => [1.0, 1.0, 0.0, 1.0],
+                // Блик — альфа карты нормалей, отражение — альфа диффуза (`light.y`), как у исходного шейдера: CR
+                // поменял их местами.
+                "bumpdiffuse_envalphagloss_spec" => [2.0, 1.0, 0.0, 1.0],
                 "bumpdiffuse_envalphagloss_nospec" => [0.0, 1.0, 0.0, 1.0],
                 "bump" | "bump_vc" => [2.0, 0.0, 0.0, 1.0],
                 "specular" => [1.0, 0.0, 0.0, 0.0],
@@ -1397,6 +1402,17 @@ impl MaterialFactory<'_> {
                 "specularao" => [1.0, 0.0, 2.0, 0.0],
                 "diffuse_vc" | "diffuse_detail_vc" => [0.0, 0.0, 1.0, 0.0],
                 "diffuseao" => [0.0, 0.0, 2.0, 0.0],
+                _ => [0.0; 4],
+            };
+            // Формула блика (№305, решение пользователя 18.11.2026). Материалы исходной игры — блик её шейдеров, как у
+            // retruxx: `template.fx` CR возводит маску вместе с косинусами в 4-ю степень (`pow(cosR·cosN·маска, 4)·4`),
+            // и при масках машин 0,1–0,3 блика нет вовсе. Свои материалы CR (`Skinned`, `SpecularAO`) — по CR.
+            let light: [f32; 4] = match shader.as_str() {
+                _ if !lit => [0.0; 4],
+                "bumpdiffuse_envalphagloss_spec" => [1.0, 1.0, 0.0, 0.0],
+                "bump" => [1.0, 0.0, 0.0, 0.0],
+                "bump_vc" => [2.0, 0.0, 0.0, 0.0],
+                "specular" | "specular_vc" => [3.0, 0.0, 0.0, 0.0],
                 _ => [0.0; 4],
             };
             let detail = if skinned { layer(self, gam::TEX_DETAIL, stats) } else { self.textures.white.clone() };
@@ -1441,7 +1457,7 @@ impl MaterialFactory<'_> {
                 Shading::Ground { distance } => (true, [1.0, 0.0, 2.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
             MaterialGpu {
-                bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade }),
+                bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade, light }),
                 two_sided,
                 cutout,
                 sway,
@@ -1900,9 +1916,9 @@ impl Renderer {
             let (view, has_alpha) = factory.texture(batch.texture.as_deref(), &mut stats);
             let detail = batch.detail.as_deref().map(|p| factory.texture(Some(p), &mut stats).0);
             let uniform = if batch.ground {
-                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0, 0.0, 0.0, if detail.is_none() { 0.0 } else if batch.soft_detail { 2.0 } else { 1.0 }], shade: [0.0; 4] }
+                MaterialUniform { diffuse: [1.0; 4], flags: [0.0, 0.0, 0.0, 1.0], extra: [0.0, 0.0, 0.0, if detail.is_none() { 0.0 } else if batch.soft_detail { 2.0 } else { 1.0 }], shade: [0.0; 4], light: [0.0; 4] }
             } else {
-                MaterialUniform { diffuse: [1.0; 4], flags: [has_alpha as u8 as f32, 0.0, 0.0, 0.0], extra: [0.0; 4], shade: [0.0; 4] }
+                MaterialUniform { diffuse: [1.0; 4], flags: [has_alpha as u8 as f32, 0.0, 0.0, 0.0], extra: [0.0; 4], shade: [0.0; 4], light: [0.0; 4] }
             };
             stats.road_triangles += batch.indices.len() / 3;
             let gpu = BatchGpu {
@@ -3946,7 +3962,7 @@ impl Renderer {
         let camera = &shown_camera;
         let mut clock = std::time::Instant::now();
         self.dynamic_instances.upload(&self.queue);
-        self.grass_press.upload(&self.queue, camera.pos);
+        self.grass_press.upload(&self.queue);
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
             let now = std::time::Instant::now();
             prof[slot] += (now - clock).as_secs_f64() * 1000.0;

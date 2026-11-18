@@ -57,6 +57,14 @@ pub fn collect(game: &crate::game::Game, script: &Script) -> Element {
     let gui = doc.add(Element::new("GUI"));
     gui.children.extend([qi, crate::save::town_dlg_node(&sh.conditional_closing), h, b]);
     doc.children.push(sh.world.relations.borrow().save_xml());
+    // Личные отклонения отношений гостей (#115): каждый берёт своё.
+    let nr = doc.add(Element::new("NetRelations"));
+    for a in sh.world.relations.borrow().aliases().iter().filter(|a| a.seeded || !a.values.is_empty()) {
+        let mut p = crate::world::net_relations_node(&a.values);
+        p.name = "Player".into();
+        p.set("Id", &a.id);
+        nr.children.push(p);
+    }
     let li = doc.add(Element::new("LevelInfo"));
     li.set("KnownLevels", sh.levels.known.iter().cloned().collect::<Vec<_>>().join(" "));
     for (level, objects) in &sh.levels.objects {
@@ -140,6 +148,18 @@ pub fn apply(game: &crate::game::Game, script: &Script, doc: &Element, now: f64)
         }
         if let Some(rel) = doc.child("relationship") {
             sh.world.relations.borrow_mut().load_format1(rel);
+            // Свои личные отклонения (#115): ведёт их хост; нет своей строки — хост ещё не принял наши из сейва.
+            let me = sh.world.dynamic.net.me.clone();
+            if let Some(p) = doc.child("NetRelations").and_then(|n| n.children_named("Player").find(|p| p.attr("Id") == Some(me.as_str()))) {
+                let mine = crate::world::parse_net_relations(p);
+                if mine != sh.world.net_relations {
+                    out.push(format!("личные отношения: {}", mine.len()));
+                }
+                sh.world.net_relations = mine;
+                // Хост их уже ведёт: свои из сейва ему не слать (иначе вернули бы ему его же, но устаревшие).
+                sh.world.net_relations_sent = true;
+            }
+            sh.world.overlay_net_relations();
         }
         if let Some(li) = doc.child("LevelInfo") {
             for l in li.attr("KnownLevels").unwrap_or("").split_whitespace() {

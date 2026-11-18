@@ -358,6 +358,11 @@ pub struct World {
     pub pass_cell: f32,
     /// Отношения группировок (`relationship.xml`): общая таблица с боем, её меняют и скрипты.
     pub relations: crate::game::SharedRelations,
+    /// Гость сети: свои личные отклонения отношений к себе (#115) — их ведёт хост (итог сюжета, `NetRelations`), гость
+    /// кладёт их поверх таблицы хоста и хранит в своём сейве.
+    pub net_relations: HashMap<i32, f32>,
+    /// Гость: свои отклонения из сейва отправлены хосту (раз за мир).
+    pub net_relations_sent: bool,
     /// Предметы и склады (`repository.rs`): размеры по типам ресурсов, кузова; склады машин и
     /// ящиков по номеру владельца.
     pub items: Rc<Catalog>,
@@ -1736,6 +1741,36 @@ impl World {
     pub fn player_vehicle(&self) -> Option<i32> {
         self.player_vehicle_of(self.player?)
     }
+
+    /// Группировка игрока: его машины, нет машины — его самого.
+    pub fn player_belong(&self) -> Option<i32> {
+        self.player_vehicle().or(self.player).and_then(|id| self.get(id)).map(|e| e.belong)
+    }
+
+    /// Гость (#115): свои личные отклонения отношений — поверх таблицы хоста (после её загрузки или итога сюжета).
+    pub fn overlay_net_relations(&mut self) {
+        if let (false, Some(base)) = (self.net_relations.is_empty(), self.player_belong()) {
+            self.relations.borrow_mut().overlay(base, &self.net_relations);
+        }
+    }
+}
+
+/// Личные отклонения отношений игрока сети (#115) узлом `NetRelations`: `<Belong id tolerance/>` по группировкам.
+pub fn net_relations_node(values: &HashMap<i32, f32>) -> crate::formats::xml::Element {
+    let mut n = crate::formats::xml::Element::new("NetRelations");
+    let mut ids: Vec<&i32> = values.keys().collect();
+    ids.sort();
+    for b in ids {
+        n.add(crate::formats::xml::Element::new("Belong")).set("id", *b).set("tolerance", format!("{:.3}", values[b]));
+    }
+    n
+}
+
+pub fn parse_net_relations(e: &crate::formats::xml::Element) -> HashMap<i32, f32> {
+    e.children_named("Belong").filter_map(|b| Some((b.attr("id")?.trim().parse().ok()?, b.attr_f32("tolerance")?))).filter(|(_, v): &(i32, f32)| v.is_finite()).map(|(b, v)| (b, v.clamp(0.0, 3.0))).collect()
+}
+
+impl World {
 
     /// Машина игрока `who` (объект `Player`) — первая машина среди его детей.
     pub fn player_vehicle_of(&self, who: i32) -> Option<i32> {
