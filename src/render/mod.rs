@@ -1270,7 +1270,8 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
         road_underlay: pipeline(device, format, samples, PipelineSpec {
             bias: true,
             underlay: true,
-            ..spec("road underlay", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
+            // Группа 2 — материал полотна (№298: где полотно непрозрачно, подложка не считается).
+            ..spec("road underlay", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain, l.material], &MODEL_BUFFERS, true, false)
         }),
         tracer: pipeline(device, format, samples, spec("tracer", crate::render::wgsl::TRACER, &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
@@ -4081,15 +4082,21 @@ impl Renderer {
         if self.graphics.filtering != self.filtering {
             self.set_filtering(self.graphics.filtering);
         }
-        // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята.
-        let ssr_on = self.ssr_wanted();
         // Трассировка отражений (№209): включили или выключили — конвейеры моделей в своём варианте шейдера.
         let rays = self.graphics.ray_traced() && self.ray.is_some();
         if rays != self.rt_shaders {
             self.rt_shaders = rays;
             self.set_samples(self.samples);
         }
-        if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
+        // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята. С трассировкой модели
+        // отражают лучами, историю читает только вода — куски не уровня зеркала (`Water::needs_ssr`): нет таких в
+        // кадре — кадр в историю не снимается (№296, ~6% видеокарты), а камера истории сбрасывается, и вода, появившись,
+        // кадр обходится без SSR, а не читает прежний снимок. Сама текстура остаётся (иначе каждое появление воды
+        // пересобирало бы привязки и кэши команд).
+        let water_ssr = self.water.has_surface()
+            && self.water.needs_ssr(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3], water_plane, self.graphics.water == crate::graphics::Water::Ultra);
+        let ssr_on = self.ssr_wanted() && (!rays || water_ssr);
+        if self.ssr.ensure(&self.device, self.ssr_wanted().then_some(self.size)) {
             self.rebuild_globals_bind();
         }
         match self.ssr_camera.filter(|_| ssr_on && self.ssr.valid) {
@@ -4426,6 +4433,7 @@ impl Renderer {
             pass.set_pipeline(&self.road_underlay_pipeline);
             pass.set_bind_group(1, &self.terrain_bind, &[]);
             for batch in &self.roads {
+                pass.set_bind_group(2, &batch.bind_group.group, &[]);
                 pass.set_vertex_buffer(0, batch.vertices.slice(..));
                 pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..batch.index_count, 0, 0..1);
