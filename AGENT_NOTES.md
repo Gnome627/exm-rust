@@ -3365,6 +3365,33 @@ SSR как прежде, а на его промахах вместо карты
 дорисовывает кадры, пока куб и BLAS набираются (`Renderer::reflections_building`). Режимы по умолчанию (SSR, кубическая)
 попиксельно как до №208. Не проверено: живое окно (переключение на ходу, мерцание куба при езде).
 
+## Блик солнца на моделях: формулы исходной игры (18.11.2026, №305, **0.0.12.8**)
+
+Решение пользователя 18.11.2026: материалы исходной игры — блик и вес отражения её шейдеров (как retruxx,
+`assets/shaders/lib/lighting.hlsli`: `HIGHLIGHT_PHONG`, `HIGHLIGHT_VIEW`), свои материалы CR (`Skinned`, `SpecularAO`,
+`DiffuseAO`) — `template.fx` CR. Выбор — `MaterialUniform::light` (`render/mod.rs`, таблица по имени шейдера рядом с
+`shade`), формулы — в конце `model_color` (`model.wgsl`).
+
+Что было не так у CR (`data/shaders/template.fx`, `diffuse()`; актуальный файл в EM-CommunityPatch `main-dev` тот же):
+- блик `pow(cosR·cosN·маска, 4)·4` — маска и косинус под степенью: при масках машин 0,1–0,3 пик 0,01, блика нет;
+- в `bumpdiffuse_envalphagloss_spec.fx` CR маски перепутаны: блик по `Diffuse.a`, отражение по `Bump.a`. У исходного
+  шейдера (`envalphagloss`) альфа диффуза — вес куба, альфа нормалей — маска блика. От перестановки сколы металла
+  (высокая `bump.a`) были голубыми зеркальными пятнами, а ступицы колёс (`diffuse.a` ~0,4) — матовыми.
+
+Формулы исходной игры (Steam-копия `Hard Truck Apocalypse/data/shaders`; техника ps_2_0, где она есть):
+- `bumpdiffuse_envalphagloss_spec`, `bump`: `pow(saturate(dot(Eye, 2·cosA·N − L)), 4) · bump.a · cosA`;
+- `bump_vc` (только ps_1_1): Блинн `pow16(dot(Half, N)) · bump.a · cosA` (retruxx берёт тут Фонг `bump.fx`);
+- `specular`, `specular_vc`: `pow(max(0, 2·cos²(V, N) − 1), 8) · diffuse.a` — от солнца не зависит;
+- `bumpdiffuse_envalphagloss_nospec`: блика нет, отражение по `bump.a` — у CR так же, не менялось.
+`cosA` у нас — `lum` (с тенью солнца: у оригинала теней на моделях не было, блик в тени гаснет, как у retruxx), блик по
+взгляду — с долей тени `mix(1, visibility, blend.z)`. Цвет блика — `g.specular` (`CI_SPECULAR` погоды).
+
+Задеты: машины (1339 материалов `bumpdiffuse_envalphagloss_spec`, 244 `bump`, 50 `bump_vc`, 204 `specular`), орудия,
+маски, часть построек (`specular_vc` — металл крыш). Сверка — Миротворец (`car(12)`, просьба пользователя):
+`r1m1 --skip-intro --car 2700 2500 0 --lua-at 0.5 'g_ObjCont:SetGameTime(9,0,10,9,2234) UpdateWeather()' --lua-at 1.2
+'car(12)' --press 2.5 KEY_MWHEEL --drive 4 --throttle 0 --look <рыск> -8`, рыски 0/90/180/270, часы 9/14/18/23, старая
+и новая сборки, разница PIL.
+
 ## Цена пиксельного шейдера (18.11.2026, №292)
 
 Замер видеокарты на опциях пользователя (2K, всё на максимуме, MSAA 4x, туман «Ультра», трассировка): сейв r3m1 (ущелье днём),
