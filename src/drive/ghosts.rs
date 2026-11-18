@@ -442,6 +442,14 @@ impl Drive {
         }
     }
 
+    /// Важное сообщение сети на панель (`ImportantFadingMsg`, №285): гибель игроков, потеря связи, уход хоста, отказ.
+    pub(super) fn net_message_important(&mut self, text: String) {
+        println!("важное сообщение: {text}");
+        if let Some(script) = self.script.as_ref() {
+            script.shared.borrow_mut().messages.push(Message { important: true, by_id: false, text, params: Vec::new() });
+        }
+    }
+
     fn remote(&self, who: Option<Who>) -> bool {
         matches!(who, Some(Who::Other(i)) if self.others.get(i).is_some_and(|u| u.remote))
     }
@@ -467,12 +475,19 @@ impl Drive {
             net::Event::Answer(from, seq, r) => self.net_answer_in(from, seq, r),
             net::Event::PassCancel(from) => self.net_pass_cancel_by(from),
             net::Event::Connected { .. } => {}
-            net::Event::Left(p) => {
-                self.net_message(trf("net.left", &[("nick", &p.nick)]));
+            net::Event::Left(p, why) => {
+                // Тайм-аут — сбой связи, важным (№285); ушёл сам — обычным.
+                match why {
+                    net::Gone::Quit => self.net_message(trf("net.left", &[("nick", &p.nick)])),
+                    net::Gone::Timeout => self.net_message_important(trf("net.player_lost", &[("nick", &p.nick)])),
+                }
                 self.drop_ghost(p.id);
             }
             net::Event::Disconnected(why) => {
-                self.net_message(trf("net.lost", &[("why", &why)]));
+                self.net_message_important(tr(match why {
+                    net::Gone::Quit => "net.host_quit",
+                    net::Gone::Timeout => "net.host_lost",
+                }).to_string());
                 for g in &mut self.ghosts {
                     g.gone = true;
                 }
@@ -481,7 +496,7 @@ impl Drive {
                     n.boss_bar = None;
                 }
             }
-            net::Event::Rejected(text) => self.net_message(trf("net.rejected", &[("text", &text)])),
+            net::Event::Rejected(text) => self.net_message_important(trf("net.rejected", &[("text", &text)])),
             net::Event::PassWait(p) => self.net_pass_event(p),
             net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
@@ -1203,6 +1218,11 @@ impl Drive {
                 let name = game.prototype_attr(&u.prototype, key).unwrap_or("ET_PS_VEH_EXP").trim().to_string();
                 let at = self.physics.car_transform(&u.car).w_axis.truncate();
                 println!("сеть: призрак {}:{} погиб — {name} в ({:.1} {:.1} {:.1})", self.ghosts[gi].id, self.ghosts[gi].key, at.x, at.y, at.z);
+                // Гибель другого игрока — всем (№285); своей гибели сообщения нет — у погибшего меню гибели.
+                if self.ghosts[gi].key == 0 {
+                    let nick = self.ghosts[gi].nick.clone();
+                    self.net_message_important(trf("net.died", &[("nick", &nick)]));
+                }
                 self.effect(&name, at);
                 let mut seed = self.seed;
                 let u = &mut self.others[slot];
@@ -1297,6 +1317,12 @@ impl Drive {
                 continue;
             }
             let revived = g.slot.is_some_and(|s| self.others[s].dead) && p.alive;
+            // Игрок вернулся в строй (возрождение гостя, загрузка хоста) — всем (№285).
+            if revived && g.key == 0 {
+                let nick = g.nick.clone();
+                self.net_message_important(trf("net.revived", &[("nick", &nick)]));
+            }
+            let g = &self.ghosts[gi];
             let rebuild = g.built.as_ref() != Some(&want) && (g.built.as_ref().is_none_or(|b| b.0 != want.0) || parts.is_some());
             // Скин владельца — призраку (и записи реестра у хоста: `sync_skins` надевает её номер).
             let skin = g.outfit.as_ref().map(|o| o.skin).filter(|&s| s >= 0);

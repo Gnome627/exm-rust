@@ -119,7 +119,11 @@
 	<string id="net.world_saving" value="Host is saving the world…" />
 	<string id="net.joined" value="{nick} has joined your journey" />
 	<string id="net.left" value="{nick} disconnected" />
-	<string id="net.lost" value="Connection to host lost: {why}" />
+	<string id="net.host_quit" value="The host has ended the network game." />
+	<string id="net.host_lost" value="Connection to the host lost." />
+	<string id="net.player_lost" value="Connection to {nick} lost." />
+	<string id="net.died" value="{nick} died." />
+	<string id="net.revived" value="{nick} is back on the road." />
 	<string id="net.skip_host_only" value="Only the host can skip the cutscene" />
 	<string id="net.host_dead" value="The host died — waiting for them to load the game." />
 	<string id="net.at_exit" value="You are at the exit — waiting for the others." />
