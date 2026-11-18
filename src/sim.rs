@@ -72,6 +72,12 @@ pub struct Net {
     pub dead_saved: bool,
     /// Свёртка личного при последнем своём сейве (№287, `Drive::net_personal_digest`): сменилась — сейв раньше пяти минут.
     pub personal_digest: Option<u64>,
+    /// `EXM_PROFILE=1` (№288): время частей `frame` — опрос, события бою, поручения, итог сюжета, прилавки и ящики,
+    /// переезд; раз в 10 с — среднее на вызов.
+    prof: ([f64; 6], u32, f64),
+    /// Гость: до какого времени сверять прилавки (в городе и секунду после выезда) и когда сверял (№288).
+    shop_until: f64,
+    shop_at: f64,
     pub save_requests: Vec<u32>,
     pub save_data: Vec<(net::NetId, u32, Vec<u8>)>,
     pub save_releases: Vec<u32>,
@@ -106,7 +112,7 @@ pub struct SaveRequest {
 impl Net {
     pub fn new(session: net::Session) -> Net {
         let campaign = session.is_host().then(|| session.lineage().0);
-        Net { session, campaign, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, reset_restore: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false, dead_saved: false, personal_digest: None, save_requests: Vec::new(), save_data: Vec::new(), save_releases: Vec::new(), save_pending: None, save_hold: None, save_sent: None, save_seq: 0, load_preparing: false, load_ready: false, load_failed: false }
+        Net { session, campaign, started: Instant::now(), steps: 0, queued: Vec::new(), paced: None, wanted: Vec::new(), left: false, snapshot: None, reset: false, reset_restore: false, known: Vec::new(), world_at: 0.0, world_hash: None, world_sent: 0.0, world: None, trades: Vec::new(), busy_reqs: Vec::new(), gone: Vec::new(), busy_sent: 0.0, busy_list: None, pass_on: false, pass_sent: 0.0, pass_cancel: 0.0, ops: Vec::new(), broke: Vec::new(), own_place: false, dead_saved: false, personal_digest: None, prof: ([0.0; 6], 0, 0.0), shop_until: 0.0, shop_at: f64::NEG_INFINITY, save_requests: Vec::new(), save_data: Vec::new(), save_releases: Vec::new(), save_pending: None, save_hold: None, save_sent: None, save_seq: 0, load_preparing: false, load_ready: false, load_failed: false }
     }
 
     pub fn reset_world(&mut self, map: &str, restore: bool) {
@@ -175,7 +181,9 @@ impl Net {
     /// Каждый кадр окна и каждый шаг прогона, и в паузе: принять пакеты (на них держится связь — `Ping`, тайм-ауты) и
     /// отдать события бою.
     pub fn frame(&mut self, drive: &mut Drive, map: &str, game: &Game) {
+        let t0 = std::time::Instant::now();
         self.poll(map);
+        let t_poll = t0.elapsed().as_secs_f64();
         // Сброшенный мир не должен получать события, пока меню не начнёт загрузку нового снимка.
         if !self.session.is_host() && self.reset {
             return;
@@ -217,10 +225,28 @@ impl Net {
         for (index, removed) in std::mem::take(&mut self.broke) {
             drive.net_break_placement(index, removed);
         }
+        let t1 = std::time::Instant::now();
         self.quest_frame(drive, now);
+        let t2 = std::time::Instant::now();
         self.world_frame(drive, now, game);
+        let t3 = std::time::Instant::now();
         self.shop_frame(drive, now, game);
+        let t4 = std::time::Instant::now();
         self.pass_frame(drive, now);
+        let t5 = std::time::Instant::now();
+        if std::env::var_os("EXM_PROFILE").is_some() {
+            let parts = [t_poll, (t1 - t0).as_secs_f64() - t_poll, (t2 - t1).as_secs_f64(), (t3 - t2).as_secs_f64(), (t4 - t3).as_secs_f64(), (t5 - t4).as_secs_f64()];
+            for (sum, p) in self.prof.0.iter_mut().zip(parts) {
+                *sum += p;
+            }
+            self.prof.1 += 1;
+            if now - self.prof.2 >= 10.0 {
+                let n = self.prof.1.max(1) as f64;
+                let ms: Vec<String> = self.prof.0.iter().map(|s| format!("{:.3}", s / n * 1000.0)).collect();
+                println!("сеть {now:.1} с: кадр сети, мс на вызов (опрос, события бою, поручения, итог сюжета, прилавки и ящики, переезд): {}", ms.join(" / "));
+                self.prof = ([0.0; 6], 0, now);
+            }
+        }
     }
 
     /// Поручения барменов (№220): хосту — кто из гостей на связи и их машины (он даёт им свои поручения), гостю —
@@ -388,7 +414,16 @@ impl Net {
             st.dirty = false;
             self.session.send_busy(st.asked.clone());
         }
-        if let Some(doc) = crate::netshop::diff(game, &sh.world, &mut sh.net_shop, now) {
+        // Сверка прилавков (`view_of` всех зданий карты) — около 1 мс: только в городе (сделки — там) и секунду после
+        // выезда, не чаще `SHOP_DIFF_EVERY` (№288: раньше — каждый кадр окна).
+        if drive.in_town.is_some() {
+            self.shop_until = now + 1.0;
+        }
+        let shop_due = now < self.shop_until && now - self.shop_at >= SHOP_DIFF_EVERY;
+        if shop_due {
+            self.shop_at = now;
+        }
+        if let Some(doc) = shop_due.then(|| crate::netshop::diff(game, &sh.world, &mut sh.net_shop, now)).flatten() {
             let data = miniz_oxide::deflate::compress_to_vec(crate::formats::xml::write(&doc).as_bytes(), 6);
             let sent = self.session.send_trade(&data);
             println!("сеть {now:.1} с: своя сделка ({} байт){}", data.len(), if sent { "" } else { " — не послана" });
@@ -537,6 +572,9 @@ pub enum JoinStep {
     Done(Vec<u8>),
     Failed(String),
 }
+
+/// Гость: как часто сверять свои прилавки с видом хоста (№288).
+const SHOP_DIFF_EVERY: f64 = 0.1;
 
 /// Сколько ждать ответа хоста и сколько — очередного куска снимка.
 const JOIN_WAIT: Duration = Duration::from_secs(5);
