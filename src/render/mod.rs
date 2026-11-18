@@ -4425,7 +4425,7 @@ impl Renderer {
                 target
             };
             let vp = camera.view_proj(aspect);
-            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength, self.rays_player);
+            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength, self.rays_player, Vec3::from_slice(&self.globals.sun[..3]));
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "сумеречные лучи");
             }
