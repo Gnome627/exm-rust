@@ -282,8 +282,9 @@ impl PlayerStates {
 }
 
 /// Личные узлы `GUI` сейва (не игрока, поэтому в снимке хоста — хостовы): группы оружия — привязки орудий к клавишам
-/// (#119). Личное игрока везёт свои дочерними узлами объекта игрока, `personalize` кладёт их в `GUI` снимка.
-const PERSONAL_GUI: [&str; 1] = ["WeaponGroupManager"];
+/// (#119), личные отклонения отношений гостя (`NetRelations`, #115). Личное игрока везёт свои дочерними узлами объекта
+/// игрока, `personalize` кладёт их в `GUI` снимка.
+const PERSONAL_GUI: [&str; 2] = ["WeaponGroupManager", "NetRelations"];
 
 fn gui_mut(doc: &mut Element) -> Option<&mut Element> {
     let general = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("General"))? };

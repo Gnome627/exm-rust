@@ -29,6 +29,19 @@ impl Drive {
         attacker == Some(Who::Player) || self.player_ghost(attacker).is_some()
     }
 
+    /// Группировка игрока, которому засчитан удар: своя или двойник другого игрока (#115, личные отношения).
+    pub(super) fn credit_belong(&self, attacker: Option<Who>) -> Option<i32> {
+        match attacker {
+            Some(Who::Player) => Some(self.player.belong),
+            a => self.player_ghost(a).and_then(|_| self.unit(a?)).map(|u| u.belong),
+        }
+    }
+
+    /// Хост: двойник игрока сети по группировке — его NetId (#115).
+    pub(super) fn alias_owner(&self, belong: i32) -> Option<String> {
+        self.relations.borrow().aliases().iter().find(|a| a.belong == belong).map(|a| a.id.clone())
+    }
+
     /// Хост: машину убил другой игрок — статистика карты (как своему) и счёт его охот (`Op::Credit`).
     pub(super) fn net_credit(&mut self, victim: Who, killer: Option<Who>) {
         let Some(to) = self.player_ghost(killer) else { return };

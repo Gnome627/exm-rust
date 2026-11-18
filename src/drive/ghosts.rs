@@ -1413,7 +1413,12 @@ impl Drive {
                 continue;
             }
             let (pos, rot) = place_of(p);
-            let (belong, health, steer) = (p.belong, p.health, p.steer);
+            let (mut belong, health, steer) = (p.belong, p.health, p.steer);
+            // Машина другого игрока у хоста — своя группировка-двойник игрока (#115): отношения к ней личные — ИИ
+            // враждует с тем, кого он сам разозлил, её урон портит отношения только ей.
+            if host && g.key == 0 {
+                belong = self.relations.borrow_mut().alias_of(g.id.as_str(), self.player.belong);
+            }
             let mut spec = match vehicle::build_with(game, &want.0, parts.as_deref().unwrap_or(&[])) {
                 Ok(s) => s,
                 Err(e) => {
