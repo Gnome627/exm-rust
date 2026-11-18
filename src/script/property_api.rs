@@ -86,7 +86,7 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
         let w = &sh.world;
         let Some(e) = w.get(id) else { return Ok(Value::Nil) };
         let npc = w.npcs.get(&id);
-        let string = |s: &str| lua.create_string(encoding_rs::WINDOWS_1251.encode(s).0.as_ref()).map(Value::String);
+        let string = |s: &str| lua.create_string(crate::cp1251::encode(s).as_ref()).map(Value::String);
         let stored = || w.src.get(&id).and_then(|n| n.attr(&name)).or_else(|| w.property_defaults.get(&(e.prototype.to_ascii_lowercase(), prop)).map(String::as_str));
         let result = match prop {
             4 => vector(lua, e.pos)?,

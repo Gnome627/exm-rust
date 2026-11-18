@@ -56,7 +56,7 @@ impl<'a> Tagged<'a> {
 /// Строка до первого нуля, cp1251.
 pub fn cstr(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    encoding_rs::WINDOWS_1251.decode(&bytes[..end]).0.into_owned()
+    crate::cp1251::decode(&bytes[..end]).into_owned()
 }
 
 /// Курсор по данным чанка, little-endian.

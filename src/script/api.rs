@@ -66,7 +66,7 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
                 let sh = s.borrow();
                 let mut path = sh.cine.folder().strip_prefix(&sh.cine_root).unwrap_or(sh.cine.folder()).to_string_lossy().replace('\\', "/");
                 if !path.is_empty() && !path.ends_with('/') { path.push('/') }
-                lua.create_string(encoding_rs::WINDOWS_1251.encode(&path).0.as_ref())
+                lua.create_string(crate::cp1251::encode(&path).as_ref())
             }).map(Some);
         }
     }

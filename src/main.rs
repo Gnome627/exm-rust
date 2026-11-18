@@ -12,6 +12,7 @@ pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.11.1";
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod camera;
+mod cp1251;
 mod cinematic;
 mod drive;
 mod sim;
@@ -1725,7 +1726,7 @@ fn save_target(renderer: &render::Renderer, target: &wgpu::Texture, width: u32, 
     for line in data.chunks_exact(row as usize) {
         pixels.extend_from_slice(&line[..(width * 4) as usize]);
     }
-    image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)?;
+    crate::formats::picture::save(path.as_ref(), width, height, &pixels)?;
     Ok(())
 }
 
@@ -3436,7 +3437,23 @@ fn crash_log(root: &std::path::Path) {
 ");
         }
         previous(info);
+        // Сборка с `panic = "abort"` (Cargo.toml): после хука процесс снимается. Фоновый поток без общей с кадром работы
+        // (музыка, чтение файлов, шум облаков) не роняет игру — встаёт здесь навсегда, как прежде тихо умирал от
+        // раскрутки: его файл не дочитается, музыка смолкнет, а кадр пойдёт. Замков в миг паники эти потоки не держат.
+        if background_thread(&thread) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "поток «{thread}» остановлен, игра продолжается\n");
+            }
+            loop {
+                std::thread::park();
+            }
+        }
     }));
+}
+
+/// Поток, который может встать после паники без вреда игре (`crash_log`): его работу кадр не ждёт.
+fn background_thread(name: &str) -> bool {
+    matches!(name, "exm-music" | "звук: чтение" | "прогрев файлов" | "шум облаков") || name.starts_with("чтение кадра ")
 }
 
 /// Как часто `exm_perf.log` получает части шага мира и счётчики (`diag_line`).
@@ -4043,7 +4060,7 @@ fn new_console(game: &Game, allowed: bool) -> console::Console {
     let mut c = console::Console::new(allowed, game.config_f32("consoleScreenSize", 0.5));
     c.commands = CONSOLE_COMMANDS.iter().map(|s| s.to_string()).collect();
     if let Ok(bytes) = std::fs::read(game.root.join("data/config.cfg")) {
-        for line in encoding_rs::WINDOWS_1251.decode(&bytes).0.lines() {
+        for line in crate::cp1251::decode(&bytes).lines() {
             if let Some((name, value)) = line.split_once('=') {
                 let name = name.trim();
                 if !name.is_empty() && !name.starts_with(['<', '/']) && !c.cvars.iter().any(|v| v == name) {
@@ -4236,7 +4253,7 @@ fn console_run(c: &mut console::Console, line: &str, game: Option<&mut Game>, dr
                 Ok(bytes) => {
                     let text = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
                         Some(b) => String::from_utf8_lossy(b).into_owned(),
-                        None => encoding_rs::WINDOWS_1251.decode(&bytes).0.into_owned(),
+                        None => crate::cp1251::decode(&bytes).into_owned(),
                     };
                     for l in text.lines() {
                         let l = l.trim_start_matches([' ', '\t']);

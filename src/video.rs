@@ -173,7 +173,7 @@ mod tests {
             v.samples.clear();
         }
         let f = v.frame.clone().expect("кадр");
-        image::save_buffer(&out, &f, v.width, v.height, image::ExtendedColorType::Rgba8).expect("png");
+        crate::formats::picture::save(out.as_ref(), v.width, v.height, &f).expect("png");
         println!("{}x{}, звук {:?}", v.width, v.height, v.audio);
     }
 }

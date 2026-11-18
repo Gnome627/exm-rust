@@ -1152,7 +1152,7 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
         xml::save(&v, &maps.join(format!("{map}.xml")))?;
     }
     if let Some((rgba, width, height)) = screenshot {
-        image::save_buffer_with_format(dir.join("screenshot.tga"), rgba, width, height, image::ColorType::Rgba8, image::ImageFormat::Tga)?;
+        crate::formats::picture::save(&dir.join("screenshot.tga"), width, height, rgba)?;
         crate::render::ui::forget_file_texture(&dir.join("screenshot.tga"));
     }
     Ok(())

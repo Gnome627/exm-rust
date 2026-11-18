@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 /// Байты cp1251 в строку для лога.
 pub fn text(bytes: &[u8]) -> String {
-    encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned()
+    crate::cp1251::decode(bytes).into_owned()
 }
 
 /// Что накопилось при исполнении: ошибки и функции, которых скриптам не хватило.
@@ -2778,7 +2778,7 @@ impl crate::quests::Env for LuaEnv<'_> {
                 Err(e) => Err(e),
             }
         } else {
-            let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+            let bytes = crate::cp1251::encode(code).into_owned();
             lua.load(&compat50(&bytes)[..]).set_name(chunk).exec()
         };
         if let Err(e) = r {
@@ -3687,7 +3687,7 @@ impl Script {
 
     /// Выполнить строку Lua (текст в UTF-8 переводится в cp1251, как у файлов игры).
     pub fn exec(&self, code: &str) {
-        let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+        let bytes = crate::cp1251::encode(code).into_owned();
         if let Err(e) = self.lua.load(&compat50(&bytes)[..]).set_name("--lua").exec() {
             self.shared.borrow_mut().report.error("--lua", &e);
         }
@@ -3699,7 +3699,7 @@ impl Script {
 
     /// Строка консоли (`executeScriptCommand`: источник `console_string`): ошибка — текстом.
     pub fn exec_console(&self, code: &str) -> Result<(), String> {
-        let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+        let bytes = crate::cp1251::encode(code).into_owned();
         self.lua.load(&compat50(&bytes)[..]).set_name("console_string").exec().map_err(|e| e.to_string())
     }
 
@@ -3713,7 +3713,7 @@ impl Script {
     /// Имя Lua для дополнения в консоли (`_GET_MOST_APPROPRIATE_GLOBAL_NAME` из `globalfunctions.lua`).
     pub fn complete_global(&self, partial: &str) -> Option<String> {
         let f: Function = self.lua.globals().get("_GET_MOST_APPROPRIATE_GLOBAL_NAME").ok()?;
-        let name = encoding_rs::WINDOWS_1251.encode(partial).0.into_owned();
+        let name = crate::cp1251::encode(partial).into_owned();
         let out: mlua::String = f.call(self.lua.create_string(&name).ok()?).ok()?;
         Some(text(&out.as_bytes()))
     }
@@ -3725,7 +3725,7 @@ impl Script {
             return true;
         }
         self.shared.borrow_mut().talk.npc = Some(npc);
-        let bytes = encoding_rs::WINDOWS_1251.encode(code).0.into_owned();
+        let bytes = crate::cp1251::encode(code).into_owned();
         let r = self.lua.load(&compat50(&bytes)[..]).set_name("ConversationWnd").exec();
         let mut sh = self.shared.borrow_mut();
         sh.talk.npc = None;
@@ -3792,7 +3792,7 @@ impl Script {
                     trigger.events.push((id, e.attr("ObjName").unwrap_or("").to_string()));
                 }
             }
-            if let Some(body) = t.child("script").map(|s| encoding_rs::WINDOWS_1251.encode(&s.text).0.into_owned()) {
+            if let Some(body) = t.child("script").map(|s| crate::cp1251::encode(&s.text).into_owned()) {
                 let mut code = format!("function trigger{name}( trigger )\n").into_bytes();
                 code.extend_from_slice(&body);
                 code.extend_from_slice(b"\nend");

@@ -297,7 +297,7 @@ fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
     };
     let pixel = (96.0 * y * 0.013_888_889f32).round_ties_even() as i32;
     let name = std::ffi::CString::new(face).ok()?;
-    let mut chars: Vec<char> = (0x20u8..=0xFF).filter_map(|b| encoding_rs::WINDOWS_1251.decode_without_bom_handling(&[b]).0.chars().next()).collect();
+    let mut chars: Vec<char> = (0x20u8..=0xFF).filter_map(|b| crate::cp1251::decode_without_bom(&[b]).chars().next()).collect();
     chars.dedup();
     let key = if k == 1.0 { format!("mem:font/{face}_{style}_{height}") } else { format!("mem:font/{face}_{style}_{height}_x{k}") };
     let mut font = Font { ttf: None, pages: Vec::new(), size: (tex.0 as f32, tex.1 as f32), glyphs: HashMap::new(), texels: k, bitmap: None, derived: false };

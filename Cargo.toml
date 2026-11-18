@@ -14,9 +14,7 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 # Звук: вывод (вместо FMOD 3 оригинала — свой микшер) и декодер Vorbis.
 cpal = "0.15"
-encoding_rs = "0.8"
 glam = { version = "0.29", features = ["bytemuck"] }
-image = { version = "0.25", default-features = false, features = ["png", "tga", "bmp"] }
 lewton = "0.10"
 # Снимок мира для сетевой игры — сжатый сейв хоста (`netsave.rs`); уже есть в сборке через `png`.
 miniz_oxide = "0.8"
@@ -29,6 +27,10 @@ wgpu = "24"
 winit = "0.30"
 
 # Шрифты окон — растеризация TTF средствами Windows (GDI), как в `Font::CreateFromTtf` оригинала; буфер обмена консоли.
+# Только сверка своей cp1251 (`src/cp1251.rs`) в тестах — в exe не входит.
+[dev-dependencies]
+encoding_rs = "0.8"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_WindowsProgramming", "Win32_System_Threading", "Win32_System_LibraryLoader"] }
 # Ролики (WMV) — Windows Media Foundation вместо DirectShow оригинала.
@@ -46,6 +48,25 @@ debug = 1
 # rapier и glam через границы крейтов без LTO не встраиваются. Сборка дольше, код быстрее.
 lto = "fat"
 codegen-units = 1
+# Паника — без раскрутки стека: таблицы раскрутки весили ~5 МБ exe (MSVC). Паника и раньше роняла игру целиком (поток
+# отрисовки и главный); фоновые потоки (музыка, чтение файлов) хук `crash_log` в `main.rs` останавливает навсегда,
+# и игра идёт дальше — как прежде, когда такой поток тихо умирал от раскрутки.
+panic = "abort"
+
+# Холодные крейты — под размер, а не скорость: компилятор шейдеров (naga, только при создании конвейеров на загрузке),
+# его вывод ошибок, anyhow (ошибки). На пути кадра их нет.
+[profile.release.package.naga]
+opt-level = "s"
+[profile.release.package.codespan-reporting]
+opt-level = "s"
+[profile.release.package.unicode-width]
+opt-level = "s"
+[profile.release.package.termcolor]
+opt-level = "s"
+[profile.release.package.hexf-parse]
+opt-level = "s"
+[profile.release.package.anyhow]
+opt-level = "s"
 
 # Сборка для проверок агентов (прогоны `--shot`, тесты): оптимизация release без LTO, кусками и инкрементально —
 # правка пересобирается за минуты, а не 8–10. Скорость кадра и стенд (`EXM_BENCH`) мерить только `release`.
@@ -55,6 +76,8 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+# Прогоны агентов — с раскруткой, как раньше: паника с полным стеком в консоль, тесты `catch_unwind` (`worker.rs`).
+panic = "unwind"
 
 # rapier со своей правкой решателя: трение контакта «коробкой» с разными коэффициентами по двум направлениям
 # (`mu`/`mu2` и `fdir1` ODE, `dContactApprox1`) — колесо держит вдоль хода и поперёк по-разному, как у оригинала.

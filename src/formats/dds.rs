@@ -39,12 +39,12 @@ fn load_now(path: &Path) -> Result<Texture> {
         // (`D3DXCreateTextureFromFile`) смотрит на содержимое, не на расширение: карты нормалей r2_man
         // (`maska01b.dds`, `maska03b.dds`, `respirator01b.dds`) — TGA под именем .dds. Без них блик и отражение
         // брались из белой заглушки в полную силу — противогазы блестели целиком.
+        // Без расширения tga прежний `image` узнавал по содержимому только PNG; всё прочее — TGA.
+        use super::picture;
         let tga = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga"));
-        let img = if tga { image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga) } else { image::load_from_memory(&bytes) }
-            .or_else(|e| image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga).map_err(|_| e))
-            .with_context(|| format!("текстура {}", path.display()))?
-            .into_rgba8();
-        Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))
+        let (w, h, rgba) = if !tga && picture::is_png(&bytes) { picture::decode_png(&bytes) } else { picture::decode_tga(&bytes) }
+            .with_context(|| format!("текстура {}", path.display()))?;
+        Ok(Texture::from_rgba(w, h, rgba))
     }
 }
 
@@ -70,30 +70,10 @@ pub fn dims(path: &Path) -> Option<(u32, u32)> {
     })
 }
 
-/// D3DX оригинала сохраняет четвёртый байт 32-битных BI_RGB как альфу (`rock2.bmp`, #46).
-/// Обычный BMP-декодер `image` считает его заполнением и заменяет на 255. Цвет, размеры и
-/// остальные виды BMP читает библиотека; здесь возвращаем только потерянную альфу BI_RGB32.
+/// D3DX оригинала сохраняет четвёртый байт 32-битных BI_RGB как альфу (`rock2.bmp`, #46) — `picture::decode_bmp`.
 fn parse_bmp(bytes: &[u8]) -> Result<Texture> {
-    let mut img = image::load_from_memory_with_format(bytes, image::ImageFormat::Bmp)?.into_rgba8();
-    if bytes.len() >= 54 && u32_at(bytes, 14) >= 40
-        && u16::from_le_bytes([bytes[28], bytes[29]]) == 32 && u32_at(bytes, 30) == 0 {
-        let offset = u32_at(bytes, 10) as usize;
-        let stride = img.width() as usize * 4;
-        let size = stride.checked_mul(img.height() as usize).context("размер BMP")?;
-        let end = offset.checked_add(size).context("смещение BMP")?;
-        ensure!(end <= bytes.len(), "BMP обрезан");
-        let top_down = (u32_at(bytes, 22) as i32) < 0;
-        let height = img.height() as usize;
-        let pixels: &mut [u8] = img.as_mut();
-        for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
-            let src_y = if top_down { y } else { height - 1 - y };
-            let src = &bytes[offset + src_y * stride..][..stride];
-            for (pixel, bgra) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                pixel[3] = bgra[3];
-            }
-        }
-    }
-    Ok(Texture::from_rgba(img.width(), img.height(), img.into_raw()))
+    let (w, h, rgba) = super::picture::decode_bmp(bytes)?;
+    Ok(Texture::from_rgba(w, h, rgba))
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {

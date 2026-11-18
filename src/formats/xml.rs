@@ -126,7 +126,7 @@ pub fn write(root: &Element) -> String {
 /// Записать документ в файл в cp1251 (знаки вне cp1251 заменяются `?`).
 pub fn save(root: &Element, path: &Path) -> Result<()> {
     let text = write(root);
-    let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(&text);
+    let bytes = crate::cp1251::encode(&text);
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -136,7 +136,7 @@ pub fn save(root: &Element, path: &Path) -> Result<()> {
 /// Прочитать файл игры в строку: cp1251, как его читает оригинал.
 pub fn read_text(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
-    let (text, _, _) = encoding_rs::WINDOWS_1251.decode(&bytes);
+    let text = crate::cp1251::decode(&bytes);
     Ok(text.into_owned())
 }
 
