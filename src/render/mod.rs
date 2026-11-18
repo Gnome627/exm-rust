@@ -2736,6 +2736,13 @@ impl Renderer {
         }
     }
 
+    /// `SetNextForAnimation` расстановки, уже вынутой в подвижную (`set_placement_action`); ещё в статике — ничего.
+    pub fn set_placement_next(&mut self, placement: usize, action: usize, next: Option<usize>) {
+        if let Some(&handle) = self.placement_dynamic.get(&placement) {
+            self.set_dynamic_next(handle, action, next);
+        }
+    }
+
     /// Только анимация подвижной (`SetNodeAnimAction`, 8709): эффекты не трогаются.
     pub fn set_dynamic_anim_action(&mut self, handle: usize, action: usize, restart: bool) {
         let Some(a) = self.dynamic.get_mut(handle).and_then(|m| m.anim.as_mut()) else { return };
