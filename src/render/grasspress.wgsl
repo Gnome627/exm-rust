@@ -1,19 +1,36 @@
 // №173: поле следа общее для материалов сцены и прохода теней. Выборки — только у травы.
+// №300: кольцевая текстура `PRESS_SIDE`² клеток по `PRESS_CELL` м (`grasspress.rs`): клетка мира — в тексель по
+// остатку, метка в `a` — её квадрат; в текселе касание как есть, затухание по часам `rect.x` — здесь.
+// `rect.y` — след есть (иначе не читать). Числа — как в `grasspress.rs`.
+const PRESS_CELL: f32 = 0.5;
+const PRESS_SIDE: i32 = 1024;
+const PRESS_HOLD: f32 = 0.6;
+const PRESS_RECOVER: f32 = 8.0;
 struct GrassRect { rect: vec4<f32> };
-@group(1) @binding(7) var grass_press: texture_2d<f32>;
+@group(1) @binding(7) var grass_press: texture_2d<u32>;
 @group(1) @binding(8) var<uniform> grass_rect: GrassRect;
+// Клетка следа: (направление × сила, сила, высота земли × сила), как прежнее поле до №300.
+fn press_texel(c: vec2<i32>) -> vec4<f32> {
+    let t = ((c % PRESS_SIDE) + PRESS_SIDE) % PRESS_SIDE;
+    let q = (c - t) / PRESS_SIDE;
+    let v = textureLoad(grass_press, t, 0);
+    if (v.a != ((u32(q.x) & 0xFFFFu) | ((u32(q.y) & 0xFFFFu) << 16u))) { return vec4<f32>(0.0); }
+    let k = clamp((grass_rect.rect.x - bitcast<f32>(v.g) - PRESS_HOLD) / PRESS_RECOVER, 0.0, 1.0);
+    let fade = 1.0 - k * k * (3.0 - 2.0 * k);
+    let d = unpack2x16snorm(v.r) * fade;
+    let a = length(unpack2x16snorm(v.r)) * fade;
+    return vec4<f32>(d, a, bitcast<f32>(v.b) * a);
+}
 fn grass_pressure(root: vec3<f32>) -> vec4<f32> {
-    let r = grass_rect.rect;
-    let p = (root.xz - r.xy) * r.z - 0.5;
-    if (r.z == 0.0 || any(p < vec2<f32>(1.0)) || any(p > vec2<f32>(r.w - 2.0))) { return vec4<f32>(0.0); }
+    if (grass_rect.rect.y == 0.0) { return vec4<f32>(0.0); }
+    let p = root.xz / PRESS_CELL - 0.5;
     let i = vec2<i32>(floor(p));
     let f = fract(p);
-    let v = mix(mix(textureLoad(grass_press, i, 0), textureLoad(grass_press, i + vec2<i32>(1, 0), 0), f.x),
-                mix(textureLoad(grass_press, i + vec2<i32>(0, 1), 0), textureLoad(grass_press, i + vec2<i32>(1, 1), 0), f.x), f.y);
+    let v = mix(mix(press_texel(i), press_texel(i + vec2<i32>(1, 0)), f.x),
+                mix(press_texel(i + vec2<i32>(0, 1)), press_texel(i + vec2<i32>(1, 1)), f.x), f.y);
     // Не приминать траву под мостом, если машина едет выше неё.
     if (v.z < 0.001 || abs(root.y - v.w / max(v.z, 0.001)) > 1.5) { return vec4<f32>(0.0); }
-    let edge = min(min(p.x, p.y), min(r.w - p.x, r.w - p.y));
-    return v * smoothstep(1.0, 8.0, edge);
+    return v;
 }
 // №277: верхняя вершина листа берёт наибольшую примятость вдоль листа до его дальнего конца (`span` — смещение в
 // мире, из `uv1` вершины, `grasspress::mark_leaves`), шагом не длиннее 0,4 м (клетка следа 0,5 м, край колеи — 0,5 м):
@@ -21,7 +38,7 @@ fn grass_pressure(root: vec3<f32>) -> vec4<f32> {
 fn grass_pressure_leaf(root: vec3<f32>, span: vec3<f32>, height: f32) -> vec4<f32> {
     var best = grass_pressure(root);
     let len = length(span.xz);
-    if (height <= 0.0 || grass_rect.rect.z == 0.0 || len < 0.01) { return best; }
+    if (height <= 0.0 || grass_rect.rect.y == 0.0 || len < 0.01) { return best; }
     let n = min(i32(ceil(len / 0.4)), 16);
     for (var i = 1; i <= n; i++) {
         let s = grass_pressure(root + span * (f32(i) / f32(n)));
