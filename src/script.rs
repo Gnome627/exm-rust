@@ -896,10 +896,11 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                 let s = shared(lua);
                 let sh = s.borrow();
                 let mut r = sh.world.relations.borrow_mut();
+                // Сюжет: отношение к игроку — у всех игроков сети (#115).
                 if set {
-                    r.set(a, b, v);
+                    r.set_story(a, b, v);
                 } else {
-                    r.inc(a, b, v);
+                    r.inc_story(a, b, v);
                 }
                 Ok(())
             })
@@ -3167,6 +3168,11 @@ impl Script {
                 // Группы оружия (`WeaponGroupManager::LoadFromXml`).
                 if let Some(wg) = g.child("WeaponGroupManager") {
                     sh.world.weapon_groups = crate::weapongroups::WeaponGroups::load_xml(wg);
+                }
+                // Гость сети: свои личные отклонения отношений поверх таблицы хоста (#115).
+                if let Some(nr) = g.child("NetRelations") {
+                    sh.world.net_relations = crate::world::parse_net_relations(nr);
+                    sh.world.overlay_net_relations();
                 }
                 if let Some(li) = g.child("LevelInfoManager") {
                     sh.levels.load_save(li);

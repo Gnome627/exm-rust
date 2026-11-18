@@ -1079,6 +1079,10 @@ fn gui_node(s: &Snapshot) -> Element {
     let j = s.journal;
     // Группы оружия (`WeaponGroupManager::SaveToXml`): после сведений о картах.
     g.children.push(s.world.weapon_groups.save_xml());
+    // Гость сети: свои личные отклонения отношений (#115; у оригинала узла нет).
+    if !s.world.net_relations.is_empty() {
+        g.children.push(crate::world::net_relations_node(&s.world.net_relations));
+    }
     let np = g.add(Element::new("NavPointManager"));
     for p in j.points.values() {
         np.add(Element::new("NavPoint")).set("NavPointType", p.kind.name()).set("ObjectType", "OT_POINT").set("ObjectId", p.quest.unwrap_or(-1)).set("LevelName", &p.level).set("Coordinate", fmt_vec(p.point));

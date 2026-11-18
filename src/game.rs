@@ -331,6 +331,27 @@ pub struct Relations {
     default: u8,
     table: HashMap<(i32, i32), f32>,
     pristine: HashMap<(i32, i32), f32>,
+    /// Группировка игрока, чьи двойники — `aliases`.
+    base: i32,
+    /// Сеть, у хоста: двойники игрока — группировки машин других игроков (#115).
+    aliases: Vec<Alias>,
+}
+
+/// Первый номер группировки-двойника — выше любых номеров данных (у `relationship.xml` CR — 1000…1200).
+pub const NET_ALIAS: i32 = 900_000;
+
+/// Личные отношения игрока сети (#115, решение пользователя 18.11.2026): у хоста машина другого игрока — своя
+/// группировка-двойник группировки игрока. Отношение к ней — как к игроку, кроме личных отклонений `values`
+/// (группировка → число), которые даёт только этот игрок: свой урон (`DecToleranceWhenDamageFromPlayerInflicted`) и
+/// своё поручение на мир. Сюжет (скрипты) меняет отношение к игроку у всех (`set_story`, `inc_story`); игроки друг к
+/// другу и к игроку — свои. Без двойников (одиночная игра, гость) таблица — прежняя.
+#[derive(Clone, Default)]
+pub struct Alias {
+    pub id: String,
+    pub belong: i32,
+    pub values: HashMap<i32, f32>,
+    /// Отклонения пришли от самого игрока (из его сейва): дальше их ведёт хост.
+    pub seeded: bool,
 }
 
 /// Общая для боя и скриптов таблица отношений: её меняют и те, и другие.
@@ -343,7 +364,88 @@ impl Relations {
 
     /// Число отношения `a` к `b` (`GetTolerance`): своим — 4.
     pub fn value(&self, a: i32, b: i32) -> f32 {
-        self.value_in(&self.table, a, b)
+        self.alias_value(a, b).unwrap_or_else(|| self.value_in(&self.table, a, b))
+    }
+
+    fn alias_index(&self, b: i32) -> Option<usize> {
+        if b < NET_ALIAS {
+            return None;
+        }
+        self.aliases.iter().position(|a| a.belong == b)
+    }
+
+    /// Игрок или его двойник.
+    fn is_player(&self, b: i32) -> bool {
+        !self.aliases.is_empty() && (b == self.base || self.alias_index(b).is_some())
+    }
+
+    /// Пара с двойником: номер двойника и другая сторона.
+    fn alias_pair(&self, a: i32, b: i32) -> Option<(usize, i32)> {
+        self.alias_index(a).map(|i| (i, b)).or_else(|| self.alias_index(b).map(|i| (i, a)))
+    }
+
+    /// Число отношения для пары с двойником: к игрокам — свои, к прочим — личное отклонение или как к игроку.
+    fn alias_value(&self, a: i32, b: i32) -> Option<f32> {
+        let (i, other) = self.alias_pair(a, b)?;
+        if a == b || self.is_player(other) {
+            return Some(OWN as f32);
+        }
+        Some(self.aliases[i].values.get(&other).copied().unwrap_or_else(|| self.value_in(&self.table, self.base, other)))
+    }
+
+    /// Двойник игрока `id` (группировка игрока — `base`), новый — со следующим номером.
+    pub fn alias_of(&mut self, id: &str, base: i32) -> i32 {
+        self.base = base;
+        if let Some(a) = self.aliases.iter().find(|a| a.id == id) {
+            return a.belong;
+        }
+        let belong = NET_ALIAS + self.aliases.len() as i32 + 1;
+        self.aliases.push(Alias { id: id.to_string(), belong, ..Default::default() });
+        belong
+    }
+
+    /// Личные отклонения игрока `id` из его сейва — только первый раз за мир хоста: дальше их ведёт хост.
+    pub fn seed(&mut self, id: &str, base: i32, values: HashMap<i32, f32>) -> bool {
+        let belong = self.alias_of(id, base);
+        let i = self.alias_index(belong).unwrap();
+        if self.aliases[i].seeded {
+            return false;
+        }
+        let in_range = |b: &i32| *b >= self.min && *b <= self.max && *b != base;
+        self.aliases[i].values = values.into_iter().filter(|(b, _)| in_range(b)).collect();
+        self.aliases[i].seeded = true;
+        true
+    }
+
+    pub fn aliases(&self) -> &[Alias] {
+        &self.aliases
+    }
+
+    /// Гость: свои личные отклонения (их ведёт хост) поверх таблицы хоста — в отношения к своей группировке `base`.
+    pub fn overlay(&mut self, base: i32, values: &HashMap<i32, f32>) {
+        for (&b, &v) in values {
+            self.put(b, base, v);
+        }
+    }
+
+    /// Отношение к игроку меняется у него одного: двойники без своего отклонения запоминают прежнее.
+    fn freeze_aliases(&mut self, a: i32, b: i32) {
+        if self.aliases.is_empty() {
+            return;
+        }
+        let other = if a == self.base { b } else if b == self.base { a } else { return };
+        let was = self.value_in(&self.table, self.base, other);
+        for al in &mut self.aliases {
+            al.values.entry(other).or_insert(was);
+        }
+    }
+
+    /// Другая сторона пары с игроком (не двойником), если в паре он есть.
+    fn base_other(&self, a: i32, b: i32) -> Option<i32> {
+        if self.aliases.is_empty() || a == b {
+            return None;
+        }
+        if a == self.base { Some(b) } else if b == self.base { Some(a) } else { None }
     }
 
     fn value_in(&self, table: &HashMap<(i32, i32), f32>, a: i32, b: i32) -> f32 {
@@ -373,6 +475,9 @@ impl Relations {
         if a == b {
             return OWN;
         }
+        if let Some(v) = self.alias_value(a, b) {
+            return if v >= OWN as f32 { OWN } else { self.step(v) };
+        }
         if !self.in_range(a, b) {
             return self.default;
         }
@@ -381,6 +486,8 @@ impl Relations {
 
     /// Отношение по нетронутой таблице из файла (`CheckDefaultTolerance`).
     pub fn default_tolerance(&self, a: i32, b: i32) -> u8 {
+        let base = |x: i32| if self.alias_index(x).is_some() { self.base } else { x };
+        let (a, b) = (base(a), base(b));
         if a == b {
             return OWN;
         }
@@ -390,19 +497,65 @@ impl Relations {
         self.step(self.value_in(&self.pristine, a, b))
     }
 
-    /// Задать отношение (`SetTolerance`): таблица симметрична, пишутся обе ячейки.
-    pub fn set(&mut self, a: i32, b: i32, value: f32) {
+    /// Ячейки таблицы как есть: таблица симметрична, пишутся обе.
+    fn put(&mut self, a: i32, b: i32, value: f32) {
         if a != b && self.in_range(a, b) {
             self.table.insert((a, b), value);
             self.table.insert((b, a), value);
         }
     }
 
-    /// Сдвинуть отношение (`IncTolerance`), не выходя из 0…3.
+    /// Задать отношение (`SetTolerance`) — личное: к двойнику — его отклонение, к игроку — только ему (у двойников
+    /// остаётся прежнее).
+    pub fn set(&mut self, a: i32, b: i32, value: f32) {
+        if let Some((i, other)) = self.alias_pair(a, b) {
+            if a != b && !self.is_player(other) && other >= self.min && other <= self.max {
+                self.aliases[i].values.insert(other, value);
+            }
+            return;
+        }
+        self.freeze_aliases(a, b);
+        self.put(a, b, value);
+    }
+
+    /// Сдвинуть отношение (`IncTolerance`), не выходя из 0…3 — личное, как `set`.
     pub fn inc(&mut self, a: i32, b: i32, delta: f32) {
-        if a != b && self.in_range(a, b) {
+        if a != b && (self.alias_pair(a, b).is_some() || self.in_range(a, b)) {
             let v = (self.value(a, b) + delta).clamp(0.0, 3.0);
             self.set(a, b, v);
+        }
+    }
+
+    /// Сюжет (`SetTolerance` скриптов): отношение к игроку — у всех игроков сети, их отклонения от него снимаются.
+    pub fn set_story(&mut self, a: i32, b: i32, value: f32) {
+        if self.alias_pair(a, b).is_some() {
+            self.set(a, b, value);
+            return;
+        }
+        if let Some(other) = self.base_other(a, b) {
+            for al in &mut self.aliases {
+                al.values.remove(&other);
+            }
+        }
+        self.put(a, b, value);
+    }
+
+    /// Сюжет (`IncTolerance` скриптов): сдвиг отношения к игроку — у всех игроков сети, с их отклонениями.
+    pub fn inc_story(&mut self, a: i32, b: i32, delta: f32) {
+        if self.alias_pair(a, b).is_some() {
+            self.inc(a, b, delta);
+            return;
+        }
+        if let Some(other) = self.base_other(a, b) {
+            for al in &mut self.aliases {
+                if let Some(v) = al.values.get_mut(&other) {
+                    *v = (*v + delta).clamp(0.0, 3.0);
+                }
+            }
+        }
+        if a != b && self.in_range(a, b) {
+            let v = (self.value_in(&self.table, a, b) + delta).clamp(0.0, 3.0);
+            self.put(a, b, v);
         }
     }
 
@@ -440,7 +593,7 @@ impl Relations {
             let Some(ia) = a.attr("id").and_then(|v| v.trim().parse::<i32>().ok()) else { continue };
             for b in a.children_named("Belong") {
                 if let (Some(ib), Some(t)) = (b.attr("id").and_then(|v| v.trim().parse::<i32>().ok()), b.attr_f32("tolerance")) {
-                    self.set(ia, ib, t);
+                    self.put(ia, ib, t);
                 }
             }
         }
@@ -462,7 +615,7 @@ impl Relations {
         for set in doc.children_named("set") {
             let (Some(forwhom), Some(tolerance)) = (set.attr("forwhom").and_then(|v| v.trim().parse::<i32>().ok()), set.attr("tolerance").and_then(name)) else { continue };
             for who in set.attr("who").unwrap_or("").split_whitespace().filter_map(|v| v.parse::<i32>().ok()) {
-                r.set(forwhom, who, tolerance as f32);
+                r.put(forwhom, who, tolerance as f32);
             }
         }
         r.pristine = r.table.clone();
@@ -725,5 +878,47 @@ mod tests {
         assert_eq!(r.value(1002, 1005), 0.0);
         assert_eq!(r.tolerance(1002, 1002), OWN);
         assert_eq!(r.tolerance(900, 1002), ENEMY);
+    }
+
+    /// #115: личные отношения игроков сети — двойник игрока у хоста. Урон портит отношение только тому, кто бил; сюжет
+    /// меняет у всех; игроки друг другу свои; в сейв мира двойники не идут.
+    #[test]
+    fn net_players_keep_personal_relations() {
+        let mut r = relations();
+        r.set(1002, 1100, 2.0);
+        r.set(1005, 1100, 2.0);
+        let saved = r.save_xml();
+        let g = r.alias_of("GST1", 1100);
+        assert_eq!(r.alias_of("GST1", 1100), g, "тот же игрок — тот же двойник");
+        assert_eq!((r.tolerance(1002, g), r.tolerance(g, 1100), r.tolerance(1100, g)), (NEUTRAL, OWN, OWN));
+        assert_eq!(r.default_tolerance(1002, g), r.default_tolerance(1002, 1100));
+        // Гость бьёт 1002 — враг ему одному.
+        r.inc(1002, g, -1.5);
+        assert_eq!((r.tolerance(1002, g), r.tolerance(1002, 1100)), (ENEMY, NEUTRAL));
+        // Хост бьёт 1005 — враг хосту, гостю прежний.
+        r.inc(1005, 1100, -1.5);
+        assert_eq!((r.tolerance(1005, 1100), r.tolerance(1005, g)), (ENEMY, NEUTRAL));
+        // Мир по поручению гостя — только ему.
+        r.set(g, 1005, 3.0);
+        assert_eq!((r.tolerance(1005, g), r.tolerance(1005, 1100)), (ALLY, ENEMY));
+        // Сюжет: `SetTolerance` к игроку — у всех, отклонения снимаются; `IncTolerance` — сдвиг у всех.
+        r.set_story(1002, 1100, 3.0);
+        assert_eq!((r.tolerance(1002, g), r.tolerance(1002, 1100)), (ALLY, ALLY));
+        r.inc_story(1005, 1100, 1.2);
+        assert_eq!((r.tolerance(1005, 1100), r.tolerance(1005, g)), (NEUTRAL, ALLY));
+        // Из сейва гостя — только первый раз за мир.
+        let h = r.alias_of("GST2", 1100);
+        assert!(r.seed("GST2", 1100, [(1002, 0.0), (1100, 0.0)].into()));
+        assert!(!r.seed("GST2", 1100, [(1002, 3.0)].into()));
+        assert_eq!((r.tolerance(1002, h), r.tolerance(h, g)), (ENEMY, OWN));
+        assert!(!r.aliases()[1].values.contains_key(&1100), "отношение к самому себе не берётся");
+        // Двойники в таблицу мира не пишутся; без них таблица прежняя.
+        let ids = |e: &xml::Element| e.children_named("Belong").flat_map(|a| std::iter::once(a).chain(a.children_named("Belong"))).filter_map(|b| b.attr("id")?.trim().parse::<i32>().ok()).collect::<Vec<_>>();
+        assert!(ids(&r.save_xml()).iter().all(|&b| b < NET_ALIAS) && ids(&saved).iter().all(|&b| b < NET_ALIAS));
+        // Гость: свои отклонения поверх таблицы хоста.
+        let mut guest = relations();
+        guest.set(1002, 1100, 2.0);
+        guest.overlay(1100, &[(1002, 0.5)].into());
+        assert_eq!(guest.tolerance(1002, 1100), ENEMY);
     }
 }
