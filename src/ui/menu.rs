@@ -1384,7 +1384,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("VolClouds", tr("gfx.vol_clouds")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("VolClouds", tr("gfx.vol_clouds")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1545,7 +1545,7 @@ impl Menu {
         let ambient = g.lighting == crate::graphics::Lighting::Enhanced;
         let rows = [
             ("Ambient", tr("gfx.ambient"), ambient, g.lighting_power, true, (amb_min, amb_max), "%"),
-            ("Ao", tr("gfx.occlusion"), g.ao, g.ao_power, true, (crate::graphics::AO_MIN as i32, crate::graphics::AO_MAX as i32), "%"),
+            ("Ao", tr("gfx.ambient_occlusion"), g.ao, g.ao_power, true, (crate::graphics::AO_MIN as i32, crate::graphics::AO_MAX as i32), "%"),
             ("GodRays", tr("gfx.god_rays"), g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
             ("ShadowDist", tr("gfx.shadow_dist"), true, g.shadow_distance, true, (sh_min, sh_max), tr("gfx.metres")),
             // Без лучей у видеокарты флажок погашен и снят.
