@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.11.8";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.11.9";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1820,12 +1820,14 @@ fn overlap_sim() -> bool {
 /// Отрисовать кадр в другом потоке, пока главный делает шаги мира `job` (Lua и всё, что не `Send`, — в главном).
 /// Кадр рисует то, что синхронизация уже отдала рендеру, шаги меняют только мир — общего у них нет. Возвращает время
 /// шагов, с, и долю шага для рисования тел следующего кадра.
-fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
+/// Сетевая сессия (`net`) — в шагах, как в последовательном пути: она живёт в главном потоке (№288).
+#[allow(clippy::too_many_arguments)]
+fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, net: Option<&mut sim::Net>, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
     renderer.stepped = *pending >= physics::STEP;
     let ((), out) = worker::run(
         || renderer.render(view, camera),
         || {
-            let (_, world) = run_sim(drive, None, pending, job, game, level);
+            let (_, world) = run_sim(drive, net, pending, job, game, level);
             (world, drive.physics.render_alpha.take())
         },
     );
@@ -2758,10 +2760,11 @@ impl App {
             let job = SimJob { input, dt, waits, inventory: state.hud.as_ref().is_some_and(|h| h.inventory_open()), net_live };
             // №266: шаги мира — в главном потоке одновременно с отрисовкой кадра в другом (`render_with_sim`): кадр
             // стоит не суммой шагов и отрисовки, а большим из них. Кадр показывает шаги прошлого кадра (+1 кадр к
-            // отклику). Катсцена и сетевая игра — по-старому, шаги до отрисовки: у катсцены свой порядок «до шага, шаг,
-            // после шага» с камерой, у сети — пакеты по шагам.
+            // отклику). Катсцена — по-старому, шаги до отрисовки: у неё свой порядок «до шага, шаг, после шага» с камерой.
+            // Сетевая игра с №288 — тоже одновременно: сессия шагов живёт в главном потоке, пакеты идут по шагам так же;
+            // до того кадр в сети стоил суммой шагов и отрисовки.
             state.sim_job = None;
-            if overlap_sim() && !net_live && !drive.in_cinematic() {
+            if overlap_sim() && !drive.in_cinematic() {
                 state.sim_job = Some(job);
                 drive.physics.render_alpha = state.sim_alpha.take();
             } else {
@@ -3350,7 +3353,7 @@ impl App {
                         let before_draw = state.renderer.prof;
                         match (state.sim_job.take(), state.drive.as_mut()) {
                             (Some(job), Some(drive)) => {
-                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, &mut state.pending, &job, &self.game, &self.level);
+                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, self.net.as_mut(), &mut state.pending, &job, &self.game, &self.level);
                                 self.parts[1] += world;
                                 state.sim_alpha = alpha;
                             }
