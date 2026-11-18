@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 23;
+pub const VERSION: u16 = 24;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -272,6 +272,9 @@ pub struct TurretState {
 /// текст, портрет говорящего и голос; `text` — запасной, если строки у гостя нет. Прокрутка — номер и сколько едет.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cine {
+    /// Шаг хоста (`sim::Net::steps`, протокол 24, №289): гость раскладывает позы камеры по времени хоста и рисует её
+    /// плавно между ними, а не скачком на каждый пакет.
+    pub step: u32,
     pub active: bool,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -365,7 +368,7 @@ pub struct Spawn {
 
 impl Default for Cine {
     fn default() -> Cine {
-        Cine { active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
+        Cine { step: 0, active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
     }
 }
 
@@ -953,6 +956,7 @@ impl Message {
             Message::DamageAck { epoch, seq } => { let mut o = Out::new(T_DAMAGE_ACK); o.u32(*epoch); o.u32(*seq); o.0 }
             Message::Cine(c) => {
                 let mut o = Out::new(T_CINE);
+                o.u32(c.step);
                 o.u8(c.active as u8);
                 o.f32s(&c.pos);
                 o.f32s(&c.rot);
@@ -1313,6 +1317,7 @@ impl Message {
             }
             T_DAMAGE_ACK => Message::DamageAck { epoch: i.u32()?, seq: i.u32()? },
             T_CINE => {
+                let step = i.u32()?;
                 let active = i.flag()?;
                 let pos = i.f32s()?;
                 let rot = i.f32s()?;
@@ -1325,7 +1330,7 @@ impl Message {
                 let msg = i.u32()? as i32;
                 let scroll_msg = i.u32()? as i32;
                 let scroll_time = i.f32()?;
-                Message::Cine(Cine { active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text, msg, scroll_msg, scroll_time })
+                Message::Cine(Cine { step, active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text, msg, scroll_msg, scroll_time })
             }
             T_JOINED => Message::Joined(i.player()?),
             T_LEFT => Message::Left(i.player()?),
@@ -2933,7 +2938,7 @@ mod tests {
             Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])], dents: vec![[120, -350, 2100, 0, 0, -40, 600, 800]] }] }),
             Message::Damage(Damage { epoch: 2, from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]), decal: Some(3) }),
             Message::DamageAck { epoch: 2, seq: 77 },
-            Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
+            Message::Cine(Cine { step: 77, active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
             Message::WorldReset { epoch: 7, map: "r1m2".into(), restore: true, world_rev: 5 },
