@@ -219,6 +219,7 @@ impl EnvCube {
             globals.options[2] = 1.0;
             globals.options[3] = 0.0;
             globals.prev_camera[3] = 0.0;
+            globals.ao[0] = 0.0; // Карта затенения (№307) снята с камеры кадра.
             globals.probe = [0.0; 4];
             globals.probe_b = [0.0; 4];
             globals.params[3] = globals.params[3].min(far);

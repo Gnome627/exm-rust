@@ -28,6 +28,7 @@ mod envcube;
 mod raytrace;
 mod refraction;
 mod ssr;
+mod ao;
 mod cloudshadow;
 mod vclouds;
 mod particles;
@@ -160,6 +161,12 @@ struct Globals {
     map_sun: [f32; 4],
     /// Второй куб динамических отражений (№250, привязка 22): xyz — его середина, w — его доля в отражении.
     probe_b: [f32; 4],
+    /// Затенение окружения моделей (№307, `ao.rs`, привязка 23): камера, с которой снята карта, — матрица, место, взгляд.
+    ao_view_proj: [[f32; 4]; 4],
+    ao_camera: [f32; 4],
+    ao_forward: [f32; 4],
+    /// x — сила затенения (0 — карты нет или проход с другой камерой).
+    ao: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -839,6 +846,8 @@ pub struct Renderer {
     grade: grade::GradePass,
     /// История SSR (опция «Отражения»): кадр и глубина для лучей следующего кадра, и камера, которой она снята.
     ssr: ssr::SsrPass,
+    /// Затенение окружения моделей (№307).
+    ao: ao::AoPass,
     ssr_camera: Option<(Mat4, Vec3, Vec3)>,
     /// Сумеречные лучи (опция «Сумеречные лучи»): марш по каскадам теней в половину кадра и сложение с кадром.
     god_rays: godrays::GodRays,
@@ -995,6 +1004,7 @@ fn globals_bind_group(
     env: [&wgpu::TextureView; 2],
     fog: &wgpu::TextureView,
     horizon: &wgpu::TextureView,
+    ao: &wgpu::TextureView,
     ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
@@ -1019,6 +1029,7 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(env[1]) },
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(fog) },
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(horizon) },
+            wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(ao) },
     ];
     entries.extend(ray.into_iter().flat_map(|r| r.entries()));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
@@ -1518,6 +1529,10 @@ impl Renderer {
             vsky: [0.5, 0.5, 0.5, 0.0],
             map_sun: light.sun_dir.extend(0.0).into(),
             probe_b: [0.0; 4],
+            ao_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            ao_camera: [0.0; 4],
+            ao_forward: [0.0, 0.0, 1.0, 0.0],
+            ao: [0.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1549,6 +1564,7 @@ impl Renderer {
                 texture_entry(22, wgpu::TextureViewDimension::Cube, float),
                 froxel::layout_entry(),
                 terrainshadow::layout_entry(),
+                ao::layout_entry(),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
@@ -1649,6 +1665,7 @@ impl Renderer {
         // Сглаживание по умолчанию; выбранное игроком рендер ставит в первом кадре (`set_samples`), когда окно отдаст опции.
         let samples = crate::graphics::Graphics::default().samples();
         let ssr = ssr::SsrPass::new(&device, samples);
+        let ao = ao::AoPass::new(&device, samples);
         let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&game.root.join("data/maps").join(&level.name)), &cascade_layout);
         // Облака неба: текстура купола и карта плотности для теней от облаков (`cloudshadow.rs`); без облаков — белая
         // (тени от облаков тогда выключены силой 0).
@@ -1944,7 +1961,7 @@ impl Renderer {
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let froxel = froxel::Froxel::new(&device, &globals_layout);
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), ray.as_ref());
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
         let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2101,6 +2118,7 @@ impl Renderer {
             graphics: Default::default(),
             grade: grade::GradePass::new(&device, format, width, height),
             ssr,
+            ao,
             ssr_camera: None,
             god_rays,
             froxel,
@@ -2225,7 +2243,7 @@ impl Renderer {
     /// с пустыми.
     fn globals_group(&self, buffer: &wgpu::Buffer, env: bool) -> wgpu::BindGroup {
         let cubes = if env { [&self.env_cube.views[0], &self.env_cube.views[1]] } else { [&self.env_cube.dummy; 2] };
-        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), self.ray.as_ref())
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, self.ray.as_ref())
     }
 
     /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
@@ -2496,6 +2514,7 @@ impl Renderer {
             // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
             g.options[2] = 0.0;
             g.prev_camera[3] = 0.0;
+            g.ao[0] = 0.0;
             let [l6, l7, l8, l9] = self.lights.entries();
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("model wnd globals"),
@@ -2521,6 +2540,8 @@ impl Renderer {
                     // без него wgpu падал при первом показе модели в окне (№214).
                     wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(self.froxel.view()) },
                     wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(self.terrain_shadow.view()) },
+                    // Затенение окружения (№307): окно его не читает (`ao.x` = 0 выше), место в группе обязано быть.
+                    wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&self.ao.view) },
                 ]
                 .into_iter()
                 .chain(self.ray.iter().flat_map(|r| r.entries()))
@@ -3748,6 +3769,14 @@ impl Renderer {
         });
     }
 
+    /// Сила затенения окружения моделей (№307, опция `Graphics::ao`): степень видимости неба, 0 — выключено. Прогоны A/B
+    /// переопределяют её `EXM_AO` (0 — выкл, 1 — 100%).
+    pub fn ao_power(&self) -> f32 {
+        static FORCED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let forced = *FORCED.get_or_init(|| std::env::var("EXM_AO").ok().and_then(|v| v.parse::<f32>().ok()).map(|v| v.clamp(0.0, 2.0)));
+        forced.unwrap_or_else(|| if self.graphics.ao { self.graphics.ao_power.clamp(crate::graphics::AO_MIN, crate::graphics::AO_MAX) as f32 * 0.01 } else { 0.0 })
+    }
+
     /// Истории SSR нужна: SSR, «Динамические» (их промахи — куб) и трассировка (вода берёт SSR).
     fn ssr_wanted(&self) -> bool {
         matches!(self.graphics.reflections, crate::graphics::Reflections::Ssr | crate::graphics::Reflections::Dynamic) || (self.graphics.ray_traced() && self.ray.is_some())
@@ -3767,6 +3796,7 @@ impl Renderer {
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
+        self.ao = ao::AoPass::new(device, samples);
         self.god_rays = godrays::GodRays::new(device, self.format, &self.globals_layout, samples);
         self.refraction = refraction::Refraction::new(device, samples);
         self.water.rebind(device, &self.water_reflection.view, &self.refraction);
@@ -4122,6 +4152,21 @@ impl Renderer {
                 self.globals.prev_forward = fwd.extend(0.0).into();
             }
             None => self.globals.prev_camera[3] = 0.0,
+        }
+        // Затенение окружения моделей (№307): карта прошлого кадра и камера, с которой она снята.
+        let ao_power = self.ao_power();
+        if self.ao.ensure(&self.device, (ao_power > 0.0).then_some(self.size)) {
+            self.rebuild_globals_bind();
+        }
+        match self.ao.camera {
+            Some((vp, pos, fwd)) => {
+                self.globals.ao_view_proj = vp.to_cols_array_2d();
+                self.globals.ao_camera = pos.extend(1.0).into();
+                self.globals.ao_forward = fwd.extend(0.0).into();
+                let debug = std::env::var("EXM_DEBUG_AO").is_ok_and(|v| v == "1");
+                self.globals.ao = [ao_power, debug as u8 as f32, 0.0, 0.0];
+            }
+            None => self.globals.ao = [0.0; 4],
         }
         // x — сила Ground Ambient (0 — выключен, 1 — 100%).
         let ambient = if self.graphics.lighting == crate::graphics::Lighting::Enhanced { self.graphics.lighting_power.clamp(crate::graphics::AMBIENT_MIN, crate::graphics::AMBIENT_MAX) as f32 * 0.01 } else { 0.0 };
@@ -4553,6 +4598,14 @@ impl Renderer {
         }
         if !ssr_on {
             self.ssr_camera = None;
+        }
+        // Затенение окружения (№307) — по глубине всей сцены; читают модели следующего кадра.
+        if ao_power > 0.0 {
+            let vp = camera.view_proj(aspect);
+            self.ao.draw(&self.device, &self.queue, &mut encoder, &self.depth, vp, camera.pos, camera.forward(), self.size);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark(&mut encoder, "затенение окружения");
+            }
         }
         // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
         // берёт и их. Без теней погоды (ночь, ненастье) каскадов нет — нет и лучей.
