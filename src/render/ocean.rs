@@ -86,7 +86,7 @@ impl Ocean {
     pub fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("волны"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("ocean.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::render::wgsl::OCEAN.into()),
         });
         let pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

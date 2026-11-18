@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 22;
+pub const VERSION: u16 = 24;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -147,6 +147,9 @@ pub struct Pose {
     pub lights: bool,
     /// Гудок держится (у призрака звучит там же).
     pub horn: bool,
+    /// Камера игрока — место и направление взгляда (только у машины игрока, ключ 0; протокол 23, №283): хост по ней
+    /// решает, видит ли игрок клетку (`Drive::cell_visible`), — банды и странники не появляются у гостя на глазах.
+    pub cam: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Снаряжение машины: прототип и части по гнёздам — у приёмника машина собирается так же (`vehicle::build_with`), с
@@ -269,6 +272,9 @@ pub struct TurretState {
 /// текст, портрет говорящего и голос; `text` — запасной, если строки у гостя нет. Прокрутка — номер и сколько едет.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cine {
+    /// Шаг хоста (`sim::Net::steps`, протокол 24, №289): гость раскладывает позы камеры по времени хоста и рисует её
+    /// плавно между ними, а не скачком на каждый пакет.
+    pub step: u32,
     pub active: bool,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -362,7 +368,7 @@ pub struct Spawn {
 
 impl Default for Cine {
     fn default() -> Cine {
-        Cine { active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
+        Cine { step: 0, active: false, pos: [0.0; 3], rot: [0.0; 4], zoom: 0.0, panel: false, gui_hidden: false, fade: None, text: String::new(), msg: -1, scroll_msg: -1, scroll_time: 0.0 }
     }
 }
 
@@ -862,7 +868,11 @@ impl Message {
                 if let Some(a) = &p.aim {
                     o.f32s(a);
                 }
-                o.u8(p.lights as u8 | (p.horn as u8) << 1);
+                o.u8(p.lights as u8 | (p.horn as u8) << 1 | (p.cam.is_some() as u8) << 2);
+                if let Some((at, dir)) = &p.cam {
+                    o.f32s(at);
+                    o.f32s(dir);
+                }
                 o.0
             }
             Message::Outfit(f) => {
@@ -946,6 +956,7 @@ impl Message {
             Message::DamageAck { epoch, seq } => { let mut o = Out::new(T_DAMAGE_ACK); o.u32(*epoch); o.u32(*seq); o.0 }
             Message::Cine(c) => {
                 let mut o = Out::new(T_CINE);
+                o.u32(c.step);
                 o.u8(c.active as u8);
                 o.f32s(&c.pos);
                 o.f32s(&c.rot);
@@ -1200,7 +1211,8 @@ impl Message {
                 let outfit = i.u32()?;
                 let aim = if i.flag()? { Some(i.f32s()?) } else { None };
                 let flags = i.u8()?;
-                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0 })
+                let cam = if flags & 4 != 0 { Some((i.f32s()?, i.f32s()?)) } else { None };
+                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0, cam })
             }
             T_OUTFIT => {
                 let id = i.id()?;
@@ -1305,6 +1317,7 @@ impl Message {
             }
             T_DAMAGE_ACK => Message::DamageAck { epoch: i.u32()?, seq: i.u32()? },
             T_CINE => {
+                let step = i.u32()?;
                 let active = i.flag()?;
                 let pos = i.f32s()?;
                 let rot = i.f32s()?;
@@ -1317,7 +1330,7 @@ impl Message {
                 let msg = i.u32()? as i32;
                 let scroll_msg = i.u32()? as i32;
                 let scroll_time = i.f32()?;
-                Message::Cine(Cine { active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text, msg, scroll_msg, scroll_time })
+                Message::Cine(Cine { step, active, pos, rot, zoom, panel, gui_hidden, fade: has_fade.then_some(fade), text, msg, scroll_msg, scroll_time })
             }
             T_JOINED => Message::Joined(i.player()?),
             T_LEFT => Message::Left(i.player()?),
@@ -1447,6 +1460,15 @@ impl Message {
     }
 }
 
+/// Почему игрок или хост пропал (№285: текст сообщения — у получателя, в его строках).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gone {
+    /// Ушёл сам (`Bye`).
+    Quit,
+    /// Замолчал дольше тайм-аута.
+    Timeout,
+}
+
 /// Что сессия сообщает игре на очередном `poll`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -1454,12 +1476,12 @@ pub enum Event {
     Connected { slot: u8, map: String, players: Vec<PlayerInfo> },
     /// Присоединился игрок (у хоста — клиент, у клиента — другой клиент).
     Joined(PlayerInfo),
-    /// Игрок ушёл: `Bye` или тайм-аут.
-    Left(PlayerInfo),
+    /// Игрок ушёл: `Bye` (`Gone::Quit`) или тайм-аут (`Gone::Timeout`; у гостя о другом госте — всегда `Quit`).
+    Left(PlayerInfo, Gone),
     /// Клиент: хост отказал (текст отказа).
     Rejected(String),
     /// Клиент: хоста больше нет (его `Bye` или тайм-аут).
-    Disconnected(String),
+    Disconnected(Gone),
     /// Поза чужого игрока (id — владелец, подставлен хостом, подделать нельзя).
     Pose(Pose),
     /// Снаряжение чужой машины.
@@ -2447,7 +2469,7 @@ impl Session {
             }
             Message::Bye => {
                 if let Some(i) = self.peer_by_addr(from) {
-                    self.drop_peer(i, now, events);
+                    self.drop_peer(i, now, events, Gone::Quit);
                 }
             }
             Message::SnapReq { nonce } => {
@@ -2583,7 +2605,7 @@ impl Session {
     }
 
     /// Убрать игрока у хоста: `Left` остальным (с повторами) и в события.
-    fn drop_peer(&mut self, i: usize, now: Instant, events: &mut Vec<Event>) {
+    fn drop_peer(&mut self, i: usize, now: Instant, events: &mut Vec<Event>, why: Gone) {
         let peer = self.peers.remove(i);
         self.forget_steps(peer.info.id);
         self.offers.remove(&peer.info.id);
@@ -2597,13 +2619,13 @@ impl Session {
         for a in others {
             self.send_repeated(a, &Message::Left(peer.info.clone()), now);
         }
-        events.push(Event::Left(peer.info));
+        events.push(Event::Left(peer.info, why));
     }
 
     fn host_timers(&mut self, now: Instant, events: &mut Vec<Event>) {
         let timeout = self.timeout_at(now);
         while let Some(i) = self.peers.iter().position(|p| p.addr.is_some() && now.saturating_duration_since(p.heard) > if p.joining { timeout.max(LOAD_GRACE) } else { timeout }) {
-            self.drop_peer(i, now, events);
+            self.drop_peer(i, now, events, Gone::Timeout);
         }
         if self.world_out.is_some() && now.saturating_duration_since(self.world_sent) >= WORLD_RETRY {
             self.world_push(now);
@@ -2657,7 +2679,7 @@ impl Session {
                 if let Some(i) = self.peers.iter().position(|p| p.info.id == info.id).filter(|_| info.id != self.id) {
                     let peer = self.peers.remove(i);
                     self.forget_steps(peer.info.id);
-                    events.push(Event::Left(peer.info));
+                    events.push(Event::Left(peer.info, Gone::Quit));
                 }
             }
             Message::Pose(pose) => {
@@ -2693,7 +2715,7 @@ impl Session {
             Message::Bye => {
                 if self.state == State::Connected || self.state == State::Connecting {
                     self.state = State::Closed;
-                    events.push(Event::Disconnected("хост закрыл игру".to_string()));
+                    events.push(Event::Disconnected(Gone::Quit));
                 }
             }
             Message::SnapInfo { nonce, size, ops } => {
@@ -2837,7 +2859,7 @@ impl Session {
             State::Connected => {
                 if now.saturating_duration_since(self.host_heard) > self.timeout_at(now) {
                     self.state = State::Closed;
-                    events.push(Event::Disconnected("хост не отвечает".to_string()));
+                    events.push(Event::Disconnected(Gone::Timeout));
                     return;
                 }
                 if now.saturating_duration_since(self.last_ping) >= KEEPALIVE {
@@ -2870,7 +2892,7 @@ mod tests {
     }
 
     fn pose(owner: &str, step: u32) -> Pose {
-        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true, lights: true, horn: true, ..Default::default() }
+        Pose { id: id(owner), step, proto: "Sml301".into(), map: "r1m1".into(), pos: [1.0, 2.5, -3.0], rot: [0.0, 0.7071, 0.0, 0.7071], vel: [4.0, 0.0, 5.5], ang: [0.0, 0.1, 0.0], health: 87.5, alive: true, lights: true, horn: true, cam: Some(([1.0, 6.0, -12.0], [0.0, -0.2, 0.98])), ..Default::default() }
     }
 
     fn info(slot: u8, nick: &str, i: &str) -> PlayerInfo {
@@ -2916,7 +2938,7 @@ mod tests {
             Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])], dents: vec![[120, -350, 2100, 0, 0, -40, 600, 800]] }] }),
             Message::Damage(Damage { epoch: 2, from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]), decal: Some(3) }),
             Message::DamageAck { epoch: 2, seq: 77 },
-            Message::Cine(Cine { active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
+            Message::Cine(Cine { step: 77, active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),
             Message::Cine(Cine::default()),
             Message::SnapReq { nonce: 3 },
             Message::WorldReset { epoch: 7, map: "r1m2".into(), restore: true, world_rev: 5 },
@@ -3266,7 +3288,7 @@ mod tests {
         pump(&mut [&mut host, &mut a, &mut b], 100);
         a.bye();
         let ev = pump(&mut [&mut host, &mut b], 60);
-        let left = Event::Left(info(1, "Анна", "ANNA"));
+        let left = Event::Left(info(1, "Анна", "ANNA"), Gone::Quit);
         // Left идёт трижды, а событие — одно.
         assert_eq!(ev[0].iter().filter(|e| **e == left).count(), 1);
         assert_eq!(ev[1].iter().filter(|e| **e == left).count(), 1);
@@ -3278,7 +3300,7 @@ mod tests {
         assert!(ev[0].contains(&Event::Joined(info(1, "Вера", "VERA"))), "{:?}", ev[0]);
         drop(c);
         let ev = pump(&mut [&mut host, &mut b], 60);
-        assert!(ev[0].contains(&Event::Left(info(1, "Вера", "VERA"))));
+        assert!(ev[0].contains(&Event::Left(info(1, "Вера", "VERA"), Gone::Quit)));
     }
 
     #[test]
@@ -3287,7 +3309,7 @@ mod tests {
         pump(&mut [&mut host, &mut client], 100);
         host.bye();
         let ev = pump(&mut [&mut client], 30);
-        assert_eq!(ev[0], vec![Event::Disconnected("хост закрыл игру".into())]);
+        assert_eq!(ev[0], vec![Event::Disconnected(Gone::Quit)]);
         assert_eq!(client.state(), State::Closed);
     }
 
@@ -3316,11 +3338,11 @@ mod tests {
         let later = Instant::now() + TIMEOUT + Duration::from_secs(1);
         // Хост перестал слышать клиента.
         let ev = host.poll_at(later);
-        assert_eq!(ev, vec![Event::Left(info(1, "Гость", "GST1"))]);
+        assert_eq!(ev, vec![Event::Left(info(1, "Гость", "GST1"), Gone::Timeout)]);
         assert_eq!(host.players().count(), 1);
         // Клиент перестал слышать хост.
         let ev = client.poll_at(later);
-        assert_eq!(ev, vec![Event::Disconnected("хост не отвечает".into())]);
+        assert_eq!(ev, vec![Event::Disconnected(Gone::Timeout)]);
         assert_eq!(client.state(), State::Closed);
         assert!(client.poll_at(later).is_empty());
     }

@@ -43,8 +43,12 @@ const FORGET: f64 = 30.0;
 /// Позы своей машины — каждый второй шаг (30 в секунду), машин ИИ хоста — каждый четвёртый.
 pub const SEND_EVERY: u32 = 2;
 pub(super) const AI_EVERY: u32 = 4;
-/// Машины ИИ хоста дальше этого (м) от всех других игроков не шлются.
+/// Машины ИИ хоста ближе этого (м) к другому игроку шлются каждые `AI_EVERY` шагов, дальше — до конца тумана
+/// (`AI_FAR_RANGE`, видны) — каждые `AI_EVERY * AI_FAR_EVERY` (№283, issue #116: до того дальше 450 м не шлись вовсе, и у
+/// гостя машины возникали и пропадали на глазах).
 pub(super) const AI_RANGE: f32 = 450.0;
+pub(super) const AI_FAR_RANGE: f32 = crate::render::FOG_END;
+pub(super) const AI_FAR_EVERY: u32 = 3;
 /// Остов машины ИИ шлётся ещё столько секунд после гибели (чтобы гибель дошла).
 const AI_DEAD_SEND: f32 = 3.0;
 /// Снаряжение повторяется раз в столько шагов (пакет мог потеряться).
@@ -54,6 +58,10 @@ const OUTFIT_EVERY: u32 = 120;
 const WEAR_EVERY: u32 = 6;
 /// Катсцена хоста старше этого (с) — кончилась (связь пропала).
 const CINE_FRESH: f64 = 1.0;
+/// Камера катсцены хоста у гостя (№289) рисуется на столько позади принятой — между двумя позами, а не скачком на пакет.
+const CINE_DELAY: f64 = 0.1;
+/// Скачок камеры между соседними позами дальше стольких метров — склейка кадров: не сглаживать.
+const CINE_CUT: f32 = 25.0;
 /// Сколько секунд у гостя в панели катсцены висит «пропустить может только хост» после Esc или пробела.
 const SKIP_HINT: f64 = 3.0;
 /// Ключ стрелка «не машина» (турель, взрыв без стрелка).
@@ -73,6 +81,10 @@ pub struct NetRole {
     pub(super) applying: bool,
     /// Катсцена хоста и когда пришла.
     cine: Option<(net::Cine, f64)>,
+    /// Позы камеры катсцены хоста по его времени (№289): время (свои часы), место, поворот, увеличение.
+    cine_cams: std::collections::VecDeque<(f64, Vec3, Quat, f32)>,
+    /// Свои часы минус время хоста по его шагам (наименьшая задержка пакета): `шаг · STEP + сдвиг` — свои часы.
+    cine_offset: Option<f64>,
     /// Места в `others`, освобождённые ушедшими призраками.
     free: Vec<usize>,
     /// Снаряжение, отправленное по ключу: свёртка и шаг; износ своей машины — так же.
@@ -139,8 +151,55 @@ pub struct NetRole {
 }
 
 impl NetRole {
+    /// Поза камеры катсцены хоста (№289) — в буфер по времени хоста. Шаги хоста пошли заново (его новый мир) — буфер с
+    /// начала. Сдвиг часов — наименьшая задержка, медленно догоняющая выросшую (иначе один ранний пакет держал бы её).
+    fn cine_in(&mut self, c: &net::Cine, now: f64) {
+        let host_t = c.step as f64 * crate::physics::STEP as f64;
+        let q = Quat::from_array(c.rot);
+        if !(c.active && c.zoom > 0.0 && q.is_finite() && q.length_squared() > 1e-6) {
+            self.cine_cams.clear();
+            return;
+        }
+        let est = now - host_t;
+        let offset = match self.cine_offset {
+            Some(o) if est < o || (est - o) > 1.0 => est,
+            Some(o) => o + (est - o) * 0.02,
+            None => est,
+        };
+        if self.cine_offset.is_some_and(|o| (o - offset).abs() > 1.0) {
+            self.cine_cams.clear();
+        }
+        self.cine_offset = Some(offset);
+        let t = host_t + offset;
+        if self.cine_cams.back().is_some_and(|b| t <= b.0) {
+            return;
+        }
+        self.cine_cams.push_back((t, Vec3::from_array(c.pos), q.normalize(), c.zoom));
+        while self.cine_cams.len() > 2 && self.cine_cams[1].0 < now - 1.0 {
+            self.cine_cams.pop_front();
+        }
+    }
+
+    /// Камера катсцены хоста на свои часы `t`: между двумя позами — плавно; склейка кадров (скачок дальше `CINE_CUT`) —
+    /// без перехода. Поз нет — `None`.
+    fn cine_cam_at(&self, t: f64) -> Option<(Vec3, Quat, f32)> {
+        let cams = &self.cine_cams;
+        let last = *cams.back()?;
+        let i = cams.iter().position(|c| c.0 > t);
+        let (a, b) = match i {
+            None => return Some((last.1, last.2, last.3)),
+            Some(0) => return Some((cams[0].1, cams[0].2, cams[0].3)),
+            Some(i) => (cams[i - 1], cams[i]),
+        };
+        if a.1.distance(b.1) > CINE_CUT {
+            return Some((a.1, a.2, a.3));
+        }
+        let k = ((t - a.0) / (b.0 - a.0).max(1e-6)).clamp(0.0, 1.0) as f32;
+        Some((a.1.lerp(b.1, k), a.2.slerp(b.2, k).normalize(), a.3 + (b.3 - a.3) * k))
+    }
+
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, boss_indicator_sent: None, boss_bar: None, boss_bar_sent: None, boss_bar_at: f64::MIN, arm_anim_received: HashMap::new(), platform_anim_received: HashMap::new(), turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, cine_cams: Default::default(), cine_offset: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, boss_indicator_sent: None, boss_bar: None, boss_bar_sent: None, boss_bar_at: f64::MIN, arm_anim_received: HashMap::new(), platform_anim_received: HashMap::new(), turrets: HashMap::new() }
     }
 }
 
@@ -438,6 +497,14 @@ impl Drive {
         }
     }
 
+    /// Важное сообщение сети на панель (`ImportantFadingMsg`, №285): гибель игроков, потеря связи, уход хоста, отказ.
+    pub(super) fn net_message_important(&mut self, text: String) {
+        println!("важное сообщение: {text}");
+        if let Some(script) = self.script.as_ref() {
+            script.shared.borrow_mut().messages.push(Message { important: true, by_id: false, text, params: Vec::new() });
+        }
+    }
+
     fn remote(&self, who: Option<Who>) -> bool {
         matches!(who, Some(Who::Other(i)) if self.others.get(i).is_some_and(|u| u.remote))
     }
@@ -463,12 +530,19 @@ impl Drive {
             net::Event::Answer(from, seq, r) => self.net_answer_in(from, seq, r),
             net::Event::PassCancel(from) => self.net_pass_cancel_by(from),
             net::Event::Connected { .. } => {}
-            net::Event::Left(p) => {
-                self.net_message(trf("net.left", &[("nick", &p.nick)]));
+            net::Event::Left(p, why) => {
+                // Тайм-аут — сбой связи, важным (№285); ушёл сам — обычным.
+                match why {
+                    net::Gone::Quit => self.net_message(trf("net.left", &[("nick", &p.nick)])),
+                    net::Gone::Timeout => self.net_message_important(trf("net.player_lost", &[("nick", &p.nick)])),
+                }
                 self.drop_ghost(p.id);
             }
             net::Event::Disconnected(why) => {
-                self.net_message(trf("net.lost", &[("why", &why)]));
+                self.net_message_important(tr(match why {
+                    net::Gone::Quit => "net.host_quit",
+                    net::Gone::Timeout => "net.host_lost",
+                }).to_string());
                 for g in &mut self.ghosts {
                     g.gone = true;
                 }
@@ -477,7 +551,7 @@ impl Drive {
                     n.boss_bar = None;
                 }
             }
-            net::Event::Rejected(text) => self.net_message(trf("net.rejected", &[("text", &text)])),
+            net::Event::Rejected(text) => self.net_message_important(trf("net.rejected", &[("text", &text)])),
             net::Event::PassWait(p) => self.net_pass_event(p),
             net::Event::Place(p) => self.net_place_event(p),
             // Снимок мира разбирает игра (`sim::Net`), сюда не доходит.
@@ -499,6 +573,7 @@ impl Drive {
             net::Event::Turrets(list) => self.net_turrets_in(list),
             net::Event::Cine(c) => {
                 if let Some(n) = self.net.as_mut().filter(|n| !n.host) {
+                    n.cine_in(&c, now);
                     n.cine = Some((c, now));
                 }
             }
@@ -606,7 +681,19 @@ impl Drive {
             lights: u.headlights(),
             // Гудок — у машины игрока (`horn_sound`: держится, жива, не в городе, не на пути города).
             horn: who == Who::Player && key == 0 && self.horn_held && !u.dead && self.in_town.is_none(),
+            // Своя камера — хосту для видимости клеток (№283, issue #116).
+            cam: (who == Who::Player && key == 0).then(|| (self.camera_pos.to_array(), self.look_dir.normalize_or_zero().to_array())),
         })
+    }
+
+    /// Хост: камеры других игроков на этой карте (место, взгляд) — из их поз (№283): что видит любой из них, «видно»
+    /// (`cell_visible`).
+    pub(super) fn net_player_cams(&self) -> Vec<(Vec3, Vec3)> {
+        if !self.net.as_ref().is_some_and(|r| r.host) { return Vec::new() }
+        self.ghosts.iter().filter(|g| g.key == 0 && g.shown()).filter_map(|g| g.last()?.cam)
+            .map(|(at, dir)| (Vec3::from_array(at), Vec3::from_array(dir)))
+            .filter(|(at, dir)| at.is_finite() && dir.is_finite() && dir.length_squared() > 0.5)
+            .collect()
     }
 
     /// Гудки призраков машин игроков (issue #34): номер места и эффект с точкой, пока владелец держит гудок.
@@ -719,7 +806,8 @@ impl Drive {
                         continue;
                     }
                     let at = self.physics.car_transform(&u.car).w_axis.truncate();
-                    if near.iter().any(|p| p.distance(at) < AI_RANGE) {
+                    let d = near.iter().map(|p| p.distance(at)).fold(f32::MAX, f32::min);
+                    if d < AI_RANGE || (d < AI_FAR_RANGE && step % (AI_EVERY * AI_FAR_EVERY) == 0) {
                         send.push((Who::Other(i), i as u32 + 1));
                     }
                 }
@@ -746,13 +834,15 @@ impl Drive {
             if let Some(script) = self.script.as_ref() {
                 let sh = script.shared.borrow();
                 let owns = sh.cine.owns_camera();
-                // Облёт остова после гибели (`PlayerDead`) — личный: гостю не показывается.
-                let active = !self.game_over && (sh.cine.mode == crate::cinematic::Mode::Cinematic || owns);
+                // Облёт остова после гибели (`PlayerDead`) и катсцена личного триггера (№282, выезд из Пешта) — свои:
+                // гостю не показываются.
+                let active = !self.game_over && !sh.cine.personal && (sh.cine.mode == crate::cinematic::Mode::Cinematic || owns);
                 if step % if active { 2 } else { 30 } == 0 {
                     let v = sh.cine.view();
                     let cam = sh.cine.cam;
                     let p = &sh.cine.panel;
                     out.cine = Some(net::Cine {
+                        step,
                         active,
                         pos: cam.pos.to_array(),
                         rot: cam.rot.to_array(),
@@ -858,9 +948,16 @@ impl Drive {
         if !self.net_cine_on() {
             return None;
         }
-        let (c, _) = self.net.as_ref()?.cine.as_ref()?;
+        let role = self.net.as_ref()?;
+        let (c, _) = role.cine.as_ref()?;
+        if c.zoom <= 0.0 {
+            return None;
+        }
+        if let Some(cam) = role.cine_cam_at(role.now - CINE_DELAY) {
+            return Some(cam);
+        }
         let q = Quat::from_array(c.rot);
-        (c.zoom > 0.0 && q.is_finite() && q.length_squared() > 1e-6).then(|| (Vec3::from_array(c.pos), q.normalize(), c.zoom))
+        (q.is_finite() && q.length_squared() > 1e-6).then(|| (Vec3::from_array(c.pos), q.normalize(), c.zoom))
     }
 
     /// Панель катсцены хоста для интерфейса гостя: сообщение и прокрутка — из своих строк карты по номерам хоста (портрет
@@ -940,7 +1037,7 @@ impl Drive {
     fn cine_hide_cars(&mut self) {
         let Some(role) = self.net.as_ref() else { return };
         let (host, host_id, was) = (role.host, role.host_id, role.cine_hide);
-        let want = if host { self.cinematic_mode() && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over } else { self.net_cine_on() };
+        let want = if host { self.cinematic_mode() && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over && !self.personal_cine() } else { self.net_cine_on() };
         for g in self.ghosts.iter_mut().filter(|g| g.key == 0 && !g.gone && (host || Some(g.id) != host_id)) {
             let Some(slot) = g.slot else { continue };
             let u = &mut self.others[slot];
@@ -1034,10 +1131,15 @@ impl Drive {
             .collect()
     }
 
-    /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, и облёта
-    /// своего остова после гибели.
+    /// Гость: своих катсцен нет (их показывает хост) — кроме въезда в город и выезда, на них стоит торговля, облёта
+    /// своего остова после гибели и катсцены личного триггера (№282, выезд из Пешта).
     pub(super) fn net_skip_own_cine(&self) -> bool {
-        self.net.as_ref().is_some_and(|n| !n.host) && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over
+        self.net.as_ref().is_some_and(|n| !n.host) && self.town_ride.is_none() && self.in_town.is_none() && !self.game_over && !self.personal_cine()
+    }
+
+    /// Идёт катсцена личного триггера (`Cinematic::personal`, №282).
+    fn personal_cine(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| s.shared.borrow().cine.personal)
     }
 
     /// Принятый до контрольной точки урон применяется до записи мира, даже пока шаг мира остановлен.
@@ -1080,6 +1182,7 @@ impl Drive {
         self.net_host_death();
         let Some(role) = self.net.as_mut() else { return };
         role.now = now;
+        self.net_pass_wrecks_and_chests();
         self.apply_net_damage(game, level);
         self.join_near_host(level);
         let cine_was = self.net.as_ref().unwrap().cine_hide;
@@ -1180,6 +1283,11 @@ impl Drive {
                 let name = game.prototype_attr(&u.prototype, key).unwrap_or("ET_PS_VEH_EXP").trim().to_string();
                 let at = self.physics.car_transform(&u.car).w_axis.truncate();
                 println!("сеть: призрак {}:{} погиб — {name} в ({:.1} {:.1} {:.1})", self.ghosts[gi].id, self.ghosts[gi].key, at.x, at.y, at.z);
+                // Гибель другого игрока — всем (№285); своей гибели сообщения нет — у погибшего меню гибели.
+                if self.ghosts[gi].key == 0 {
+                    let nick = self.ghosts[gi].nick.clone();
+                    self.net_message_important(trf("net.died", &[("nick", &nick)]));
+                }
                 self.effect(&name, at);
                 let mut seed = self.seed;
                 let u = &mut self.others[slot];
@@ -1274,6 +1382,12 @@ impl Drive {
                 continue;
             }
             let revived = g.slot.is_some_and(|s| self.others[s].dead) && p.alive;
+            // Игрок вернулся в строй (возрождение гостя, загрузка хоста) — всем (№285).
+            if revived && g.key == 0 {
+                let nick = g.nick.clone();
+                self.net_message_important(trf("net.revived", &[("nick", &nick)]));
+            }
+            let g = &self.ghosts[gi];
             let rebuild = g.built.as_ref() != Some(&want) && (g.built.as_ref().is_none_or(|b| b.0 != want.0) || parts.is_some());
             // Скин владельца — призраку (и записи реестра у хоста: `sync_skins` надевает её номер).
             let skin = g.outfit.as_ref().map(|o| o.skin).filter(|&s| s >= 0);
@@ -1469,4 +1583,35 @@ fn sample(poses: &VecDeque<(f64, net::Pose)>, t: f64) -> Option<Sample> {
         s.fire = 0;
     }
     Some(s)
+}
+
+#[cfg(test)]
+mod cine_tests {
+    use super::*;
+
+    /// №289: камера катсцены хоста у гостя — между позами плавно, по времени хоста, несмотря на неровный приход
+    /// пакетов; склейка кадров — скачком.
+    #[test]
+    fn guest_cine_camera_is_smooth_and_cuts_stay_cuts() {
+        let mut r = NetRole::new(false, net::NetId::parse("GST1").unwrap());
+        let step = crate::physics::STEP as f64;
+        let cine = |s: u32, x: f32| net::Cine { step: s, active: true, pos: [x, 10.0, 0.0], rot: Quat::from_rotation_y(x * 0.01).to_array(), zoom: 1.0, ..Default::default() };
+        // Шаги хоста 0, 2, 4, 6 — камера едет по 1 м за пакет; приходят с дрожью 0–30 мс.
+        let arrive = [0.05, 0.11, 0.116, 0.18];
+        for (i, &at) in arrive.iter().enumerate() {
+            r.cine_in(&cine(i as u32 * 2, i as f32), at);
+        }
+        // Посередине между позами 1 и 2 по времени хоста — посередине по месту.
+        let offset = r.cine_offset.unwrap();
+        let (pos, _, zoom) = r.cine_cam_at(3.0 * step + offset).unwrap();
+        assert!((pos.x - 1.5).abs() < 1e-3 && zoom == 1.0, "{pos}");
+        // Сдвиг — наименьшая задержка (третий пакет: 0,116 − 4 шага ≈ 0,049), а не последняя; больше он растёт медленно.
+        assert!(offset > 0.049 && offset < 0.0505, "{offset}");
+        // Склейка: камера прыгнула на 500 м — до новой позы держится старая, без пролёта через полкарты.
+        r.cine_in(&cine(8, 500.0), 0.2);
+        let (pos, _, _) = r.cine_cam_at(7.9 * step + offset).unwrap();
+        assert_eq!(pos.x, 3.0);
+        let (pos, _, _) = r.cine_cam_at(8.0 * step + offset + 0.001).unwrap();
+        assert_eq!(pos.x, 500.0);
+    }
 }

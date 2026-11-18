@@ -630,6 +630,9 @@ pub struct Cinematic {
     /// Режим игры, идёт ли катсцена на сервере (`m_InCinematic`: игровое время стоит).
     pub mode: Mode,
     pub in_cinematic: bool,
+    /// Сеть: катсцену начал личный триггер (`netpersonal`, №282) — она своя: хост её гостям не шлёт, гость не глушит.
+    /// Сбрасывается с режимом игры.
+    pub personal: bool,
     /// Камера катсцены и ведёт ли её катсцена сейчас.
     pub cam: Cam,
     /// Интерфейс показан (`InterfaceManager::Show`), просьба закрыть модальные окна, панель
@@ -672,6 +675,7 @@ impl Cinematic {
             consecutive: 0,
             mode: Mode::Game,
             in_cinematic: false,
+            personal: false,
             cam: Cam::default(),
             gui_shown: true,
             close_modals: false,
@@ -1021,6 +1025,7 @@ impl Cinematic {
             self.init();
         } else {
             self.mode = Mode::Game;
+            self.personal = false;
         }
     }
 
@@ -1136,6 +1141,7 @@ impl Cinematic {
                     self.panel_shown = false;
                     self.gui_shown = true;
                     self.mode = Mode::Game;
+                    self.personal = false;
                 }
                 false
             }
@@ -1212,6 +1218,7 @@ impl Cinematic {
         self.fade_shown = false;
         self.gui_shown = true;
         self.mode = Mode::Game;
+        self.personal = false;
         self.load_defaults();
         self.cursor_shown = true;
     }

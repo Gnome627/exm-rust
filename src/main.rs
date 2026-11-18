@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.11.1";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.12.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -18,6 +18,7 @@ mod sim;
 mod worker;
 mod net;
 mod netsave;
+mod netpersonal;
 mod worldsync;
 mod netchest;
 mod netshop;
@@ -426,14 +427,16 @@ fn host_id(net: &sim::Net) -> Option<String> {
 fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restore: bool, initial: bool) -> std::result::Result<std::path::PathBuf, String> {
     let dir = netsave::joined_dir(&game.root);
     netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
-    // Возрождение — без своего прошлого: ресурсы потеряны, место — у хоста.
+    // Возрождение (`fresh`, решение пользователя 18.11.2026): прошлая машина из своего сейва (его пишут перед этим)
+    // без орудий, гаджетов и груза, 100 монет; место — у хоста.
     let campaign = netsave::read_campaign(&dir);
-    let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h))
+    let own = host_id(net).map(|h| netsave::guest_dir(&game.root, &h))
         .filter(|own| netsave::own_in_campaign(own, campaign, initial || restore));
     net.campaign = campaign;
     let me = net.session.id().as_str().to_string();
     let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
-    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
+    let start = netsave::start_car(&game.root, &game.first_level());
+    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world && !fresh, &start, fresh).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
     net.own_place = placed;
     println!(
         "сеть: мир хоста принят ({} байт), место — {}",
@@ -446,6 +449,7 @@ fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restor
 /// Сетевое сохранение: хост — мир в `exm_net/host` и `session.xml` (пароль, все игроки), гость — свой сейв в мире хоста
 /// (`exm_net/guest/<хост>`: личное для следующего входа). Снимка экрана нет. Папка записанного.
 fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera, net: &sim::Net) -> Result<std::path::PathBuf> {
+    let started = Instant::now();
     let root = &game.root;
     let dir = if net.session.is_host() {
         netsave::host_dir(root)
@@ -454,7 +458,13 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
     };
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
     let anims = drive.part_anims(renderer);
+    // Погибший гость (№284): в сейв — уже то, с чем он возродится, иначе выход и вход за время ожидания сохраняли
+    // деньги и груз и ставили остов с 0 HP.
+    let dead = drive.net_strip_dead();
     drive.save_game(game, &dir, strings::tr("menu.net_save"), cam, None, &anims)?;
+    if dead {
+        netsave::respawn_save(&dir)?;
+    }
     netsave::write_campaign(&dir, net.campaign)?;
     // Автосейв сессии не является согласованным сохранением всех игроков: их последние
     // согласованные данные могли устареть. После перезапуска брать личный сейв гостя.
@@ -472,12 +482,14 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
         }
         s.save(root)?;
     }
-    println!("сеть: сохранено в {}", dir.display());
+    println!("сеть: сохранено в {} за {} мс", dir.display(), started.elapsed().as_millis());
     Ok(dir)
 }
 
 /// Как часто сохраняться в сетевой игре без поводов.
 const NET_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(300);
+/// Не чаще стольких — свой сейв по перемене личного (№287); у хоста — вдвое реже.
+const NET_PERSONAL_SAVE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Сетевые дела кадра (`MULTYPLAYER-TODO.md`, «Сохранения»): хост, когда игрок просит снимок мира, сохраняется и отдаёт
 /// этот сейв снимком (вход игрока), сохраняется, когда игрок ушёл, и раз в `NET_AUTOSAVE`; гость — раз в `NET_AUTOSAVE`.
@@ -487,10 +499,21 @@ fn net_chores(game: &Game, level: &Level, drive: &mut Drive, renderer: &mut Rend
     if net.save_pending.is_some() || net.save_hold.is_some() { return; }
     let wanted = net.take_wanted();
     let left = net.take_left();
-    if wanted.is_empty() && !left && last.elapsed() < NET_AUTOSAVE {
+    // Гость погиб — сохраниться сразу (№284): иначе снятый процесс оставлял прежний живой сейв с деньгами и грузом.
+    let dead_now = !net.session.is_host() && drive.game_over && !std::mem::replace(&mut net.dead_saved, drive.game_over);
+    if !drive.game_over {
+        net.dead_saved = false;
+    }
+    // Личное сменилось (деньги, машина, части, груз — №287) — сохраниться, не дожидаясь `NET_AUTOSAVE`, но не чаще
+    // `NET_PERSONAL_SAVE` (сейв — десятки мс; у хоста это весь мир).
+    let digest = drive.net_personal_digest();
+    let personal = *net.personal_digest.get_or_insert(digest) != digest
+        && last.elapsed() >= if net.session.is_host() { NET_PERSONAL_SAVE * 2 } else { NET_PERSONAL_SAVE };
+    if wanted.is_empty() && !left && !dead_now && !personal && last.elapsed() < NET_AUTOSAVE {
         return;
     }
     *last = Instant::now();
+    net.personal_digest = Some(digest);
     match net_save(game, drive, renderer, camera, net) {
         Ok(dir) if !wanted.is_empty() => match (|| -> Result<_> {
             // Для снимка после загрузки нужны данные именно загруженного сейва; на диске
@@ -1140,6 +1163,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             ui::menu::Act::CoopCancel => join = None,
                             ui::menu::Act::Respawn => {
                                 if let Some(n) = net.take().filter(|n| !n.session.is_host()) {
+                                    // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
+                                    if let Err(e) = net_save(game, &drive, &mut renderer, &camera, &n) {
+                                        println!("сеть: не сохранено перед возрождением: {e:#}");
+                                    }
                                     join = Some(sim::Join::respawn(n));
                                 }
                             }
@@ -1793,12 +1820,14 @@ fn overlap_sim() -> bool {
 /// Отрисовать кадр в другом потоке, пока главный делает шаги мира `job` (Lua и всё, что не `Send`, — в главном).
 /// Кадр рисует то, что синхронизация уже отдала рендеру, шаги меняют только мир — общего у них нет. Возвращает время
 /// шагов, с, и долю шага для рисования тел следующего кадра.
-fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
+/// Сетевая сессия (`net`) — в шагах, как в последовательном пути: она живёт в главном потоке (№288).
+#[allow(clippy::too_many_arguments)]
+fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, net: Option<&mut sim::Net>, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
     renderer.stepped = *pending >= physics::STEP;
     let ((), out) = worker::run(
         || renderer.render(view, camera),
         || {
-            let (_, world) = run_sim(drive, None, pending, job, game, level);
+            let (_, world) = run_sim(drive, net, pending, job, game, level);
             (world, drive.physics.render_alpha.take())
         },
     );
@@ -2305,6 +2334,14 @@ impl App {
                 ui::menu::Act::CoopCancel => self.join = None,
                 ui::menu::Act::Respawn => {
                     if let Some(n) = self.net.take().filter(|n| !n.session.is_host()) {
+                        // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
+                        if let Some(st) = self.state.as_mut() {
+                            if let Some(d) = st.drive.as_ref() {
+                                if let Err(e) = net_save(&self.game, d, &mut st.renderer, &st.camera, &n) {
+                                    eprintln!("сеть: не сохранено перед возрождением: {e:#}");
+                                }
+                            }
+                        }
                         self.join = Some(sim::Join::respawn(n));
                     }
                 }
@@ -2723,10 +2760,11 @@ impl App {
             let job = SimJob { input, dt, waits, inventory: state.hud.as_ref().is_some_and(|h| h.inventory_open()), net_live };
             // №266: шаги мира — в главном потоке одновременно с отрисовкой кадра в другом (`render_with_sim`): кадр
             // стоит не суммой шагов и отрисовки, а большим из них. Кадр показывает шаги прошлого кадра (+1 кадр к
-            // отклику). Катсцена и сетевая игра — по-старому, шаги до отрисовки: у катсцены свой порядок «до шага, шаг,
-            // после шага» с камерой, у сети — пакеты по шагам.
+            // отклику). Катсцена — по-старому, шаги до отрисовки: у неё свой порядок «до шага, шаг, после шага» с камерой.
+            // Сетевая игра с №288 — тоже одновременно: сессия шагов живёт в главном потоке, пакеты идут по шагам так же;
+            // до того кадр в сети стоил суммой шагов и отрисовки.
             state.sim_job = None;
-            if overlap_sim() && !net_live && !drive.in_cinematic() {
+            if overlap_sim() && !drive.in_cinematic() {
                 state.sim_job = Some(job);
                 drive.physics.render_alpha = state.sim_alpha.take();
             } else {
@@ -3315,7 +3353,7 @@ impl App {
                         let before_draw = state.renderer.prof;
                         match (state.sim_job.take(), state.drive.as_mut()) {
                             (Some(job), Some(drive)) => {
-                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, &mut state.pending, &job, &self.game, &self.level);
+                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, self.net.as_mut(), &mut state.pending, &job, &self.game, &self.level);
                                 self.parts[1] += world;
                                 state.sim_alpha = alpha;
                             }

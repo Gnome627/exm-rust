@@ -2099,6 +2099,39 @@ impl World {
         self.to_ground(vehicle, left);
     }
 
+    /// Сеть (№286): выложенное из кузова на «землю» сразу получает ящик — первый из ящиков «земли» или новый у машины,
+    /// как при закрытии окна (`close_ground`). У оригинала ящик заводится только при закрытии, а окно держит мир; в сети
+    /// мир идёт, и пока окно открыто, выложенного не видел никто. Предмет остаётся на «земле», ящик лишь помнит его
+    /// (`ground_origin`) — общие ящики (`netchest::contents`) несут его другим сразу. Ответ — завёлся ли новый ящик.
+    pub fn ground_bind_dropped(&mut self, vehicle: i32) -> bool {
+        let Some(ground) = self.repos.get(&GROUND) else { return false };
+        let alive = |w: &Self, c: i32| w.get(c).is_some_and(|e| e.alive);
+        let loose: Vec<i32> = ground.items.iter().map(|it| it.obj).filter(|o| self.ground_origin.get(o).is_none_or(|&c| !alive(self, c))).collect();
+        if loose.is_empty() {
+            return false;
+        }
+        let mut chests = self.ground_chests.clone();
+        chests.sort_unstable();
+        let (chest, new) = match chests.into_iter().find(|&c| alive(self, c)) {
+            Some(c) => (c, false),
+            None => {
+                let c = self.create(GROUND_CHEST);
+                let pos = self.get(vehicle).map_or(Vec3::ZERO, |e| e.pos);
+                if let Some(e) = self.get_mut(c) {
+                    e.pos = pos;
+                }
+                self.place_free.insert(c);
+                self.created.push(c);
+                self.ground_chests.push(c);
+                (c, true)
+            }
+        };
+        for o in loose {
+            self.ground_origin.insert(o, chest);
+        }
+        new
+    }
+
     /// «Взять всё» (`GroundWnd::PickUpAll` → `PickUpNearbyObjects` без пересбора «земли»): всё, что
     /// влезает, — с «земли» в кузов, кроме предметов ящиков вне досягаемости (`far`, сеть). Возвращает, сколько было и
     /// сколько взято.

@@ -230,7 +230,7 @@ version = "24.0.0"
 features = ["renderdoc"]
 package = "wgpu-hal"
 
+# exm: GL-бэкенд на Windows убран (запасной за Vulkan и DX12, движок его не просит) — обновляя wgpu, убрать снова.
 [target."cfg(windows)".dependencies.wgc]
 version = "24.0.0"
-features = ["gles"]
 package = "wgpu-core"

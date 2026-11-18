@@ -323,15 +323,24 @@ fn cascade_visibility(world: vec3<f32>) -> f32 {
     // Строка глубины матрицы каскада — 1 / его глубину в метрах.
     let m = g.shadow_vp[index];
     let bias = SHADOW_BIAS_TEXELS * g.sun_texel[index / 4][index % 4] * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
-    var sum = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, index, p.z - bias);
-        }
-    }
+    // Девять билинейных выборок сравнения через тексель (3×3) — это ядро на 4×4 текселя с весами `(1 − f), 1, 1, f` по
+    // каждой оси (`f` — доля точки между текселями). Те же веса дают две выборки на ось, поставленные внутрь пар
+    // текселей так, чтобы билинейная доля повторила отношение весов пары (№292): 4 выборки вместо 9, ядро прежнее.
+    let size = 1.0 / texel;
+    let s = uv * size - vec2<f32>(0.5);
+    let base = floor(s);
+    let f = s - base;
+    let wa = (vec2<f32>(2.0) - f) / 3.0;
+    let wb = (vec2<f32>(1.0) + f) / 3.0;
+    let pa = (base - vec2<f32>(0.5) + vec2<f32>(1.0) / (vec2<f32>(2.0) - f)) * texel;
+    let pb = (base + vec2<f32>(1.5) + f / (vec2<f32>(1.0) + f)) * texel;
+    let z = p.z - bias;
+    let sum = wa.x * wa.y * textureSampleCompareLevel(shadow_map, shadow_sampler, pa, index, z)
+        + wb.x * wa.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2<f32>(pb.x, pa.y), index, z)
+        + wa.x * wb.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2<f32>(pa.x, pb.y), index, z)
+        + wb.x * wb.y * textureSampleCompareLevel(shadow_map, shadow_sampler, pb, index, z);
     // К дальней границе тени плавно сходят на нет.
-    return mix(sum / 9.0, 1.0, smoothstep(end * 0.8, end, depth));
+    return mix(sum, 1.0, smoothstep(end * 0.8, end, depth));
 }
 
 // Радиус кривизны купола неба, м (`ATMO_RADIUS` в `render/mod.rs`): его высота над камерой — `clouds.z − r²/радиус`.
@@ -594,6 +603,27 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
             continue;
         }
         let kind = lights[i].color.w;
+        // Где на луче выборка может дать свет (№292): внутри шара источника (`k < 1`), до точки, до конца затухания от
+        // камеры (`ff > 0`), у фары — ещё и в её пирамиде (точка вне пятна — `continue` ниже). Отрезок пуст — ни одна
+        // выборка света не даст, и атангенсы, туман и выборки не считаются: днём одна фара радиусом 80 м иначе стоила
+        // этого почти каждой точке экрана, неба тоже.
+        let chord = sqrt(r * r - b2);
+        var span = vec2<f32>(max(t0 - chord, 0.0), min(min(t0 + chord, len), fade));
+        if (kind > 0.5) {
+            let m = lights[i].vp;
+            let row_x = vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x);
+            let row_y = vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y);
+            let row_w = vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w);
+            let eye = vec4<f32>(g.camera.xyz, 1.0);
+            let along = vec4<f32>(dir, 0.0);
+            span = clip_span(span, row_w + row_x, eye, along);
+            span = clip_span(span, row_w - row_x, eye, along);
+            span = clip_span(span, row_w + row_y, eye, along);
+            span = clip_span(span, row_w - row_y, eye, along);
+        }
+        if (span.x >= span.y) {
+            continue;
+        }
         let h = select(AIR_HALO_POINT, AIR_HALO_SPOT, kind > 0.5);
         let samples = select(AIR_SAMPLES_POINT, AIR_SAMPLES_SPOT, kind > 0.5);
         let c = sqrt(b2 + h * h);
@@ -605,8 +635,6 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
             continue;
         }
         let part = total / f32(samples);
-        let near = g.camera.xyz + dir * clamp(t0, 0.0, len);
-        let through = max(fog_volume_at(near).a, 0.0);
         var light = vec3<f32>(0.0);
         for (var s = 0u; s < samples; s = s + 1u) {
             let t = t0 + c * tan(mix(a0, a1, (f32(s) + 0.5) / f32(samples)));
@@ -635,10 +663,29 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
             let win = 1.0 - k * k;
             light = light + color * (win * win * ff * air_light_visibility(i, p));
         }
-        let rr = clamp((clamp(t0, 0.0, len) - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
-        sum = sum + light * (part * through * (1.0 - rr * rr));
+        // Ослабление туманом до ближайшей к источнику точки — только когда свет есть (выборка сетки воздуха).
+        if (any(light > vec3<f32>(0.0))) {
+            let near = g.camera.xyz + dir * clamp(t0, 0.0, len);
+            let through = max(fog_volume_at(near).a, 0.0);
+            let rr = clamp((clamp(t0, 0.0, len) - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
+            sum = sum + light * (part * through * (1.0 - rr * rr));
+        }
     }
     return sum * AIR_LIGHT;
+}
+
+// Отрезок луча `span` (от камеры, м), где плоскость `plane` (у точки `eye + along·t`) неотрицательна: Лианг — Барски.
+fn clip_span(span: vec2<f32>, plane: vec4<f32>, eye: vec4<f32>, along: vec4<f32>) -> vec2<f32> {
+    let a = dot(plane, eye);
+    let b = dot(plane, along);
+    if (abs(b) < 1.0e-8) {
+        return select(span, vec2<f32>(1.0, 0.0), a < 0.0);
+    }
+    let t = -a / b;
+    if (b > 0.0) {
+        return vec2<f32>(max(span.x, t), span.y);
+    }
+    return vec2<f32>(span.x, min(span.y, t));
 }
 
 // Свет фонарей и фар в воздухе на фоне неба (№246): поверхности за куполом нет, луч — до конца затухания света

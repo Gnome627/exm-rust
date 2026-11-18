@@ -55,7 +55,7 @@ impl Planar {
         };
         // Отражению — свои точки входа с отсечением подводного (`fs_mirror`, №197): основной кадр без `discard`.
         let mirror = |s: &str| s.replace("fn fs(", "fn fs_main(").replace("fn fs_mirror(", "fn fs(");
-        let terrain_source = mirror(include_str!("terrain.wgsl"));
+        let terrain_source = mirror(crate::render::wgsl::TERRAIN);
         let terrain = make(
             "земля в отражении",
             &terrain_source,
@@ -64,7 +64,7 @@ impl Planar {
             false,
             None,
         );
-        let model_source = mirror(&format!("{}\n{}", include_str!("grasspress.wgsl"), include_str!("model.wgsl")));
+        let model_source = mirror(&format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL));
         let model = make(
             "модели в отражении",
             &model_source,
@@ -83,13 +83,13 @@ impl Planar {
         );
         let sky = make(
             "небо в отражении",
-            include_str!("sky.wgsl"),
+            crate::render::wgsl::SKY,
             &[layouts.globals, layouts.sky],
             &[SKY_LAYOUT],
             true,
             None,
         );
-        let source = include_str!("sky.wgsl")
+        let source = crate::render::wgsl::SKY
             .replace("fn vs(", "fn vs_clouds(")
             .replace("fn fs(", "fn fs_clouds(")
             .replace("fn vs_stars(", "fn vs(")

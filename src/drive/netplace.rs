@@ -160,7 +160,15 @@ impl Drive {
     /// сюжетная катсцена. Пора — места гостям, которые вплотную (и далеко — после катсцены и дальнего скачка), в
     /// `place_out` (уйдут в `net_out`).
     pub(super) fn net_place_host(&mut self, level: &Level, jump: f32, cine_end: bool) {
+        // Скачок от личного триггера (переезд Пешта, №282) или в своей катсцене — не сюжетный: гостей к себе не собирать.
+        let personal = self.script.as_ref().is_some_and(|s| {
+            let mut sh = s.shared.borrow_mut();
+            std::mem::take(&mut sh.personal_ran) || sh.cine.personal
+        });
         let Some(role) = self.net.as_mut().filter(|r| r.host) else { return };
+        if personal && jump > JUMP_NEAR {
+            return;
+        }
         // Скачок в первые секунды карты — старт (`--car`, конец вступления), а не сюжет.
         let start = self.clock < 2.0;
         if (jump > JUMP_FAR && !start) || cine_end {
