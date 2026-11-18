@@ -281,9 +281,9 @@ impl PlayerStates {
     }
 }
 
-/// Группы оружия (привязки орудий к клавишам, `WeaponGroupManager`) — узел `GUI` сейва, а не игрока: в снимке хоста
-/// они хостовы. Личное игрока везёт свои дочерним узлом объекта игрока, `personalize` кладёт их в `GUI` (#119).
-const WEAPON_GROUPS: &str = "WeaponGroupManager";
+/// Личные узлы `GUI` сейва (не игрока, поэтому в снимке хоста — хостовы): группы оружия — привязки орудий к клавишам
+/// (#119). Личное игрока везёт свои дочерними узлами объекта игрока, `personalize` кладёт их в `GUI` снимка.
+const PERSONAL_GUI: [&str; 1] = ["WeaponGroupManager"];
 
 fn gui_mut(doc: &mut Element) -> Option<&mut Element> {
     let general = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("General"))? };
@@ -293,32 +293,32 @@ fn gui_mut(doc: &mut Element) -> Option<&mut Element> {
     general.children.iter_mut().find(|c| c.name == "GUI")
 }
 
-fn weapon_groups_of(doc: &Element) -> Option<&Element> {
+fn gui_of(doc: &Element) -> Option<&Element> {
     let general = if doc.name.eq_ignore_ascii_case("General") { doc } else { doc.child("General")? };
-    general.child("GUI")?.child(WEAPON_GROUPS)
+    general.child("GUI")
 }
 
-/// Игрок сейва с его группами оружия (см. `WEAPON_GROUPS`).
-fn player_with_groups(doc: &Element) -> Option<Element> {
+/// Игрок сейва с его личными узлами `GUI` (см. `PERSONAL_GUI`).
+fn player_personal(doc: &Element) -> Option<Element> {
     let mut player = player_of(doc)?.clone();
-    player.children.retain(|c| c.name != WEAPON_GROUPS);
-    if let Some(g) = weapon_groups_of(doc) {
-        player.children.push(g.clone());
+    player.children.retain(|c| !PERSONAL_GUI.contains(&c.name.as_str()));
+    if let Some(gui) = gui_of(doc) {
+        player.children.extend(gui.children.iter().filter(|c| PERSONAL_GUI.contains(&c.name.as_str())).cloned());
     }
     Some(player)
 }
 
-/// Из личного сейва берётся только игрок (с группами оружия), без чужого мира и путей.
+/// Из личного сейва берётся только игрок (с личными узлами `GUI`), без чужого мира и путей.
 pub fn personal_player(dir: &Path) -> Result<Element> {
     let doc = xml::load(&dir.join("maps").join("currentmap.xml"))?;
-    player_with_groups(&doc).context("в личном сохранении нет игрока")
+    player_personal(&doc).context("в личном сохранении нет игрока")
 }
 
 pub fn pack_personal(dir: &Path) -> Result<Vec<u8>> {
     let source = xml::load(&dir.join("maps").join("currentmap.xml"))?;
     let mut doc = Element::new("PersonalPlayer");
     doc.set("Map", map_of(&source).context("в сохранении нет карты")?);
-    doc.children.push(player_with_groups(&source).context("в сохранении нет игрока")?);
+    doc.children.push(player_personal(&source).context("в сохранении нет игрока")?);
     Ok(miniz_oxide::deflate::compress_to_vec(xml::write(&doc).as_bytes(), 6))
 }
 
@@ -402,18 +402,17 @@ pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restor
             player.set("Money", GUEST_MONEY);
         }
     }
-    player.children.retain(|c| c.name != WEAPON_GROUPS);
+    player.children.retain(|c| !PERSONAL_GUI.contains(&c.name.as_str()));
     if respawn {
         respawn_player(player);
     }
-    // Группы оружия — свои (#119): у хоста свои привязки, а снимок нёс их гостю, и после каждой загрузки, переезда и
-    // перезапуска привязки гостя сбрасывались. Своих нет (первый вход) — без групп: встанут по типам орудий.
-    let groups = mine.as_ref().and_then(|p| p.child(WEAPON_GROUPS)).cloned();
+    // Личные узлы `GUI` — свои (`PERSONAL_GUI`): группы оружия у хоста свои, а снимок нёс их гостю, и после каждой
+    // загрузки, переезда и перезапуска привязки гостя сбрасывались (#119). Своих нет (первый вход) — никаких: группы
+    // встанут по типам орудий.
+    let own: Vec<Element> = mine.iter().flat_map(|p| p.children.iter().filter(|c| PERSONAL_GUI.contains(&c.name.as_str())).cloned()).collect();
     if let Some(gui) = gui_mut(&mut doc) {
-        gui.children.retain(|c| c.name != WEAPON_GROUPS);
-        if let Some(g) = groups {
-            gui.children.push(g);
-        }
+        gui.children.retain(|c| !PERSONAL_GUI.contains(&c.name.as_str()));
+        gui.children.extend(own);
     }
     // Поручения барменов — личные (№220): у гостя только свои, их ведёт хост и шлёт зеркалом (`dynquests::apply_mirror`).
     if let Some(scene) = scene_mut(&mut doc) {
@@ -645,8 +644,8 @@ mod tests {
         let groups = |dir: &Path| {
             let doc = xml::load(&dir.join("maps/currentmap.xml")).unwrap();
             let p = player_of(&doc).unwrap();
-            assert!(p.child(WEAPON_GROUPS).is_none(), "группы не остаются в объекте игрока");
-            weapon_groups_of(&doc).map(|g| xml::write(g))
+            assert!(p.child("WeaponGroupManager").is_none(), "группы не остаются в объекте игрока");
+            gui_of(&doc).and_then(|g| g.child("WeaponGroupManager")).map(xml::write)
         };
         // Первый вход: хостовых групп нет.
         std::fs::write(snap.join("maps/currentmap.xml"), with("HOST")).unwrap();
