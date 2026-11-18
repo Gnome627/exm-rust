@@ -1270,7 +1270,8 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
         road_underlay: pipeline(device, format, samples, PipelineSpec {
             bias: true,
             underlay: true,
-            ..spec("road underlay", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain], &MODEL_BUFFERS, true, false)
+            // Группа 2 — материал полотна (№298: где полотно непрозрачно, подложка не считается).
+            ..spec("road underlay", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain, l.material], &MODEL_BUFFERS, true, false)
         }),
         tracer: pipeline(device, format, samples, spec("tracer", crate::render::wgsl::TRACER, &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
@@ -4432,6 +4433,7 @@ impl Renderer {
             pass.set_pipeline(&self.road_underlay_pipeline);
             pass.set_bind_group(1, &self.terrain_bind, &[]);
             for batch in &self.roads {
+                pass.set_bind_group(2, &batch.bind_group.group, &[]);
                 pass.set_vertex_buffer(0, batch.vertices.slice(..));
                 pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..batch.index_count, 0, 0..1);
