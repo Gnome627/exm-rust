@@ -15,6 +15,7 @@
 
 | № | ! | Задача | Статус | Владелец | Итог / что нужно |
 |---|---|---|---|---|---|
+| 304 | ! | [#115](https://github.com/Gnome627/exm-rust/issues/115): сеть — гости портят отношения группировок всем; решение пользователя 18.11.2026: личные отношения у каждого игрока | в работе | Dmitrii Sashchenko (Claude) | ветка `agent/claude/304-net-personal-relations` |
 | 301 | ! | [#118](https://github.com/Gnome627/exm-rust/issues/118): сеть — когда хост сохраняет, у гостей отпускаются зажатые клавиши (газ) | в работе | Dmitrii Sashchenko (Claude) | ветка `agent/claude/301-net-keys-release` |
 | 302 | ! | [#119](https://github.com/Gnome627/exm-rust/issues/119): сеть — загрузка у хоста (сейв, переезд, перезапуск) сбрасывает гостям привязки орудий к клавишам | в работе | Dmitrii Sashchenko (Claude) | ветка `agent/claude/302-net-weapon-groups` |
 | 303 | ! | [#117](https://github.com/Gnome627/exm-rust/issues/117): сеть — ракеты гостя («Град») вылетают с большой задержкой после анимации и звука | в работе | Dmitrii Sashchenko (Claude) | ветка `agent/claude/303-net-rockets` |
