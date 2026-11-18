@@ -19,6 +19,9 @@ struct Material {
     // 3 R² карты параметров), y — откуда отражение (1 альфа карты нормалей, 2 G² карты параметров), z — откуда
     // затенение (1 R цвета вершины^1,25, 2 R лайтмапа^1,25, 3 B карты параметров), w — нормаль из карты нормалей.
     shade: vec4<f32>,
+    // Свет материалов исходной игры (№305): x — формула блика (0 — `template.fx` CR, 1 — Фонг `bump.fx`, 2 — Блинн
+    // `bump_vc.fx`, 3 — блик по взгляду `specular.fx`), y — вес отражения из альфы диффуза (`envalphagloss`).
+    light: vec4<f32>,
 };
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var albedo_sampler: sampler;
@@ -363,6 +366,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     } else if (material.shade.y > 0.5) {
         reflection = bump.a;
     }
+    // `bumpdiffuse_envalphagloss_spec` исходной игры: `lerp(…, tEM, texDiffuse.a)` — отражение по альфе диффуза (№305).
+    if (material.light.y > 0.5) {
+        reflection = tex.a;
+    }
     // Отладка отражений (`EXM_DEBUG_MIRROR=1`, №208/№209): все модели — зеркала.
     if (g.trace.z > 0.5 && g.weather.w < 0.5) {
         reflection = 1.0;
@@ -404,8 +411,30 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     }
     var color = mix(tex.rgb * light, env, reflection);
     if (material.shade.x > 0.5) {
-        let r_dot_v = max(dot(reflect(-g.sun.xyz, n), to_view), 0.0);
-        color = color + pow(r_dot_v * lum * specular, 4.0) * g.specular.rgb * 4.0;
+        // Блик (№305). `cosA` исходных шейдеров — `lum`: он уже с тенью солнца, у оригинала теней на моделях не было, а
+        // блик — отражение солнца, в тени его нет (как у retruxx).
+        var highlight = 0.0;
+        if (material.light.x > 2.5) {
+            // `specular.fx`, `specular_vc.fx`: `pow(max(0, dot(reflect(V, N), -V)), 8)` — от солнца не зависит, это
+            // `2·cos²(V, N) − 1`; маска — альфа диффуза. В тени гаснет с долей тени, как солнечный свет точки.
+            let c = dot(to_view, n);
+            highlight = pow(max(2.0 * c * c - 1.0, 0.0), 8.0) * specular * mix(1.0, visibility, g.blend.z);
+        } else if (material.light.x > 1.5) {
+            // `bump_vc.fx` (только ps_1_1): Блинн, `pow16(dot(Half, N)) · bump.a · cosA`.
+            let h = normalize(g.sun.xyz + to_view);
+            highlight = pow(max(dot(h, n), 0.0), 16.0) * specular * lum;
+        } else if (material.light.x > 0.5) {
+            // `bump.fx`, `bumpdiffuse_envalphagloss_spec.fx` (ps_2_0): Фонг, `pow(cosB, 4) · bump.a · cosA`, где
+            // `cosB = saturate(dot(Eye, 2·cosA·N − L))`, `cosA = saturate(dot(N, L))`.
+            let cos_a = max(dot(n, g.sun.xyz), 0.0);
+            let cos_b = max(dot(to_view, 2.0 * cos_a * n - g.sun.xyz), 0.0);
+            highlight = pow(cos_b, 4.0) * specular * lum;
+        } else {
+            // `diffuse()` шаблона CR: маска под степенью.
+            let r_dot_v = max(dot(reflect(-g.sun.xyz, n), to_view), 0.0);
+            highlight = pow(r_dot_v * lum * specular, 4.0) * 4.0;
+        }
+        color = color + highlight * g.specular.rgb;
     }
     color = color * ambient;
     // Окно с моделью интерфейса: непрозрачная поверх прозрачного фона текстуры.
