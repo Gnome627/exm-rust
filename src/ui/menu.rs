@@ -4501,13 +4501,15 @@ mod tests {
         assert_eq!(m.ui.wnds[label].caption, "Динамическая смена времени суток");
         assert!(matches!(m.widgets[&check].kind, Kind::Check(true)), "по умолчанию включена");
         m.take_acts();
-        // «Постоянная смена» (issue #72) — строкой ниже, по умолчанию выключена; щелчок — в настройки.
+        // «Постоянная смена» (issue #72) — строкой ниже, по умолчанию включена (№299); щелчок — в настройки.
         let smooth = m.page_child(3, "checkDaySmooth").expect("нет checkDaySmooth");
         assert!(m.ui.screen_rect(smooth).y > m.ui.screen_rect(check).y + 10.0, "строка ниже динамической");
         assert_eq!(m.ui.wnds[m.page_child(3, "lblDaySmooth").unwrap()].caption, "Постоянная смена времени суток");
-        assert!(matches!(m.widgets[&smooth].kind, Kind::Check(false)));
+        assert!(matches!(m.widgets[&smooth].kind, Kind::Check(true)));
+        let change = m.page_child(3, "checkWeatherChange").expect("нет checkWeatherChange");
+        assert!(matches!(m.widgets[&change].kind, Kind::Check(true)), "«Смена погоды» по умолчанию включена (№299)");
         click(&mut m, &game, smooth);
-        assert!(m.settings.day_smooth);
+        assert!(!m.settings.day_smooth);
         m.take_acts();
         click(&mut m, &game, check);
         assert!(!m.settings.day_cycle);
@@ -4515,7 +4517,7 @@ mod tests {
         // Динамическая выключена — плавная недоступна и щелчка не берёт.
         assert!(m.ui.wnds[smooth].style & WS_DISABLE != 0);
         click(&mut m, &game, smooth);
-        assert!(m.settings.day_smooth, "выключенный флажок не меняется");
+        assert!(!m.settings.day_smooth, "выключенный флажок не меняется");
         click(&mut m, &game, check);
         assert!(m.ui.wnds[smooth].style & WS_DISABLE == 0);
         let _ = std::fs::remove_dir_all(&m.root_dir);

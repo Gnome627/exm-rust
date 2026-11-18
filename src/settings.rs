@@ -48,10 +48,11 @@ pub struct Settings {
     /// сменяется само и плавно по игровому времени, а не ступенью при выезде из города. По умолчанию включена.
     pub day_cycle: bool,
     /// «Постоянная смена времени суток» под ней (issue #72, решение пользователя 03.11.2026; `EXM_DAY_SMOOTH`): переход
-    /// растянут на весь цикл — сутки меняются всегда. Действует только при динамической смене; по умолчанию выключена.
+    /// растянут на весь цикл — сутки меняются всегда. Действует только при динамической смене; по умолчанию включена
+    /// (решение пользователя 18.11.2026, №299; до того — выключена).
     pub day_smooth: bool,
     /// «Смена погоды» под ними (№279, решение пользователя 17.11.2026; `EXM_WEATHER_CHANGE`): на смене времени суток с
-    /// шансом другая погода карты — при любом виде смены. По умолчанию выключена.
+    /// шансом другая погода карты — при любом виде смены. По умолчанию включена (решение пользователя 18.11.2026, №299).
     pub weather_change: bool,
     /// Угол обзора камеры игрока по горизонтали, градусы (`exm_fov` в `config.xml`, issue #67, решение пользователя
     /// 02.11.2026: ползунок вкладки «Игра», катсцены не трогает). По умолчанию — `fov` из `config.cfg`, как у оригинала.
@@ -178,8 +179,8 @@ impl Settings {
             help_shown: Default::default(),
             ware_full: false,
             day_cycle: true,
-            day_smooth: false,
-            weather_change: false,
+            day_smooth: true,
+            weather_change: true,
             fov: num("fov", 90.0),
             deform: true,
             deform_power: crate::deform::POWER_DEFAULT,
@@ -210,8 +211,8 @@ impl Settings {
         self.help_shown.clear();
         self.ware_full = false;
         self.day_cycle = true;
-        self.day_smooth = false;
-        self.weather_change = false;
+        self.day_smooth = true;
+        self.weather_change = true;
         (self.coop_teleport, self.coop_triggers) = (true, true);
         (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(game, profile)) {
@@ -389,9 +390,10 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("exm_settings_test_{}", std::process::id()));
         // Поля кооператива: кириллица и кавычки в нике и пароле переживают запись (файл — UTF-8).
         s.coop_mode = 2;
-        // Динамическая смена времени суток по умолчанию включена; выключенная переживает запись.
-        assert!(s.day_cycle);
-        s.day_cycle = false;
+        // Смена времени суток (динамическая и постоянная) и смена погоды по умолчанию включены (№299); выключенные
+        // переживают запись.
+        assert!(s.day_cycle && s.day_smooth && s.weather_change);
+        (s.day_cycle, s.day_smooth, s.weather_change) = (false, false, false);
         s.coop =["Игрок \"2\"".into(), "10.0.0.5".into(), "27500".into(), "п<&>".into(), "AB12".into()];
         s.save(&tmp, Some("Тест")).expect("запись");
         let mut back = Settings::load(&game);
