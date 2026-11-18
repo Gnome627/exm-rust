@@ -3946,7 +3946,7 @@ impl Renderer {
         let camera = &shown_camera;
         let mut clock = std::time::Instant::now();
         self.dynamic_instances.upload(&self.queue);
-        self.grass_press.upload(&self.queue, camera.pos);
+        self.grass_press.upload(&self.queue);
         let mut lap = |slot: usize, prof: &mut [f64; RENDER_PARTS]| {
             let now = std::time::Instant::now();
             prof[slot] += (now - clock).as_secs_f64() * 1000.0;

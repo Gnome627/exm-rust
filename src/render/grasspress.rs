@@ -1,12 +1,20 @@
 //! Приминание отдельных стеблей касаниями машины с землёй (решение пользователя 06.11.2026, №173;
 //! с 08.11.2026, №193, — колёсами и любой коробкой корпуса).
-//! Разреженный след в мире; шейдер получает квадрат 128 м вокруг камеры. Полянки `.gam` шириной 8–10 м
-//! целиком не наклоняются. Часы — шаги мира, поэтому пауза останавливает и восстановление.
+//! Разреженный след в мире; шейдер получает его кольцевой текстурой 512 м (№300): клетка мира ложится в тексель по
+//! остатку от деления, с меткой «какой это квадрат 512 м», так что камере не нужно своё окно — до №300 окно было
+//! 128 м вокруг камеры, и отъехав на 64 м, трава вставала разом (видна она до 260 м). В текстуре — касание как есть
+//! (направление, сила, когда, высота); затухание по времени считает шейдер, поэтому тексель пишется только при новом
+//! касании. Полянки `.gam` шириной 8–10 м целиком не наклоняются. Часы — шаги мира, поэтому пауза останавливает и
+//! восстановление.
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 const CELL: f32 = 0.5;
-const SIDE: u32 = 256;
+/// Сторона кольцевой текстуры в клетках (512 м): больше удвоенной дальности травы (`GRASS_DISTANCE` 260 м) почти не
+/// нужно — две живые клетки в одном текселе бывают только в 512 м друг от друга, а видна из них одна.
+const SIDE: u32 = 1024;
+/// Как `CELL`, `SIDE`, `HOLD` и `RECOVER` — в `grasspress.wgsl`: затухание считается и здесь, и в шейдере.
+const HOLD: f32 = 0.6;
 const RECOVER: f32 = 8.0;
 /// Колесо в воздухе ниже этого (низ колеса над рельефом, м) мнёт траву как касание (№277): примятый лист опущен на
 /// 0,85 высоты (`grass_bend`), у листов 1,8–3 м остаётся 0,3–0,45 м — колесо ниже этого в лежащую траву упирается.
@@ -30,11 +38,15 @@ pub(super) struct Press {
     /// Последняя точка каждого касания и когда оно было.
     previous: HashMap<Presser, (Vec3, f32)>,
     seconds: Option<f32>,
-    uploaded: Option<(Cell, f32)>,
+    /// Что последним ушло в `rect`: часы и «след есть».
+    uploaded: Option<(f32, bool)>,
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub rect: wgpu::Buffer,
-    pixels: Vec<[f32; 4]>,
+    /// Копия текстуры: из неё пишутся строки с новыми касаниями.
+    pixels: Vec<[u32; 4]>,
+    /// Тексели с новыми касаниями с прошлой выгрузки: строка → наименьший и наибольший столбец.
+    dirty: HashMap<u32, (u32, u32)>,
     enabled: bool,
     /// Наибольшее число касаний за текущую секунду — для отладочной печати (`EXM_DEBUG_GRASS`).
     peak: usize,
@@ -46,8 +58,20 @@ fn nearest(a: Vec3, b: Vec3, p: Vec2) -> Vec3 {
     a.lerp(b, ((p - xz(a)).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0))
 }
 fn strength(age: f32) -> f32 {
-    let t = ((age - 0.6) / RECOVER).clamp(0.0, 1.0);
+    let t = ((age - HOLD) / RECOVER).clamp(0.0, 1.0);
     1.0 - t * t * (3.0 - 2.0 * t)
+}
+/// Тексель клетки в кольцевой текстуре и метка её квадрата `SIDE`×`SIDE` (`press_texel` в шейдере).
+fn texel(c: Cell) -> (u32, u32, u32) {
+    let side = SIDE as i32;
+    let tag = (c.0.div_euclid(side) as u32 & 0xFFFF) | (c.1.div_euclid(side) as u32 & 0xFFFF) << 16;
+    (c.0.rem_euclid(side) as u32, c.1.rem_euclid(side) as u32, tag)
+}
+/// Тексель касания: направление × сила (две snorm16, `unpack2x16snorm`), когда, высота земли, метка квадрата.
+fn pack(c: Cell, b: &Bent) -> [u32; 4] {
+    let d = b.direction * b.strength;
+    let snorm = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    [snorm(d.x) | snorm(d.y) << 16, b.touched.to_bits(), b.ground.to_bits(), texel(c).2]
 }
 /// Протяжённость листа травы для шейдера (№277). Кустик — 20–40 вертикальных листов-четырёхугольников по 2–4,6 м, а
 /// поле следа читается в вершине: лист, через середину которого прошла колея 0,5 м, с углами вне её стоял нетронутым
@@ -93,21 +117,21 @@ pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
 }
 pub(super) fn layout() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }
 }
 impl Press {
     pub fn new(device: &wgpu::Device) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("примятая трава"), size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
+            format: wgpu::TextureFormat::Rgba32Uint,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
         let view = texture.create_view(&Default::default());
         let rect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("место следа травы"), contents: bytemuck::cast_slice(&[0.0_f32; 4]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         Self { cells: HashMap::new(), previous: HashMap::new(), seconds: None, uploaded: None,
-            texture, view, rect, pixels: vec![[0.0; 4]; (SIDE * SIDE) as usize],
+            texture, view, rect, pixels: vec![[0; 4]; (SIDE * SIDE) as usize], dirty: HashMap::new(),
             enabled: std::env::var("EXM_GRASS_PRESS").as_deref() != Ok("0"), peak: 0 }
     }
     pub fn frame(&mut self, seconds: f32, contacts: Vec<Contact>) -> Vec<Vec3> {
@@ -140,6 +164,10 @@ impl Press {
                         entry.strength = amount;
                         entry.touched = seconds;
                         entry.ground = q.y;
+                        let (tx, tz, _) = texel((x, z));
+                        self.pixels[(tz * SIDE + tx) as usize] = pack((x, z), entry);
+                        let row = self.dirty.entry(tz).or_insert((tx, tx));
+                        *row = (row.0.min(tx), row.1.max(tx));
                     }
                 }
             }
@@ -163,27 +191,21 @@ impl Press {
         }
         changed.into_values().collect()
     }
-    pub fn upload(&mut self, queue: &wgpu::Queue, eye: Vec3) {
+    pub fn upload(&mut self, queue: &wgpu::Queue) {
+        for (z, (lo, hi)) in self.dirty.drain() {
+            let row = (z * SIDE) as usize;
+            queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0,
+                    origin: wgpu::Origin3d { x: lo, y: z, z: 0 }, aspect: wgpu::TextureAspect::All },
+                bytemuck::cast_slice(&self.pixels[row + lo as usize..=row + hi as usize]),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: None, rows_per_image: None },
+                wgpu::Extent3d { width: hi - lo + 1, height: 1, depth_or_array_layers: 1 });
+        }
         let now = self.seconds.unwrap_or(0.0);
-        let center = cell(eye);
-        let origin = (center.0 - SIDE as i32 / 2, center.1 - SIDE as i32 / 2);
-        if self.uploaded == Some((origin, now)) { return; }
-        self.uploaded = Some((origin, now));
-        self.pixels.fill([0.0; 4]);
-        let mut any = false;
-        for (&(x, z), b) in &self.cells {
-            let (x, z) = (x - origin.0, z - origin.1);
-            if x < 0 || z < 0 || x >= SIDE as i32 || z >= SIDE as i32 { continue; }
-            let a = b.strength * strength(now - b.touched);
-            any |= a > 0.0;
-            self.pixels[(z as u32 * SIDE + x as u32) as usize] = [b.direction.x * a, b.direction.y * a, a, b.ground * a];
-        }
-        if any {
-            queue.write_texture(self.texture.as_image_copy(), bytemuck::cast_slice(&self.pixels),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIDE * 16), rows_per_image: Some(SIDE) },
-                wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 });
-        }
-        queue.write_buffer(&self.rect, 0, bytemuck::cast_slice(&[origin.0 as f32 * CELL, origin.1 as f32 * CELL, if any { 1.0 / CELL } else { 0.0 }, SIDE as f32]));
+        // Пустой след шейдер не читает вовсе (у травы до 17 точек листа на вершину).
+        let any = !self.cells.is_empty();
+        if self.uploaded == Some((now, any)) { return; }
+        self.uploaded = Some((now, any));
+        queue.write_buffer(&self.rect, 0, bytemuck::cast_slice(&[now, if any { 1.0 } else { 0.0 }, 0.0, 0.0]));
     }
 }
 #[cfg(test)]
@@ -197,6 +219,15 @@ mod tests {
         assert!((strength(4.6) - 0.5).abs() < 1e-5);
         assert_eq!(strength(8.6), 0.0);
         assert_eq!(cell(Vec3::new(-0.1, 0.0, 0.6)), (-1, 1));
+    }
+    /// №300: клетки в 512 м друг от друга делят тексель, но различаются меткой; отрицательные — с конца текстуры.
+    #[test]
+    fn ring_texels_tell_squares_apart() {
+        let side = SIDE as i32;
+        assert_eq!(texel((5, 7)), (5, 7, 0));
+        assert_eq!(texel((5 + side, 7)).0, 5);
+        assert_ne!(texel((5 + side, 7)).2, texel((5, 7)).2);
+        assert_eq!(texel((-1, -side - 1)), (SIDE - 1, SIDE - 1, 0xFFFF | 0xFFFE << 16));
     }
     /// №277: у листа-четырёхугольника настоящей травы верхние вершины смотрят друг на друга на всю ширину листа,
     /// нижние (в земле) — без отрезка.
