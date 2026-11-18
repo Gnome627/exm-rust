@@ -347,7 +347,12 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             let t = ground_tint(in.world, vn);
             ambient_light = ambient_light * mix(vec3<f32>(1.0), t, min(0.5 * g.options.x, 1.0));
         }
-        light = clamp(ambient_light + sun_light * lum, vec3<f32>(0.0), vec3<f32>(1.0));
+        // Без обрезки до 1 (№306, пользователь 18.11.2026): у исходной игры свет `(ambient + cosA·diffuse)·tex` не
+        // обрезается (`bump.fx`, `bumpdiffuse_*.fx` — ps_2_0, `diffuse.fx`, `specular.fx`), как и у retruxx
+        // (`SunLight`); `saturate` добавил `template.fx` CR. С ним днём (`Weather_Clear`: общий 0,74, солнце 0,73
+        // по красному) свет упирался в 1 уже при `cosN > 0,36` — все грани к солнцу одной яркости, машины плоские.
+        // Обрезает цель кадра — уже цвет, а не свет.
+        light = max(ambient_light + sun_light * lum, vec3<f32>(0.0));
     } else {
         // Деревья и кусты без освещения: текстура × цвет растений погоды (`tree_nolights.fx`: `LIGHT_PLANT`), ночью
         // темнеют вместе с миром; в окне модели интерфейса погоды нет.
