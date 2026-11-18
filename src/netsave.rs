@@ -22,6 +22,71 @@ const MAGIC: &[u8; 4] = b"EXNS";
 pub const GUEST_CAR: &str = "Bug01";
 pub const GUEST_MONEY: i64 = 100;
 
+/// Машина нового игрока — машина игрока в сцене первой карты новой игры (`firstLevel`, у CR — `Bug01` r1m1; моды
+/// могут дать другую); сцены нет — `GUEST_CAR`.
+pub fn start_car(root: &Path, first_level: &str) -> String {
+    let scene = crate::level::map_file(&root.join("data").join("maps").join(first_level), "dynamicscene.xml");
+    let Ok(doc) = xml::load(&scene) else { return GUEST_CAR.to_string() };
+    // Сцена карты — корень `DynamicScene`, а не узел `General` сейва.
+    let car = doc.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
+        .and_then(|p| p.child("Object")).and_then(|c| c.attr("Prototype")).map_or(GUEST_CAR.to_string(), str::to_string);
+    car
+}
+
+/// Части машины, что остаются при возрождении гостя (решение пользователя 18.11.2026): кабина, кузов, шасси.
+const RESPAWN_PARTS: [&str; 3] = ["CABIN", "BASKET", "CHASSIS"];
+
+/// Возрождение гостя (решение пользователя 18.11.2026): прошлая машина с её кабиной, кузовом и шасси (аффиксы целы),
+/// целая — без остова, повреждений мешей, вмятин и оторванных колёс; орудия всех гнёзд, гаджеты, прицеп и груз
+/// пропадают, денег `GUEST_MONEY`. Гаджеты правят свойства частей — снимать их надо в реестре до записи
+/// (`Drive::net_strip_dead`), здесь убираются их узлы. `player` — объект игрока (`Prototype="player"`).
+pub fn respawn_player(player: &mut Element) {
+    player.attrs.retain(|(k, _)| k != "Money");
+    player.set("Money", GUEST_MONEY);
+    let Some(car) = player.children.iter_mut().find(|c| c.name == "Object") else { return };
+    without_motion(car);
+    car.children.retain(|c| c.name != "Object" && c.name != "Trailer");
+    if let Some(rt) = car.children.iter_mut().find(|c| c.name == "Runtime") {
+        rt.attrs.retain(|(k, _)| !matches!(k.as_str(), "TimeAfterDeath" | "DeathDamage" | "NumBlownParts"));
+    }
+    if let Some(repo) = car.children.iter_mut().find(|c| c.name == "Repository") {
+        repo.children.clear();
+    }
+    if let Some(parts) = car.children.iter_mut().find(|c| c.name == "Parts") {
+        parts.children.retain(|p| RESPAWN_PARTS.iter().any(|s| p.name.eq_ignore_ascii_case(s)));
+        for p in &mut parts.children {
+            let max = p.attr("MaxDurability").map(str::to_string);
+            p.attrs.retain(|(k, _)| k != "Durability");
+            if let Some(m) = max {
+                p.set("Durability", m);
+            }
+            // Ход части: меши, дым, декали, вмятины — прочь; у шасси бак остаётся, здоровье — полное.
+            let chassis = p.name.eq_ignore_ascii_case("CHASSIS");
+            let fuel = p.child("Runtime").and_then(|r| r.attr("Fuel")).map(str::to_string);
+            let health = p.attr("MaxHealth").map(str::to_string);
+            p.children.retain(|c| c.name != "Runtime");
+            if chassis && (fuel.is_some() || health.is_some()) {
+                let rt = p.add(Element::new("Runtime"));
+                if let Some(h) = health {
+                    rt.set("Health", h);
+                }
+                if let Some(f) = fuel {
+                    rt.set("Fuel", f);
+                }
+            }
+        }
+    }
+}
+
+/// Свой сейв гостя (`exm_net/guest/<хост>`), записанный, пока он мёртв: личное — как после возрождения
+/// (`respawn_player`), чтобы выход и вход за время ожидания не сохраняли деньги и груз и не ставили остов.
+pub fn respawn_save(dir: &Path) -> Result<()> {
+    let path = dir.join("maps").join("currentmap.xml");
+    let mut doc = xml::load(&path)?;
+    respawn_player(player_mut(&mut doc).context("в сохранении нет игрока")?);
+    xml::save(&doc, &path)
+}
+
 pub fn dir(root: &Path) -> PathBuf {
     root.join("exm_net")
 }
@@ -256,10 +321,12 @@ fn without_motion(car: &mut xml::Element) {
 }
 
 pub fn personalize(dir: &Path, own: Option<&Path>, me: Option<&str>) -> Result<bool> {
-    personalize_mode(dir, own, me, true)
+    personalize_mode(dir, own, me, true, GUEST_CAR, false)
 }
 
-pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restore: bool) -> Result<bool> {
+/// `car` — машина без своего сейва (`start_car`); `respawn` — возрождение: личное чистится `respawn_player`, место — у
+/// хоста (`me` тогда `None`).
+pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restore: bool, start: &str, respawn: bool) -> Result<bool> {
     let path = dir.join("maps").join("currentmap.xml");
     let mut doc = xml::load(&path)?;
     let map = map_of(&doc).unwrap_or("").to_string();
@@ -301,12 +368,15 @@ pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restor
         }
         None => {
             car.attrs.retain(|(k, _)| k != "Prototype" && k != "SkinNumber");
-            car.set("Prototype", GUEST_CAR);
-            car.children.retain(|c| c.name != "Parts" && c.name != "Repository");
+            car.set("Prototype", start);
+            car.children.retain(|c| c.name != "Parts" && c.name != "Repository" && c.name != "Object" && c.name != "Trailer");
             without_motion(car);
             player.attrs.retain(|(k, _)| k != "Money");
             player.set("Money", GUEST_MONEY);
         }
+    }
+    if respawn {
+        respawn_player(player);
     }
     // Поручения барменов — личные (№220): у гостя только свои, их ведёт хост и шлёт зеркалом (`dynquests::apply_mirror`).
     if let Some(scene) = scene_mut(&mut doc) {
@@ -525,6 +595,61 @@ mod tests {
         let _ = (std::fs::remove_dir_all(&snap), std::fs::remove_dir_all(&own));
     }
 
+    /// Возрождение (№284): прошлая машина с кабиной, кузовом и шасси (аффиксы целы), целая; орудия, гаджеты, прицеп,
+    /// груз — прочь, 100 монет, место — у хоста. Свой сейв, записанный мёртвым, — уже такой (`respawn_save`).
+    #[test]
+    fn respawn_keeps_car_and_body_but_drops_guns_cargo_and_money() {
+        let (snap, own) = (tmp("snap-respawn"), tmp("own-respawn"));
+        for d in [&snap, &own] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d.join("maps")).unwrap();
+        }
+        let dead = r#"<General MapName="r1m1"><DynamicScene>
+            <Object ObjectId="1" Prototype="player" Money="5000"><Object ObjectId="99" Name="Mine" Prototype="Ural01" SkinNumber="2" Pos="9 9 9">
+            <Runtime TimeAfterDeath="3.0" DeathDamage="1" NumBlownParts="2" CruisingSpeed="10"><Wheels><WheelInfo Id="0" present="0"/></Wheels></Runtime>
+            <Parts><CABIN present="1" Prototype="uralCab03" Durability="0.000" MaxDurability="120.000"><Prefix name="armored" targetResource="CABIN"/><Runtime MpHealth0="0.000"/></CABIN>
+            <CABIN_BIG_GUN_1 present="1" Prototype="vulcan01"/><BASKET present="1" Prototype="uralCargo01"/><BASKET_SPECIAL_WEAPON present="1" Prototype="minePusher"/>
+            <CHASSIS present="1" Prototype="uralChassis" MaxHealth="2500"><Runtime Health="0.000" Fuel="40"/></CHASSIS></Parts>
+            <Repository GeomSizeX="5"><Item Prototype="vodka"/></Repository><Object ObjectId="7" Prototype="gadget1" SlotNum="0"/><Trailer Prototype="t"/></Object></Object>
+            </DynamicScene></General>"#;
+        std::fs::write(own.join("maps/currentmap.xml"), dead).unwrap();
+        respawn_save(&own).unwrap();
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        assert!(!personalize_mode(&snap, Some(&own), None, false, "Bug01", true).unwrap());
+        let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+        let p = player_of(&doc).unwrap();
+        let car = p.child("Object").unwrap();
+        assert_eq!((p.attr("Money"), car.attr("Prototype"), car.attr("SkinNumber"), car.attr("ObjectId"), car.attr("Pos")), (Some("100"), Some("Ural01"), Some("2"), Some("4377"), Some("1 2 3")));
+        let parts: Vec<&str> = car.child("Parts").unwrap().children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(parts, ["CABIN", "BASKET", "CHASSIS"]);
+        let cabin = car.child("Parts").unwrap().child("CABIN").unwrap();
+        assert_eq!(cabin.attr("Durability"), Some("120.000"));
+        assert!(cabin.child("Prefix").is_some() && cabin.child("Runtime").is_none());
+        let chassis = car.child("Parts").unwrap().child("CHASSIS").unwrap().child("Runtime").unwrap();
+        assert_eq!((chassis.attr("Health"), chassis.attr("Fuel")), (Some("2500"), Some("40")));
+        let rt = car.child("Runtime").unwrap();
+        assert!(rt.attr("TimeAfterDeath").is_none() && rt.child("Wheels").is_none() && rt.attr("CruisingSpeed").is_some());
+        assert!(car.child("Repository").unwrap().children.is_empty() && car.child("Object").is_none() && car.child("Trailer").is_none());
+        // Остов не встаёт: в сейве нет ни `TimeAfterDeath`, ни нулевого здоровья шасси.
+        assert!(crate::level::wreck_of(car).is_none());
+        // Своего сейва нет — стартовая машина первой карты, тоже без груза и со 100 монетами.
+        std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
+        personalize_mode(&snap, None, None, false, "Bug01", true).unwrap();
+        let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
+        let p = player_of(&doc).unwrap();
+        assert_eq!((p.attr("Money"), p.child("Object").unwrap().attr("Prototype")), (Some("100"), Some("Bug01")));
+        let _ = (std::fs::remove_dir_all(&snap), std::fs::remove_dir_all(&own));
+    }
+
+    #[test]
+    fn start_car_is_first_level_player_car() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        if root.join("data/maps/r1m2/dynamicscene.xml").exists() {
+            assert_eq!(start_car(root, "r1m2"), "Ural01");
+            assert_eq!(start_car(root, "no_such_map"), GUEST_CAR);
+        }
+    }
+
     #[test]
     fn saved_player_state_belongs_to_that_save_and_player() {
         let (snap, own) = (tmp("personal_snap"), tmp("personal_own"));
@@ -554,7 +679,7 @@ mod tests {
         assert_eq!(p.child("Object").unwrap().attr("Pos"), Some("10 20 30"));
         // На сюжетном переезде берётся текущее личное состояние, а не старый контрольный пункт.
         std::fs::write(snap.join("maps/currentmap.xml"), SCENE).unwrap();
-        personalize_mode(&snap, Some(&own), Some("GST1"), false).unwrap();
+        personalize_mode(&snap, Some(&own), Some("GST1"), false, GUEST_CAR, false).unwrap();
         let doc = xml::load(&snap.join("maps/currentmap.xml")).unwrap();
         assert_eq!(player_of(&doc).unwrap().attr("Money"), Some("9000"));
         let mut other_map = PlayerStates::default();

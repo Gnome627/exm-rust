@@ -422,7 +422,7 @@ fn ext_path_of(obj: &xml::Element) -> Option<(Vec<glam::Vec2>, usize, i32)> {
 /// кроме бессмертной (`ImmortalMode` в `Runtime`): у оригинала `Vehicle::Update` с нулём здоровья зовёт
 /// `_EvaluateToDead` только без `m_bImmortalMode`, и такая машина после загрузки живёт с нулём (№169: LisaCar
 /// взрывалась после сейв-лоада).
-fn wreck_of(obj: &xml::Element) -> Option<(f32, usize, usize)> {
+pub(crate) fn wreck_of(obj: &xml::Element) -> Option<(f32, usize, usize)> {
     let rt = obj.child("Runtime");
     let since = rt.and_then(|r| r.attr_f32("TimeAfterDeath")).filter(|&t| t >= 0.0);
     let immortal = rt.and_then(|r| r.attr("ImmortalMode")).is_some_and(|v| matches!(v.trim(), "1" | "true"));
