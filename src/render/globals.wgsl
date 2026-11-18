@@ -501,8 +501,11 @@ fn ground_relit(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
     let open = smoothstep(0.65, 0.9, ratio / max(expect, 0.01));
     // Прямой свет на единицу косинуса — в долях яркости самой точки.
     let unit = k / (base * max(ratio, 0.01));
-    let lit_open = 1.0 - unit * was + unit * now * t * v * c;
     let low = mix(1.0, min(1.0, (1.0 - k) / max(ratio, 0.01)), g.blend.z);
+    // В тени рельефа — тень окрестности, как у запечённой: без прямого солнца по оценке остаётся то, что лайтмап светлее
+    // окрестности сверх неё (гребни), и тень начиналась ниже вершины светлой полосой (№308, жалоба пользователя).
+    let sunlit = 1.0 - unit * was + unit * now * v * c;
+    let lit_open = mix(min(low, 1.0 - unit * was), sunlit, t);
     let lit_closed = mix(low, 1.0, t) - (1.0 - v) * k * t;
     return 1.0 - (1.0 - mix(lit_closed, lit_open, open)) / k;
 }
