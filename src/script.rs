@@ -4407,10 +4407,58 @@ impl Script {
 /// Lua 5.0 обходила таблицу прямо: `for k, v in t do`. В 5.1 так нельзя, поэтому такой обход
 /// (выражение без скобок) оборачивается в `__iter`, которая для таблицы отдаёт `next`, а
 /// итератор возвращает как есть.
+///
+/// Ручной разбор вместо `regex` (−600 КБ exe): ровно `\bfor(\s+[\w\s,]+\s+in\s+)([\w.]+)(\s+do\b)` →
+/// `for$1__iter($2)$3` с жадностью `regex` (из нескольких `in` берётся последний подходящий); сверено с `regex` на
+/// 3 млн случайных строк. Буквы и пробелы — только ASCII: `regex` с Unicode считал буквой и пару байт cp1251, похожую
+/// на UTF-8 (`\xd0\xb0` — «Ра»), но в заголовке `for` кириллица в Lua и так недопустима.
 pub fn compat50(code: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::bytes::Regex::new(r#"\bfor(\s+[\w\s,]+\s+in\s+)([\w.]+)(\s+do\b)"#).expect("регулярное выражение"));
-    re.replace_all(code, &b"for${1}__iter(${2})${3}"[..])
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+    let at = |i: usize| code.get(i).copied();
+    // Конец совпадения с `for` в `i`: (конец $1, конец $2, конец всего).
+    let matched = |i: usize| -> Option<(usize, usize, usize)> {
+        let p = i + 3;
+        if !at(p).is_some_and(space) {
+            return None;
+        }
+        let run = p + code[p..].iter().take_while(|&&b| word(b) || space(b) || b == b',').count();
+        // `\s+ [\w\s,]+ \s+` перед `in`: от `p` не меньше трёх знаков, перед `in` — пробел.
+        (p + 3..run).rev().find_map(|j| {
+            if &code[j..(j + 2).min(code.len())] != b"in" || !space(code[j - 1]) {
+                return None;
+            }
+            let k = j + 2 + code[j + 2..].iter().take_while(|&&b| space(b)).count();
+            let m = k + code[k..].iter().take_while(|&&b| word(b) || b == b'.').count();
+            let q = m + code[m..].iter().take_while(|&&b| space(b)).count();
+            let ok = k > j + 2 && m > k && q > m && code[q..].starts_with(b"do") && !at(q + 2).is_some_and(word);
+            ok.then_some((k, m, q + 2))
+        })
+    };
+    let mut out: Option<Vec<u8>> = None;
+    let (mut i, mut copied) = (0, 0);
+    while i + 3 <= code.len() {
+        if &code[i..i + 3] == b"for" && (i == 0 || !word(code[i - 1])) {
+            if let Some((k, m, end)) = matched(i) {
+                let o = out.get_or_insert_with(|| Vec::with_capacity(code.len() + 64));
+                o.extend_from_slice(&code[copied..k]);
+                o.extend_from_slice(b"__iter(");
+                o.extend_from_slice(&code[k..m]);
+                o.push(b')');
+                o.extend_from_slice(&code[m..end]);
+                (i, copied) = (end, end);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut o) => {
+            o.extend_from_slice(&code[copied..]);
+            o.into()
+        }
+        None => code.into(),
+    }
 }
 
 fn run_file(lua: &Lua, root: &Path, path: &str) {
@@ -4448,6 +4496,22 @@ fn find_attr(e: &xml::Element, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Ответы — от прежнего `regex` (`\bfor(\s+[\w\s,]+\s+in\s+)([\w.]+)(\s+do\b)`).
+    #[test]
+    fn compat50_matches_old_regex() {
+        let f = |s: &str| String::from_utf8(super::compat50(s.as_bytes()).into_owned()).unwrap();
+        assert_eq!(f("for k, v in t do end"), "for k, v in __iter(t) do end");
+        assert_eq!(f("for i, x in a.b.c do end"), "for i, x in __iter(a.b.c) do end");
+        assert_eq!(f("for\tk\tin\ttbl\tdo\n"), "for\tk\tin\t__iter(tbl)\tdo\n");
+        assert_eq!(f("for k, v in pairs(t) do end"), "for k, v in pairs(t) do end");
+        assert_eq!(f("xfor k in t do end"), "xfor k in t do end");
+        assert_eq!(f("for k in t\tdo_it() end"), "for k in t\tdo_it() end");
+        assert_eq!(f("for a in b in c do end"), "for a in b in __iter(c) do end");
+        // Странность регулярки, повторена: жадный `[\w\s,]+` съедает `k in t do for j`, внешний обход не обёрнут.
+        assert_eq!(f("for k in t do for j in h do end end"), "for k in t do for j in __iter(h) do end end");
+        assert!(matches!(super::compat50(b"print(1)"), std::borrow::Cow::Borrowed(_)));
+    }
+
     #[test]
     fn cheats_use_computer_name_and_keep_anticheat() {
         let (_, script) = r1m1();

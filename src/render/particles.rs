@@ -251,7 +251,7 @@ impl ParticlePass {
     fn pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, samples: u32) -> Vec<[wgpu::RenderPipeline; 2]> {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", include_str!("globals.wgsl"), include_str!("particles.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::render::wgsl::GLOBALS, crate::render::wgsl::PARTICLES).into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particles"), bind_group_layouts: &[globals_layout, layout], push_constant_ranges: &[] });
         let vertex = wgpu::VertexBufferLayout {

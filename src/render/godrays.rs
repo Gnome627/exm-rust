@@ -370,7 +370,7 @@ impl GodRays {
         });
         let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("god rays march"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{consts}{COMMON}{}", include_str!("globals.wgsl"), MARCH.replace("DEPTH_TYPE", depth_type)).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{consts}{COMMON}{}", crate::render::wgsl::GLOBALS, MARCH.replace("DEPTH_TYPE", depth_type)).into()),
         });
         let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("god rays composite"),

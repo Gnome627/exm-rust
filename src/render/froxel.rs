@@ -271,7 +271,7 @@ impl Froxel {
                 cache: None,
             })
         };
-        let inject = pipeline("froxel inject", format!("{}\n{consts}{INJECT}{COMMON}", include_str!("globals.wgsl")), "inject", &[globals_layout, &inject_layout]);
+        let inject = pipeline("froxel inject", format!("{}\n{consts}{INJECT}{COMMON}", crate::render::wgsl::GLOBALS), "inject", &[globals_layout, &inject_layout]);
         let integrate = pipeline("froxel integrate", format!("{INTEGRATE}{COMMON}"), "integrate", &[&integrate_layout]);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("froxel"),
@@ -361,7 +361,7 @@ mod tests {
     /// Оба шейдера сетки разбираются и проверяются naga (как их соберёт wgpu).
     #[test]
     fn froxel_shaders_validate() {
-        for source in [format!("{}\nconst MIST_H: f32 = 12.0;\n{}{}", include_str!("globals.wgsl"), super::INJECT, super::COMMON), format!("{}{}", super::INTEGRATE, super::COMMON)] {
+        for source in [format!("{}\nconst MIST_H: f32 = 12.0;\n{}{}", crate::render::wgsl::GLOBALS, super::INJECT, super::COMMON), format!("{}{}", super::INTEGRATE, super::COMMON)] {
             let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all()).validate(&module).unwrap();
         }
