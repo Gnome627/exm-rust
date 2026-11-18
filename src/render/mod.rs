@@ -4208,21 +4208,8 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.globals_bind, &[]);
-
-            if let Some((bind, vertices, indices, count)) = &self.sky {
-                pass.set_pipeline(&self.sky_pipeline);
-                pass.set_bind_group(1, bind, &[]);
-                pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..*count, 0, 0..1);
-                if let (true, Some(stars)) = (self.show_stars, &self.stars) {
-                    pass.set_pipeline(&self.stars_pipeline);
-                    pass.set_bind_group(1, stars, &[]);
-                    pass.draw_indexed(0..*count, 0, 0..1);
-                }
-            }
             if let Some(t) = self.gpu_timer.as_mut() {
-                t.mark_pass(&mut pass, "очистка и небо");
+                t.mark_pass(&mut pass, "очистка");
             }
 
             let planes = side_planes(camera.view_proj(aspect));
@@ -4299,6 +4286,26 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bind, &[]);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "земля");
+            }
+            // Небо — после всего непрозрачного, что пишет глубину (№294): его глубина — 1 (`clip.z = clip.w`), и тест
+            // глубины пускает его только в незакрытые выборки, а не на весь экран под перекраску (купол, облака, ореолы
+            // фонарей). Цвет тот же: непрозрачное его и так закрывало целиком, а незакрытые выборки (и прорехи покрытия
+            // листвы) — фон, на который небо ложилось и раньше. До подложки дорог, полотна, воды, частиц — всего, что
+            // глубину не пишет: они должны лечь поверх неба, как прежде. Обрывы ниже непрозрачны и пишут глубину.
+            if let Some((bind, vertices, indices, count)) = &self.sky {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(1, bind, &[]);
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..*count, 0, 0..1);
+                if let (true, Some(stars)) = (self.show_stars, &self.stars) {
+                    pass.set_pipeline(&self.stars_pipeline);
+                    pass.set_bind_group(1, stars, &[]);
+                    pass.draw_indexed(0..*count, 0, 0..1);
+                }
+            }
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "небо");
             }
 
             lap(3, &mut self.prof);
