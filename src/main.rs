@@ -427,14 +427,16 @@ fn host_id(net: &sim::Net) -> Option<String> {
 fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restore: bool, initial: bool) -> std::result::Result<std::path::PathBuf, String> {
     let dir = netsave::joined_dir(&game.root);
     netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
-    // Возрождение — без своего прошлого: ресурсы потеряны, место — у хоста.
+    // Возрождение (`fresh`, решение пользователя 18.11.2026): прошлая машина из своего сейва (его пишут перед этим)
+    // без орудий, гаджетов и груза, 100 монет; место — у хоста.
     let campaign = netsave::read_campaign(&dir);
-    let own = host_id(net).filter(|_| !fresh).map(|h| netsave::guest_dir(&game.root, &h))
+    let own = host_id(net).map(|h| netsave::guest_dir(&game.root, &h))
         .filter(|own| netsave::own_in_campaign(own, campaign, initial || restore));
     net.campaign = campaign;
     let me = net.session.id().as_str().to_string();
     let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
-    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
+    let start = netsave::start_car(&game.root, &game.first_level());
+    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world && !fresh, &start, fresh).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
     net.own_place = placed;
     println!(
         "сеть: мир хоста принят ({} байт), место — {}",
@@ -455,7 +457,13 @@ fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera
     };
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
     let anims = drive.part_anims(renderer);
+    // Погибший гость (№284): в сейв — уже то, с чем он возродится, иначе выход и вход за время ожидания сохраняли
+    // деньги и груз и ставили остов с 0 HP.
+    let dead = drive.net_strip_dead();
     drive.save_game(game, &dir, strings::tr("menu.net_save"), cam, None, &anims)?;
+    if dead {
+        netsave::respawn_save(&dir)?;
+    }
     netsave::write_campaign(&dir, net.campaign)?;
     // Автосейв сессии не является согласованным сохранением всех игроков: их последние
     // согласованные данные могли устареть. После перезапуска брать личный сейв гостя.
@@ -488,7 +496,12 @@ fn net_chores(game: &Game, level: &Level, drive: &mut Drive, renderer: &mut Rend
     if net.save_pending.is_some() || net.save_hold.is_some() { return; }
     let wanted = net.take_wanted();
     let left = net.take_left();
-    if wanted.is_empty() && !left && last.elapsed() < NET_AUTOSAVE {
+    // Гость погиб — сохраниться сразу (№284): иначе снятый процесс оставлял прежний живой сейв с деньгами и грузом.
+    let dead_now = !net.session.is_host() && drive.game_over && !std::mem::replace(&mut net.dead_saved, drive.game_over);
+    if !drive.game_over {
+        net.dead_saved = false;
+    }
+    if wanted.is_empty() && !left && !dead_now && last.elapsed() < NET_AUTOSAVE {
         return;
     }
     *last = Instant::now();
@@ -1141,6 +1154,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             ui::menu::Act::CoopCancel => join = None,
                             ui::menu::Act::Respawn => {
                                 if let Some(n) = net.take().filter(|n| !n.session.is_host()) {
+                                    // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
+                                    if let Err(e) = net_save(game, &drive, &mut renderer, &camera, &n) {
+                                        println!("сеть: не сохранено перед возрождением: {e:#}");
+                                    }
                                     join = Some(sim::Join::respawn(n));
                                 }
                             }
@@ -2306,6 +2323,14 @@ impl App {
                 ui::menu::Act::CoopCancel => self.join = None,
                 ui::menu::Act::Respawn => {
                     if let Some(n) = self.net.take().filter(|n| !n.session.is_host()) {
+                        // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
+                        if let Some(st) = self.state.as_mut() {
+                            if let Some(d) = st.drive.as_ref() {
+                                if let Err(e) = net_save(&self.game, d, &mut st.renderer, &st.camera, &n) {
+                                    eprintln!("сеть: не сохранено перед возрождением: {e:#}");
+                                }
+                            }
+                        }
                         self.join = Some(sim::Join::respawn(n));
                     }
                 }
