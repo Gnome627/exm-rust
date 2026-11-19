@@ -1,8 +1,7 @@
 //! Тексты шейдеров — по одной копии в exe. Литерал `include_str!` аргументом `format!` компилятор встраивает
 //! в шаблон форматирования, и каждый такой `format!` нёс бы свою копию (`globals.wgsl` — 56 КБ, было 4 раза).
 //! `static` встраивать нельзя — шаблон ссылается на него. Новый шейдер, склеиваемый `format!`, — сюда.
-/// С лужами (№319, `puddles.wgsl`): их зовут земля и полотно дорог, а данные — из `Globals`.
-pub static GLOBALS: &str = concat!(include_str!("globals.wgsl"), "\n", include_str!("puddles.wgsl"));
+pub static GLOBALS: &str = include_str!("globals.wgsl");
 pub static GRASSPRESS: &str = include_str!("grasspress.wgsl");
 pub static MODEL: &str = include_str!("model.wgsl");
 pub static SKY: &str = include_str!("sky.wgsl");

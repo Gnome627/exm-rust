@@ -386,14 +386,7 @@ pub struct Weather {
     /// Время суток взято из сейва (`load_state`): при плавной смене первый шаг ставит время суток по часам сразу, без
     /// перехода и сообщения (№54).
     pub from_save: bool,
-    /// Мокрость земли (№319, [`Weather::step_wet`]); `None` — ещё не задана.
-    wet: Option<f32>,
 }
-
-/// Лужи и мокрая земля (№319, решение пользователя 19.11.2026; у оригинала нет): за сколько секунд шагов мира земля
-/// намокает под дождём во всю силу и высыхает без него.
-pub const WET_SECONDS: f32 = 120.0;
-pub const DRY_SECONDS: f32 = 300.0;
 
 impl Weather {
     /// `ReadFromXmlFile`: погоды из `weather.xml`, у которых есть запись в `weatherdetail.xml`
@@ -423,7 +416,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, clouds_prev: 0.0, sun, sun_override: false, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false, wet: None };
+        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, clouds_prev: 0.0, sun, sun_override: false, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false };
         w.set_active(current);
         Some(w)
     }
@@ -437,27 +430,6 @@ impl Weather {
         self.stale = true;
         self.fade = None;
         self.from_save = true;
-        // В сейве оригинала мокрости нет: земля — по погоде сейва (№319).
-        self.wet = None;
-    }
-
-    /// Мокрость земли (№319): 0 — сухо, 1 — лужи во всю силу. Набирается под дождём за [`WET_SECONDS`] (при неполной
-    /// силе дождя — медленнее), сохнет без него за [`DRY_SECONDS`]; при неполной силе — разница этих двух скоростей.
-    /// Не задана (новая карта, загрузка сейва) — сразу по силе дождя.
-    pub fn step_wet(&mut self, dt: f32) {
-        let rain = self.rain().map_or(0.0, |(_, s)| s);
-        let wet = self.wet.get_or_insert(rain);
-        *wet = (*wet + dt * (rain / WET_SECONDS - (1.0 - rain) / DRY_SECONDS)).clamp(0.0, 1.0);
-    }
-
-    /// Мокрость из сейва (№319, `ExmWetness`): нет — по погоде сейва (сейв оригинала или до луж).
-    pub fn set_wet(&mut self, wet: Option<f32>) {
-        self.wet = wet.map(|v| v.clamp(0.0, 1.0));
-    }
-
-    /// Мокрость земли для рендера (№319): до первого шага погоды — по силе дождя.
-    pub fn wet(&self) -> f32 {
-        self.wet.unwrap_or_else(|| self.rain().map_or(0.0, |(_, s)| s))
     }
 
     /// Видимая погода (её ненастье, гроза, ветер, вода): в смене на весь цикл после смены погоды — прежняя до середины
@@ -698,7 +670,6 @@ impl Weather {
     /// сдвиг облаков. `dt` — секунды кадра.
     pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
         self.water_seconds = now_ms as f32 * 0.001;
-        self.step_wet(dt);
         let day_time = self.day_time;
         let shown = self.shown();
         let kind = &mut self.kinds[shown];
@@ -1182,51 +1153,5 @@ mod tests {
             assert!(w.current < n);
         }
         assert!((60..140).contains(&changed), "сменилась {changed} раз из 300");
-    }
-
-    /// Лужи (№319): мокрость с начала карты — по погоде, под дождём набирается за `WET_SECONDS`, без него сохнет за
-    /// `DRY_SECONDS`, загрузка сейва ставит её по погоде сейва.
-    #[test]
-    fn wetness_grows_in_rain_and_dries_after() {
-        let root = Game::locate(None).expect("папка игры");
-        let game = Game::open(root).expect("игра");
-        let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
-        let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
-        let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).expect("погода r1m1");
-        let rain = w.kinds.iter().position(|k| k.inclement.is_some()).expect("дождь на r1m1");
-        let mut rand = Rand::new(2);
-        let run = |w: &mut Weather, rand: &mut Rand, seconds: f32| {
-            for _ in 0..(seconds / 0.02).round() as usize {
-                w.frame(0.02, 0, rand);
-            }
-        };
-        w.set_calm();
-        assert_eq!(w.wet(), 0.0, "ясная карта — сухо");
-        run(&mut w, &mut rand, 1.0);
-        assert_eq!(w.wet(), 0.0);
-        // Дождь ступенью (скрипт): лужи не сразу, а за `WET_SECONDS`.
-        w.set_active(rain);
-        run(&mut w, &mut rand, WET_SECONDS / 2.0);
-        assert!((w.wet() - 0.5).abs() < 0.01, "на полпути намокания: {}", w.wet());
-        run(&mut w, &mut rand, WET_SECONDS);
-        assert_eq!(w.wet(), 1.0);
-        // Дождь кончился: сохнет медленнее, чем намокала.
-        w.set_calm();
-        run(&mut w, &mut rand, WET_SECONDS);
-        assert!(w.wet() > 0.5, "сохла бы быстрее, чем намокала: {}", w.wet());
-        run(&mut w, &mut rand, DRY_SECONDS);
-        assert_eq!(w.wet(), 0.0);
-        // Сейв с дождём — сразу мокро; на новой карте с дождём — тоже.
-        let name = w.kinds[rain].name.clone();
-        w.load_state(&name, DAY);
-        assert_eq!(w.wet(), 1.0);
-        run(&mut w, &mut rand, 1.0);
-        assert_eq!(w.wet(), 1.0);
-        // Сейв движка с мокростью (`ExmWetness`) — с неё, а не по погоде: дождь идёт, лужи ещё набираются.
-        w.load_state(&name, DAY);
-        w.set_wet(Some(0.3));
-        assert_eq!(w.wet(), 0.3);
-        run(&mut w, &mut rand, WET_SECONDS / 10.0);
-        assert!((w.wet() - 0.4).abs() < 0.01, "набирается с сохранённой: {}", w.wet());
     }
 }

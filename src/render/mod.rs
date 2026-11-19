@@ -169,11 +169,6 @@ struct Globals {
     ao: [f32; 4],
     /// Объёмные облака (№309, `VClouds::advance`): x — доля новой карты на куполе, y, z — слои прежней и новой.
     vblend: [f32; 4],
-    /// Лужи (№319, `puddles.wgsl`): x — мокрость земли (0 — опция выключена или сухо), y — сила дождя (рябь капель),
-    /// z — часы погоды, с (в паузе стоят).
-    puddles: [f32; 4],
-    /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
-    puddle_tiles: [[u32; 4]; 2],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -210,8 +205,6 @@ pub struct Look {
     /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет; доля — сила
     /// ненастья при смене погоды (`Weather::rain`, №279), без смены — 0 или 1.
     pub inclement: f32,
-    /// Мокрость земли (№319, `Weather::wet`): 0 — сухо, 1 — лужи во всю силу.
-    pub wet: f32,
 }
 
 #[repr(C)]
@@ -737,8 +730,6 @@ pub struct Renderer {
     cloud_skies: (vclouds::Sky, vclouds::Sky),
     show_stars: bool,
     inclement: f32,
-    /// Мокрость земли (№319, `Look::wet`).
-    wet: f32,
     sky_width: f32,
     sky_layout: wgpu::BindGroupLayout,
     /// Чем перестраивать привязку общих данных при смене лайтмапа.
@@ -1542,8 +1533,6 @@ impl Renderer {
             ao_forward: [0.0, 0.0, 1.0, 0.0],
             ao: [0.0; 4],
             vblend: [1.0, 0.0, 0.0, 0.0],
-            puddles: [0.0; 4],
-            puddle_tiles: puddle_tiles(game, level),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -2040,7 +2029,6 @@ impl Renderer {
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
             show_stars: false,
             inclement: 0.0,
-            wet: 0.0,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
             sky_layout,
             globals_layout,
@@ -2210,7 +2198,6 @@ impl Renderer {
         self.shadows_on = look.shadows;
         self.show_stars = look.stars > 0.0;
         self.inclement = look.inclement;
-        self.wet = look.wet;
     }
 
     /// Сменить лайтмап земли (`ChangeLightmapTexture`).
@@ -4228,8 +4215,6 @@ impl Renderer {
         self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
         // Прежняя и новая карты объёмных облаков и доля новой (№309): набранная за круг карта сменяет их до записи кадра.
         self.globals.vblend = self.vclouds.advance();
-        // Лужи (№319): мокрость и дождь погоды — только с опцией; без неё шейдер земли и дорог прежний.
-        self.globals.puddles = if self.graphics.puddles { [self.wet, self.inclement, self.fog_seconds, 0.0] } else { [0.0; 4] };
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -5020,24 +5005,6 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
         return None;
     }
     Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
-}
-
-/// Лужи (№319): на каких видах тайлов палитры карты стоит вода — бит на номер (до 256, `R8Uint` индекса тайлов). Тип
-/// грунта — как у физики (`Physics::load_soil`): `TilesProps.xml`, свой `type` тайла, неизвестный — трава. Вода стоит
-/// на земле и камне (`GROUND_GENERAL`, `ROCK_GENERAL`: грунт, бетон, асфальт), траву и песок она пропитывает.
-fn puddle_tiles(game: &Game, level: &Level) -> [[u32; 4]; 2] {
-    let mut bits = [[0u32; 4]; 2];
-    let Ok(doc) = crate::formats::xml::load(&game.root.join("data/tiles/TilesProps.xml")) else { return bits };
-    let tiles = doc.child("tiles");
-    for (i, path) in level.tiles.palette.iter().enumerate().take(256) {
-        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let name = file.split('.').next().unwrap_or(file);
-        let kind = tiles.and_then(|ts| ts.children.iter().find(|c| c.name.eq_ignore_ascii_case(name))).and_then(|e| e.attr("type"));
-        if matches!(kind.map(str::trim), Some("GROUND_GENERAL" | "ROCK_GENERAL")) {
-            bits[i / 128][(i / 32) % 4] |= 1 << (i % 32);
-        }
-    }
-    bits
 }
 
 fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
