@@ -661,6 +661,8 @@ pub struct Renderer {
     /// на прошлом кадре.
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
+    /// Центр каждого каскада в прошлом кадре — начало его сетки текселей (`Renderer::cascades`, №313).
+    cascade_anchor: [Option<Vec3>; CASCADES],
     /// Сколько кадров каскад не перерисовывался (№146).
     cascade_age: [u8; CASCADES],
     /// В этом кадре был шаг мира (ставит вызывающий перед `render`, кадр его сбрасывает): положенные по очереди
@@ -1989,6 +1991,7 @@ impl Renderer {
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
+            cascade_anchor: [None; CASCADES],
             cascade_age: [0; CASCADES],
             stepped: false,
             clouds_offset: 0.0,
@@ -3864,7 +3867,7 @@ impl Renderer {
 
     /// Матрицы «мир -> карта теней» для каждого каскада: куб вокруг своего куска пирамиды
     /// видимости, смотрящий вдоль солнечных лучей.
-    fn cascades(&self, camera: &Camera, aspect: f32) -> Vec<Mat4> {
+    fn cascades(&mut self, camera: &Camera, aspect: f32) -> Vec<Mat4> {
         let forward = camera.forward();
         let right = camera.right();
         let up = forward.cross(right);
@@ -3886,10 +3889,17 @@ impl Renderer {
             }
             let mut center = corners.iter().sum::<Vec3>() / 8.0;
             let radius = corners.iter().map(|c| c.distance(center)).fold(0.0f32, f32::max).ceil();
-            // Центр привязан к сетке текселей карты: иначе при движении камеры тени дрожат.
+            // Центр привязан к сетке текселей карты: иначе при движении камеры тени дрожат. Сетка отсчитывается от прежнего
+            // центра каскада, а не от начала мира (№313): солнце в постоянной смене суток поворачивает оси карты каждый
+            // кадр, и проекция начала мира (за километры) уезжала на текселя за кадр — сетка прыгала под всеми краями
+            // теней. От прежнего центра (он в пределах каскада) поворот сдвигает предметы плавно, на доли текселя, а при
+            // неподвижном солнце сетка, как и раньше, неподвижна в мире: центр шагает только целыми текселями.
             let texel = radius * 2.0 / SHADOW_SIZE as f32;
-            let (x, y) = (center.dot(light_right), center.dot(light_up));
-            center += light_right * ((x / texel).floor() * texel - x) + light_up * ((y / texel).floor() * texel - y);
+            let base = self.cascade_anchor[i].unwrap_or(Vec3::ZERO);
+            let d = center - base;
+            let (x, y) = (d.dot(light_right), d.dot(light_up));
+            center = base + light_right * ((x / texel).floor() * texel) + light_up * ((y / texel).floor() * texel) + dir * d.dot(dir);
+            self.cascade_anchor[i] = Some(center);
             let eye = center - dir * (radius + SHADOW_PULLBACK);
             let view = Mat4::look_to_lh(eye, dir, light_up);
             let proj = Mat4::orthographic_lh(-radius, radius, -radius, radius, 0.0, radius * 2.0 + SHADOW_PULLBACK);
