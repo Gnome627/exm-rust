@@ -63,14 +63,14 @@ mod tests {
             wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             super::super::froxel::layout_entry(),
-            // Свет фонарей в воздухе (`air_glow`, №230) — источники и их тени; источников нет, не читаются.
-            wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT,
+            // Свет фонарей в воздухе (`air_glow`, №230) — источники и их тени; источников нет, не читаются. Туман частиц
+            // считается по вершине (№317) — и привязки видны вершине.
+            wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
-            super::super::lights::layout_entries()[0],
-            super::super::lights::layout_entries()[1],
-            super::super::lights::layout_entries()[2],
-            super::super::lights::layout_entries()[3],
-        ] });
+        ].into_iter().chain(super::super::lights::layout_entries().map(|mut e| {
+            e.visibility |= wgpu::ShaderStages::VERTEX;
+            e
+        })).collect::<Vec<_>>() });
         let mut globals: super::super::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = glam::Mat4::IDENTITY.to_cols_array_2d();
         globals.ambient = [1.0; 4];
