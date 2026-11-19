@@ -1926,6 +1926,26 @@ mod tests {
         assert!(f.vertices.iter().all(|v| v.shader == LENS_SHADER));
     }
 
+    /// Модель каждой системы `ModelPS` находится (№315, #121): гильзы записаны путём к `.gam`, а не id `animmodels.xml`,
+    /// и рендер молча их не рисовал.
+    #[test]
+    fn model_particles_find_their_models() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut ps = Particles::new(&game, None, None);
+        let ids: Vec<String> = ps.files.keys().cloned().collect();
+        let mut shells = 0;
+        for id in &ids {
+            let Some(s) = ps.system(&game, id) else { continue };
+            let sys = &ps.systems[s];
+            if sys.class != Class::Model || sys.model.is_empty() {
+                continue;
+            }
+            assert!(game.model_file(&sys.model).is_some(), "{id}: модель {} не найдена", sys.model);
+            shells += id.starts_with("PS_SHELL") as usize;
+        }
+        assert!(shells > 10, "систем гильз {shells}");
+    }
+
     /// Все системы игры читаются; взрыв выпускает частицы, они стареют и пропадают, вершины строятся.
     #[test]
     fn systems_load_and_live() {
