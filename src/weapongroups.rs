@@ -1,12 +1,16 @@
 //! Группы оружия (`WeaponGroupManager`, `WeaponGroup` — `uimisc/weapongroup.cpp`): пять групп орудий машины
 //! игрока по гнёздам. Группа стреляет, пока нажат её импульс (`IM_CAR_FIRE_0`…`4`) или `IM_CAR_FIRE_ALL`
 //! (`WeaponGroup::CanFire`); орудие вне групп не стреляет. Новое орудие встаёт в группу по своему типу
-//! (`GetDefaultWeaponGroupIdForWeapon`), снятое уходит из групп (`ValidateWeaponGroups`). Скрипты запоминают
+//! (`GetDefaultWeaponGroupIdForWeapon`), снятое уходит из групп (`ValidateWeaponGroups`). Отступление (решение
+//! пользователя 19.11.2026, #88): гнездо помнит свою последнюю группу (`remembered`), и орудие, вставшее в него снова
+//! (сняли и поставили, сменили кабину, кузов или машину), идёт в неё, а не по типу — у оригинала выбор игрока
+//! пропадал с каждым снятием. Скрипты запоминают
 //! группы перед тем, как отнять машину, и возвращают после (`SaveWeaponGroups`, `RestoreWeaponGroups`). Группы
-//! пишутся в раздел `GUI` сейва (`WeaponGroupManager`: `CurrentWeaponGroups`, `SavedWeaponGroups`).
+//! пишутся в раздел `GUI` сейва (`WeaponGroupManager`: `CurrentWeaponGroups`, `SavedWeaponGroups` и свой
+//! `RememberedWeaponGroups` — оригинал читает только первые два по имени и его пропустит).
 
 use crate::formats::xml::Element;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Групп всего (`GetWeaponGroupsMaxCount`).
 pub const GROUPS: usize = 5;
@@ -20,6 +24,8 @@ pub struct WeaponGroups {
     pub groups: [BTreeSet<String>; GROUPS],
     /// Запомненные скриптом группы (`m_savedWeaponGroups`).
     pub saved: Option<[BTreeSet<String>; GROUPS]>,
+    /// Последняя группа каждого гнезда, где стояло орудие (#88): снятие орудия её не стирает.
+    pub remembered: BTreeMap<String, usize>,
     /// Растёт с каждой сменой (`UM_WEAPONGROUP_CHANGED`): окна перерисовывают подписи.
     pub version: u64,
 }
@@ -61,6 +67,7 @@ impl WeaponGroups {
         if self.groups[target].insert(slot.to_string()) {
             self.version += 1;
         }
+        self.remembered.insert(slot.to_string(), target);
         true
     }
 
@@ -83,7 +90,8 @@ impl WeaponGroups {
         }
         for g in guns {
             if self.group_of(g).is_none() {
-                self.add(catalog, g, None, true);
+                let group = self.remembered.get(g).copied();
+                self.add(catalog, g, group, true);
             }
         }
     }
@@ -97,8 +105,18 @@ impl WeaponGroups {
     pub fn restore(&mut self, catalog: &crate::repository::Catalog, guns: &[String]) {
         let Some(saved) = self.saved.clone() else { return };
         self.groups = saved;
+        self.remember_current();
         self.version += 1;
         self.validate(catalog, guns);
+    }
+
+    /// Группы, где сейчас стоят орудия, — в память гнёзд.
+    fn remember_current(&mut self) {
+        for (i, g) in self.groups.iter().enumerate() {
+            for slot in g {
+                self.remembered.insert(slot.clone(), i);
+            }
+        }
     }
 
     /// `WeaponGroupManager::SaveToXml`.
@@ -116,6 +134,13 @@ impl WeaponGroups {
         if let Some(s) = &self.saved {
             m.children.push(groups("SavedWeaponGroups", s));
         }
+        let mut memory: [BTreeSet<String>; GROUPS] = Default::default();
+        for (slot, &g) in &self.remembered {
+            if g < GROUPS {
+                memory[g].insert(slot.clone());
+            }
+        }
+        m.children.push(groups("RememberedWeaponGroups", &memory));
         m
     }
 
@@ -130,7 +155,15 @@ impl WeaponGroups {
             }
             Some(out)
         };
-        WeaponGroups { groups: read("CurrentWeaponGroups").unwrap_or_default(), saved: read("SavedWeaponGroups"), version: 1 }
+        let mut out = WeaponGroups { groups: read("CurrentWeaponGroups").unwrap_or_default(), saved: read("SavedWeaponGroups"), version: 1, ..Default::default() };
+        // Сейв оригинала и прежних сборок памяти не несёт — она начинается с текущих групп.
+        for (i, g) in read("RememberedWeaponGroups").unwrap_or_default().iter().enumerate() {
+            for slot in g {
+                out.remembered.insert(slot.clone(), i);
+            }
+        }
+        out.remember_current();
+        out
     }
 }
 
@@ -141,14 +174,31 @@ mod tests {
     /// Сейв: текущие и запомненные группы — туда и обратно.
     #[test]
     fn xml_round_trip() {
+        let catalog = crate::repository::Catalog::default();
         let mut g = WeaponGroups::default();
-        g.groups[0].insert("CABIN_SMALL_GUN".into());
-        g.groups[3].insert("BASKET_SIDE_GUN_L".into());
+        g.add(&catalog, "CABIN_SMALL_GUN", Some(0), true);
+        g.add(&catalog, "BASKET_SIDE_GUN_L", Some(3), true);
         g.save();
         g.groups[0].clear();
         let back = WeaponGroups::load_xml(&g.save_xml());
         assert!(back.groups[0].is_empty());
         assert!(back.groups[3].contains("BASKET_SIDE_GUN_L"));
         assert!(back.saved.as_ref().unwrap()[0].contains("CABIN_SMALL_GUN"));
+        assert_eq!(back.remembered.get("CABIN_SMALL_GUN"), Some(&0), "память гнезда едет в сейве");
+    }
+
+    /// #88: снятое орудие уходит из групп, но вставшее в то же гнездо возвращается в выбранную игроком группу, а не
+    /// в группу по типу; память переживает сейв.
+    #[test]
+    fn slot_keeps_group_after_gun_removed() {
+        let catalog = crate::repository::Catalog::default();
+        let mut g = WeaponGroups::default();
+        let slot = "CABIN_SMALL_GUN".to_string();
+        assert!(g.add(&catalog, &slot, Some(3), true));
+        g.validate(&catalog, &[]);
+        assert_eq!(g.group_of(&slot), None, "без орудия гнездо не в группе");
+        let mut g = WeaponGroups::load_xml(&g.save_xml());
+        g.validate(&catalog, std::slice::from_ref(&slot));
+        assert_eq!(g.group_of(&slot), Some(3));
     }
 }
