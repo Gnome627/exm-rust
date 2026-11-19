@@ -50,6 +50,7 @@
 	<string id="gfx.ambient_occlusion" value="Ambient Occlusion" />
 	<string id="gfx.ray_tracing" value="Ray-traced reflections" />
 	<string id="gfx.vol_clouds" value="Volumetric clouds" />
+	<string id="gfx.puddles" value="Rain puddles" />
 	<string id="gfx.shadow_dist" value="Detailed shadows" />
 	<string id="gfx.fps_limit" value="FPS limit" />
 	<string id="gfx.fps_bg" value="In background" />

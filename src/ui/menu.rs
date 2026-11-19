@@ -171,16 +171,17 @@ const GFX_SLOTS: [(&str, &str, &str); 9] = [
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
 /// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, объёмные облака (№226, только флажок) и
 /// Ground Ambient и затенение окружения (№307) — под тенями от облаков, трассировка отражений (№209, только флажок — `NO_SLIDER`) — под «Отражениями»,
-/// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
-const INLINE_ROWS: [(&str, &str); 6] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("Ao", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path")];
-const CHECK_ROWS: [&str; 8] = ["Ambient", "Ao", "GodRays", "ShadowDist", "RayTrace", "VolClouds", "FpsLimit", "FpsBg"];
+/// сумеречные лучи — под «Солнцем», лужи (№319, только флажок) — под «Качеством воды». Ограничитель кадров — не здесь,
+/// а под разрешением (`SCREEN_ROWS`).
+const INLINE_ROWS: [(&str, &str); 7] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("Ao", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("Puddles", "exm_water"), ("GodRays", "exm_sun_path")];
+const CHECK_ROWS: [&str; 9] = ["Ambient", "Ao", "GodRays", "ShadowDist", "RayTrace", "VolClouds", "Puddles", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// Строки `CHECK_ROWS` только с ползунком.
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
 /// Строки `CHECK_ROWS` только с флажком.
-const NO_SLIDER: [&str; 2] = ["RayTrace", "VolClouds"];
+const NO_SLIDER: [&str; 3] = ["RayTrace", "VolClouds", "Puddles"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -1384,7 +1385,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("VolClouds", tr("gfx.vol_clouds")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("RayTrace", tr("gfx.ray_tracing")), ("VolClouds", tr("gfx.vol_clouds")), ("Puddles", tr("gfx.puddles")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1551,6 +1552,7 @@ impl Menu {
             // Без лучей у видеокарты флажок погашен и снят.
             ("RayTrace", tr("gfx.ray_tracing"), g.ray_traced(), 0, crate::graphics::ray_tracing_supported(), (0, 0), ""),
             ("VolClouds", tr("gfx.vol_clouds"), g.vol_clouds, 0, true, (0, 0), ""),
+            ("Puddles", tr("gfx.puddles"), g.puddles, 0, true, (0, 0), ""),
             ("FpsLimit", tr("gfx.fps_limit"), g.fps_on, g.fps, true, (min, max), ""),
             ("FpsBg", tr("gfx.fps_bg"), g.bg_on, g.bg_fps, true, (min, max), ""),
         ];
@@ -2471,6 +2473,7 @@ impl Menu {
             "checkAo" => self.settings.graphics.ao = on,
             "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => self.settings.graphics.vol_clouds = on,
+            "checkPuddles" => self.settings.graphics.puddles = on,
             "checkRayTrace" => {
                 self.settings.graphics.ray_tracing = on;
                 self.update_fps_rows();
