@@ -72,7 +72,12 @@ pub struct UiPass {
     /// Спрайты на ближайший кадр и размер пространства интерфейса.
     pub sprites: Vec<Sprite>,
     pub space: (f32, f32),
+    /// Текстура кадра ролика (`CTextureRenderer`): спрайт `VIDEO_SPRITE`. Здесь, а не в рендере карты: ролики
+    /// запуска идут до загрузки меню (№314), когда рендера ещё нет.
+    video: Option<wgpu::Texture>,
 }
+
+const VIDEO_SPRITE: &str = "video:frame";
 
 const SHADER: &str = r#"
 struct VsOut {
@@ -159,7 +164,43 @@ impl UiPass {
         });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space() }
+        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(), video: None }
+    }
+
+    /// Кадр ролика `w`×`h` RGBA — в текстуру `VIDEO_SPRITE` (`mVideoPlayer::Update`: спрайт во всё пространство интерфейса).
+    pub fn video_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, rgba: &[u8]) {
+        let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        if self.video.as_ref().is_none_or(|t| t.size() != extent) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let bind = self.bind_view(device, &tex.create_view(&Default::default()));
+            self.gpu.insert(PathBuf::from(VIDEO_SPRITE), bind);
+            self.video = Some(tex);
+        }
+        let Some(tex) = self.video.as_ref() else { return };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            extent,
+        );
+    }
+
+    /// Спрайты кадра ролика: чёрный фон и кадр во всё пространство интерфейса.
+    pub fn video_sprites(&mut self) {
+        let (w, h) = self.space;
+        self.sprites = vec![
+            Sprite { texture: None, rect: crate::ui::Rect::new(0.0, 0.0, w, h), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFF00_0000, quad: None },
+            Sprite { texture: Some(PathBuf::from(VIDEO_SPRITE)), rect: crate::ui::Rect::new(0.0, 0.0, w, h), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFFFF_FFFF, quad: None },
+        ];
     }
 
     /// Привязка текстуры с видеокарты для спрайтов (`gpu`).
