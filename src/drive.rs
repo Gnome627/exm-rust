@@ -6174,6 +6174,7 @@ impl Drive {
             wander_teams: &self.wander_teams,
             teams: &sh.teams,
             weather: self.weather.as_ref().map(|w| (w.kind().name.clone(), w.day_time)),
+            wetness: self.weather.as_ref().map(|w| w.wet()),
         }
     }
 
@@ -7790,6 +7791,7 @@ impl Drive {
             shadow_presence: w.shadow_presence(),
             lamp_glow: w.lamp_glow(),
             inclement: w.rain().map_or(0.0, |(_, share)| share),
+            wet: w.wet(),
         });
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
         // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
