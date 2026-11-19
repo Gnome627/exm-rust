@@ -36,6 +36,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_antialiasing.1", "MSAA 2x"),
     ("exm_antialiasing.2", "MSAA 4x"),
     ("exm_antialiasing.3", "MSAA 8x"),
+    ("exm_antialiasing.4", "FXAA"),
     ("exm_bloom", "Блум"),
     ("exm_bloom.0", "Выкл"),
     ("exm_bloom.1", "Низкий"),

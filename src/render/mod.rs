@@ -4262,7 +4262,8 @@ impl Renderer {
         let post_frame = self.post_frame;
         let post_on = post_frame.any();
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
-        let grade_on = (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
+        let fxaa = self.graphics.fxaa();
+        let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -4663,7 +4664,7 @@ impl Renderer {
             }
         }
         if grade_on {
-            self.grade.draw(&self.queue, &mut encoder, target, gamma);
+            self.grade.draw(&self.queue, &mut encoder, target, gamma, fxaa);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "яркость");
             }
