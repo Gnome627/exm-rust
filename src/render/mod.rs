@@ -167,6 +167,8 @@ struct Globals {
     ao_forward: [f32; 4],
     /// x — сила затенения (0 — карты нет или проход с другой камерой).
     ao: [f32; 4],
+    /// Объёмные облака (№309, `VClouds::advance`): x — доля новой карты на куполе, y, z — слои прежней и новой.
+    vblend: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -659,6 +661,8 @@ pub struct Renderer {
     /// на прошлом кадре.
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
+    /// Центр каждого каскада в прошлом кадре — начало его сетки текселей (`Renderer::cascades`, №313).
+    cascade_anchor: [Option<Vec3>; CASCADES],
     /// Сколько кадров каскад не перерисовывался (№146).
     cascade_age: [u8; CASCADES],
     /// В этом кадре был шаг мира (ставит вызывающий перед `render`, кадр его сбрасывает): положенные по очереди
@@ -824,8 +828,6 @@ pub struct Renderer {
     pub stats: Stats,
     /// Интерфейс поверх кадра.
     pub ui: ui::UiPass,
-    /// Текстура кадра ролика (`CTextureRenderer`): спрайт интерфейса `video:frame`.
-    video_tex: Option<wgpu::Texture>,
     /// Частицы эффектов (`ParticlesServer`), их проход и подвижные модели частиц (`ModelPS`) по модели.
     pub particles: crate::particles::Particles,
     particle_pass: particles::ParticlePass,
@@ -934,9 +936,6 @@ fn sample_counts(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Vec<u32> {
         }))
         .collect()
 }
-
-/// Имя спрайта кадра ролика.
-const VIDEO_SPRITE: &str = "video:frame";
 
 fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &dds::Texture) -> wgpu::TextureView {
     let format = match tex.format {
@@ -1533,6 +1532,7 @@ impl Renderer {
             ao_camera: [0.0; 4],
             ao_forward: [0.0, 0.0, 1.0, 0.0],
             ao: [0.0; 4],
+            vblend: [1.0, 0.0, 0.0, 0.0],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1683,7 +1683,7 @@ impl Renderer {
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
-            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2, float)],
+            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2Array, float)],
         });
         let mut clouds_view = None;
         let sky = clouds_tex.and_then(|(_, loaded)| match loaded {
@@ -1986,6 +1986,7 @@ impl Renderer {
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
+            cascade_anchor: [None; CASCADES],
             cascade_age: [0; CASCADES],
             stepped: false,
             clouds_offset: 0.0,
@@ -2096,7 +2097,6 @@ impl Renderer {
             refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
-            video_tex: None,
             particles: {
                 crate::loading::put(0, "Loading+ParticlesServer");
                 let mut p = crate::particles::Particles::new(game, Some(&game.root.join("data/maps").join(&level.name)), Some(crate::particles::Ground::new(level)));
@@ -2285,6 +2285,8 @@ impl Renderer {
         self.cloud_maps = (map, prev_map);
         self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
         self.cloud_paths = (Some(path.to_path_buf()), if fade { self.cloud_paths.0.clone() } else { Some(path.to_path_buf()) });
+        // Набираемая карта объёмных облаков — заново по новым картам покрытия (№309).
+        self.vclouds.restart();
         self.globals.clouds[2] = dome_height;
         self.rebuild_globals_bind();
         let prev = self.clouds_view.clone().filter(|_| fade).unwrap_or_else(|| view.clone());
@@ -2321,6 +2323,7 @@ impl Renderer {
         let prev = prev.unwrap_or_else(|| cur.clone());
         self.cloud_maps = (cur.0, prev.0);
         self.cloud_skies = (cur.1, prev.1);
+        self.vclouds.restart();
         self.rebuild_globals_bind();
     }
 
@@ -2727,6 +2730,13 @@ impl Renderer {
                     a.clips.set_next(action, next);
                 }
             }
+        }
+    }
+
+    /// `SetNextForAnimation` расстановки, уже вынутой в подвижную (`set_placement_action`); ещё в статике — ничего.
+    pub fn set_placement_next(&mut self, placement: usize, action: usize, next: Option<usize>) {
+        if let Some(&handle) = self.placement_dynamic.get(&placement) {
+            self.set_dynamic_next(handle, action, next);
         }
     }
 
@@ -3554,40 +3564,14 @@ impl Renderer {
         self.tracers.extend(segments.take(MAX_TRACERS));
     }
 
-    /// Кадр ролика `w`×`h` RGBA — в текстуру `video:frame` (`mVideoPlayer::Update`: спрайт во всё пространство интерфейса).
+    /// Кадр ролика `w`×`h` RGBA — в текстуру ролика прохода интерфейса (`UiPass::video_frame`).
     pub fn video_frame(&mut self, w: u32, h: u32, rgba: &[u8]) {
-        let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        if self.video_tex.as_ref().is_none_or(|t| t.size() != extent) {
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("video"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let bind = self.ui.bind_view(&self.device, &tex.create_view(&Default::default()));
-            self.ui.gpu.insert(PathBuf::from(VIDEO_SPRITE), bind);
-            self.video_tex = Some(tex);
-        }
-        let Some(tex) = self.video_tex.as_ref() else { return };
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            rgba,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-            extent,
-        );
+        self.ui.video_frame(&self.device, &self.queue, w, h, rgba);
     }
 
     /// Спрайты кадра ролика: чёрный фон и кадр во всё пространство интерфейса.
     pub fn video_sprites(&mut self) {
-        let (w, h) = self.ui.space;
-        self.ui.sprites = vec![
-            crate::ui::Sprite { texture: None, rect: crate::ui::Rect::new(0.0, 0.0, w, h), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFF00_0000, quad: None },
-            crate::ui::Sprite { texture: Some(PathBuf::from(VIDEO_SPRITE)), rect: crate::ui::Rect::new(0.0, 0.0, w, h), uv: [0.0, 0.0, 1.0, 1.0], color: 0xFFFF_FFFF, quad: None },
-        ];
+        self.ui.video_sprites();
     }
 
     fn add_dynamic_instance(&mut self, transform: Mat4) -> (wgpu::Buffer, u64) {
@@ -3851,7 +3835,7 @@ impl Renderer {
 
     /// Матрицы «мир -> карта теней» для каждого каскада: куб вокруг своего куска пирамиды
     /// видимости, смотрящий вдоль солнечных лучей.
-    fn cascades(&self, camera: &Camera, aspect: f32) -> Vec<Mat4> {
+    fn cascades(&mut self, camera: &Camera, aspect: f32) -> Vec<Mat4> {
         let forward = camera.forward();
         let right = camera.right();
         let up = forward.cross(right);
@@ -3873,10 +3857,17 @@ impl Renderer {
             }
             let mut center = corners.iter().sum::<Vec3>() / 8.0;
             let radius = corners.iter().map(|c| c.distance(center)).fold(0.0f32, f32::max).ceil();
-            // Центр привязан к сетке текселей карты: иначе при движении камеры тени дрожат.
+            // Центр привязан к сетке текселей карты: иначе при движении камеры тени дрожат. Сетка отсчитывается от прежнего
+            // центра каскада, а не от начала мира (№313): солнце в постоянной смене суток поворачивает оси карты каждый
+            // кадр, и проекция начала мира (за километры) уезжала на текселя за кадр — сетка прыгала под всеми краями
+            // теней. От прежнего центра (он в пределах каскада) поворот сдвигает предметы плавно, на доли текселя, а при
+            // неподвижном солнце сетка, как и раньше, неподвижна в мире: центр шагает только целыми текселями.
             let texel = radius * 2.0 / SHADOW_SIZE as f32;
-            let (x, y) = (center.dot(light_right), center.dot(light_up));
-            center += light_right * ((x / texel).floor() * texel - x) + light_up * ((y / texel).floor() * texel - y);
+            let base = self.cascade_anchor[i].unwrap_or(Vec3::ZERO);
+            let d = center - base;
+            let (x, y) = (d.dot(light_right), d.dot(light_up));
+            center = base + light_right * ((x / texel).floor() * texel) + light_up * ((y / texel).floor() * texel) + dir * d.dot(dir);
+            self.cascade_anchor[i] = Some(center);
             let eye = center - dir * (radius + SHADOW_PULLBACK);
             let view = Mat4::look_to_lh(eye, dir, light_up);
             let proj = Mat4::orthographic_lh(-radius, radius, -radius, radius, 0.0, radius * 2.0 + SHADOW_PULLBACK);
@@ -4222,6 +4213,8 @@ impl Renderer {
         // w — снос облаков ветром, м (`m_cloudsOffset` в метрах): карта облаков — в системе облаков (`vclouds.rs`).
         let vol_shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
         self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
+        // Прежняя и новая карты объёмных облаков и доля новой (№309): набранная за круг карта сменяет их до записи кадра.
+        self.globals.vblend = self.vclouds.advance();
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -4247,7 +4240,8 @@ impl Renderer {
         let post_frame = self.post_frame;
         let post_on = post_frame.any();
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
-        let grade_on = (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
+        let fxaa = self.graphics.fxaa();
+        let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
         lap(1, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -4310,7 +4304,9 @@ impl Renderer {
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
         if vol {
-            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light);
+            let sun = Vec3::from_slice(&self.globals.sun[..3]);
+            let cover = (self.globals.clouds[1], self.globals.blend[0].clamp(0.0, 1.0));
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light, sun, cover);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(6, &mut self.prof);
@@ -4646,7 +4642,7 @@ impl Renderer {
             }
         }
         if grade_on {
-            self.grade.draw(&self.queue, &mut encoder, target, gamma);
+            self.grade.draw(&self.queue, &mut encoder, target, gamma, fxaa);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "яркость");
             }

@@ -1,11 +1,12 @@
 //! Яркость кадра (`graphics::Graphics::brightness`): полноэкранный проход из своей текстуры кадра в цель,
 //! `цвет^(1/гамма)` — темнота поднимается или опускается, белое остаётся белым, без пересвета. Интерфейс рисуется
 //! после прохода и яркости не меняет. На середине ползунка проход не идёт вовсе, и кадр сводится прямо в цель.
+//! Здесь же сглаживание FXAA (№312): один проход на оба, интерфейс он не размывает.
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var scene_sampler: sampler;
-// x — 1/гамма.
+// x — 1/гамма, y — FXAA (1 — вкл).
 @group(0) @binding(2) var<uniform> params: vec4<f32>;
 
 struct VsOut {
@@ -22,9 +23,118 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     return out;
 }
 
+// Сглаживание FXAA (№312, `graphics::Graphics::fxaa`) — FXAA 3.11 Тимоти Лоттеса, пресет «качество 12»: край ищется
+// по яркости, точка сдвигается поперёк края на долю до его конца. Цвет кадра — в гамма-пространстве, как ждёт FXAA.
+// Яркость — зелёный канал (`FXAA_GREEN_AS_LUMA`): крест 3×3 для раннего выхода — двумя `textureGather` вместо пяти
+// выборок (большинство точек выходит на нём).
+fn at(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(scene, scene_sampler, uv, 0.0).rgb;
+}
+
+fn lum(uv: vec2<f32>) -> f32 {
+    return textureSampleLevel(scene, scene_sampler, uv, 0.0).g;
+}
+
+const STEPS = array<f32, 12>(1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+
+fn fxaa(uv: vec2<f32>, px: vec2<f32>) -> vec3<f32> {
+    // Сбор четвёрки: x — (лево, низ), y — (право, низ), z — (право, верх), w — (лево, верх); v растёт вниз.
+    let a = textureGather(1, scene, scene_sampler, uv - 0.5 * px);
+    let b = textureGather(1, scene, scene_sampler, uv + 0.5 * px);
+    let m = a.y;
+    let n = a.z;
+    let w = a.x;
+    let e = b.z;
+    let s = b.x;
+    let lo = min(m, min(min(n, s), min(e, w)));
+    let hi = max(m, max(max(n, s), max(e, w)));
+    let range = hi - lo;
+    if range < max(0.0312, hi * 0.125) {
+        return at(uv);
+    }
+    let nw = a.w;
+    let se = b.y;
+    let ne = lum(uv + vec2<f32>(px.x, -px.y));
+    let sw = lum(uv + vec2<f32>(-px.x, px.y));
+    let ns = n + s;
+    let we = w + e;
+    let west = nw + sw;
+    let east = ne + se;
+    let north = nw + ne;
+    let south = sw + se;
+    let edge_h = abs(-2.0 * w + west) + abs(-2.0 * m + ns) * 2.0 + abs(-2.0 * e + east);
+    let edge_v = abs(-2.0 * n + north) + abs(-2.0 * m + we) * 2.0 + abs(-2.0 * s + south);
+    let horizontal = edge_h >= edge_v;
+    // Соседи поперёк края: 1 — сверху (слева), 2 — снизу (справа).
+    let l1 = select(w, n, horizontal);
+    let l2 = select(e, s, horizontal);
+    let g1 = l1 - m;
+    let g2 = l2 - m;
+    let first = abs(g1) >= abs(g2);
+    let grad = 0.25 * max(abs(g1), abs(g2));
+    var step = select(px.x, px.y, horizontal);
+    var avg = 0.5 * (l2 + m);
+    if first {
+        step = -step;
+        avg = 0.5 * (l1 + m);
+    }
+    // Вдоль края — в обе стороны, пока перепад яркости не сменится.
+    var mid = uv;
+    if horizontal {
+        mid.y += step * 0.5;
+    } else {
+        mid.x += step * 0.5;
+    }
+    let along = select(vec2<f32>(0.0, px.y), vec2<f32>(px.x, 0.0), horizontal);
+    var uv1 = mid - along;
+    var uv2 = mid + along;
+    var end1 = lum(uv1) - avg;
+    var end2 = lum(uv2) - avg;
+    var done1 = abs(end1) >= grad;
+    var done2 = abs(end2) >= grad;
+    for (var i = 0u; i < 12u && !(done1 && done2); i++) {
+        if !done1 {
+            uv1 -= along * STEPS[i];
+            end1 = lum(uv1) - avg;
+            done1 = abs(end1) >= grad;
+        }
+        if !done2 {
+            uv2 += along * STEPS[i];
+            end2 = lum(uv2) - avg;
+            done2 = abs(end2) >= grad;
+        }
+    }
+    let d1 = select(uv.y - uv1.y, uv.x - uv1.x, horizontal);
+    let d2 = select(uv2.y - uv.y, uv2.x - uv.x, horizontal);
+    let near1 = d1 < d2;
+    let shift = 0.5 - min(d1, d2) / (d1 + d2);
+    // Сдвиг — только если ближний конец края с той же стороны перепада, что и точка.
+    let right = (select(end2, end1, near1) < 0.0) != (m < avg);
+    var offset = select(0.0, shift, right);
+    // Ступени тоньше точки — по средней 3×3.
+    let mean = (2.0 * (ns + we) + west + east) / 12.0;
+    let sub1 = clamp(abs(mean - m) / range, 0.0, 1.0);
+    let sub2 = (-2.0 * sub1 + 3.0) * sub1 * sub1;
+    offset = max(offset, sub2 * sub2 * 0.75);
+    var out = uv;
+    if horizontal {
+        out.y += offset * step;
+    } else {
+        out.x += offset * step;
+    }
+    return at(out);
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(scene, scene_sampler, in.uv).rgb;
+    let px = 1.0 / vec2<f32>(textureDimensions(scene));
+    let uv = in.clip.xy * px;
+    var c: vec3<f32>;
+    if params.y > 0.5 {
+        c = fxaa(uv, px);
+    } else {
+        c = at(uv);
+    }
     return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(params.x)), 1.0);
 }
 "#;
@@ -83,8 +193,8 @@ impl GradePass {
             multiview: None,
             cache: None,
         });
-        // Кадр того же размера, что цель: выборка точка в точку.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        // Кадр того же размера, что цель: в серединах точек линейная выборка — точка в точку; FXAA берёт и между ними.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("grade"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let scene = scene_texture(device, format, width, height);
         let bind = Self::bind(device, &layout, &scene, &sampler, &params);
@@ -108,9 +218,9 @@ impl GradePass {
         self.bind = Self::bind(device, &self.layout, &self.scene, &self.sampler, &self.params);
     }
 
-    /// Кадр из `scene` — в `target` с гаммой `gamma`.
-    pub fn draw(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, gamma: f32) {
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[1.0 / gamma, 0.0, 0.0, 0.0]));
+    /// Кадр из `scene` — в `target` с гаммой `gamma`, со сглаживанием FXAA при `fxaa`.
+    pub fn draw(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, gamma: f32, fxaa: bool) {
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[1.0 / gamma, fxaa as u32 as f32, 0.0, 0.0]));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("grade"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],

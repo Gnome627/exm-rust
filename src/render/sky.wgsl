@@ -5,7 +5,7 @@
 // Прежние облака в плавной смене времени суток: смешиваются с новыми по доле `blend.x`.
 @group(1) @binding(2) var clouds_prev: texture_2d<f32>;
 // Объёмные облака (№226, `vclouds.rs`): кадр облаков в полкадра — rgb свет облаков, a — доля неба за ними.
-@group(1) @binding(3) var clouds_vol: texture_2d<f32>;
+@group(1) @binding(3) var clouds_vol: texture_2d_array<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -72,7 +72,9 @@ fn vol_clouds(in: VsOut) -> vec4<f32> {
         let r = length(d.xz) * t;
         if (t > 0.0 && r < g.vclouds.w) {
             let p = g.camera.xz + d.xz * t + vec2<f32>(g.vsky.w);
-            c = textureSampleLevel(clouds_vol, clouds_sampler, p / g.vclouds.z, 0.0);
+            // Прежняя и новая карты (№309): купол переходит с одной на другую за круг пересчёта — без полос и скачков.
+            let uv = p / g.vclouds.z;
+            c = mix(textureSampleLevel(clouds_vol, clouds_sampler, uv, i32(g.vblend.y), 0.0), textureSampleLevel(clouds_vol, clouds_sampler, uv, i32(g.vblend.z), 0.0), g.vblend.x);
             // Карта — в долях цвета неба (№248): нынешний цвет со вспышкой молнии ложится на все облака разом.
             c = vec4<f32>(c.rgb * g.sky.rgb, c.a);
             // К краю круга облака тают в чистое небо: слой выше купола, и его край виден раньше, чем купол растворится

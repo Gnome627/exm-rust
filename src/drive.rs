@@ -219,6 +219,12 @@ struct Gun {
     muzzle: usize,
     tracer: u32,
     volley: u32,
+    /// Очередь целей залповой ракетной установки (`RocketVolleyLauncher::m_hadToLaunch`): ставится в начале залпа —
+    /// по ракете на дуло, пока хватает обоймы, — и достреливается по темпу до конца, что бы ни было со спуском и
+    /// врагами; пока она не пуста, идёт залп (`m_bIsVolleyFiring`) и узел держит `MOVE1`.
+    volley_targets: Vec<Who>,
+    /// Модели орудия уже сказано «после `MOVE1` — `STAND1`» (`GunPrototypeInfo::RefreshFromXml`, медленные орудия).
+    slow_next_set: bool,
     /// Анимация узла орудия (`_UpdateNodeFiringAction`): действие узла, жмут ли спуск (`m_bIsFiring`), был ли
     /// выстрел только что и вообще (`m_bJustShot`, `m_bWasShot`); новые действия ждут рендера. За выстрел их бывает
     /// два подряд (`STAND1`, затем `MOVE1`): оригинал ставит оба в одном `Update`, и второй идёт без смеси с прежней
@@ -257,7 +263,7 @@ impl Gun {
         }
     }
     fn new(g: &GunSpec, base: usize, barrel: usize) -> Self {
-        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, recharge_began: false, muzzle: 0, tracer: 0, volley: 0, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO, wear: 1.0 }
+        Gun { spec: g.clone(), base, barrel, alpha: 0.0, beta: 0.0, reachable: true, since_shot: 1e6, shells: g.charge_size, pool: g.pool, charging: None, charge_state_override: None, saved_charge_time: 0.0, recharge_began: false, muzzle: 0, tracer: 0, volley: 0, volley_targets: Vec::new(), slow_next_set: false, node_action: crate::anim::STAND1, is_firing: false, just_shot: false, was_shot: false, pending_action: Vec::new(), pending_elapsed: None, shift: Vec3::ZERO, wear: 1.0 }
     }
 
     /// `SetNodeAction(action, true)` узла орудия и его ствола.
@@ -273,7 +279,7 @@ impl Gun {
         let action = self.node_action;
         let rapid = self.spec.firing_rate > 299.899_99;
         if matches!(self.spec.kind, GunKind::Rocket { volley: true }) {
-            if self.volley > 0 {
+            if !self.volley_targets.is_empty() {
                 if action != crate::anim::MOVE1 {
                     self.set_node_action(crate::anim::MOVE1);
                 }
@@ -394,6 +400,13 @@ impl Gun {
         self.charge_state_override = None;
         self.saved_charge_time = 0.0;
         true
+    }
+
+    /// Медленное орудие (`GunPrototypeInfo::RefreshFromXml`: `m_firingRate <= 299.9`): его модель и ствол играют
+    /// `MOVE1` один раз и встают в `STAND1` (`SetNextForAnimation(AT_MOVE1, 0)`), а не повторяют его по кругу. На этом
+    /// держится залп «Града»: створки открываются, ракеты, створки закрываются — одна анимация на залп.
+    fn slow_anim(&self) -> bool {
+        self.spec.firing_rate <= 299.899_99
     }
 
     /// Можно ли стрелять (`Gun::CanFire`); `durable` — прочность орудия не на нуле.
@@ -1581,6 +1594,15 @@ impl Unit {
         // Действия анимации: орудия (стрельба) — узлу основания и стволу, все по порядку (за выстрел их два:
         // `STAND1`, затем `MOVE1`); оторванные части — гибель (`_CreateSplinterFromSgNode`: `SetNodeAction(DEATH1, true)`).
         for g in &mut self.guns {
+            if g.slow_anim() && !g.slow_next_set {
+                let handles: Vec<usize> = [g.base, g.barrel].iter().filter_map(|&p| self.parts.get(p).and_then(|p| p.handle)).collect();
+                if !handles.is_empty() {
+                    g.slow_next_set = true;
+                    for h in handles {
+                        renderer.set_dynamic_next(h, crate::anim::MOVE1, Some(crate::anim::STAND1));
+                    }
+                }
+            }
             if !g.pending_action.is_empty() {
                 let elapsed = g.pending_elapsed.take();
                 for a in std::mem::take(&mut g.pending_action) {
@@ -3131,6 +3153,9 @@ impl Drive {
             let invisible = self.entities.get(i + 1).copied().flatten().is_some_and(|id| sh.world.invisible.contains(&id));
             let visibility_changed = u.script_hidden != invisible;
             u.script_hidden = invisible;
+            if visibility_changed && invisible {
+                u.guns.iter_mut().for_each(|g| g.volley_targets.clear());
+            }
             u.hidden = frozen || invisible;
             if u.frozen != frozen {
                 u.frozen = frozen;
@@ -4887,11 +4912,38 @@ impl Drive {
             self.gun_mut(who, index).wear = wear;
             let action_dist = self.gun(who, index).spec.action_dist;
             let kind = self.gun(who, index).spec.kind;
-            // Залповая установка и молния сами ищут врагов вокруг.
+            // Залповая установка (в начале залпа) и молния сами ищут врагов вокруг.
+            let volley_idle = self.gun(who, index).volley_targets.is_empty();
             let enemies = match kind {
-                GunKind::Rocket { volley: true } | GunKind::Thunderbolt if firing || self.gun(who, index).volley > 0 => self.enemies_near(who, action_dist, level),
+                GunKind::Rocket { volley: true } if firing && volley_idle && durable => self.enemies_near(who, action_dist, level),
+                GunKind::Thunderbolt if firing => self.enemies_near(who, action_dist, level),
                 _ => Vec::new(),
             };
+            // `RocketVolleyLauncher::Fire`: залп начинается, если его нет, — цель на каждое дуло, пока хватает обоймы:
+            // ближние враги по порядку, а если их меньше дул — случайные из них (`rand()`). Прицел ИИ (`gate`) решает
+            // только начало: дальше залп идёт сам (`Update` → `_TryToLaunch`), как бы ни менялись враги и спуск.
+            if matches!(kind, GunKind::Rocket { volley: true }) && !enemies.is_empty() {
+                let starts = match gate {
+                    Some((point, target)) => self.gun_sees(who, index, owner, point, target),
+                    None => true,
+                };
+                if starts {
+                    let gun = self.gun(who, index);
+                    let count = gun.shells.min(gun.spec.muzzles.len() as u32) as usize;
+                    let mut queue = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let target = match enemies.get(i) {
+                            Some(&w) => w,
+                            None => {
+                                let r = self.script.as_ref().map_or(0, |s| s.shared.borrow_mut().rand.next()) as usize;
+                                enemies[r % enemies.len()]
+                            }
+                        };
+                        queue.push(target);
+                    }
+                    self.gun_mut(who, index).volley_targets = queue;
+                }
+            }
             let locked = match who {
                 Who::Player => self.locked,
                 Who::Turret(t) => self.turrets.iter().find(|x| x.target == t).and_then(|x| x.enemy),
@@ -4907,16 +4959,8 @@ impl Drive {
             let mut trigger = firing;
             match kind {
                 GunKind::Idle => trigger = false,
-                GunKind::Rocket { volley: true } => {
-                    // Залп: по ракете на дуло, пока хватает обоймы; без врагов рядом не начинается.
-                    if gun.volley == 0 && firing && !enemies.is_empty() {
-                        gun.volley = gun.shells.min(gun.spec.muzzles.len() as u32);
-                    }
-                    trigger = gun.volley > 0 && !enemies.is_empty();
-                    if enemies.is_empty() {
-                        gun.volley = 0;
-                    }
-                }
+                // Залп идёт, пока очередь целей не пуста; без врагов рядом он и не начинается (очередь пуста).
+                GunKind::Rocket { volley: true } => trigger = !gun.volley_targets.is_empty(),
                 GunKind::Thunderbolt => trigger = firing && !enemies.is_empty(),
                 // Залп мортир (`MortarVolleyLauncher::Fire`: `_DoFire` на каждое дуло). Отступление (решение пользователя
                 // 28.10.2026): дул стреляет не больше, чем снарядов в обойме. У оригинала стреляют все, и беззнаковая
@@ -4929,13 +4973,14 @@ impl Drive {
                 }
                 _ => {}
             }
-            if let (true, Some((point, target))) = (trigger, gate) {
+            let volley_rockets = matches!(kind, GunKind::Rocket { volley: true });
+            if let (true, false, Some((point, target))) = (trigger, volley_rockets, gate) {
                 trigger = self.gun_sees(who, index, owner, point, target);
             }
             let gun = self.gun_mut(who, index);
             // `Gun::Fire`: спуск жмут, только если стрелять можно — в перезарядке узел уходит в покой (без пламени и
-            // звука выстрела).
-            gun.is_firing = trigger && gun.can_fire(durable);
+            // звука выстрела). Залп ракет стреляет `_DoFire` напрямую: проверка только темпа (обойма на залп хватает).
+            gun.is_firing = trigger && (volley_rockets || gun.can_fire(durable));
             if !gun.is_firing {
                 if gun.spec.salvo {
                     gun.volley = 0;
@@ -4944,6 +4989,8 @@ impl Drive {
             }
             let recoil_axis = gun.recoil_axis(owner);
             let Some((from, dir)) = gun.fire(owner) else { continue };
+            // `_TryToLaunch`: цель выпущенной ракеты уходит из очереди.
+            let volley_target = (volley_rockets && !gun.volley_targets.is_empty()).then(|| gun.volley_targets.remove(0));
             // `Gun::_Shot`: выстрел был только что.
             gun.just_shot = true;
             gun.was_shot = true;
@@ -4953,7 +5000,6 @@ impl Drive {
                 gun.since_shot = 1e6;
             }
             let spec = gun.spec.clone();
-            let salvo_index = gun.volley as usize;
             let gun_id = match self.gun_names.iter().position(|n| *n == spec.prototype) {
                 Some(i) => i,
                 None => {
@@ -5038,7 +5084,7 @@ impl Drive {
                     }
                 }
                 GunKind::Rocket { volley } => {
-                    let target = if volley { enemies.get(salvo_index % enemies.len().max(1)).copied() } else { locked };
+                    let target = if volley { volley_target } else { locked };
                     let drift = owner_velocity;
                     self.projectiles.push(flying(Flight::Rocket { target, radius: spec.shell.turning_radius, launch_dir: dir, circles: 0, angle_limit: spec.angle_limit, drift }, 0.0, spec.shell.fly_time));
                 }
@@ -6639,6 +6685,10 @@ impl Drive {
                     if let Some(u) = who.and_then(|w| self.unit_mut(w)) {
                         u.script_hidden = !show;
                         u.hidden = u.frozen || !show;
+                        // `RocketVolleyLauncher::SetInvisible`: спрятанная установка бросает залп.
+                        if !show {
+                            u.guns.iter_mut().for_each(|g| g.volley_targets.clear());
+                        }
                     }
                     match who {
                         Some(Who::Player) => self.physics.set_car_solid(&self.player.car, show && !self.player.frozen),
@@ -8693,6 +8743,13 @@ impl Drive {
             for a in std::mem::take(&mut turret.gun.pending_action) {
                 renderer.set_placement_action(game, turret.gun.base, a, true);
                 renderer.set_placement_action(game, turret.gun.barrel, a, true);
+                // Узел турели становится подвижной с первым действием — тогда же медленному орудию «после MOVE1 — STAND1».
+                if turret.gun.slow_anim() && !turret.gun.slow_next_set {
+                    turret.gun.slow_next_set = true;
+                    for p in [turret.gun.base, turret.gun.barrel] {
+                        renderer.set_placement_next(p, crate::anim::MOVE1, Some(crate::anim::STAND1));
+                    }
+                }
             }
         }
         for turret in self.turrets.iter().filter(|t| self.target_health[t.target] > 0.0) {

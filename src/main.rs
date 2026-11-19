@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.13.4";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.14.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -750,7 +750,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1859,6 +1859,8 @@ struct App {
     buttons: [bool; 3],
     /// Настоящее время последнего кадра (для меню).
     frame_dt: f32,
+    /// Окно до мира главного меню: ролики запуска (№314).
+    boot: Option<Boot>,
     state: Option<State>,
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
@@ -1911,6 +1913,42 @@ struct App {
     held_input: Vec<WindowEvent>,
 }
 
+/// Окно до мира главного меню (№314): ролики запуска и заставка рисуются своим проходом интерфейса, рендера
+/// карты ещё нет (`InitMedia` → ролики → `StartMainMenu`).
+struct Boot {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    ui: render::ui::UiPass,
+}
+
+impl Boot {
+    /// Показать спрайты прохода (без спрайтов — чёрный кадр).
+    fn present_ui(&mut self) {
+        // Ветка роликов `Resized` не разбирает: устаревшую поверхность (полный экран встал после создания) — заново.
+        let size = self.window.inner_size();
+        if size.width > 0 && size.height > 0 && (size.width, size.height) != (self.config.width, self.config.height) {
+            (self.config.width, self.config.height) = (size.width, size.height);
+            self.surface.configure(&self.device, &self.config);
+        }
+        let Ok(frame) = self.surface.get_current_texture() else { return };
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("boot"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                ..Default::default()
+            });
+        }
+        self.ui.draw(&self.device, &self.queue, &mut encoder, &view);
+        self.queue.submit([encoder.finish()]);
+        frame.present();
+    }
+}
+
 /// Идущий ролик.
 struct Playing {
     video: video::Video,
@@ -1932,7 +1970,9 @@ fn fullscreen_mode(window: &Window, w: u32, h: u32) -> winit::window::Fullscreen
 }
 
 impl App {
-    fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
+    /// `InitMedia`: окно, устройство, меню и звук. Мир меню — потом: ролики запуска (`OnFinishIntroVideoPlaying`),
+    /// по их концу `boot_world` (`StartMainMenu`).
+    fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Boot> {
         // Окно — по настройкам (`r_width`, `r_height`, `r_fullScreen`; полный экран — без рамки на
         // своём мониторе), а `--size` задаёт окно явно.
         let settings = self.settings.take().unwrap_or_else(|| settings::Settings::load(&self.game));
@@ -1962,8 +2002,6 @@ impl App {
         }
         self.audio = Some(audio::Audio::new(&self.game, &menu.settings));
         self.menu = Some(menu);
-        // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`).
-        self.next_intro_video();
         let instance = graphics_instance();
         let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
@@ -1982,29 +2020,87 @@ impl App {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-        let mut renderer = Renderer::new(device, queue, format, config.width, config.height, &self.game, &self.level, self.args.fog)?;
-        print_info(&self.level, Some(&renderer));
-        let drive = Drive::new(&self.game, &self.level, &mut renderer, self.args.car, &self.args.outfit);
-        let mut camera = start_camera(&self.args, &self.level);
-        let mut drive = drive;
-        if let Some(drive) = &mut drive {
-            if self.args.load.is_none() && self.net.as_ref().is_some_and(|n| n.session.is_host()) {
-                drive.net_players = Some(netsave::PlayerStates::default());
+        // Окно сразу чёрное: до первого показанного кадра Windows рисует его белым (№314).
+        let ui = render::ui::UiPass::new(&device, &queue, format);
+        let mut boot = Boot { window, surface, config, device, queue, ui };
+        boot.present_ui();
+        Ok(boot)
+    }
+
+    /// `StartMainMenu` (по концу роликов запуска): мир карты под её заставкой, как `splash_load` при выходе в меню.
+    /// До №314 мир строился в `init` до первого кадра окна, и всё время загрузки на экране был белый прямоугольник.
+    fn boot_world(&mut self) {
+        let Some(boot) = self.boot.take() else { return };
+        match self.build_state(boot) {
+            Ok(state) => {
+                state.window.request_redraw();
+                self.last = Instant::now();
+                self.state = Some(state);
             }
-            drive.skip_intro = self.args.skip_intro.then_some(self.args.car);
-            drive.start_scripts(&self.game, &self.level);
-            drive.run_lua(&self.args.lua);
-            let (pos, target) = drive.chase(0.0, &self.level);
-            camera.pos = pos;
-            camera.look_at(target);
-            (camera.up, camera.zoom, camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(renderer.aspect()));
+            Err(e) => {
+                // Цикла окна здесь нет (зовётся из конца ролика): выход сразу, как ошибка `init`.
+                eprintln!("запуск окна: {e:#}");
+                std::process::exit(1);
+            }
         }
-        if drive.is_none() {
-            show_standing(&self.game, &self.level, &mut renderer, false);
+    }
+
+    fn build_state(&mut self, boot: Boot) -> Result<State> {
+        let Boot { window, surface, mut config, device, queue, ui: _ } = boot;
+        // За ролики окно могло сменить размер (полный экран встаёт не сразу).
+        let size = window.inner_size();
+        if (size.width.max(1), size.height.max(1)) != (config.width, config.height) {
+            (config.width, config.height) = (size.width.max(1), size.height.max(1));
+            surface.configure(&device, &config);
         }
+        render::loader::set_async(false);
+        let main_menu = self.level.name.eq_ignore_ascii_case(&main_menu_level(&self.game));
+        let mut screen = ui::splash::Splash::new(&self.game, &self.level.name, LOAD_STAGES, main_menu).map(|s| ui::splash::Screen::new(s, &device, &queue, config.format));
+        if let Some(s) = screen.as_mut() {
+            s.present(&surface);
+        }
+        let (game, level, args, net) = (&self.game, &self.level, &self.args, &self.net);
+        let built = loading::scope(
+            &mut |p, s| {
+                if let Some(screen) = screen.as_mut() {
+                    screen.put(&surface, p, s);
+                }
+            },
+            || -> Result<_> {
+                let mut renderer = Renderer::new(device, queue, config.format, config.width, config.height, game, level, args.fog)?;
+                print_info(level, Some(&renderer));
+                stage_world();
+                let mut drive = Drive::new(game, level, &mut renderer, args.car, &args.outfit);
+                let mut camera = start_camera(args, level);
+                stage_init();
+                if let Some(drive) = &mut drive {
+                    if args.load.is_none() && net.as_ref().is_some_and(|n| n.session.is_host()) {
+                        drive.net_players = Some(netsave::PlayerStates::default());
+                    }
+                    drive.skip_intro = args.skip_intro.then_some(args.car);
+                    drive.start_scripts(game, level);
+                    drive.run_lua(&args.lua);
+                    let (pos, target) = drive.chase(0.0, level);
+                    camera.pos = pos;
+                    camera.look_at(target);
+                    (camera.up, camera.zoom, camera.fov) = (drive.camera_up, drive.camera_zoom, drive.camera_fov(renderer.aspect()));
+                }
+                if drive.is_none() {
+                    show_standing(game, level, &mut renderer, false);
+                }
+                loading::put(100, "InitWorld");
+                Ok((renderer, drive, camera))
+            },
+        );
+        let (renderer, drive, camera) = built?;
         let free = drive.is_none() || self.args.cam.is_some();
         let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None, sim_job: None, sim_alpha: None })
+    }
+
+    /// Окно: мира ещё нет — окно запуска.
+    fn window(&self) -> Option<&Window> {
+        self.state.as_ref().map(|s| &*s.window).or(self.boot.as_ref().map(|b| &*b.window))
     }
 
     /// Режим игры для раскладки (`GetCurGameMode`, номер в `input::MODES`): главное меню, катсцена, игра.
@@ -2566,6 +2662,9 @@ impl App {
             let file = self.game.config_str(&format!("video{:02}", self.intro_num)).unwrap_or("").to_string();
             self.intro_num += 1;
             self.start_video(&file, true);
+        } else {
+            // `StartMainMenu`.
+            self.boot_world();
         }
     }
 
@@ -2591,6 +2690,13 @@ impl App {
                 state.renderer.render(&view, &state.camera);
                 out.present();
             }
+        } else if let Some(boot) = self.boot.as_mut() {
+            // Ролики запуска: мира и рендера карты ещё нет.
+            if let Some((w, h, f)) = frame {
+                boot.ui.video_frame(&boot.device, &boot.queue, w, h, &f);
+            }
+            boot.ui.video_sprites();
+            boot.present_ui();
         }
         if !going {
             self.stop_video();
@@ -2615,12 +2721,12 @@ impl App {
         self.release_input();
         self.looking = false;
         self.capture(false);
-        if let Some(st) = self.state.as_ref() {
+        if let Some(w) = self.window() {
             // №174: winit на Windows делает Exclusive окном поверх остальных. Alt+Tab
             // передаёт фокус, но без сворачивания другое окно остаётся за игрой.
             // Режим сохраняем: при возврате Windows восстановит то же полное окно.
-            if matches!(st.window.fullscreen(), Some(winit::window::Fullscreen::Exclusive(_))) {
-                st.window.set_minimized(true);
+            if matches!(w.fullscreen(), Some(winit::window::Fullscreen::Exclusive(_))) {
+                w.set_minimized(true);
             }
         }
     }
@@ -2883,11 +2989,13 @@ impl ApplicationHandler for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_none() {
+        if self.state.is_none() && self.boot.is_none() {
             match self.init(event_loop) {
-                Ok(state) => {
+                Ok(boot) => {
+                    self.boot = Some(boot);
                     self.last = Instant::now();
-                    self.state = Some(state);
+                    // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`), по их концу — мир меню.
+                    self.next_intro_video();
                 }
                 Err(e) => {
                     eprintln!("запуск окна: {e:#}");
@@ -2954,8 +3062,8 @@ impl App {
                     let dt = (now - self.last).as_secs_f32().min(0.1);
                     self.last = now;
                     self.video_frame(dt);
-                    if let Some(s) = self.state.as_ref() {
-                        s.window.request_redraw();
+                    if let Some(w) = self.window() {
+                        w.request_redraw();
                     }
                 }
                 WindowEvent::Focused(f) => self.focus_changed(f),
