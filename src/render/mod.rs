@@ -4229,7 +4229,7 @@ impl Renderer {
         // Прежняя и новая карты объёмных облаков и доля новой (№309): набранная за круг карта сменяет их до записи кадра.
         self.globals.vblend = self.vclouds.advance();
         // Лужи (№319): мокрость и дождь погоды — только с опцией; без неё шейдер земли и дорог прежний.
-        self.globals.puddles = if self.graphics.puddles { [self.wet, self.inclement, self.fog_seconds, 0.0] } else { [0.0; 4] };
+        self.globals.puddles = if self.graphics.puddles { [self.wet, self.inclement, self.fog_seconds, puddle_area()] } else { [0.0; 4] };
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -5020,6 +5020,16 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
         return None;
     }
     Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
+}
+
+/// Доля ровной земли с грунтом под лужами при полной мокрости (№319, `puddles.wgsl`). Мало крупных — решение
+/// пользователя 19.11.2026: при 25% и пятнах 6 м (0.0.14.5–0.0.14.6) мелкие лужи были «засилием»; теперь пятна 20 м и
+/// 15%. `EXM_PUDDLE_AREA` — подбор в прогоне.
+pub const PUDDLE_AREA: f32 = 0.15;
+
+fn puddle_area() -> f32 {
+    static AREA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *AREA.get_or_init(|| std::env::var("EXM_PUDDLE_AREA").ok().and_then(|v| v.parse().ok()).map_or(PUDDLE_AREA, |v: f32| v.clamp(0.0, 0.3)))
 }
 
 /// Лужи (№319): на каких видах тайлов палитры карты стоит вода — бит на номер (до 256, `R8Uint` индекса тайлов). Тип
