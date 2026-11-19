@@ -219,7 +219,19 @@ impl Game {
     }
 
     pub fn model_file(&self, id: &str) -> Option<PathBuf> {
-        self.models.get(&id.to_ascii_lowercase()).map(|f| self.resolve(f))
+        if let Some(f) = self.models.get(&id.to_ascii_lowercase()) {
+            return Some(self.resolve(f));
+        }
+        // Имя — путь к файлу модели (`<Model Name>` систем частиц `ModelPS`: гильзы `data\models\ammo\*.gam`, №315):
+        // оригинал грузит его `AnimatedModel::Load(m_PartsModelName)` прямо по пути, без `animmodels.xml`.
+        let path = id.trim();
+        if path.to_ascii_lowercase().ends_with(".gam") {
+            let file = self.resolve(path);
+            if file.is_file() {
+                return Some(file);
+            }
+        }
+        None
     }
 
     /// Где лежит текстура модели: по общему списку, иначе рядом с файлом модели.

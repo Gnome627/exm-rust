@@ -80,6 +80,10 @@ pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 /// [`Graphics::antialiasing`] для FXAA (№312): сцена без MSAA, сглаживает проход яркости (`render/grade.rs`).
 pub const FXAA: u32 = 0;
 
+/// [`Graphics::antialiasing`] для «MSAA 2x + FXAA» (№316, пользователь 19.11.2026: один FXAA рвёт провода и тонкое —
+/// они уже точки, края у них FXAA не найдёт): сцена с 2 выборками, после неё — тот же FXAA прохода яркости.
+pub const FXAA_MSAA2: u32 = 3;
+
 /// Числа выборок, которые видеокарта умеет для всех целей сцены (цвет кадра и глубина). Пока устройства нет (тесты,
 /// меню до окна) — гарантированные WebGPU 1 и 4.
 static SUPPORTED_SAMPLES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -245,11 +249,27 @@ pub const CHOICES: &[Choice] = &[
     Choice {
         key: "exm_antialiasing",
         text: "exm_antialiasing",
-        // FXAA (№312) — последним: номер значения пишется в настройки, прежние номера не сдвигаются.
-        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x", "FXAA"],
-        get: |g| if g.antialiasing == FXAA { SAMPLE_COUNTS.len() } else { SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2) },
-        set: |g, i| g.antialiasing = SAMPLE_COUNTS.get(i).copied().unwrap_or(FXAA),
-        allowed: |i| SAMPLE_COUNTS.get(i).is_none_or(|n| supported_samples().contains(n)),
+        // FXAA (№312) и «MSAA 2x + FXAA» (№316) — последними: номер значения пишется в настройки, прежние номера не
+        // сдвигаются.
+        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x", "FXAA", "MSAA 2x + FXAA"],
+        get: |g| match g.antialiasing {
+            FXAA => SAMPLE_COUNTS.len(),
+            FXAA_MSAA2 => SAMPLE_COUNTS.len() + 1,
+            n => SAMPLE_COUNTS.iter().position(|&m| m == n).unwrap_or(2),
+        },
+        set: |g, i| {
+            g.antialiasing = match i {
+                i if i < SAMPLE_COUNTS.len() => SAMPLE_COUNTS[i],
+                i if i == SAMPLE_COUNTS.len() => FXAA,
+                _ => FXAA_MSAA2,
+            }
+        },
+        // «MSAA 2x + FXAA» без 2 выборок у видеокарты — тот же FXAA: не показывать.
+        allowed: |i| match i {
+            i if i < SAMPLE_COUNTS.len() => supported_samples().contains(&SAMPLE_COUNTS[i]),
+            i if i == SAMPLE_COUNTS.len() => true,
+            _ => supported_samples().contains(&2),
+        },
     },
     Choice {
         key: "exm_filtering",
@@ -332,13 +352,14 @@ impl Graphics {
         self.water != Water::Original
     }
 
-    /// Сглаживание FXAA вместо MSAA.
+    /// Сглаживание FXAA — одно или поверх MSAA 2x.
     pub fn fxaa(&self) -> bool {
-        self.antialiasing == FXAA
+        matches!(self.antialiasing, FXAA | FXAA_MSAA2)
     }
 
     pub fn samples(&self) -> u32 {
-        supported_samples().iter().copied().filter(|&n| n <= self.antialiasing).max().unwrap_or(1)
+        let want = if self.antialiasing == FXAA_MSAA2 { 2 } else { self.antialiasing };
+        supported_samples().iter().copied().filter(|&n| n <= want).max().unwrap_or(1)
     }
 
     /// Предел кадров в секунду для окна в фокусе или в фоне; `None` — без ограничения. «В фоне» действует сама по
@@ -501,6 +522,12 @@ mod tests {
         let mut h = Graphics::default();
         h.apply_param("exm_antialiasing", "4");
         assert!(h.fxaa() && !Graphics::default().fxaa());
+        // «MSAA 2x + FXAA» (№316) — номер 5; без 2 выборок у видеокарты (тут «умеет» 1 и 4) спрятан и рисуется FXAA.
+        let mut m = Graphics::default();
+        m.apply_param("exm_antialiasing", "5");
+        assert!(m.fxaa() && m.samples() == 1 && (aa.get)(&m) == 5);
+        assert!(m.attrs().contains("exm_antialiasing=\"5\""));
+        assert!(!(aa.allowed)(5));
     }
 
     /// Ограничитель кадров (issue #26): выключен — без предела; «В фоне» — вне фокуса, и без основного (№146);

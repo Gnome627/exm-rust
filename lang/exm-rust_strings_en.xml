@@ -21,6 +21,7 @@
 	<string id="exm_antialiasing.2" value="MSAA 4x" />
 	<string id="exm_antialiasing.3" value="MSAA 8x" />
 	<string id="exm_antialiasing.4" value="FXAA" />
+	<string id="exm_antialiasing.5" value="MSAA 2x + FXAA" />
 	<string id="exm_bloom" value="Bloom" />
 	<string id="exm_bloom.0" value="Off" />
 	<string id="exm_bloom.1" value="Low" />
