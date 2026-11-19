@@ -352,6 +352,8 @@ pub struct Snapshot<'a> {
     pub zones: Vec<(String, (f32, f32, bool))>,
     /// Погода и время суток.
     pub weather: Option<(String, usize)>,
+    /// Мокрость земли (лужи, №319) — своим атрибутом `ExmWetness` узла `WeatherState`.
+    pub wetness: Option<f32>,
     /// Кто внутри локаций (`Location::m_idsWasInside`): локация, объект.
     pub inside: std::collections::HashSet<(i32, i32)>,
 }
@@ -1145,7 +1147,12 @@ pub fn write(s: &Snapshot, dir: &Path, name: &str, screenshot: Option<(&[u8], u3
     app.add(Element::new("Player")).set("CameraMode", 2).set("DesiredDistance", format!("{:.3}", s.desired_distance));
     g.children.push(time_node("GameTime", s.world.time.ms, s.world.time.ms0));
     if let Some((w, dt)) = &s.weather {
-        g.add(Element::new("WeatherState")).set("WeatherName", w).set("DayTime", dt);
+        let node = g.add(Element::new("WeatherState")).set("WeatherName", w).set("DayTime", dt);
+        // Лужи (№319, решение пользователя 19.11.2026): свой атрибут — оригинал читает узел по именам
+        // (`LoadWeatherStateFromXMLNode`: только `WeatherName`, `DayTime`) и его не заметит.
+        if let Some(wet) = s.wetness {
+            node.set("ExmWetness", format!("{wet:.3}"));
+        }
     }
     s.world.stats.save_xml(g.add(Element::new("Statistics")));
     xml::save(&g, &maps.join("currentmap.xml"))?;
@@ -1170,6 +1177,8 @@ pub struct Loaded {
     pub quests: Option<Element>,
     pub time: (i64, i64),
     pub weather: Option<(String, usize)>,
+    /// Мокрость земли (`ExmWetness`, №319); нет — сейв оригинала или до луж: по погоде сейва.
+    pub wetness: Option<f32>,
     /// Посещённые карты (`<карта>.xml`): имя и сцена.
     pub visited: Vec<(String, Element)>,
     /// Камера (`Application/Camera`): рыск и тангаж движка, радианы.
@@ -1191,6 +1200,7 @@ pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
     let num = |e: Option<&Element>, a: &str| e.and_then(|e| e.attr(a)).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
     let gt = g.child("GameTime");
     let weather = g.child("WeatherState").map(|w| (w.attr("WeatherName").unwrap_or("").to_string(), num(Some(w), "DayTime") as usize));
+    let wetness = g.child("WeatherState").and_then(|w| w.attr_f32("ExmWetness")).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
     let mut visited = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
@@ -1205,7 +1215,7 @@ pub fn read(dir: &Path) -> anyhow::Result<Loaded> {
     }
     let camera = g.child("Application").and_then(|a| a.child("Camera")).and_then(|c| Some((-c.attr_f32("RotYaw")?, c.attr_f32("RotPitch").unwrap_or(0.0))));
     let desired_distance = g.child("Application").and_then(|a| a.child("Player")).and_then(|p| p.attr_f32("DesiredDistance"));
-    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, visited, camera, desired_distance, stats: g.child("Statistics").map(crate::stats::Statistics::load_xml).unwrap_or_default() })
+    Ok(Loaded { map, scene, gui: g.child("GUI").cloned(), quests: g.child("QuestManager").cloned(), time: (num(gt, "Seconds"), num(gt, "Seconds0")), weather, wetness, visited, camera, desired_distance, stats: g.child("Statistics").map(crate::stats::Statistics::load_xml).unwrap_or_default() })
 }
 
 #[cfg(test)]
