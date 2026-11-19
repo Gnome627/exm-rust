@@ -70,10 +70,6 @@ struct Globals {
     ao: vec4<f32>,
     // Объёмные облака (№309): x — доля новой карты на куполе, y, z — слои прежней и новой (`vclouds.rs`).
     vblend: vec4<f32>,
-    // Лужи (№319, `puddles.wgsl`): x — мокрость земли (0 — сухо или опция выключена), y — сила дождя, z — часы, с.
-    puddles: vec4<f32>,
-    // Виды тайлов, где стоит вода луж (бит на номер тайла, `render::puddle_tiles`).
-    puddle_tiles: array<vec4<u32>, 2>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;

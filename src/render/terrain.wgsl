@@ -66,19 +66,6 @@ fn tile_color(world: vec3<f32>) -> vec3<f32> {
     return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
 }
 
-// Держит ли грунт воду луж (№319) — по видам четырёх соседних клеток тайлов с теми же весами, что их рисунок
-// (`tile_color`): у границы травы и земли лужа уходит плавно, а не ступенью клетки.
-fn puddle_soil(world: vec3<f32>) -> f32 {
-    let p = world.xz / TILE - 0.5;
-    let base = vec2<i32>(floor(p));
-    let f = fract(p);
-    let a = puddle_tile(layer(base));
-    let b = puddle_tile(layer(base + vec2<i32>(1, 0)));
-    let c = puddle_tile(layer(base + vec2<i32>(0, 1)));
-    let d = puddle_tile(layer(base + vec2<i32>(1, 1)));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
 // Нормаль рельефа в точке — по сетке высот (разность через 2 м).
 fn terrain_normal(xz: vec2<f32>) -> vec3<f32> {
     let e = 2.0;
@@ -128,16 +115,7 @@ fn ground_color(in: VsOut) -> vec3<f32> {
     if (away > 0.0) {
         light = mix(light, ground_light_level(inner, 5.0), smoothstep(0.0, 96.0, away));
     }
-    let vis = ground_visibility(in.world, in.world, light);
-    var color = tile * light * shade(vis);
-    // Лужи (№319) — только когда земля мокрая (условие одно на кадр). Грунт — долей мокрости: у границы с травой
-    // лужи мельчают, а не бледнеют. Нормаль — только в луже.
-    if (g.puddles.x > 0.0) {
-        let area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world));
-        if (area > 0.0) {
-            color = wet_ground(color, in.world, area, terrain_normal(in.world.xz), vis);
-        }
-    }
+    let color = tile * light * shade(ground_visibility(in.world, in.world, light));
     return ground_with_lights(color, tile, in.world, in.world);
 }
 
@@ -275,14 +253,6 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     }
     let tile = tile_color(under);
     let lit = ground_light(under);
-    let vis = ground_visibility(in.world, under, lit);
-    var color = tile * lit * shade(vis);
-    // Под полотном — как на нём самом (`model.wgsl`): дорога держит воду при любом грунте.
-    if (g.puddles.x > 0.0) {
-        let area = puddle_area(under, g.puddles.x);
-        if (area > 0.0) {
-            color = wet_ground(color, under, area, terrain_normal(under.xz), vis);
-        }
-    }
+    let color = tile * lit * shade(ground_visibility(in.world, under, lit));
     return vec4<f32>(ground_with_lights(color, tile, under, in.world), 1.0);
 }

@@ -5175,7 +5175,6 @@ mod tests {
                 teams: &sh.teams,
                 zones: Vec::new(),
                 weather: None,
-                wetness: None,
                 inside: std::collections::HashSet::new(),
             };
             crate::save::visited_scene(&snapshot, script.next_id())
