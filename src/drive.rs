@@ -8964,17 +8964,33 @@ impl Drive {
         {
             let mut sh = shared.borrow_mut();
             let sh = &mut *sh;
-            let walkers: Vec<(i32, Vec3)> = sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, _)| sh.world.get(id).filter(|e| e.alive).map(|e| (id, e.pos))).collect();
-            for (id, pos) in walkers {
+            let walkers: Vec<(i32, Vec3, Option<glam::Vec2>)> = sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, w)| sh.world.get(id).filter(|e| e.alive).map(|e| (id, e.pos, w.heading(e.pos)))).collect();
+            for (id, pos, heading) in walkers {
                 for n in 0..self.entities.len() {
                     let Some(unit) = (if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
                     if unit.dead || unit.gone || unit.hidden {
                         continue;
                     }
                     let place = self.physics.car_transform(&unit.car);
-                    let local = place.inverse().transform_point3(pos + Vec3::Y * 0.9);
+                    let inv = place.inverse();
+                    let local = inv.transform_point3(pos + Vec3::Y * 0.9);
                     let half = unit.size * 0.5 + Vec3::new(0.3, 0.0, 0.3);
-                    if local.x.abs() > half.x || local.z.abs() > half.z || local.y.abs() > half.y + 1.0 {
+                    if local.y.abs() > half.y + 1.0 {
+                        continue;
+                    }
+                    if local.x.abs() > half.x || local.z.abs() > half.z {
+                        // Отступление (просьба пользователя 19.11.2026, №318): у оригинала пешеход встаёт только
+                        // касанием и стоит впритык — любое движение машины его давит. Идущий встаёт, если ближайшие
+                        // `WALKER_GAP` м его пути входят в машину (стоящую или едущую); уходящий от неё — идёт.
+                        if let Some(h) = heading {
+                            let step = inv.transform_vector3(Vec3::new(h.x, 0.0, h.y) * crate::walkers::WALKER_GAP);
+                            if crate::walkers::segment_hits_rect(glam::Vec2::new(local.x, local.z), glam::Vec2::new(step.x, step.z), glam::Vec2::new(half.x, half.z)) {
+                                let rand = &mut sh.rand;
+                                if let Some(a) = sh.world.walkers.get_mut(&id).and_then(|w| w.bump(&mut || rand.unit())) {
+                                    sh.world.commands.push(crate::world::Command::NodeAction(id, a, true));
+                                }
+                            }
+                        }
                         continue;
                     }
                     if self.physics.car_speed(&unit.car).abs() >= 0.1 {

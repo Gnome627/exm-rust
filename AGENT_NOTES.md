@@ -2874,6 +2874,12 @@ MolokovozTrailer --steer 1 --throttle 0.7 --drive 14`.
 сбивает `cr_hamlet_dweller1`, лог печатает куклу; у Южного (`--car 1300 2940 0 --throttle 0`) `Human002` ходит по
 `h3_m1`.
 
+**Зазор у машин** (№318, 19.11.2026, просьба пользователя; отступление). У оригинала пешеход встаёт, только коснувшись
+стоящей машины (`CollidePhysicUnitAndVehicle` → `OnCollideWithStandingVehicle`), — впритык, и машина, тронувшись, его
+давит. Теперь идущий встаёт, если отрезок его пути на `walkers::WALKER_GAP` (1,5 м) вперёд задевает машину (любую, стоящую
+или едущую); уходящий от машины идёт. Давка — как была. Прогон: `r1m1 --skip-intro --car 1254 2981.5 0 --throttle 0
+--drive 10` и `--lua-at` с `getObj("Human002"):GetPosition()` — встаёт в 3,31 м от середины Жука (было 1,84).
+
 **Машина и земля.** `SetGamePositionOnGround` — своя команда (`Command::SetPositionOnGround`), а не `SetPosition`:
 `Drive::put_on_ground` ставит машину, как `Vehicle::SetGamePositionOnGround`, — земля лучом сверху (с 3000 м, с
 постройками и дорогами, `GetHeightWithCollisions`), над ней высота колеса (`hover_height`), курс прежний, наклон по
