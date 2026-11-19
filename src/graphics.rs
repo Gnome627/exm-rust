@@ -77,6 +77,9 @@ pub enum Water {
 /// Значения опции «Сглаживание» по порядку: выборок на точку (1 — выкл). У оригинала — `r_multiSamplesNum` до 8.
 pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
+/// [`Graphics::antialiasing`] для FXAA (№312): сцена без MSAA, сглаживает проход яркости (`render/grade.rs`).
+pub const FXAA: u32 = 0;
+
 /// Числа выборок, которые видеокарта умеет для всех целей сцены (цвет кадра и глубина). Пока устройства нет (тесты,
 /// меню до окна) — гарантированные WebGPU 1 и 4.
 static SUPPORTED_SAMPLES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -117,7 +120,8 @@ pub struct Graphics {
     /// с лучами ([`ray_tracing_supported`]); включённая заменяет «Отражения» целиком (окно гасит их список).
     pub ray_tracing: bool,
     pub lights: Lights,
-    /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок; рисует рендер [`Graphics::samples`].
+    /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок, или [`FXAA`]; рисует рендер
+    /// [`Graphics::samples`] и [`Graphics::fxaa`].
     pub antialiasing: u32,
     /// Солнце на небе: диск и ореол, за облаками тускнеет (флажок строки «Солнце»).
     pub sun: bool,
@@ -241,10 +245,11 @@ pub const CHOICES: &[Choice] = &[
     Choice {
         key: "exm_antialiasing",
         text: "exm_antialiasing",
-        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x"],
-        get: |g| SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2),
-        set: |g, i| g.antialiasing = SAMPLE_COUNTS[i.min(SAMPLE_COUNTS.len() - 1)],
-        allowed: |i| supported_samples().contains(&SAMPLE_COUNTS[i]),
+        // FXAA (№312) — последним: номер значения пишется в настройки, прежние номера не сдвигаются.
+        values: &["Выкл", "MSAA 2x", "MSAA 4x", "MSAA 8x", "FXAA"],
+        get: |g| if g.antialiasing == FXAA { SAMPLE_COUNTS.len() } else { SAMPLE_COUNTS.iter().position(|&n| n == g.antialiasing).unwrap_or(2) },
+        set: |g, i| g.antialiasing = SAMPLE_COUNTS.get(i).copied().unwrap_or(FXAA),
+        allowed: |i| SAMPLE_COUNTS.get(i).is_none_or(|n| supported_samples().contains(n)),
     },
     Choice {
         key: "exm_filtering",
@@ -325,6 +330,11 @@ impl Graphics {
     /// Вода не оригинальная: преломление, рябь от объектов, зеркальная сцена.
     pub fn water_improved(&self) -> bool {
         self.water != Water::Original
+    }
+
+    /// Сглаживание FXAA вместо MSAA.
+    pub fn fxaa(&self) -> bool {
+        self.antialiasing == FXAA
     }
 
     pub fn samples(&self) -> u32 {
@@ -481,8 +491,16 @@ mod tests {
         let at = |n| Graphics { antialiasing: n, ..Default::default() }.samples();
         assert_eq!((at(1), at(2), at(4), at(8)), (1, 1, 4, 4));
         let aa = CHOICES.iter().find(|c| c.key == "exm_antialiasing").unwrap();
-        assert_eq!(aa.shown(), [0, 2]);
+        assert_eq!(aa.shown(), [0, 2, 4]);
         assert_eq!((aa.get)(&Graphics::default()), 2);
+        // FXAA — сцена без выборок, номер в настройках — 4, туда и обратно.
+        let mut g = Graphics::default();
+        (aa.set)(&mut g, 4);
+        assert!(g.fxaa() && g.samples() == 1 && (aa.get)(&g) == 4);
+        assert!(g.attrs().contains("exm_antialiasing=\"4\""));
+        let mut h = Graphics::default();
+        h.apply_param("exm_antialiasing", "4");
+        assert!(h.fxaa() && !Graphics::default().fxaa());
     }
 
     /// Ограничитель кадров (issue #26): выключен — без предела; «В фоне» — вне фокуса, и без основного (№146);
