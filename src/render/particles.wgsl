@@ -14,6 +14,11 @@ struct Out {
     @location(3) @interpolate(flat) kind: i32,
     // Радиус гашения у камеры, м (`particles::NEAR_FADE_STEP`, №249); 0 — не гаснет.
     @location(4) @interpolate(flat) near: f32,
+    // Туман частиц видов 0, 1, 5, 6 (№317): rgb — цвет тумана у вершины, a — доля тумана (`fog_amount`, как у сцены);
+    // a < 0 — вид без тумана.
+    @location(5) fog: vec4<f32>,
+    // Гашение альфы туманом по оригиналу (`VertexFog`: линейно по глубине до конца тумана) — только смешиванию `Alpha`.
+    @location(6) fog_alpha: f32,
 };
 
 @vertex
@@ -35,19 +40,34 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
         let lit = g.diffuse.rgb * clamp(dot(vec3<f32>(0.0, 1.0, 0.0), g.sun.xyz), 0.0, 1.0) + g.ambient.rgb;
         c = vec4<f32>(c.rgb * lit, c.a);
     }
-    // Туман (`VertexFog`): весь цвет к нулю от начала до конца тумана по глубине вдоль взгляда.
+    // Туман. У оригинала (`VertexFog` в `ps_light.fx`/`ps_dust.fx`) весь цвет с альфой — к нулю от начала до конца
+    // тумана по глубине. Свечению (сложение) это и есть туман, а дыму (смешивание `Alpha`) — «к чёрному»: тёмный
+    // дым вдали темнее дымки, в которой стоит. №317 (пользователь 19.11.2026: «дым чёрный даже вдали»; у оригинала
+    // похоже — графика лучше оригинала): доля тумана — `fog_amount`, как у сцены (с туманом «Оригинальный» — ровно
+    // `VertexFog`; с «Объёмным» и «Ультра» — их дымка), сложение гаснет на неё (`fs`), дым идёт к цвету тумана, а
+    // альфа гаснет по оригиналу — к концу тумана, где кадр отсекает сцену (`fs_alpha`). Цвет и доля — по вершине,
+    // как у травы: дым — много слоёв на экране.
+    o.fog = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    o.fog_alpha = 1.0;
     if (kind == 0 || kind == 1 || kind == 5 || kind == 6) {
+        o.fog = vec4<f32>(fog_color(pos), fog_amount(pos));
         let depth = dot(pos - g.camera.xyz, g.forward.xyz);
-        var fog = clamp((g.params.w - depth) / max(g.params.w - g.params.z, 0.001), 0.0, 1.0);
-        // Блик фары или фонаря (`particles::LENS_SHADER`, issue #16): туман мягче — дальняя фара видна ярко почти до
-        // конца тумана и гаснет у края вместе с машиной.
-        if (kind == 5) {
-            fog = pow(fog, 0.3);
-        }
-        c = c * fog;
+        o.fog_alpha = clamp((g.params.w - depth) / max(g.params.w - g.params.z, 0.001), 0.0, 1.0);
     }
     o.color = c;
     return o;
+}
+
+// Сложение и прочие смешивания: свет частицы гаснет на долю тумана. Блик фары или фонаря (`particles::LENS_SHADER`,
+// issue #16) — мягче: дальняя фара видна ярко почти до конца тумана и гаснет у края вместе с машиной.
+fn fog_fade(i: Out) -> f32 {
+    if (i.fog.a < 0.0) {
+        return 1.0;
+    }
+    if (i.kind == 5) {
+        return pow(1.0 - i.fog.a, 0.3);
+    }
+    return 1.0 - i.fog.a;
 }
 
 // Пятно на земле (`particles::LAND_SHADER`) вне своего квадрата текстуры — прозрачно.
@@ -71,16 +91,19 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     if (outside_land(i)) {
         return vec4<f32>(0.0);
     }
-    return c * near_fade(i);
+    return c * (near_fade(i) * fog_fade(i));
 }
 
 // `BM_ALPHA` с альфа-тестом `SetAlphaTest(1)`: `ALPHAREF` 1, `GREATEREQUAL` — не рисуется альфа, округлённая до 0 из 255.
 @fragment
 fn fs_alpha(i: Out) -> @location(0) vec4<f32> {
     var c = textureSample(tex, tex_sampler, i.uv) * i.color;
-    c = vec4<f32>(c.rgb, c.a * near_fade(i));
+    c = vec4<f32>(c.rgb, c.a * near_fade(i) * i.fog_alpha);
     if (c.a < 0.5 / 255.0 || outside_land(i)) {
         discard;
+    }
+    if (i.fog.a >= 0.0) {
+        c = vec4<f32>(mix(c.rgb, i.fog.rgb, i.fog.a), c.a);
     }
     if (i.kind == 4 || i.kind == 7) {
         c = vec4<f32>(apply_fog(c.rgb, i.world), c.a);
