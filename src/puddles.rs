@@ -11,21 +11,16 @@ const CELL: f32 = 8.0;
 const TILE: f32 = 32.0;
 /// Окрестность низины, узлов сетки высот: ±2 — квадрат 40 м, порядка крупной лужи.
 const BASIN_RADIUS: usize = 2;
-/// Насколько узел ниже средней окрестности, м: с первого лужи могут быть (ровное — чуть выше нуля), со второго — во
-/// всю силу. Выше средней больше первого — выпуклость, луж нет.
-const BASIN_FROM: f32 = -0.1;
-const BASIN_TO: f32 = 0.3;
-/// Размер пятен шума, м (`PUDDLE_SIZE`, `PUDDLE_DETAIL` в `puddles.wgsl`).
+/// Насколько узел ниже средней окрестности, м: с первого — низина (ровное и ровный склон совпадают со средней — не
+/// низина; мелкие неровности сетки до 15 см — тоже нет: с 5 см низиной была половина узлов r1m1), со второго — дно ямы. 0.0.14.9–0.0.14.12 начинали с −0,1: ровное и склоны получали долю, как в ямке.
+const BASIN_FROM: f32 = 0.15;
+const BASIN_TO: f32 = 0.6;
+/// Размер пятен шума края, м (`PUDDLE_SIZE`, `PUDDLE_DETAIL` в `puddles.wgsl`).
 const SIZE: f32 = 10.0;
 const DETAIL: f32 = 3.5;
-/// Доля ровной земли с грунтом под лужами при полной мокрости. Мало крупных — решение пользователя 19.11.2026: при 25%
-/// и пятнах 6 м (0.0.14.5–0.0.14.6) мелкие лужи были «засилием». `EXM_PUDDLE_AREA` — подбор в прогоне.
-pub const AREA: f32 = 0.15;
-
-pub fn area() -> f32 {
-    static AREA_SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *AREA_SET.get_or_init(|| std::env::var("EXM_PUDDLE_AREA").ok().and_then(|v| v.parse().ok()).map_or(AREA, |v: f32| v.clamp(0.0, 0.3)))
-}
+/// Размах шума и порог при полной мокрости (`PUDDLE_NOISE`, `PUDDLE_FULL`): лужа — где низина + шум выше порога.
+const NOISE: f32 = 0.5;
+const FULL: f32 = 0.7;
 
 /// Держит ли грунт тайла воду, по номеру палитры карты. Тип — как у физики (`Physics::load_soil`): `TilesProps.xml`,
 /// свой `type` тайла, неизвестный — трава. Вода стоит на земле и камне (`GROUND_GENERAL`, `ROCK_GENERAL`: грунт, бетон,
@@ -161,14 +156,15 @@ impl Field {
     /// поверхности, `road` — полотно дороги (вода стоит при любом грунте).
     pub fn depth(&self, x: f32, z: f32, wet: f32, up: f32, road: bool) -> f32 {
         let soil = if road { 1.0 } else { self.soil(x, z) };
-        let wet = wet * soil * self.basin(x, z);
+        let wet = wet * soil;
         if wet <= 0.0 {
             return 0.0;
         }
+        let basin = self.basin(x, z);
+        let level = 1.0 - (1.0 - FULL) * wet.min(1.0);
         let (qx, qz) = (0.8 * x + 0.6 * z, -0.6 * x + 0.8 * z);
         let n = 0.65 * value(x / SIZE, z / SIZE) + 0.35 * value(qx / DETAIL + 17.3, qz / DETAIL + 5.1);
-        let level = 0.99 - 0.57 * (area() * wet.min(1.0)).powf(0.3);
-        smooth(level, level + 0.015, n) * smooth(0.965, 0.995, up)
+        smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * smooth(0.965, 0.995, up)
     }
 }
 
@@ -176,23 +172,22 @@ impl Field {
 mod tests {
     use super::*;
 
-    /// В ямке — во всю силу, на бугре — нет, на ровном — немного.
+    /// В ямке — во всю силу, на бугре и на ровном склоне — нет.
     #[test]
     fn puddles_gather_in_hollows_not_on_bumps() {
         let n = 21;
         let mut h = vec![100.0f32; n * n];
-        // Ямка глубиной 1 м с центром в (5, 10), бугор высотой 1 м в (15, 10).
+        // Ямка глубиной 1 м с центром в (5, 10), бугор высотой 1 м в (15, 10), всё на склоне 5% вдоль x.
         for r in 0..n {
             for c in 0..n {
                 let dip = |cc: f32, cr: f32| (-((c as f32 - cc).powi(2) + (r as f32 - cr).powi(2)) / 2.0).exp();
-                h[r * n + c] += dip(15.0, 10.0) - dip(5.0, 10.0);
+                h[r * n + c] += dip(15.0, 10.0) - dip(5.0, 10.0) + c as f32 * 8.0 * 0.05;
             }
         }
         let b = basins(n, &h);
         assert_eq!(b[10 * n + 5], 255, "дно ямки");
         assert_eq!(b[10 * n + 15], 0, "макушка бугра");
-        let flat = b[2 * n + 10];
-        assert!((10..80).contains(&flat), "ровное: {flat}");
+        assert_eq!(b[2 * n + 10], 0, "ровный склон");
     }
 
     /// Шум — как в шейдере: распределение (по нему порог доли) — квантиль 25% ≈ 0,614.
