@@ -49,20 +49,18 @@ impl Bindings {
         1
     }
     pub fn load(game: &Game) -> Self {
-        // Раскладка выбранного профиля: записанная окном настроек (`BindKeysWnd::ApplyBindings` →
-        // `SaveToProfile`) лежит у движка (`exm_profile/profiles/<профиль>/keybindings.lua`, в `data` он не
-        // пишет), иначе — профиля игры, иначе — по умолчанию.
+        // Раскладка выбранного профиля (`LoadFromProfile`: `keybindings.lua` в папке профиля, её пишет окно настроек —
+        // `BindKeysWnd::ApplyBindings` → `SaveToProfile`), иначе — по умолчанию.
         Self::load_for(game, &game.root, crate::settings::current_profile(game).as_deref())
     }
 
-    /// Раскладка профиля `profile` со своими файлами в папке записи `root`.
+    /// Раскладка профиля `profile` в корне `root`.
     pub fn load_for(game: &Game, root: &std::path::Path, profile: Option<&str>) -> Self {
         let mut files = Vec::new();
         if let Some(profile) = profile {
             files.push(crate::settings::bindings_file(root, profile));
-            files.push(crate::settings::data_bindings_file(game, profile));
         }
-        files.push(root.join("exm_profile/defaultkeybindings.lua"));
+        files.push(crate::settings::default_bindings_file(root));
         files.push(game.root.join("data/scripts/defaultkeybindings.lua"));
         for file in files {
             if let Ok(bytes) = std::fs::read(&file) {
@@ -83,7 +81,7 @@ impl Bindings {
     /// Раскладка по умолчанию (`LoadFromDefaults`: `pathToDefaultKeyBindings`).
     pub fn defaults(game: &Game) -> Self {
         let file = game.config_str("pathToDefaultKeyBindings").map_or_else(|| game.root.join("data/scripts/defaultkeybindings.lua"), |p| game.root.join(p.replace('\\', "/")));
-        let list = std::fs::read(game.root.join("exm_profile/defaultkeybindings.lua")).or_else(|_| std::fs::read(&file)).ok().and_then(|b| run(&b).ok()).unwrap_or_default();
+        let list = std::fs::read(&file).ok().and_then(|b| run(&b).ok()).unwrap_or_default();
         Bindings { list }
     }
 
@@ -115,13 +113,17 @@ impl Bindings {
         out
     }
 
-    /// Записать раскладку профиля в его папку у движка.
+    /// Записать раскладку профиля в его папку (`SaveToProfile`).
     pub fn save(&self, root: &std::path::Path, profile: &str) -> std::io::Result<()> {
-        let file = crate::settings::bindings_file(root, profile);
+        self.save_to(&crate::settings::bindings_file(root, profile))
+    }
+
+    /// Записать раскладку в файл (`SaveToFile`): cp1251, как скрипты игры.
+    pub fn save_to(&self, file: &std::path::Path) -> std::io::Result<()> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(file, self.to_lua())
+        std::fs::write(file, encoding_rs::WINDOWS_1251.encode(&self.to_lua()).0)
     }
 
     /// Клавиши импульса в режиме `GS_GAME` по наборам (`GetKeysForImpulse(id, 0)`): имена `KEY_…`.

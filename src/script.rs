@@ -4878,14 +4878,17 @@ mod tests {
             SetProfileMotionBlurAlpha(0.9) assert(GetProfileMotionBlurAlpha() == 0.25)
             SetProfileMotionBlurAlpha(true) assert(GetProfileMotionBlurAlpha() == 0)
         "#).exec().unwrap();
-        assert_eq!(std::fs::read(&source).unwrap(), original);
+        // Пишется в `profile.xml` профиля, как `Profile::SetParam` + `SaveProfile` (№321); Alpha — «yes», как у оригинала.
+        assert_eq!(crate::settings::profile_param(&temp, "Test", "PP_BLOOM").as_deref(), Some("yes"));
+        assert_eq!(crate::settings::profile_param(&temp, "Test", "PP_MOTION_BLUR_ALPHA").as_deref(), Some("yes"));
+        assert_ne!(std::fs::read(&source).unwrap(), original);
         profile_api::install(&script.lua, &script.globals()).unwrap();
         script.lua.load("assert(GetProfileBloom() == 1 and GetProfileMotionBlur() == 1 and GetProfileMotionBlurAlpha() == 0)").exec().unwrap();
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
     #[test]
-    fn native_impulses_load_bind_unbind_and_save_without_changing_data() {
+    fn native_impulses_load_bind_unbind_and_save() {
         let (_, script) = r1m1();
         let temp = std::env::temp_dir().join(format!("exm179-bindings-{}", std::process::id()));
         std::fs::create_dir_all(temp.join("data/profiles/Test")).unwrap();
@@ -4910,8 +4913,11 @@ mod tests {
         assert_eq!(sh.bindings.list.len(), 1);
         assert_eq!(sh.bindings.list[0].impulse, "IM_CAR_LIGHTS");
         assert!(sh.binding_resets.iter().any(|r| r.as_deref() == Some("IM_CAR_HORN")));
-        assert_eq!(std::fs::read(&source).unwrap(), original);
-        assert!(temp.join("exm_profile/defaultkeybindings.lua").is_file());
+        // Как у оригинала (№321): `SaveToProfile` — в папку профиля, `SaveToDefaults` — в `pathToDefaultKeyBindings`.
+        assert!(temp.join("data/profiles/Test/keybindings.lua").is_file());
+        let saved = String::from_utf8_lossy(&std::fs::read(&source).unwrap()).to_string();
+        assert!(saved.contains("IM_CAR_LIGHTS") && !saved.contains("IM_CAR_HORN"));
+        drop(sh);
         std::fs::remove_dir_all(temp).unwrap();
     }
     use super::*;

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.15.1";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.15.2";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -717,7 +717,10 @@ fn main() -> Result<()> {
         combat::seed_with_time();
     }
     let started = Instant::now();
-    let game = Game::open(Game::locate(args.game.as_deref())?)?;
+    let root = Game::locate(args.game.as_deref())?;
+    // Записи движка до №321 (`exm_profile/`) — туда, где их держит оригинал; до чтения `config.cfg`.
+    settings::migrate(&root);
+    let game = Game::open(root)?;
     crash_log(&game.root);
     // Строки движка: `exm-rust_strings.xml` в корне игры (нет — выгрузить, есть — брать его).
     strings::init(&game.root);
