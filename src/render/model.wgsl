@@ -186,7 +186,10 @@ fn grass_alpha(a: f32, cover: f32) -> f32 {
 
 // Свет точки травы: лайтмап земли (`ground` — `ground_light` точки) × тень и облака из вершины, источники, туман.
 fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f32) -> vec4<f32> {
-    let color = tex.rgb * (ground * shade(in.grass.x));
+    var color = tex.rgb * (ground * shade(in.grass.x));
+    if (g.weather.w < 0.5) {
+        color = wet_grass(color, in.world, in.normal);
+    }
     if (g.weather.w > 0.5) {
         return vec4<f32>(color, 1.0);
     }
@@ -433,7 +436,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // грунтовок неровные, и лужа резалась прямыми краями его треугольников; полотно лежит на рельефе, а ровное дно
     // даёт низина.
     if (material.flags.w > 0.5 && g.puddles.x > 0.0 && g.weather.w < 0.5) {
-        color = wet_ground(color, in.world, puddle_area(in.world, g.puddles.x), vec3<f32>(0.0, 1.0, 0.0), visibility);
+        color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), vec3<f32>(0.0, 1.0, 0.0), visibility);
     }
     if (material.shade.x > 0.5) {
         // Блик (№305). `cosA` исходных шейдеров — `lum`: он уже с тенью солнца, у оригинала теней на моделях не было, а

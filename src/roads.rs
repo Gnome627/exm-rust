@@ -237,9 +237,42 @@ fn collect_nodes<'a>(el: &'a xml::Element, out: &mut Vec<&'a xml::Element>) {
     }
 }
 
-pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> Vec<RoadBatch> {
+/// Лужица на полотне дороги (№319, пользователь 20.11.2026: «на дорогах иногда небольшие лужицы, и чтобы не
+/// обрезались краем дороги и не на изогнутых частях у обочины»): эллипс целиком в ровной середине прямого куска.
+/// Шейдер берёт их таблицей по клеткам сетки высот (`puddles::road_spot_cells`).
+#[derive(Clone, Copy, Debug)]
+pub struct RoadSpot {
+    pub x: f32,
+    pub z: f32,
+    /// Рыск длинной оси (вдоль дороги), радианы от +X к +Z.
+    pub angle: f32,
+    /// Полуоси вдоль и поперёк, м.
+    pub along: f32,
+    pub across: f32,
+}
+
+/// Ровная середина полотна — доля полуширины куска: у моделей наборов профиль выпуклый, середина ровная (грунтовка —
+/// ±3,2 из ±9,8 м, шоссе — ±6,4 из ±16), дальше скат к обочине и прозрачный край.
+const SPOT_BAND: f32 = 0.33;
+/// Одна попытка лужицы на столько метров куска; доля попыток с лужицей; полуось вдоль, м.
+const SPOT_STEP: f32 = 12.0;
+const SPOT_SHARE: f32 = 0.35;
+const SPOT_MIN: f32 = 1.0;
+const SPOT_MAX: f32 = 2.4;
+
+/// Случайное 0…1 по числу (повторяемо между запусками).
+fn spot_hash(mut h: u32) -> f32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> (Vec<RoadBatch>, Vec<RoadSpot>) {
     let (sets, set_names) = load_sets(game, roadset);
-    let Ok(root) = xml::load(roadmap) else { return Vec::new() };
+    let Ok(root) = xml::load(roadmap) else { return (Vec::new(), Vec::new()) };
     let mut elements = Vec::new();
     collect_nodes(&root, &mut elements);
 
@@ -390,6 +423,7 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
     }
 
     let mut batches: Vec<RoadBatch> = Vec::new();
+    let mut spots: Vec<RoadSpot> = Vec::new();
     let mut open: HashMap<(Option<PathBuf>, bool, Option<PathBuf>, Option<String>), usize> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         let Some(world) = placed[i].as_ref() else { continue };
@@ -401,6 +435,9 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         let Some(material) = skin.get(mesh.material) else { continue };
         let shader = material.shader.to_ascii_lowercase();
         let ground = shader.starts_with("road");
+        if ground && node.kind == 0 && !node.cliff {
+            road_spots(&nodes, i, &mut spots);
+        }
         let texture = material.diffuse_texture().map(|f| game.texture_path(&model.dir, f));
         // У `road.fx` (наборы региона 1) детали нет, и растянутый асфальт мылится. Своё улучшение (решение пользователя
         // 24.10.2026): та же деталь `road_detail.dds`, что у регионов 2–4, по второму набору UV из места в мире.
@@ -446,7 +483,36 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
             batch.indices.extend_from_slice(&[base + a, base + tri[1], base + c]);
         }
     }
-    batches
+    (batches, spots)
+}
+
+/// Лужицы прямого куска `i`: попытка на каждые [`SPOT_STEP`] м, середина — в ровной середине полотна так, что эллипс
+/// в неё влезает, и не ближе полуоси к торцам куска (на стыке соседний кусок может повернуть).
+fn road_spots(nodes: &[Node], i: usize, out: &mut Vec<RoadSpot>) {
+    let node = &nodes[i];
+    let band = SPOT_BAND * (-node.min_x).min(node.max_x).max(0.0) * 1.05;
+    let length = link_point(nodes, i, 0.0, 0.0, 0).0.distance(link_point(nodes, i, 1.0, 0.0, 0).0);
+    if band < SPOT_MIN || length < 2.0 * SPOT_MIN + 1.0 {
+        return;
+    }
+    let seed = (node.org.x * 10.0) as i32 as u32 ^ ((node.org.z * 10.0) as i32 as u32).wrapping_mul(0x9e37_79b9);
+    let tries = (length / SPOT_STEP).floor().max(1.0) as u32;
+    for j in 0..tries {
+        let h = |k: u32| spot_hash(seed.wrapping_add(j.wrapping_mul(0x85eb_ca6b)).wrapping_add(k.wrapping_mul(0xc2b2_ae35)));
+        if h(0) > SPOT_SHARE {
+            continue;
+        }
+        let along = (SPOT_MIN + (SPOT_MAX - SPOT_MIN) * h(1)).min(0.5 * length - 0.5);
+        let across = (along / (1.0 + 0.6 * h(2))).min(band - 0.3);
+        if across < 0.6 {
+            continue;
+        }
+        let margin = (along + 0.3) / length;
+        let t = margin + (1.0 - 2.0 * margin) * (j as f32 + h(3)) / tries as f32;
+        let x = (band - across) * (2.0 * h(4) - 1.0) / 1.05;
+        let (at, tangent) = link_point(nodes, i, t, x, 0);
+        out.push(RoadSpot { x: at.x, z: at.z, angle: tangent.z.atan2(tangent.x), along, across });
+    }
 }
 
 /// Точка на куске узла: `t` вдоль (0 — сам узел, 1 — следующий), `x` — смещение поперёк.

@@ -286,7 +286,7 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     // лужа подложки, видная сквозь прозрачный край, обрывалась прямой там, где полотно становится сплошным.
     var color = tile * lit * shade(vis);
     if (g.puddles.x > 0.0) {
-        let area = puddle_area(in.world, g.puddles.x);
+        let area = puddle_road_area(in.world, g.puddles.x);
         if (area > 0.0) {
             color = wet_ground(color, under, area, vec3<f32>(0.0, 1.0, 0.0), vis);
         }
