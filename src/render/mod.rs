@@ -2974,6 +2974,20 @@ impl Renderer {
         key
     }
 
+    /// Пыль от езды (№257, `dust.rs`): узел из одних дымовых систем заготовки брызг грунта `effect`
+    /// (`PS_*SPLASH_SMOKE`) — без комьев и звука заноса. Нечего показать — пустой узел.
+    pub fn start_dust(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {
+        let key = self.next_effect;
+        self.next_effect += 1;
+        let ids: Vec<(String, bool)> = self
+            .effects_lib
+            .prefab(effect)
+            .map(|p| p.particle_ids(key as u32).iter().filter(|(id, _)| id.ends_with("SPLASH_SMOKE")).cloned().collect())
+            .unwrap_or_default();
+        self.particles.spawn(game, Some(key), &ids, at, false);
+        key
+    }
+
     /// Фонарь `LightObj` (`SgNodeObj` с моделью `ModelFile`: свет `LS_*` или эффект `ET_*`). Горит, пока погода гасит
     /// тени (`set_lamps`, `ai::UpdateLights`: `SetSgNode` / `DeleteSgNode`). Номер — для `remove_lamp`.
     pub fn add_lamp(&mut self, game: &Game, model: &str, at: Mat4) -> u64 {
