@@ -19,7 +19,9 @@ const BASIN_TO: f32 = 0.6;
 const SIZE: f32 = 10.0;
 const DETAIL: f32 = 3.5;
 /// Размах шума и порог при полной мокрости (`PUDDLE_NOISE`, `PUDDLE_FULL`): лужа — где низина + шум выше порога.
-const NOISE: f32 = 0.5;
+const NOISE: f32 = 0.2;
+/// Сдвиг точки чтения грунта, м (`PUDDLE_SOIL_WARP`).
+const SOIL_WARP: f32 = 10.0;
 const FULL: f32 = 0.7;
 
 /// Держит ли грунт тайла воду, по номеру палитры карты. Тип — как у физики (`Physics::load_soil`): `TilesProps.xml`,
@@ -71,6 +73,32 @@ pub fn basins(n: usize, heights: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Ровность по узлам сетки высот (`n`×`n`): 0…255 — `smooth(0,965, 0,995, y нормали)`, нормаль — разностями через
+/// соседние узлы. Шейдер читает её сплайном вместе с низиной: наклон по треугольникам сетки кусочно-линеен, и порог
+/// ровности по нему резал лужи прямыми (пользователь 20.11.2026: «угловатые лужи»).
+pub fn flats(n: usize, heights: &[f32]) -> Vec<u8> {
+    if n == 0 || heights.len() < n * n {
+        return vec![0; n * n];
+    }
+    let at = |r: usize, c: usize| heights[r.min(n - 1) * n + c.min(n - 1)];
+    let mut out = vec![0u8; n * n];
+    for r in 0..n {
+        for c in 0..n {
+            let (c0, c1, r0, r1) = (c.saturating_sub(1), (c + 1).min(n - 1), r.saturating_sub(1), (r + 1).min(n - 1));
+            let dx = (at(r, c1) - at(r, c0)) / ((c1 - c0).max(1) as f32 * CELL);
+            let dz = (at(r1, c) - at(r0, c)) / ((r1 - r0).max(1) as f32 * CELL);
+            let up = 1.0 / (1.0 + dx * dx + dz * dz).sqrt();
+            out[r * n + c] = (smooth(0.965, 0.995, up) * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+/// Текстура луж `puddle_basin_map` (`Rg8Unorm`): r — низина ([`basins`]), g — ровность ([`flats`]).
+pub fn basin_map(n: usize, heights: &[f32]) -> Vec<u8> {
+    basins(n, heights).into_iter().zip(flats(n, heights)).flat_map(|(b, f)| [b, f]).collect()
+}
+
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -102,7 +130,8 @@ fn value(x: f32, y: f32) -> f32 {
 /// Где на карте может стоять вода: низины и грунт — для боя, как их видит шейдер.
 pub struct Field {
     n: usize,
-    basins: Vec<u8>,
+    /// Низина и ровность по узлам вперемежку ([`basin_map`]).
+    map: Vec<u8>,
     side: usize,
     cells: Vec<u8>,
     water: Vec<bool>,
@@ -112,33 +141,48 @@ impl Field {
     pub fn new(game: &Game, level: &Level) -> Field {
         Field {
             n: level.terrain.n,
-            basins: basins(level.terrain.n, &level.terrain.heights),
+            map: basin_map(level.terrain.n, &level.terrain.heights),
             side: level.tiles.side,
             cells: level.tiles.cells.clone(),
             water: water_tiles(game, level),
         }
     }
 
-    /// Низина в точке 0…1 — как выборка с фильтрацией текстуры `puddle_basin_map`.
-    fn basin(&self, x: f32, z: f32) -> f32 {
+    /// Низина и ровность в точке 0…1 — кубический B-сплайн по узлам, как `puddle_basin` шейдера (там — четыре
+    /// выборки с фильтрацией; это то же самое, края карты — повтором крайнего узла).
+    fn basin(&self, x: f32, z: f32) -> (f32, f32) {
         if self.n == 0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        let max = (self.n - 1) as f32;
-        let (fx, fz) = ((x / CELL).clamp(0.0, max), (z / CELL).clamp(0.0, max));
-        let (c, r) = (fx.floor() as usize, fz.floor() as usize);
-        let (c1, r1) = ((c + 1).min(self.n - 1), (r + 1).min(self.n - 1));
-        let (tx, tz) = (fx - c as f32, fz - r as f32);
-        let at = |c: usize, r: usize| self.basins[r * self.n + c] as f32 / 255.0;
-        let top = at(c, r) + (at(c1, r) - at(c, r)) * tx;
-        top + (at(c, r1) + (at(c1, r1) - at(c, r1)) * tx - top) * tz
+        let weights = |f: f32| {
+            let (f2, f3) = (f * f, f * f * f);
+            [(1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0, (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0, f3 / 6.0]
+        };
+        let (sx, sz) = (x / CELL, z / CELL);
+        let (ix, iz) = (sx.floor(), sz.floor());
+        let (wx, wz) = (weights(sx - ix), weights(sz - iz));
+        let last = self.n as i64 - 1;
+        let (mut basin, mut flat) = (0.0, 0.0);
+        for (j, wzj) in wz.iter().enumerate() {
+            let r = (iz as i64 - 1 + j as i64).clamp(0, last) as usize;
+            for (k, wxk) in wx.iter().enumerate() {
+                let c = (ix as i64 - 1 + k as i64).clamp(0, last) as usize;
+                let i = 2 * (r * self.n + c);
+                basin += wzj * wxk * self.map[i] as f32 / 255.0;
+                flat += wzj * wxk * self.map[i + 1] as f32 / 255.0;
+            }
+        }
+        (basin, flat)
     }
 
-    /// Держит ли грунт воду (`puddle_soil` шейдера): по четырём соседним клеткам тайлов с весами их рисунка.
+    /// Держит ли грунт воду (`puddle_soil` шейдера): по четырём соседним клеткам тайлов с весами их рисунка, точка
+    /// сдвинута плавным шумом (`puddle_soil_warp`).
     fn soil(&self, x: f32, z: f32) -> f32 {
         if self.side == 0 {
             return 0.0;
         }
+        let (wx, wz) = (x / 12.0, z / 12.0);
+        let (x, z) = (x + (value(wx + 31.7, wz + 3.9) * 2.0 - 1.0) * SOIL_WARP, z + (value(wx + 5.3, wz + 47.1) * 2.0 - 1.0) * SOIL_WARP);
         let (px, pz) = (x / TILE - 0.5, z / TILE - 0.5);
         let (bx, bz) = (px.floor(), pz.floor());
         let (fx, fz) = (px - bx, pz - bz);
@@ -152,19 +196,19 @@ impl Field {
         top + (at(0, 1) + (at(1, 1) - at(0, 1)) * fx - top) * fz
     }
 
-    /// Доля лужи в точке (`puddle_area` шейдера × ровность `wet_ground`): `wet` — мокрость погоды, `up` — y нормали
-    /// поверхности, `road` — полотно дороги (вода стоит при любом грунте).
-    pub fn depth(&self, x: f32, z: f32, wet: f32, up: f32, road: bool) -> f32 {
+    /// Доля лужи в точке (`puddle_area` шейдера): `wet` — мокрость погоды, `road` — полотно дороги (вода стоит при
+    /// любом грунте).
+    pub fn depth(&self, x: f32, z: f32, wet: f32, road: bool) -> f32 {
         let soil = if road { 1.0 } else { self.soil(x, z) };
         let wet = wet * soil;
         if wet <= 0.0 {
             return 0.0;
         }
-        let basin = self.basin(x, z);
+        let (basin, flat) = self.basin(x, z);
         let level = 1.0 - (1.0 - FULL) * wet.min(1.0);
         let (qx, qz) = (0.8 * x + 0.6 * z, -0.6 * x + 0.8 * z);
         let n = 0.65 * value(x / SIZE, z / SIZE) + 0.35 * value(qx / DETAIL + 17.3, qz / DETAIL + 5.1);
-        smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * smooth(0.965, 0.995, up)
+        smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * flat
     }
 }
 

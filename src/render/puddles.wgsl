@@ -27,7 +27,7 @@ const PUDDLE_DETAIL: f32 = 3.5;
 // До 0.0.14.13 решал шум, а низина лишь множила мокрость: в яме луж было столько же, сколько шум даст на ровном (15%),
 // а на склоне (он совпадает со своей средней) — как на ровном (пользователь 20.11.2026: «вода на выпуклостях и склонах,
 // а в низинах и ямах её почти нет»).
-const PUDDLE_NOISE: f32 = 0.5;
+const PUDDLE_NOISE: f32 = 0.2;
 // При 0,55 и низине с 5 см — 23% земли r1m1 в квадрате 500 м у (3357, 3300) под водой (до грунта и наклона), при 0,7 и 15 см — 11%.
 const PUDDLE_FULL: f32 = 0.7;
 // Ровное: косинус наклона, с которого лужи начинают держаться, и с которого — целиком.
@@ -70,11 +70,45 @@ fn puddle_value(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+// Сдвиг точки чтения грунта, м: плавный шум ±`PUDDLE_SOIL_WARP` (повторяет `Field::soil` в `src/puddles.rs`).
+const PUDDLE_SOIL_WARP: f32 = 10.0;
+fn puddle_soil_warp(xz: vec2<f32>) -> vec2<f32> {
+    let p = xz / 12.0;
+    let w = vec2<f32>(puddle_value(p + vec2<f32>(31.7, 3.9)), puddle_value(p + vec2<f32>(5.3, 47.1)));
+    return (w * 2.0 - 1.0) * PUDDLE_SOIL_WARP;
+}
+
 // Держит ли воду грунт тайла с номером `layer` (маска `Globals::puddle_tiles`, бит на вид тайла).
 fn puddle_tile(layer: i32) -> f32 {
     let i = u32(clamp(layer, 0, 255));
     let word = g.puddle_tiles[i / 128u][(i / 32u) % 4u];
     return f32((word >> (i % 32u)) & 1u);
+}
+
+// Низина в точке (`puddle_basin_map`, узлы сетки высот через 8 м): кубический B-сплайн четырьмя выборками с фильтрацией.
+// Билинейно порог вокруг узла шёл по клеткам сетки — лужи-ромбы и треугольники (пользователь 20.11.2026: «угловатые
+// лужи»). Сплайн сглаживает, а не проходит через узлы: одиночный узел-ямка даёт 4/9 своей глубины.
+fn puddle_basin(xz: vec2<f32>) -> vec2<f32> {
+    let side = f32(textureDimensions(puddle_basin_map).x);
+    let st = xz / 8.0;
+    let i = floor(st);
+    let f = st - i;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    // Середины текселей: узел k — `(k + 0.5) / side`.
+    let p0 = (i - 1.0 + w1 / g0 + 0.5) / side;
+    let p1 = (i + 1.0 + w3 / g1 + 0.5) / side;
+    let s00 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p0.x, p0.y), 0.0).rg;
+    let s10 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p1.x, p0.y), 0.0).rg;
+    let s01 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p0.x, p1.y), 0.0).rg;
+    let s11 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p1.x, p1.y), 0.0).rg;
+    return g0.y * (g0.x * s00 + g1.x * s10) + g1.y * (g0.x * s01 + g1.x * s11);
 }
 
 // Доля лужи в точке 0…1 без учёта наклона: низина с шумом выше порога мокрости `wet` (с грунтом), край мягче с
@@ -84,9 +118,9 @@ fn puddle_area(world: vec3<f32>, wet: f32) -> f32 {
     if (wet <= 0.0) {
         return 0.0;
     }
-    // Низина (`puddle_basin_map`, узлы сетки высот через 8 м): 0 — ровное, склон, бугор; 1 — дно ямы.
-    let basin_side = f32(textureDimensions(puddle_basin_map).x);
-    let basin = textureSampleLevel(puddle_basin_map, lightmap_sampler, (world.xz / 8.0 + 0.5) / basin_side, 0.0).r;
+    // Низина (r: 0 — ровное, склон, бугор; 1 — дно ямы) и ровность (g: `puddles::flats`).
+    let map = puddle_basin(world.xz);
+    let basin = map.r;
     let level = 1.0 - (1.0 - PUDDLE_FULL) * min(wet, 1.0);
     if (basin + PUDDLE_NOISE <= level) {
         return 0.0;
@@ -97,7 +131,7 @@ fn puddle_area(world: vec3<f32>, wet: f32) -> f32 {
     let n = 0.65 * puddle_value(xz / PUDDLE_SIZE) + 0.35 * puddle_value(q / PUDDLE_DETAIL + vec2<f32>(17.3, 5.1));
     let field = basin + PUDDLE_NOISE * (2.0 * n - 1.0);
     let soft = 0.03 + distance(world, g.camera.xyz) * 0.0008;
-    return smoothstep(level, level + soft, field);
+    return smoothstep(level, level + soft, field) * map.g;
 }
 
 // Наклон воды от колец капель (xy — dh/dx, dh/dz) и яркость гребней (z): три слоя клеток со сдвигом, в каждой клетке —
