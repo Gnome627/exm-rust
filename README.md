@@ -38,6 +38,11 @@
 - Правки системы гаджетов
 - Всякие мелочи которые я сходу не назову
 
+<img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/fdba0250-5806-4d74-b226-e2cb79477af1" />
+<img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/a5270819-acf8-41f2-9ef6-b57e5d678203" />
+<img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/ae710394-b42c-44ce-8684-112a70e68f9c" />
+
+
 **Кооператив**
 - host-based, для игры требуется RadminVPN/Hamachi/локальная сеть или проброс портов на роутере и постоянный IP-адрес
 - Диалоги доступны хосту, кат-сцены синхронизированы (автомобили всех игроков, кроме хоста, скрываются на время ролика)
