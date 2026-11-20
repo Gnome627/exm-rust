@@ -744,7 +744,7 @@ impl System {
         p.rotaccel = Vec3::ZERO;
         p.ttl = p.fade;
         p.origin = l.xform.w_axis.truncate();
-        p.size = self.particle_size(&p);
+        p.size = self.particle_size(&p) * l.size_mul;
         p.clr = self.particle_color(&p, 1.0);
         l.particles.insert(0, p);
     }
@@ -887,7 +887,7 @@ impl System {
             let c = self.particle_color(&l.particles[j], fader);
             let s = self.particle_size(&l.particles[j]);
             l.particles[j].clr = c;
-            l.particles[j].size = s;
+            l.particles[j].size = s * l.size_mul;
         }
         l.time += dt;
         l.sprite_angle += self.sprite_angle * dt;
@@ -1019,6 +1019,8 @@ struct List {
     /// Доля рождения частиц (`Particles::set_density`, сила дождя при смене погоды, №279) и дробный остаток рождений.
     density: f32,
     born_carry: f32,
+    /// Множитель размера частиц узла (`Particles::set_size`, пыль колёс №257); 1 — как в данных.
+    size_mul: f32,
 }
 
 impl List {
@@ -1053,6 +1055,7 @@ impl List {
             pending: Vec::new(),
             density: 1.0,
             born_carry: 0.0,
+            size_mul: 1.0,
         }
     }
 
@@ -1444,8 +1447,22 @@ impl Particles {
         }
     }
 
+    /// Множитель размера частиц узла (пыль колёс, №257).
+    pub fn set_size(&mut self, key: u64, mul: f32) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            for (_, l) in &mut n.lists {
+                l.size_mul = mul;
+            }
+        }
+    }
+
     pub fn node_is_free(&self, key: u64) -> bool {
         self.nodes.get(&key).is_none_or(|n| n.lists.iter().all(|(_, l)| l.empty_times > 2))
+    }
+
+    /// Число живых частиц узла (отладка пыли, `EXM_DEBUG_DUST`).
+    pub fn node_particles(&self, key: u64) -> usize {
+        self.nodes.get(&key).map_or(0, |n| n.lists.iter().map(|(_, l)| l.particles.len()).sum())
     }
 
     pub fn count(&self) -> (usize, usize) {

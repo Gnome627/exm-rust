@@ -2518,6 +2518,8 @@ pub struct Drive {
     lamps_out: Vec<u64>,
     node_moves: Vec<(u64, Mat4)>,
     splash_free: Vec<u64>,
+    /// Пыль из-под колёс при обычной езде (№257, `dust.rs`).
+    dust: crate::dust::Dust,
     /// Следы колёс (`WheelTraceMgr`) и номер шага для них (`m_lastFramestamp`: пропущенный шаг обрывает след).
     traces: crate::traces::WheelTraces,
     /// Узлы ненастья (частицы и звук) и для какой погоды они заведены.
@@ -3013,6 +3015,7 @@ impl Drive {
             coop_triggers: true,
             node_moves: Vec::new(),
             splash_free: Vec::new(),
+            dust: Default::default(),
             traces: Default::default(),
             rain_nodes: Vec::new(),
             rain_sound: None,
@@ -4092,6 +4095,7 @@ impl Drive {
                 None => s.key = Some(renderer.start_node(game, &s.effect, at)),
             }
         }
+        self.dust.sync(game, renderer);
         self.spawn_effects(game, renderer);
         let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().effects)).unwrap_or_default();
         for (name, at, ttl) in &scripted {
@@ -4739,6 +4743,8 @@ impl Drive {
         // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо
         // брызг грунта. Лужа — там же, где её рисует шейдер (`puddles::Field`), с половины её доли.
         let puddle_wet = self.weather.as_ref().map_or(0.0, |w| w.wet());
+        let dust_on = crate::dust::enabled();
+        self.dust.begin();
         for (body, braking, touches) in cars {
             for t in touches {
                 let id = (body, t.wheel);
@@ -4789,9 +4795,14 @@ impl Drive {
                         *timer = 0.0;
                         self.effects.push(("ET_PS_WHEEL_HIT".to_string(), Mat4::from_translation(t.point)));
                     }
+                } else if dust_on && !t.road && !wet.contains(&id) {
+                    let speed = Vec3::new(t.velocity.x, 0.0, t.velocity.z).length();
+                    let splash = self.physics.splash_at(t.point.x, t.point.z);
+                    self.dust.hold(body, t.wheel, &t.effect_type, t.point, crate::dust::density(speed, splash, puddle_wet));
                 }
             }
         }
+        self.dust.end(physics::STEP);
         let gone: Vec<_> = self.splashes.iter().filter(|(_, s)| !s.made).map(|(id, _)| *id).collect();
         for id in gone {
             if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
