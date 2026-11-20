@@ -5114,12 +5114,12 @@ fn puddle_basin_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Leve
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format: wgpu::TextureFormat::Rg8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &crate::puddles::basins(level.terrain.n, &level.terrain.heights),
+            &crate::puddles::basin_map(level.terrain.n, &level.terrain.heights),
         )
         .create_view(&Default::default())
 }

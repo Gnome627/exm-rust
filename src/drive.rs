@@ -4751,7 +4751,7 @@ impl Drive {
                 if puddle_wet > 0.0
                     && !wet.contains(&id)
                     && t.velocity.length() >= 1.0
-                    && self.puddles.depth(t.point.x, t.point.z, puddle_wet, t.normal.y, t.road) > 0.5
+                    && self.puddles.depth(t.point.x, t.point.z, puddle_wet, t.road) > 0.5
                 {
                     let flat = Vec3::new(t.velocity.x, 0.0, t.velocity.z);
                     let turn = if flat.length_squared() > 1.0e-6 { glam::Quat::from_rotation_arc(Vec3::Z, flat.normalize()) } else { glam::Quat::IDENTITY };
