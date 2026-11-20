@@ -227,7 +227,8 @@ struct MaterialUniform {
     /// затенение `Ambient` (0 нет, 1 R цвета вершины^1,25, 2 R лайтмапа^1,25, 3 B карты параметров), w — нормаль из карты.
     shade: [f32; 4],
     /// Свет материалов исходной игры (№305): x — формула блика (0 — `template.fx` CR, 1 — Фонг `bump.fx` ps_2_0, 2 —
-    /// Блинн `bump_vc.fx`, 3 — блик по взгляду `specular.fx`), y — 1: вес отражения — альфа диффуза (`envalphagloss`).
+    /// Блинн `bump_vc.fx`, 3 — блик по взгляду `specular.fx`), y — 1: вес отражения — альфа диффуза (`envalphagloss`);
+    /// z — деталь × 2 на диффуз (№320): 1 — по второму набору UV, 2 — по третьему; w — 1: свет × лайтмап × 2 по второму.
     light: [f32; 4],
 }
 
@@ -1238,7 +1239,7 @@ const MODEL_BUFFERS: [wgpu::VertexBufferLayout; 2] = [
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<gam::Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 8 => Float32x2],
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4, 8 => Float32x2, 9 => Float32x2],
     },
     wgpu::VertexBufferLayout {
         array_stride: 64,
@@ -1430,7 +1431,7 @@ impl MaterialFactory<'_> {
             // Формула блика (№305, решение пользователя 18.11.2026). Материалы исходной игры — блик её шейдеров, как у
             // retruxx: `template.fx` CR возводит маску вместе с косинусами в 4-ю степень (`pow(cosR·cosN·маска, 4)·4`),
             // и при масках машин 0,1–0,3 блика нет вовсе. Свои материалы CR (`Skinned`, `SpecularAO`) — по CR.
-            let light: [f32; 4] = match shader.as_str() {
+            let mut light: [f32; 4] = match shader.as_str() {
                 _ if !lit => [0.0; 4],
                 "bumpdiffuse_envalphagloss_spec" => [1.0, 1.0, 0.0, 0.0],
                 "bump" => [1.0, 0.0, 0.0, 0.0],
@@ -1438,9 +1439,26 @@ impl MaterialFactory<'_> {
                 "specular" | "specular_vc" => [3.0, 0.0, 0.0, 0.0],
                 _ => [0.0; 4],
             };
-            let detail = if skinned { layer(self, gam::TEX_DETAIL, stats) } else { self.textures.white.clone() };
-            // Карта параметров (Skinned) и лайтмап (`DiffuseAO`, `SpecularAO`) — вид 2; у лайтмапа свой набор UV.
-            let surface = if skinned || shade[2] == 2.0 { layer(self, gam::TEX_PARAMS, stats) } else { self.textures.white.clone() };
+            // Деталь и лайтмап (№320): `diffuse_detail(_vc).fx` CR — диффуз × деталь × 2 по `TEXCOORD1`;
+            // `lightmap_detail.fx` исходной игры (Мидгард, Улус, Гадад, НЛО) — `(свет)·4 · диффуз · деталь · лайтмап`, то
+            // есть деталь × 2 по `TEXCOORD2` и свет солнца × лайтмап × 2 по `TEXCOORD1` (как у retruxx). Наборы UV —
+            // по входам шейдеров, номер набора текстуры в материале они не читают (у одного материала Мидгарда лайтмап
+            // записан с набором 0). Нет текстуры слоя — слой не накладывается: белая заглушка × 2 осветлила бы вдвое.
+            if lit && !skinned {
+                let has = |kind| mat.texture(kind).is_some();
+                match shader.as_str() {
+                    "diffuse_detail" | "diffuse_detail_vc" if has(gam::TEX_DETAIL) => light[2] = 1.0,
+                    "lightmap_detail" => {
+                        light[2] = if has(gam::TEX_DETAIL) { 2.0 } else { 0.0 };
+                        light[3] = has(gam::TEX_PARAMS) as u8 as f32;
+                    }
+                    _ => {}
+                }
+            }
+            let detail = if skinned || light[2] > 0.0 { layer(self, gam::TEX_DETAIL, stats) } else { self.textures.white.clone() };
+            // Карта параметров (Skinned) и лайтмап (`DiffuseAO`, `SpecularAO`, `lightmap_detail`) — вид 2; у лайтмапа
+            // свой набор UV.
+            let surface = if skinned || shade[2] == 2.0 || light[3] > 0.0 { layer(self, gam::TEX_PARAMS, stats) } else { self.textures.white.clone() };
             // Шейдеры AO берут лайтмап всегда по `TEXCOORD1` (`tex2D(LightmapSampler, input.UVMap1)`), номер набора UV
             // текстуры в материале не читают: у труб region1 (`tube1..3.gam`) он 0 — AO ложился по первой раскладке.
             let lightmap_uv1 = shade[2] == 2.0;

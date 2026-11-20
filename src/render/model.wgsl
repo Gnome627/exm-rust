@@ -20,7 +20,9 @@ struct Material {
     // затенение (1 R цвета вершины^1,25, 2 R лайтмапа^1,25, 3 B карты параметров), w — нормаль из карты нормалей.
     shade: vec4<f32>,
     // Свет материалов исходной игры (№305): x — формула блика (0 — `template.fx` CR, 1 — Фонг `bump.fx`, 2 — Блинн
-    // `bump_vc.fx`, 3 — блик по взгляду `specular.fx`), y — вес отражения из альфы диффуза (`envalphagloss`).
+    // `bump_vc.fx`, 3 — блик по взгляду `specular.fx`), y — вес отражения из альфы диффуза (`envalphagloss`),
+    // z — деталь × 2 на диффуз (№320, `diffuse_detail`, `lightmap_detail`): 1 — по второму набору UV, 2 — по третьему;
+    // w — свет × лайтмап × 2 по второму набору (`lightmap_detail`; лайтмап — в `surface`).
     light: vec4<f32>,
 };
 @group(1) @binding(0) var albedo: texture_2d<f32>;
@@ -37,6 +39,7 @@ struct VsIn {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(8) uv1: vec2<f32>,
+    @location(9) uv2: vec2<f32>,
     @location(4) m0: vec4<f32>,
     @location(5) m1: vec4<f32>,
     @location(6) m2: vec4<f32>,
@@ -57,6 +60,8 @@ struct VsOut {
     // Трава: свет фонарей и фар в воздухе до вершины (`air_glow`, №230) — по вершине по той же причине: в каждом
     // слое травинок он стоил +1,5 мс видеокарты в 2K. Лист привязан к миру, поэтому от камеры он не «дышит».
     @location(6) glow: vec3<f32>,
+    // Третий набор UV — деталь `lightmap_detail` (№320).
+    @location(7) uv2: vec2<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -127,6 +132,7 @@ fn vs(in: VsIn) -> VsOut {
     out.normal = (m * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
     out.uv1 = in.uv1;
+    out.uv2 = in.uv2;
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
@@ -249,6 +255,18 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         }
         params = textureSample(surface, albedo_sampler, lm_uv);
     }
+    // Деталь и лайтмап исходных шейдеров (№320): `diffuse_detail(_vc)` — деталь по второму набору UV,
+    // `lightmap_detail` — лайтмап по второму, деталь по третьему.
+    var detail2 = vec4<f32>(0.5);
+    if (material.light.z > 1.5) {
+        detail2 = textureSample(detail, albedo_sampler, in.uv2);
+    } else if (material.light.z > 0.5) {
+        detail2 = textureSample(detail, albedo_sampler, in.uv1);
+    }
+    var model_lightmap = vec4<f32>(0.5, 0.5, 0.5, 1.0);
+    if (material.light.w > 0.5) {
+        model_lightmap = textureSample(surface, albedo_sampler, in.uv1);
+    }
     var bump = vec4<f32>(0.5, 0.5, 1.0, 0.0);
     let bump_alpha = (material.shade.x > 1.5 && material.shade.x <= 2.5) || (material.shade.y > 0.5 && material.shade.y <= 1.5);
     if (material.shade.w > 0.5 || bump_alpha) {
@@ -285,6 +303,16 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
         tex = vec4<f32>(mix(mask.rgb, tex.rgb, mask.a), 1.0);
+    }
+    if (material.light.z > 0.5) {
+        tex = vec4<f32>(tex.rgb * detail2.rgb * 2.0, tex.a);
+    }
+    if (material.light.z > 1.5) {
+        // `lightmap_detail.fx`: альфа — произведение альф всех трёх текстур.
+        tex.a = tex.a * detail2.a;
+    }
+    if (material.light.w > 0.5) {
+        tex.a = tex.a * model_lightmap.a;
     }
     if (material.flags.w > 0.5) {
         // Полотно дороги (`road.fx`: диффуз × лайтмап × 2; `road_detail.fx`: ещё × деталь × 2). Множится и альфа: у
@@ -380,6 +408,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             // Улучшенное освещение: ещё и землёй на 35% (при силе 100%).
             light = light * mix(vec3<f32>(1.0), ground_tint(in.world, vn), 0.35 * g.options.x);
         }
+    }
+    // `lightmap_detail.fx` (№320): свет солнца и общий × лайтмап × 2 (источники света его не берут — как у retruxx).
+    if (material.light.w > 0.5) {
+        light = light * model_lightmap.rgb * 2.0;
     }
     // `diffuse()` шаблона CR: цвет к отражению кубической карты, на свет, плюс блик, на затенение.
     var reflection = 0.0;
