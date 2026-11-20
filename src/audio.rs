@@ -96,13 +96,15 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, true), ghost_horn_keys: Vec::new(), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), ghost_horn_keys: Vec::new(), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
 
     /// Громкости из настроек (`CMiracle3d::Init`, `SoundOptionsWnd::Apply*Volume`): ползунок 0…100 — громкость группы как есть.
     pub fn apply_volumes(&mut self, game: &Game, s: &Settings) {
+        // Устройство вывода (№322): сменилось — новый поток на том же микшере, иначе ничего.
+        self.sound.set_device(&s.audio_device);
         if game.config_str("mus_Enable").is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")) {
             self.sound.set_music_volume(s.music);
         }

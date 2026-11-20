@@ -74,6 +74,9 @@ pub struct Settings {
     /// Громкость — проценты (`exm_gear_sound_volume`, `GEAR_VOLUME_MIN…MAX`): 100% — щелчок рядом с мотором (`Audio::gear_shifts`).
     pub gear_sound: bool,
     pub gear_sound_volume: u32,
+    /// Устройство вывода звука вкладки «Звук» (`exm_audio_device`, просьба пользователя 21.11.2026, №322; у FMOD 3
+    /// оригинала выбора нет): имя устройства, пусто — системное по умолчанию.
+    pub audio_device: String,
     /// Сетевая игра (пожелания #34, `EXM_COOP_TELEPORT`, `EXM_COOP_TRIGGERS`): гость встаёт к хосту на сюжетных
     /// моментах; у хоста триггеры локаций замечают машины гостей. По умолчанию — оба включены.
     pub coop_teleport: bool,
@@ -395,6 +398,7 @@ impl Settings {
             deform_power: crate::deform::POWER_DEFAULT,
             gear_sound: false,
             gear_sound_volume: 100,
+            audio_device: String::new(),
             coop_teleport: true,
             coop_triggers: true,
             coop_mode: 0,
@@ -463,6 +467,7 @@ impl Settings {
             "exm_deform_power" => self.deform_power = f.map_or(self.deform_power, |x| x.max(0.0) as u32),
             "exm_gear_sound" => self.gear_sound = b,
             "exm_gear_sound_volume" => self.gear_sound_volume = f.map_or(self.gear_sound_volume, |x| x.max(0.0) as u32),
+            "exm_audio_device" => self.audio_device = v.to_string(),
             "EXM_COOP_TELEPORT" => self.coop_teleport = b,
             "EXM_COOP_TRIGGERS" => self.coop_triggers = b,
             "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
@@ -527,6 +532,7 @@ impl Settings {
             ("exm_deform_power".into(), self.deform_power.to_string()),
             ("exm_gear_sound".into(), (self.gear_sound as u8).to_string()),
             ("exm_gear_sound_volume".into(), self.gear_sound_volume.to_string()),
+            ("exm_audio_device".into(), self.audio_device.clone()),
         ];
         // Яркость и блум — переменные `config.cfg` (`gammaGamma`, `g_postEffectBloom`), не опции движка.
         own.extend(attr_pairs(&self.graphics.attrs()).into_iter().filter(|(k, _)| k != "gammaGamma" && k != "exm_bloom"));
@@ -707,6 +713,8 @@ mod tests {
         assert!(s.day_cycle && s.day_smooth && s.weather_change);
         (s.day_cycle, s.day_smooth, s.weather_change) = (false, false, false);
         s.help_shown.insert("HELP_ID_INVENTORY".into());
+        // Имя устройства звука — как его даёт система, с кириллицей и скобками.
+        s.audio_device = "Динамики (Realtek(R) Audio)".into();
         s.coop = ["Игрок \"2\"".into(), "10.0.0.5".into(), "27500".into(), "п<&>".into(), "AB12".into()];
         s.save(&tmp, Some("Тест")).expect("запись");
         set_current_profile(&tmp, "Тест").expect("выбор");

@@ -618,6 +618,8 @@ pub struct Menu {
     portraits: Vec<super::model::ModelWnd>,
     /// Частота монитора — предел ползунков ограничителя кадров (`set_refresh_rate`).
     refresh_hz: u32,
+    /// Устройства вывода звука в списке вкладки «Звук» (№322), без строки «системное»; спрашиваются при её показе.
+    audio_devices: Vec<String>,
     /// Сетевая игра: игроки для меню паузы — ник, идентификатор, на связи ли (`set_net_players`).
     net_players: Vec<(String, String, bool, String)>,
     /// Окно игроков слева от меню паузы (`netplayers.rs`).
@@ -764,6 +766,7 @@ impl Menu {
             avatar: None,
             portraits: Vec::new(),
             refresh_hz: 144,
+            audio_devices: Vec::new(),
         };
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
@@ -775,6 +778,9 @@ impl Menu {
         }
         if let (Some(sound), Some(game_page)) = (pages[1], pages[3]) {
             menu.add_gear_sound_row(sound, game_page);
+        }
+        if let (Some(sound), Some(video)) = (pages[1], pages[0]) {
+            menu.add_audio_device_row(sound, video);
         }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
             menu.add_fullscreen_row(video, game_page);
@@ -1519,6 +1525,30 @@ impl Menu {
         }
     }
 
+    /// Строка «Устройство вывода» вкладки «Звук» под щелчком передач (№322, у оригинала нет): список, тиснение и подпись
+    /// — копии строки разрешения вкладки «Графика»; подпись — по левому краю подписей громкости, шаг — от «Музыки» до
+    /// «Эффектов». Строится до `add_fullscreen_row`: та двигает строки «Графики».
+    fn add_audio_device_row(&mut self, sound: usize, video: usize) {
+        let (Some(music), Some(fx), Some(gear)) = (self.ui.find(sound, "lblMusicVolume"), self.ui.find(sound, "lblEffectsVolume"), self.ui.find(sound, "lblGearSound")) else { return };
+        let (Some(res_lbl), Some(res_cb)) = (self.ui.find(video, "lblResolution"), self.ui.find(video, "cbResolution")) else { return };
+        let y = self.ui.wnds[gear].bounds.y + (self.ui.wnds[fx].bounds.y - self.ui.wnds[music].bounds.y);
+        // Список и тиснение — на своём месте строки разрешения относительно её подписи.
+        let dx = self.ui.wnds[music].bounds.x - self.ui.wnds[res_lbl].bounds.x;
+        let dy = y - self.ui.wnds[res_cb].bounds.y;
+        let lbl_dy = y - self.ui.wnds[res_lbl].bounds.y;
+        for (from, name) in [("cbResolution", "cbAudioDevice"), ("emboss_cbResolution", "emboss_cbAudioDevice"), ("lblResolution", "lblAudioDevice")] {
+            let Some(s) = self.ui.find(video, from) else { continue };
+            let mut wnd = self.ui.wnds[s].clone();
+            (wnd.name, wnd.children) = (name.into(), Vec::new());
+            wnd.bounds.x += dx;
+            wnd.bounds.y += if from == "lblResolution" { lbl_dy } else { dy };
+            if from == "lblResolution" {
+                wnd.caption = tr("sound.device").into();
+            }
+            self.ui.add(wnd, sound);
+        }
+    }
+
     /// Флажок, ползунок и подпись щелчка передач по настройкам.
     fn update_gear_sound_row(&mut self) {
         let (min, max) = (crate::settings::GEAR_VOLUME_MIN as i32, crate::settings::GEAR_VOLUME_MAX as i32);
@@ -1850,6 +1880,14 @@ impl Menu {
                 self.set_slider(self.page_child(1, "sliderEffectsVolume"), 0, 100, s.effects);
                 self.set_slider(self.page_child(1, "sliderSpeakVolume"), 0, 100, s.speech);
                 self.update_gear_sound_row();
+                // Устройства — на каждый показ вкладки (могли подключить новое); выбранного нет в системе — строкой списка.
+                self.audio_devices = crate::sound::Sound::output_devices();
+                if !s.audio_device.is_empty() && !self.audio_devices.contains(&s.audio_device) {
+                    self.audio_devices.push(s.audio_device.clone());
+                }
+                let sel = self.audio_devices.iter().position(|d| *d == s.audio_device).map_or(0, |i| i + 1);
+                let names = std::iter::once(tr("sound.device_default").to_string()).chain(self.audio_devices.iter().cloned()).collect();
+                self.set_combo(self.page_child(1, "cbAudioDevice"), names, sel);
             }
             2 => {
                 let (lo, hi) = (self.sens_range.0, self.sens_range.1);
@@ -2499,6 +2537,12 @@ impl Menu {
                 self.acts.push(Act::Settings);
             }
             "cbGameMode" => self.update_new_game(),
+            // Сразу, как разрешение: звук переходит на устройство в `Audio::apply_volumes` (№322).
+            "cbAudioDevice" => {
+                self.settings.audio_device = if i == 0 { String::new() } else { self.audio_devices.get(i - 1).cloned().unwrap_or_default() };
+                self.save_settings();
+                self.acts.push(Act::Settings);
+            }
             "cbAvatarModel" => self.avatar_pick(i),
             "cbResolution" => {
                 let mut modes = self.modes.clone();
