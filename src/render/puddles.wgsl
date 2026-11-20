@@ -49,8 +49,13 @@ const RIPPLE_CELL: f32 = 0.9;
 const RIPPLE_RATE: f32 = 1.2;
 // 0.0.14.12: 0,1 → 0,07 — «жирноватые круги» (пользователь 20.11.2026).
 const RIPPLE_WIDTH: f32 = 0.07;
-const RIPPLE_NEAR: f32 = 12.0;
-const RIPPLE_FAR: f32 = 30.0;
+// №323 (пользователь 21.11.2026: «кольца видны только вблизи, с большой машины и за несколько метров их нет»): до
+// того рябь гасла по метрам (12…30 м от камеры), а гребень в 6 см вскользь тоньше точки уже в 8–10 м и пропадал между
+// выборками. Теперь мера — точка экрана на земле вдоль радиуса кольца (`g.puddles.w` — угол точки): гребень не уже
+// точки (`puddle_ripples`), а гаснет рябь, когда точка — заметная доля клетки капли (с `RIPPLE_BLUR_FROM` до
+// `RIPPLE_BLUR_TO` клетки): кольца там уже не различить, узор только мерцал бы.
+const RIPPLE_BLUR_FROM: f32 = 0.1;
+const RIPPLE_BLUR_TO: f32 = 0.2;
 // Наклон поверхности на гребне кольца (тангенс): кольцо видно сменой угла отражения, а у почти прозрачной воды
 // вблизи отражения мало — при 0,25 рябь не было видно («лужа не реагирует на погоду»).
 const RIPPLE_TILT: f32 = 0.6;
@@ -203,10 +208,14 @@ fn puddle_road_area(world: vec3<f32>, wet: f32) -> f32 {
 }
 
 // Наклон воды от колец капель (xy — dh/dx, dh/dz) и яркость гребней (z): три слоя клеток со сдвигом, в каждой клетке —
-// одна капля за цикл.
-fn puddle_ripples(xz: vec2<f32>, t: f32) -> vec3<f32> {
+// одна капля за цикл. `v` — на камеру, `px` — сторона точки экрана поперёк взгляда на этом расстоянии, м: вдоль
+// взгляда земля сжата в `|v.y|` раз, и ширина гребня — не меньше точки вдоль радиуса кольца в этом месте.
+fn puddle_ripples(xz: vec2<f32>, t: f32, v: vec3<f32>, px: f32) -> vec3<f32> {
     var slope = vec2<f32>(0.0);
     var crest = 0.0;
+    let along = v.xz / max(length(v.xz), 1.0e-4);
+    let squash = max(abs(v.y), 0.05);
+    let cell_px = px / RIPPLE_CELL;
     for (var layer = 0; layer < 3; layer = layer + 1) {
         let shift = f32(layer) * vec2<f32>(0.37, 0.71);
         let p = xz / RIPPLE_CELL + shift;
@@ -216,11 +225,16 @@ fn puddle_ripples(xz: vec2<f32>, t: f32) -> vec3<f32> {
         let life = fract(t * RIPPLE_RATE + h);
         let d = p - center;
         let r = length(d);
+        let u = d / max(r, 1.0e-4);
+        // Точка экрана вдоль радиуса, в клетках: по взгляду — сжата наклоном, поперёк — как есть.
+        let a = dot(u, along);
+        let foot = cell_px / max(length(vec2<f32>(a * squash, u.x * along.y - u.y * along.x)), 0.05);
+        let width = sqrt(RIPPLE_WIDTH * RIPPLE_WIDTH + foot * foot);
         // Кольцо расходится до полуклетки и гаснет.
-        let x = (r - life * 0.5) / RIPPLE_WIDTH;
-        let amp = (1.0 - life) * (1.0 - life);
+        let x = (r - life * 0.5) / width;
+        let amp = (1.0 - life) * (1.0 - life) * (1.0 - smoothstep(RIPPLE_BLUR_FROM, RIPPLE_BLUR_TO, foot));
         let dh = -2.0 * x * exp(-x * x) * amp;
-        slope = slope + dh * d / max(r, 1.0e-4);
+        slope = slope + dh * u;
         crest = crest + exp(-x * x) * amp;
     }
     return vec3<f32>(slope * RIPPLE_TILT, crest);
@@ -265,9 +279,11 @@ fn wet_ground(color: vec3<f32>, world: vec3<f32>, area: f32, normal: vec3<f32>, 
     var n = vec3<f32>(0.0, 1.0, 0.0);
     var crest = 0.0;
     var shade = 1.0;
-    let rain = g.puddles.y * (1.0 - smoothstep(RIPPLE_NEAR, RIPPLE_FAR, dist));
-    if (rain > 0.0) {
-        let s = puddle_ripples(world.xz, g.puddles.z) * rain;
+    // Сторона точки экрана поперёк взгляда; дальше, чем она — `RIPPLE_BLUR_TO` клетки, колец нет и вдоль радиуса.
+    let px = dist * g.puddles.w;
+    let rain = g.puddles.y;
+    if (rain > 0.0 && px < RIPPLE_BLUR_TO * RIPPLE_CELL) {
+        let s = puddle_ripples(world.xz, g.puddles.z, v, px) * rain;
         n = normalize(vec3<f32>(-s.x, 1.0, -s.y));
         crest = min(s.z, 1.0);
         let toward = v.xz / max(length(v.xz), 1.0e-3);
