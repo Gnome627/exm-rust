@@ -2157,14 +2157,15 @@ impl Menu {
                     self.refresh_saves(game, top);
                 }
             }
-            // `DeleteProfile`: свой профиль удаляется, профиль игры — нет (в `data` движок не пишет).
+            // `DeleteProfile`: папка профиля целиком, с раскладкой и сейвами (№321; до того профиль игры не удалялся).
             Ask::DeleteProfile(name) if r == 1 => {
-                if crate::settings::is_data_profile(game, &name) || crate::settings::delete_profile(&self.root_dir, &name).is_err() {
+                if let Err(e) = crate::settings::delete_profile(&self.root_dir, &name) {
+                    eprintln!("профиль {name} не удалён: {e}");
                     let text = self.ui.string("ProfileDeleteError");
                     self.ask(game, &text, MB_OK, Ask::Info);
                 } else {
                     if self.profile.as_deref() == Some(name.as_str()) {
-                        let left = crate::settings::profiles_in(game, &self.root_dir);
+                        let left = crate::settings::profiles_in(&self.root_dir);
                         match left.first() {
                             Some(first) => self.set_profile(game, &first.clone()),
                             None => {
@@ -2909,8 +2910,8 @@ impl Menu {
 
     /// `ChangeProfileWnd::OnProfilesListChanged` и `OnCurProfileChanged`: список профилей (выбран первый) и
     /// подпись текущего.
-    fn fill_profiles(&mut self, game: &Game) {
-        let names = crate::settings::profiles_in(game, &self.root_dir);
+    fn fill_profiles(&mut self, _game: &Game) {
+        let names = crate::settings::profiles_in(&self.root_dir);
         let sel = (!names.is_empty()).then_some(0);
         if let Some(Widget { kind: Kind::List { items, sel: s, .. }, .. }) = self.profile_list().and_then(|l| self.widgets.get_mut(&l)) {
             *items = names;
@@ -2971,8 +2972,8 @@ impl Menu {
     }
 
     /// `ProfileManager::GetDefaultProfileName`: «Игрок», занятое — «Игрок00», «Игрок01»…
-    fn default_profile_name(&self, game: &Game) -> String {
-        let names = crate::settings::profiles_in(game, &self.root_dir);
+    fn default_profile_name(&self, _game: &Game) -> String {
+        let names = crate::settings::profiles_in(&self.root_dir);
         let base = self.ui.string("DefaultProfileName");
         if !names.contains(&base) {
             return base;
@@ -2992,7 +2993,7 @@ impl Menu {
             // `GetServiceSymbolsForVisualisation`: через пробел, знаки разметки — с `#`.
             let shown: Vec<String> = SERVICE.chars().map(|c| if "|@$#&".contains(c) { format!("#{c}") } else { c.to_string() }).collect();
             Some(self.ui.string("ServiceSymbolsUsed").replacen("%s", &shown.join(" "), 1))
-        } else if crate::settings::profiles_in(game, &self.root_dir).contains(&name) {
+        } else if crate::settings::profiles_in(&self.root_dir).contains(&name) {
             Some(self.ui.string("ProfileExists"))
         } else {
             None
@@ -4086,7 +4087,7 @@ mod tests {
     pub(super) fn menu() -> (Game, Menu) {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
         let mut settings = Settings::load(&game);
-        // Опции движка — по умолчанию, а не из `exm_profile` корня игры: там остаются записи прогонов и окна.
+        // Опции движка — по умолчанию, а не из `data/exm_config.xml` корня игры: там остаются записи прогонов и окна.
         settings.graphics = crate::graphics::Graphics { brightness: settings.graphics.brightness, bloom: settings.graphics.bloom, ..Default::default() };
         (settings.deform, settings.deform_power) = (true, crate::deform::POWER_DEFAULT);
         let bindings = Bindings::defaults(&game);
@@ -4715,11 +4716,12 @@ mod tests {
         m.key(&game, KeyCode::Enter, true);
         assert_eq!(m.profile.as_deref(), Some("Тест"));
         assert_eq!(m.top(), Some(Top::Main));
-        assert!(crate::settings::dir(&m.root_dir).join("profiles").join("Тест").join("settings.xml").is_file());
-        // Удалить свой можно, профиль игры — нет.
+        // Профиль — как у оригинала: папка в `data/profiles` с `profile.xml` (№321).
+        assert!(crate::settings::profile_dir(&m.root_dir, "Тест").join("profile.xml").is_file());
+        // Удаляется вся папка профиля.
         let w = find(&m, Top::Main, "btnChangeProfile");
         click(&mut m, &game, w);
-        let names = crate::settings::profiles_in(&game, &m.root_dir);
+        let names = crate::settings::profiles_in(&m.root_dir);
         let i = names.iter().position(|n| n == "Тест").unwrap();
         if let Some(Widget { kind: Kind::List { sel, .. }, .. }) = m.profile_list().and_then(|l| m.widgets.get_mut(&l)) {
             *sel = Some(i);
@@ -4727,7 +4729,8 @@ mod tests {
         let w = find(&m, Top::Profiles, "btnDelete");
         click(&mut m, &game, w);
         m.answered(&game, 1);
-        assert!(!crate::settings::profiles_in(&game, &m.root_dir).contains(&"Тест".to_string()));
+        assert!(!crate::settings::profiles_in(&m.root_dir).contains(&"Тест".to_string()));
+        assert!(!crate::settings::profile_dir(&m.root_dir, "Тест").exists());
         assert_ne!(m.profile.as_deref(), Some("Тест"));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
@@ -4743,8 +4746,8 @@ mod tests {
         let mut m = Menu::new(&game, settings, Bindings::defaults(&game));
         m.root_dir = std::env::temp_dir().join(format!("exm_menu_test_{}_empty", std::process::id()));
         let _ = std::fs::remove_dir_all(&m.root_dir);
-        assert!(crate::settings::profiles_in(&game, &m.root_dir).is_empty());
-        m.profile = crate::settings::current_profile_in(&game, &m.root_dir);
+        assert!(crate::settings::profiles_in(&m.root_dir).is_empty());
+        m.profile = crate::settings::current_profile_in(&m.root_dir);
         assert_eq!(m.profile, None);
         m.open_main(&game);
         assert_eq!(m.top(), Some(Top::NewProfile));
@@ -4760,7 +4763,7 @@ mod tests {
         let name = m.profile.clone().expect("профиль создан");
         assert_eq!(name, m.ui.string("DefaultProfileName"));
         assert_eq!(m.top(), Some(Top::Main));
-        assert_eq!(crate::settings::current_profile_in(&game, &m.root_dir).as_deref(), Some(name.as_str()));
+        assert_eq!(crate::settings::current_profile_in(&m.root_dir).as_deref(), Some(name.as_str()));
         assert!(crate::save::list(&game, &m.root_dir, &name, false).is_empty());
         // Удалить единственный профиль — окно нового профиля поверх окна профилей.
         let w = find(&m, Top::Main, "btnChangeProfile");
