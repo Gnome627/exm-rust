@@ -618,6 +618,8 @@ pub struct Menu {
     portraits: Vec<super::model::ModelWnd>,
     /// Частота монитора — предел ползунков ограничителя кадров (`set_refresh_rate`).
     refresh_hz: u32,
+    /// Устройства вывода звука в списке вкладки «Звук» (№322), без строки «системное»; спрашиваются при её показе.
+    audio_devices: Vec<String>,
     /// Сетевая игра: игроки для меню паузы — ник, идентификатор, на связи ли (`set_net_players`).
     net_players: Vec<(String, String, bool, String)>,
     /// Окно игроков слева от меню паузы (`netplayers.rs`).
@@ -764,6 +766,7 @@ impl Menu {
             avatar: None,
             portraits: Vec::new(),
             refresh_hz: 144,
+            audio_devices: Vec::new(),
         };
         menu.level_names = menu.names_of_levels(game);
         (menu.profiles_wnd, menu.new_profile_wnd) = (profiles_wnd, new_profile_wnd);
@@ -775,6 +778,9 @@ impl Menu {
         }
         if let (Some(sound), Some(game_page)) = (pages[1], pages[3]) {
             menu.add_gear_sound_row(sound, game_page);
+        }
+        if let (Some(sound), Some(video)) = (pages[1], pages[0]) {
+            menu.add_audio_device_row(sound, video);
         }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
             menu.add_fullscreen_row(video, game_page);
@@ -1519,6 +1525,30 @@ impl Menu {
         }
     }
 
+    /// Строка «Устройство вывода» вкладки «Звук» под щелчком передач (№322, у оригинала нет): список, тиснение и подпись
+    /// — копии строки разрешения вкладки «Графика»; подпись — по левому краю подписей громкости, шаг — от «Музыки» до
+    /// «Эффектов». Строится до `add_fullscreen_row`: та двигает строки «Графики».
+    fn add_audio_device_row(&mut self, sound: usize, video: usize) {
+        let (Some(music), Some(fx), Some(gear)) = (self.ui.find(sound, "lblMusicVolume"), self.ui.find(sound, "lblEffectsVolume"), self.ui.find(sound, "lblGearSound")) else { return };
+        let (Some(res_lbl), Some(res_cb)) = (self.ui.find(video, "lblResolution"), self.ui.find(video, "cbResolution")) else { return };
+        let y = self.ui.wnds[gear].bounds.y + (self.ui.wnds[fx].bounds.y - self.ui.wnds[music].bounds.y);
+        // Список и тиснение — на своём месте строки разрешения относительно её подписи.
+        let dx = self.ui.wnds[music].bounds.x - self.ui.wnds[res_lbl].bounds.x;
+        let dy = y - self.ui.wnds[res_cb].bounds.y;
+        let lbl_dy = y - self.ui.wnds[res_lbl].bounds.y;
+        for (from, name) in [("cbResolution", "cbAudioDevice"), ("emboss_cbResolution", "emboss_cbAudioDevice"), ("lblResolution", "lblAudioDevice")] {
+            let Some(s) = self.ui.find(video, from) else { continue };
+            let mut wnd = self.ui.wnds[s].clone();
+            (wnd.name, wnd.children) = (name.into(), Vec::new());
+            wnd.bounds.x += dx;
+            wnd.bounds.y += if from == "lblResolution" { lbl_dy } else { dy };
+            if from == "lblResolution" {
+                wnd.caption = tr("sound.device").into();
+            }
+            self.ui.add(wnd, sound);
+        }
+    }
+
     /// Флажок, ползунок и подпись щелчка передач по настройкам.
     fn update_gear_sound_row(&mut self) {
         let (min, max) = (crate::settings::GEAR_VOLUME_MIN as i32, crate::settings::GEAR_VOLUME_MAX as i32);
@@ -1850,6 +1880,14 @@ impl Menu {
                 self.set_slider(self.page_child(1, "sliderEffectsVolume"), 0, 100, s.effects);
                 self.set_slider(self.page_child(1, "sliderSpeakVolume"), 0, 100, s.speech);
                 self.update_gear_sound_row();
+                // Устройства — на каждый показ вкладки (могли подключить новое); выбранного нет в системе — строкой списка.
+                self.audio_devices = crate::sound::Sound::output_devices();
+                if !s.audio_device.is_empty() && !self.audio_devices.contains(&s.audio_device) {
+                    self.audio_devices.push(s.audio_device.clone());
+                }
+                let sel = self.audio_devices.iter().position(|d| *d == s.audio_device).map_or(0, |i| i + 1);
+                let names = std::iter::once(tr("sound.device_default").to_string()).chain(self.audio_devices.iter().cloned()).collect();
+                self.set_combo(self.page_child(1, "cbAudioDevice"), names, sel);
             }
             2 => {
                 let (lo, hi) = (self.sens_range.0, self.sens_range.1);
@@ -2157,14 +2195,15 @@ impl Menu {
                     self.refresh_saves(game, top);
                 }
             }
-            // `DeleteProfile`: свой профиль удаляется, профиль игры — нет (в `data` движок не пишет).
+            // `DeleteProfile`: папка профиля целиком, с раскладкой и сейвами (№321; до того профиль игры не удалялся).
             Ask::DeleteProfile(name) if r == 1 => {
-                if crate::settings::is_data_profile(game, &name) || crate::settings::delete_profile(&self.root_dir, &name).is_err() {
+                if let Err(e) = crate::settings::delete_profile(&self.root_dir, &name) {
+                    eprintln!("профиль {name} не удалён: {e}");
                     let text = self.ui.string("ProfileDeleteError");
                     self.ask(game, &text, MB_OK, Ask::Info);
                 } else {
                     if self.profile.as_deref() == Some(name.as_str()) {
-                        let left = crate::settings::profiles_in(game, &self.root_dir);
+                        let left = crate::settings::profiles_in(&self.root_dir);
                         match left.first() {
                             Some(first) => self.set_profile(game, &first.clone()),
                             None => {
@@ -2498,6 +2537,12 @@ impl Menu {
                 self.acts.push(Act::Settings);
             }
             "cbGameMode" => self.update_new_game(),
+            // Сразу, как разрешение: звук переходит на устройство в `Audio::apply_volumes` (№322).
+            "cbAudioDevice" => {
+                self.settings.audio_device = if i == 0 { String::new() } else { self.audio_devices.get(i - 1).cloned().unwrap_or_default() };
+                self.save_settings();
+                self.acts.push(Act::Settings);
+            }
             "cbAvatarModel" => self.avatar_pick(i),
             "cbResolution" => {
                 let mut modes = self.modes.clone();
@@ -2909,8 +2954,8 @@ impl Menu {
 
     /// `ChangeProfileWnd::OnProfilesListChanged` и `OnCurProfileChanged`: список профилей (выбран первый) и
     /// подпись текущего.
-    fn fill_profiles(&mut self, game: &Game) {
-        let names = crate::settings::profiles_in(game, &self.root_dir);
+    fn fill_profiles(&mut self, _game: &Game) {
+        let names = crate::settings::profiles_in(&self.root_dir);
         let sel = (!names.is_empty()).then_some(0);
         if let Some(Widget { kind: Kind::List { items, sel: s, .. }, .. }) = self.profile_list().and_then(|l| self.widgets.get_mut(&l)) {
             *items = names;
@@ -2971,8 +3016,8 @@ impl Menu {
     }
 
     /// `ProfileManager::GetDefaultProfileName`: «Игрок», занятое — «Игрок00», «Игрок01»…
-    fn default_profile_name(&self, game: &Game) -> String {
-        let names = crate::settings::profiles_in(game, &self.root_dir);
+    fn default_profile_name(&self, _game: &Game) -> String {
+        let names = crate::settings::profiles_in(&self.root_dir);
         let base = self.ui.string("DefaultProfileName");
         if !names.contains(&base) {
             return base;
@@ -2992,7 +3037,7 @@ impl Menu {
             // `GetServiceSymbolsForVisualisation`: через пробел, знаки разметки — с `#`.
             let shown: Vec<String> = SERVICE.chars().map(|c| if "|@$#&".contains(c) { format!("#{c}") } else { c.to_string() }).collect();
             Some(self.ui.string("ServiceSymbolsUsed").replacen("%s", &shown.join(" "), 1))
-        } else if crate::settings::profiles_in(game, &self.root_dir).contains(&name) {
+        } else if crate::settings::profiles_in(&self.root_dir).contains(&name) {
             Some(self.ui.string("ProfileExists"))
         } else {
             None
@@ -4086,7 +4131,7 @@ mod tests {
     pub(super) fn menu() -> (Game, Menu) {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
         let mut settings = Settings::load(&game);
-        // Опции движка — по умолчанию, а не из `exm_profile` корня игры: там остаются записи прогонов и окна.
+        // Опции движка — по умолчанию, а не из `data/exm_config.xml` корня игры: там остаются записи прогонов и окна.
         settings.graphics = crate::graphics::Graphics { brightness: settings.graphics.brightness, bloom: settings.graphics.bloom, ..Default::default() };
         (settings.deform, settings.deform_power) = (true, crate::deform::POWER_DEFAULT);
         let bindings = Bindings::defaults(&game);
@@ -4715,11 +4760,12 @@ mod tests {
         m.key(&game, KeyCode::Enter, true);
         assert_eq!(m.profile.as_deref(), Some("Тест"));
         assert_eq!(m.top(), Some(Top::Main));
-        assert!(crate::settings::dir(&m.root_dir).join("profiles").join("Тест").join("settings.xml").is_file());
-        // Удалить свой можно, профиль игры — нет.
+        // Профиль — как у оригинала: папка в `data/profiles` с `profile.xml` (№321).
+        assert!(crate::settings::profile_dir(&m.root_dir, "Тест").join("profile.xml").is_file());
+        // Удаляется вся папка профиля.
         let w = find(&m, Top::Main, "btnChangeProfile");
         click(&mut m, &game, w);
-        let names = crate::settings::profiles_in(&game, &m.root_dir);
+        let names = crate::settings::profiles_in(&m.root_dir);
         let i = names.iter().position(|n| n == "Тест").unwrap();
         if let Some(Widget { kind: Kind::List { sel, .. }, .. }) = m.profile_list().and_then(|l| m.widgets.get_mut(&l)) {
             *sel = Some(i);
@@ -4727,7 +4773,8 @@ mod tests {
         let w = find(&m, Top::Profiles, "btnDelete");
         click(&mut m, &game, w);
         m.answered(&game, 1);
-        assert!(!crate::settings::profiles_in(&game, &m.root_dir).contains(&"Тест".to_string()));
+        assert!(!crate::settings::profiles_in(&m.root_dir).contains(&"Тест".to_string()));
+        assert!(!crate::settings::profile_dir(&m.root_dir, "Тест").exists());
         assert_ne!(m.profile.as_deref(), Some("Тест"));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
@@ -4743,8 +4790,8 @@ mod tests {
         let mut m = Menu::new(&game, settings, Bindings::defaults(&game));
         m.root_dir = std::env::temp_dir().join(format!("exm_menu_test_{}_empty", std::process::id()));
         let _ = std::fs::remove_dir_all(&m.root_dir);
-        assert!(crate::settings::profiles_in(&game, &m.root_dir).is_empty());
-        m.profile = crate::settings::current_profile_in(&game, &m.root_dir);
+        assert!(crate::settings::profiles_in(&m.root_dir).is_empty());
+        m.profile = crate::settings::current_profile_in(&m.root_dir);
         assert_eq!(m.profile, None);
         m.open_main(&game);
         assert_eq!(m.top(), Some(Top::NewProfile));
@@ -4760,7 +4807,7 @@ mod tests {
         let name = m.profile.clone().expect("профиль создан");
         assert_eq!(name, m.ui.string("DefaultProfileName"));
         assert_eq!(m.top(), Some(Top::Main));
-        assert_eq!(crate::settings::current_profile_in(&game, &m.root_dir).as_deref(), Some(name.as_str()));
+        assert_eq!(crate::settings::current_profile_in(&m.root_dir).as_deref(), Some(name.as_str()));
         assert!(crate::save::list(&game, &m.root_dir, &name, false).is_empty());
         // Удалить единственный профиль — окно нового профиля поверх окна профилей.
         let w = find(&m, Top::Main, "btnChangeProfile");

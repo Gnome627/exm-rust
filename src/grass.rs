@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn road_mask_takes_only_road_surface() {
-        let vertex = |x: f32, z: f32| Vertex { pos: [x, 0.0, z], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2] };
+        let vertex = |x: f32, z: f32| Vertex { pos: [x, 0.0, z], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2], uv2: [0.0; 2] };
         let batch = |ground| RoadBatch {
             texture: None,
             ground,

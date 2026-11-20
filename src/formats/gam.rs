@@ -37,6 +37,8 @@ pub struct Vertex {
     pub color: [u8; 4],
     /// Второй набор UV (лайтмапы `DiffuseAO`, `SpecularAO`); у вершины без него — первый.
     pub uv1: [f32; 2],
+    /// Третий набор UV (`VERTEX_XYZNT3`: деталь `lightmap_detail`, №320); у вершины без него — второй.
+    pub uv2: [f32; 2],
 }
 
 pub struct Mesh {
@@ -462,19 +464,24 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
     // Второй набор UV — только у форматов `…T2`, `…T3` (`VERTEX_XYZNCT2` 9, `VERTEX_XYZNT2` 10, `VERTEX_XYZNT3` 11). У
     // `VERTEX_XYZNT1T` (15) и `VERTEX_XYZNCT1T` (16) за UV лежит касательная — её читали как вторую UV.
     let second_uv = matches!(vertex_type, 9 | 10 | 11) && vertex_size >= uv_offset + 16;
+    let third_uv = vertex_type == 11 && vertex_size >= uv_offset + 24;
     ensure!(vertex_size >= uv_offset + 8, "меш {name:?}: формат вершины {vertex_type} короче ожидаемого");
 
     let raw = r.bytes(vertex_size * vertex_count)?;
     let f = |v: &[u8], off: usize| f32::from_le_bytes(v[off..off + 4].try_into().unwrap());
     let vertices = raw
         .chunks_exact(vertex_size)
-        .map(|v| Vertex {
-            pos: [f(v, 0), f(v, 4), f(v, 8)],
-            normal: [f(v, 12), f(v, 16), f(v, 20)],
-            uv: [f(v, uv_offset), f(v, uv_offset + 4)],
-            uv1: if second_uv { [f(v, uv_offset + 8), f(v, uv_offset + 12)] } else { [f(v, uv_offset), f(v, uv_offset + 4)] },
-            // D3DCOLOR лежит как BGRA.
-            color: if has_color { [v[26], v[25], v[24], v[27]] } else { [255; 4] },
+        .map(|v| {
+            let uv1 = if second_uv { [f(v, uv_offset + 8), f(v, uv_offset + 12)] } else { [f(v, uv_offset), f(v, uv_offset + 4)] };
+            Vertex {
+                pos: [f(v, 0), f(v, 4), f(v, 8)],
+                normal: [f(v, 12), f(v, 16), f(v, 20)],
+                uv: [f(v, uv_offset), f(v, uv_offset + 4)],
+                uv1,
+                uv2: if third_uv { [f(v, uv_offset + 16), f(v, uv_offset + 20)] } else { uv1 },
+                // D3DCOLOR лежит как BGRA.
+                color: if has_color { [v[26], v[25], v[24], v[27]] } else { [255; 4] },
+            }
         })
         .collect();
 

@@ -321,6 +321,7 @@ mod tests {
                     uv: [0.0; 2],
                     color: [0; 4],
                     uv1: [0.0; 2],
+                    uv2: [0.0; 2],
                 })
                 .collect();
             let mut full = verts.clone();
@@ -400,7 +401,7 @@ mod tests {
     fn normals_tilt_inside_dent() {
         let mut d = Dents::new(Vec3::splat(1.0));
         d.add(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -0.3, 0.0), 1.0, 0.0);
-        let mut v = [gam::Vertex { pos: [0.5, 1.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2] }];
+        let mut v = [gam::Vertex { pos: [0.5, 1.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2], uv2: [0.0; 2] }];
         d.deform(&mut v);
         assert!(v[0].pos[1] < 1.0);
         assert!(v[0].normal[0] < -0.05 && v[0].normal[1] > 0.5, "нормаль склона вмятины смотрит к её середине: {:?}", v[0].normal);

@@ -18,8 +18,8 @@
 //! так же, как его записал бы `Obj::SaveToXML`: исходный узел сцены карты (его движок хранит у объекта, со
 //! всем, чего сам не моделирует) с тем, что изменилось: номер, имя, группировка, место, свойства, отличные от
 //! прототипа, аффиксы, части, склад, переменные триггера. Сейвы оригинала движок читает в той мере, в какой
-//! моделирует их состояние. Свои сейвы движок пишет в `exm_profile/profiles/<профиль>/saves/` (в `data` он не
-//! пишет), а сейвы оригинала из `data/profiles/<профиль>/saves/` показывает и загружает.
+//! моделирует их состояние. Сейвы лежат, как у оригинала, в `data/profiles/<профиль>/saves/` (№321; до того свои —
+//! в `exm_profile/`): свои и оригинала в одной папке, их движок и пишет, и удаляет.
 
 use crate::formats::xml::{self, Element};
 use crate::game::Game;
@@ -39,22 +39,18 @@ pub struct SaveInfo {
     pub time: i64,
     /// Когда записан (`m_saveModifyLocalTime`).
     pub modified: std::time::SystemTime,
-    /// Записан движком (его можно перезаписать и удалить); сейвы оригинала — только читать.
+    /// Его можно перезаписать и удалить (сейвы профиля, свои и оригинала, — да, как у оригинала).
     pub own: bool,
 }
 
-/// Папка своих сейвов профиля; `net` — сохранения хоста в сетевой игре (`exm_net/saves`, решение пользователя 27.10.2026:
-/// отдельный список, в одиночной игре их не видно, а в сетевой не видно одиночных).
+/// Папка сейвов профиля (`m_saveFolderName` в папке профиля); `net` — сохранения хоста в сетевой игре
+/// (`exm_net/saves`, решение пользователя 27.10.2026: отдельный список, в одиночной игре их не видно, а в сетевой не
+/// видно одиночных).
 pub fn own_dir(root: &Path, profile: &str, net: bool) -> PathBuf {
     if net {
         return crate::netsave::saves_dir(root);
     }
-    crate::settings::dir(root).join("profiles").join(profile).join("saves")
-}
-
-/// Папка сейвов профиля оригинала.
-pub fn data_dir(game: &Game, profile: &str) -> PathBuf {
-    game.root.join(game.config_str("pathToProfiles").unwrap_or("data\\profiles").replace('\\', "/")).join(profile).join("saves")
+    crate::settings::profile_dir(root, profile).join("saves")
 }
 
 /// Сведения о сейве из его `saveinfo.xml`.
@@ -74,15 +70,12 @@ fn read_info(dir: &Path, own: bool) -> Option<SaveInfo> {
     })
 }
 
-/// Сейвы профиля (`LoadInfos`): свои и оригинала, новые сверху; `net` — только сетевые сохранения хоста.
-pub fn list(game: &Game, root: &Path, profile: &str, net: bool) -> Vec<SaveInfo> {
+/// Сейвы профиля (`LoadInfos`), новые сверху; `net` — только сетевые сохранения хоста.
+pub fn list(_game: &Game, root: &Path, profile: &str, net: bool) -> Vec<SaveInfo> {
     let mut out = Vec::new();
-    let dirs = if net { vec![(own_dir(root, profile, true), true)] } else { vec![(own_dir(root, profile, false), true), (data_dir(game, profile), false)] };
-    for (dir, own) in dirs {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if let Some(si) = read_info(&e.path(), own) {
-                out.push(si);
-            }
+    for e in std::fs::read_dir(own_dir(root, profile, net)).into_iter().flatten().flatten() {
+        if let Some(si) = read_info(&e.path(), true) {
+            out.push(si);
         }
     }
     out.sort_by(|a, b| b.modified.cmp(&a.modified));
@@ -117,7 +110,7 @@ pub fn last(saves: &[SaveInfo], prefix: &str) -> Option<SaveInfo> {
     saves.iter().filter(|s| s.folder.starts_with(prefix)).max_by_key(|s| s.modified).cloned()
 }
 
-/// Удалить свой сейв (`DeleteSaveGame`); сейвы оригинала движок не трогает.
+/// Удалить сейв (`DeleteSaveGame`).
 pub fn delete(si: &SaveInfo) -> std::io::Result<()> {
     if !si.own {
         return Err(std::io::Error::other("сейв оригинала"));
@@ -1239,7 +1232,7 @@ mod tests {
     fn reads_original_save() {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
         let Some(profile) = crate::settings::current_profile(&game) else { return };
-        let Some(si) = list(&game, &std::env::temp_dir().join("exm_no_saves"), &profile, false).into_iter().find(|s| !s.own) else { return };
+        let Some(si) = list(&game, &game.root, &profile, false).into_iter().find(|s| !s.folder.starts_with("quick_") && !s.folder.starts_with("auto_")) else { return };
         let l = read(&si.dir).expect("сейв");
         assert_eq!(l.map, si.level);
         assert!(l.scene.children_named("Object").count() > 100);

@@ -1,4 +1,4 @@
-//! GameImpulse из игрового Lua: живая раскладка, загрузка и запись в свою папку движка.
+//! GameImpulse из игрового Lua: живая раскладка, загрузка и запись туда же, куда оригинал.
 use super::*;
 
 pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Option<Function>> {
@@ -18,20 +18,17 @@ pub(super) fn method(lua: &Lua, handle: &Handle, key: &str) -> mlua::Result<Opti
             if ok != 0 && key.starts_with("Unbind") { sh.binding_resets.push(Some(values[1+n].clone())); }
             return Ok(Value::Integer(ok as i64));
         }
+        // Как у оригинала: по умолчанию — `pathToDefaultKeyBindings` (`SaveToDefaults` пишет туда), профиля —
+        // `keybindings.lua` в его папке.
         let root = sh.cine_root.clone();
-        let config = crate::game::read_config(&root);
-        let original_default = root.join(config.get("pathtodefaultkeybindings").map(String::as_str).unwrap_or("data/scripts/defaultkeybindings.lua").replace('\\', "/"));
-        let own_default = root.join("exm_profile/defaultkeybindings.lua");
-        let defaults = || std::fs::read(&own_default).or_else(|_| std::fs::read(&original_default)).ok();
-        let profile = profile_api::profile(&root).map(|(source, own)| (source.with_file_name("keybindings.lua"), own.with_file_name("keybindings.lua")));
+        let default_file = crate::settings::default_bindings_file(&root);
+        let defaults = || std::fs::read(&default_file).ok();
+        let profile = crate::settings::current_profile_in(&root).map(|p| crate::settings::bindings_file(&root, &p));
         if key.starts_with("Save") {
-            let file = if key == "SaveToDefaults" { own_default } else if let Some((_, own)) = profile { own } else { return Ok(Value::Integer(0)) };
-            let ok = file.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::write(file, sh.bindings.to_lua()).is_ok();
-            return Ok(Value::Integer(ok as i64));
+            let file = if key == "SaveToDefaults" { default_file.clone() } else if let Some(own) = profile { own } else { return Ok(Value::Integer(0)) };
+            return Ok(Value::Integer(sh.bindings.save_to(&file).is_ok() as i64));
         }
-        let loaded = if key == "LoadFromDefaults" { defaults() } else {
-            profile.and_then(|(source, own)| std::fs::read(own).or_else(|_| std::fs::read(source)).ok())
-        };
+        let loaded = if key == "LoadFromDefaults" { defaults() } else { profile.and_then(|own| std::fs::read(own).ok()) };
         let ok = loaded.is_some();
         let loaded = loaded.or_else(|| if key == "LoadFromProfile" { defaults() } else { None });
         drop(sh);

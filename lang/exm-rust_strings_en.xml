@@ -62,6 +62,8 @@
 	<string id="game.weather_change" value="Weather changes" />
 	<string id="game.deform" value="Vehicle deformation: {v}%" />
 	<string id="sound.gear_volume" value="Gear shift sound: {v}%" />
+	<string id="sound.device" value="Output device" />
+	<string id="sound.device_default" value="System default" />
 	<string id="game.fov" value="Field of view: {v}°" />
 	<string id="menu.respawn" value="Respawn" />
 	<string id="menu.respawn_in" value="Respawn (in {s} s)" />

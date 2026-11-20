@@ -347,6 +347,9 @@ impl Mixer {
 pub struct Sound {
     mixer: Option<Arc<Mutex<Mixer>>>,
     _stream: Option<cpal::Stream>,
+    /// Звук включён (`snd_Enable` и окно), и устройство вывода, которое просили (пусто — системное по умолчанию).
+    on: bool,
+    device: String,
     pub groups: Vec<Group>,
     group_ids: HashMap<String, usize>,
     pub items: HashMap<String, Item>,
@@ -370,9 +373,9 @@ fn music_ahead(rate: u32, channels: u16) -> usize {
 }
 
 impl Sound {
-    /// `CM3DSoundManager::Init` и `Sound3DServer`: группы из `SoundGroups.xml`, звуки из `sounds.xml`; `enabled` —
-    /// открывать ли устройство.
-    pub fn new(game: &Game, enabled: bool) -> Sound {
+    /// `CM3DSoundManager::Init` и `Sound3DServer`: группы из `SoundGroups.xml`, звуки из `sounds.xml`; `device` —
+    /// открыть устройство вывода с этим именем (пусто — системное по умолчанию), `None` — без звука.
+    pub fn new(game: &Game, device: Option<&str>) -> Sound {
         let mut groups = Vec::new();
         let path = game.config_str("snd_pathToSoundGroups").unwrap_or("data\\sounds\\SoundGroups.xml").to_string();
         if let Ok(doc) = crate::formats::xml::load(&game.resolve(&path)) {
@@ -396,24 +399,50 @@ impl Sound {
                 items.insert(id.to_ascii_lowercase(), Item { files, group });
             }
         }
-        let mut s = Sound { mixer: None, _stream: None, groups, group_ids, items, cache: HashMap::new(), loader: None, next_id: 1, music: None, next_music: None, fade: None, max_music: 255, fade_time: 2.0, music_src: None };
-        if enabled && game.config_str("snd_Enable").is_none_or(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1") {
-            s.open_device();
+        let mut s = Sound { mixer: None, _stream: None, on: false, device: String::new(), groups, group_ids, items, cache: HashMap::new(), loader: None, next_id: 1, music: None, next_music: None, fade: None, max_music: 255, fade_time: 2.0, music_src: None };
+        if let Some(name) = device {
+            if game.config_str("snd_Enable").is_none_or(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1") {
+                s.on = true;
+                s.open_device(name);
+            }
         }
         s
     }
 
-    fn open_device(&mut self) {
+    /// Сменить устройство вывода на ходу (своё, у FMOD 3 оригинала выбора нет — решение пользователя 21.11.2026,
+    /// №322): микшер с голосами, музыкой и громкостями тот же, новым становится только поток вывода. Пусто — системное.
+    pub fn set_device(&mut self, name: &str) {
+        if self.on && (name != self.device || self._stream.is_none()) {
+            self.open_device(name);
+        }
+    }
+
+    /// Открыть устройство `name` (нет такого — системное по умолчанию). Прежний поток закрывается до нового: оба
+    /// разом звали бы `render` одного микшера и вели голоса вдвое быстрее.
+    fn open_device(&mut self, name: &str) {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        self._stream = None;
+        self.device = name.to_string();
         let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
+        let named = if name.is_empty() { None } else { host.output_devices().ok().and_then(|mut all| all.find(|d| d.name().is_ok_and(|n| n == name))) };
+        if !name.is_empty() && named.is_none() {
+            eprintln!("звук: устройства «{name}» нет — системное по умолчанию");
+        }
+        let Some(device) = named.or_else(|| host.default_output_device()) else {
             eprintln!("звук: нет устройства вывода");
             return;
         };
         let Ok(config) = device.default_output_config() else { return };
         let channels = config.channels() as usize;
         let rate = config.sample_rate().0;
-        let mixer = Arc::new(Mutex::new(Mixer { rate, voices: Vec::new(), groups: self.groups.clone(), listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false }));
+        // Частота устройства нужна микшеру только в `render` (шаг голоса — частота образца к ней).
+        let mixer = match &self.mixer {
+            Some(m) => {
+                m.lock().unwrap().rate = rate;
+                m.clone()
+            }
+            None => Arc::new(Mutex::new(Mixer { rate, voices: Vec::new(), groups: self.groups.clone(), listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false })),
+        };
         let m = mixer.clone();
         let err = |e| eprintln!("звук: {e}");
         let stream = match config.sample_format() {
@@ -441,13 +470,26 @@ impl Sound {
         match stream {
             Ok(st) => {
                 if st.play().is_ok() {
-                    println!("звук: {rate} Гц, каналов {channels}");
+                    println!("звук: {}, {rate} Гц, каналов {channels}", device.name().unwrap_or_default());
                     self.mixer = Some(mixer);
                     self._stream = Some(st);
                 }
             }
             Err(e) => eprintln!("звук: {e}"),
         }
+        // Выбранное не открылось — системное; имя остаётся просьбой, чтобы `set_device` с ним не рвал поток снова.
+        if self._stream.is_none() && !name.is_empty() {
+            self.open_device("");
+            self.device = name.to_string();
+        }
+    }
+
+    /// Имена устройств вывода для списка настроек (`cpal`, хост системы).
+    pub fn output_devices() -> Vec<String> {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let mut names: Vec<String> = cpal::default_host().output_devices().map(|all| all.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+        names.dedup();
+        names
     }
 
     pub fn enabled(&self) -> bool {
@@ -702,7 +744,7 @@ impl Sound {
     /// Микшер без устройства: каналы живут, пока их не выведут (для проверок).
     #[cfg(test)]
     pub fn with_test_mixer(game: &Game) -> Sound {
-        let mut s = Sound::new(game, false);
+        let mut s = Sound::new(game, None);
         s.mixer = Some(Arc::new(Mutex::new(Mixer { rate: 48000, voices: Vec::new(), groups: s.groups.clone(), listener: (Vec3::ZERO, Vec3::Z, Vec3::Y), all_paused: false })));
         s.set_music_volume(100);
         s
@@ -902,7 +944,7 @@ mod tests {
     #[test]
     fn groups_and_items() {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
-        let mut s = Sound::new(&game, false);
+        let mut s = Sound::new(&game, None);
         assert_eq!(s.groups[GROUP_MUSIC].name, "MUSIC");
         let gun = s.group("GUNFIRE").expect("GUNFIRE");
         s.set_group_volume(GROUP_3D, 100);
@@ -912,5 +954,26 @@ mod tests {
         let item = s.items.get("s_crash_metal01").expect("звук").clone();
         let pcm = load_pcm(&item.files[0]).expect("wav");
         assert!(pcm.rate > 0 && !pcm.data.is_empty());
+    }
+
+    /// №322: смена устройства вывода — новый поток на том же микшере (голоса и громкости живут дальше); устройства
+    /// нет — системное, и повтор той же просьбы поток не трогает. Без устройств вывода (песочница) проверять нечего.
+    #[test]
+    fn output_device_switches_on_same_mixer() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let names = Sound::output_devices();
+        let mut s = Sound::new(&game, Some(""));
+        let (Some(mixer), Some(last)) = (s.mixer.clone(), names.last().cloned()) else { return };
+        s.set_device(&last);
+        assert!(Arc::ptr_eq(&mixer, s.mixer.as_ref().unwrap()) && s._stream.is_some(), "{last}");
+        s.set_device("нет такого устройства");
+        assert!(s._stream.is_some() && s.device == "нет такого устройства");
+        let before = s._stream.as_ref().map(|st| st as *const cpal::Stream);
+        s.set_device("нет такого устройства");
+        assert_eq!(before, s._stream.as_ref().map(|st| st as *const cpal::Stream));
+        // Звук выключен (`snd_Enable`, прогон без окна) — смена ничего не открывает.
+        let mut off = Sound::new(&game, None);
+        off.set_device(&last);
+        assert!(!off.enabled());
     }
 }
