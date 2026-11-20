@@ -2507,10 +2507,8 @@ pub struct Drive {
     /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
     /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
     splashes: HashMap<(physics::RigidBodyHandle, usize), Splash>,
-    /// Лужи в дождь (№319): где на карте стоит вода — для брызг колёс; включены ли (опция рендера, ставит
-    /// `sync_weather`).
+    /// Лужи в дождь (№319): где на карте стоит вода — для брызг колёс.
     puddles: crate::puddles::Field,
-    puddles_on: bool,
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
@@ -2998,7 +2996,6 @@ impl Drive {
             quiet_effects: Vec::new(),
             splashes: HashMap::new(),
             puddles: crate::puddles::Field::new(game, level),
-            puddles_on: false,
             placed_nodes: HashMap::new(),
             script_nodes: nodes::Nodes::default(),
             placed_lamps: HashMap::new(),
@@ -4741,7 +4738,7 @@ impl Drive {
         let wet = self.water_splashes(level);
         // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо
         // брызг грунта. Лужа — там же, где её рисует шейдер (`puddles::Field`), с половины её доли.
-        let puddle_wet = if self.puddles_on { self.weather.as_ref().map_or(0.0, |w| w.wet()) } else { 0.0 };
+        let puddle_wet = self.weather.as_ref().map_or(0.0, |w| w.wet());
         for (body, braking, touches) in cars {
             for t in touches {
                 let id = (body, t.wheel);
@@ -7744,7 +7741,6 @@ impl Drive {
 
     /// Погода — рендереру: свет и туман каждый кадр, лайтмап, облака и звёзды — когда сменились.
     fn sync_weather(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
-        self.puddles_on = renderer.graphics.puddles;
         let Some(w) = self.weather.as_mut() else { return };
         // Солнце по опции «Солнце» (№232): из ключей карты или переопределённое — и для теней, лучей, облаков.
         w.sun_override = renderer.graphics.sun_override;
