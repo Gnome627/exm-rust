@@ -4238,7 +4238,7 @@ impl Renderer {
         // Прежняя и новая карты объёмных облаков и доля новой (№309): набранная за круг карта сменяет их до записи кадра.
         self.globals.vblend = self.vclouds.advance();
         // Лужи (№319): мокрость и дождь погоды — только с опцией; без неё шейдер земли и дорог прежний.
-        self.globals.puddles = if self.graphics.puddles { [self.wet, self.inclement, self.fog_seconds, puddle_area()] } else { [0.0; 4] };
+        self.globals.puddles = if self.graphics.puddles { [self.wet, self.inclement, self.fog_seconds, crate::puddles::area()] } else { [0.0; 4] };
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -5031,30 +5031,13 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
     Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
 }
 
-/// Доля ровной земли с грунтом под лужами при полной мокрости (№319, `puddles.wgsl`). Мало крупных — решение
-/// пользователя 19.11.2026: при 25% и пятнах 6 м (0.0.14.5–0.0.14.6) мелкие лужи были «засилием»; теперь пятна 20 м и
-/// 15%. `EXM_PUDDLE_AREA` — подбор в прогоне.
-pub const PUDDLE_AREA: f32 = 0.15;
-
-fn puddle_area() -> f32 {
-    static AREA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *AREA.get_or_init(|| std::env::var("EXM_PUDDLE_AREA").ok().and_then(|v| v.parse().ok()).map_or(PUDDLE_AREA, |v: f32| v.clamp(0.0, 0.3)))
-}
-
 /// Лужи (№319): на каких видах тайлов палитры карты стоит вода — бит на номер (до 256, `R8Uint` индекса тайлов). Тип
 /// грунта — как у физики (`Physics::load_soil`): `TilesProps.xml`, свой `type` тайла, неизвестный — трава. Вода стоит
 /// на земле и камне (`GROUND_GENERAL`, `ROCK_GENERAL`: грунт, бетон, асфальт), траву и песок она пропитывает.
 fn puddle_tiles(game: &Game, level: &Level) -> [[u32; 4]; 2] {
     let mut bits = [[0u32; 4]; 2];
-    let Ok(doc) = crate::formats::xml::load(&game.root.join("data/tiles/TilesProps.xml")) else { return bits };
-    let tiles = doc.child("tiles");
-    for (i, path) in level.tiles.palette.iter().enumerate().take(256) {
-        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let name = file.split('.').next().unwrap_or(file);
-        let kind = tiles.and_then(|ts| ts.children.iter().find(|c| c.name.eq_ignore_ascii_case(name))).and_then(|e| e.attr("type"));
-        if matches!(kind.map(str::trim), Some("GROUND_GENERAL" | "ROCK_GENERAL")) {
-            bits[i / 128][(i / 32) % 4] |= 1 << (i % 32);
-        }
+    for (i, _) in crate::puddles::water_tiles(game, level).iter().enumerate().take(256).filter(|(_, &w)| w) {
+        bits[i / 128][(i / 32) % 4] |= 1 << (i % 32);
     }
     bits
 }
@@ -5122,46 +5105,9 @@ fn puddle_basin_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Leve
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &puddle_basins(level.terrain.n, &level.terrain.heights),
+            &crate::puddles::basins(level.terrain.n, &level.terrain.heights),
         )
         .create_view(&Default::default())
-}
-
-/// Окрестность низины, узлов сетки высот (по 8 м): ±2 — квадрат 40 м, порядка крупной лужи.
-const BASIN_RADIUS: usize = 2;
-/// Насколько узел ниже средней окрестности, м: с первого лужи могут быть (ровное — чуть выше нуля), со второго — во
-/// всю силу. Выше средней больше первого — выпуклость, луж нет.
-const BASIN_FROM: f32 = -0.1;
-const BASIN_TO: f32 = 0.3;
-
-/// Карта низин по сетке высот (`n`×`n`, строки по z): 0…255 на узел. Средняя окрестности — суммами по прямоугольникам.
-fn puddle_basins(n: usize, heights: &[f32]) -> Vec<u8> {
-    if n == 0 || heights.len() < n * n {
-        return vec![0; n * n];
-    }
-    // Суммы по прямоугольнику от начала: `sum[(r+1)(n+1) + c+1]` — узлы строк ≤ r и столбцов ≤ c.
-    let w = n + 1;
-    let mut sum = vec![0f64; w * w];
-    for r in 0..n {
-        let mut row = 0f64;
-        for c in 0..n {
-            row += heights[r * n + c] as f64;
-            sum[(r + 1) * w + c + 1] = sum[r * w + c + 1] + row;
-        }
-    }
-    let mut out = vec![0u8; n * n];
-    for r in 0..n {
-        let (r0, r1) = (r.saturating_sub(BASIN_RADIUS), (r + BASIN_RADIUS).min(n - 1) + 1);
-        for c in 0..n {
-            let (c0, c1) = (c.saturating_sub(BASIN_RADIUS), (c + BASIN_RADIUS).min(n - 1) + 1);
-            let total = sum[r1 * w + c1] - sum[r0 * w + c1] - sum[r1 * w + c0] + sum[r0 * w + c0];
-            let mean = total / ((r1 - r0) * (c1 - c0)) as f64;
-            let below = (mean - heights[r * n + c] as f64) as f32;
-            let t = ((below - BASIN_FROM) / (BASIN_TO - BASIN_FROM)).clamp(0.0, 1.0);
-            out[r * n + c] = (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8;
-        }
-    }
-    out
 }
 
 /// Палитра тайлов карты одним массивом текстур: слой = индекс в палитре.
@@ -5246,30 +5192,6 @@ mod cascade_cut_tests {
             }
         }
         assert!(convex_hull(&mut [Vec2::ZERO, Vec2::ONE, Vec2::ONE]).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod puddle_basin_tests {
-    use super::*;
-
-    /// Лужи (№319): в ямке — во всю силу, на бугре — нет, на ровном — немного.
-    #[test]
-    fn puddles_gather_in_hollows_not_on_bumps() {
-        let n = 21;
-        let mut h = vec![100.0f32; n * n];
-        // Ямка глубиной 1 м с центром в (5, 10), бугор высотой 1 м в (15, 10).
-        for r in 0..n {
-            for c in 0..n {
-                let dip = |cc: f32, cr: f32| (-((c as f32 - cc).powi(2) + (r as f32 - cr).powi(2)) / 2.0).exp();
-                h[r * n + c] += dip(15.0, 10.0) - dip(5.0, 10.0);
-            }
-        }
-        let b = puddle_basins(n, &h);
-        assert_eq!(b[10 * n + 5], 255, "дно ямки");
-        assert_eq!(b[10 * n + 15], 0, "макушка бугра");
-        let flat = b[2 * n + 10];
-        assert!((10..80).contains(&flat), "ровное: {flat}");
     }
 }
 

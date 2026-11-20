@@ -428,9 +428,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         }
     }
     var color = mix(tex.rgb * light, env, reflection);
-    // Лужи (№319) на полотне дорог — как на земле под ним (подложка `fs_road` — тот же узор по миру).
+    // Лужи (№319) на полотне дорог — узор по миру, как на земле; под полотном (подложка `fs_road`) их нет.
     if (material.flags.w > 0.5 && g.puddles.x > 0.0 && g.weather.w < 0.5) {
-        color = wet_ground(color, in.world, puddle_area(in.world, g.puddles.x), vn, visibility);
+        // Только на сплошном полотне: к краю оно прозрачное и скатывается к земле — там лужа лежала на выпуклом крае.
+        color = wet_ground(color, in.world, puddle_area(in.world, g.puddles.x) * smoothstep(0.9, 1.0, tex.a), vn, visibility);
     }
     if (material.shade.x > 0.5) {
         // Блик (№305). `cosA` исходных шейдеров — `lum`: он уже с тенью солнца, у оригинала теней на моделях не было, а

@@ -276,13 +276,8 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     let tile = tile_color(under);
     let lit = ground_light(under);
     let vis = ground_visibility(in.world, under, lit);
-    var color = tile * lit * shade(vis);
-    // Под полотном — как на нём самом (`model.wgsl`): дорога держит воду при любом грунте.
-    if (g.puddles.x > 0.0) {
-        let area = puddle_area(under, g.puddles.x);
-        if (area > 0.0) {
-            color = wet_ground(color, under, area, terrain_normal(under.xz), vis);
-        }
-    }
+    // Луж под полотном нет (№319): земля видна только сквозь прозрачный край полотна, и лужа на ровной земле под ним
+    // выглядела лужей на выпуклом крае дороги.
+    let color = tile * lit * shade(vis);
     return vec4<f32>(ground_with_lights(color, tile, under, in.world), 1.0);
 }

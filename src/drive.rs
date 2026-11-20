@@ -2507,6 +2507,10 @@ pub struct Drive {
     /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
     /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
     splashes: HashMap<(physics::RigidBodyHandle, usize), Splash>,
+    /// Лужи в дождь (№319): где на карте стоит вода — для брызг колёс; включены ли (опция рендера, ставит
+    /// `sync_weather`).
+    puddles: crate::puddles::Field,
+    puddles_on: bool,
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
@@ -2993,6 +2997,8 @@ impl Drive {
             traps: Vec::new(),
             quiet_effects: Vec::new(),
             splashes: HashMap::new(),
+            puddles: crate::puddles::Field::new(game, level),
+            puddles_on: false,
             placed_nodes: HashMap::new(),
             script_nodes: nodes::Nodes::default(),
             placed_lamps: HashMap::new(),
@@ -4733,9 +4739,25 @@ impl Drive {
             .map(|u| (u.car.body(), u.car.brake > u.car.self_braking() + 0.000_1, self.physics.wheel_touches(&u.car)))
             .collect();
         let wet = self.water_splashes(level);
+        // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо
+        // брызг грунта. Лужа — там же, где её рисует шейдер (`puddles::Field`), с половины её доли.
+        let puddle_wet = if self.puddles_on { self.weather.as_ref().map_or(0.0, |w| w.wet()) } else { 0.0 };
         for (body, braking, touches) in cars {
             for t in touches {
                 let id = (body, t.wheel);
+                if puddle_wet > 0.0
+                    && !wet.contains(&id)
+                    && t.velocity.length() >= 1.0
+                    && self.puddles.depth(t.point.x, t.point.z, puddle_wet, t.normal.y, t.road) > 0.5
+                {
+                    let flat = Vec3::new(t.velocity.x, 0.0, t.velocity.z);
+                    let turn = if flat.length_squared() > 1.0e-6 { glam::Quat::from_rotation_arc(Vec3::Z, flat.normalize()) } else { glam::Quat::IDENTITY };
+                    if std::env::var_os("EXM_DEBUG_PUDDLES").is_some() && !self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() == Some(WATER_SPLASH_TYPE)) {
+                        println!("t={:.1} с: лужа: колесо {} в {:.1} {:.1}, {:.1} м/с", self.clock, t.wheel, t.point.x, t.point.z, t.velocity.length());
+                    }
+                    self.hold_water_splash(id, t.point, turn);
+                    continue;
+                }
                 if t.slip > skid {
                     let (index, generation) = body.into_raw_parts();
                     let owner = ((index as u64) << 32 | generation as u64, t.wheel);
@@ -4820,22 +4842,28 @@ impl Drive {
             }
         }
         for (id, at, turn) in made {
-            if self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() != Some(WATER_SPLASH_TYPE)) {
-                if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
-                    self.splash_free.push(key);
-                }
-            }
-            let s = self.splashes.entry(id).or_insert(Splash {
-                effect: "ET_PS_WATERSPLASH".into(),
-                surface: Some(WATER_SPLASH_TYPE.into()),
-                at,
-                turn,
-                key: None,
-                made: true,
-            });
-            (s.at, s.turn, s.made) = (at, turn, true);
+            self.hold_water_splash(id, at, turn);
         }
         wet
+    }
+
+    /// Брызги воды `ET_PS_WATERSPLASH` на колесе или части (`id`) в точке `at`: прежние брызги другой поверхности
+    /// отпускаются доиграть.
+    fn hold_water_splash(&mut self, id: (physics::RigidBodyHandle, usize), at: Vec3, turn: glam::Quat) {
+        if self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() != Some(WATER_SPLASH_TYPE)) {
+            if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
+                self.splash_free.push(key);
+            }
+        }
+        let s = self.splashes.entry(id).or_insert(Splash {
+            effect: "ET_PS_WATERSPLASH".into(),
+            surface: Some(WATER_SPLASH_TYPE.into()),
+            at,
+            turn,
+            key: None,
+            made: true,
+        });
+        (s.at, s.turn, s.made) = (at, turn, true);
     }
 
     /// Трассер от `from` до `to` (мир): у машины начало — в осях её корпуса `owner`, чтобы ехало с ней; конец
@@ -7716,6 +7744,7 @@ impl Drive {
 
     /// Погода — рендереру: свет и туман каждый кадр, лайтмап, облака и звёзды — когда сменились.
     fn sync_weather(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        self.puddles_on = renderer.graphics.puddles;
         let Some(w) = self.weather.as_mut() else { return };
         // Солнце по опции «Солнце» (№232): из ключей карты или переопределённое — и для теней, лучей, облаков.
         w.sun_override = renderer.graphics.sun_override;
