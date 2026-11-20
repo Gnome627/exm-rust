@@ -14,6 +14,15 @@ use std::path::PathBuf;
 /// Ключевых кадров цвета и размера на жизнь частицы (`TIME_DISCRETION`).
 const TD: usize = 20;
 const INV_TD: f32 = 1.0 / 20.0;
+
+/// Цвет частицы D3DCOLOR (`0xAARRGGBB`) с альфой × `mul` (`List::alpha_mul`); при 1 — как есть.
+fn fade_alpha(clr: u32, mul: f32) -> u32 {
+    if mul == 1.0 {
+        return clr;
+    }
+    let a = ((clr >> 24) as f32 * mul).round().clamp(0.0, 255.0) as u32;
+    (clr & 0x00FF_FFFF) | (a << 24)
+}
 const UNDEFINED: u32 = 0xFFFF_FFFF;
 /// Точек следа на частицу (`MAX_TRAIL_LEN`).
 const MAX_TRAIL: i32 = 15;
@@ -727,7 +736,7 @@ impl System {
     /// притягиватели начальные; у локальной системы место — в осях узла.
     fn add_particle(&self, l: &mut List, pos: Vec3, rng: &mut Rng) {
         let mut p = Particle::default();
-        p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
+        p.fade = ((self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min) * l.life_mul;
         p.time0 = l.time;
         let at = if self.update_xform { l.xform.inverse().transform_point3(pos) } else { pos - l.xform.w_axis.truncate() };
         p.dir = at.normalize_or_zero();
@@ -745,7 +754,7 @@ impl System {
         p.ttl = p.fade;
         p.origin = l.xform.w_axis.truncate();
         p.size = self.particle_size(&p) * l.size_mul;
-        p.clr = self.particle_color(&p, 1.0);
+        p.clr = fade_alpha(self.particle_color(&p, 1.0), l.alpha_mul);
         l.particles.insert(0, p);
     }
 
@@ -886,7 +895,7 @@ impl System {
         for j in 0..l.particles.len() {
             let c = self.particle_color(&l.particles[j], fader);
             let s = self.particle_size(&l.particles[j]);
-            l.particles[j].clr = c;
+            l.particles[j].clr = fade_alpha(c, l.alpha_mul);
             l.particles[j].size = s * l.size_mul;
         }
         l.time += dt;
@@ -1019,8 +1028,11 @@ struct List {
     /// Доля рождения частиц (`Particles::set_density`, сила дождя при смене погоды, №279) и дробный остаток рождений.
     density: f32,
     born_carry: f32,
-    /// Множитель размера частиц узла (`Particles::set_size`, пыль колёс №257); 1 — как в данных.
+    /// Множители частиц узла (`Particles::set_scale`, пыль колёс №257): размера, прозрачности (альфа цвета) и жизни;
+    /// 1 — как в данных.
     size_mul: f32,
+    alpha_mul: f32,
+    life_mul: f32,
 }
 
 impl List {
@@ -1056,6 +1068,8 @@ impl List {
             density: 1.0,
             born_carry: 0.0,
             size_mul: 1.0,
+            alpha_mul: 1.0,
+            life_mul: 1.0,
         }
     }
 
@@ -1447,11 +1461,11 @@ impl Particles {
         }
     }
 
-    /// Множитель размера частиц узла (пыль колёс, №257).
-    pub fn set_size(&mut self, key: u64, mul: f32) {
+    /// Множители частиц узла (пыль колёс, №257): размера, альфы цвета и жизни (рождённые раньше живут свою).
+    pub fn set_scale(&mut self, key: u64, size: f32, alpha: f32, life: f32) {
         if let Some(n) = self.nodes.get_mut(&key) {
             for (_, l) in &mut n.lists {
-                l.size_mul = mul;
+                (l.size_mul, l.alpha_mul, l.life_mul) = (size, alpha, life);
             }
         }
     }

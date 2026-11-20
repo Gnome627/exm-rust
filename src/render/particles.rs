@@ -67,6 +67,16 @@ mod tests {
             // считается по вершине (№317) — и привязки видны вершине.
             wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            // Пыль освещена с тенью солнца (№257): каскады, облака и горизонт рельефа — у вершины; теней в кадре нет.
+            wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 11, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 12, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            wgpu::BindGroupLayoutEntry { binding: 13, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            super::super::terrainshadow::layout_entry(),
         ].into_iter().chain(super::super::lights::layout_entries().map(|mut e| {
             e.visibility |= wgpu::ShaderStages::VERTEX;
             e
@@ -91,6 +101,8 @@ mod tests {
             .create_view(&wgpu::TextureViewDescriptor { dimension: Some(layers), ..Default::default() });
         let atlas = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Depth32Float, wgpu::TextureViewDimension::D2);
         let projectors = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureViewDimension::D2Array);
+        let cascades = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Depth32Float, wgpu::TextureViewDimension::D2Array);
+        let flat = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureViewDimension::D2);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
@@ -101,6 +113,11 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 7, resource: storage.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&atlas) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&projectors) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&cascades) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&flat) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&flat) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&fog_sampler) },
+                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(&flat) },
             ] });
         let mut particles = ParticlePass::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &layout, 1);
         for (name, color) in [("red", [220, 40, 15, 160]), ("green", [10, 190, 80, 200])] {
