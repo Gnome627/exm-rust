@@ -14,7 +14,10 @@
 // Насколько темнее земля под водой лужи. Лужи почти прозрачные (пользователь 19.11.2026, после 0.0.14.5 — там 0,2 и
 // отражение ×3 по Френелю давали заметные серебристые пятна): дно чуть темнее, отражение — честный Френель воды, так
 // что вблизи видна земля, а вскользь лужа блестит.
-const PUDDLE_DARKEN: f32 = 0.06;
+// 0.0.14.11 (пользователь 20.11.2026: «с обычного угла камеры лужи совсем прозрачные») — 0,06 → 0,22: сверху
+// Френель воды почти ноль, а грозовое небо в ней — того же серого, что земля: лужу видно только по мокрому, более
+// тёмному дну (при 0,14 на снимке камеры за машиной — 3% яркости, не видно).
+const PUDDLE_DARKEN: f32 = 0.22;
 // Размер пятен шума, м: крупные и мелкие (мелкая октава — в той же доле от крупной, распределение шума от масштаба не
 // зависит). Мало крупных луж, а не россыпь мелких (пользователь 19.11.2026: при 6 м и 2,1 м — «засилие» маленьких,
 // при 20 м и 7 м — «слишком большие»).
@@ -29,14 +32,21 @@ const PUDDLE_DETAIL: f32 = 3.5;
 const PUDDLE_FLAT_FROM: f32 = 0.965;
 const PUDDLE_FLAT_TO: f32 = 0.995;
 // Рябь: клетка капли, м; капель в клетке в секунду; ширина кольца в долях клетки; дальность у камеры, м.
-const RIPPLE_CELL: f32 = 0.6;
+// 0.0.14.11: клетка 0,6 → 0,9 м, ширина 0,06 → 0,1 — кольцо в 3,6 см с камеры за машиной уже точки (сплющено углом).
+const RIPPLE_CELL: f32 = 0.9;
 const RIPPLE_RATE: f32 = 1.2;
-const RIPPLE_WIDTH: f32 = 0.06;
+const RIPPLE_WIDTH: f32 = 0.1;
 const RIPPLE_NEAR: f32 = 12.0;
 const RIPPLE_FAR: f32 = 30.0;
 // Наклон поверхности на гребне кольца (тангенс): кольцо видно сменой угла отражения, а у почти прозрачной воды
 // вблизи отражения мало — при 0,25 рябь не было видно («лужа не реагирует на погоду»).
 const RIPPLE_TILT: f32 = 0.6;
+// Светлый гребень кольца (пена и пузырьки от удара капли), доля яркости: сверху небо в ряби одно и то же, и кольца
+// по одному углу отражения видны только вскользь (пользователь 20.11.2026).
+const RIPPLE_SHINE: f32 = 0.25;
+// Светотень колец: склон к камере светлее, от неё — темнее, доля на единицу наклона. Сверху отражение у ряби почти
+// одинаковое — без этого кольца видны только вскользь.
+const RIPPLE_SHADE: f32 = 2.0;
 
 // Случайное 0…1 по точке (хэш Хоскинса, без синусов: не плывёт на больших координатах).
 fn puddle_hash(p: vec2<f32>) -> f32 {
@@ -84,9 +94,11 @@ fn puddle_area(world: vec3<f32>, wet_in: f32) -> f32 {
     return smoothstep(level, level + soft, n);
 }
 
-// Наклон воды от колец капель (dh/dx, dh/dz): три слоя клеток со сдвигом, в каждой клетке — одна капля за цикл.
-fn puddle_ripples(xz: vec2<f32>, t: f32) -> vec2<f32> {
+// Наклон воды от колец капель (xy — dh/dx, dh/dz) и яркость гребней (z): три слоя клеток со сдвигом, в каждой клетке —
+// одна капля за цикл.
+fn puddle_ripples(xz: vec2<f32>, t: f32) -> vec3<f32> {
     var slope = vec2<f32>(0.0);
+    var crest = 0.0;
     for (var layer = 0; layer < 3; layer = layer + 1) {
         let shift = f32(layer) * vec2<f32>(0.37, 0.71);
         let p = xz / RIPPLE_CELL + shift;
@@ -101,8 +113,9 @@ fn puddle_ripples(xz: vec2<f32>, t: f32) -> vec2<f32> {
         let amp = (1.0 - life) * (1.0 - life);
         let dh = -2.0 * x * exp(-x * x) * amp;
         slope = slope + dh * d / max(r, 1.0e-4);
+        crest = crest + exp(-x * x) * amp;
     }
-    return slope * RIPPLE_TILT;
+    return vec3<f32>(slope * RIPPLE_TILT, crest);
 }
 
 // Отражение в воде лужи: куб окружения у машины игрока (отражения «Динамические» и выше), иначе небо погоды.
@@ -142,14 +155,21 @@ fn wet_ground(color: vec3<f32>, world: vec3<f32>, area: f32, normal: vec3<f32>, 
     let v = to_view / max(dist, 1.0e-3);
     // Вода лужи — ровная; рябь — пока идёт дождь, у камеры.
     var n = vec3<f32>(0.0, 1.0, 0.0);
+    var crest = 0.0;
+    var shade = 1.0;
     let rain = g.puddles.y * (1.0 - smoothstep(RIPPLE_NEAR, RIPPLE_FAR, dist));
     if (rain > 0.0) {
         let s = puddle_ripples(world.xz, g.puddles.z) * rain;
         n = normalize(vec3<f32>(-s.x, 1.0, -s.y));
+        crest = min(s.z, 1.0);
+        let toward = v.xz / max(length(v.xz), 1.0e-3);
+        shade = clamp(1.0 - RIPPLE_SHADE * dot(s.xy, toward) + RIPPLE_SHINE * crest, 0.5, 1.5);
     }
     let r = reflect(-v, n);
     let f = puddle_fresnel(n, v);
-    var water = mix(color * (1.0 - PUDDLE_DARKEN), puddle_env(world, r), f);
+    let env = puddle_env(world, r);
+    var water = mix(color * (1.0 - PUDDLE_DARKEN), env, f);
+    water = water * shade;
     // Блик солнца в воде (после дождя солнце выходит): узкий, в тени и ночью его нет.
     if (g.weather.z > 0.5 && g.sun.y > 0.0) {
         water = water + pow(max(dot(r, g.sun.xyz), 0.0), 400.0) * 4.0 * f * sunlit * g.specular.rgb * g.diffuse.rgb;
