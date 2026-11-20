@@ -1588,9 +1588,9 @@ impl Renderer {
             globals_entries.extend(raytrace::layout_entries());
         }
         // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197), источники — свет фонарей в
-        // воздухе до травы (`air_glow`, №230).
+        // воздухе до травы (`air_glow`, №230), лужи — мокрая трава в луже (№319).
         for e in &mut globals_entries {
-            if matches!(e.binding, 1..=4 | 6..=13 | 21) {
+            if matches!(e.binding, 1..=4 | 6..=13 | 21 | 24) {
                 e.visibility |= wgpu::ShaderStages::VERTEX;
             }
             // Сетка воздуха (№210, `froxel.rs`) набирается вычислительным шейдером с данными кадра, тенями и светом.
@@ -1730,7 +1730,7 @@ impl Renderer {
         crate::loading::put(60, "LoadingDots");
         let tile_index = tile_index_texture(&device, &queue, level);
         let heights = height_texture(&device, &queue, level);
-        let puddle_basins = puddle_basin_texture(&device, &queue, level);
+        let puddle_basins = puddle_basin_texture(&device, &queue, game, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
         let ray = raytrace::supported(&device).then(|| raytrace::RayTrace::new(&device, &queue, [tile_index.clone(), tile_array.clone()]));
         crate::loading::put(100, "LoadingDots");
@@ -5103,10 +5103,14 @@ fn height_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> 
 /// узел сетки высот ниже средней окрестности ±[`BASIN_RADIUS`] узлов — 1, выше — 0, ровное — немного (вода стоит
 /// и в ровных колеях, но меньше). Вода собирается в низинах; одна выборка с фильтрацией на точку, и для полотна дорог
 /// (лежит на рельефе) — тоже. Строки — по z, столбцы — по x, как `height_texture`.
-fn puddle_basin_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
+fn puddle_basin_texture(device: &wgpu::Device, queue: &wgpu::Queue, game: &Game, level: &Level) -> wgpu::TextureView {
     let n = level.terrain.n as u32;
     // Слой 0 — низина и наклон (`puddles::basin_map`), слой 1 — лужицы полотна дорог (`puddles::road_spot_cells`).
+    // В `a` слоя 0 — держит ли грунт воду в узле (`Field::soil_map`): трава мокнет в луже, а её шейдер грунта не знает.
     let mut data = crate::puddles::basin_map(level.terrain.n, &level.terrain.heights);
+    for (texel, soil) in data.chunks_exact_mut(4).zip(crate::puddles::Field::new(game, level).soil_map()) {
+        texel[3] = soil;
+    }
     data.extend(crate::puddles::road_spot_cells(level.terrain.n, &level.road_spots));
     device
         .create_texture_with_data(
