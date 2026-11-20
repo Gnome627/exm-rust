@@ -99,12 +99,12 @@ fn puddle_tile(layer: i32) -> f32 {
 // Билинейно порог вокруг узла шёл по клеткам сетки — лужи-ромбы и треугольники (пользователь 20.11.2026: «угловатые
 // лужи»). Сплайн сглаживает, а не проходит через узлы: одиночный узел-ямка даёт 4/9 своей глубины.
 fn puddle_basin(xz: vec2<f32>) -> vec2<f32> {
-    let m = puddle_basin_raw(xz);
+    let m = puddle_basin_raw(xz).rgb;
     return vec2<f32>(m.r, puddle_flat((m.gb - 0.5) / 2.0));
 }
 
-// Низина (r) и наклон (gb, байтами `0,5 + 2·наклон`) в точке — сплайном (`puddle_basin`).
-fn puddle_basin_raw(xz: vec2<f32>) -> vec3<f32> {
+// Низина (r), наклон (gb, байтами `0,5 + 2·наклон`) и грунт узлов (a, `Field::soil_map`) в точке — сплайном.
+fn puddle_basin_raw(xz: vec2<f32>) -> vec4<f32> {
     let side = f32(textureDimensions(puddle_basin_map).x);
     let st = xz / 8.0;
     let i = floor(st);
@@ -120,10 +120,10 @@ fn puddle_basin_raw(xz: vec2<f32>) -> vec3<f32> {
     // Середины текселей: узел k — `(k + 0.5) / side`.
     let p0 = (i - 1.0 + w1 / g0 + 0.5) / side;
     let p1 = (i + 1.0 + w3 / g1 + 0.5) / side;
-    let s00 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p0.x, p0.y), 0, 0.0).rgb;
-    let s10 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p1.x, p0.y), 0, 0.0).rgb;
-    let s01 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p0.x, p1.y), 0, 0.0).rgb;
-    let s11 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p1.x, p1.y), 0, 0.0).rgb;
+    let s00 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p0.x, p0.y), 0, 0.0);
+    let s10 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p1.x, p0.y), 0, 0.0);
+    let s01 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p0.x, p1.y), 0, 0.0);
+    let s11 = textureSampleLevel(puddle_basin_map, lightmap_sampler, vec2<f32>(p1.x, p1.y), 0, 0.0);
     return g0.y * (g0.x * s00 + g1.x * s10) + g1.y * (g0.x * s01 + g1.x * s11);
 }
 
@@ -285,20 +285,30 @@ fn wet_ground(color: vec3<f32>, world: vec3<f32>, area: f32, normal: vec3<f32>, 
     return mix(color, water, mask);
 }
 
-// Мокрая трава (пользователь 20.11.2026: «лужи в траве выглядят странно, надо делать траву мокрой»): сухие светлые
-// стебли стояли над тёмной водой. С мокростью `g.puddles.x` лист темнее и насыщеннее (вода в листе), а вскользь —
-// блеск цвета неба (плёнка воды на листе, по Френелю от нормали листа). Без выборок: трава — десятки слоёв на экране.
+// Мокрая трава (пользователь 20.11.2026: «лужи в траве выглядят странно, надо делать траву мокрой», затем «должна
+// только та, что в луже»): сухие светлые стебли стояли над тёмной водой. `wet` — доля лужи под травой
+// (`puddle_grass`, по вершине): лист темнее и насыщеннее, вскользь — блеск цвета неба (плёнка воды, по Френелю от
+// нормали листа). Без выборок: трава — десятки слоёв на экране.
 const GRASS_WET_DARKEN: f32 = 0.3;
 const GRASS_WET_SATURATE: f32 = 0.25;
 const GRASS_WET_SHEEN: f32 = 0.18;
-fn wet_grass(color: vec3<f32>, world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let wet = min(g.puddles.x, 1.0);
+fn wet_grass(color: vec3<f32>, world: vec3<f32>, normal: vec3<f32>, wet: f32) -> vec3<f32> {
     if (wet <= 0.0) {
         return color;
     }
     let luma = dot(color, vec3<f32>(0.299, 0.587, 0.114));
-    var c = mix(vec3<f32>(luma), color, 1.0 + GRASS_WET_SATURATE * wet) * (1.0 - GRASS_WET_DARKEN * wet);
+    let c = mix(vec3<f32>(luma), color, 1.0 + GRASS_WET_SATURATE * wet) * (1.0 - GRASS_WET_DARKEN * wet);
     let v = normalize(g.camera.xyz - world);
     let edge = 1.0 - abs(dot(normalize(normal), v));
     return max(c, vec3<f32>(0.0)) + g.sky.rgb * (GRASS_WET_SHEEN * wet * edge * edge * edge);
+}
+
+// Доля лужи под травой в точке (вершина травы): как у земли (`puddle_area` с грунтом), но грунт — сплайном по узлам
+// (`a` слоя 0): у шейдера моделей нет тайлов земли. Край на полметра-метр расходится с лужей земли — у травы не видно.
+fn puddle_grass(world: vec3<f32>) -> f32 {
+    if (g.puddles.x <= 0.0) {
+        return 0.0;
+    }
+    let soil = puddle_basin_raw(world.xz).a;
+    return puddle_area(world, g.puddles.x * soil);
 }

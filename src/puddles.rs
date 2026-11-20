@@ -253,6 +253,11 @@ impl Field {
         (basin, flatness((gx - 0.5) / 2.0, (gz - 0.5) / 2.0))
     }
 
+    /// Грунт по узлам сетки высот 0…255 — для травы (`puddle_grass` шейдера): `a` слоя 0 текстуры луж.
+    pub fn soil_map(&self) -> Vec<u8> {
+        (0..self.n * self.n).map(|i| (self.soil((i % self.n) as f32 * CELL, (i / self.n) as f32 * CELL) * 255.0).round() as u8).collect()
+    }
+
     /// Держит ли грунт воду (`puddle_soil` шейдера): по четырём соседним клеткам тайлов с весами их рисунка, точка
     /// сдвинута плавным шумом (`puddle_soil_warp`).
     fn soil(&self, x: f32, z: f32) -> f32 {

@@ -52,7 +52,8 @@ struct VsOut {
     @location(4) uv1: vec2<f32>,
     // Трава (№197, решение пользователя 09.11.2026): x — доля солнца (тень × облака), y — доля тумана, посчитанные по
     // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
-    @location(5) grass: vec2<f32>,
+    // z — доля лужи под травой (`puddle_grass`, №319).
+    @location(5) grass: vec3<f32>,
     // Трава: свет фонарей и фар в воздухе до вершины (`air_glow`, №230) — по вершине по той же причине: в каждом
     // слое травинок он стоил +1,5 мс видеокарты в 2K. Лист привязан к миру, поэтому от камеры он не «дышит».
     @location(6) glow: vec3<f32>,
@@ -127,7 +128,7 @@ fn vs(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.color = in.color;
-    out.grass = vec2<f32>(1.0, 0.0);
+    out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
     if (material.flags.z > 1.5 && g.weather.w < 0.5) {
         if (fog_volume_at(world.xyz).a >= 0.0) {
@@ -139,7 +140,7 @@ fn vs(in: VsIn) -> VsOut {
         if (g.blend.x < 1.0) {
             lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
         }
-        out.grass = vec2<f32>(ground_visibility(p, p, lit * 2.0), fog_amount(p));
+        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), fog_amount(p), puddle_grass(p));
     }
     return out;
 }
@@ -188,7 +189,7 @@ fn grass_alpha(a: f32, cover: f32) -> f32 {
 fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f32) -> vec4<f32> {
     var color = tex.rgb * (ground * shade(in.grass.x));
     if (g.weather.w < 0.5) {
-        color = wet_grass(color, in.world, in.normal);
+        color = wet_grass(color, in.world, in.normal, in.grass.z);
     }
     if (g.weather.w > 0.5) {
         return vec4<f32>(color, 1.0);
