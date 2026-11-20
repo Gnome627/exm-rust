@@ -1580,7 +1580,7 @@ impl Renderer {
                 froxel::layout_entry(),
                 terrainshadow::layout_entry(),
                 ao::layout_entry(),
-                texture_entry(24, wgpu::TextureViewDimension::D2, float),
+                texture_entry(24, wgpu::TextureViewDimension::D2Array, float),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
@@ -5105,23 +5105,26 @@ fn height_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> 
 /// (лежит на рельефе) — тоже. Строки — по z, столбцы — по x, как `height_texture`.
 fn puddle_basin_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
     let n = level.terrain.n as u32;
+    // Слой 0 — низина и наклон (`puddles::basin_map`), слой 1 — лужицы полотна дорог (`puddles::road_spot_cells`).
+    let mut data = crate::puddles::basin_map(level.terrain.n, &level.terrain.heights);
+    data.extend(crate::puddles::road_spot_cells(level.terrain.n, &level.road_spots));
     device
         .create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("puddle basins"),
-                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 2 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg8Unorm,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &crate::puddles::basin_map(level.terrain.n, &level.terrain.heights),
+            &data,
         )
-        .create_view(&Default::default())
+        .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }
 
 /// Палитра тайлов карты одним массивом текстур: слой = индекс в палитре.

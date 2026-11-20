@@ -116,8 +116,9 @@ const LIGHT_TILES: i32 = 7;
 @group(0) @binding(21) var terrain_horizon: texture_2d<f32>;
 // Затенение окружения моделей (№307, `ao.rs`): в половину кадра, r — видимость, g — глубина вдоль взгляда. Без него — 1×1.
 @group(0) @binding(23) var ao_map: texture_2d<f32>;
-// Низины для луж (№319, `render::puddle_basins`): узел сетки высот ниже окрестности — 1, бугор — 0.
-@group(0) @binding(24) var puddle_basin_map: texture_2d<f32>;
+// Лужи (№319, `puddle_basin_texture`): слой 0 — низина (r) и ровность (g) узлов сетки высот, слой 1 — лужицы полотна
+// дорог по клеткам (`puddles::road_spot_cells`).
+@group(0) @binding(24) var puddle_basin_map: texture_2d_array<f32>;
 
 // Карта затенения в точке экрана `uv`, где ожидается глубина `want`: четыре соседних точки карты, каждая с весом
 // близости и совпадения глубины. x — сумма видимостей с весами, y — сумма весов.

@@ -22,7 +22,7 @@ const DETAIL: f32 = 3.5;
 const NOISE: f32 = 0.2;
 /// Сдвиг точки чтения грунта, м (`PUDDLE_SOIL_WARP`).
 const SOIL_WARP: f32 = 10.0;
-const FULL: f32 = 0.7;
+const FULL: f32 = 0.55;
 
 /// Держит ли грунт тайла воду, по номеру палитры карты. Тип — как у физики (`Physics::load_soil`): `TilesProps.xml`,
 /// свой `type` тайла, неизвестный — трава. Вода стоит на земле и камне (`GROUND_GENERAL`, `ROCK_GENERAL`: грунт, бетон,
@@ -73,30 +73,39 @@ pub fn basins(n: usize, heights: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Ровность по узлам сетки высот (`n`×`n`): 0…255 — `smooth(0,965, 0,995, y нормали)`, нормаль — разностями через
-/// соседние узлы. Шейдер читает её сплайном вместе с низиной: наклон по треугольникам сетки кусочно-линеен, и порог
-/// ровности по нему резал лужи прямыми (пользователь 20.11.2026: «угловатые лужи»).
-pub fn flats(n: usize, heights: &[f32]) -> Vec<u8> {
+/// Наклон рельефа (dh/dx, dh/dz) по узлам сетки высот (`n`×`n`), разностями через соседние узлы, байтами
+/// `0,5 + 2·наклон` (±0,25). Шейдер берёт его сплайном и только потом сравнивает с порогом ровности: порог по узлам и
+/// сплайн после него растягивали ровность дна на скат, и у подножий холмов лужи ложились на склон (пользователь
+/// 20.11.2026); порог по наклону треугольников резал лужи прямыми («угловатые лужи»).
+pub fn slopes(n: usize, heights: &[f32]) -> Vec<[u8; 2]> {
     if n == 0 || heights.len() < n * n {
-        return vec![0; n * n];
+        return vec![[128, 128]; n * n];
     }
     let at = |r: usize, c: usize| heights[r.min(n - 1) * n + c.min(n - 1)];
-    let mut out = vec![0u8; n * n];
+    let enc = |g: f32| ((0.5 + 2.0 * g).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut out = vec![[0u8; 2]; n * n];
     for r in 0..n {
         for c in 0..n {
             let (c0, c1, r0, r1) = (c.saturating_sub(1), (c + 1).min(n - 1), r.saturating_sub(1), (r + 1).min(n - 1));
             let dx = (at(r, c1) - at(r, c0)) / ((c1 - c0).max(1) as f32 * CELL);
             let dz = (at(r1, c) - at(r0, c)) / ((r1 - r0).max(1) as f32 * CELL);
-            let up = 1.0 / (1.0 + dx * dx + dz * dz).sqrt();
-            out[r * n + c] = (smooth(0.965, 0.995, up) * 255.0).round() as u8;
+            out[r * n + c] = [enc(dx), enc(dz)];
         }
     }
     out
 }
 
-/// Текстура луж `puddle_basin_map` (`Rg8Unorm`): r — низина ([`basins`]), g — ровность ([`flats`]).
+/// Ровность 0…1 по наклону (тангенсу): до `FLAT_FULL` — вся, с `FLAT_NONE` — нет (`puddle_flat` шейдера).
+/// До 0.0.14.16 — порог по y нормали 0,965…0,995 (тангенс 0,27…0,1) на каждом узле.
+const FLAT_FULL: f32 = 0.08;
+const FLAT_NONE: f32 = 0.16;
+fn flatness(gx: f32, gz: f32) -> f32 {
+    1.0 - smooth(FLAT_FULL, FLAT_NONE, (gx * gx + gz * gz).sqrt())
+}
+
+/// Слой 0 текстуры луж `puddle_basin_map` (`Rgba8Unorm`): r — низина ([`basins`]), g, b — наклон ([`slopes`]).
 pub fn basin_map(n: usize, heights: &[f32]) -> Vec<u8> {
-    basins(n, heights).into_iter().zip(flats(n, heights)).flat_map(|(b, f)| [b, f]).collect()
+    basins(n, heights).into_iter().zip(slopes(n, heights)).flat_map(|(b, [gx, gz])| [b, gx, gz, 0]).collect()
 }
 
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
@@ -127,11 +136,77 @@ fn value(x: f32, y: f32) -> f32 {
     top + (c + (d - c) * ux - top) * uy
 }
 
+/// Лужицы полотна дорог по клеткам сетки высот (`n`×`n`, слой 1 текстуры луж): 4 байта на клетку — середина в клетке
+/// (x, z: 0…255 на 8 м), рыск длинной оси (0…255 на π: эллипс симметричен), полуоси (`spot_axes`). 0 в последнем —
+/// клетки без лужицы; вторая лужица в той же клетке отбрасывается.
+pub fn road_spot_cells(n: usize, spots: &[crate::roads::RoadSpot]) -> Vec<u8> {
+    let mut out = vec![0u8; n * n * 4];
+    for s in spots {
+        let (fx, fz) = (s.x / CELL, s.z / CELL);
+        let (cx, cz) = (fx.floor(), fz.floor());
+        if cx < 0.0 || cz < 0.0 || cx >= n as f32 || cz >= n as f32 {
+            continue;
+        }
+        let i = 4 * (cz as usize * n + cx as usize);
+        if out[i + 3] != 0 {
+            continue;
+        }
+        // Полуоси: вдоль — 0,6 + 0,12·q (q 1…15), поперёк — доля вдоль (r+1)/16 вниз, чтобы лужица не вышла из
+        // ровной середины, куда её поставил `roads::road_spots`.
+        let q = ((s.along - 0.6) / 0.12).round().clamp(1.0, 15.0);
+        let along = 0.6 + 0.12 * q;
+        let r = (s.across / along * 16.0 - 1.0).floor().clamp(0.0, 15.0);
+        let angle = s.angle.rem_euclid(std::f32::consts::PI) / std::f32::consts::PI;
+        out[i] = ((fx - cx) * 255.0).round() as u8;
+        out[i + 1] = ((fz - cz) * 255.0).round() as u8;
+        out[i + 2] = (angle * 255.0).round().min(255.0) as u8;
+        out[i + 3] = (q as u8) << 4 | r as u8;
+    }
+    out
+}
+
+/// Полуоси лужицы вдоль и поперёк, м, по последнему байту клетки (`puddle_road_spot` шейдера).
+fn spot_axes(b: u8) -> (f32, f32) {
+    let along = 0.6 + 0.12 * (b >> 4) as f32;
+    (along, along * ((b & 15) as f32 + 1.0) / 16.0)
+}
+
+/// Лужица полотна в точке 0…1 по таблице клеток (`puddle_road_spot` шейдера, край без смягчения по расстоянию).
+fn road_spot(n: usize, cells: &[u8], x: f32, z: f32, wet: f32) -> f32 {
+    let (cx, cz) = ((x / CELL).floor() as i64, (z / CELL).floor() as i64);
+    let level = 1.0 - 0.75 * wet.min(1.0);
+    let mut best = 0.0f32;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let (ix, iz) = (cx + dx, cz + dz);
+            if ix < 0 || iz < 0 || ix >= n as i64 || iz >= n as i64 {
+                continue;
+            }
+            let t = &cells[4 * (iz as usize * n + ix as usize)..][..4];
+            if t[3] == 0 {
+                continue;
+            }
+            let (ox, oz) = ((ix as f32 + t[0] as f32 / 255.0) * CELL, (iz as f32 + t[1] as f32 / 255.0) * CELL);
+            let angle = t[2] as f32 / 255.0 * std::f32::consts::PI;
+            let (along, across) = spot_axes(t[3]);
+            let (dx, dz) = (x - ox, z - oz);
+            let u = (dx * angle.cos() + dz * angle.sin()) / along;
+            let v = (-dx * angle.sin() + dz * angle.cos()) / across;
+            let wobble = 0.6 * value(x / 1.3 + 7.7, z / 1.3 + 2.9) + 0.4 * value(x / 0.45 + 3.3, z / 0.45 + 8.1);
+            let field = 1.0 - (u * u + v * v).sqrt() + 0.5 * (wobble - 0.5);
+            best = best.max(smooth(level, level + 0.06, field));
+        }
+    }
+    best
+}
+
 /// Где на карте может стоять вода: низины и грунт — для боя, как их видит шейдер.
 pub struct Field {
     n: usize,
-    /// Низина и ровность по узлам вперемежку ([`basin_map`]).
+    /// Низина и наклон по узлам, по 4 байта ([`basin_map`]).
     map: Vec<u8>,
+    /// Лужицы полотна дорог ([`road_spot_cells`]).
+    spots: Vec<u8>,
     side: usize,
     cells: Vec<u8>,
     water: Vec<bool>,
@@ -142,6 +217,7 @@ impl Field {
         Field {
             n: level.terrain.n,
             map: basin_map(level.terrain.n, &level.terrain.heights),
+            spots: road_spot_cells(level.terrain.n, &level.road_spots),
             side: level.tiles.side,
             cells: level.tiles.cells.clone(),
             water: water_tiles(game, level),
@@ -162,17 +238,19 @@ impl Field {
         let (ix, iz) = (sx.floor(), sz.floor());
         let (wx, wz) = (weights(sx - ix), weights(sz - iz));
         let last = self.n as i64 - 1;
-        let (mut basin, mut flat) = (0.0, 0.0);
+        let (mut basin, mut gx, mut gz) = (0.0, 0.0, 0.0);
         for (j, wzj) in wz.iter().enumerate() {
             let r = (iz as i64 - 1 + j as i64).clamp(0, last) as usize;
             for (k, wxk) in wx.iter().enumerate() {
                 let c = (ix as i64 - 1 + k as i64).clamp(0, last) as usize;
-                let i = 2 * (r * self.n + c);
-                basin += wzj * wxk * self.map[i] as f32 / 255.0;
-                flat += wzj * wxk * self.map[i + 1] as f32 / 255.0;
+                let i = 4 * (r * self.n + c);
+                let w = wzj * wxk / 255.0;
+                basin += w * self.map[i] as f32;
+                gx += w * self.map[i + 1] as f32;
+                gz += w * self.map[i + 2] as f32;
             }
         }
-        (basin, flat)
+        (basin, flatness((gx - 0.5) / 2.0, (gz - 0.5) / 2.0))
     }
 
     /// Держит ли грунт воду (`puddle_soil` шейдера): по четырём соседним клеткам тайлов с весами их рисунка, точка
@@ -208,13 +286,29 @@ impl Field {
         let level = 1.0 - (1.0 - FULL) * wet.min(1.0);
         let (qx, qz) = (0.8 * x + 0.6 * z, -0.6 * x + 0.8 * z);
         let n = 0.65 * value(x / SIZE, z / SIZE) + 0.35 * value(qx / DETAIL + 17.3, qz / DETAIL + 5.1);
-        smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * flat
+        let area = smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * flat;
+        if road { area.max(road_spot(self.n, &self.spots, x, z, wet) * flat) } else { area }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Лужица полотна — в своём эллипсе и не шире его поперёк (иначе вышла бы из ровной середины), у сухой — нет.
+    #[test]
+    fn road_spot_stays_inside_its_ellipse() {
+        let n = 16;
+        let spot = crate::roads::RoadSpot { x: 50.3, z: 61.7, angle: 0.4, along: 2.0, across: 1.1 };
+        let cells = road_spot_cells(n, &[spot]);
+        assert!(road_spot(n, &cells, spot.x, spot.z, 1.0) > 0.99);
+        assert_eq!(road_spot(n, &cells, spot.x, spot.z, 0.0), 0.0);
+        let (along, across) = spot_axes(cells[4 * (7 * n + 6) + 3]);
+        assert!(across <= 1.1 && across > 0.9 && (along - 2.0).abs() < 0.07, "{along} {across}");
+        // Поперёк оси (рыск 0,4 → поперёк (−sin, cos)) за полуосью — сухо при любой мокрости.
+        let (px, pz) = (spot.x - 0.4f32.sin() * (spot.across + 0.1), spot.z + 0.4f32.cos() * (spot.across + 0.1));
+        assert_eq!(road_spot(n, &cells, px, pz, 1.0), 0.0);
+    }
 
     /// В ямке — во всю силу, на бугре и на ровном склоне — нет.
     #[test]
