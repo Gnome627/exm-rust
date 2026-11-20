@@ -80,6 +80,8 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("game.weather_change", "Смена погоды"),
     ("game.deform", "Деформация машин: {v}%"),
     ("sound.gear_volume", "Звук передач: {v}%"),
+    ("sound.device", "Устройство вывода"),
+    ("sound.device_default", "Системное по умолчанию"),
     ("game.fov", "Угол обзора: {v}°"),
     // Меню игры и сохранения.
     ("menu.respawn", "Возродиться"),
