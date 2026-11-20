@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.14.3";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.15.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -14,6 +14,8 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod camera;
 mod cinematic;
 mod drive;
+mod puddles;
+mod dust;
 mod sim;
 mod worker;
 mod net;
@@ -3793,6 +3795,8 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     }
     if let (Some(w), Some((name, dt))) = (drive.weather.as_mut(), &saved.weather) {
         w.load_state(name, *dt);
+        // Мокрость луж (№319) — свой атрибут `ExmWetness`; нет его — по силе дождя (`step_wet`).
+        w.set_wet(saved.wetness);
     }
     // Камера следования — с углами камеры сейва (`Application/Camera`).
     if let Some((yaw, pitch)) = saved.camera {

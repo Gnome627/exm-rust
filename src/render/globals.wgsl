@@ -70,6 +70,10 @@ struct Globals {
     ao: vec4<f32>,
     // Объёмные облака (№309): x — доля новой карты на куполе, y, z — слои прежней и новой (`vclouds.rs`).
     vblend: vec4<f32>,
+    // Лужи (№319, `puddles.wgsl`): x — мокрость земли (0 — сухо), y — сила дождя, z — часы, с; w не занят.
+    puddles: vec4<f32>,
+    // Виды тайлов, где стоит вода луж (бит на номер тайла, `render::puddle_tiles`).
+    puddle_tiles: array<vec4<u32>, 2>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -112,6 +116,9 @@ const LIGHT_TILES: i32 = 7;
 @group(0) @binding(21) var terrain_horizon: texture_2d<f32>;
 // Затенение окружения моделей (№307, `ao.rs`): в половину кадра, r — видимость, g — глубина вдоль взгляда. Без него — 1×1.
 @group(0) @binding(23) var ao_map: texture_2d<f32>;
+// Лужи (№319, `puddle_basin_texture`): слой 0 — низина (r) и ровность (g) узлов сетки высот, слой 1 — лужицы полотна
+// дорог по клеткам (`puddles::road_spot_cells`).
+@group(0) @binding(24) var puddle_basin_map: texture_2d_array<f32>;
 
 // Карта затенения в точке экрана `uv`, где ожидается глубина `want`: четыре соседних точки карты, каждая с весом
 // близости и совпадения глубины. x — сумма видимостей с весами, y — сумма весов.

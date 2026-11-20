@@ -169,6 +169,11 @@ struct Globals {
     ao: [f32; 4],
     /// Объёмные облака (№309, `VClouds::advance`): x — доля новой карты на куполе, y, z — слои прежней и новой.
     vblend: [f32; 4],
+    /// Лужи (№319, `puddles.wgsl`): x — мокрость земли (0 — сухо), y — сила дождя (рябь капель),
+    /// z — часы погоды, с (в паузе стоят).
+    puddles: [f32; 4],
+    /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
+    puddle_tiles: [[u32; 4]; 2],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -205,6 +210,8 @@ pub struct Look {
     /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет; доля — сила
     /// ненастья при смене погоды (`Weather::rain`, №279), без смены — 0 или 1.
     pub inclement: f32,
+    /// Мокрость земли (№319, `Weather::wet`): 0 — сухо, 1 — лужи во всю силу.
+    pub wet: f32,
 }
 
 #[repr(C)]
@@ -730,6 +737,10 @@ pub struct Renderer {
     cloud_skies: (vclouds::Sky, vclouds::Sky),
     show_stars: bool,
     inclement: f32,
+    /// Мокрость земли (№319, `Look::wet`).
+    wet: f32,
+    /// Низины луж (№319, привязка 24 группы 0, [`puddle_basin_texture`]).
+    puddle_basins: wgpu::TextureView,
     sky_width: f32,
     sky_layout: wgpu::BindGroupLayout,
     /// Чем перестраивать привязку общих данных при смене лайтмапа.
@@ -1004,6 +1015,7 @@ fn globals_bind_group(
     fog: &wgpu::TextureView,
     horizon: &wgpu::TextureView,
     ao: &wgpu::TextureView,
+    basins: &wgpu::TextureView,
     ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
@@ -1029,6 +1041,7 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(fog) },
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(horizon) },
             wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(ao) },
+            wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(basins) },
     ];
     entries.extend(ray.into_iter().flat_map(|r| r.entries()));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
@@ -1533,6 +1546,8 @@ impl Renderer {
             ao_forward: [0.0, 0.0, 1.0, 0.0],
             ao: [0.0; 4],
             vblend: [1.0, 0.0, 0.0, 0.0],
+            puddles: [0.0; 4],
+            puddle_tiles: puddle_tiles(game, level),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1565,6 +1580,7 @@ impl Renderer {
                 froxel::layout_entry(),
                 terrainshadow::layout_entry(),
                 ao::layout_entry(),
+                texture_entry(24, wgpu::TextureViewDimension::D2Array, float),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
@@ -1572,9 +1588,9 @@ impl Renderer {
             globals_entries.extend(raytrace::layout_entries());
         }
         // Лайтмап, тени и облака читает и вершинный шейдер: свет травы по вершине (№197), источники — свет фонарей в
-        // воздухе до травы (`air_glow`, №230).
+        // воздухе до травы (`air_glow`, №230), лужи — мокрая трава в луже (№319).
         for e in &mut globals_entries {
-            if matches!(e.binding, 1..=4 | 6..=13 | 21) {
+            if matches!(e.binding, 1..=4 | 6..=13 | 21 | 24) {
                 e.visibility |= wgpu::ShaderStages::VERTEX;
             }
             // Сетка воздуха (№210, `froxel.rs`) набирается вычислительным шейдером с данными кадра, тенями и светом.
@@ -1714,6 +1730,7 @@ impl Renderer {
         crate::loading::put(60, "LoadingDots");
         let tile_index = tile_index_texture(&device, &queue, level);
         let heights = height_texture(&device, &queue, level);
+        let puddle_basins = puddle_basin_texture(&device, &queue, game, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
         let ray = raytrace::supported(&device).then(|| raytrace::RayTrace::new(&device, &queue, [tile_index.clone(), tile_array.clone()]));
         crate::loading::put(100, "LoadingDots");
@@ -1961,7 +1978,7 @@ impl Renderer {
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let froxel = froxel::Froxel::new(&device, &globals_layout);
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, ray.as_ref());
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
         let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2029,6 +2046,8 @@ impl Renderer {
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
             show_stars: false,
             inclement: 0.0,
+            wet: 0.0,
+            puddle_basins,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
             sky_layout,
             globals_layout,
@@ -2198,6 +2217,7 @@ impl Renderer {
         self.shadows_on = look.shadows;
         self.show_stars = look.stars > 0.0;
         self.inclement = look.inclement;
+        self.wet = look.wet;
     }
 
     /// Сменить лайтмап земли (`ChangeLightmapTexture`).
@@ -2243,7 +2263,7 @@ impl Renderer {
     /// с пустыми.
     fn globals_group(&self, buffer: &wgpu::Buffer, env: bool) -> wgpu::BindGroup {
         let cubes = if env { [&self.env_cube.views[0], &self.env_cube.views[1]] } else { [&self.env_cube.dummy; 2] };
-        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, self.ray.as_ref())
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, &self.puddle_basins, self.ray.as_ref())
     }
 
     /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
@@ -2545,6 +2565,8 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(self.terrain_shadow.view()) },
                     // Затенение окружения (№307): окно его не читает (`ao.x` = 0 выше), место в группе обязано быть.
                     wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&self.ao.view) },
+                    // Низины луж (№319): окно их не читает (погоды нет), место в группе обязано быть.
+                    wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(&self.puddle_basins) },
                 ]
                 .into_iter()
                 .chain(self.ray.iter().flat_map(|r| r.entries()))
@@ -2949,6 +2971,20 @@ impl Renderer {
         if !lights.is_empty() {
             self.lights.world.insert(key, (at, lights));
         }
+        key
+    }
+
+    /// Пыль от езды (№257, `dust.rs`): узел из одних дымовых систем заготовки брызг грунта `effect`
+    /// (`PS_*SPLASH_SMOKE`) — без комьев и звука заноса. Нечего показать — пустой узел.
+    pub fn start_dust(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {
+        let key = self.next_effect;
+        self.next_effect += 1;
+        let ids: Vec<(String, bool)> = self
+            .effects_lib
+            .prefab(effect)
+            .map(|p| p.particle_ids(key as u32).iter().filter(|(id, _)| id.ends_with("SPLASH_SMOKE")).cloned().collect())
+            .unwrap_or_default();
+        self.particles.spawn(game, Some(key), &ids, at, false);
         key
     }
 
@@ -4215,6 +4251,8 @@ impl Renderer {
         self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
         // Прежняя и новая карты объёмных облаков и доля новой (№309): набранная за круг карта сменяет их до записи кадра.
         self.globals.vblend = self.vclouds.advance();
+        // Лужи (№319): мокрость и дождь погоды; опции нет (убрана пользователем 20.11.2026).
+        self.globals.puddles = [self.wet, self.inclement, self.fog_seconds, 0.0];
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -5007,6 +5045,17 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
     Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
 }
 
+/// Лужи (№319): на каких видах тайлов палитры карты стоит вода — бит на номер (до 256, `R8Uint` индекса тайлов). Тип
+/// грунта — как у физики (`Physics::load_soil`): `TilesProps.xml`, свой `type` тайла, неизвестный — трава. Вода стоит
+/// на земле и камне (`GROUND_GENERAL`, `ROCK_GENERAL`: грунт, бетон, асфальт), траву и песок она пропитывает.
+fn puddle_tiles(game: &Game, level: &Level) -> [[u32; 4]; 2] {
+    let mut bits = [[0u32; 4]; 2];
+    for (i, _) in crate::puddles::water_tiles(game, level).iter().enumerate().take(256).filter(|(_, &w)| w) {
+        bits[i / 128][(i / 32) % 4] |= 1 << (i % 32);
+    }
+    bits
+}
+
 fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
     let side = level.tiles.side as u32;
     device
@@ -5048,6 +5097,38 @@ fn height_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> 
             bytemuck::cast_slice(&level.terrain.heights),
         )
         .create_view(&Default::default())
+}
+
+/// Низины для луж (№319, решение пользователя 19.11.2026: в 0.0.14.8 лужи ложились и на выпуклости рельефа и дорог):
+/// узел сетки высот ниже средней окрестности ±[`BASIN_RADIUS`] узлов — 1, выше — 0, ровное — немного (вода стоит
+/// и в ровных колеях, но меньше). Вода собирается в низинах; одна выборка с фильтрацией на точку, и для полотна дорог
+/// (лежит на рельефе) — тоже. Строки — по z, столбцы — по x, как `height_texture`.
+fn puddle_basin_texture(device: &wgpu::Device, queue: &wgpu::Queue, game: &Game, level: &Level) -> wgpu::TextureView {
+    let n = level.terrain.n as u32;
+    // Слой 0 — низина и наклон (`puddles::basin_map`), слой 1 — лужицы полотна дорог (`puddles::road_spot_cells`).
+    // В `a` слоя 0 — держит ли грунт воду в узле (`Field::soil_map`): трава мокнет в луже, а её шейдер грунта не знает.
+    let mut data = crate::puddles::basin_map(level.terrain.n, &level.terrain.heights);
+    for (texel, soil) in data.chunks_exact_mut(4).zip(crate::puddles::Field::new(game, level).soil_map()) {
+        texel[3] = soil;
+    }
+    data.extend(crate::puddles::road_spot_cells(level.terrain.n, &level.road_spots));
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("puddle basins"),
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 2 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &data,
+        )
+        .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }
 
 /// Палитра тайлов карты одним массивом текстур: слой = индекс в палитре.

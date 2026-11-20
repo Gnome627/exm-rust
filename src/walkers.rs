@@ -236,6 +236,17 @@ impl Walker {
         self.cur.as_ref().and_then(|c| self.paths.get(c)).map_or(&[][..], |p| p.as_slice())
     }
 
+    /// Куда идёт (поворачивается или шагает) — к нынешней точке пути, по земле; стоит — `None`.
+    /// Для зазора у машин (`Drive::run_over_walkers`, №318).
+    pub fn heading(&self, pos: Vec3) -> Option<Vec2> {
+        if self.dead.is_some() || self.state == WalkState::Stand {
+            return None;
+        }
+        let next = *self.path().get(self.waypoint)?;
+        let d = next - Vec2::new(pos.x, pos.z);
+        (d.length() > 0.001).then(|| d.normalize())
+    }
+
     /// Свойство `PathsNames` (`_GetPropertyInternal(77)`): имена путей через пробел.
     pub fn paths_names(&self) -> String {
         self.paths.keys().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join(" ")
@@ -291,6 +302,30 @@ impl Walker {
     }
 }
 
+/// Зазор, м: идущий пешеход встаёт, если столько его пути впереди входит в машину (у оригинала — 0,
+/// встаёт касанием). Отступление по просьбе пользователя 19.11.2026, №318.
+pub const WALKER_GAP: f32 = 1.5;
+
+/// Отрезок `p → p + d` задевает прямоугольник `|x| ≤ half.x, |y| ≤ half.y` (по плоскостям).
+pub fn segment_hits_rect(p: Vec2, d: Vec2, half: Vec2) -> bool {
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, d, h) in [(p.x, d.x, half.x), (p.y, d.y, half.y)] {
+        if d.abs() < 1e-6 {
+            if p.abs() > h {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = ((-h - p) / d, (h - p) / d);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+        if t0 > t1 {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +351,29 @@ mod tests {
         }
         assert!(reached, "дошёл до конца пути");
         assert!((pos.z - 10.0).abs() < 0.01 && dir.z > 0.99, "у последней точки, смотрит по пути: {pos:?} {dir:?}");
+    }
+
+    /// Зазор у машины (№318): путь в машину — задевает, мимо и от неё — нет; идущий смотрит на точку пути.
+    #[test]
+    fn walker_gap_sees_car_ahead() {
+        let half = Vec2::new(1.0, 2.0);
+        let gap = WALKER_GAP;
+        assert!(segment_hits_rect(Vec2::new(0.0, -2.0 - gap + 0.1), Vec2::new(0.0, gap), half), "в машину спереди");
+        assert!(!segment_hits_rect(Vec2::new(0.0, -2.0 - gap - 0.1), Vec2::new(0.0, gap), half), "дальше зазора");
+        assert!(!segment_hits_rect(Vec2::new(0.0, -2.5), Vec2::new(0.0, -gap), half), "уходит от машины");
+        assert!(!segment_hits_rect(Vec2::new(1.5, -3.0), Vec2::new(0.0, gap), half), "идёт мимо борта");
+        assert!(segment_hits_rect(Vec2::new(-2.0, 0.0), Vec2::new(gap, 0.0), half), "в борт сбоку");
+        let mut w = Walker::new(Props { walk_speed: 2.5, turn_speed: 500.0_f32.to_radians(), max_stand: 0.0 });
+        w.set_path("p", &[Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0)]);
+        assert_eq!(w.heading(Vec3::ZERO), None, "стоит — пути нет");
+        let mut rand = || 0.5;
+        let (mut pos, mut dir) = (Vec3::ZERO, Vec3::X);
+        for _ in 0..50 {
+            let s = w.update(0.01, pos, dir, None, (600.0, 650.0), &mut rand);
+            pos = s.pos.unwrap_or(pos);
+            dir = s.dir.unwrap_or(dir);
+        }
+        let h = w.heading(pos).expect("идёт");
+        assert!(h.y > 0.99, "к точке пути: {h:?}");
     }
 }

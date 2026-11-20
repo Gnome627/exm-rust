@@ -2507,6 +2507,8 @@ pub struct Drive {
     /// Брызги колёс (`Wheel::m_SplashEffect`) по корпусу машины и номеру колеса; отпущенные узлы — рендеру на следующем
     /// кадре; пауза эффекта удара колеса (`m_timeFromLastCollisionEffect`).
     splashes: HashMap<(physics::RigidBodyHandle, usize), Splash>,
+    /// Лужи в дождь (№319): где на карте стоит вода — для брызг колёс.
+    puddles: crate::puddles::Field,
     /// Узлы-эффекты скриптов (`CreateNewSgNodeObject("ET_PS_HOUSE_MED_FIRE", …)`: пожар Глухоя) по объекту реестра и
     /// их переезды до кадра.
     placed_nodes: HashMap<i32, u64>,
@@ -2516,6 +2518,8 @@ pub struct Drive {
     lamps_out: Vec<u64>,
     node_moves: Vec<(u64, Mat4)>,
     splash_free: Vec<u64>,
+    /// Пыль из-под колёс при обычной езде (№257, `dust.rs`).
+    dust: crate::dust::Dust,
     /// Следы колёс (`WheelTraceMgr`) и номер шага для них (`m_lastFramestamp`: пропущенный шаг обрывает след).
     traces: crate::traces::WheelTraces,
     /// Узлы ненастья (частицы и звук) и для какой погоды они заведены.
@@ -2993,6 +2997,7 @@ impl Drive {
             traps: Vec::new(),
             quiet_effects: Vec::new(),
             splashes: HashMap::new(),
+            puddles: crate::puddles::Field::new(game, level),
             placed_nodes: HashMap::new(),
             script_nodes: nodes::Nodes::default(),
             placed_lamps: HashMap::new(),
@@ -3010,6 +3015,7 @@ impl Drive {
             coop_triggers: true,
             node_moves: Vec::new(),
             splash_free: Vec::new(),
+            dust: Default::default(),
             traces: Default::default(),
             rain_nodes: Vec::new(),
             rain_sound: None,
@@ -4089,6 +4095,7 @@ impl Drive {
                 None => s.key = Some(renderer.start_node(game, &s.effect, at)),
             }
         }
+        self.dust.sync(game, renderer);
         self.spawn_effects(game, renderer);
         let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().effects)).unwrap_or_default();
         for (name, at, ttl) in &scripted {
@@ -4733,9 +4740,27 @@ impl Drive {
             .map(|u| (u.car.body(), u.car.brake > u.car.self_braking() + 0.000_1, self.physics.wheel_touches(&u.car)))
             .collect();
         let wet = self.water_splashes(level);
+        // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо
+        // брызг грунта. Лужа — там же, где её рисует шейдер (`puddles::Field`), с половины её доли.
+        let puddle_wet = self.weather.as_ref().map_or(0.0, |w| w.wet());
+        let dust_on = crate::dust::enabled();
+        self.dust.begin();
         for (body, braking, touches) in cars {
             for t in touches {
                 let id = (body, t.wheel);
+                if puddle_wet > 0.0
+                    && !wet.contains(&id)
+                    && t.velocity.length() >= 1.0
+                    && self.puddles.depth(t.point.x, t.point.z, puddle_wet, t.road) > 0.5
+                {
+                    let flat = Vec3::new(t.velocity.x, 0.0, t.velocity.z);
+                    let turn = if flat.length_squared() > 1.0e-6 { glam::Quat::from_rotation_arc(Vec3::Z, flat.normalize()) } else { glam::Quat::IDENTITY };
+                    if std::env::var_os("EXM_DEBUG_PUDDLES").is_some() && !self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() == Some(WATER_SPLASH_TYPE)) {
+                        println!("t={:.1} с: лужа: колесо {} в {:.1} {:.1}, {:.1} м/с", self.clock, t.wheel, t.point.x, t.point.z, t.velocity.length());
+                    }
+                    self.hold_water_splash(id, t.point, turn);
+                    continue;
+                }
                 if t.slip > skid {
                     let (index, generation) = body.into_raw_parts();
                     let owner = ((index as u64) << 32 | generation as u64, t.wheel);
@@ -4770,9 +4795,14 @@ impl Drive {
                         *timer = 0.0;
                         self.effects.push(("ET_PS_WHEEL_HIT".to_string(), Mat4::from_translation(t.point)));
                     }
+                } else if dust_on && !t.road && !wet.contains(&id) {
+                    let speed = Vec3::new(t.velocity.x, 0.0, t.velocity.z).length();
+                    let splash = self.physics.splash_at(t.point.x, t.point.z);
+                    self.dust.hold(body, t.wheel, &t.effect_type, t.point, crate::dust::density(speed, splash, puddle_wet));
                 }
             }
         }
+        self.dust.end(physics::STEP);
         let gone: Vec<_> = self.splashes.iter().filter(|(_, s)| !s.made).map(|(id, _)| *id).collect();
         for id in gone {
             if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
@@ -4820,22 +4850,28 @@ impl Drive {
             }
         }
         for (id, at, turn) in made {
-            if self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() != Some(WATER_SPLASH_TYPE)) {
-                if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
-                    self.splash_free.push(key);
-                }
-            }
-            let s = self.splashes.entry(id).or_insert(Splash {
-                effect: "ET_PS_WATERSPLASH".into(),
-                surface: Some(WATER_SPLASH_TYPE.into()),
-                at,
-                turn,
-                key: None,
-                made: true,
-            });
-            (s.at, s.turn, s.made) = (at, turn, true);
+            self.hold_water_splash(id, at, turn);
         }
         wet
+    }
+
+    /// Брызги воды `ET_PS_WATERSPLASH` на колесе или части (`id`) в точке `at`: прежние брызги другой поверхности
+    /// отпускаются доиграть.
+    fn hold_water_splash(&mut self, id: (physics::RigidBodyHandle, usize), at: Vec3, turn: glam::Quat) {
+        if self.splashes.get(&id).is_some_and(|s| s.surface.as_deref() != Some(WATER_SPLASH_TYPE)) {
+            if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
+                self.splash_free.push(key);
+            }
+        }
+        let s = self.splashes.entry(id).or_insert(Splash {
+            effect: "ET_PS_WATERSPLASH".into(),
+            surface: Some(WATER_SPLASH_TYPE.into()),
+            at,
+            turn,
+            key: None,
+            made: true,
+        });
+        (s.at, s.turn, s.made) = (at, turn, true);
     }
 
     /// Трассер от `from` до `to` (мир): у машины начало — в осях её корпуса `owner`, чтобы ехало с ней; конец
@@ -6174,6 +6210,7 @@ impl Drive {
             wander_teams: &self.wander_teams,
             teams: &sh.teams,
             weather: self.weather.as_ref().map(|w| (w.kind().name.clone(), w.day_time)),
+            wetness: self.weather.as_ref().map(|w| w.wet()),
         }
     }
 
@@ -7790,6 +7827,7 @@ impl Drive {
             shadow_presence: w.shadow_presence(),
             lamp_glow: w.lamp_glow(),
             inclement: w.rain().map_or(0.0, |(_, share)| share),
+            wet: w.wet(),
         });
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
         // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
@@ -8964,17 +9002,33 @@ impl Drive {
         {
             let mut sh = shared.borrow_mut();
             let sh = &mut *sh;
-            let walkers: Vec<(i32, Vec3)> = sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, _)| sh.world.get(id).filter(|e| e.alive).map(|e| (id, e.pos))).collect();
-            for (id, pos) in walkers {
+            let walkers: Vec<(i32, Vec3, Option<glam::Vec2>)> = sh.world.walkers.iter().filter(|(_, w)| w.dead.is_none()).filter_map(|(&id, w)| sh.world.get(id).filter(|e| e.alive).map(|e| (id, e.pos, w.heading(e.pos)))).collect();
+            for (id, pos, heading) in walkers {
                 for n in 0..self.entities.len() {
                     let Some(unit) = (if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
                     if unit.dead || unit.gone || unit.hidden {
                         continue;
                     }
                     let place = self.physics.car_transform(&unit.car);
-                    let local = place.inverse().transform_point3(pos + Vec3::Y * 0.9);
+                    let inv = place.inverse();
+                    let local = inv.transform_point3(pos + Vec3::Y * 0.9);
                     let half = unit.size * 0.5 + Vec3::new(0.3, 0.0, 0.3);
-                    if local.x.abs() > half.x || local.z.abs() > half.z || local.y.abs() > half.y + 1.0 {
+                    if local.y.abs() > half.y + 1.0 {
+                        continue;
+                    }
+                    if local.x.abs() > half.x || local.z.abs() > half.z {
+                        // Отступление (просьба пользователя 19.11.2026, №318): у оригинала пешеход встаёт только
+                        // касанием и стоит впритык — любое движение машины его давит. Идущий встаёт, если ближайшие
+                        // `WALKER_GAP` м его пути входят в машину (стоящую или едущую); уходящий от неё — идёт.
+                        if let Some(h) = heading {
+                            let step = inv.transform_vector3(Vec3::new(h.x, 0.0, h.y) * crate::walkers::WALKER_GAP);
+                            if crate::walkers::segment_hits_rect(glam::Vec2::new(local.x, local.z), glam::Vec2::new(step.x, step.z), glam::Vec2::new(half.x, half.z)) {
+                                let rand = &mut sh.rand;
+                                if let Some(a) = sh.world.walkers.get_mut(&id).and_then(|w| w.bump(&mut || rand.unit())) {
+                                    sh.world.commands.push(crate::world::Command::NodeAction(id, a, true));
+                                }
+                            }
+                        }
                         continue;
                     }
                     if self.physics.car_speed(&unit.car).abs() >= 0.1 {

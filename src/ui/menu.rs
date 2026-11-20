@@ -171,13 +171,15 @@ const GFX_SLOTS: [(&str, &str, &str); 9] = [
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
 /// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, объёмные облака (№226, только флажок) и
 /// Ground Ambient и затенение окружения (№307) — под тенями от облаков, трассировка отражений (№209, только флажок — `NO_SLIDER`) — под «Отражениями»,
-/// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`).
+/// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
+/// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
 const INLINE_ROWS: [(&str, &str); 6] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("Ao", "exm_cloud_shadows"), ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path")];
 const CHECK_ROWS: [&str; 8] = ["Ambient", "Ao", "GodRays", "ShadowDist", "RayTrace", "VolClouds", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
-/// Строки `CHECK_ROWS` только с ползунком.
+/// Строки `CHECK_ROWS` только с ползунком: кнопки и ползунок — на местах яркости, во всю ширину (места `slider_row_places`
+/// уступают флажку, и ползунок был короче на его ширину — пользователь 20.11.2026).
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
 /// Строки `CHECK_ROWS` только с флажком.
 const NO_SLIDER: [&str; 2] = ["RayTrace", "VolClouds"];
@@ -1402,7 +1404,7 @@ impl Menu {
                 let Some(s) = src(self, page, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
                 (wnd.name, wnd.children) = (name, Vec::new());
-                if x >= 0.0 {
+                if x >= 0.0 && !NO_CHECK.contains(&row) {
                     (wnd.bounds.x, wnd.bounds.w) = (x, w);
                 }
                 if from == "lblGamma" {

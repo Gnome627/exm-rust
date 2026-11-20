@@ -35,9 +35,13 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
     if (kind == 4) {
         c = vec4<f32>(c.rgb * 2.0, c.a);
     }
-    // Пыль (0, 2): цвет × (рассеянный × освещённость сверху + окружение), прозрачность — своя.
+    // Пыль (0, 2): цвет × (рассеянный × освещённость сверху + окружение), прозрачность — своя. Прямое солнце — с тенью
+    // каскадов, рельефа и облаков у вершины, как у моделей (№257, пользователь 20.11.2026: пыль в тени не темнела; у
+    // оригинала `ps_dust.fx` теней не знает — графика лучше оригинала). По вершине: дым — много слоёв на экране.
     if (kind == 0 || kind == 2 || kind == 6) {
-        let lit = g.diffuse.rgb * clamp(dot(vec3<f32>(0.0, 1.0, 0.0), g.sun.xyz), 0.0, 1.0) + g.ambient.rgb;
+        let visibility = sun_visibility(pos) * cloud_light(pos);
+        let sun = clamp(dot(vec3<f32>(0.0, 1.0, 0.0), g.sun.xyz), 0.0, 1.0) * mix(1.0, visibility, g.blend.z);
+        let lit = g.diffuse.rgb * sun + g.ambient.rgb;
         c = vec4<f32>(c.rgb * lit, c.a);
     }
     // Туман. У оригинала (`VertexFog` в `ps_light.fx`/`ps_dust.fx`) весь цвет с альфой — к нулю от начала до конца
