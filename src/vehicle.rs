@@ -602,7 +602,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             kind,
             firing_rate: number("FiringRate").unwrap_or(1.0).max(0.01),
             firing_range: number("FiringRange").unwrap_or(1.0),
-            grouping_angle: (number("GroupingAngle").unwrap_or(0.0).to_radians() * 0.5).clamp(0.0, game.death.max_grouping_angle),
+            grouping_angle: crate::cpp::clamp(number("GroupingAngle").unwrap_or(0.0).to_radians() * 0.5, 0.0, game.death.max_grouping_angle),
             charge_size: number("ChargeSize").unwrap_or(20.0).max(1.0) as u32,
             recharging_time: number("RechargingTime").unwrap_or(1.0),
             // Запас ограничен, если он задан; `WithShellsPoolLimit` может это отменить.

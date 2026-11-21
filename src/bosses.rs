@@ -556,7 +556,8 @@ impl Boss03 {
         let Some(player) = player else { return };
         let to = player - self.pos;
         self.proceed_horizontal(dt, to);
-        let angle = to.y.atan2((to.x * to.x + to.z * to.z).sqrt()).clamp(-self.props.tilt, self.props.tilt);
+        let angle = to.y.atan2((to.x * to.x + to.z * to.z).sqrt());
+        let angle = crate::cpp::clamp(angle, -self.props.tilt, self.props.tilt);
         self.proceed_vertical(dt, angle);
     }
 }

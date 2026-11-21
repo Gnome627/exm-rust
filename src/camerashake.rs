@@ -43,7 +43,7 @@ impl Shake {
             self.origin = origin;
             self.radius = radius;
             self.started = Some(now);
-            self.power = damage.clamp(0.0, self.max_damage) / self.max_damage;
+            self.power = crate::cpp::clamp(damage, 0.0, self.max_damage) / self.max_damage;
             self.duration = (self.duration_coeff * self.power * 1000.0) as u32;
             if std::env::var_os("EXM_DEBUG_SHAKE").is_some() {
                 println!("тряска {:.3} с: волна {origin:?}, камера {:?}, радиус {radius:.2}, урон {damage:.2}, сила {:.3}, длительность {} мс", now as f32 / 1000.0, self.camera_origin, self.power, self.duration);
