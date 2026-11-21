@@ -1420,10 +1420,10 @@ impl Ui {
         };
         let centered_x = w.style & 0x400 != 0;
         let ox = match w.format {
-            text::TF_CENTER => (c.w * 0.5).clamp(0.0, c.w),
-            text::TF_RIGHT if centered_x => ((c.w + measure.0) * 0.5).clamp(0.0, c.w),
+            text::TF_CENTER => crate::cpp::clamp(c.w * 0.5, 0.0, c.w),
+            text::TF_RIGHT if centered_x => crate::cpp::clamp((c.w + measure.0) * 0.5, 0.0, c.w),
             text::TF_RIGHT => c.w,
-            _ if centered_x => ((c.w - measure.0) * 0.5).clamp(0.0, c.w),
+            _ if centered_x => crate::cpp::clamp((c.w - measure.0) * 0.5, 0.0, c.w),
             _ => 0.0,
         };
         let oy = if w.style & 0x800 != 0 { (c.h - measure.1) * 0.5 } else { 0.0 };

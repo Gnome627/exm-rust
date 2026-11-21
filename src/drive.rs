@@ -326,13 +326,14 @@ impl Gun {
         if full_circle {
             // Кратчайшей дугой.
             let turn = (wished_alpha - self.alpha + PI).rem_euclid(TAU) - PI;
-            self.alpha += turn.clamp(-rate, rate);
+            self.alpha += crate::cpp::clamp(turn, -rate, rate);
         } else {
             let alpha = wished_alpha.clamp(left, right);
-            self.alpha = (self.alpha + (alpha - self.alpha).clamp(-rate, rate)).clamp(left, right);
+            self.alpha = crate::cpp::clamp(self.alpha + crate::cpp::clamp(alpha - self.alpha, -rate, rate), left, right);
         }
-        let beta = wished_beta.clamp(low, high);
-        self.beta = (self.beta + (beta - self.beta).clamp(-rate, rate)).clamp(low, high);
+        // Упоры и скорость поворота — из прототипа как есть (`LowStop`/`HighStop`, `TurningSpeed`), №328.
+        let beta = crate::cpp::clamp(wished_beta, low, high);
+        self.beta = crate::cpp::clamp(self.beta + crate::cpp::clamp(beta - self.beta, -rate, rate), low, high);
     }
 
     /// Положение основания и ствола в мире.
@@ -6612,7 +6613,7 @@ impl Drive {
                     };
                     let mut killed = false;
                     if let Some(u) = unit.filter(|u| !u.dead) {
-                        u.health = h.clamp(0.0, u.max_health);
+                        u.health = crate::cpp::clamp(h, 0.0, u.max_health);
                         killed = u.health <= 0.0;
                     }
                     // Здоровье на нуле — машина гибнет (`IsHealthZero` → `_EvaluateToDead`), кроме бессмертной.
@@ -6666,7 +6667,7 @@ impl Drive {
                     if let Some(u) = unit.filter(|u| !u.dead) {
                         match prop.as_str() {
                             "hp" if !god => {
-                                u.health = m.apply(u.health, u.max_health).clamp(0.0, u.max_health);
+                                u.health = crate::cpp::clamp(m.apply(u.health, u.max_health), 0.0, u.max_health);
                                 killed = u.health <= 0.0;
                             }
                             "maxhp" => {
@@ -6676,7 +6677,7 @@ impl Drive {
                             }
                             "fuel" => {
                                 let max = u.car.max_fuel();
-                                u.car.fuel = m.apply(u.car.fuel, max).clamp(0.0, max);
+                                u.car.fuel = crate::cpp::clamp(m.apply(u.car.fuel, max), 0.0, max);
                             }
                             "maxfuel" => {
                                 let max = u.car.max_fuel();
@@ -12125,7 +12126,7 @@ impl Drive {
             println!("камера: скорость полёта {:.0} м/с", self.fly_speed);
             return;
         }
-        self.desired = (self.desired - steps * 2.0).clamp(3.0, self.player.camera.1);
+        self.desired = crate::cpp::limit(self.desired - steps * 2.0, 3.0, self.player.camera.1);
     }
 
     /// Дальность из сейва (`CMiracle3d::Player::LoadFromXml`): у оригинала она — только та, к которой камера идёт;
@@ -12297,8 +12298,9 @@ impl Drive {
         // дистанцию — колесо. Предел дальности — машины, за которой камера сейчас (`CM_FOLLOWMODE` каждый кадр
         // прижимает `m_gameCameraRho` и `m_desiredDistance` к `GetCameraMaxDist()`): пересел — новый предел.
         let (height, max_dist) = self.player.camera;
-        self.rho = self.rho.clamp(0.0, max_dist);
-        self.desired = self.desired.clamp(0.0, max_dist);
+        // `CameraMaxDist` машины — из прототипа как есть; порядок проверок оригинала (№328).
+        self.rho = crate::cpp::limit(self.rho, 0.0, max_dist);
+        self.desired = crate::cpp::limit(self.desired, 0.0, max_dist);
         let target = car + Vec3::Y * height;
         let step = CAMERA_DISTANCE_SPEED * dt;
         self.rho += (self.desired - self.rho).clamp(-step, step);
@@ -13148,7 +13150,7 @@ fn apply_part_values(game: &Game, spec: &mut vehicle::VehicleSpec, changed: impl
         }
         if let (Some(v), GunKind::Bullet) = (changed(&slot, ACCURACY), g.kind) {
             let max = game.death.max_grouping_angle;
-            g.grouping_angle = (max - max * v * 0.009_999_999_8).clamp(0.0, max);
+            g.grouping_angle = crate::cpp::clamp(max - max * v * 0.009_999_999_8, 0.0, max);
         }
         if let Some(v) = changed(&slot, CHARGE_SIZE) {
             g.charge_size = (v as u32).max(1);

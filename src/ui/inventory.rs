@@ -113,7 +113,7 @@ impl Grid {
         } else {
             (b.y, b.h) = ((self.max.h - want_h) * 0.5 + self.max.y, want_h);
         }
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll(b.h));
+        self.scroll = crate::cpp::clamp(self.scroll, 0.0, self.max_scroll(b.h));
         if self.izvrat && changed {
             self.frame = self.frame_segments(game);
         }
@@ -2959,7 +2959,7 @@ impl Inventory {
         if let Some((o, _, _)) = self.grid_at(ui, x, y).filter(|(o, _, _)| *o == GROUND || Some(*o) == self.counter_owner) {
             if let Some(g) = self.grid_mut(o) {
                 let h = ui.wnds[g.wnd].bounds.h;
-                g.scroll = (g.scroll - steps * g.cell).clamp(0.0, g.max_scroll(h));
+                g.scroll = crate::cpp::clamp(g.scroll - steps * g.cell, 0.0, g.max_scroll(h));
             }
         }
         self.update_bunches(ui, drive, game);
