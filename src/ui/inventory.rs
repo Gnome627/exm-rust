@@ -50,6 +50,9 @@ struct Grid {
     /// Отступы клиента (`clientEdges`), ширина полосы прокрутки (`Scroll1`) — у «земли».
     edges: [f32; 4],
     scrollbar: f32,
+    /// Полоса прокрутки (`m_scrollVWnd`, панель `scrollPaneName`) — у «земли» и прилавка; рисуется и выключенной.
+    pane: Option<super::menu::ScrollPane>,
+    bar: super::scroll::ScrollBar,
     cell: f32,
     scroll: f32,
     /// Снимок склада: поле, клетки сетки наибольшего размера, предметы с иконками.
@@ -67,17 +70,19 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(ui: &mut Ui, pattern: usize, izvrat: bool) -> Grid {
+    fn new(ui: &mut Ui, game: &Game, pattern: usize, izvrat: bool) -> Grid {
         let w = &ui.wnds[pattern];
         let edges = w.client_edges;
         let max = w.bounds;
+        // `CreateScrollWnd`: ширина полосы — ширина её панели (`m_scrollPaneName`, по умолчанию `Scroll1`).
+        let pane = (!izvrat).then(|| super::menu::ScrollPane::load(game, w.attr("scrollPaneName").map_or("Scroll1", |n| n.trim()))).flatten();
         // `CreateFromPattern`: окно класса вместо заготовки, стиль 512, первым ребёнком.
         let wnd = ui.from_pattern(pattern, "RepositoryWnd");
         ui.wnds[wnd].style = super::WS_IS_VISIBLE;
         if let Some(p) = ui.wnds[wnd].parent {
             ui.move_first(p, wnd);
         }
-        Grid { wnd, max, izvrat, edges, scrollbar: if izvrat { 0.0 } else { 35.0 }, cell: crate::ui::layout::get().cell, scroll: 0.0, size: (1, 1), max_grid: (1, 1), offset: (0, 0), cells: Vec::new(), items: Vec::new(), bunch: None, frame: Vec::new(), badges: Default::default() }
+        Grid { wnd, max, izvrat, edges, scrollbar: pane.as_ref().map_or(0.0, |p| p.width()), pane, bar: Default::default(), cell: crate::ui::layout::get().cell, scroll: 0.0, size: (1, 1), max_grid: (1, 1), offset: (0, 0), cells: Vec::new(), items: Vec::new(), bunch: None, frame: Vec::new(), badges: Default::default() }
     }
 
     /// Снимок склада и раскладка окна под него (`SetRepository`, `AdjustWndToCells`): новое место
@@ -113,11 +118,44 @@ impl Grid {
         } else {
             (b.y, b.h) = ((self.max.h - want_h) * 0.5 + self.max.y, want_h);
         }
-        self.scroll = crate::cpp::clamp(self.scroll, 0.0, self.max_scroll(b.h));
+        self.set_scroll(self.scroll, b.h);
         if self.izvrat && changed {
             self.frame = self.frame_segments(game);
         }
         b
+    }
+
+    /// Сдвиг в пределах прокрутки и полоса под него (`UpdateScrollWnd`: включена, если есть куда прокручивать).
+    fn set_scroll(&mut self, scroll: f32, height: f32) {
+        let max = self.max_scroll(height);
+        self.scroll = crate::cpp::clamp(scroll, 0.0, max);
+        let client = height - self.edges[1] - self.edges[3];
+        self.bar.set_content(client, client + max);
+        self.bar.set_pos(self.scroll);
+    }
+
+    /// Полоса на экране (`UpdateScrollWnd`: справа в клиенте, его высотой).
+    fn bar_rect(&self, ui: &Ui) -> Option<Rect> {
+        let w = self.pane.as_ref()?.width();
+        let r = ui.screen_rect(self.wnd);
+        Some(Rect::new(r.x + r.w - w - self.edges[0], r.y + self.edges[1], w, r.h - self.edges[1] - self.edges[3]))
+    }
+
+    /// Нажатие в полосе. `true` — забрано.
+    fn scroll_press(&mut self, ui: &Ui, x: f32, y: f32) -> bool {
+        let (Some(bar), Some(p)) = (self.bar_rect(ui), self.pane.as_ref()) else { return false };
+        if !self.bar.press(p, &bar, x, y) {
+            return false;
+        }
+        self.scroll = self.bar.pos();
+        true
+    }
+
+    fn scroll_motion(&mut self, ui: &Ui, y: f32) {
+        let (Some(bar), Some(p)) = (self.bar_rect(ui), self.pane.as_ref()) else { return };
+        if self.bar.motion(p, &bar, y) {
+            self.scroll = self.bar.pos();
+        }
     }
 
     /// Наибольшая прокрутка (`UpdateScrollWnd`): всё содержимое, а если оно больше трёх окон —
@@ -486,8 +524,8 @@ impl Inventory {
         if let Some(p) = ground.and_then(|g| ui.find(g, "wndGroundPicture")) {
             ui.wnds[p].image = ui.icon("InventoryGround");
         }
-        let basket_grid = basket.and_then(|b| ui.find(b, "wndInventory")).map(|p| Grid::new(ui, p, true));
-        let ground_grid = ground.and_then(|g| ui.find(g, "wndRepository")).map(|p| Grid::new(ui, p, false));
+        let basket_grid = basket.and_then(|b| ui.find(b, "wndInventory")).map(|p| Grid::new(ui, game, p, true));
+        let ground_grid = ground.and_then(|g| ui.find(g, "wndRepository")).map(|p| Grid::new(ui, game, p, false));
         let pick_all = ground.and_then(|g| ui.find(g, "btnPickUpAll"));
         let exit = ui.find(panel, "btnExit");
         // Площадь города (`TownDlg`): картинка города, название и герб.
@@ -548,7 +586,7 @@ impl Inventory {
         if let Some(c) = ws_cabin {
             slots.register_gadgets(ui, c);
         }
-        let ws_basket = ws_basket_wnd.and_then(|b| ui.find(b, "wndInventory")).map(|p| Grid::new(ui, p, true));
+        let ws_basket = ws_basket_wnd.and_then(|b| ui.find(b, "wndInventory")).map(|p| Grid::new(ui, game, p, true));
         if let Some(w) = ws_inv {
             ui.detach(w);
         }
@@ -557,7 +595,7 @@ impl Inventory {
         let mut shop = ShopView::new(game, ui, panel);
         // Сетка прилавка орудий из заготовки вкладки; на экран её ставит выбор вкладки.
         let counter = shop.as_mut().and_then(|s| {
-            let g = Grid::new(ui, s.gun_pattern?, false);
+            let g = Grid::new(ui, game, s.gun_pattern?, false);
             ui.detach(g.wnd);
             s.gun_wnd = Some(g.wnd);
             Some(g)
@@ -1283,6 +1321,11 @@ impl Inventory {
             self.trade_cancel(ui, drive);
             return false;
         }
+        // Окно машин (`IsPanelPresent(IW_WND_BUY_VEHICLE)` → `OnWorkshop`): назад в мастерскую, не на площадь.
+        if self.in_workshop() && self.garage.as_mut().is_some_and(|g| g.close_showroom()) {
+            self.set_view(ui, drive.script.as_ref(), Some("Characteristic"));
+            return false;
+        }
         if self.town.is_some() {
             // Из здания — на площадь; у города с одним зданием площади нет — выезд (`hasOnlyBuilding` → `Hide`).
             if self.cur_tab.is_some() && !self.only_building {
@@ -1942,6 +1985,9 @@ impl Inventory {
         if let Some(s) = self.shop.as_mut() {
             s.scroll_motion(ui, y);
         }
+        for g in [self.ground.as_mut(), self.counter.as_mut()].into_iter().flatten() {
+            g.scroll_motion(ui, y);
+        }
         if let Some((_, v)) = self.video.as_mut() {
             v.motion(x, y);
         }
@@ -2170,6 +2216,12 @@ impl Inventory {
                 }
             }
             if self.held.is_none() {
+                if let Some((owner, _, _)) = self.grid_at(ui, x, y) {
+                    if self.grid_mut(owner).is_some_and(|g| g.scroll_press(ui, x, y)) {
+                        self.update_bunches(ui, drive, game);
+                        return false;
+                    }
+                }
                 if let Some((owner, gx, gy)) = self.grid_at(ui, x, y) {
                     let g = self.grid_mut(owner).unwrap();
                     let cell = g.to_cell(gx, gy);
@@ -2203,6 +2255,9 @@ impl Inventory {
         }
         if let Some(s) = self.shop.as_mut() {
             s.scroll_release();
+        }
+        for g in [self.ground.as_mut(), self.counter.as_mut()].into_iter().flatten() {
+            g.bar.release();
         }
         if let Some((_, v)) = self.video.as_mut() {
             v.release();
@@ -2989,7 +3044,7 @@ impl Inventory {
         if let Some((o, _, _)) = self.grid_at(ui, x, y).filter(|(o, _, _)| *o == GROUND || Some(*o) == self.counter_owner) {
             if let Some(g) = self.grid_mut(o) {
                 let h = ui.wnds[g.wnd].bounds.h;
-                g.scroll = crate::cpp::clamp(g.scroll - steps * g.cell, 0.0, g.max_scroll(h));
+                g.set_scroll(g.scroll - steps * g.cell, h);
             }
         }
         self.update_bunches(ui, drive, game);
@@ -3150,6 +3205,11 @@ impl Inventory {
                     ui.imaged(original, clipped, &b, white, self.badge_tex[n].clone(), [0.0, 0.0, 1.0, 1.0], out);
                 }
             }
+        }
+        // Полоса прокрутки (`m_scrollVWnd` — ребёнок окна склада, поверх клеток); влезает всё — выключенная.
+        if let (Some(bar), Some(p)) = (g.bar_rect(ui), g.pane.as_ref()) {
+            let bar = Rect::new(bar.x - ui.screen_rect(g.wnd).x + original.x, bar.y - ui.screen_rect(g.wnd).y + original.y, bar.w, bar.h);
+            g.bar.paint(ui, p, &bar, clipped, self.mouse, out);
         }
     }
 

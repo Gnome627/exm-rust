@@ -1011,21 +1011,7 @@ impl World {
                     self.name_player_vehicle_of(id, v);
                 }
             }
-            // Прицеп машины (`Vehicle::LoadFromXML`: узел `Trailer` — объект целиком).
-            if let Some(t) = obj.child("Trailer") {
-                let mut wrap = xml::Element::new("Trailer");
-                let mut o = t.clone();
-                o.name = "Object".into();
-                wrap.children.push(o);
-                let before = self.entities.len();
-                self.collect(game, &wrap, Some(id));
-                let trailer = t.attr("Name").and_then(|n| self.find(n)).or_else(|| (before < self.entities.len()).then_some(before as i32));
-                if let Some(trailer) = trailer.filter(|&t| matches!(self.entities[t as usize].kind, Kind::Vehicle(_))) {
-                    self.trailers.insert(id, trailer);
-                    // `_AttachExistingTrailer` → `LinkToParent`: и при загрузке старого сейва.
-                    self.set_belong(trailer, self.entities[id as usize].belong);
-                }
-            }
+            self.collect_trailer(game, obj, id);
         }
     }
 
@@ -1301,6 +1287,10 @@ impl World {
                 .map_or(HashMap::new(), |ps| ps.children.iter().filter_map(|p| Some((p.name.to_ascii_uppercase(), p.attr("ObjectId")?.trim().parse().ok()?))).collect());
             let v = crate::garage::create_vehicle(game, self, proto, &over);
             self.part_ids.clear();
+            // Машина игрока, проданная мастерской со своим прицепом (№333): прицеп лежит в её узле и ждёт её выкупа.
+            if v >= 0 {
+                self.collect_trailer(game, item, v);
+            }
             v
         } else {
             self.own_id(item);
@@ -1320,6 +1310,23 @@ impl World {
         } else {
             eprintln!("прилавок {}: {proto} не влез", counter.node());
             self.remove(obj);
+        }
+    }
+
+    /// Прицеп машины `id` (`Vehicle::LoadFromXML`: узел `Trailer` — объект целиком).
+    fn collect_trailer(&mut self, game: &Game, obj: &xml::Element, id: i32) {
+        let Some(t) = obj.child("Trailer") else { return };
+        let mut wrap = xml::Element::new("Trailer");
+        let mut o = t.clone();
+        o.name = "Object".into();
+        wrap.children.push(o);
+        let before = self.entities.len();
+        self.collect(game, &wrap, Some(id));
+        let trailer = t.attr("Name").and_then(|n| self.find(n)).or_else(|| (before < self.entities.len()).then_some(before as i32));
+        if let Some(trailer) = trailer.filter(|&t| matches!(self.entities[t as usize].kind, Kind::Vehicle(_))) {
+            self.trailers.insert(id, trailer);
+            // `_AttachExistingTrailer` → `LinkToParent`: и при загрузке старого сейва.
+            self.set_belong(trailer, self.entities[id as usize].belong);
         }
     }
 

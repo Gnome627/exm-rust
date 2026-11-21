@@ -2,6 +2,38 @@
 use super::*;
 
 impl Drive {
+    /// Игрок пересел в мастерской (`ChangeVehicleByExisting`): прежняя машина ушла на прилавок, а склад прячет её
+    /// вместе с прицепом (`GeomRepositoryItem::AddToRepository` → `Vehicle::SetInvisible` → `trailer->SetInvisible()`);
+    /// прицеп остаётся её (`m_trailerObjId`) и вернётся с ней. Его машина уходит из боя, объект — живой в реестре.
+    /// Новая машина со своим прицепом (выкупленная обратно) получает его в бой, как прицеп скрипта (№333).
+    pub(super) fn swap_player_trailers(&mut self, old_body: physics::RigidBodyHandle, new: i32, shared: &std::rc::Rc<std::cell::RefCell<crate::script::Shared>>) {
+        for i in 0..self.others.len() {
+            if self.others[i].car.towed_by() != Some(old_body) {
+                continue;
+            }
+            let unit = &mut self.others[i];
+            for piece in unit.parts.iter_mut().chain(&mut unit.wheels) {
+                if piece.attached() {
+                    piece.fate = Fate::Gone;
+                }
+            }
+            (unit.dead, unit.gone, unit.vanished) = (true, true, true);
+            self.physics.detach_trailer(&mut unit.car);
+            self.physics.disable_car(&unit.car);
+            if let Some(id) = self.entities.get_mut(i + 1).and_then(Option::take) {
+                if let Some(e) = shared.borrow_mut().world.get_mut(id) {
+                    e.kind = Kind::Vehicle(None);
+                }
+            }
+        }
+        let mut sh = shared.borrow_mut();
+        let w = &mut sh.world;
+        if let Some(t) = w.trailers.get(&new).copied().filter(|&t| w.get(t).is_some_and(|e| e.alive && e.kind == Kind::Vehicle(None))) {
+            w.created.push(t);
+            w.new_trailers.insert(t);
+        }
+    }
+
     pub(super) fn sync_model_changes(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let ids = std::mem::take(&mut shared.borrow_mut().world.model_changes);
