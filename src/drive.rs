@@ -5785,7 +5785,8 @@ impl Drive {
         w.created.extend(ragdolls);
         self.rope_links = std::mem::take(&mut w.rope_links);
         // Прицепы сцены (узел `Trailer` машины) встают в мир после своих тягачей и цепляются к ним.
-        let trailers: Vec<i32> = w.trailers.values().copied().filter(|&t| w.get(t).is_some_and(|e| e.alive)).collect();
+        // Прицеп машины на прилавке мастерской спрятан с ней (`Vehicle::SetInvisible`, №333) — не в бой.
+        let trailers: Vec<i32> = w.trailers.iter().filter(|&(&v, &t)| w.get(t).is_some_and(|e| e.alive) && w.get(v).is_some_and(|e| e.holder.is_none())).map(|(_, &t)| t).collect();
         w.created.extend(trailers);
         // Боссы сцены — составные объекты со своей логикой (`bosses.rs`).
         let bosses: Vec<i32> = w.entities.iter().filter(|e| e.alive && matches!(e.class.as_str(), "Boss02" | "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone" | "BossMetalArm")).map(|e| e.id).collect();
@@ -11930,10 +11931,11 @@ impl Drive {
         for (k, _) in carried.into_values().flatten() {
             renderer.detach_effect(usize::MAX, k);
         }
-        // Прицеп прежней машины цепляется к новой (`LP_TRAIL01` кузова, иначе шасси).
+        // Прицеп той же машины цепляется к пересобранной (`LP_TRAIL01` кузова, иначе шасси); прежняя машина уносит свой
+        // на прилавок (`swap_player_trailers` ниже, №333: иначе он ехал за новой, а скрипт цеплял ей второй).
         let old_body = self.player.car.body();
         let on_tractor = spec.hitch_basket.or(spec.hitch_chassis).unwrap_or(Vec3::new(0.0, 1.0, -spec.size().z * 0.5));
-        for other in self.others.iter_mut() {
+        for other in self.others.iter_mut().filter(|_| v == old) {
             self.physics.retow(old_body, &unit.car, &mut other.car, on_tractor);
         }
         self.player = unit;
@@ -11957,6 +11959,8 @@ impl Drive {
             if let Some(e) = sh.world.get_mut(v) {
                 e.kind = Kind::Vehicle(Some(0));
             }
+            drop(sh);
+            self.swap_player_trailers(old_body, v, &shared);
         }
         if fresh {
             self.register_player_parts();
