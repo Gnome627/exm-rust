@@ -1478,7 +1478,9 @@ impl Hud {
         // Стрелка: от -π/4 до π/2 (назад — до -π/2) по доле предела скорости.
         let mut angle = 0.0f32;
         if st.max_speed != 0.0 {
-            let share = speed.clamp(0.0, st.max_speed) / st.max_speed;
+            // Сперва `< 0 → 0`, потом `> max → max`, как у оригинала: предел бывает отрицательным (кабины мода nekto
+            // без КПП, №325), и `f32::clamp` с `min > max` ронял игру.
+            let share = speed.max(0.0).min(st.max_speed) / st.max_speed;
             let end = if backward { -std::f32::consts::FRAC_PI_2 } else { std::f32::consts::FRAC_PI_2 };
             angle = (end + std::f32::consts::FRAC_PI_4) * share - std::f32::consts::FRAC_PI_4;
         }

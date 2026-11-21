@@ -6675,6 +6675,22 @@ impl Drive {
                             }
                             _ => {}
                         }
+                        // Сразу и в реестр: машина, ждущая пересборки, его не получает из `sync`, а пересборка читает
+                        // бак и здоровье оттуда (№325: гараж мода nekto — `AddChild`, `AddModifier("fuel", "= 40")`).
+                        if let Some(s) = self.script.as_ref() {
+                            let w = &mut s.shared.borrow_mut().world;
+                            match prop.as_str() {
+                                "fuel" | "maxfuel" => {
+                                    w.fuel.insert(id, (u.car.fuel, u.car.max_fuel()));
+                                }
+                                "hp" | "maxhp" => {
+                                    if let Some(e) = w.get_mut(id) {
+                                        e.health = Some((u.health.max(0.0), u.max_health));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     let immortal = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.immortal.contains(&id));
                     if let (true, false, Some(who)) = (killed, immortal, self.who_of(id)) {
@@ -11627,7 +11643,8 @@ impl Drive {
             }
             // `SetMoveStatus(MOVE_IDLE)`: своя дорога у новой машины игрока кончается.
             if let Some(v) = new {
-                sh.world.parts_changed.remove(&v);
+                // Просьбу о пересборке не снимать: реестр мог измениться после сборки боем (части, заведённые при
+                // пересадке, с гаджетами сцены; `SetMaxSpeed` скрипта — машина гаража мода nekto, №325).
                 // Оставленная машина из сейва ездила собранной по сцене — собрать по реестру: аффиксы, прочность (№63).
                 if sh.world.left_vehicles.remove(&v) {
                     sh.world.parts_changed.insert(v);
