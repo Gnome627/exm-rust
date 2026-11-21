@@ -1436,7 +1436,7 @@ impl Drive {
                 unit.skin_pending = Some(s);
             }
             unit.car.remote = Some(steer);
-            unit.health = health.clamp(0.0, unit.max_health);
+            unit.health = crate::cpp::clamp(health, 0.0, unit.max_health);
             let slot = match self.ghosts[gi].slot.or_else(|| self.net.as_mut().unwrap().free.pop()) {
                 Some(s) => {
                     release_unit(&mut self.physics, renderer, &self.others[s]);

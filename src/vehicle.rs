@@ -602,7 +602,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             kind,
             firing_rate: number("FiringRate").unwrap_or(1.0).max(0.01),
             firing_range: number("FiringRange").unwrap_or(1.0),
-            grouping_angle: (number("GroupingAngle").unwrap_or(0.0).to_radians() * 0.5).clamp(0.0, game.death.max_grouping_angle),
+            grouping_angle: crate::cpp::clamp(number("GroupingAngle").unwrap_or(0.0).to_radians() * 0.5, 0.0, game.death.max_grouping_angle),
             charge_size: number("ChargeSize").unwrap_or(20.0).max(1.0) as u32,
             recharging_time: number("RechargingTime").unwrap_or(1.0),
             // Запас ограничен, если он задан; `WithShellsPoolLimit` может это отменить.
@@ -651,7 +651,8 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
     }
     if role == Role::Cabin {
         spec.engine.max_torque = game.prototype_f32(proto, "MaxTorque").unwrap_or(0.0);
-        spec.engine.control = game.prototype_f32(proto, "Control").unwrap_or(50.0).clamp(0.0, 100.0);
+        // `Cabin::Cabin`: объект — всегда 50, `Control` прототипа — только база правок (№326); правки — `apply_part_values`.
+        spec.engine.control = crate::affix::CABIN_CONTROL;
         spec.engine.fuel_consumption = game.prototype_f32(proto, "FuelConsumption").unwrap_or(0.0);
     }
     if let Some(speed) = game.prototype_f32(proto, "MaxSpeed") {

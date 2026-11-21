@@ -805,7 +805,8 @@ impl System {
             p.fade -= dt;
             if p.fade > 0.0 {
                 if self.have_trail {
-                    let idx = (((1.0 - p.fade / p.ttl) * (self.trail_len - 1) as f32) as i32).clamp(0, self.trail_len - 1);
+                    // `TrailLen` системы — из данных: 0 и меньше давали `clamp(0, -1)` (№328).
+                    let idx = crate::cpp::clamp(((1.0 - p.fade / p.ttl) * (self.trail_len - 1) as f32) as i32, 0, self.trail_len - 1);
                     if idx >= p.trail.len() as i32 && p.trail.len() < MAX_TRAIL as usize {
                         p.trail.push(Trail { origin: p.origin, locorigin: p.locorigin, size: p.size, clr: p.clr });
                     }

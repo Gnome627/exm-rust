@@ -30,6 +30,8 @@ pub const MAX_TORQUE: u8 = 22;
 pub const MAX_SPEED: u8 = 23;
 pub const FUEL_CONSUMPTION: u8 = 24;
 pub const CONTROL: u8 = 25;
+/// Управляемость нового объекта кабины (`Cabin::Cabin`), какой бы ни была у прототипа.
+pub const CABIN_CONTROL: f32 = 50.0;
 pub const HEALTH: u8 = 26;
 pub const MAX_HEALTH: u8 = 27;
 pub const DAMAGE: u8 = 28;
@@ -102,7 +104,9 @@ fn compute_default(game: &Game, proto: &str, id: u8) -> Option<(f32, bool)> {
         MAX_TORQUE => (num("MaxTorque", 0.0), true),
         MAX_SPEED => (num("MaxSpeed", 0.0) * 0.277_777_8, true),
         FUEL_CONSUMPTION => (num("FuelConsumption", 0.0), true),
-        CONTROL => (num("Control", 0.0).clamp(0.0, 100.0), true),
+        // `CabinPrototypeInfo`: 50, если в прототипе нет (№326). Это база правок гаджетов и аффиксов; сам объект
+        // кабины рождается с 50 при любом прототипе (`get`).
+        CONTROL => (num("Control", 50.0).clamp(0.0, 100.0), true),
         HEALTH | MAX_HEALTH => (num("MaxHealth", 0.0), true),
         FUEL | MAX_FUEL => (num("MaxFuel", 0.0), true),
         ANTI_MISSILE_RADIUS => (0.0, true),
@@ -160,6 +164,10 @@ pub fn get(world: &World, obj: i32, id: u8) -> f32 {
     }
     if let Some(v) = world.props.get(&obj).and_then(|p| p.values.get(&id)) {
         return *v;
+    }
+    // `Cabin::Cabin`: управляемость объекта — 50, `Control` прототипа ему не передаётся (№326).
+    if id == CONTROL {
+        return CABIN_CONTROL;
     }
     default(world, &e.prototype, id).map_or(0.0, |d| d.0)
 }

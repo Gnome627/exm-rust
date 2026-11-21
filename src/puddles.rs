@@ -279,11 +279,16 @@ impl Field {
         top + (at(0, 1) + (at(1, 1) - at(0, 1)) * fx - top) * fz
     }
 
-    /// Доля лужи в точке (`puddle_area` шейдера): `wet` — мокрость погоды, `road` — полотно дороги (вода стоит при
-    /// любом грунте).
+    /// Доля лужи в точке (`puddle_area` шейдера): `wet` — мокрость погоды, `road` — полотно дороги: на нём — только
+    /// лужицы ровной середины (`puddle_road_area`, №324), лужа низины полотна не мочит.
     pub fn depth(&self, x: f32, z: f32, wet: f32, road: bool) -> f32 {
-        let soil = if road { 1.0 } else { self.soil(x, z) };
-        let wet = wet * soil;
+        if road {
+            if wet <= 0.0 {
+                return 0.0;
+            }
+            return road_spot(self.n, &self.spots, x, z, wet) * self.basin(x, z).1;
+        }
+        let wet = wet * self.soil(x, z);
         if wet <= 0.0 {
             return 0.0;
         }
@@ -291,8 +296,7 @@ impl Field {
         let level = 1.0 - (1.0 - FULL) * wet.min(1.0);
         let (qx, qz) = (0.8 * x + 0.6 * z, -0.6 * x + 0.8 * z);
         let n = 0.65 * value(x / SIZE, z / SIZE) + 0.35 * value(qx / DETAIL + 17.3, qz / DETAIL + 5.1);
-        let area = smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * flat;
-        if road { area.max(road_spot(self.n, &self.spots, x, z, wet) * flat) } else { area }
+        smooth(level, level + 0.03, basin + NOISE * (2.0 * n - 1.0)) * flat
     }
 }
 

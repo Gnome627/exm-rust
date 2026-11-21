@@ -145,6 +145,21 @@ pub fn add(world: &mut World, vehicle: i32, gadget: i32, slot: i32) -> bool {
     true
 }
 
+/// Гаджет машины из сцены не полной загрузки (новая игра, карта впервые): `Obj::LoadFromXML` машины сперва читает детей
+/// (`Vehicle::AddChild` — гнездо без правок), потом `ComplexPhysicObj::LoadFromXML` ставит части, и `SetPartByName` при
+/// `m_SaveType != SAVE_FULL` накладывает на каждую правки всех гаджетов (`ApplyToVp`). У нас части машины в реестре
+/// заводятся раньше детей — правки гаджета её частям здесь. Правки `VEHICLE` так не накладываются и у оригинала, а
+/// снятие (`RemoveChild` → `ApplyToVehicle(false)`) их вычтет — странность оригинала, повторена. Мод nekto (№325):
+/// двигатель, КПП и бак — гаджеты в сцене, у кабин момент 0,01 и скорость ≤ 0; без этого стартовая машина стояла, а
+/// продажа КПП вычитала с кабины неналоженную прибавку.
+pub fn apply_loaded(world: &mut World, vehicle: i32, gadget: i32) {
+    let Some(proto) = world.get(gadget).map(|e| e.prototype.clone()) else { return };
+    let others: Vec<i32> = of(world, vehicle).into_values().filter(|&g| g != gadget).collect();
+    for (_, part) in world.parts_of(vehicle) {
+        apply_to_part(world, vehicle, &others, &proto, part, true);
+    }
+}
+
 /// `Vehicle::RemoveChild` гаджета: правки снимаются, гаджет без родителя (его кладёт тот, кто снял).
 pub fn remove(world: &mut World, vehicle: i32, slot: i32) -> Option<i32> {
     let gadget = world.gadgets.get_mut(&vehicle)?.remove(&slot)?;
@@ -322,4 +337,27 @@ pub fn slot_name(slot: i32) -> String {
 /// Номер гнезда гаджета по имени гнезда окна.
 pub fn slot_of(name: &str) -> Option<i32> {
     name.strip_prefix("GADGET").and_then(|n| n.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    /// №326: управляемость объекта кабины — 50 (`Cabin::Cabin`), база правок — `Control` прототипа или 50
+    /// (`CabinPrototypeInfo`): прибавка и множитель дают то же, что у оригинала, а не долю от нуля.
+    #[test]
+    fn cabin_control_starts_at_fifty() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut w = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let car = w.player_vehicle().unwrap();
+        let cabin = w.part_in(car, "CABIN").unwrap();
+        let proto = w.get(cabin).unwrap().prototype.clone();
+        assert_eq!(crate::affix::get(&w, cabin, crate::affix::CONTROL), 50.0);
+        assert_eq!(crate::affix::default(&w, &proto, crate::affix::CONTROL), Some((50.0, true)));
+        for text in ["CABIN Control += 10", "CABIN Control 20"] {
+            let m = super::parse(text, &w.items.resources).unwrap();
+            super::apply_obj(&mut w, car, &[], cabin, &m, true);
+            assert!((crate::affix::get(&w, cabin, crate::affix::CONTROL) - 60.0).abs() < 1e-4, "{text}");
+            super::apply_obj(&mut w, car, &[], cabin, &m, false);
+            assert!((crate::affix::get(&w, cabin, crate::affix::CONTROL) - 50.0).abs() < 1e-4, "{text}");
+        }
+    }
 }

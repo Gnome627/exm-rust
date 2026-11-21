@@ -326,13 +326,14 @@ impl Gun {
         if full_circle {
             // Кратчайшей дугой.
             let turn = (wished_alpha - self.alpha + PI).rem_euclid(TAU) - PI;
-            self.alpha += turn.clamp(-rate, rate);
+            self.alpha += crate::cpp::clamp(turn, -rate, rate);
         } else {
             let alpha = wished_alpha.clamp(left, right);
-            self.alpha = (self.alpha + (alpha - self.alpha).clamp(-rate, rate)).clamp(left, right);
+            self.alpha = crate::cpp::clamp(self.alpha + crate::cpp::clamp(alpha - self.alpha, -rate, rate), left, right);
         }
-        let beta = wished_beta.clamp(low, high);
-        self.beta = (self.beta + (beta - self.beta).clamp(-rate, rate)).clamp(low, high);
+        // Упоры и скорость поворота — из прототипа как есть (`LowStop`/`HighStop`, `TurningSpeed`), №328.
+        let beta = crate::cpp::clamp(wished_beta, low, high);
+        self.beta = crate::cpp::clamp(self.beta + crate::cpp::clamp(beta - self.beta, -rate, rate), low, high);
     }
 
     /// Положение основания и ствола в мире.
@@ -2379,6 +2380,8 @@ pub struct Drive {
     smooth_posted: Option<(((usize, usize), (usize, usize)), f32)>,
     /// Опция «Смена погоды» (`Settings::weather_change`, №279): на смене времени суток с шансом другая погода карты.
     pub weather_change: bool,
+    /// Текстуры погод карты отданы рендеру читать заранее (№330, `Renderer::prepare_weather`).
+    weather_prepared: bool,
     /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
     pub fov: f32,
     /// Опция «Деформация машин» (`Settings::deform`, `deform.rs`): сила вмятин, 0 — выключена.
@@ -3008,6 +3011,7 @@ impl Drive {
             smooth_drawn: None,
             smooth_posted: None,
             weather_change: false,
+            weather_prepared: false,
             deform: crate::deform::POWER_DEFAULT as f32 / 100.0,
             fov: game.config_f32("fov", 90.0),
             cine_fov: game.config_f32("fov", 90.0),
@@ -5910,6 +5914,15 @@ impl Drive {
             }
         }
         self.entities = entities;
+        // Бой собрал машины сцены по прототипам частей; у отличающихся (свойства и аффиксы частей сейва или сцены мода,
+        // гаджеты) числа — в реестре, пусть пересоберёт по нему (№327). Остовы — как были.
+        for (n, v) in level.vehicles.iter().enumerate() {
+            if let Some(Some(id)) = self.entities.get(n + 1).copied().filter(|_| v.wreck.is_none()) {
+                if w.parts_tuned(id) {
+                    w.parts_changed.insert(id);
+                }
+            }
+        }
         // Внешние пути машин сейва (`Vehicle::LoadRuntimeValues`): едут с той же точки.
         for (n, v) in level.vehicles.iter().enumerate() {
             let (Some((points, next, index)), Some(Some(id))) = (v.path.as_ref(), self.entities.get(n + 1)) else { continue };
@@ -6603,7 +6616,7 @@ impl Drive {
                     };
                     let mut killed = false;
                     if let Some(u) = unit.filter(|u| !u.dead) {
-                        u.health = h.clamp(0.0, u.max_health);
+                        u.health = crate::cpp::clamp(h, 0.0, u.max_health);
                         killed = u.health <= 0.0;
                     }
                     // Здоровье на нуле — машина гибнет (`IsHealthZero` → `_EvaluateToDead`), кроме бессмертной.
@@ -6657,7 +6670,7 @@ impl Drive {
                     if let Some(u) = unit.filter(|u| !u.dead) {
                         match prop.as_str() {
                             "hp" if !god => {
-                                u.health = m.apply(u.health, u.max_health).clamp(0.0, u.max_health);
+                                u.health = crate::cpp::clamp(m.apply(u.health, u.max_health), 0.0, u.max_health);
                                 killed = u.health <= 0.0;
                             }
                             "maxhp" => {
@@ -6667,13 +6680,29 @@ impl Drive {
                             }
                             "fuel" => {
                                 let max = u.car.max_fuel();
-                                u.car.fuel = m.apply(u.car.fuel, max).clamp(0.0, max);
+                                u.car.fuel = crate::cpp::clamp(m.apply(u.car.fuel, max), 0.0, max);
                             }
                             "maxfuel" => {
                                 let max = u.car.max_fuel();
                                 u.car.set_max_fuel(m.apply(max, max));
                             }
                             _ => {}
+                        }
+                        // Сразу и в реестр: машина, ждущая пересборки, его не получает из `sync`, а пересборка читает
+                        // бак и здоровье оттуда (№325: гараж мода nekto — `AddChild`, `AddModifier("fuel", "= 40")`).
+                        if let Some(s) = self.script.as_ref() {
+                            let w = &mut s.shared.borrow_mut().world;
+                            match prop.as_str() {
+                                "fuel" | "maxfuel" => {
+                                    w.fuel.insert(id, (u.car.fuel, u.car.max_fuel()));
+                                }
+                                "hp" | "maxhp" => {
+                                    if let Some(e) = w.get_mut(id) {
+                                        e.health = Some((u.health.max(0.0), u.max_health));
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     let immortal = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.immortal.contains(&id));
@@ -7755,6 +7784,19 @@ impl Drive {
         let Some(w) = self.weather.as_mut() else { return };
         // Солнце по опции «Солнце» (№232): из ключей карты или переопределённое — и для теней, лучей, облаков.
         w.sun_override = renderer.graphics.sun_override;
+        // Лайтмапы, небеса и звёзды всех погод карты — заранее, фоном (№330: смена погоды читала и разбирала их в кадре).
+        if !self.weather_prepared {
+            self.weather_prepared = true;
+            let mut files = Vec::new();
+            for k in 0..w.kinds.len() {
+                for d in 0..4 {
+                    files.extend(w.lightmap_at(&level.dir, k, d).map(|p| (p, false)));
+                    files.extend(w.clouds_at(game, k, d).map(|p| (p, true)));
+                }
+            }
+            files.extend(w.stars(game).map(|p| (p, false)));
+            renderer.prepare_weather(files);
+        }
         let stale = std::mem::take(&mut w.stale);
         if let Some(s) = w.smooth() {
             // Смена на весь цикл (issue #72): лайтмап и облака опоры `a` — прежние, опоры `b` — новые, их смешивает
@@ -7764,7 +7806,7 @@ impl Drive {
             let key = (from, to);
             if self.smooth_drawn != Some(key) {
                 let next = self.smooth_drawn.is_some_and(|(_, b)| b == from);
-                let dome = self.sky_dome_base / w.kind().sky_dome_factor;
+                let dome = w.sky_dome(self.sky_dome_base);
                 if !next {
                     if let Some(path) = w.lightmap_at(&level.dir, from.0, from.1) {
                         renderer.set_lightmap(&path);
@@ -7799,7 +7841,7 @@ impl Drive {
                 }
             }
             if let Some(path) = w.clouds(game) {
-                renderer.set_clouds(&path, self.sky_dome_base / w.kind().sky_dome_factor, fading);
+                renderer.set_clouds(&path, w.sky_dome(self.sky_dome_base), fading);
             }
             if let Some(path) = w.stars(game) {
                 renderer.set_stars(&path);
@@ -7807,7 +7849,9 @@ impl Drive {
         }
         let (shadows, shadow_transparency) = w.shadow();
         renderer.set_look(&render::Look {
-            water_waves: w.kind().water_waves,
+            water_waves: w.water_waves().0,
+            water_from: w.water_waves().1,
+            sky_dome: w.sky_dome(self.sky_dome_base),
             water_seconds: w.water_seconds,
             sky: w.color(weather::SKY),
             fog: w.color(weather::FOG),
@@ -11627,7 +11671,8 @@ impl Drive {
             }
             // `SetMoveStatus(MOVE_IDLE)`: своя дорога у новой машины игрока кончается.
             if let Some(v) = new {
-                sh.world.parts_changed.remove(&v);
+                // Просьбу о пересборке не снимать: реестр мог измениться после сборки боем (части, заведённые при
+                // пересадке, с гаджетами сцены; `SetMaxSpeed` скрипта — машина гаража мода nekto, №325).
                 // Оставленная машина из сейва ездила собранной по сцене — собрать по реестру: аффиксы, прочность (№63).
                 if sh.world.left_vehicles.remove(&v) {
                     sh.world.parts_changed.insert(v);
@@ -12099,7 +12144,7 @@ impl Drive {
             println!("камера: скорость полёта {:.0} м/с", self.fly_speed);
             return;
         }
-        self.desired = (self.desired - steps * 2.0).clamp(3.0, self.player.camera.1);
+        self.desired = crate::cpp::limit(self.desired - steps * 2.0, 3.0, self.player.camera.1);
     }
 
     /// Дальность из сейва (`CMiracle3d::Player::LoadFromXml`): у оригинала она — только та, к которой камера идёт;
@@ -12271,8 +12316,9 @@ impl Drive {
         // дистанцию — колесо. Предел дальности — машины, за которой камера сейчас (`CM_FOLLOWMODE` каждый кадр
         // прижимает `m_gameCameraRho` и `m_desiredDistance` к `GetCameraMaxDist()`): пересел — новый предел.
         let (height, max_dist) = self.player.camera;
-        self.rho = self.rho.clamp(0.0, max_dist);
-        self.desired = self.desired.clamp(0.0, max_dist);
+        // `CameraMaxDist` машины — из прототипа как есть; порядок проверок оригинала (№328).
+        self.rho = crate::cpp::limit(self.rho, 0.0, max_dist);
+        self.desired = crate::cpp::limit(self.desired, 0.0, max_dist);
         let target = car + Vec3::Y * height;
         let step = CAMERA_DISTANCE_SPEED * dt;
         self.rho += (self.desired - self.rho).clamp(-step, step);
@@ -13122,7 +13168,7 @@ fn apply_part_values(game: &Game, spec: &mut vehicle::VehicleSpec, changed: impl
         }
         if let (Some(v), GunKind::Bullet) = (changed(&slot, ACCURACY), g.kind) {
             let max = game.death.max_grouping_angle;
-            g.grouping_angle = (max - max * v * 0.009_999_999_8).clamp(0.0, max);
+            g.grouping_angle = crate::cpp::clamp(max - max * v * 0.009_999_999_8, 0.0, max);
         }
         if let Some(v) = changed(&slot, CHARGE_SIZE) {
             g.charge_size = (v as u32).max(1);

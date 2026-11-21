@@ -75,7 +75,7 @@ impl ScrollBar {
         } else if inside(&next, x, y) {
             self.cur = (self.cur + step).clamp(0.0, 1.0);
         } else {
-            self.track = Some((y - thumb.y).clamp(0.0, pane.thumb.1 - 1.0));
+            self.track = Some(crate::cpp::clamp(y - thumb.y, 0.0, pane.thumb.1 - 1.0));
             self.motion(pane, bar, y);
         }
         true

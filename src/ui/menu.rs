@@ -1990,7 +1990,7 @@ impl Menu {
         let Some(l) = self.bind_list() else { return };
         let max = self.scroll_max(l);
         if let Some(o) = self.options.as_mut() {
-            o.scroll = pos.clamp(0.0, max);
+            o.scroll = crate::cpp::clamp(pos, 0.0, max);
         }
         self.refresh_bind_rows();
     }
@@ -2822,7 +2822,7 @@ impl Menu {
             "wheel" => {
                 let max = (l.rows.len() as f32 * h - r.h).max(0.0);
                 let l = self.ls_list_mut(top).unwrap();
-                l.scroll = (l.scroll - steps * h).clamp(0.0, max);
+                l.scroll = crate::cpp::clamp(l.scroll - steps * h, 0.0, max);
             }
             _ => {}
         }
@@ -4090,7 +4090,7 @@ impl Menu {
                 e.client_edges = [8.0, 0.0, 8.0, 0.0];
                 let (tw, th) = self.ui.measure(t, w.font, 0, 0.0);
                 let line_h = if t.is_empty() { self.ui.measure("A", w.font, 0, 0.0).1 } else { th };
-                let y = ((full.h - line_h) * 0.5).clamp(0.0, full.h);
+                let y = crate::cpp::clamp((full.h - line_h) * 0.5, 0.0, full.h);
                 if self.quick_erase.contains(&id) {
                     self.ui.imaged(original, clipped, &Rect::new(8.0, y, tw, line_h), self.ui.resolve(1), None, [0.0, 0.0, 1.0, 1.0], out);
                 }
