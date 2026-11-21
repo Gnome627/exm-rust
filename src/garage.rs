@@ -89,20 +89,46 @@ pub fn install(game: &Game, world: &mut World, vehicle: i32, slot: &str, obj: i3
             return Err("NotEnoughSpace");
         }
     }
-    take_from_slot(world, obj);
     if let Some(g) = crate::gadgets::slot_of(slot) {
-        // `GadgetWnd::SetItemObjId` → `Vehicle::AddGadget`.
-        if let Some(h) = world.get(obj).and_then(|e| e.holder) {
-            world.repo_take(h, obj);
-        }
-        crate::gadgets::add(world, vehicle, obj, g);
+        // `GadgetWnd::GiveUpItem` (`RemoveChild`) → `SetItemObjId` → `Vehicle::AddGadget`; из гнезда в гнездо той же
+        // машины бак не теряет бензина (№329).
+        keeping_fuel(world, &[vehicle], |world| {
+            take_from_slot(world, obj);
+            if let Some(h) = world.get(obj).and_then(|e| e.holder) {
+                world.repo_take(h, obj);
+            }
+            crate::gadgets::add(world, vehicle, obj, g);
+        });
         return Ok(());
     }
+    take_from_slot(world, obj);
     if let Some(o) = world.set_part(vehicle, slot, Some(obj)) {
         world.add_thing(vehicle, o);
     }
     validate_parts(game, world, vehicle);
     Ok(())
+}
+
+/// Бензин машин `vehicles` после операции — не меньше, чем был до неё, но в пределах нынешнего бака.
+///
+/// Отступление от оригинала (решение пользователя 21.11.2026, №329): снятие гаджета-бака (`RemoveChild` →
+/// `ApplyToVehicle(false)`) урезает бензин до меньшего бака, а возврат поднимает только бак. У оригинала так терялся
+/// бензин и там, где бак лишь переставляли: из гнезда в гнездо, при переносе гаджетов на новую кабину в сделке. Здесь
+/// теряется только то, что в итоговый бак не влезает. Окончательное снятие бака (продажа, в кузов) — без этого.
+fn keeping_fuel<R>(world: &mut World, vehicles: &[i32], f: impl FnOnce(&mut World) -> R) -> R {
+    let before: Vec<(i32, f32)> = vehicles.iter().filter_map(|&v| Some((v, world.fuel.get(&v)?.0))).collect();
+    let result = f(world);
+    restore_fuel(world, &before);
+    result
+}
+
+/// Вернуть бензин `(машина, сколько было)` в пределах нынешнего бака, не убавляя (`keeping_fuel`).
+fn restore_fuel(world: &mut World, before: &[(i32, f32)]) {
+    for &(v, fuel) in before {
+        if let Some(f) = world.fuel.get_mut(&v) {
+            f.0 = f.0.max(crate::cpp::clamp(fuel, 0.0, f.1));
+        }
+    }
 }
 
 /// Предмет в гнезде машины: часть или гаджет (`GADGET<номер>`).
@@ -140,11 +166,14 @@ pub fn uninstall_to(world: &mut World, vehicle: i32, slot: &str, to: i32, origin
     if !world.repos.get(&to).is_some_and(|r| r.fits(item.size, origin, None)) {
         return false;
     }
+    let fuel: Vec<(i32, f32)> = world.fuel.get(&vehicle).map(|f| (vehicle, f.0)).into_iter().collect();
     clear_slot(world, vehicle, slot);
     if !world.repos.get_mut(&to).is_some_and(|r| r.put_at(crate::repository::Item { origin, ..item })) {
         match crate::gadgets::slot_of(slot) {
             Some(g) => {
+                // Не снялся — бензин как был (№329).
                 crate::gadgets::add(world, vehicle, obj, g);
+                restore_fuel(world, &fuel);
             }
             None => {
                 world.set_part(vehicle, slot, Some(obj));
@@ -832,6 +861,55 @@ pub struct Trade {
     pub hacked: i32,
     original_player: BTreeMap<i32, Spot>,
     original_workshop: BTreeMap<i32, Spot>,
+    /// Текущие значения машин в начале сделки (`m_playerCurValues`, `m_workshopCurValues`): отмена их возвращает.
+    player_values: CurValues,
+    workshop_values: CurValues,
+}
+
+/// `ZnayuKakProdatWnd::CurValues`: здоровье и топливо машины, прочность частей и патроны орудий по гнёздам. Снятие и
+/// возврат гаджетов и частей при отмене двигают наибольшие (бак-гаджет — наибольшее топливо), а текущие урезаются до
+/// них; оригинал после возврата предметов ставит их как были (`RestoreCurValues`, №329).
+#[derive(Clone, Debug, Default)]
+struct CurValues {
+    hp: Option<f32>,
+    fuel: Option<f32>,
+    durability: BTreeMap<String, f32>,
+    shells: BTreeMap<String, Option<(u32, u32)>>,
+}
+
+/// `SaveCurValues`.
+fn save_values(world: &World, vehicle: i32) -> CurValues {
+    let mut v = CurValues { hp: world.get(vehicle).and_then(|e| e.health).map(|h| h.0), fuel: world.fuel.get(&vehicle).map(|f| f.0), ..Default::default() };
+    for (slot, part) in world.parts_of(vehicle) {
+        let Some(e) = world.get(part) else { continue };
+        if let Some((cur, _)) = e.health {
+            v.durability.insert(slot.clone(), cur);
+        }
+        if crate::affix::GUN_CLASSES.contains(&e.class.as_str()) || e.class == "CompoundGun" {
+            v.shells.insert(slot, world.props.get(&part).and_then(|p| p.shells));
+        }
+    }
+    v
+}
+
+/// `RestoreCurValues`: `Numeric::set` — в пределах нынешних наибольших.
+fn restore_values(world: &mut World, vehicle: i32, v: &CurValues) {
+    if let (Some(hp), Some(e)) = (v.hp, world.get_mut(vehicle)) {
+        if let Some((cur, max)) = e.health.as_mut() {
+            *cur = crate::cpp::clamp(hp, 0.0, *max);
+        }
+    }
+    if let (Some(fuel), Some(f)) = (v.fuel, world.fuel.get_mut(&vehicle)) {
+        f.0 = crate::cpp::clamp(fuel, 0.0, f.1);
+    }
+    for (slot, part) in world.parts_of(vehicle) {
+        if let (Some(&d), Some((cur, max))) = (v.durability.get(&slot), world.get_mut(part).and_then(|e| e.health.as_mut())) {
+            *cur = crate::cpp::clamp(d, 0.0, *max);
+        }
+        if let Some(&shells) = v.shells.get(&slot) {
+            world.props.entry(part).or_default().shells = shells;
+        }
+    }
 }
 
 /// Гнездо-родитель гнезда (`GetPartDescriptionByName(…)->GetParent()`).
@@ -896,7 +974,8 @@ pub fn start_trade(game: &Game, world: &mut World, building: i32, obj: i32, play
         // `SaveTradeState`: обе машины целиком.
         let original_player = save_state(game, world, player, true, kind);
         let original_workshop = save_state(game, world, obj, true, kind);
-        return Some(Trade { kind, building, counter, obj, origin, player, hacked: obj, original_player, original_workshop });
+        let (player_values, workshop_values) = (save_values(world, player), save_values(world, obj));
+        return Some(Trade { kind, building, counter, obj, origin, player, hacked: obj, original_player, original_workshop, player_values, workshop_values });
     }
     // «Машина мастерской»: прототип машины игрока, одно шасси (как у игрока) и купленная часть.
     let proto = world.get(player)?.prototype.clone();
@@ -910,7 +989,8 @@ pub fn start_trade(game: &Game, world: &mut World, building: i32, obj: i32, play
     world.set_part(hacked, kind.slot(), Some(obj));
     world.parts_changed.remove(&hacked);
     let original_workshop = save_state(game, world, hacked, false, kind);
-    Some(Trade { kind, building, counter, obj, origin, player, hacked, original_player, original_workshop })
+    let (player_values, workshop_values) = (save_values(world, player), save_values(world, hacked));
+    Some(Trade { kind, building, counter, obj, origin, player, hacked, original_player, original_workshop, player_values, workshop_values })
 }
 
 /// Подходит ли предмет сделке (`IsItemRelevantForCurTradeState`): при сделке за кабину — кабина и
@@ -989,15 +1069,19 @@ fn transfer_parts(game: &Game, world: &mut World, kind: TradeKind, src: i32, dst
 /// машину целиком (`TransferGadgets`).
 fn transfer_gadgets(world: &mut World, kind: TradeKind, src: i32, dst: i32) {
     for (slot, g) in crate::gadgets::of(world, src) {
+        // Не перенёсся и вернулся — бензин как был (№329).
+        let fuel: Vec<(i32, f32)> = world.fuel.get(&src).map(|f| (src, f.0)).into_iter().collect();
         if let Some(to) = crate::gadgets::valid_slot(world, dst, g, None) {
             crate::gadgets::remove(world, src, slot);
             if !crate::gadgets::add(world, dst, g, to) {
                 crate::gadgets::add(world, src, g, slot);
+                restore_fuel(world, &fuel);
             }
         } else if kind == TradeKind::Vehicle && world.repos.contains_key(&dst) {
             crate::gadgets::remove(world, src, slot);
             if !world.repo_add_object(dst, g) {
                 crate::gadgets::add(world, src, g, slot);
+                restore_fuel(world, &fuel);
             }
         }
     }
@@ -1099,9 +1183,14 @@ pub fn trade_buy(game: &Game, world: &mut World, who: i32, t: &Trade) -> Result<
     if cost as i64 > money {
         return Err("NotEnoughGold");
     }
+    // Бензин машины, с которой игрок уходит, — как в начале сделки, если влезает в итоговый бак: гаджеты в сделке
+    // ездили между машинами, и бак-гаджет урезал его по пути (№329, отступление — `keeping_fuel`).
+    let (kept, start) = if t.kind == TradeKind::Vehicle { (t.hacked, &t.workshop_values) } else { (t.player, &t.player_values) };
+    let fuel: Vec<(i32, f32)> = start.fuel.map(|f| (kept, f)).into_iter().collect();
     if t.kind == TradeKind::Vehicle {
         buy_vehicle(world, who, t);
         world.spend(who, cost as i64);
+        restore_fuel(world, &fuel);
         return Ok(());
     }
     let slot = t.kind.slot();
@@ -1157,6 +1246,7 @@ pub fn trade_buy(game: &Game, world: &mut World, who: i32, t: &Trade) -> Result<
     add_to_workshop(world, t.building, old_part);
     world.spend(who, cost as i64);
     world.remove(t.hacked);
+    restore_fuel(world, &fuel);
     Ok(())
 }
 
@@ -1201,6 +1291,9 @@ pub fn trade_cancel(world: &mut World, t: &Trade) {
             }
         }
     }
+    // `RestoreTradeState`: после предметов — текущие значения начала сделки (№329).
+    restore_values(world, t.player, &t.player_values);
+    restore_values(world, t.hacked, &t.workshop_values);
     if t.kind == TradeKind::Vehicle {
         return;
     }
@@ -1705,6 +1798,63 @@ mod tests {
             Some(guns) => assert_eq!(world.get(g).unwrap().holder, Some(guns), "гаджет — на прилавке мастерской"),
             None => assert!(!world.get(g).unwrap().alive, "гаджет продан мастерской"),
         }
+    }
+
+    /// №329: бак-гаджет при полном баке — отмена сделки (и с переносом) возвращает бензин, здоровье и прочность начала
+    /// сделки (`RestoreCurValues`), хотя гаджет снимался и наибольшее топливо падало.
+    #[test]
+    fn trade_cancel_keeps_fuel_of_tank_gadget() {
+        let (game, mut world, v) = world_with_parts();
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).unwrap();
+        let tank = world.create("additional_fuel_tank");
+        // Кабина с гнездом под общий гаджет — у тестовой машины его нет.
+        let own = compatible_parts(&game, &world, ws, v, "CABIN").into_iter().find(|&c| {
+            let p = world.get(c).unwrap().prototype.clone();
+            world.gadget_db.cabin_slots(&p).iter().any(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_COMMON"))
+        }).expect("кабина с гнездом общего гаджета");
+        world.set_part(v, "CABIN", Some(own));
+        let slot = crate::gadgets::valid_slot(&world, v, tank, None).expect("гнездо под бак");
+        assert!(crate::gadgets::add(&mut world, v, tank, slot));
+        let max = world.fuel[&v].1;
+        world.fuel.insert(v, (max, max));
+        let hp = world.get(v).unwrap().health.unwrap();
+        world.get_mut(v).unwrap().health = Some((hp.1 * 0.5, hp.1));
+        let cabin = compatible_parts(&game, &world, ws, v, "CABIN").into_iter().next().expect("кабина");
+        for transfer in [false, true] {
+            let t = start_trade(&game, &mut world, ws, cabin, v).unwrap();
+            if transfer {
+                transfer_all(&game, &mut world, &t, true);
+            }
+            trade_cancel(&mut world, &t);
+            assert_eq!(crate::gadgets::in_slot(&world, v, slot), Some(tank));
+            assert_eq!(world.fuel[&v], (max, max), "бензин бака на месте (перенос: {transfer})");
+            assert_eq!(world.get(v).unwrap().health, Some((hp.1 * 0.5, hp.1)));
+        }
+        // Из гнезда в гнездо той же машины — бензин на месте (отступление, решение пользователя).
+        let free = crate::gadgets::slots(&world, v).into_iter().filter(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_COMMON"))
+            .flat_map(|(_, a, b)| a..=b).find(|&s| s != slot);
+        if let Some(other) = free {
+            install(&game, &mut world, v, &crate::gadgets::slot_name(other), tank, false).unwrap();
+            assert_eq!(crate::gadgets::in_slot(&world, v, other), Some(tank));
+            assert_eq!(world.fuel[&v], (max, max), "перестановка бака не теряет бензин");
+        }
+        // Покупка кабины с переносом бака — бензин на месте, бак тот же.
+        let new_cabin = compatible_parts(&game, &world, ws, v, "CABIN").into_iter().find(|&c| {
+            let p = world.get(c).unwrap().prototype.clone();
+            world.gadget_db.cabin_slots(&p).iter().any(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_COMMON"))
+        }).expect("ещё кабина с гнездом");
+        world.get_mut(world.player.unwrap()).unwrap().money = 1_000_000;
+        let t = start_trade(&game, &mut world, ws, new_cabin, v).unwrap();
+        transfer_all(&game, &mut world, &t, true);
+        let who = world.player.unwrap();
+        trade_buy(&game, &mut world, who, &t).expect("купить");
+        assert!(crate::gadgets::of(&world, v).values().any(|&g| g == tank), "бак переехал на новую кабину");
+        assert_eq!(world.fuel[&v], (max, max), "покупка кабины с баком не теряет бензин");
+        // Окончательное снятие бака — бензин урезается до бака без него, как у оригинала.
+        let s = crate::gadgets::of(&world, v).into_iter().find(|&(_, g)| g == tank).unwrap().0;
+        crate::gadgets::remove(&mut world, v, s);
+        assert!(world.fuel[&v].0 < max && world.fuel[&v].0 <= world.fuel[&v].1);
     }
 
     /// Сделка за машину (issue #27): «перенести всё» переносит гаджеты, после покупки они на новой машине.
