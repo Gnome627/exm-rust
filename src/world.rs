@@ -978,11 +978,15 @@ impl World {
                 let proto = self.entities[id as usize].prototype.clone();
                 self.dynamic.load_saved(id, &proto, obj);
             }
-            // Гаджет машины (`Vehicle::AddChild`: в `m_gadgets` по `SlotNum`; правки уже в свойствах сейва).
+            // Гаджет машины (`Vehicle::AddChild`: в `m_gadgets` по `SlotNum`). В сейве правки уже в свойствах частей; в
+            // сцене новой игры их накладывает постановка частей (`gadgets::apply_loaded`, №325).
             if self.entities[id as usize].class == "Gadget" {
                 if let (Some(p), Some(slot)) = (parent, obj.attr("SlotNum").and_then(|v| v.trim().parse::<i32>().ok()).filter(|&s| s >= 0)) {
                     if matches!(self.entities.get(p as usize).map(|e| &e.kind), Some(Kind::Vehicle(_))) {
                         self.gadgets.entry(p).or_default().insert(slot, id);
+                        if !self.from_save {
+                            crate::gadgets::apply_loaded(self, p, id);
+                        }
                     }
                 }
             }
@@ -2408,6 +2412,13 @@ impl World {
             if slot.eq_ignore_ascii_case("BASKET") {
                 self.set_basket(vehicle, Some(&part_proto));
             }
+            // У оригинала части у машины с рождения, и гаджеты на них наложены постановкой части (`SetPartByName`);
+            // у нас они заводятся только сейчас (№325: машина гаража мода nekto с двигателем и КПП в сцене).
+            crate::gadgets::part_changed(self, vehicle, None, Some(part));
+        }
+        // Бой собрал машину без правок гаджетов — пусть пересоберёт по реестру.
+        if self.gadgets.get(&vehicle).is_some_and(|g| !g.is_empty()) {
+            self.parts_changed.insert(vehicle);
         }
         if self.player_vehicle() != Some(vehicle) { self.left_vehicles.insert(vehicle); }
     }
@@ -2529,6 +2540,75 @@ mod tests {
         let gun = &world.gun_runtime[&(id, "CABIN_SMALL_GUN".into())];
         assert_eq!((gun.pool, gun.charge, gun.state), (17, 0, 7));
         assert_eq!(gun.elapsed, 0.25);
+    }
+
+    /// №325 (мод nekto): гаджеты-дети машины в сцене новой игры накладываются на её части, как `SetPartByName` при
+    /// загрузке не полного сейва; у машины без частей в реестре — когда они заводятся (`ensure_default_parts`); в сейве
+    /// правки уже в свойствах и второй раз не накладываются. Снятие возвращает значение прототипа.
+    #[test]
+    fn scene_gadgets_apply_to_parts() {
+        use crate::affix::{get, MAX_HEALTH, MAX_TORQUE};
+        use crate::formats::xml::Element;
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let scene = |player: bool| {
+            let mut scene = Element::new("Objects");
+            let mut car = Element::new("Object");
+            car.set("Name", "GadgetCar").set("Prototype", "Bug01").set("Belong", 1100);
+            for (slot, proto) in [(0, "additional_stability"), (1, "additional_torque")] {
+                car.add(Element::new("Object")).set("Prototype", proto).set("SlotNum", slot);
+            }
+            car.add(Element::new("Parts"));
+            if player {
+                let mut p = Element::new("Object");
+                p.set("Name", "GadgetPlayer").set("Prototype", "player");
+                p.children.push(car);
+                scene.children.push(p);
+            } else {
+                scene.children.push(car);
+            }
+            scene
+        };
+        let proto = |w: &super::World, car: i32, slot: &str| w.get(w.part_in(car, slot).unwrap()).unwrap().prototype.clone();
+        let base = |w: &super::World, car: i32| {
+            let (ch, cab) = (proto(w, car, "CHASSIS"), proto(w, car, "CABIN"));
+            (crate::affix::default(w, &ch, MAX_HEALTH).unwrap().0, crate::affix::default(w, &cab, MAX_TORQUE).unwrap().0)
+        };
+        let now = |w: &super::World, car: i32| (get(w, w.part_in(car, "CHASSIS").unwrap(), MAX_HEALTH), get(w, w.part_in(car, "CABIN").unwrap(), MAX_TORQUE));
+        let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        let map = game.root.join("data/maps/r1m1");
+
+        // Машина игрока: части заведены до детей — правки ложатся при чтении гаджета.
+        let mut w = super::World::load(&game, &map, "r1m1", 4096.0);
+        w.from_save = false;
+        w.collect(&game, &scene(true), None);
+        let car = w.find("GadgetCar").unwrap();
+        let (hp, torque) = base(&w, car);
+        assert!(close(now(&w, car), (hp + 50.0, torque * 1.1)), "{:?} при прототипе {:?}", now(&w, car), (hp, torque));
+        crate::gadgets::remove(&mut w, car, 0);
+        crate::gadgets::remove(&mut w, car, 1);
+        assert!(close(now(&w, car), (hp, torque)), "снятие не уводит ниже прототипа: {:?}", now(&w, car));
+
+        // Машина вне игрока: частей в реестре нет, правки — при их заведении.
+        let mut w = super::World::load(&game, &map, "r1m1", 4096.0);
+        w.from_save = false;
+        w.collect(&game, &scene(false), None);
+        let car = w.find("GadgetCar").unwrap();
+        assert!(w.part_in(car, "CABIN").is_none());
+        w.ensure_default_parts(car);
+        let (hp, torque) = base(&w, car);
+        assert!(close(now(&w, car), (hp + 50.0, torque * 1.1)), "{:?}", now(&w, car));
+
+        // Сейв: правки уже в свойствах частей — второй раз не накладываются.
+        let mut w = super::World::load(&game, &map, "r1m1", 4096.0);
+        w.from_save = true;
+        let mut saved = scene(true);
+        let parts = saved.children[0].children[0].children.iter_mut().find(|c| c.name == "Parts").unwrap();
+        for (slot, p) in crate::generator::default_parts(&game, "Bug01").into_iter().filter(|(_, p)| !p.is_empty()) {
+            parts.add(Element::new(&slot)).set("Prototype", p).set("present", "yes");
+        }
+        w.collect(&game, &saved, None);
+        let car = w.find("GadgetCar").unwrap();
+        assert!(close(now(&w, car), base(&w, car)), "{:?}", now(&w, car));
     }
 
     #[test]

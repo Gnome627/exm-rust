@@ -145,6 +145,21 @@ pub fn add(world: &mut World, vehicle: i32, gadget: i32, slot: i32) -> bool {
     true
 }
 
+/// Гаджет машины из сцены не полной загрузки (новая игра, карта впервые): `Obj::LoadFromXML` машины сперва читает детей
+/// (`Vehicle::AddChild` — гнездо без правок), потом `ComplexPhysicObj::LoadFromXML` ставит части, и `SetPartByName` при
+/// `m_SaveType != SAVE_FULL` накладывает на каждую правки всех гаджетов (`ApplyToVp`). У нас части машины в реестре
+/// заводятся раньше детей — правки гаджета её частям здесь. Правки `VEHICLE` так не накладываются и у оригинала, а
+/// снятие (`RemoveChild` → `ApplyToVehicle(false)`) их вычтет — странность оригинала, повторена. Мод nekto (№325):
+/// двигатель, КПП и бак — гаджеты в сцене, у кабин момент 0,01 и скорость ≤ 0; без этого стартовая машина стояла, а
+/// продажа КПП вычитала с кабины неналоженную прибавку.
+pub fn apply_loaded(world: &mut World, vehicle: i32, gadget: i32) {
+    let Some(proto) = world.get(gadget).map(|e| e.prototype.clone()) else { return };
+    let others: Vec<i32> = of(world, vehicle).into_values().filter(|&g| g != gadget).collect();
+    for (_, part) in world.parts_of(vehicle) {
+        apply_to_part(world, vehicle, &others, &proto, part, true);
+    }
+}
+
 /// `Vehicle::RemoveChild` гаджета: правки снимаются, гаджет без родителя (его кладёт тот, кто снял).
 pub fn remove(world: &mut World, vehicle: i32, slot: i32) -> Option<i32> {
     let gadget = world.gadgets.get_mut(&vehicle)?.remove(&slot)?;
