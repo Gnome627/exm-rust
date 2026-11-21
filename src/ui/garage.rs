@@ -415,6 +415,12 @@ impl GarageView {
         self.showroom.as_ref().map(|s| s.wnd)
     }
 
+    /// Закрыть окно машин (`MotherPanel::OnEscape`: при `IW_WND_BUY_VEHICLE` — `OnWorkshop`). `true` — было открыто;
+    /// окна по местам ставит панель.
+    pub fn close_showroom(&mut self) -> bool {
+        std::mem::take(&mut self.showroom_open)
+    }
+
     pub fn shown(&self, ui: &Ui) -> bool {
         ui.wnds[self.wnd].parent.is_some() || self.showroom.as_ref().is_some_and(|s| ui.wnds[s.wnd].parent.is_some())
     }
