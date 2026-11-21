@@ -2380,6 +2380,8 @@ pub struct Drive {
     smooth_posted: Option<(((usize, usize), (usize, usize)), f32)>,
     /// Опция «Смена погоды» (`Settings::weather_change`, №279): на смене времени суток с шансом другая погода карты.
     pub weather_change: bool,
+    /// Текстуры погод карты отданы рендеру читать заранее (№330, `Renderer::prepare_weather`).
+    weather_prepared: bool,
     /// Угол обзора камеры игрока по горизонтали (`Settings::fov`, issue #67); у катсцены — `cine_fov`.
     pub fov: f32,
     /// Опция «Деформация машин» (`Settings::deform`, `deform.rs`): сила вмятин, 0 — выключена.
@@ -3009,6 +3011,7 @@ impl Drive {
             smooth_drawn: None,
             smooth_posted: None,
             weather_change: false,
+            weather_prepared: false,
             deform: crate::deform::POWER_DEFAULT as f32 / 100.0,
             fov: game.config_f32("fov", 90.0),
             cine_fov: game.config_f32("fov", 90.0),
@@ -7781,6 +7784,19 @@ impl Drive {
         let Some(w) = self.weather.as_mut() else { return };
         // Солнце по опции «Солнце» (№232): из ключей карты или переопределённое — и для теней, лучей, облаков.
         w.sun_override = renderer.graphics.sun_override;
+        // Лайтмапы, небеса и звёзды всех погод карты — заранее, фоном (№330: смена погоды читала и разбирала их в кадре).
+        if !self.weather_prepared {
+            self.weather_prepared = true;
+            let mut files = Vec::new();
+            for k in 0..w.kinds.len() {
+                for d in 0..4 {
+                    files.extend(w.lightmap_at(&level.dir, k, d).map(|p| (p, false)));
+                    files.extend(w.clouds_at(game, k, d).map(|p| (p, true)));
+                }
+            }
+            files.extend(w.stars(game).map(|p| (p, false)));
+            renderer.prepare_weather(files);
+        }
         let stale = std::mem::take(&mut w.stale);
         if let Some(s) = w.smooth() {
             // Смена на весь цикл (issue #72): лайтмап и облака опоры `a` — прежние, опоры `b` — новые, их смешивает
@@ -7790,7 +7806,7 @@ impl Drive {
             let key = (from, to);
             if self.smooth_drawn != Some(key) {
                 let next = self.smooth_drawn.is_some_and(|(_, b)| b == from);
-                let dome = self.sky_dome_base / w.kind().sky_dome_factor;
+                let dome = w.sky_dome(self.sky_dome_base);
                 if !next {
                     if let Some(path) = w.lightmap_at(&level.dir, from.0, from.1) {
                         renderer.set_lightmap(&path);
@@ -7825,7 +7841,7 @@ impl Drive {
                 }
             }
             if let Some(path) = w.clouds(game) {
-                renderer.set_clouds(&path, self.sky_dome_base / w.kind().sky_dome_factor, fading);
+                renderer.set_clouds(&path, w.sky_dome(self.sky_dome_base), fading);
             }
             if let Some(path) = w.stars(game) {
                 renderer.set_stars(&path);
@@ -7833,7 +7849,9 @@ impl Drive {
         }
         let (shadows, shadow_transparency) = w.shadow();
         renderer.set_look(&render::Look {
-            water_waves: w.kind().water_waves,
+            water_waves: w.water_waves().0,
+            water_from: w.water_waves().1,
+            sky_dome: w.sky_dome(self.sky_dome_base),
             water_seconds: w.water_seconds,
             sky: w.color(weather::SKY),
             fog: w.color(weather::FOG),

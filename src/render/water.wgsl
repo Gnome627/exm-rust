@@ -1,5 +1,5 @@
 // Вода: плоские квадраты по тайлам 32x32 на своём уровне. Пока без волн и отражений.
-struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32>, sea: vec4<f32>, cascades: vec4<f32> };
+struct WaterParams { clock: vec4<f32>, heights: vec4<f32>, sizes: vec4<f32>, surf: vec4<f32>, ripple: vec4<f32>, motion: vec4<f32>, sea: vec4<f32>, cascades: vec4<f32>, prev_sizes: vec4<f32>, prev_heights: vec4<f32> };
 @group(1) @binding(0) var<uniform> w: WaterParams;
 @group(1) @binding(1) var big_wave: texture_2d<f32>;
 @group(1) @binding(2) var small_wave: texture_2d<f32>;
@@ -242,6 +242,17 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
     return out;
 }
 
+// Наклон двух карт нормалей погоды (`xy`, waterTest_ps20.vs/.ps оригинала) и близкой ряби (`zw`, уже с высотой малой
+// волны): `sizes` — размеры и курс, `h` — высоты.
+fn wave_slopes(world: vec3<f32>, t: f32, sizes: vec4<f32>, h: vec2<f32>) -> vec4<f32> {
+    let small_uv = sizes.x * (world.zx / 50.0 + vec2<f32>(sin(t), -cos(t)) * 0.1);
+    let big_uv = sizes.y * (world.zx / 50.0 + t * sizes.zw);
+    let ns = textureSample(small_wave, wave_sampler, small_uv).rg * 2.0 - 1.0;
+    let nb = textureSample(big_wave, wave_sampler, big_uv).rg * 2.0 - 1.0;
+    let detail = textureSample(small_wave, wave_sampler, small_uv * 3.7 + vec2<f32>(t * 0.07, -t * 0.04)).rg * 2.0 - 1.0;
+    return vec4<f32>((ns * h.x - nb * h.y) * 0.25, detail * h.x);
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // «Ультра» (`water_ultra.wgsl`) — только с преломлением: без него воды в кадре нет.
@@ -251,19 +262,19 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let view = normalize(g.camera.xyz - in.world);
     // Ход двух карт нормалей — waterTest_ps20.vs/.ps оригинала.
     let t = w.clock.x * 0.25;
-    let small_uv = w.sizes.x * (in.world.zx / 50.0 + vec2<f32>(sin(t), -cos(t)) * 0.1);
-    let big_uv = w.sizes.y * (in.world.zx / 50.0 + t * w.sizes.zw);
-    let ns = textureSample(small_wave, wave_sampler, small_uv).rg * 2.0 - 1.0;
-    let nb = textureSample(big_wave, wave_sampler, big_uv).rg * 2.0 - 1.0;
+    var waves = wave_slopes(in.world, t, w.sizes, w.heights.xy);
+    // Смена погоды (№330): и рисунок прежних волн, долей.
+    if (w.prev_heights.z < 1.0) {
+        waves = mix(wave_slopes(in.world, t, w.prev_sizes, w.prev_heights.xy), waves, w.prev_heights.z);
+    }
     // За краем карты (#71) глубина — у крайнего ряда рельефа, но не мель: за горой у края дно уходит вниз
     // (`water::seabed_beyond`), вода не сходит на нет.
     let outside = any(in.world.xz < vec2<f32>(0.0)) || any(in.world.xz > vec2<f32>(g.params.x));
     let depth = select(water_depth(in.world), max(water_depth(in.world), 5.0), outside);
     let close = 1.0 - smoothstep(40.0, 160.0, distance(g.camera.xyz, in.world));
-    let detail = textureSample(small_wave, wave_sampler, small_uv * 3.7 + vec2<f32>(t * 0.07, -t * 0.04)).rg * 2.0 - 1.0;
-    let original_slope = (ns * w.heights.x - nb * w.heights.y) * 0.25;
+    let original_slope = waves.xy;
     // На мелководье затухают крупные волны; близкая рябь мельче, вдали не мерцает.
-    let improved_slope = (original_slope * 0.65 + detail * w.heights.x * 0.035 * close) * smoothstep(0.0, 1.5, depth);
+    let improved_slope = (original_slope * 0.65 + waves.zw * 0.035 * close) * smoothstep(0.0, 1.5, depth);
     // Наклон ряби от объектов — нормаль высот (−dh/dx, −dh/dz).
     let ripple = select(vec3<f32>(0.0), ripple_at(in.world.xz), w.clock.y > 0.5);
     // Наклон самой поверхности добавляется к нормалям ряби, чтобы освещение следовало геометрии.
