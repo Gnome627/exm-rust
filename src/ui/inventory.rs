@@ -1939,6 +1939,9 @@ impl Inventory {
             q.model_motion(x, y);
             q.scroll_motion(ui, y);
         }
+        if let Some(s) = self.shop.as_mut() {
+            s.scroll_motion(ui, y);
+        }
         if let Some((_, v)) = self.video.as_mut() {
             v.motion(x, y);
         }
@@ -2157,6 +2160,9 @@ impl Inventory {
                 return false;
             }
             self.pressed = self.button_at(ui, x, y);
+            if self.in_shop() && self.held.is_none() && self.shop.as_mut().is_some_and(|s| s.scroll_press(ui, x, y)) {
+                return false;
+            }
             if self.in_shop() && self.held.is_none() {
                 if let Some(s) = self.shop.as_ref() {
                     self.row_pressed = s.row_at(ui, x, y).map(|(i, _)| i);
@@ -2194,6 +2200,9 @@ impl Inventory {
         if let Some(q) = self.questlog.as_mut() {
             q.model_release();
             q.scroll_release();
+        }
+        if let Some(s) = self.shop.as_mut() {
+            s.scroll_release();
         }
         if let Some((_, v)) = self.video.as_mut() {
             v.release();
@@ -2973,6 +2982,9 @@ impl Inventory {
         }
         if let Some(g) = self.garage.as_mut().filter(|g| g.shown(ui)) {
             g.wheel(ui, x, y, steps);
+        }
+        if self.in_shop() && self.shop.as_mut().is_some_and(|s| s.wheel(ui, x, y, steps)) {
+            return;
         }
         if let Some((o, _, _)) = self.grid_at(ui, x, y).filter(|(o, _, _)| *o == GROUND || Some(*o) == self.counter_owner) {
             if let Some(g) = self.grid_mut(o) {

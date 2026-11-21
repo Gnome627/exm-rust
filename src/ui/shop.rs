@@ -113,6 +113,8 @@ impl ShopView {
         ui.wnds[ware].style |= super::WS_IS_VISIBLE;
         // Список и подписи столбцов переезжают в окно товаров на те же места экрана.
         let list_pattern = ui.find(wnd, "wndWareList")?;
+        // Панель полосы прокрутки (№331) — из заготовки: окно класса её атрибутов не наследует.
+        let bar_pane = ui.wnds[list_pattern].attr("scrollPaneName").and_then(|n| super::menu::ScrollPane::load(game, n.trim()));
         let list = ui.from_pattern(list_pattern, "WareList");
         ui.reparent(list, ware);
         for name in ["btnMode", "wndSellPricesIco", "wndBuyPricesIco", "wndAmountsIco", "emboss_btnMode"] {
@@ -147,7 +149,9 @@ impl ShopView {
         let full = false;
         let view_h = ui.wnds[list].bounds.h;
         let heads = ["wndSellPricesIco", "wndBuyPricesIco", "wndAmountsIco"].iter().filter_map(|n| ui.find(ware, n)).map(|w| (w, ui.wnds[w].bounds)).collect();
-        let bar_pane = ui.wnds[list].attr("scrollPaneName").and_then(|n| super::menu::ScrollPane::load(game, n.trim()));
+        if std::env::var_os("EXM_DEBUG_PANELS").is_some() {
+            eprintln!("магазин: список {} высотой {view_h}, полоса {:?}", ui.wnds[list].name, bar_pane.as_ref().map(|p| p.width()));
+        }
         ui.detach(wnd);
         let mut view = ShopView {
             wnd,
