@@ -8,7 +8,9 @@
 //! орудий — сетка прилавка (`RepositoryWnd` типа «магазин»), её ведёт окно снаряжения
 //! (`inventory.rs`). Вкладка товаров — список строк
 //! по заготовке `wndItemPattern`: иконка, название, цена продажи городом, цена покупки, сколько
-//! есть. Строк не больше 10 — все прототипы `GOODS` по номерам; в режиме «только продаваемое»
+//! есть. Строки — все прототипы `GOODS` по номерам (у оригинала не больше 10, `MAX_WARE_ITEMS`; решение
+//! пользователя 21.11.2026, №331: моды заводят больше — не влезающие в высоту списка из XML прокручиваются
+//! полосой справа, строки на это время уже; влезающие — как у оригинала); в режиме «только продаваемое»
 //! (`MODE_ONLY_SELLED`) — лишь то, что город вывозит и имеет. Режим переключает кнопка `btnMode`
 //! и хранит профиль (`PP_WARELIST_MODE`: 0 — все, 1 — продаваемое).
 //!
@@ -22,9 +24,12 @@ use crate::game::Game;
 use crate::world::World;
 use std::path::PathBuf;
 
-/// Строк в списке не больше (`MAX_WARE_ITEMS`) и промежуток между ними (`WareList::AuxInfo::m_space`).
+/// Строк заводится сразу (`MAX_WARE_ITEMS` оригинала; больше — по мере надобности, №331) и промежуток между
+/// ними (`WareList::AuxInfo::m_space`).
 const MAX_ROWS: usize = 10;
 const ROW_SPACE: f32 = 2.0;
+/// Зазор между суженными строками и полосой прокрутки (№331).
+const BAR_GAP: f32 = 4.0;
 /// Подсветка строки прототипа под мышью (`m_markByPrototypeColor`).
 const MARK_COLOR: u32 = 0x5500_7700;
 
@@ -76,6 +81,15 @@ pub struct ShopView {
     /// Магазин (номер здания) и прототип, строку которого подсветить.
     pub building: Option<i32>,
     pub mark: Option<String>,
+    /// Заготовка строки (отцеплена): по ней заводятся строки сверх десяти и берутся исходные места столбцов.
+    item: usize,
+    /// Высота списка из XML — сколько видно без прокрутки (№331).
+    view_h: f32,
+    /// Значки-шапки столбцов (окно и исходная рамка): при прокрутке едут за столбцами.
+    heads: Vec<(usize, Rect)>,
+    /// Полоса прокрутки списка и её панель (`scrollPaneName` списка).
+    bar: super::scroll::ScrollBar,
+    bar_pane: Option<super::menu::ScrollPane>,
 }
 
 impl ShopView {
@@ -126,42 +140,71 @@ impl ShopView {
             let w = &ui.wnds[item];
             ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(|k| w.attr(k).and_then(|p| super::game_path(game, p)))
         };
-        let mut rows = Vec::new();
-        for _ in 0..MAX_ROWS {
-            let r = ui.clone_under(item, "WareItem", list);
-            ui.wnds[r].style |= super::WS_NOFRAME;
-            for &c in ui.wnds[item].children.clone().iter().rev() {
-                let class = ui.wnds[c].class.clone();
-                ui.clone_under(c, &class, r);
-            }
-            ui.detach(r);
-            rows.push(Row {
-                wnd: r,
-                name: ui.find(r, "wndWareName"),
-                ico: ui.find(r, "wndWareIco"),
-                cannot_sell: ui.find(r, "wndCannotSellIco"),
-                cannot_buy: ui.find(r, "wndCannotBuyIco"),
-                buy: ui.find(r, "wndWareBuyPrice"),
-                sell: ui.find(r, "wndWareSellPrice"),
-                amount: ui.find(r, "wndWareAmount"),
-                proto: None,
-                active: false,
-            });
-        }
+        let rows = (0..MAX_ROWS).map(|_| Self::make_row(ui, item, list)).collect();
         let town_picture = ui.find(wnd, "wndTownPicture");
         let goods_tab = [ui.icon_at("Goods", 0), ui.icon_at("Goods", 1)];
         let guns_tab = [ui.icon_at("GunsAndGadgets", 0), ui.icon_at("GunsAndGadgets", 1)];
         let full = false;
+        let view_h = ui.wnds[list].bounds.h;
+        let heads = ["wndSellPricesIco", "wndBuyPricesIco", "wndAmountsIco"].iter().filter_map(|n| ui.find(ware, n)).map(|w| (w, ui.wnds[w].bounds)).collect();
+        let bar_pane = ui.wnds[list].attr("scrollPaneName").and_then(|n| super::menu::ScrollPane::load(game, n.trim()));
         ui.detach(wnd);
-        let mut view = ShopView { wnd, tab, gun_pattern, gun_wnd: None, tabs: vec![Tab::Goods], cur: 0, guns_tab, ware, list, mode_btn, town_picture, rows, row_images, goods_tab, full, building: None, mark: None };
+        let mut view = ShopView {
+            wnd,
+            tab,
+            gun_pattern,
+            gun_wnd: None,
+            tabs: vec![Tab::Goods],
+            cur: 0,
+            guns_tab,
+            ware,
+            list,
+            mode_btn,
+            town_picture,
+            rows,
+            row_images,
+            goods_tab,
+            full,
+            building: None,
+            mark: None,
+            item,
+            view_h,
+            heads,
+            bar: Default::default(),
+            bar_pane,
+        };
         view.update_mode_button(ui);
         Some(view)
+    }
+
+    /// Строка по заготовке (`WareItem::LoadPattern`): кнопка и её окна, отцепленная.
+    fn make_row(ui: &mut Ui, item: usize, list: usize) -> Row {
+        let r = ui.clone_under(item, "WareItem", list);
+        ui.wnds[r].style |= super::WS_NOFRAME;
+        for &c in ui.wnds[item].children.clone().iter().rev() {
+            let class = ui.wnds[c].class.clone();
+            ui.clone_under(c, &class, r);
+        }
+        ui.detach(r);
+        Row {
+            wnd: r,
+            name: ui.find(r, "wndWareName"),
+            ico: ui.find(r, "wndWareIco"),
+            cannot_sell: ui.find(r, "wndCannotSellIco"),
+            cannot_buy: ui.find(r, "wndCannotBuyIco"),
+            buy: ui.find(r, "wndWareBuyPrice"),
+            sell: ui.find(r, "wndWareSellPrice"),
+            amount: ui.find(r, "wndWareAmount"),
+            proto: None,
+            active: false,
+        }
     }
 
     /// Открыть магазин здания (`SetUpForWorkshop`): картинка города (`UpdateTownPicture`: по
     /// имени здания, города или `InventoryTown`) и строки.
     pub fn setup(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, town_name: &str) {
         self.building = Some(building);
+        self.bar.set_pos(0.0);
         // Вкладки (`CreateTabItems`): товары всегда, орудия — если есть прилавок; выбрана первая.
         self.tabs = vec![Tab::Goods];
         if world.counter(building, crate::world::Counter::GunsAndGadgets).is_some() && self.gun_wnd.is_some() {
@@ -176,13 +219,18 @@ impl ShopView {
         self.rebuild(ui, game, world);
     }
 
-    /// Строки заново (`WareList::CreateItems`, `RecalcLayot`): по одной на прототип `GOODS`, первые
-    /// 10; в режиме продаваемого — только вывозимое и имеющееся. Строки встают сверху вниз через 2
-    /// точки, список растёт под последнюю.
+    /// Строки заново (`WareList::CreateItems`, `RecalcLayot`): по одной на прототип `GOODS` (у оригинала
+    /// первые 10, у нас все — №331); в режиме продаваемого — только вывозимое и имеющееся. Строки встают
+    /// сверху вниз через 2 точки, список растёт под последнюю; не влезающие в высоту списка из XML —
+    /// прокрутка (`layout_scroll`).
     pub fn rebuild(&mut self, ui: &mut Ui, game: &Game, world: &World) {
         let Some(shop) = self.building.and_then(|b| world.shops.get(&b)) else { return };
-        let goods: Vec<String> = crate::shop::goods(game, world).into_iter().take(MAX_ROWS).collect();
+        let goods: Vec<String> = crate::shop::goods(game, world);
         let shown: Vec<String> = goods.into_iter().filter(|g| self.full || shop.article(game, g).is_some_and(|a| a.sellable && a.amount > 0)).collect();
+        while self.rows.len() < shown.len() {
+            let row = Self::make_row(ui, self.item, self.list);
+            self.rows.push(row);
+        }
         let mut top = 0.0;
         for (i, row) in self.rows.iter_mut().enumerate() {
             let here = ui.wnds[row.wnd].parent == Some(self.list);
@@ -215,7 +263,95 @@ impl ShopView {
         if !shown.is_empty() {
             ui.wnds[self.list].bounds.h = top - ROW_SPACE;
         }
+        self.layout_scroll(ui, (top - ROW_SPACE).max(0.0));
         self.update(ui, game, world);
+    }
+
+    /// Прокрутка списка (№331, у оригинала нет): содержимое выше списка из XML — список этой высоты, полоса
+    /// справа, строки уже на её ширину. Столбцы строк и шапки над ними сдвигаются серединами в той же доле,
+    /// что строка (фон строки с разделителями растягивается), подписи не сжимаются. Влезает — всё на
+    /// исходных местах.
+    fn layout_scroll(&mut self, ui: &mut Ui, content: f32) {
+        let pane_w = self.bar_pane.as_ref().map(|p| p.width());
+        let scrolls = pane_w.is_some() && content > self.view_h + 0.001;
+        self.bar.set_content(if scrolls { self.view_h } else { content }, content);
+        let list_w = ui.wnds[self.list].bounds.w;
+        let item_w = ui.wnds[self.item].bounds.w;
+        let k = match pane_w.filter(|_| scrolls) {
+            Some(w) => ((list_w - w - BAR_GAP) / item_w).clamp(0.1, 1.0),
+            None => 1.0,
+        };
+        let shift = |r: Rect, origin: f32| -> f32 {
+            let c = r.x + r.w * 0.5 - origin;
+            origin + c * k - r.w * 0.5
+        };
+        if scrolls {
+            ui.wnds[self.list].bounds.h = self.view_h;
+        }
+        self.place_rows(ui);
+        let patterns: Vec<(String, Rect)> = ui.wnds[self.item].children.iter().map(|&c| (ui.wnds[c].name.clone(), ui.wnds[c].bounds)).collect();
+        for row in self.rows.iter().filter(|r| r.proto.is_some()) {
+            ui.wnds[row.wnd].bounds.w = item_w * k;
+            for &c in &ui.wnds[row.wnd].children.clone() {
+                if let Some((_, r)) = patterns.iter().find(|(n, _)| *n == ui.wnds[c].name) {
+                    ui.wnds[c].bounds.x = shift(*r, 0.0);
+                }
+            }
+        }
+        let list_x = ui.wnds[self.list].bounds.x;
+        for &(w, r) in &self.heads {
+            ui.wnds[w].bounds.x = shift(r, list_x);
+        }
+    }
+
+    /// Полоса прокрутки на экране (справа в списке, его высотой), если список прокручивается.
+    fn bar_rect(&self, ui: &Ui) -> Option<Rect> {
+        let p = self.bar_pane.as_ref().filter(|_| self.bar.enabled())?;
+        let l = ui.screen_rect(self.list);
+        Some(Rect::new(l.x + l.w - p.width(), l.y, p.width(), l.h))
+    }
+
+    /// Строки на места по сдвигу полосы.
+    fn place_rows(&self, ui: &mut Ui) {
+        let pos = self.bar.pos();
+        let step = ui.wnds[self.item].bounds.h + ROW_SPACE;
+        for (i, row) in self.rows.iter().filter(|r| r.proto.is_some()).enumerate() {
+            ui.wnds[row.wnd].bounds.y = i as f32 * step - pos;
+        }
+    }
+
+    /// Нажатие в полосе прокрутки. `true` — забрано.
+    pub fn scroll_press(&mut self, ui: &mut Ui, x: f32, y: f32) -> bool {
+        if !self.wares_shown(ui) {
+            return false;
+        }
+        let (Some(bar), Some(p)) = (self.bar_rect(ui), self.bar_pane.as_ref()) else { return false };
+        let hit = self.bar.press(p, &bar, x, y);
+        self.place_rows(ui);
+        hit
+    }
+
+    /// Мышь двигается: тянущийся бегунок — за ней.
+    pub fn scroll_motion(&mut self, ui: &mut Ui, y: f32) {
+        let (Some(bar), Some(p)) = (self.bar_rect(ui), self.bar_pane.as_ref()) else { return };
+        if self.bar.motion(p, &bar, y) {
+            self.place_rows(ui);
+        }
+    }
+
+    pub fn scroll_release(&mut self) {
+        self.bar.release();
+    }
+
+    /// Колесо над списком: по строке за щелчок. `true` — список прокручивается и мышь над ним.
+    pub fn wheel(&mut self, ui: &mut Ui, x: f32, y: f32, steps: f32) -> bool {
+        if !self.wares_shown(ui) || !self.bar.enabled() || !inside(&ui.screen_rect(self.list), x, y) {
+            return false;
+        }
+        let step = ui.wnds[self.item].bounds.h + ROW_SPACE;
+        self.bar.set_pos(self.bar.pos() - steps * step);
+        self.place_rows(ui);
+        true
     }
 
     /// Цены и запасы строк (`WareItem::OnNewFrame`): «продаёт» — цена города или пусто со значком
@@ -330,7 +466,8 @@ impl ShopView {
 
     /// Строка под точкой экрана интерфейса и её прототип.
     pub fn row_at(&self, ui: &Ui, x: f32, y: f32) -> Option<(usize, String)> {
-        if !self.wares_shown(ui) {
+        // Строки, срезанные рамкой прокручиваемого списка, мышь не ловят.
+        if !self.wares_shown(ui) || (self.bar.enabled() && !inside(&ui.screen_rect(self.list), x, y)) {
             return None;
         }
         self.rows.iter().enumerate().find_map(|(i, r)| {
@@ -357,6 +494,11 @@ impl ShopView {
     /// прототипа (`OnPaintOverChildren`) и кнопка вкладки «Товары» (`AddTabWndPaneIzvrat`).
     pub fn paint(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), pressed: Option<usize>, out: &mut Vec<Sprite>) {
         let white = 0xFFFF_FFFF;
+        if id == self.list {
+            if let (Some(bar), Some(p)) = (self.bar_rect(ui), self.bar_pane.as_ref()) {
+                self.bar.paint(ui, p, &bar, clipped, mouse, out);
+            }
+        }
         if let Some((i, row)) = self.rows.iter().enumerate().find(|(_, r)| r.wnd == id) {
             let w = &ui.wnds[id];
             let local = Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h);
