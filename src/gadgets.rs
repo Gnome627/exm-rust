@@ -338,3 +338,26 @@ pub fn slot_name(slot: i32) -> String {
 pub fn slot_of(name: &str) -> Option<i32> {
     name.strip_prefix("GADGET").and_then(|n| n.parse().ok())
 }
+
+#[cfg(test)]
+mod tests {
+    /// №326: управляемость объекта кабины — 50 (`Cabin::Cabin`), база правок — `Control` прототипа или 50
+    /// (`CabinPrototypeInfo`): прибавка и множитель дают то же, что у оригинала, а не долю от нуля.
+    #[test]
+    fn cabin_control_starts_at_fifty() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut w = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let car = w.player_vehicle().unwrap();
+        let cabin = w.part_in(car, "CABIN").unwrap();
+        let proto = w.get(cabin).unwrap().prototype.clone();
+        assert_eq!(crate::affix::get(&w, cabin, crate::affix::CONTROL), 50.0);
+        assert_eq!(crate::affix::default(&w, &proto, crate::affix::CONTROL), Some((50.0, true)));
+        for text in ["CABIN Control += 10", "CABIN Control 20"] {
+            let m = super::parse(text, &w.items.resources).unwrap();
+            super::apply_obj(&mut w, car, &[], cabin, &m, true);
+            assert!((crate::affix::get(&w, cabin, crate::affix::CONTROL) - 60.0).abs() < 1e-4, "{text}");
+            super::apply_obj(&mut w, car, &[], cabin, &m, false);
+            assert!((crate::affix::get(&w, cabin, crate::affix::CONTROL) - 50.0).abs() < 1e-4, "{text}");
+        }
+    }
+}
