@@ -1062,7 +1062,13 @@ impl World {
         let e = &self.entities[id as usize];
         let left = obj.child("Parts").is_some_and(|p| p.children.iter().any(|c| c.attr("ObjectId").is_some()));
         let mine = e.parent.and_then(|p| self.get(p)).is_some_and(|p| p.prototype.eq_ignore_ascii_case("player"));
-        let vehicle = matches!(e.kind, Kind::Vehicle(_)) && (left || mine);
+        // У оригинала части любой машины — объекты (`ComplexPhysicObj::LoadFromXML`): свойства из атрибутов узла
+        // части, аффиксы, правки гаджетов. У нас части машины ИИ — по прототипам в бою, пока её не отличить от
+        // прототипа; отличимая (свойства или аффиксы частей в сцене, гаджеты-дети сцены новой игры) — с частями в
+        // реестре, как оставленная (№327: сцены модов и сейвы оригинала с изменёнными машинами ИИ).
+        let tuned = obj.child("Parts").is_some_and(|p| p.children.iter().any(|c| self.part_node_tuned(c)));
+        let gadgeted = !self.from_save && obj.children_named("Object").any(|c| c.attr("SlotNum").is_some() && c.attr("Prototype").and_then(|p| self.classes.get(&p.to_ascii_lowercase())).is_some_and(|k| k == "Gadget"));
+        let vehicle = matches!(e.kind, Kind::Vehicle(_)) && (left || mine || tuned || gadgeted);
         if vehicle && !mine {
             self.left_vehicles.insert(id);
         }
@@ -1077,7 +1083,9 @@ impl World {
                 sp.cabin_torque = cabin.attr_f32("MaxTorque");
             }
         }
-        if let (true, Some(parts)) = (vehicle, obj.child("Parts")) {
+        // Нет узла `Parts` — все гнёзда по прототипу (`ComplexPhysicObj::LoadFromXML` перебирает гнёзда прототипа).
+        let no_parts = xml::Element::new("Parts");
+        if let (true, Some(parts)) = (vehicle, obj.child("Parts").or(Some(&no_parts))) {
             let mut basket = None;
             for p in &parts.children {
                 let present = p.attr("present").is_some_and(|v| matches!(v.trim(), "1" | "yes" | "true"));
@@ -1175,6 +1183,29 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Узел части в `<Parts>` несёт то, чего у прототипа нет: свойство (кроме прочности — её бой берёт и так) или аффикс
+    /// (№327). Те же правила, что у `load_props`.
+    fn part_node_tuned(&self, part: &xml::Element) -> bool {
+        use crate::affix::{DURABILITY, FUEL, HEALTH, MAX_DURABILITY};
+        if part.attr("present").is_some_and(|v| !matches!(v.trim(), "1" | "yes" | "true")) {
+            return false;
+        }
+        let Some(proto) = part.attr("Prototype") else { return false };
+        let class = |p: &str| self.classes.get(&p.to_ascii_lowercase()).cloned().unwrap_or_default();
+        let (own, first) = (class(proto), self.items.compound_parts(proto).first().map(|(_, p)| class(p)));
+        let property = part.attrs.iter().any(|(k, v)| {
+            let id = crate::affix::property_id(&own, k).or_else(|| crate::affix::property_id(first.as_deref()?, k));
+            id.is_some_and(|id| !matches!(id, DURABILITY | MAX_DURABILITY | HEALTH | FUEL)) && v.trim().parse::<f32>().is_ok()
+        });
+        property || part.child("Prefix").is_some() || part.child("Suffix").is_some()
+    }
+
+    /// Свойства частей машины в реестре отличны от прототипов (свойства, аффиксы, гаджеты): бою, собравшему её по
+    /// прототипам, — пересобрать по реестру (№327).
+    pub fn parts_tuned(&self, vehicle: i32) -> bool {
+        self.parts_of(vehicle).values().any(|p| self.props.get(p).is_some_and(|pr| !pr.values.is_empty()))
     }
 
     /// Свойства объекта из его узла (имена свойств класса, `Durability` — прочность) и аффиксы
@@ -2588,12 +2619,12 @@ mod tests {
         crate::gadgets::remove(&mut w, car, 1);
         assert!(close(now(&w, car), (hp, torque)), "снятие не уводит ниже прототипа: {:?}", now(&w, car));
 
-        // Машина вне игрока: частей в реестре нет, правки — при их заведении.
+        // Машина вне игрока с гаджетами: части в реестре с загрузки (№327), правки на них; пересадка их не повторяет.
         let mut w = super::World::load(&game, &map, "r1m1", 4096.0);
         w.from_save = false;
         w.collect(&game, &scene(false), None);
         let car = w.find("GadgetCar").unwrap();
-        assert!(w.part_in(car, "CABIN").is_none());
+        assert!(w.part_in(car, "CABIN").is_some());
         w.ensure_default_parts(car);
         let (hp, torque) = base(&w, car);
         assert!(close(now(&w, car), (hp + 50.0, torque * 1.1)), "{:?}", now(&w, car));
@@ -2742,6 +2773,37 @@ mod tests {
         assert_eq!(world.get(31).unwrap().prototype, "uralCab02");
         assert!(world.left_vehicles.contains(&bandit));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// №327: машина ИИ, чьи части в сцене отличаются от прототипа (свойство, гаджет), получает части в реестре со
+    /// свойствами — бой пересоберёт её по ним; обычная машина ИИ — как была, без частей в реестре.
+    #[test]
+    fn tuned_ai_vehicles_keep_part_properties() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("exm_test_tuned_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = r#"<?xml version="1.0" encoding="windows-1251"?><DynamicScene>
+            <Object Name="Armed" Belong="1002" Prototype="Bug01" Pos="0 0 0"><Parts>
+                <CABIN_SMALL_GUN present="yes" Belong="1002" Prototype="maxim01" Damage="500" /></Parts></Object>
+            <Object Name="Tank" Belong="1002" Prototype="Bug01" Pos="50 0 0">
+                <Object Prototype="additional_stability" SlotNum="0" /></Object>
+            <Object Name="Plain" Belong="1002" Prototype="Bug01" Pos="90 0 0"><Parts>
+                <CABIN_SMALL_GUN present="yes" Belong="1002" Prototype="maxim01" /></Parts></Object>
+        </DynamicScene>"#;
+        std::fs::write(dir.join("dynamicscene.xml"), scene).unwrap();
+        let w = super::World::load(&game, &dir, "test", 4096.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let armed = w.find("Armed").unwrap();
+        let gun = w.part_in(armed, "CABIN_SMALL_GUN").expect("орудие в реестре");
+        assert_eq!(crate::affix::get(&w, gun, crate::affix::DAMAGE), 500.0);
+        assert!(w.parts_tuned(armed));
+        let tank = w.find("Tank").unwrap();
+        let chassis = w.part_in(tank, "CHASSIS").expect("шасси в реестре");
+        let base = crate::affix::default(&w, &w.get(chassis).unwrap().prototype, crate::affix::MAX_HEALTH).unwrap().0;
+        assert_eq!(crate::affix::get(&w, chassis, crate::affix::MAX_HEALTH), base + 50.0);
+        assert!(w.parts_tuned(tank));
+        let plain = w.find("Plain").unwrap();
+        assert!(w.parts_of(plain).is_empty(), "обычная машина ИИ — по прототипам в бою");
     }
 
     /// Строки модификаторов из скриптов игры (`Modifier::ReadFromStr`, `Apply`).
