@@ -60,6 +60,9 @@ struct Params {
     sea: [f32; 4],
     // Стороны каскадов волн «Ультра», м (`ocean::CASCADES`).
     cascades: [f32; 4],
+    // Смена погоды (№330): размеры и курс прежних волн (как `sizes`), их высоты и доля новых (`z`; 1 — смены нет).
+    prev_sizes: [f32; 4],
+    prev_heights: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +122,8 @@ pub struct WaterPass {
     bind: wgpu::BindGroup,
     layers: Vec<Layer>,
     waves: Waves,
+    /// Смена погоды (№330): прежние волны и доля новых — вода смешивает оба рисунка.
+    waves_from: Option<(Waves, f32)>,
     seconds: f32,
     wave_phase: f32,
     wave_speed: f32,
@@ -343,6 +348,7 @@ impl WaterPass {
             bind: surface_bind,
             layers,
             waves,
+            waves_from: None,
             seconds: 0.0,
             wave_phase: 0.0,
             wave_speed: waves.speed,
@@ -487,12 +493,14 @@ impl WaterPass {
             Self::pipelines(device, format, globals, &self.layout, samples);
     }
 
-    pub fn weather(&mut self, waves: Waves, seconds: f32) {
+    pub fn weather(&mut self, waves: Waves, from: Option<(Waves, f32)>, seconds: f32) {
         let dt = (seconds - self.seconds).clamp(0.0, 1.0);
         // Накопленная фаза не скачет при смене погоды; сила меняется плавно.
-        self.wave_speed += (waves.speed - self.wave_speed) * (1.0 - (-dt / 3.0).exp());
+        let speed = from.map_or(waves.speed, |(old, t)| old.speed + (waves.speed - old.speed) * t);
+        self.wave_speed += (speed - self.wave_speed) * (1.0 - (-dt / 3.0).exp());
         self.wave_phase += dt * self.wave_speed;
         self.waves = waves;
+        self.waves_from = from;
         self.seconds = seconds;
     }
 
@@ -534,7 +542,8 @@ impl WaterPass {
     pub fn needs_ssr(&self, camera: &Camera, planes: &[glam::Vec4; 4], far: f32, plane: Option<f32>, ultra: bool) -> bool {
         let forward = camera.forward();
         let radius = TILE * std::f32::consts::FRAC_1_SQRT_2 + 2.0;
-        let waves = if ultra { 0.0 } else { self.waves.heights[0].abs() + self.waves.heights[1].abs() };
+        let height = |w: &Waves| w.heights[0].abs() + w.heights[1].abs();
+        let waves = if ultra { 0.0 } else { height(&self.waves).max(self.waves_from.map_or(0.0, |(w, _)| height(&w))) };
         self.cells.iter().any(|p| {
             (*p - camera.pos).dot(forward) - radius <= far
                 && planes.iter().all(|pl| pl.truncate().dot(*p) + pl.w >= -radius)
@@ -546,10 +555,18 @@ impl WaterPass {
     pub fn prepare(&mut self, queue: &wgpu::Queue, quality: crate::graphics::Water, plane: Option<f32>, refracted: bool) {
         let improved = quality != crate::graphics::Water::Original;
         let ultra = quality == crate::graphics::Water::Ultra;
-        let w = self.waves;
+        let mut w = self.waves;
+        // Смена погоды (№330): блик и курс — долей новых (курс — кратчайшим поворотом; «Ультра» строит по нему
+        // спектр), рисунки карт нормалей — оба (`prev_*`).
+        let (old, share) = self.waves_from.unwrap_or((w, 1.0));
+        for i in 0..2 {
+            w.specular[i] = old.specular[i] + (w.specular[i] - old.specular[i]) * share;
+        }
+        let turn = (w.course - old.course + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        let course = old.course + turn * share;
         let sea = super::ocean::Sea::new(self.wave_speed);
         if ultra && refracted {
-            self.ocean.prepare(queue, self.seconds, &sea, w.course);
+            self.ocean.prepare(queue, self.seconds, &sea, course);
         }
         let mut p = Params {
             clock: [
@@ -570,6 +587,8 @@ impl WaterPass {
             motion: [self.wave_phase, self.wave_speed, ultra as u8 as f32, 0.0],
             sea: [sea.micro, 0.0, 0.0, 0.0],
             cascades: [super::ocean::CASCADES[0], super::ocean::CASCADES[1], super::ocean::CASCADES[2], 0.0],
+            prev_sizes: [old.sizes[0], old.sizes[1], old.course.cos(), old.course.sin()],
+            prev_heights: [old.heights[0], old.heights[1], share, 0.0],
         };
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&p));
         // Решение пользователя 29.10.2026: улучшенный прибой спокойнее, в 2,5 раза медленнее.
