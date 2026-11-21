@@ -132,8 +132,10 @@ impl VehicleView {
     pub fn new(game: &Game, ui: &mut Ui, panel: usize, file: &str, player: bool) -> Option<VehicleView> {
         let wnd = ui.load(game, &crate::ui::layout::dialog(game, &file), panel)?;
         let name = ui.find(wnd, "lblName");
+        let mut model_wnd = None;
         let model = ui.find(wnd, "wndTruckPicture").map(|p| {
             let m = ui.from_pattern(p, "ComplexModelWnd");
+            model_wnd = Some(m);
             super::model::ModelWnd::complex(ui, m)
         });
         let tabs = TAB_NAMES.map(|n| ui.find(wnd, n));
@@ -181,10 +183,16 @@ impl VehicleView {
             SlotList { wnd: w, pattern, rows: Vec::new(), shown: String::new() }
         });
         let damage = if player {
-            ui.load(game, &crate::ui::layout::dialog(game, "damageinfoincharacteristicwnd.xml"), wnd).map(|d| super::hud::DamageInfo::setup(ui, d))
+            ui.load(game, &crate::ui::layout::dialog(game, "damageinfoincharacteristicwnd.xml"), wnd).map(|d| super::hud::DamageInfo::setup(ui, d, true))
         } else {
             None
         };
+        // Модель — под всеми окнами машины (`PlayerVehicleWnd::GameDataSetup`/`SetVehicleType`,
+        // `WorkshopVehicleWnd::GameDataSetup`: `MoveChildToLastPosition(m_wndVehicleModel)`): иначе крупная машина
+        // закрывала окно повреждений, загруженное после неё (№332).
+        if let Some((m, p)) = model_wnd.and_then(|m| Some((m, ui.wnds[m].parent?))) {
+            ui.move_last(p, m);
+        }
         let tab_items = [vchar, cb, slots.as_ref().map(|s| s.wnd)];
         for t in tab_items.into_iter().flatten() {
             ui.detach(t);
@@ -211,6 +219,12 @@ impl VehicleView {
                 ui.wnds[self.wnd].children.push(w);
             } else if i != tab && here {
                 ui.detach(w);
+            }
+        }
+        // Модель — снова под всем (`SetVehicleType` → `MoveChildToLastPosition`, №332).
+        if let Some(m) = self.model.as_ref().map(|m| m.wnd) {
+            if ui.wnds[m].parent == Some(self.wnd) {
+                ui.move_last(self.wnd, m);
             }
         }
     }
@@ -623,5 +637,43 @@ fn rebuild_slots(ui: &mut Ui, game: &Game, world: &World, sl: &mut SlotList, gun
             }
         }
         sl.rows.push(SlotRow { has_gun: gun.is_some(), group: None, slot, wnd, buttons });
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    /// №332: модель окна характеристик машины игрока — под окном повреждений (`MoveChildToLastPosition`), а его
+    /// индикаторы здоровья, бензина, кабины и кузова подписаны «подпись: тек/макс».
+    #[test]
+    fn characteristic_model_under_damage_and_gauge_tips() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
+        let root = ui.root;
+        let mut v = VehicleView::new(&game, &mut ui, root, "characteristicwnd_right.xml", true).expect("окно машины");
+        let m = v.model.as_ref().expect("модель").wnd;
+        let parent = ui.wnds[m].parent.expect("модель в окне");
+        let kids = &ui.wnds[parent].children;
+        assert_eq!(kids.last(), Some(&m), "модель — последним ребёнком (под остальными)");
+        let st = crate::drive::PlayerStatus {
+            alive: true,
+            health: (1234.4, 2500.0),
+            fuel: (99.6, 600.0),
+            velocity: glam::Vec3::ZERO,
+            forward: glam::Vec3::Z,
+            max_speed: 0.0,
+            cabin: Some((70.9, 100.0)),
+            basket: Some((50.0, 80.0)),
+            position: glam::Vec3::ZERO,
+            look: Default::default(),
+        };
+        v.damage.as_mut().expect("повреждения").update(&mut ui, &st, 0);
+        let tips: Vec<String> = ui.wnds.iter().map(|w| w.tip.clone()).filter(|t| t.contains('/')).collect();
+        let has = |s: &str| tips.iter().any(|t| t.ends_with(s));
+        assert!(has(": 1234/2500"), "здоровье: {tips:?}");
+        assert!(has(": 100/600"), "бензин: {tips:?}");
+        assert!(has(": 70/100"), "кабина: {tips:?}");
+        assert!(has(": 50/80"), "кузов: {tips:?}");
     }
 }
