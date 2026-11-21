@@ -1028,6 +1028,15 @@ impl Ui {
         }
     }
 
+    /// `MoveChildToLastPosition`: ребёнок — последним, т. е. под остальными детьми.
+    pub fn move_last(&mut self, parent: usize, child: usize) {
+        let c = &mut self.wnds[parent].children;
+        if let Some(i) = c.iter().position(|&x| x == child) {
+            c.remove(i);
+            c.push(child);
+        }
+    }
+
     /// Окно класса `class` по образцу (`CreateFromPattern`): те же место, стиль, цвета, фон,
     /// картинка; встаёт в конец детей родителя образца, образец убирается.
     pub fn from_pattern(&mut self, pattern: usize, class: &str) -> usize {

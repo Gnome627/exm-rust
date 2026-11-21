@@ -1228,7 +1228,7 @@ impl Inventory {
             }
         }
         if let Some(s) = drive.script.as_ref() {
-            self.update_tab_tips(ui, Some(&s.shared.borrow().world));
+            self.update_tab_tips(ui, Some(&s.shared.borrow().world), self.town_object(drive));
         }
         if let Some(l) = self.town_name {
             ui.wnds[l].caption = ui.object_names.get(&town.name.to_ascii_lowercase()).cloned().unwrap_or_default();
@@ -1323,7 +1323,7 @@ impl Inventory {
             ui.detach(t.wnd);
         }
         self.cur_tab = Some("Inventory");
-        self.update_tab_tips(ui, None);
+        self.update_tab_tips(ui, None, None);
     }
 
     /// Модели окон (`ui::model`), которые панель вот-вот покажет, — фоном заранее: люди баров города, предметы прилавков,
@@ -1359,9 +1359,23 @@ impl Inventory {
         super::model::prefetch(models);
     }
 
+    /// Полное имя здания города (`object_names.xml`); нет строки — имя поселения, как у оригинала в игре (хижина
+    /// друида r3m2: `AloneDruid_Bar` без строки — у оригинала «Хижина друида», у нас было имя прототипа
+    /// `barWithoutBarman`; №332, по наблюдению пользователя — реконструкция `GetObjectFullName` отдала бы пусто).
+    fn building_title(ui: &Ui, building: &str, town: Option<&str>) -> Option<String> {
+        let get = |n: &str| ui.object_names.get(&n.to_ascii_lowercase()).filter(|s| !s.is_empty()).cloned();
+        get(building).or_else(|| town.and_then(get))
+    }
+
+    /// Имя города, в котором стоит панель (объект `Town` сцены).
+    fn town_object<'a>(&self, drive: &'a Drive) -> Option<&'a str> {
+        self.town.and_then(|t| drive.towns.get(t)).map(|t| t.name.as_str())
+    }
+
     /// Подсказки кнопок вкладок (`MotherPanelTabButton::UpdateTooltip`): в городе у вкладки здания — полное имя здания
-    /// (`GetFullNameByObjID`), иначе строка `TabBtn_<вкладка>`. `world` — `None` вне города.
-    fn update_tab_tips(&self, ui: &mut Ui, world: Option<&crate::world::World>) {
+    /// (`GetFullNameByObjID`; без строки — имя поселения, `building_title`), иначе строка `TabBtn_<вкладка>`. `world` —
+    /// `None` вне города.
+    fn update_tab_tips(&self, ui: &mut Ui, world: Option<&crate::world::World>, town: Option<&str>) {
         for tab in &self.tabs {
             let building = world.filter(|_| self.town.is_some()).and_then(|w| {
                 let b = match tab.tab {
@@ -1371,7 +1385,8 @@ impl Inventory {
                     "AdditionalBuilding" => self.other_bar,
                     _ => None,
                 }?;
-                Some(super::bar::full_name(ui, w, b))
+                let name = w.get(b).map(|e| e.name.as_str()).unwrap_or_default();
+                Some(Self::building_title(ui, name, town).unwrap_or_else(|| super::bar::full_name(ui, w, b)))
             });
             ui.wnds[tab.wnd].tip = building.unwrap_or_else(|| ui.string(&format!("TabBtn_{}", tab.tab)));
         }
@@ -1604,13 +1619,16 @@ impl Inventory {
             // `IE_CUST_LEAVE_BAR` → `TownDlg::OnLeaveBar`). #100.
             if now != v.on_screen {
                 if let Some(l) = self.town_name {
+                    // Бар без строки имени — имя поселения (№332, `building_title`).
+                    let town = self.town.and_then(|t| drive.towns.get(t)).map(|t| t.name.as_str());
                     let name = if now {
-                        v.bar.and_then(|b| script.shared.borrow().world.get(b).map(|e| e.name.clone()))
+                        let bar = v.bar.and_then(|b| script.shared.borrow().world.get(b).map(|e| e.name.clone()));
+                        bar.map(|bar| Self::building_title(ui, &bar, town).unwrap_or_default())
                     } else {
-                        self.town.and_then(|t| drive.towns.get(t)).map(|t| t.name.clone())
+                        town.map(|t| ui.object_names.get(&t.to_ascii_lowercase()).cloned().unwrap_or_default())
                     };
                     if let Some(name) = name {
-                        ui.wnds[l].caption = ui.object_names.get(&name.to_ascii_lowercase()).cloned().unwrap_or_default();
+                        ui.wnds[l].caption = name;
                     }
                 }
             }
@@ -1921,6 +1939,9 @@ impl Inventory {
             q.model_motion(x, y);
             q.scroll_motion(ui, y);
         }
+        if let Some(s) = self.shop.as_mut() {
+            s.scroll_motion(ui, y);
+        }
         if let Some((_, v)) = self.video.as_mut() {
             v.motion(x, y);
         }
@@ -2139,6 +2160,9 @@ impl Inventory {
                 return false;
             }
             self.pressed = self.button_at(ui, x, y);
+            if self.in_shop() && self.held.is_none() && self.shop.as_mut().is_some_and(|s| s.scroll_press(ui, x, y)) {
+                return false;
+            }
             if self.in_shop() && self.held.is_none() {
                 if let Some(s) = self.shop.as_ref() {
                     self.row_pressed = s.row_at(ui, x, y).map(|(i, _)| i);
@@ -2176,6 +2200,9 @@ impl Inventory {
         if let Some(q) = self.questlog.as_mut() {
             q.model_release();
             q.scroll_release();
+        }
+        if let Some(s) = self.shop.as_mut() {
+            s.scroll_release();
         }
         if let Some((_, v)) = self.video.as_mut() {
             v.release();
@@ -2955,6 +2982,9 @@ impl Inventory {
         }
         if let Some(g) = self.garage.as_mut().filter(|g| g.shown(ui)) {
             g.wheel(ui, x, y, steps);
+        }
+        if self.in_shop() && self.shop.as_mut().is_some_and(|s| s.wheel(ui, x, y, steps)) {
+            return;
         }
         if let Some((o, _, _)) = self.grid_at(ui, x, y).filter(|(o, _, _)| *o == GROUND || Some(*o) == self.counter_owner) {
             if let Some(g) = self.grid_mut(o) {

@@ -778,6 +778,9 @@ struct Gauge {
     lamp: Option<Lamp>,
     value: Option<Digital>,
     prev: (f32, f32),
+    /// Подпись подсказки «подпись: тек/макс» на полосе и числе — только в окне характеристик
+    /// (`TYPE_IN_CHARACTERISTIC_WND` → `UpdateTooltip`; №332).
+    tip: Option<String>,
 }
 
 impl Gauge {
@@ -817,12 +820,20 @@ impl Gauge {
         ui.detach(pattern);
         ui.wnds[me].parent = Some(parent);
         ui.wnds[parent].children.push(me);
-        Some((me, Gauge { bar, lamp, value, prev: (f32::NAN, f32::NAN) }))
+        Some((me, Gauge { bar, lamp, value, prev: (f32::NAN, f32::NAN), tip: None }))
     }
 
-    /// `FullUpdate`: полоса, число (округлённое к ближайшему), лампа — когда значение сменилось.
+    /// `FullUpdate`: полоса, число (округлённое к ближайшему), лампа — когда значение сменилось; в окне
+    /// характеристик — и подсказка `UpdateTooltip` (числа округлены к ближайшему, как `lrintf`).
     fn update(&mut self, ui: &mut Ui, cur: f32, max: f32) {
         if (cur, max) != self.prev {
+            if let Some(label) = &self.tip {
+                let text = format!("{label}: {}/{}", cur.round_ties_even() as i32, max.round_ties_even() as i32);
+                ui.wnds[self.bar].tip = text.clone();
+                if let Some(v) = &self.value {
+                    ui.wnds[v.wnd].tip = text;
+                }
+            }
             if let Some(p) = ui.wnds[self.bar].progress.as_mut() {
                 p.set_max(max);
                 p.set_cur(cur);
@@ -846,12 +857,17 @@ pub struct DamageInfo {
     fuel: Option<Gauge>,
     cabin: Option<usize>,
     basket: Option<usize>,
+    /// Окно характеристик (`TYPE_IN_CHARACTERISTIC_WND`): подписи подсказок прочности кабины и кузова
+    /// (`CabinDurability`, `BasketDurability`) и прошлые числа, по смене которых подсказка пишется заново.
+    part_tips: Option<[String; 2]>,
+    part_prev: [Option<(f32, f32)>; 2],
 }
 
 impl DamageInfo {
     /// `DamageInfoWnd::GameDataSetup`: здоровье, прочность кабины и кузова, топливо; потом они подняты наверх в
-    /// порядке здоровье, топливо, кабина, кузов.
-    pub fn setup(ui: &mut Ui, root: usize) -> DamageInfo {
+    /// порядке здоровье, топливо, кабина, кузов. `characteristic` — окно характеристик машины (у его индикаторов
+    /// подсказка «тек/макс», у главной панели — нет).
+    pub fn setup(ui: &mut Ui, root: usize, characteristic: bool) -> DamageInfo {
         let health = ui.find(root, "wndHealth").and_then(|p| Gauge::from_pattern(ui, p, "wndLowHpLamp", "wndHpProgressBar", "wndHpValue", "wndHpProgressBarOverlay"));
         let cabin = ui.find(root, "wndCabinDurability").filter(|&c| ui.wnds[c].class == "ImageWnd").map(|c| ui.from_pattern(c, "ImageWnd"));
         let basket = ui.find(root, "wndBasketDurability").filter(|&c| ui.wnds[c].class == "ImageWnd").map(|c| ui.from_pattern(c, "ImageWnd"));
@@ -860,7 +876,19 @@ impl DamageInfo {
             let parent = ui.wnds[w].parent.unwrap_or(root);
             ui.move_first(parent, w);
         }
-        DamageInfo { health: health.map(|h| h.1), fuel: fuel.map(|f| f.1), cabin, basket }
+        let (mut health, mut fuel) = (health.map(|h| h.1), fuel.map(|f| f.1));
+        let mut part_tips = None;
+        if characteristic {
+            // Подписи — `GetStringByStringId0` (`Construction`, `Fuel`, `CabinDurability`, `BasketDurability`).
+            if let Some(g) = health.as_mut() {
+                g.tip = Some(ui.string("Construction"));
+            }
+            if let Some(g) = fuel.as_mut() {
+                g.tip = Some(ui.string("Fuel"));
+            }
+            part_tips = Some([ui.string("CabinDurability"), ui.string("BasketDurability")]);
+        }
+        DamageInfo { health, fuel, cabin, basket, part_tips, part_prev: [None; 2] }
     }
 
     /// Кадр (`OnNewFrame`): индикаторы, лампы, цвет прочности частей.
@@ -876,10 +904,17 @@ impl DamageInfo {
                 l.tick(ui, now);
             }
         }
-        for (w, part) in [(self.cabin, st.cabin), (self.basket, st.basket)] {
+        for (i, (w, part)) in [(self.cabin, st.cabin), (self.basket, st.basket)].into_iter().enumerate() {
             if let Some(w) = w {
                 let (cur, max) = part.unwrap_or((0.0, 0.0));
                 ui.wnds[w].color = durability_color(cur, max);
+                // `DurabilityIndicatorInMainInterfaceWnd::UpdateTooltip`: числа — отбрасыванием дробной части.
+                if let Some(labels) = &self.part_tips {
+                    if self.part_prev[i] != Some((cur, max)) {
+                        ui.wnds[w].tip = format!("{}: {}/{}", labels[i], cur as i32, max as i32);
+                        self.part_prev[i] = Some((cur, max));
+                    }
+                }
             }
         }
     }
@@ -1274,7 +1309,7 @@ impl Hud {
 
     fn setup_damage_info(&mut self) {
         let Some(&root) = self.windows.get("IW_WND_DAMAGEINFO") else { return };
-        self.damage = DamageInfo::setup(&mut self.ui, root);
+        self.damage = DamageInfo::setup(&mut self.ui, root, false);
     }
 
     /// `SpeedometerWnd::GameDataSetup`: табло скорости из `wndSpeedNumber`, стрелка — иконка

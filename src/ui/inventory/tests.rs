@@ -368,3 +368,16 @@ fn tex_ural_trade_fuzz() {
     }
     println!("{} операций: {kinds:?}", log.len());
 }
+
+/// №332: здание без строки в `object_names.xml` (бар хижины друида r3m2) называется именем поселения.
+#[test]
+fn unnamed_building_takes_settlement_name() {
+    let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+    let ui = Ui::new(&game, "r3m2", 1920.0, 1080.0);
+    let town = ui.object_names.get("alonedruid").cloned().expect("имя поселения");
+    assert!(!town.is_empty());
+    assert!(ui.object_names.get("alonedruid_bar").is_none_or(|s| s.is_empty()), "у бара своей строки нет");
+    assert_eq!(Inventory::building_title(&ui, "AloneDruid_Bar", Some("AloneDruid")), Some(town));
+    let ws = ui.object_names.get("alonedruid_workshop").cloned();
+    assert_eq!(Inventory::building_title(&ui, "AloneDruid_Workshop", Some("AloneDruid")), ws, "своё имя — прежнее");
+}
