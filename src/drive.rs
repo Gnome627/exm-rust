@@ -5910,6 +5910,15 @@ impl Drive {
             }
         }
         self.entities = entities;
+        // Бой собрал машины сцены по прототипам частей; у отличающихся (свойства и аффиксы частей сейва или сцены мода,
+        // гаджеты) числа — в реестре, пусть пересоберёт по нему (№327). Остовы — как были.
+        for (n, v) in level.vehicles.iter().enumerate() {
+            if let Some(Some(id)) = self.entities.get(n + 1).copied().filter(|_| v.wreck.is_none()) {
+                if w.parts_tuned(id) {
+                    w.parts_changed.insert(id);
+                }
+            }
+        }
         // Внешние пути машин сейва (`Vehicle::LoadRuntimeValues`): едут с той же точки.
         for (n, v) in level.vehicles.iter().enumerate() {
             let (Some((points, next, index)), Some(Some(id))) = (v.path.as_ref(), self.entities.get(n + 1)) else { continue };
