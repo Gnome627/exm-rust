@@ -122,7 +122,9 @@ impl Slots {
 
     #[allow(clippy::too_many_arguments)]
     fn layout_one(&mut self, ui: &mut Ui, game: &Game, world: &World, v: i32, cabin: Option<usize>, basket: Option<&BasketGeom>, old: &HashMap<(i32, String), State>, mut n: usize) -> usize {
-        let cell = basket.as_ref().map_or(45.0, |b| b.cell);
+        // Без сетки кузова (машина сделки справа) — клетка склада по умолчанию (`repositoryCellSz` раскладки: 32 в 4:3,
+        // 45 в HD), а не число HD.
+        let cell = basket.as_ref().map_or(crate::ui::layout::get().cell, |b| b.cell);
         let mut want: Vec<(usize, String, (f32, f32))> = Vec::new();
         if let Some(c) = cabin {
             for (s, first) in crate::garage::cabin_gun_slots(game, world, v) {
