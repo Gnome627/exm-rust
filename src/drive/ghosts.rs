@@ -686,6 +686,53 @@ impl Drive {
         })
     }
 
+    /// Свой прицеп (машина `others`, которую тянет своя машина), если он есть и не призрак.
+    pub(super) fn own_trailer(&self) -> Option<usize> {
+        let body = self.player.car.body();
+        self.others.iter().position(|u| !u.remote && !u.gone && u.car.towed_by() == Some(body))
+    }
+
+    /// Ключ тягача для снаряжения прицепа (`Outfit::towed_by`): своя машина — 0, машина ИИ хоста — её ключ.
+    fn net_towed_by(&self, who: Who) -> Option<u32> {
+        let Who::Other(i) = who else { return None };
+        let body = self.others[i].car.towed_by()?;
+        if body == self.player.car.body() {
+            return Some(0);
+        }
+        self.others.iter().position(|u| !u.remote && u.car.body() == body).map(|j| j as u32 + 1)
+    }
+
+    /// Призраки прицепов — в пространство призраков их тягачей (`Physics::ghost_tow`): не бьются о них и не цель, луч в
+    /// прицеп — тягач (№345, №347). Тягача нет (уехал, пересобран) — прицеп отпускается.
+    fn link_ghost_trailers(&mut self) {
+        for gi in 0..self.ghosts.len() {
+            let g = &self.ghosts[gi];
+            let Some(slot) = g.slot.filter(|_| !g.gone) else { continue };
+            let want = g.outfit.as_ref().and_then(|o| o.towed_by).and_then(|k| self.ghosts.iter().find(|t| t.id == g.id && t.key == k && !t.gone).and_then(|t| t.slot));
+            let tractor = want.map(|s| self.others[s].car.body());
+            if self.others[slot].car.towed_by() == tractor {
+                continue;
+            }
+            let (trailer, tractor) = match want {
+                Some(s) if s != slot => {
+                    let (a, b) = if s < slot {
+                        let (lo, hi) = self.others.split_at_mut(slot);
+                        (&mut hi[0], &lo[s])
+                    } else {
+                        let (lo, hi) = self.others.split_at_mut(s);
+                        (&mut lo[slot], &hi[0])
+                    };
+                    (a, Some(b))
+                }
+                _ => (&mut self.others[slot], None),
+            };
+            match tractor {
+                Some(t) => self.physics.ghost_tow(&t.car, &mut trailer.car),
+                None => self.physics.detach_trailer(&mut trailer.car),
+            }
+        }
+    }
+
     /// Хост: камеры других игроков на этой карте (место, взгляд) — из их поз (№283): что видит любой из них, «видно»
     /// (`cell_visible`).
     pub(super) fn net_player_cams(&self) -> Vec<(Vec3, Vec3)> {
@@ -778,6 +825,12 @@ impl Drive {
         let mut send: Vec<(Who, u32)> = Vec::new();
         if step % SEND_EVERY == 0 {
             send.push((Who::Player, 0));
+            // Свой прицеп гостя (№344): у хоста его нет, позы шлёт сам гость, как своей машины.
+            if !host {
+                if let Some(t) = self.own_trailer() {
+                    send.push((Who::Other(t), net::TRAILER_KEY));
+                }
+            }
         }
         if host && step % AI_EVERY == 0 {
             // Рядом с гостями — и со спрятанными катсценой хоста; в катсцене — ещё у её камеры: её гости и видят (issue #34:
@@ -817,14 +870,16 @@ impl Drive {
             let Some(p) = self.pose_of(who, me, key, step, map) else { continue };
             let props = self.outfit_props(who);
             let skin = self.net_skin(who);
-            // Скин — не в свёртке позы, но сменился — снаряжение уходит сразу (призрак переоденется).
-            let sent = p.outfit ^ (skin as u32).rotate_left(16);
+            let towed_by = self.net_towed_by(who);
+            // Скин и сцепка — не в свёртке позы, но сменились — снаряжение уходит сразу (призрак переоденется, прицеп
+            // встанет к тягачу).
+            let sent = p.outfit ^ (skin as u32).rotate_left(16) ^ towed_by.map_or(0x5bd1_e995, |k| k.rotate_left(8));
             let due = self.net.as_ref().unwrap().sent_outfit.get(&key).is_none_or(|&(h, at)| h != sent || step.wrapping_sub(at) >= OUTFIT_EVERY);
             if due {
                 let name = if key == 0 { String::new() } else { self.entity_of(who).and_then(|id| self.script.as_ref().and_then(|s| s.shared.borrow().world.get(id).map(|e| e.name.clone()))).unwrap_or_default() };
                 let u = self.unit(who).unwrap();
                 let entity = if host && key != 0 { self.entity_of(who).unwrap_or(-1) } else { -1 };
-                out.outfits.push(net::Outfit { id: me, key, entity, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin, name });
+                out.outfits.push(net::Outfit { id: me, key, entity, proto: u.prototype.clone(), parts: outfit_parts(u), props, skin, name, towed_by });
                 self.net.as_mut().unwrap().sent_outfit.insert(key, (sent, step));
             }
             out.poses.push(p);
@@ -1163,6 +1218,10 @@ impl Drive {
             }
             let victim = match d.key {
                 0 => Who::Player,
+                net::TRAILER_KEY if !host => match self.own_trailer() {
+                    Some(t) => Who::Other(t),
+                    None => continue,
+                },
                 k if host && (k as usize) <= self.others.len() && !self.others[k as usize - 1].remote => Who::Other(k as usize - 1),
                 _ => continue,
             };
@@ -1184,6 +1243,7 @@ impl Drive {
         role.now = now;
         self.net_pass_wrecks_and_chests();
         self.apply_net_damage(game, level);
+        self.link_ghost_trailers();
         self.join_near_host(level);
         let cine_was = self.net.as_ref().unwrap().cine_hide;
         self.cine_hide_cars();

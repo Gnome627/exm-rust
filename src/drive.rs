@@ -3254,11 +3254,13 @@ impl Drive {
         let sh = shared.borrow();
         // Сеть: у гостя противники — хоста (`ghosts.rs`), свои машины ИИ спрятаны.
         let guest = self.net.as_ref().is_some_and(|n| !n.host);
+        // Свой прицеп гостя — его, а не машина ИИ: не прячется (№344, #123: купленный прицеп не появлялся).
+        let own_trailer = if guest { self.own_trailer() } else { None };
         for i in 0..self.others.len() {
             if self.others[i].remote {
                 continue;
             }
-            let frozen = guest || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
+            let frozen = (guest && own_trailer != Some(i)) || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
             let u = &mut self.others[i];
             if u.dead { continue }
             let invisible = self.entities.get(i + 1).copied().flatten().is_some_and(|id| sh.world.invisible.contains(&id));

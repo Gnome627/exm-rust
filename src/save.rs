@@ -143,7 +143,7 @@ pub struct TriggerState {
 /// Узел объекта без детей-объектов и хода — то, что движок хранит у объекта (`World::src`).
 pub fn strip(obj: &Element) -> Element {
     let mut n = obj.clone();
-    n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId") && !k.eq_ignore_ascii_case("present") && !k.eq_ignore_ascii_case("PosX") && !k.eq_ignore_ascii_case("PosY"));
+    n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId") && !k.eq_ignore_ascii_case("present") && !k.eq_ignore_ascii_case("PosX") && !k.eq_ignore_ascii_case("PosY") && k != crate::netsave::FRESH_GADGET);
     const DROP: [&str; 13] = ["Object", "Runtime", "Parts", "Repository", "Variable", "QuestItems", "Prefix", "Suffix", "Trailer", "AI", "Path", "Formation", "Wanderers"];
     n.children.retain(|c| !DROP.iter().any(|d| c.name.eq_ignore_ascii_case(d)));
     n
