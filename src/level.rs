@@ -1048,31 +1048,36 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         }
         let pos = obj.attr_floats("Pos").filter(|p| p.len() >= 3);
         match pos {
-            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => out.push(PlayerStart {
-                prototype: proto.to_string(),
-                parts: scene_parts(obj).0,
-                health: scene_parts(obj).1,
-                wreck: wreck_of(obj),
-                headlights: headlights_of(obj),
-                absent_wheels: obj
-                    .child("Runtime")
-                    .and_then(|r| r.child("Wheels"))
-                    .map_or(Vec::new(), |w| w.children_named("WheelInfo").filter(|i| i.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).filter_map(|i| i.attr("Id")?.trim().parse().ok()).collect()),
-                absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
-                id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
-                anims: scene_anims(obj),
-                actions: scene_actions(obj),
-                groups: scene_groups(obj),
-                durability: scene_durability(obj),
-                path: ext_path_of(obj),
-                motion: motion_of(obj),
-                name: obj.attr("Name").unwrap_or("").to_string(),
-                belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
-                pos: Vec3::new(p[0], p[1], p[2]),
-                rot: parse_rot(obj.attr_floats("Rot")),
-            }),
+            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => out.push(vehicle_start(obj, proto, &p)),
             _ => collect_vehicles(obj, game, out),
         }
+    }
+}
+
+/// Машина сцены или сейва по своему узлу (`Vehicle::LoadFromXML`): части, здоровье, гибель, ход, повреждения.
+pub fn vehicle_start(obj: &xml::Element, proto: &str, p: &[f32]) -> PlayerStart {
+    PlayerStart {
+        prototype: proto.to_string(),
+        parts: scene_parts(obj).0,
+        health: scene_parts(obj).1,
+        wreck: wreck_of(obj),
+        headlights: headlights_of(obj),
+        absent_wheels: obj
+            .child("Runtime")
+            .and_then(|r| r.child("Wheels"))
+            .map_or(Vec::new(), |w| w.children_named("WheelInfo").filter(|i| i.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).filter_map(|i| i.attr("Id")?.trim().parse().ok()).collect()),
+        absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
+        id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
+        anims: scene_anims(obj),
+        actions: scene_actions(obj),
+        groups: scene_groups(obj),
+        durability: scene_durability(obj),
+        path: ext_path_of(obj),
+        motion: motion_of(obj),
+        name: obj.attr("Name").unwrap_or("").to_string(),
+        belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
+        pos: Vec3::new(p[0], p[1], p[2]),
+        rot: parse_rot(obj.attr_floats("Rot")),
     }
 }
 
