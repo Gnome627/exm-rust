@@ -632,6 +632,9 @@ pub struct Unit {
     since_death: f32,
     since_blow: f32,
     blown: usize,
+    /// `HealthRegeneration` и `DurabilityRegeneration` прототипа машины в секунду (`Vehicle::Update`; №339, #123: у
+    /// прицепов мода nekto — 500, у ванили — `LisaCar`).
+    regen: (f32, f32),
     /// Звук мотора — заготовка `EngineHighSound` кабины (`m_engineHighSoundNode` на шасси).
     engine_sound: Option<String>,
     /// Щелчок передачи — заготовка `GearShiftSound` шасси (`Chassis::m_gearShiftSoundName`; оригинал не играет, №135).
@@ -912,6 +915,7 @@ impl Unit {
             gone: false,
             vanished: false,
             prototype: spec.prototype.clone(),
+            regen: (game.prototype_f32(&spec.prototype, "HealthRegeneration").unwrap_or(0.0), game.prototype_f32(&spec.prototype, "DurabilityRegeneration").unwrap_or(0.0)),
             camera: (spec.camera_height, spec.camera_max_dist),
             pilot: Pilot::default(),
             radius: game.prototype_f32(&spec.prototype, "IntersectionRadius").unwrap_or(0.0),
@@ -1101,6 +1105,39 @@ impl Unit {
                 g.pending_elapsed = (ms > 0).then_some(ms);
             }
         }
+    }
+
+    /// `Vehicle::Update` после проверки гибели: здоровье (`Health().regenerate`) и прочность частей
+    /// (`Durability().regenerate`) растут со скоростью прототипа, в пределах 0…наибольшего. Призрак — у владельца.
+    fn regenerate(&mut self) {
+        if self.dead || self.gone || self.remote {
+            return;
+        }
+        let (health, durability) = self.regen;
+        if health != 0.0 {
+            self.health = crate::cpp::clamp(self.health + health * physics::STEP, 0.0, self.max_health);
+        }
+        if durability != 0.0 {
+            for p in self.parts.iter_mut().filter(|p| p.attached() && p.role != Role::Detail) {
+                p.durability = crate::cpp::clamp(p.durability + durability * physics::STEP, 0.0, p.max_durability);
+            }
+        }
+    }
+
+    /// Состояние машины из её узла сцены или сейва (`Vehicle::LoadRuntimeValues`): фары, здоровье, гибель, действия
+    /// тел, анимации, прочность и повреждения частей. Ход (`motion`) ставит вызывающий.
+    fn apply_saved(&mut self, game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, s: &crate::level::PlayerStart) {
+        self.set_headlights(s.headlights);
+        if let Some(h) = s.health {
+            self.health = h.min(self.max_health);
+        }
+        if let Some((since, damage, blown)) = s.wreck {
+            self.wreck_loaded(physics, since, damage, blown, &s.absent, &s.absent_wheels);
+        }
+        self.load_actions(&s.actions);
+        self.load_anims(&s.anims);
+        self.load_durability(&s.durability);
+        self.load_groups(game, renderer, &s.groups);
     }
 
     /// Действия тел из сейва (`PhysicBody::LoadRuntimeValues`: `SetNodeAnimAction(AnimAction, true)`, потом
@@ -2845,17 +2882,7 @@ impl Drive {
             match vehicle::build_with(game, &other.prototype, &other.parts) {
                 Ok(spec) => {
                     let mut unit = Unit::new(game, renderer, &mut physics, &spec, grounded(other.pos), other.rot, other.belong);
-                    unit.set_headlights(other.headlights);
-                    if let Some(h) = other.health {
-                        unit.health = h.min(unit.max_health);
-                    }
-                    if let Some((since, damage, blown)) = other.wreck {
-                        unit.wreck_loaded(&mut physics, since, damage, blown, &other.absent, &other.absent_wheels);
-                    }
-                    unit.load_actions(&other.actions);
-                    unit.load_anims(&other.anims);
-                    unit.load_durability(&other.durability);
-                    unit.load_groups(game, renderer, &other.groups);
+                    unit.apply_saved(game, renderer, &mut physics, other);
                     if let Some(m) = &other.motion {
                         physics.set_saved_motion(&mut unit.car, m);
                     }
@@ -3496,8 +3523,15 @@ impl Drive {
             self.waves.push(Wave { at: chassis.w_axis.truncate(), blast, attacker: None, gun: None });
         }
         unit.die(game, physics, &mut seed);
+        let gone = unit.gone;
         self.seed = seed;
         self.deaths.push(victim);
+        // Разнесённая взрывом машина (`_EvaluateToDead` → `Remove`) уводит и прицеп (`Vehicle::Remove`), №340.
+        if gone {
+            if let Some(id) = self.entity_of(victim) {
+                self.remove_trailer(id);
+            }
+        }
         match victim {
             Who::Player => {
                 self.game_over = true;
@@ -7389,6 +7423,21 @@ impl Drive {
                 e.alive = false;
             }
         }
+        if let Some(id) = self.entity_of(Who::Other(i)) {
+            self.remove_trailer(id);
+        }
+    }
+
+    /// Прицеп тягача `tractor` уходит вместе с ним (`Vehicle::Remove`: `trailer->Remove()`, `m_trailerObjId = -1`),
+    /// №340, #123: прицеп оставался в мире, когда его тягач разносило взрывом или убирал скрипт.
+    fn remove_trailer(&mut self, tractor: i32) {
+        let Some(script) = self.script.as_ref() else { return };
+        let Some(trailer) = script.shared.borrow_mut().world.trailers.remove(&tractor) else { return };
+        if let Some(Who::Other(j)) = self.who_of(trailer) {
+            if !self.others[j].gone {
+                self.vanish(j);
+            }
+        }
     }
 
     /// Сцепить машину боя `trailer` с тягачом `tractor` (`Vehicle::_AttachExistingTrailer`): шарнир между точками
@@ -8175,7 +8224,14 @@ impl Drive {
                     if let Some((h, _)) = sh.world.get(id).filter(|_| sh.world.passed.contains(&id)).and_then(|e| e.health) {
                         unit.health = h.min(unit.max_health);
                     }
+                    // Прицеп из сейва (узел `Trailer` тягача, `Vehicle::LoadFromXML`): здоровье, гибель и повреждения — из
+                    // его узла, как у машин сцены (№341, #123: загрузка возвращала целым погибший прицеп).
                     drop(sh);
+                    let saved = shared.borrow_mut().world.saved_trailers.remove(&id);
+                    if let Some(node) = saved {
+                        let start = crate::level::vehicle_start(&node, &proto, &[pos.x, pos.y, pos.z]);
+                        unit.apply_saved(game, renderer, &mut self.physics, &start);
+                    }
                     self.others.push(unit);
                     self.entities.push(Some(id));
                     self.spawned_cars += 1;
@@ -8367,6 +8423,7 @@ impl Drive {
         let mut seed = self.seed;
         for unit in std::iter::once(&mut self.player).chain(&mut self.others) {
             unit.dead_step(game, &mut self.physics, &mut seed);
+            unit.regenerate();
         }
         self.seed = seed;
         for d in &mut self.loose_debris {

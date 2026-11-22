@@ -450,6 +450,9 @@ pub struct World {
     /// (`ObjPrefab::CreateChildren`); заготовки сцены разбирает загрузка карты.
     pub prefab_children: HashMap<String, Vec<PrefabChild>>,
     pub new_trailers: std::collections::HashSet<i32>,
+    /// Узлы прицепов из сейва целиком (`Trailer` тягача: `Runtime`, `Parts`): бой ставит по ним здоровье, гибель и
+    /// повреждения (№341, #123); `src` их не хранит.
+    pub saved_trailers: HashMap<i32, xml::Element>,
     pub town_coeffs: HashMap<i32, Vec<(String, f32)>>,
     /// Аффиксы игры и изменённые свойства объектов (`affix.rs`).
     pub affixes: Rc<crate::affix::Affixes>,
@@ -1325,6 +1328,7 @@ impl World {
         let trailer = t.attr("Name").and_then(|n| self.find(n)).or_else(|| (before < self.entities.len()).then_some(before as i32));
         if let Some(trailer) = trailer.filter(|&t| matches!(self.entities[t as usize].kind, Kind::Vehicle(_))) {
             self.trailers.insert(id, trailer);
+            self.saved_trailers.insert(trailer, t.clone());
             // `_AttachExistingTrailer` → `LinkToParent`: и при загрузке старого сейва.
             self.set_belong(trailer, self.entities[id as usize].belong);
         }
