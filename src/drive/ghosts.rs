@@ -119,6 +119,8 @@ pub struct NetRole {
     pub ask_in: Option<u32>,
     pub ask_done: Option<u32>,
     pub answers_out: Vec<(u32, i32)>,
+    /// Гость: машины мира хоста, в которые он пересел местным триггером, — отправить хосту (№346).
+    pub took_out: Vec<i32>,
     pub pass_cancel_out: bool,
     pub pass_pinned: bool,
     pub pass_fade: f32,
@@ -199,7 +201,7 @@ impl NetRole {
     }
 
     pub fn new(host: bool, me: net::NetId) -> NetRole {
-        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, cine_cams: Default::default(), cine_offset: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, boss_indicator_sent: None, boss_bar: None, boss_bar_sent: None, boss_bar_at: f64::MIN, arm_anim_received: HashMap::new(), platform_anim_received: HashMap::new(), turrets: HashMap::new() }
+        NetRole { host, me, now: 0.0, outbox: Vec::new(), inbox: Vec::new(), applying: false, cine: None, cine_cams: Default::default(), cine_offset: None, free: Vec::new(), sent_outfit: HashMap::new(), sent_wear: None, blown: HashMap::new(), own: None, host_id: None, near_host: false, cine_hide: false, voice_msg: -1, skip_asked: None, guests: Vec::new(), pass: None, host_dead: false, ask_out: None, ask_seq: 0, ask_in: None, ask_done: None, answers_out: Vec::new(), took_out: Vec::new(), pass_cancel_out: false, pass_pinned: false, pass_fade: 0.0, pass_hint: f64::MIN, slot: 0, place_due: None, place_out: Vec::new(), place_forced: Vec::new(), place_in: None, ops_out: Vec::new(), broke_out: Vec::new(), remote_breaks: Default::default(), op_ids: HashMap::new(), op_base: 0, boss_indicator_sent: None, boss_bar: None, boss_bar_sent: None, boss_bar_at: f64::MIN, arm_anim_received: HashMap::new(), platform_anim_received: HashMap::new(), turrets: HashMap::new() }
     }
 }
 
@@ -528,6 +530,7 @@ impl Drive {
             net::Event::Joined(p) => self.net_message(trf("net.joined", &[("nick", &p.nick)])),
             net::Event::Ask { seq, text, buttons } => self.net_ask_in(seq, text, buttons),
             net::Event::Answer(from, seq, r) => self.net_answer_in(from, seq, r),
+            net::Event::Took(from, vehicle) => self.net_took_in(from, vehicle),
             net::Event::PassCancel(from) => self.net_pass_cancel_by(from),
             net::Event::Connected { .. } => {}
             net::Event::Left(p, why) => {
