@@ -124,7 +124,15 @@ impl Drive {
     /// Что собрано для сети за шаг: действия (хост) и свои поломки (гость). Музыка и пути пешеходов — из очереди
     /// скриптов хоста.
     pub fn net_take_ops(&mut self) -> (Vec<net::Op>, Vec<(u32, bool)>) {
-        let scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().net_ops)).unwrap_or_default();
+        let mut scripted = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().net_ops)).unwrap_or_default();
+        // Хост: триггеры, пересаживающие игрока, от лица гостя — ему (№346).
+        let forward = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().forward)).unwrap_or_default();
+        for (vehicle, name) in forward {
+            match self.ghosts.iter().find(|g| g.entity == Some(vehicle) && g.key == 0 && !g.gone).map(|g| g.id) {
+                Some(to) => scripted.push(net::Op::RunTrigger { to, name }),
+                None => println!("сеть: триггер {name} — игрока машины {vehicle} уже нет"),
+            }
+        }
         let boss = self.script.as_ref().map(|s| s.shared.borrow().boss_indicator);
         let boss_bar = self.boss_status();
         let Some(n) = self.net.as_mut() else { return Default::default() };
@@ -158,6 +166,7 @@ impl Drive {
             return;
         }
         let debug = std::env::var("EXM_DEBUG_NET").is_ok();
+        let mut run_here: Vec<String> = Vec::new();
         for op in ops {
             if debug {
                 println!("сеть: действие хоста {op:?}");
@@ -256,6 +265,11 @@ impl Drive {
                 net::Op::Effect { name, pos, life } => script.borrow_mut().effects.push((name, Vec3::from_array(pos), life)),
                 net::Op::Turret { target } => self.net_turret_destroyed(target),
                 net::Op::Credit { to, belong } => self.net_take_credit(to, belong),
+                net::Op::RunTrigger { to, name } => {
+                    if self.net.as_ref().is_some_and(|n| n.me == to) {
+                        run_here.push(name);
+                    }
+                }
                 net::Op::Money { amount } => {
                     let mut sh = script.borrow_mut();
                     if let Some(p) = sh.world.player {
@@ -308,6 +322,38 @@ impl Drive {
                     });
                 }
             }
+        }
+        // Присланные триггеры — у себя, после остальных действий (№346).
+        for name in run_here {
+            if let Some(s) = self.script.as_mut() {
+                s.run_forwarded(&name);
+            }
+        }
+        self.net_collect_took();
+    }
+
+    /// Гость: машины мира хоста, в которые он пересел местным триггером, — хосту (`net::Message::Took`).
+    pub fn net_collect_took(&mut self) {
+        let took = self.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().took)).unwrap_or_default();
+        if let Some(n) = self.net.as_mut().filter(|n| !n.host) {
+            n.took_out.extend(took);
+        }
+    }
+
+    /// Хост: гость `from` пересел местным триггером в машину мира `vehicle` (№346) — своя копия уходит (`Remove`), её
+    /// место занял его призрак.
+    pub(super) fn net_took_in(&mut self, from: net::NetId, vehicle: i32) {
+        if !self.net.as_ref().is_some_and(|n| n.host) {
+            return;
+        }
+        let Some(super::Who::Other(i)) = self.who_of(vehicle) else { return };
+        if self.others[i].remote || self.others[i].gone {
+            return;
+        }
+        println!("сеть: {from} забрал машину {vehicle} — убираю свою");
+        self.vanish(i);
+        if let Some(s) = self.script.as_ref() {
+            s.shared.borrow_mut().world.erase(vehicle);
         }
     }
 

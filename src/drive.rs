@@ -3256,11 +3256,13 @@ impl Drive {
         let guest = self.net.as_ref().is_some_and(|n| !n.host);
         // Свой прицеп гостя — его, а не машина ИИ: не прячется (№344, #123: купленный прицеп не появлялся).
         let own_trailer = if guest { self.own_trailer() } else { None };
+        // И машина, из которой гость пересел (`left_vehicles`, №346: мод даёт минуту забрать из неё груз) — видна ему.
         for i in 0..self.others.len() {
             if self.others[i].remote {
                 continue;
             }
-            let frozen = (guest && own_trailer != Some(i)) || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
+            let left = guest && self.entity_of(Who::Other(i)).is_some_and(|id| sh.world.left_vehicles.contains(&id));
+            let frozen = (guest && own_trailer != Some(i) && !left) || self.entity_of(Who::Other(i)).and_then(|id| sh.team_of(id)).is_some_and(|t| sh.world.frozen_teams.contains(&t));
             let u = &mut self.others[i];
             if u.dead { continue }
             let invisible = self.entities.get(i + 1).copied().flatten().is_some_and(|id| sh.world.invisible.contains(&id));
@@ -11817,6 +11819,13 @@ impl Drive {
     /// машины (`Who`) перенумеровываются, реестр узнаёт новые места (`Kind::Vehicle`).
     fn swap_player(&mut self, k: usize, shared: &std::rc::Rc<std::cell::RefCell<Shared>>) {
         std::mem::swap(&mut self.player, &mut self.others[k]);
+        // Машина игрока не бывает замороженной: у гостя сети его машины ИИ заморожены (`sync_frozen`), и пересадка в
+        // одну из них местным триггером (№346) оставила бы его стоять невидимкой.
+        if self.player.frozen {
+            self.player.frozen = false;
+            self.player.hidden = self.player.script_hidden;
+            self.physics.enable_car(&self.player.car);
+        }
         if self.physics.own_active(self.player.car.body()) {
             self.physics.set_body_updating(self.player.car.body(),true);
         }
