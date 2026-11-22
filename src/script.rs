@@ -98,6 +98,14 @@ pub struct Trigger {
     /// Включён (`Activate`) из скрипта от лица другого игрока: и сам выполнится от его лица (ролик выезда
     /// `RolikExitToMap12` разворачивает машину того, кто въехал в `ToR1M2`).
     pub inherit: Option<i32>,
+    /// Скрипт пересаживает игрока (`g_Player:AddChild`, `AddPlayerNewVehicle`, `CapturePlayerVehicle`): в сети от лица
+    /// гостя его выполняет гость у себя (`Shared::forward`, решение пользователя 23.11.2026, №346).
+    pub swaps_player: bool,
+}
+
+/// Скрипт триггера пересаживает игрока (без закомментированного `--`).
+fn swaps_player(script: &str) -> bool {
+    script.lines().map(|l| l.split("--").next().unwrap_or("")).any(|l| l.contains("g_Player:AddChild") || l.contains("AddPlayerNewVehicle") || l.contains("CapturePlayerVehicle"))
 }
 
 /// Общие данные скриптов и движка: реестр объектов, триггеры, сводка.
@@ -220,6 +228,16 @@ pub struct Shared {
     /// Сеть: с прошлого раза выполнялся личный триггер (`netpersonal`, №282) — скачок своей машины от него (переезд
     /// Пешта) не сюжетный, хост не собирает к себе гостей (`Drive::net_place_host` забирает флажок).
     pub personal_ran: bool,
+    /// Хост сети: триггеры, пересаживающие игрока, дошедшие до выполнения от лица гостя, — машина гостя и имя; их
+    /// выполняет он сам (`net::Op::RunTrigger`, №346).
+    pub forward: Vec<(i32, String)>,
+    /// Гость сети: триггеры, которые он выполняет у себя (присланные хостом и включённые ими), — как личные: итог хоста
+    /// их ход не затирает (№346). Карта и имя.
+    pub local_triggers: HashSet<(String, String)>,
+    /// Выполняется местный триггер гостя: что он включит — тоже местное.
+    pub local_run: bool,
+    /// Гость: машины мира хоста, в которые он пересел местным триггером (`net::Message::Took`).
+    pub took: Vec<i32>,
     /// Сеть, хост: замечают ли локации машины других игроков («Активация триггеров гостями», пожелание #34).
     pub remote_triggers: bool,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
@@ -1052,7 +1070,12 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                 "AddChild" => f!(move |lua, (_, child): (Value, AnyUserData)| {
                     if let Handle::Entity(c) = *child.borrow::<Handle>()? {
                         let s = shared(lua);
-                        let w = &mut s.borrow_mut().world;
+                        let mut sh = s.borrow_mut();
+                        // Гость пересел местным триггером в машину мира хоста (№346): хост уберёт свою копию.
+                        if sh.local_run && sh.world.player == Some(id) && sh.world.player_vehicle() != Some(c) {
+                            sh.took.push(c);
+                        }
+                        let w = &mut sh.world;
                         w.adopt(id, c);
                         if w.player == Some(id) {
                             w.name_player_vehicle(c);
@@ -1332,7 +1355,7 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                     Ok(())
                 }),
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
-                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = __AICopy(v) end").set_name("SetVar").eval(),
+                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = __AICopy(v); if __LocalRun then __LocalVars = __LocalVars or {}; __LocalVars[k] = true end end").set_name("SetVar").eval(),
                 "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return __AIParam(t and t[k]) end").set_name("Var").eval(),
                 // Список объектов триггера (`AddTriggeredObjectID`; номера без проверки, повтор не отсекается).
                 "AddTriggeredObjectID" | "GetTriggeredObjectAmount" | "GetTriggeredObjectID" if matches!(s.borrow().world.get(id).map(|e| e.kind), Some(Kind::Trigger(_))) => {
@@ -1386,6 +1409,11 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                         let clock = sh.world.clock;
                         let seq = sh.world.event_seq();
                         let acting = sh.acting;
+                        // Гость: включённое местным триггером — тоже местное (№346).
+                        if key == "Activate" && sh.local_run {
+                            let entry = (sh.world.level_name.clone(), sh.triggers[i].name.clone());
+                            sh.local_triggers.insert(entry);
+                        }
                         let t = &mut sh.triggers[i];
                         Ok(match key.as_str() {
                             "Activate" => {
@@ -2921,6 +2949,10 @@ impl Script {
             ask: None,
             acting: None,
             personal_ran: false,
+            forward: Vec::new(),
+            local_triggers: HashSet::new(),
+            local_run: false,
+            took: Vec::new(),
             remote_triggers: true,
             passage: None,
         }));
@@ -3797,6 +3829,7 @@ impl Script {
                 since: 0,
                 acting: None,
                 inherit: None,
+                swaps_player: t.child("script").is_some_and(|s| swaps_player(&s.text)),
             };
             for e in t.children_named("event") {
                 let id = e.attr("eventid").unwrap_or("").trim().to_string();
@@ -4243,14 +4276,68 @@ impl Script {
             }
         }
         if !self.muted {
+            let due = self.forward_to_guests(due);
             self.run_triggers(due);
             return;
         }
-        // Гость сети: свои — только личные триггеры (№282).
+        // Гость сети: свои — только личные триггеры (№282) и местные (присланные хостом, №346).
         let level = self.shared.borrow().world.level_name.clone();
-        if let Some(p) = self.personal_rules(&level) {
-            self.run_triggers(due.into_iter().filter(|d| p.triggers.contains(&d.1)).collect());
+        let personal = self.personal_rules(&level);
+        let local = self.shared.borrow().local_triggers.clone();
+        self.run_triggers(due.into_iter().filter(|d| personal.is_some_and(|p| p.triggers.contains(&d.1)) || local.contains(&(level.clone(), d.1.clone()))).collect());
+    }
+
+    /// Хост сети: триггер, пересаживающий игрока, от лица гостя не выполняется здесь, а уходит гостю (решение пользователя
+    /// 23.11.2026, №346, #123: «Взять уцелевший грузовик» мода nekto пересаживал хоста). Триггер по времени у хоста
+    /// гаснет — иначе уходил бы каждый период.
+    fn forward_to_guests(&self, due: Vec<(usize, String, i32, Option<i32>)>) -> Vec<(usize, String, i32, Option<i32>)> {
+        if !self.net {
+            return due;
         }
+        let mut sh = self.shared.borrow_mut();
+        let mut keep = Vec::with_capacity(due.len());
+        for d in due {
+            let (i, acting) = (d.0, d.3);
+            match acting.filter(|_| sh.triggers.get(i).is_some_and(|t| t.swaps_player)) {
+                Some(vehicle) => {
+                    if sh.triggers[i].period.is_some() {
+                        sh.triggers[i].state = State::Off;
+                    }
+                    println!("сеть: триггер {} — гостю (машина {vehicle})", d.1);
+                    sh.forward.push((vehicle, d.1));
+                }
+                None => keep.push(d),
+            }
+        }
+        keep
+    }
+
+    /// Гость сети: выполнить у себя триггер, присланный хостом (`net::Op::RunTrigger`, №346); он и что он включит — местные.
+    pub fn run_forwarded(&mut self, name: &str) {
+        let (level, found) = {
+            let sh = self.shared.borrow();
+            (sh.world.level_name.clone(), sh.triggers.iter().position(|t| t.name == name && t.has_script).map(|i| (i, sh.triggers[i].entity)))
+        };
+        let Some((i, entity)) = found else { return };
+        println!("сеть: хост прислал триггер {name}");
+        self.shared.borrow_mut().local_triggers.insert((level, name.to_string()));
+        let before = self.shared.borrow().world.player_vehicle();
+        self.run_triggers(vec![(i, name.to_string(), entity, None)]);
+        // Прежняя машина — оставленная: видна гостю (мод даёт минуту забрать из неё груз), её части остаются объектами.
+        let mut sh = self.shared.borrow_mut();
+        if let Some(old) = before.filter(|&o| sh.world.player_vehicle() != Some(o)) {
+            sh.world.left_vehicles.insert(old);
+        }
+    }
+
+    /// Гость: идёт ли местный триггер (`local_run` и `__LocalRun` для `SetVar`).
+    fn set_local_run(&self, name: &str) {
+        let on = self.muted && {
+            let sh = self.shared.borrow();
+            sh.local_triggers.contains(&(sh.world.level_name.clone(), name.to_string()))
+        };
+        self.shared.borrow_mut().local_run = on;
+        let _ = self.lua.globals().set("__LocalRun", on);
     }
 
     /// Личные триггеры и переменные карты `level` в сетевой игре (`netpersonal`, №282); вне сети — нет.
@@ -4264,14 +4351,24 @@ impl Script {
     /// Гость сети: ход личных триггеров и значения личных переменных — до наложения итога хоста, чтобы вернуть их после.
     pub fn personal_keep(&self) -> PersonalKept {
         let level = self.shared.borrow().world.level_name.clone();
-        let Some(p) = self.personal_rules(&level) else { return PersonalKept::default() };
+        if !self.net {
+            return PersonalKept::default();
+        }
+        let p = self.personal_rules(&level);
         let sh = self.shared.borrow();
-        let triggers = sh.triggers.iter().filter(|t| p.triggers.contains(&t.name)).map(|t| (t.name.clone(), t.state, t.count, t.inherit)).collect();
+        // Местные триггеры гостя (№346) — как личные: и ход, и переменные, которые они писали (`__LocalVars`); и на
+        // карте, где личного списка нет.
+        let local = |name: &str| sh.local_triggers.contains(&(level.clone(), name.to_string()));
+        let triggers = sh.triggers.iter().filter(|t| p.is_some_and(|p| p.triggers.contains(&t.name)) || local(&t.name)).map(|t| (t.name.clone(), t.state, t.count, t.inherit)).collect();
+        let mut names: Vec<String> = p.map(|p| p.vars.iter().cloned().collect()).unwrap_or_default();
+        if let Ok(lv) = self.lua.globals().get::<Table>("__LocalVars") {
+            names.extend(lv.pairs::<String, Value>().filter_map(|kv| kv.ok().map(|(k, _)| k)));
+        }
         let mut vars = Vec::new();
         if let Ok(all) = self.lua.globals().get::<Table>("__TriggerVars") {
             for t in sh.triggers.iter() {
                 let Ok(table) = all.get::<Table>(t.entity) else { continue };
-                for name in &p.vars {
+                for name in &names {
                     if let Ok(v) = table.get::<Value>(name.as_str()) {
                         if !v.is_nil() {
                             vars.push((t.entity, name.clone(), v));
@@ -4338,6 +4435,7 @@ impl Script {
                 println!("триггер {name} (время {:.2} с)", self.shared.borrow().world.clock);
             }
             self.shared.borrow_mut().acting = acting;
+            self.set_local_run(&name);
             let was_cine = self.cine_running();
             let result = self.lua.globals().get::<Function>(format!("trigger{name}")).and_then(|f| {
                 let this = self.lua.create_userdata(Handle::Entity(entity))?;
@@ -4346,6 +4444,7 @@ impl Script {
                 Ok(thread)
             });
             self.shared.borrow_mut().acting = None;
+            self.set_local_run("");
             self.mark_personal_cine(&name, was_cine);
             match result {
                 Ok(thread) if thread.status() == mlua::ThreadStatus::Resumable => {
@@ -4387,9 +4486,11 @@ impl Script {
         let Some((thread, i, name, acting, rest)) = self.waiting.take() else { return };
         println!("окно сообщения: ответ {r}");
         self.shared.borrow_mut().acting = acting;
+        self.set_local_run(&name);
         let was_cine = self.cine_running();
         let result = thread.resume::<()>(r);
         self.shared.borrow_mut().acting = None;
+        self.set_local_run("");
         self.mark_personal_cine(&name, was_cine);
         match result {
             Ok(()) if thread.status() == mlua::ThreadStatus::Resumable => {
@@ -4961,6 +5062,71 @@ mod tests {
         assert!(sh.world.closed_gates.contains(&pesht), "ворота Пешта — как у хоста");
     }
 
+    /// №346 (#123, решение пользователя 23.11.2026): триггер, пересаживающий игрока, от лица гостя хост не выполняет, а
+    /// отдаёт гостю; гость выполняет его у себя (пересел, машина — в `took`), включённое им — местное, и итог хоста не
+    /// затирает ни его ход, ни записанную им переменную.
+    #[test]
+    fn swap_trigger_runs_at_acting_guest() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let dir = game.root.join("data/maps/r1m1");
+        let file = std::env::temp_dir().join(format!("exm_346_{}.xml", std::process::id()));
+        std::fs::write(&file, r#"<triggers>
+<trigger Name="exmSwap" active="0"><event timeout="0.001" eventid="GE_TIME_PERIOD"/><script>
+  local v = CreateNewObject{ prototypeName = "Bug01", objName = "exmVan", belong = 1100 }
+  -- g_Player:AddChild(закомментировано)
+  CapturePlayerVehicle(0, "garage")
+  g_Player:AddChild(getObj("exmVan"))
+  SetVar("exmOld", 7)
+  TActivate("exmAfter")
+  trigger:Deactivate()
+</script></trigger>
+<trigger Name="exmAfter" active="0"><event timeout="60" eventid="GE_TIME_PERIOD"/><script>trigger:Deactivate()</script></trigger>
+<trigger Name="exmPlain" active="0"><event timeout="0.001" eventid="GE_TIME_PERIOD"/><script>SetVar("exmPlain", 1) trigger:Deactivate()</script></trigger>
+</triggers>"#).unwrap();
+        let load = || {
+            let world = World::load(&game, &dir, "r1m1", 8192.0);
+            let mut s = Script::new(&game.root, world, &dir).expect("скрипты");
+            s.load_triggers(&file);
+            s
+        };
+        let (mut host, mut guest) = (load(), load());
+        host.net = true;
+        (guest.net, guest.muted) = (true, true);
+        let mut inside = HashSet::new();
+        let guest_car = 424_242;
+        {
+            let mut sh = host.shared.borrow_mut();
+            for t in sh.triggers.iter_mut().filter(|t| t.name == "exmSwap" || t.name == "exmPlain") {
+                t.state = State::Wait;
+                t.inherit = Some(guest_car);
+            }
+        }
+        let before = host.shared.borrow().world.player_vehicle();
+        host.update(0.1, &[], &mut inside);
+        {
+            let sh = host.shared.borrow();
+            assert_eq!(sh.forward, vec![(guest_car, "exmSwap".to_string())]);
+            assert_eq!(sh.world.player_vehicle(), before, "хост не пересел");
+            assert!(sh.report.fired.contains_key("exmPlain"), "обычный триггер от лица гостя — у хоста");
+            assert!(sh.triggers.iter().any(|t| t.name == "exmSwap" && t.state == State::Off), "по времени — гаснет у хоста");
+        }
+        let old = guest.shared.borrow().world.player_vehicle();
+        guest.run_forwarded("exmSwap");
+        let van = guest.shared.borrow().world.find("exmVan").expect("машина создана");
+        {
+            let sh = guest.shared.borrow();
+            assert_eq!(sh.world.player_vehicle(), Some(van), "гость пересел; ошибки {:?}", sh.report.errors);
+            assert_eq!(sh.took, vec![van]);
+            assert!(old.is_some_and(|o| sh.world.left_vehicles.contains(&o)));
+            assert!(sh.local_triggers.contains(&("r1m1".to_string(), "exmAfter".to_string())));
+        }
+        let doc = crate::worldsync::collect(&game, &host);
+        crate::worldsync::apply(&game, &guest, &doc, 0.0);
+        assert_eq!(guest.lua.load(r#"return GetVar("exmOld").AsInt"#).eval::<i64>().unwrap(), 7);
+        assert!(guest.shared.borrow().triggers.iter().any(|t| t.name == "exmAfter" && t.state != State::Off), "местный триггер гостя ждёт");
+        let _ = std::fs::remove_file(&file);
+    }
+
     /// Настоящие скрипты r4m1: выезд из Кефа создаёт нефтевоз, конец пути запускает ролик,
     /// его завершение пересаживает игрока; второй ролик возвращает личную машину.
     #[test]
@@ -5174,6 +5340,7 @@ mod tests {
                 motions: HashMap::new(),
                 chest_life: HashMap::new(),
                 part_anims: &anims,
+                debris: Vec::new(),
                 part_groups: HashMap::new(),
                 decal_ids: Vec::new(),
                 wanderers: &[],

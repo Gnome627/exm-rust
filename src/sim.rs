@@ -706,6 +706,7 @@ fn log_event(event: &net::Event, map: &str, now: f64) {
         net::Event::Place(p) => println!("сеть {now:.1} с: расстановка хоста №{}, мест {}", p.seq, p.spots.len()),
         net::Event::Ask { seq, text, .. } => println!("сеть {now:.1} с: вопрос хоста №{seq}: {text}"),
         net::Event::Answer(id, seq, r) => println!("сеть {now:.1} с: {id} ответил на №{seq}: {r}"),
+        net::Event::Took(id, v) => println!("сеть {now:.1} с: {id} пересел в машину {v}"),
         net::Event::PassCancel(id) => println!("сеть {now:.1} с: {id} отменил свой переезд"),
         net::Event::SaveRequest(seq) => println!("сеть {now:.1} с: запрос сохранения {seq}"),
         net::Event::SaveData(id, seq, data) => println!("сеть {now:.1} с: данные игрока {id} для сохранения {seq}, {} байт", data.len()),
@@ -765,6 +766,11 @@ fn after_step(drive: &mut Drive, net: Option<&mut Net>, level: &Level) {
         let (answers, cancel) = drive.net_take_answers();
         for (seq, r) in answers {
             net.session.send_answer(seq, r);
+        }
+        drive.net_collect_took();
+        for v in drive.net.as_mut().map(|n| std::mem::take(&mut n.took_out)).unwrap_or_default() {
+            println!("сеть: пересел в машину мира {v} — хосту");
+            net.session.send_took(v);
         }
         if cancel {
             net.session.send_pass_cancel();

@@ -205,6 +205,8 @@ pub struct Level {
     pub player: Option<PlayerStart>,
     /// Чужие машины, записанные в сцене: охрана баррикад, машины поселений.
     pub vehicles: Vec<PlayerStart>,
+    /// Обломки машин из сейва (`vehicleSplinter`, №338): бой возвращает их остовам.
+    pub debris: Vec<SavedDebris>,
     pub targets: Vec<Target>,
     /// Невидимые стены для машины игрока (`player_passmap.bin`, `LinkPassMapCellToCollisionCell`): клетки 16 м со
     /// значением 0 (номер по X, номер по Z). Берутся только те, что граничат с проходимыми: внутрь запретной области
@@ -283,6 +285,9 @@ pub struct PlayerStart {
     pub id: Option<i32>,
     /// Анимации частей из сейва (`PhysicBody::LoadRuntimeValues`: `AnimAction`, `CurAnimTime` в `Runtime` гнезда).
     pub anims: Vec<(String, usize, i32)>,
+    /// Действия тел из сейва (`PhysicBody::LoadRuntimeValues`: `AnimAction`, `EffectAction`): части по гнёздам и
+    /// колёса по номерам — огонь остова (№338).
+    pub actions: BodyActions,
     /// Повреждения мешей частей из сейва (`VehiclePart::LoadRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`,
     /// `JadedEffect<i>`, декали (`LoadDecalsRuntime`).
     pub groups: Vec<crate::drive::SavedGroups>,
@@ -365,6 +370,36 @@ pub fn scene_anims(obj: &xml::Element) -> Vec<(String, usize, i32)> {
             (action != 0 || ms > 0).then(|| (p.name.clone(), action.max(0) as usize, ms))
         })
         .collect()
+}
+
+/// Действия тел машины: части (гнездо → `AnimAction`, `EffectAction`) и колёса (номер → то же).
+#[derive(Clone, Debug, Default)]
+pub struct BodyActions {
+    pub parts: Vec<(String, (usize, usize))>,
+    pub wheels: Vec<(usize, (usize, usize))>,
+}
+
+/// Действия тел машины сейва (`PhysicBody::LoadRuntimeValues`): `AnimAction` и `EffectAction` в `Runtime` гнезда и
+/// колеса (`Runtime/Wheels/WheelInfo/Wheel/Runtime`; `WheelInfo` без `Id` — следующий номер, как `motion_of`).
+pub fn scene_actions(obj: &xml::Element) -> BodyActions {
+    fn pair(rt: &xml::Element) -> Option<(usize, usize)> {
+        let num = |k: &str| rt.attr(k).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).max(0) as usize;
+        let a = (num("AnimAction"), num("EffectAction"));
+        (a != (0, 0)).then_some(a)
+    }
+    let parts = obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter_map(|p| Some((p.name.clone(), pair(p.child("Runtime")?)?))).collect());
+    let mut wheels = Vec::new();
+    if let Some(ws) = obj.child("Runtime").and_then(|r| r.child("Wheels")) {
+        let mut next = 0usize;
+        for info in ws.children_named("WheelInfo") {
+            let i = info.attr("Id").and_then(|v| v.trim().parse().ok()).unwrap_or(next);
+            next = i + 1;
+            if let Some(a) = info.child("Wheel").and_then(|w| w.child("Runtime")).and_then(pair) {
+                wheels.push((i, a));
+            }
+        }
+    }
+    BodyActions { parts, wheels }
 }
 
 /// Фары из сейва (`Vehicle::LoadRuntimeValues`: `Headlights` в `Runtime`).
@@ -535,6 +570,7 @@ thread_local! {
     /// Сцены, подменяющие `dynamicscene.xml` карт (загрузка сейва: `LoadMap` со сценой из
     /// `currentmap.xml`), по папке карты.
     static SCENES: std::cell::RefCell<HashMap<PathBuf, xml::Element>> = std::cell::RefCell::new(HashMap::new());
+    static DEBRIS: std::cell::RefCell<HashMap<PathBuf, Vec<xml::Element>>> = std::cell::RefCell::new(HashMap::new());
 }
 
 /// Ключ сцены — имя папки карты (её читают и по `PATH` из `.ssl`, и как `data/maps/<карта>`).
@@ -549,16 +585,101 @@ fn scene_dir_key(map_dir: &std::path::Path) -> PathBuf {
 }
 
 /// Подменить сцену карты `map_dir` (папка с `dynamicscene.xml`); `None` — вернуть сцену карты.
+/// Обломки машин (`vehicleSplinter`) уходят из сцены в своё хранилище: реестр и расстановки их не видят, бой
+/// возвращает их остовам (`scene_debris`, №338).
 pub fn set_scene(map_dir: &std::path::Path, scene: Option<xml::Element>) {
     let key = scene_dir_key(map_dir);
+    let debris = scene.as_ref().map(|e| e.children.iter().filter(|o| is_debris(o)).cloned().collect::<Vec<_>>());
+    DEBRIS.with(|d| match debris {
+        Some(list) => {
+            d.borrow_mut().insert(key.clone(), list);
+        }
+        None => {
+            d.borrow_mut().remove(&key);
+        }
+    });
     SCENES.with(|s| match scene {
-        Some(e) => {
+        Some(mut e) => {
+            e.children.retain(|o| !is_debris(o));
             s.borrow_mut().insert(key, e);
         }
         None => {
             s.borrow_mut().remove(&key);
         }
     });
+}
+
+/// Прототип обломка части машины (`ComplexPhysicObj::_TearOffPart` → `_CreateSplinterFromSgNode`).
+pub const DEBRIS_PROTOTYPE: &str = "vehicleSplinter";
+
+fn is_debris(o: &xml::Element) -> bool {
+    o.name == "Object" && o.attr("Prototype").is_some_and(|p| p.trim().eq_ignore_ascii_case(DEBRIS_PROTOTYPE))
+}
+
+/// Обломок машины в сейве: объект `vehicleSplinter` (`DummyObject`, `_CreateSplinterFromSgNode`): место — поза
+/// модели, в `Runtime` — `ModelName`, `DeadTimer`, `AnimAction`/`EffectAction` (огонь) и свои атрибуты движка —
+/// коробка тела (`ExmCenter`, `ExmHalf` в осях модели) и масса (`ExmMass`); без них (сейв оригинала) — по прототипу.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedDebris {
+    pub model: String,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub life: f32,
+    pub anim: usize,
+    pub effect: usize,
+    pub center: Vec3,
+    pub half: Vec3,
+    pub mass: f32,
+}
+
+impl SavedDebris {
+    /// Узел объекта для сейва.
+    pub fn node(&self) -> xml::Element {
+        let v = |v: Vec3| format!("{:.3} {:.3} {:.3}", v.x, v.y, v.z);
+        let mut n = xml::Element::new("Object");
+        n.set("Prototype", DEBRIS_PROTOTYPE).set("Pos", v(self.pos)).set("Rot", format!("{:.4} {:.4} {:.4} {:.4}", self.rot.x, self.rot.y, self.rot.z, self.rot.w));
+        let rt = n.add(xml::Element::new("Runtime"));
+        rt.set("ModelName", &self.model).set("DeadTimeActive", 1).set("DeadTimer", format!("{:.3}", self.life.max(0.0)));
+        if self.anim != 0 {
+            rt.set("AnimAction", self.anim);
+        }
+        if self.effect != 0 {
+            rt.set("EffectAction", self.effect);
+        }
+        rt.set("ExmCenter", v(self.center)).set("ExmHalf", v(self.half)).set("ExmMass", format!("{:.3}", self.mass));
+        n
+    }
+
+    /// Обломок из узла сейва; без модели — нет.
+    pub fn read(o: &xml::Element) -> Option<Self> {
+        let rt = o.child("Runtime")?;
+        let model = rt.attr("ModelName").or_else(|| o.attr("ModelName")).unwrap_or("").trim().to_string();
+        let p = o.attr_floats("Pos").filter(|p| p.len() >= 3)?;
+        if model.is_empty() {
+            return None;
+        }
+        let num = |k: &str| rt.attr(k).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).max(0) as usize;
+        let vec = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
+        let active = rt.attr("DeadTimeActive").is_none_or(|v| !matches!(v.trim(), "0" | "false"));
+        Some(SavedDebris {
+            model,
+            pos: Vec3::new(p[0], p[1], p[2]),
+            rot: parse_rot(o.attr_floats("Rot")),
+            life: if active { rt.attr_f32("DeadTimer").unwrap_or(60.0).max(0.0) } else { 60.0 },
+            anim: num("AnimAction"),
+            effect: num("EffectAction"),
+            center: vec("ExmCenter").unwrap_or(Vec3::ZERO),
+            half: vec("ExmHalf").unwrap_or(Vec3::splat(0.3)).max(Vec3::splat(0.05)),
+            mass: rt.attr_f32("ExmMass").filter(|m| *m > 0.0).unwrap_or(2.0),
+        })
+    }
+}
+
+/// Обломки сцены, подменённой сейвом (`set_scene`); у своей сцены карты — нет.
+fn scene_debris(file: &std::path::Path) -> Vec<SavedDebris> {
+    let Some(dir) = file.parent() else { return Vec::new() };
+    let list = DEBRIS.with(|d| d.borrow().get(&scene_key(dir)).cloned()).unwrap_or_default();
+    list.iter().filter_map(SavedDebris::read).collect()
 }
 
 /// Сцена посещённой карты к загрузке (`CServer::LoadVisitedMap`): баррикады записанной при отъезде сцены
@@ -681,6 +802,7 @@ impl Level {
         let mut wires = Vec::new();
         let mut vehicles = Vec::new();
         let mut targets = Vec::new();
+        let debris = scene_debris(&file("SERVERDYN", "dynamicscene.xml"));
         match read_scene(game, &file("SERVERDYN", "dynamicscene.xml")) {
             Ok(scene) => {
                 collect_scene(&scene, game, &terrain, &mut placements, &mut targets);
@@ -724,6 +846,7 @@ impl Level {
             camera,
             player,
             vehicles,
+            debris,
             targets,
         })
     }
@@ -902,6 +1025,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
         headlights: headlights_of(car),
         absent_wheels: Vec::new(),
         anims: scene_anims(car),
+        actions: scene_actions(car),
         groups: scene_groups(car),
         durability: scene_durability(car),
         path: None,
@@ -924,30 +1048,36 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         }
         let pos = obj.attr_floats("Pos").filter(|p| p.len() >= 3);
         match pos {
-            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => out.push(PlayerStart {
-                prototype: proto.to_string(),
-                parts: scene_parts(obj).0,
-                health: scene_parts(obj).1,
-                wreck: wreck_of(obj),
-                headlights: headlights_of(obj),
-                absent_wheels: obj
-                    .child("Runtime")
-                    .and_then(|r| r.child("Wheels"))
-                    .map_or(Vec::new(), |w| w.children_named("WheelInfo").filter(|i| i.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).filter_map(|i| i.attr("Id")?.trim().parse().ok()).collect()),
-                absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
-                id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
-                anims: scene_anims(obj),
-                groups: scene_groups(obj),
-                durability: scene_durability(obj),
-                path: ext_path_of(obj),
-                motion: motion_of(obj),
-                name: obj.attr("Name").unwrap_or("").to_string(),
-                belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
-                pos: Vec3::new(p[0], p[1], p[2]),
-                rot: parse_rot(obj.attr_floats("Rot")),
-            }),
+            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => out.push(vehicle_start(obj, proto, &p)),
             _ => collect_vehicles(obj, game, out),
         }
+    }
+}
+
+/// Машина сцены или сейва по своему узлу (`Vehicle::LoadFromXML`): части, здоровье, гибель, ход, повреждения.
+pub fn vehicle_start(obj: &xml::Element, proto: &str, p: &[f32]) -> PlayerStart {
+    PlayerStart {
+        prototype: proto.to_string(),
+        parts: scene_parts(obj).0,
+        health: scene_parts(obj).1,
+        wreck: wreck_of(obj),
+        headlights: headlights_of(obj),
+        absent_wheels: obj
+            .child("Runtime")
+            .and_then(|r| r.child("Wheels"))
+            .map_or(Vec::new(), |w| w.children_named("WheelInfo").filter(|i| i.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).filter_map(|i| i.attr("Id")?.trim().parse().ok()).collect()),
+        absent: obj.child("Parts").map_or(Vec::new(), |ps| ps.children.iter().filter(|p| !p.name.eq_ignore_ascii_case("Part") && p.attr("present").is_some_and(|v| matches!(v.trim(), "0" | "no" | "false"))).map(|p| p.name.clone()).collect()),
+        id: obj.attr("ObjectId").and_then(|v| v.trim().parse().ok()),
+        anims: scene_anims(obj),
+        actions: scene_actions(obj),
+        groups: scene_groups(obj),
+        durability: scene_durability(obj),
+        path: ext_path_of(obj),
+        motion: motion_of(obj),
+        name: obj.attr("Name").unwrap_or("").to_string(),
+        belong: obj.attr("Belong").and_then(|b| b.trim().parse().ok()).unwrap_or(-1),
+        pos: Vec3::new(p[0], p[1], p[2]),
+        rot: parse_rot(obj.attr_floats("Rot")),
     }
 }
 
@@ -1186,6 +1316,37 @@ mod tests {
         assert_eq!((pos, lin, ang), (Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(-40.0, 0.0, 0.0)));
         let still = xml::parse(r#"<Object Prototype="Bug01"><Runtime Headlights="1"/></Object>"#).unwrap();
         assert!(motion_of(&still).is_none());
+    }
+    /// Обломок и огонь остова в сейве (№338, #124): обломок `vehicleSplinter` записывается и читается без потерь,
+    /// сцена сейва отдаёт его не реестру, а в `scene_debris`; `AnimAction`/`EffectAction` гнёзд и колёс читаются.
+    #[test]
+    fn wreck_debris_and_fire_roundtrip() {
+        let d = SavedDebris { model: "sml3Cab01".into(), pos: Vec3::new(1.0, 2.0, 3.0), rot: Quat::IDENTITY, life: 41.5, anim: 8, effect: 9, center: Vec3::new(0.0, 0.5, 0.0), half: Vec3::new(1.0, 0.5, 2.0), mass: 12.0 };
+        let node = d.node();
+        assert_eq!(SavedDebris::read(&node), Some(d.clone()));
+        // Сейв оригинала: без своих атрибутов — коробка и масса по умолчанию, огонь и срок — свои.
+        let vanilla = xml::parse(r#"<Object Prototype="vehicleSplinter" Pos="5 6 7"><Runtime ModelName="w.gam" DeadTimeActive="1" DeadTimer="12.0" EffectAction="8"/></Object>"#).unwrap();
+        let v = SavedDebris::read(&vanilla).unwrap();
+        assert_eq!((v.life, v.effect, v.mass), (12.0, 8, 2.0));
+        let dir = std::env::temp_dir().join("exm_test_338_scene");
+        let mut scene = xml::Element::new("DynamicScene");
+        scene.children.push(node);
+        scene.children.push(xml::parse(r#"<Object Prototype="Bug01" Pos="0 0 0"/>"#).unwrap());
+        set_scene(&dir, Some(scene));
+        let file = map_file(&dir, "dynamicscene.xml");
+        let kept = read_scene_raw(&file).unwrap();
+        assert_eq!(kept.children.len(), 1, "обломок не должен попасть в реестр");
+        assert_eq!(scene_debris(&file), vec![d]);
+        set_scene(&dir, None);
+        assert!(scene_debris(&file).is_empty());
+        let car = xml::parse(
+            r#"<Object Prototype="Sml301"><Parts><CABIN present="1"><Runtime AnimAction="8" EffectAction="9"/></CABIN><BASKET present="1"><Runtime MpHealth0="1"/></BASKET></Parts>
+            <Runtime TimeAfterDeath="3"><Wheels><WheelInfo Id="0" present="1"><Wheel><Runtime AnimAction="9" EffectAction="9"/></Wheel></WheelInfo><WheelInfo present="0"/><WheelInfo present="1"><Wheel><Runtime EffectAction="8"/></Wheel></WheelInfo></Wheels></Runtime></Object>"#,
+        )
+        .unwrap();
+        let a = scene_actions(&car);
+        assert_eq!(a.parts, vec![("CABIN".to_string(), (8, 9))]);
+        assert_eq!(a.wheels, vec![(0, (9, 9)), (2, (0, 8))]);
     }
     /// Машина сейва с нулём здоровья шасси — остов, а бессмертная (`ImmortalMode`) — живая (№169); записанная
     /// гибель (`TimeAfterDeath`) — остов и у бессмертной.

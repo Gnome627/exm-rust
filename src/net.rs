@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 24;
+pub const VERSION: u16 = 26;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -169,6 +169,9 @@ pub struct Outfit {
     pub skin: i32,
     /// Имя машины в мире владельца (`object_names.xml` знает уникальных — «Бандит Гриша»): окну сведений о цели.
     pub name: String,
+    /// Прицеп на сцепке: ключ тягача у того же владельца (протокол 25, №345/№347, #123). Призрак прицепа не бьётся о
+    /// призрак тягача и не цель — как прицеп у оригинала (`InfoCone`, пространство тягача).
+    pub towed_by: Option<u32>,
 }
 
 impl Outfit {
@@ -253,6 +256,8 @@ pub struct Damage {
 /// гостя по ним идёт ему.
 pub const TURRET_KEY: u32 = 1 << 30;
 pub const ARM_LOAD_KEY: u32 = 1 << 29;
+/// Ключ позы, снаряжения и урона прицепа игрока-гостя (у хоста прицеп — машина ИИ со своим ключом `номер + 1`), №344.
+pub const TRAILER_KEY: u32 = 1 << 28;
 
 /// Турелей в `Turrets` не больше стольких (рядом с гостями их единицы).
 pub const MAX_TURRETS: usize = 64;
@@ -349,6 +354,8 @@ pub enum Op {
     ArmState { id: i32, dir: [f32; 3], action: u16, elapsed: i32, exploded: u32, load: i32 },
     PlatformState { id: i32, pos: [f32; 3], rot: [f32; 4], action: u16, elapsed: i32, stage: i32, dead: bool },
     BossBar { status: Option<(String, String, f32, f32)> },
+    /// Триггер, пересаживающий игрока, от лица гостя `to` — выполняет он сам (протокол 26, №346).
+    RunTrigger { to: NetId, name: String },
 }
 
 /// Объект, который скрипт хоста поставил в мир (пустышка, узел, фонарь, ломаемый объект, человек катсцены).
@@ -431,6 +438,8 @@ pub enum Message {
     Ask { to: NetId, seq: u32, text: String, buttons: u32 },
     /// Гость: ответ на вопрос `seq` (номер кнопки) — хосту с повторами.
     Answer { seq: u32, r: i32 },
+    /// Гость пересел местным триггером в машину мира хоста (номер объекта): хост убирает свою (протокол 26, №346).
+    Took { vehicle: i32 },
     /// Гость: начатый им переезд отменён (Esc) — хосту с повторами.
     PassCancel,
     /// Подготовка общего сохранения и ответ гостя с его личными данными.
@@ -479,6 +488,7 @@ const T_SAVE_RELEASE: u8 = 35;
 const T_SAVE_RELEASE_ACK: u8 = 36;
 const T_TRADE_ACK: u8 = 37;
 const T_DAMAGE_ACK: u8 = 38;
+const T_TOOK: u8 = 39;
 
 /// Свойств одной части в `Outfit`, групп мешей и дымов в `Wear` — не больше стольких.
 const MAX_PROPS: usize = 40;
@@ -506,6 +516,7 @@ const OP_BOSS_INDICATOR: u8 = 15;
 const OP_ARM_STATE: u8 = 16;
 const OP_PLATFORM_STATE: u8 = 17;
 const OP_BOSS_BAR: u8 = 18;
+const OP_RUN_TRIGGER: u8 = 19;
 
 /// Пакет действий скриптов — не больше стольких байт (и действий), чтобы пройти без дробления.
 const OPS_BYTES: usize = 1100;
@@ -682,6 +693,7 @@ impl Out {
                 self.u8(OP_BOSS_BAR); self.u8(status.is_some() as u8);
                 if let Some((prototype, name, cur, max)) = status { self.str(prototype); self.str(name); self.f32(*cur); self.f32(*max); }
             }
+            Op::RunTrigger { to, name } => { self.u8(OP_RUN_TRIGGER); self.id(*to); self.str(name); }
         }
     }
     fn player(&mut self, p: &PlayerInfo) {
@@ -803,6 +815,7 @@ impl<'a> In<'a> {
             OP_BOSS_INDICATOR => Op::BossIndicator { id: self.i32()? },
             OP_ARM_STATE => Op::ArmState { id: self.i32()?, dir: self.f32s()?, action: self.u16()?, elapsed: self.i32()?, exploded: self.u32()?, load: self.i32()? },
             OP_PLATFORM_STATE => Op::PlatformState { id: self.i32()?, pos: self.f32s()?, rot: self.f32s()?, action: self.u16()?, elapsed: self.i32()?, stage: self.i32()?, dead: self.flag()? },
+            OP_RUN_TRIGGER => Op::RunTrigger { to: self.id()?, name: self.str()? },
             OP_BOSS_BAR => Op::BossBar { status: if self.flag()? { Some((self.str()?, self.str()?, self.f32()?, self.f32()?)) } else { None } },
             _ => return None,
         })
@@ -897,6 +910,7 @@ impl Message {
                 }
                 o.i32(f.skin);
                 o.str(&f.name);
+                o.u32(f.towed_by.unwrap_or(u32::MAX));
                 o.0
             }
             Message::Wear(w) => {
@@ -1126,6 +1140,11 @@ impl Message {
                 o.u32(*buttons);
                 o.0
             }
+            Message::Took { vehicle } => {
+                let mut o = Out::new(T_TOOK);
+                o.i32(*vehicle);
+                o.0
+            }
             Message::Answer { seq, r } => {
                 let mut o = Out::new(T_ANSWER);
                 o.u32(*seq);
@@ -1247,7 +1266,8 @@ impl Message {
                     props.push((slot, values));
                 }
                 let (skin, name) = (i.i32()?, i.str()?);
-                Message::Outfit(Outfit { id, key, entity, proto, parts, props, skin, name })
+                let towed_by = Some(i.u32()?).filter(|&k| k != u32::MAX);
+                Message::Outfit(Outfit { id, key, entity, proto, parts, props, skin, name, towed_by })
             }
             T_WEAR => {
                 let id = i.id()?;
@@ -1433,6 +1453,7 @@ impl Message {
             T_BROKE => Message::Broke { index: i.u32()?, removed: i.flag()? },
             T_ASK => Message::Ask { to: i.id()?, seq: i.u32()?, text: i.text()?, buttons: i.u32()? },
             T_ANSWER => Message::Answer { seq: i.u32()?, r: i.i32()? },
+            T_TOOK => Message::Took { vehicle: i.i32()? },
             T_PASS_CANCEL => Message::PassCancel,
             T_SAVE_REQUEST => Message::SaveRequest { epoch: i.u32()?, seq: i.u32()?, loading: i.flag()? },
             T_SAVE_ACK => Message::SaveAck { epoch: i.u32()?, seq: i.u32()? },
@@ -1522,6 +1543,8 @@ pub enum Event {
     Ask { seq: u32, text: String, buttons: u32 },
     /// Хост: ответ гостя на вопрос `seq`.
     Answer(NetId, u32, i32),
+    /// Хост: гость пересел местным триггером в машину мира (её номер), №346.
+    Took(NetId, i32),
     /// Хост: гость отменил начатый им переезд.
     PassCancel(NetId),
     SaveRequest(u32),
@@ -1954,6 +1977,13 @@ impl Session {
     pub fn send_answer(&mut self, seq: u32, r: i32) {
         if let (false, Some(to)) = (self.host, self.host_addr) {
             self.send_repeated(to, &Message::Answer { seq, r }, Instant::now());
+        }
+    }
+
+    /// Гость: пересел местным триггером в машину мира хоста — с повторами (№346).
+    pub fn send_took(&mut self, vehicle: i32) {
+        if let (false, Some(to)) = (self.host, self.host_addr) {
+            self.send_repeated(to, &Message::Took { vehicle }, Instant::now());
         }
     }
 
@@ -2396,9 +2426,10 @@ impl Session {
             Message::Pose(mut pose) => {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
-                // Владелец — тот, с чьего адреса пришло, а не то, что написано в пакете; у клиента машина одна — своя.
+                // Владелец — тот, с чьего адреса пришло, а не то, что написано в пакете; у клиента машина одна — своя (и
+                // её прицеп, `TRAILER_KEY`, №344).
                 pose.id = self.peers[i].info.id;
-                if pose.key != 0 || !self.fresh(&pose) {
+                if (pose.key != 0 && pose.key != TRAILER_KEY) || !self.fresh(&pose) {
                     return;
                 }
                 let data = Message::Pose(pose.clone()).encode();
@@ -2414,7 +2445,7 @@ impl Session {
                 self.peers[i].heard = now;
                 f.id = self.peers[i].info.id;
                 f.entity = -1;
-                if f.key != 0 {
+                if f.key != 0 && f.key != TRAILER_KEY {
                     return;
                 }
                 let data = Message::Outfit(f.clone()).encode();
@@ -2530,6 +2561,11 @@ impl Session {
                 let Some(i) = self.peer_by_addr(from) else { return };
                 self.peers[i].heard = now;
                 events.push(Event::Answer(self.peers[i].info.id, seq, r));
+            }
+            Message::Took { vehicle } => {
+                let Some(i) = self.peer_by_addr(from) else { return };
+                self.peers[i].heard = now;
+                events.push(Event::Took(self.peers[i].info.id, vehicle));
             }
             Message::PassCancel => {
                 let Some(i) = self.peer_by_addr(from) else { return };
@@ -2815,7 +2851,7 @@ impl Session {
                     events.push(Event::Ask { seq, text, buttons });
                 }
             }
-            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } | Message::OpsAck { .. } | Message::Broke { .. } | Message::Answer { .. } | Message::PassCancel | Message::SavePart { .. } | Message::SaveReleaseAck { .. } => {}
+            Message::Ping | Message::Hello { .. } | Message::SnapReq { .. } | Message::SnapGet { .. } | Message::WorldAck { .. } | Message::Trade { .. } | Message::BusyReq { .. } | Message::OpsAck { .. } | Message::Broke { .. } | Message::Answer { .. } | Message::Took { .. } | Message::PassCancel | Message::SavePart { .. } | Message::SaveReleaseAck { .. } => {}
         }
     }
 
@@ -2933,8 +2969,8 @@ mod tests {
             Message::Left(info(3, "Новый", "NEW3")),
             Message::Ping,
             Message::Bye,
-            Message::Outfit(Outfit { id: id("AB12"), key: 3, entity: 42, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])], skin: 2, name: "BanditCar1".into() }),
-            Message::Outfit(Outfit { id: id("AB12"), key: 0, entity: -1, proto: String::new(), parts: vec![], props: vec![], skin: -1, name: String::new() }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 3, entity: 42, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])], skin: 2, name: "BanditCar1".into(), towed_by: Some(7) }),
+            Message::Outfit(Outfit { id: id("AB12"), key: 0, entity: -1, proto: String::new(), parts: vec![], props: vec![], skin: -1, name: String::new(), towed_by: None }),
             Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])], dents: vec![[120, -350, 2100, 0, 0, -40, 600, 800]] }] }),
             Message::Damage(Damage { epoch: 2, from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]), decal: Some(3) }),
             Message::DamageAck { epoch: 2, seq: 77 },
@@ -2981,6 +3017,7 @@ mod tests {
             Message::PassWait(PassWait { map: "r1m2".into(), pos: [1.0, 2.0, 3.0], radius: 40.0, ready: vec![id("AB12")], go: false, initiator: Some(id("GST1")) }),
             Message::Ask { to: id("GST1"), seq: 7, text: "Выехать?".into(), buttons: 3 },
             Message::Answer { seq: 7, r: 1 },
+            Message::Took { vehicle: 4242 },
             Message::PassCancel,
             Message::SaveRequest { epoch: 3, seq: 4, loading: true },
             Message::SaveAck { epoch: 3, seq: 4 },
@@ -3245,7 +3282,7 @@ mod tests {
         pump(&mut [&mut host, &mut a, &mut b], 100);
 
         // Снаряжение Анны видят хост и Борис; машины ИИ (ключ не 0) от клиента хост не пересылает.
-        let f = Outfit { id: id("XXXX"), key: 0, entity: -1, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 50.0)])], skin: 1, name: String::new() };
+        let f = Outfit { id: id("XXXX"), key: 0, entity: -1, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 50.0)])], skin: 1, name: String::new(), towed_by: None };
         a.send_outfit(&f);
         a.send_outfit(&Outfit { key: 5, ..f.clone() });
         a.send_pose(&Pose { key: 5, ..pose("ANNA", 3) });
