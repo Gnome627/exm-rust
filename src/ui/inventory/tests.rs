@@ -127,7 +127,7 @@ fn trades_keep_gadget_reload_consistent() {
             }
             if variant & 2 == 2 {
                 let who = w.host();
-                assert!(crate::garage::trade_buy(&game, w, who, &t).is_ok(), "{what}");
+                assert!(crate::garage::trade_buy(&game, w, &mut crate::combat::Rand::new(1), who, &t).is_ok(), "{what}");
                 check(w, &guns, &format!("{what} покупка"));
                 // Купленное — снять орудия в кузов.
                 let car = w.player_vehicle().unwrap();
@@ -321,7 +321,7 @@ fn tex_ural_trade_fuzz() {
             7 => match trade.take() {
                 Some(t) => {
                     let who = w.host();
-                    let ok = crate::garage::trade_buy(&game, w, who, &t);
+                    let ok = crate::garage::trade_buy(&game, w, &mut crate::combat::Rand::new(1), who, &t);
                     if ok.is_err() {
                         trade = Some(t);
                     }

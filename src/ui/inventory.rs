@@ -2515,7 +2515,10 @@ impl Inventory {
                         key => key,
                     }
                 };
-                let t = crate::garage::start_trade(game, &mut script.shared.borrow_mut().world, b, obj, v);
+                let mut t = crate::garage::start_trade(game, &mut script.shared.borrow_mut().world, b, obj, v);
+                if let Some(t) = t.as_mut() {
+                    t.shop = self.shop_building;
+                }
                 if t.is_some() {
                     let mut sh = script.shared.borrow_mut();
                     sh.net_shop.trading = Some(b);
@@ -2655,7 +2658,10 @@ impl Inventory {
     fn trade_buy(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let (Some(script), Some(t)) = (drive.script.as_ref(), self.trade.take()) else { return };
         let who = script.shared.borrow().world.host();
-        let done = crate::garage::trade_buy(game, &mut script.shared.borrow_mut().world, who, &t);
+        let done = {
+            let sh = &mut *script.shared.borrow_mut();
+            crate::garage::trade_buy(game, &mut sh.world, &mut sh.rand, who, &t)
+        };
         match done {
             Ok(()) => {
                 println!("мастерская: куплено");

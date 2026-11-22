@@ -784,19 +784,25 @@ pub fn buy_from_player(game: &Game, world: &mut World, rand: &mut Rand, who: i32
     if price >= 0 {
         world.add_money(who, price as i64);
     }
-    let proto = world.get(obj).map(|e| e.prototype.clone()).unwrap_or_default();
-    if game.prototype_attr(&proto, "Class") == Some("Ware") {
-        if world.shops[&shop].article(game, &proto).is_none() {
-            // Товара нет в списке — город заводит его (`AddArticle`).
-            let a = Article::new(game, &proto, rand);
-            world.shops.get_mut(&shop).unwrap().add(game, a);
-        }
-        if let Some(a) = world.shops.get_mut(&shop).and_then(|s| s.article_mut(game, &proto)) {
-            a.amount += 1;
-        }
-    }
+    buy_article(game, world, rand, shop, obj);
     world.remove(obj);
     true
+}
+
+/// Товар — на склад города (`Workshop::BuyArticle`): нет его в списке — город заводит (`AddArticle`), и единицей
+/// больше. Не товар (класс не `Ware`) — ничего. Сам предмет убирает вызывающий.
+pub fn buy_article(game: &Game, world: &mut World, rand: &mut Rand, shop: i32, obj: i32) {
+    let proto = world.get(obj).map(|e| e.prototype.clone()).unwrap_or_default();
+    if game.prototype_attr(&proto, "Class") != Some("Ware") || !world.shops.contains_key(&shop) {
+        return;
+    }
+    if world.shops[&shop].article(game, &proto).is_none() {
+        let a = Article::new(game, &proto, rand);
+        world.shops.get_mut(&shop).unwrap().add(game, a);
+    }
+    if let Some(a) = world.shops.get_mut(&shop).and_then(|s| s.article_mut(game, &proto)) {
+        a.amount += 1;
+    }
 }
 
 #[cfg(test)]
