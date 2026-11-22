@@ -987,7 +987,7 @@ impl World {
                 if let (Some(p), Some(slot)) = (parent, obj.attr("SlotNum").and_then(|v| v.trim().parse::<i32>().ok()).filter(|&s| s >= 0)) {
                     if matches!(self.entities.get(p as usize).map(|e| &e.kind), Some(Kind::Vehicle(_))) {
                         self.gadgets.entry(p).or_default().insert(slot, id);
-                        if !self.from_save {
+                        if !self.from_save || obj.attr(crate::netsave::FRESH_GADGET).is_some() {
                             crate::gadgets::apply_loaded(self, p, id);
                         }
                     }

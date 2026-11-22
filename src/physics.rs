@@ -2780,6 +2780,13 @@ impl Physics {
         self.set_space(trailer.body, self.spaces.get(&tractor.body).copied().unwrap_or(tractor.body));
     }
 
+    /// Призрак прицепа в сети (№345, №347): «на сцепке» у призрака тягача без шарнира — оба тела ведут позы владельца;
+    /// пространство тягача — друг о друга не бьются, как прицеп у оригинала. Снимается `detach_trailer`.
+    pub fn ghost_tow(&mut self, tractor: &Car, trailer: &mut Car) {
+        trailer.towed_by = Some(tractor.body);
+        self.set_space(trailer.body, self.spaces.get(&tractor.body).copied().unwrap_or(tractor.body));
+    }
+
     /// Корпус и колёса машины — в пространство `space`.
     fn set_space(&mut self, chassis: RigidBodyHandle, space: RigidBodyHandle) {
         for b in std::iter::once(chassis).chain(self.wheel_bodies(chassis)) {
