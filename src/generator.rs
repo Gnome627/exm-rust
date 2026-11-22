@@ -191,6 +191,19 @@ pub fn can_attach(game: &Game, slots: &[Slot], parts: &HashMap<String, String>, 
     can_attach_by(slots, parts, slot, |proto| load_points(game, proto))
 }
 
+/// `Vehicle::_ValidateVehicleParts` машины ИИ (после `SetPartByName(CABIN|BASKET)`): части, которым на новой кабине или
+/// кузове не на чем стоять, удаляются — гнёзда по порядку имён (`m_vehicleParts` — `std::map`). Без этого орудие
+/// умолчания прототипа оставалось в гнезде кабины без точки крепления и вставало внутрь кабины (№342, #123, мод nekto).
+pub fn validate_parts(game: &Game, slots: &[Slot], parts: &mut HashMap<String, String>) {
+    let mut names: Vec<String> = parts.keys().filter(|n| slots.iter().any(|s| s.id == **n)).cloned().collect();
+    names.sort();
+    for name in names {
+        if !can_attach(game, slots, parts, &name) {
+            parts.remove(&name);
+        }
+    }
+}
+
 /// Точки крепления прототипа части (`LoadPoints`, разделители `Tokenize`).
 pub fn load_points(game: &Game, proto: &str) -> Vec<String> {
     game.prototype_attr(proto, "LoadPoints").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect()
@@ -340,6 +353,7 @@ impl Catalog {
             parts.insert("CABIN".into(), c);
         }
         let s = slots(game, proto);
+        validate_parts(game, &s, parts);
         let mut free = group.gun_slots.clone();
         let mut money = guns * desired;
         while money > 0.0 && !free.is_empty() {
@@ -512,6 +526,27 @@ impl Wanderers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// №342 (#123): кабина без точки `LP_SML01` (`molokovozCab01`, у неё `LoadPoints` нет) — орудие умолчания прототипа
+    /// в гнезде кабины снимается (`_ValidateVehicleParts`), орудие кузова остаётся.
+    #[test]
+    fn changed_cabin_drops_unattachable_guns() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let s = slots(&game, "Molokovoz01");
+        let mut parts: HashMap<String, String> = default_parts(&game, "Molokovoz01");
+        parts.insert("CABIN".into(), "molokovozCab01".into());
+        parts.insert("CABIN_SMALL_GUN".into(), "storm01".into());
+        parts.insert("BASKET".into(), "molokovozCargo01".into());
+        parts.insert("BASKET_SMALL_GUN_0".into(), "storm01".into());
+        validate_parts(&game, &s, &mut parts);
+        assert!(!parts.contains_key("CABIN_SMALL_GUN"), "{parts:?}");
+        assert_eq!(parts.get("BASKET_SMALL_GUN_0").map(String::as_str), Some("storm01"));
+        assert!(parts.contains_key("CABIN") && parts.contains_key("CHASSIS"));
+        parts.insert("CABIN".into(), "molokovozCab03".into());
+        parts.insert("CABIN_SMALL_GUN".into(), "storm01".into());
+        validate_parts(&game, &s, &mut parts);
+        assert!(parts.contains_key("CABIN_SMALL_GUN"));
+    }
 
     #[test]
     fn gang_generator_arms_vehicles() {
