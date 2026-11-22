@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.15.15";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.15.16";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -4040,7 +4040,7 @@ fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
     let sh = script.shared.borrow();
     let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
     println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new(), durability: Vec::new(), path: None, motion: None })
+    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), actions: Default::default(), groups: Vec::new(), durability: Vec::new(), path: None, motion: None })
 }
 
 /// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
@@ -4078,7 +4078,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     if level.player.is_none() {
         if let Some(p) = carry.passed.as_ref() {
             let car = p.entities.iter().find(|e| matches!(e.kind, world::Kind::Vehicle(_)) && e.parent == Some(p.player));
-            level.player = car.map(|e| level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), groups: Vec::new(), durability: Vec::new(), path: None, motion: None });
+            level.player = car.map(|e| level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), actions: Default::default(), groups: Vec::new(), durability: Vec::new(), path: None, motion: None });
         }
     }
     *renderer = renderer.for_level(game, &level, fog)?;

@@ -271,6 +271,11 @@ pub struct UnitState {
     pub health: f32,
     pub wreck: Option<(f32, usize, usize)>,
     pub gone: bool,
+    /// `AnimAction` и `EffectAction` частей по гнёздам (`PhysicBody::SaveRuntimeValues`, пишутся не нулевые): огонь
+    /// и анимация гибели остова (№338, #124).
+    pub actions: Vec<(String, (usize, usize))>,
+    /// То же у колёс по порядку (`Wheel` в `WheelInfo`).
+    pub wheel_actions: Vec<(usize, usize)>,
 }
 
 /// Босс в бою (`Boss03::SaveRuntimeValues`): его логика и части — гнездо, прототип, на месте ли, прочность.
@@ -333,6 +338,8 @@ pub struct Snapshot<'a> {
     pub chest_life: HashMap<i32, f32>,
     /// Анимации орудий машин боя (`PhysicBody::SaveRuntimeValues`): номер машины → гнездо, действие, сколько сыграно.
     pub part_anims: &'a HashMap<i32, Vec<(String, usize, i32)>>,
+    /// Обломки машин (оторванные части и колёса): корневые объекты `vehicleSplinter` (№338, #124).
+    pub debris: Vec<crate::level::SavedDebris>,
     /// Повреждения мешей частей машин боя (`VehiclePart::SaveRuntimeValues`): гнездо, `MpHealth<i>`, `Cfg`.
     pub part_groups: HashMap<i32, Vec<(String, Vec<f32>, usize, crate::breakage::Jaded, crate::decals::Saved, crate::deform::Dents)>>,
     /// Номера видов декалей (`DynamicScene::m_decalsNames`) для `Id` в `<Decals>`.
@@ -386,6 +393,16 @@ fn write_anim(s: &Snapshot, vehicle: i32, slot: &str, rt: &mut Element) {
         }
         // Вмятины (`deform.rs`, своё — оригинал узел не читает).
         crate::deform::write(dents, rt);
+    }
+    // Действия тела (`m_animAction`, `m_effectAction`): у остова — гибель; у орудия анимацию пишет его узел ниже.
+    let actions = s.unit_parts.get(&vehicle).and_then(|u| u.actions.iter().find(|(p, _)| p.eq_ignore_ascii_case(slot))).map(|&(_, a)| a);
+    if let Some((anim, effect)) = actions {
+        if anim != 0 {
+            rt.set("AnimAction", anim);
+        }
+        if effect != 0 {
+            rt.set("EffectAction", effect);
+        }
     }
     let Some(&(_, action, ms)) = s.part_anims.get(&vehicle).and_then(|a| a.iter().find(|(p, _, _)| p.eq_ignore_ascii_case(slot))) else { return };
     if action != 0 {
@@ -620,6 +637,15 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             }
             if fast(ang) {
                 wrt.set("AngularVelocity", fmt_vec(ang));
+            }
+            // Колесо — тело (`PhysicBody::SaveRuntimeValues`): действие гибели остова.
+            if let Some(&(anim, effect)) = s.unit_parts.get(&id).and_then(|u| u.wheel_actions.get(i)) {
+                if anim != 0 {
+                    wrt.set("AnimAction", anim);
+                }
+                if effect != 0 {
+                    wrt.set("EffectAction", effect);
+                }
             }
         }
     }
@@ -1018,6 +1044,13 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
             for (age, pos) in items {
                 list.add(Element::new("Item")).set("Position", fmt_vec(*pos)).set("Time", format!("{:.3}", s.time_diff - age));
             }
+        }
+        // Обломки машин (`vehicleSplinter`: корневые объекты, `ObjContainer::SaveToXml`), №338.
+        for debris in &s.debris {
+            let mut o = debris.node();
+            o.set("ObjectId", last);
+            last += 1;
+            d.children.push(o);
         }
     }
     d.set("LastId", last);

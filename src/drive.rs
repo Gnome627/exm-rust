@@ -552,6 +552,9 @@ struct Piece {
     /// эффектов (`SetNodeAnimAction`).
     effects: Option<Vec<usize>>,
     anim: Option<usize>,
+    /// `m_animAction` и `m_effectAction` тела (`PhysicBody`): их ставит гибель (`SetNodeAnimAction`,
+    /// `SetNodeEffectAction`, `SetNodeAction`), сейв пишет `AnimAction`/`EffectAction` — огонь остова (№338, #124).
+    saved_actions: (usize, usize),
     /// `SetAnimationStopped`, ждущий рендера.
     stop: Option<bool>,
     /// Здоровье групп мешей и их варианты (`m_modelParts`; `None` — ещё не заведены или групп нет).
@@ -813,6 +816,7 @@ impl Unit {
             action: None,
             effects: None,
             anim: None,
+            saved_actions: (0, 0),
             groups: None,
             jaded_keys: Vec::new(),
             decals: Vec::new(),
@@ -1099,6 +1103,35 @@ impl Unit {
         }
     }
 
+    /// Действия тел из сейва (`PhysicBody::LoadRuntimeValues`: `SetNodeAnimAction(AnimAction, true)`, потом
+    /// `SetNodeEffectAction(EffectAction)`): у остова — огонь и анимация гибели частей и колёс (№338, #124).
+    fn load_actions(&mut self, saved: &crate::level::BodyActions) {
+        let apply = |p: &mut Piece, (anim, effect): (usize, usize)| {
+            if !p.attached() {
+                return;
+            }
+            if anim != 0 {
+                p.anim = Some(anim);
+            }
+            if effect != 0 {
+                p.effects = Some(vec![effect]);
+            }
+            p.saved_actions = (anim, effect);
+        };
+        for (slot, a) in &saved.parts {
+            for p in self.parts.iter_mut().filter(|p| p.role != Role::Detail && p.slot.eq_ignore_ascii_case(slot)) {
+                apply(p, *a);
+            }
+        }
+        // Колесо гибель играет `SetNodeAction` (анимация и эффекты одним действием) — так же.
+        for &(i, (anim, effect)) in &saved.wheels {
+            if let Some(w) = self.wheels.get_mut(i).filter(|w| w.attached()) {
+                w.action = Some(if effect != 0 { effect } else { anim });
+                w.saved_actions = (anim, effect);
+            }
+        }
+    }
+
     /// Повреждения мешей из сейва (`MpHealth<i>`, `Cfg`): здоровье групп и варианты.
     /// Прочность частей из сейва (`level::scene_durability`): наибольшая, потом текущая; у составного орудия — поровну
     /// половинкам (сейв пишет сумму, `CompoundVehiclePart::GetDurability`).
@@ -1235,8 +1268,10 @@ impl Unit {
                     if self.parts[i].role == Role::Detail || !self.parts[i].attached() || (i == root && root != 0) {
                         continue;
                     }
-                    self.parts[i].effects = Some(vec![death_action(seed)]);
+                    let d = death_action(seed);
+                    self.parts[i].effects = Some(vec![d]);
                     self.parts[i].anim = Some(crate::anim::DEATH1);
+                    self.parts[i].saved_actions = (crate::anim::DEATH1, d);
                 }
                 if root != 0 && self.parts[root].attached() {
                     if coin(seed) {
@@ -1253,7 +1288,9 @@ impl Unit {
                     if coin(seed) {
                         self.shed_wheel(physics, i, Some(death.flow_wheel_velocity), chassis, seed);
                     } else {
-                        self.wheels[i].action = Some(death_action(seed));
+                        let d = death_action(seed);
+                        self.wheels[i].action = Some(d);
+                        self.wheels[i].saved_actions = (d, d);
                     }
                 }
                 self.shed_orphans(physics, death.flow_wheel_velocity, chassis, seed);
@@ -1263,8 +1300,10 @@ impl Unit {
                 // Сгорает целиком: все части и колёса играют гибель.
                 for i in 0..self.parts.len() {
                     if self.parts[i].role != Role::Detail && self.parts[i].attached() {
-                        self.parts[i].effects = Some(vec![death_action(seed)]);
+                        let d = death_action(seed);
+                        self.parts[i].effects = Some(vec![d]);
                         self.parts[i].anim = Some(crate::anim::DEATH1);
+                        self.parts[i].saved_actions = (crate::anim::DEATH1, d);
                     }
                 }
                 for i in 0..self.wheels.len() {
@@ -1272,7 +1311,9 @@ impl Unit {
                         self.parts[s].action = Some(death_action(seed));
                     }
                     if self.wheels[i].attached() {
-                        self.wheels[i].action = Some(death_action(seed));
+                        let d = death_action(seed);
+                        self.wheels[i].action = Some(d);
+                        self.wheels[i].saved_actions = (d, d);
                     }
                 }
             }
@@ -1405,6 +1446,7 @@ impl Unit {
             let offset = at.inverse() * self.part_matrix(i, chassis);
             self.parts[i].fate = Fate::Flying(body, offset, DEBRIS_LIFE);
             self.parts[i].action = Some(crate::anim::DEATH1);
+            self.parts[i].saved_actions = (crate::anim::DEATH1, crate::anim::DEATH1);
         }
     }
 
@@ -1428,6 +1470,7 @@ impl Unit {
         let body = physics.spawn_debris(place, Vec3::ZERO, self.wheels[index].half, velocity, Vec3::ZERO, 10.0);
         self.wheels[index].fate = Fate::Flying(body, Mat4::IDENTITY, DEBRIS_LIFE);
         self.wheels[index].action = Some(crate::anim::DEATH1);
+        self.wheels[index].saved_actions = (crate::anim::DEATH1, crate::anim::DEATH1);
     }
 
     /// Части, которым больше не на чем стоять (орудия оторванной кабины), отлетают следом
@@ -2074,6 +2117,31 @@ struct ArmLoad {
     gone: bool,
 }
 
+/// Обломок машины из сейва (`VehicleSplinter`, `_CreateSplinterFromSgNode`): своё тело-коробка, модель части в
+/// скине остова, действие гибели (огонь), срок (`SetDeadTimer`). Пока лежит — снова пишется в сейв (№338, #124).
+struct LooseDebris {
+    saved: crate::level::SavedDebris,
+    handle: Option<usize>,
+    body: Option<physics::RigidBodyHandle>,
+    life: f32,
+    action_pending: bool,
+}
+
+impl LooseDebris {
+    fn spawn(game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, d: &crate::level::SavedDebris) -> Self {
+        let at = Mat4::from_rotation_translation(d.rot, d.pos);
+        let body = physics.spawn_debris(at, d.center, d.half, Vec3::ZERO, Vec3::ZERO, d.mass);
+        let handle = renderer.add_dynamic(game, &d.model);
+        if let Some(h) = handle {
+            if crate::skins::has_part_skin(game, &d.model, crate::skins::WRECK) {
+                renderer.set_dynamic_skin(game, h, crate::render::SKIN_WRECK);
+            }
+            renderer.set_dynamic(h, at);
+        }
+        LooseDebris { saved: d.clone(), handle, body: Some(body), life: d.life, action_pending: true }
+    }
+}
+
 /// Модель, разобранная на обломки (`CompositeObj`, прототип `BrokenModel`): объект реестра `id`, узел модели
 /// `handle`, коробки по геометриям костей (`m_Members`); кости ведут обломки, кости без геометрии — их поза покоя под
 /// родителем, корни — где модель стояла (`m_initialNodeTransform`, `origin`). Убирается по таймеру (`SetDeadTimer`), с
@@ -2397,6 +2465,8 @@ pub struct Drive {
     platforms: Vec<Platform>,
     arm_loads: Vec<ArmLoad>,
     composites: Vec<Composite>,
+    /// Обломки машин из сейва (`vehicleSplinter`, №338): у своих машин обломки — их части (`Fate::Flying`).
+    loose_debris: Vec<LooseDebris>,
     ragdolls: Vec<Ragdoll>,
     /// Погибшие пешеходы, что станут куклами в `sync` (там есть их узлы): номер и толчок (откуда, сила).
     pending_ragdolls: Vec<(i32, Option<(Vec3, f32)>, usize)>,
@@ -2782,6 +2852,7 @@ impl Drive {
                     if let Some((since, damage, blown)) = other.wreck {
                         unit.wreck_loaded(&mut physics, since, damage, blown, &other.absent, &other.absent_wheels);
                     }
+                    unit.load_actions(&other.actions);
                     unit.load_anims(&other.anims);
                     unit.load_durability(&other.durability);
                     unit.load_groups(game, renderer, &other.groups);
@@ -2793,6 +2864,8 @@ impl Drive {
                 Err(e) => eprintln!("машина {}: {e:#}", other.prototype),
             }
         }
+        // Обломки машин из сейва (`vehicleSplinter`, №338).
+        let loose_debris: Vec<LooseDebris> = level.debris.iter().map(|d| LooseDebris::spawn(game, renderer, &mut physics, d)).collect();
         // Прицеп встаёт за машиной игрока и цепляется к ней (`Vehicle::AttachTrailer`).
         if let Some(name) = &outfit.trailer {
             match vehicle::build(game, name) {
@@ -2868,6 +2941,7 @@ impl Drive {
             platforms: Vec::new(),
             arm_loads: Vec::new(),
             composites: Vec::new(),
+            loose_debris,
             ragdolls: Vec::new(),
             pending_ragdolls: Vec::new(),
             breaks: Vec::new(),
@@ -6060,6 +6134,51 @@ impl Drive {
     /// Записать игру в папку сейва (`SavesManager::SaveGame`): реестр и скрипты (они знают всё, что
     /// пишет сейв: бой каждый шаг отражает в реестре место, здоровье, части, патроны и бак машин), погода,
     /// камера и снимок.
+    /// Обломки из сейва в рендере: поза от тела, действие гибели — один раз; истёкший срок — модель уходит.
+    fn sync_loose_debris(&mut self, game: &Game, renderer: &mut Renderer) {
+        for d in &mut self.loose_debris {
+            let Some(h) = d.handle else { continue };
+            match d.body {
+                Some(b) => {
+                    renderer.set_dynamic(h, self.physics.body_transform(b));
+                    if std::mem::take(&mut d.action_pending) {
+                        let a = if d.saved.effect != 0 { d.saved.effect } else { d.saved.anim };
+                        if a != 0 {
+                            renderer.set_dynamic_action(game, h, a, true);
+                        }
+                    }
+                }
+                None => {
+                    renderer.release_dynamic(h);
+                    d.handle = None;
+                }
+            }
+        }
+        self.loose_debris.retain(|d| d.body.is_some() || d.handle.is_some());
+    }
+
+    /// Обломки машин для сейва (`vehicleSplinter`): оторванные части и колёса машин боя и обломки из сейва (№338).
+    fn debris_to_save(&self) -> Vec<crate::level::SavedDebris> {
+        let mut out = Vec::new();
+        for u in std::iter::once(&self.player).chain(&self.others) {
+            for p in u.parts.iter().chain(&u.wheels) {
+                let Fate::Flying(body, offset, life) = p.fate else { continue };
+                if p.model.is_empty() || life <= 0.0 {
+                    continue;
+                }
+                let (_, rot, pos) = (self.physics.body_transform(body) * offset).to_scale_rotation_translation();
+                let (anim, effect) = p.saved_actions;
+                out.push(crate::level::SavedDebris { model: p.model.clone(), pos, rot, life, anim, effect, center: p.center, half: p.half, mass: p.mass });
+            }
+        }
+        for d in self.loose_debris.iter().filter(|d| d.life > 0.0) {
+            let Some(b) = d.body else { continue };
+            let (_, rot, pos) = self.physics.body_transform(b).to_scale_rotation_translation();
+            out.push(crate::level::SavedDebris { pos, rot, life: d.life, ..d.saved.clone() });
+        }
+        out
+    }
+
     /// Анимации орудий машин боя для сейва по номерам машин (`part_anims` в `save_game`).
     pub fn part_anims(&self, renderer: &Renderer) -> HashMap<i32, Vec<(String, usize, i32)>> {
         std::iter::once(Who::Player)
@@ -6095,7 +6214,7 @@ impl Drive {
                 let max = max.unwrap_or(def);
                 Some((slot.clone(), (cur.unwrap_or(max), max)))
             }).collect();
-            Some((id, crate::save::UnitState { parts, durability, absent, wheels: Vec::new(), health, wreck: None, gone: false }))
+            Some((id, crate::save::UnitState { parts, durability, absent, wheels: Vec::new(), health, wreck: None, gone: false, actions: Vec::new(), wheel_actions: Vec::new() }))
         })
     }
 
@@ -6178,7 +6297,9 @@ impl Drive {
                     let wreck = u.dead.then_some((u.since_death, u.last_damage, u.blown));
                     let wheels = u.wheels.iter().map(|w| w.attached()).collect();
                     let durability = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.role != Role::Detail).map(|p| (p.slot.to_ascii_uppercase(), slot_durability(u, &p.slot))).collect();
-                    Some((id, crate::save::UnitState { parts, durability, absent, wheels, health: u.health, wreck, gone: u.gone }))
+                    let actions = u.parts.iter().filter(|p| p.attached() && !p.slot.is_empty() && p.saved_actions != (0, 0)).map(|p| (p.slot.clone(), p.saved_actions)).collect();
+                    let wheel_actions = u.wheels.iter().map(|w| if w.attached() { w.saved_actions } else { (0, 0) }).collect();
+                    Some((id, crate::save::UnitState { parts, durability, absent, wheels, health: u.health, wreck, gone: u.gone, actions, wheel_actions }))
                 })
                 .chain(self.pending_unit_parts(game, &sh.world))
                 .collect(),
@@ -6195,6 +6316,7 @@ impl Drive {
             chest_life: self.chests.iter().filter(|c| !c.gone).filter_map(|c| Some((c.entity, c.life?))).collect(),
             headlights: std::iter::once(Who::Player).chain((0..self.others.len()).map(Who::Other)).filter(|&w| self.unit(w).is_some_and(|u| u.headlights())).filter_map(|w| self.entity_of(w)).collect(),
             part_anims: anims,
+            debris: self.debris_to_save(),
             decal_ids: crate::decals::catalog(game).names.clone(),
             part_groups: std::iter::once(Who::Player)
                 .chain((0..self.others.len()).map(Who::Other))
@@ -8247,6 +8369,14 @@ impl Drive {
             unit.dead_step(game, &mut self.physics, &mut seed);
         }
         self.seed = seed;
+        for d in &mut self.loose_debris {
+            d.life -= physics::STEP;
+            if d.life <= 0.0 {
+                if let Some(b) = d.body.take() {
+                    self.physics.remove_body(b);
+                }
+            }
+        }
         lap(6, &mut self.prof);
         self.clock += physics::STEP as f64;
         if let Some(Some(car)) = self.skip_intro.filter(|_| self.clock >= 1.0 && self.clock - (physics::STEP as f64) < 1.0) {
@@ -8580,6 +8710,7 @@ impl Drive {
         // Молнии — в разовые эффекты до их разбора: картинку ставит `sync_effects`, звук берёт тот же список.
         self.sync_inclement(game, level, renderer);
         self.sync_effects(game, renderer);
+        self.sync_loose_debris(game, renderer);
         lap(0, &mut self.sync_prof);
         for p in std::mem::take(&mut self.hidden_placements) {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));

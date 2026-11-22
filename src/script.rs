@@ -5174,6 +5174,7 @@ mod tests {
                 motions: HashMap::new(),
                 chest_life: HashMap::new(),
                 part_anims: &anims,
+                debris: Vec::new(),
                 part_groups: HashMap::new(),
                 decal_ids: Vec::new(),
                 wanderers: &[],
