@@ -992,7 +992,7 @@ impl World {
                 if let (Some(p), Some(slot)) = (parent, obj.attr("SlotNum").and_then(|v| v.trim().parse::<i32>().ok()).filter(|&s| s >= 0)) {
                     if matches!(self.entities.get(p as usize).map(|e| &e.kind), Some(Kind::Vehicle(_))) {
                         self.gadgets.entry(p).or_default().insert(slot, id);
-                        if !self.from_save || obj.attr(crate::netsave::FRESH_GADGET).is_some() {
+                        if !self.from_save || obj.attr(crate::netsave::FRESH_START).is_some() {
                             crate::gadgets::apply_loaded(self, p, id);
                         } else if obj.attr(crate::gadgets::STACK_MARK).is_none() {
                             self.unmarked_gadgets.insert(id);
@@ -1012,7 +1012,15 @@ impl World {
                 };
                 self.npcs.insert(id, npc);
             }
+            let fill_start_tank = obj.attr(crate::netsave::FRESH_START).is_some() && !self.fuel.contains_key(&id);
             self.collect(game, obj, Some(id));
+            // Гость пропускает вступление, которое в nektomod заправляет машину. Ёмкость уже учитывает гаджет бака.
+            if fill_start_tank {
+                if let Some(chassis) = self.part_in(id, "CHASSIS") {
+                    let max = crate::affix::get(self, chassis, crate::affix::MAX_FUEL).max(0.0);
+                    self.fuel.insert(id, (max, max));
+                }
+            }
             // Машина игрока из сцены или сейва входит через `Player::AddChild`: безымянная получает имя
             // `PlayerVehicle_<игрок>_<n>` по счётчику, уже прочитанному из `Runtime`. Без имени скрипты её не находят
             // (r3m2: `GetName` прежней машины → `GarVehName`, обратно со Scout'а не пересесть).
@@ -2690,6 +2698,29 @@ mod tests {
         w.collect(&game, &saved, None);
         let car = w.find("GadgetCar").unwrap();
         assert!(close(now(&w, car), base(&w, car)), "{:?}", now(&w, car));
+    }
+
+    #[test]
+    fn guest_start_tank_uses_installed_capacity() {
+        use crate::affix::MAX_FUEL;
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let map = game.root.join("data/maps/r1m1");
+        let chassis = crate::generator::default_parts(&game, "Bug01")["CHASSIS"].clone();
+        for starting_fuel in ["", r#"<Runtime Fuel="0"/>"#] {
+            let scene = crate::formats::xml::parse(&format!(r#"<DynamicScene>
+                <Object Prototype="player"><Object Name="GuestCar" Prototype="Bug01" ExmFresh="1">
+                    <Parts><CHASSIS present="yes" Prototype="{chassis}">{starting_fuel}</CHASSIS></Parts>
+                    <Object Prototype="additional_fuel_tank" SlotNum="0" ExmFresh="1"/>
+                </Object></Object>
+            </DynamicScene>"#)).unwrap();
+            let mut world = super::World::load(&game, &map, "r1m1", 4096.0);
+            world.from_save = true;
+            world.collect(&game, &scene, None);
+            let car = world.find("GuestCar").unwrap();
+            let base = crate::affix::default(&world, &chassis, MAX_FUEL).unwrap().0;
+            let max = base * 1.5;
+            assert_eq!(world.fuel[&car], (if starting_fuel.is_empty() { max } else { 0.0 }, max));
+        }
     }
 
     #[test]
