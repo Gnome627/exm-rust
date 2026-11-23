@@ -153,13 +153,14 @@ struct Credits {
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
 /// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
-/// «Тени от облаков» (№170) и «Качество тумана» (№124) — копии строки сглаживания (`add_fps_rows`): в разметке
+/// «Тени от облаков», «Качество материалов» и «Качество тумана» — копии строки сглаживания (`add_fps_rows`): в разметке
 /// оригинала списков семь.
-const GFX_SLOTS: [(&str, &str, &str); 9] = [
+const GFX_SLOTS: [(&str, &str, &str); 10] = [
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
+    ("cbMaterials", "lblMaterials", "emboss_cbMaterials"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbFog", "lblFog", "emboss_cbFog"),
@@ -1440,8 +1441,8 @@ impl Menu {
                 }
             }
         }
-        // Восьмое и девятое места списка опций (`GFX_SLOTS`): копии строки сглаживания, место ставит `update_page`.
-        for slot in ["Fog", "CloudShadows"] {
+        // Дополнительные списки (`GFX_SLOTS`): копии строки сглаживания, место ставит `update_page`.
+        for slot in ["Fog", "CloudShadows", "Materials"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
                 let Some(s) = src(self, video, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
@@ -4501,14 +4502,19 @@ mod tests {
         let cb = m.page_child(0, "cbWaterQuality").unwrap();
         m.on_combo(cb, 2);
         assert_eq!(m.settings.graphics.reflections, crate::graphics::Reflections::Ssr);
+        let cb = m.page_child(0, "cbMaterials").unwrap();
+        m.on_combo(cb, 1);
+        assert!(m.settings.graphics.high_materials);
+        m.on_combo(cb, 0);
+        assert!(!m.settings.graphics.high_materials);
         // Сглаживание: без устройства показаны «Выкл» и «MSAA 4x» — вторая строка списка — это 4 выборки.
         let cb = m.page_child(0, "cbShadows").unwrap();
         m.on_combo(cb, 0);
         assert_eq!(m.settings.graphics.antialiasing, 1);
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.antialiasing, 4);
-        // Список и флажок «Солнца», вода, два раза сглаживание.
-        assert_eq!(m.take_acts(), vec![Act::Settings; 5]);
+        // Список и флажок «Солнца», отражения, два режима материалов и два выбора сглаживания.
+        assert_eq!(m.take_acts(), vec![Act::Settings; 7]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
