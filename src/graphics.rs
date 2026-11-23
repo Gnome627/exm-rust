@@ -208,7 +208,7 @@ impl Default for Graphics {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
         // вода «Ультра» — решение пользователя 16.11.2026 (№265, 0.0.10.5).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: false, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -467,10 +467,10 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        assert!(!g.high_materials);
-        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=1");
-        assert_eq!(g.water, Water::Improved);
         assert!(g.high_materials);
+        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0");
+        assert_eq!(g.water, Water::Improved);
+        assert!(!g.high_materials);
         g.apply_str("water=2");
         assert_eq!(g.water, Water::Ultra);
         g.apply_str("water=1");

@@ -4503,10 +4503,11 @@ mod tests {
         m.on_combo(cb, 2);
         assert_eq!(m.settings.graphics.reflections, crate::graphics::Reflections::Ssr);
         let cb = m.page_child(0, "cbMaterials").unwrap();
-        m.on_combo(cb, 1);
         assert!(m.settings.graphics.high_materials);
         m.on_combo(cb, 0);
         assert!(!m.settings.graphics.high_materials);
+        m.on_combo(cb, 1);
+        assert!(m.settings.graphics.high_materials);
         // Сглаживание: без устройства показаны «Выкл» и «MSAA 4x» — вторая строка списка — это 4 выборки.
         let cb = m.page_child(0, "cbShadows").unwrap();
         m.on_combo(cb, 0);
