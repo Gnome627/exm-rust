@@ -3597,9 +3597,12 @@ impl Drive {
             // прототипу, и аффиксы выпавшего орудия пропадали. Части нет в реестре (машина прогона) — новая.
             let gun = w.take_dead_part(entity, &unit.parts[i].slot).unwrap_or_else(|| w.create(&unit.parts[i].prototype));
             added |= w.repo_add_object(chest, gun);
-            let left = (rand.unit() * 0.3 + 0.2) * unit.parts[i].max_durability;
+            // Наибольшая — части после снятия с машины (`m_durability.maxValue()` после `SetPartByName`): уже без правок
+            // гаджетов остова (№348); у боя она с ними.
+            let max = w.get(gun).and_then(|e| e.health).map(|h| h.1).filter(|&m| m > 0.0).unwrap_or(unit.parts[i].max_durability);
+            let left = (rand.unit() * 0.3 + 0.2) * max;
             if let Some(e) = w.get_mut(gun) {
-                e.health = Some((left, unit.parts[i].max_durability));
+                e.health = Some((left, max));
             }
         }
         let mut seed = self.seed;

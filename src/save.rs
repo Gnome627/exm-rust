@@ -484,6 +484,8 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     // Гнездо гаджета (`Gadget::SlotNum`, свойство 41; −1 — по умолчанию — не пишется).
     if let Some(slot) = w.gadgets.values().find_map(|m| m.iter().find(|(_, &o)| o == id).map(|(&s, _)| s)) {
         n.set("SlotNum", slot);
+        // Правки этого сейва — сложным процентом (№239); без метки загрузка проверяет, не сложены ли они суммой (№349).
+        n.set(crate::gadgets::STACK_MARK, 1);
     }
     // Скин (`PhysicObj::SaveRuntimeValues`: `SkinNumber`, если не 0; `LoadRuntimeValues` читает его поверх
     // случайного скина `CreateObject`). Отклонение: у машины пишется и 0 — у оригинала машина со скином 0 после
