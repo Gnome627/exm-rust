@@ -1360,6 +1360,26 @@ mod tests {
         assert!((crate::affix::get(&w, gun, crate::affix::RECHARGING_TIME) - before).abs() < 1e-3);
     }
 
+    /// №348: орудие, снятое с остова в ящик (`take_dead_part`, `_DropChests` → `SetPartByName(…, nullptr)`), теряет
+    /// правки гаджетов погибшей машины, а оставшиеся на ней — без изменений.
+    #[test]
+    fn dead_part_loses_gadget_mods() {
+        use crate::affix::RECHARGING_TIME;
+        let (_game, mut w, v) = world_with_parts();
+        let (slot, gun) = w.parts_of(v).into_iter().find(|(s, _)| s.contains("GUN")).expect("орудие");
+        let before = crate::affix::get(&w, gun, RECHARGING_TIME);
+        let g = w.create("cooling_system_guns");
+        let gs = crate::gadgets::valid_slot(&w, v, g, None).expect("гнездо гаджета");
+        assert!(crate::gadgets::add(&mut w, v, g, gs));
+        assert!((crate::affix::get(&w, gun, RECHARGING_TIME) - before * 0.8).abs() < 1e-3);
+        assert_eq!(w.take_dead_part(v, &slot), Some(gun));
+        let now = crate::affix::get(&w, gun, RECHARGING_TIME);
+        assert!((now - before).abs() < 1e-3, "орудие из ящика с перезарядкой {now} вместо {before}");
+        // Гаджет снимается с машины — с ушедшего орудия второй раз не вычитается.
+        crate::gadgets::remove(&mut w, v, gs);
+        assert!((crate::affix::get(&w, gun, RECHARGING_TIME) - before).abs() < 1e-3);
+    }
+
     /// Все перестановки `0..n`.
     fn permutations(n: usize) -> Vec<Vec<usize>> {
         if n == 0 {

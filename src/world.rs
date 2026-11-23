@@ -2391,13 +2391,16 @@ impl World {
     }
 
     /// Снять часть с остова (`SetPartByName(имя, nullptr, false)` в `Vehicle::_DropChests`): объект остаётся тем же — с
-    /// аффиксами и свойствами, машина к пересборке не помечается (она мертва).
+    /// аффиксами и свойствами, машина к пересборке не помечается (она мертва). Правки гаджетов остова с части снимаются,
+    /// как в `SetPartByName` (`ApplyToVp(oldPart, false)`): без этого орудие из ящика навсегда оставалось улучшенным
+    /// гаджетами погибшей машины (№348).
     pub fn take_dead_part(&mut self, vehicle: i32, slot: &str) -> Option<i32> {
         let o = self.part_in(vehicle, slot)?;
         self.entities[vehicle as usize].children.retain(|&c| c != o);
         let e = &mut self.entities[o as usize];
         e.parent = None;
         e.slot = None;
+        crate::gadgets::part_changed(self, vehicle, Some(o), None);
         Some(o)
     }
 
