@@ -8,6 +8,9 @@
 	<string id="gfx.sun.0" value="From weather" />
 	<string id="gfx.sun.1" value="Override" />
 	<string id="exm_reflections" value="Reflections" />
+	<string id="exm_materials" value="Material quality" />
+	<string id="exm_materials.0" value="Medium" />
+	<string id="exm_materials.1" value="High" />
 	<string id="exm_reflections.0" value="Cubemap" />
 	<string id="exm_reflections.1" value="Sky" />
 	<string id="exm_reflections.2" value="SSR" />

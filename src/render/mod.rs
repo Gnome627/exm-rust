@@ -151,7 +151,8 @@ struct Globals {
     wind: [f32; 4],
     /// Динамические отражения (№208, `envcube.rs`): середина куба окружения и радиус поправки параллакса (0 — нет куба).
     probe: [f32; 4],
-    /// Трассировка отражений (№209, `raytrace.rs`): x — дальность луча, y — свет фонарей в точке попадания.
+    /// Отражения и материалы: x — дальность луча, y — свет фонарей в точке попадания, z — отладка зеркал,
+    /// w — высокое качество материалов.
     trace: [f32; 4],
     /// Объёмные облака (№226, `vclouds.rs`): x — 0 выкл, 1 карта облаков прохода, 2 плоские облака (другая камера);
     /// y — высота середины слоя над камерой, м; z — период карты по миру, м; w — радиус, где купол растворяется, м.
@@ -225,7 +226,8 @@ struct MaterialUniform {
     diffuse: [f32; 4],
     /// x — альфа-тест, y — без освещения, z — кубическая карта общая (своей нет: в мире отражение чёрное), w — цвет от земли.
     flags: [f32; 4],
-    /// x — дальность прорисовки, 0 — без ограничения; y — краска с деталями (машины); z — лайтмап по второму UV.
+    /// x — дальность прорисовки, 0 — без ограничения; y — краска с деталями; z — лайтмап по второму UV.
+    /// w — шероховатость модели (0 — прежний материал) или вид детали дороги.
     extra: [f32; 4],
     /// Свет шейдеров CR (`template.fx`, `diffuse()`): x — откуда блик (0 нет, 1 альфа диффуза, 2 альфа карты нормалей,
     /// 3 R² карты параметров), y — откуда отражение (0 нет, 1 альфа карты нормалей, 2 G² карты параметров), z — откуда
@@ -1505,7 +1507,7 @@ impl MaterialFactory<'_> {
             // Деревья качаются (№171): все эффекты растений CR (`tree.fx`, `tree_nolights.fx`, `treelight.fx`…) гнут
             // вершины `TREE_BEND_TERM`. Флаг `flags.z` материала: 1 — дерево, 2 — трава.
             let sway = matches!(shading, Shading::Lit) && !skinned && shader.starts_with("tree");
-            let (cutout, flags, extra) = match shading {
+            let (cutout, flags, mut extra) = match shading {
                 Shading::Lit if skinned => (false, [0.0; 4], [0.0, 1.0, 0.0, 0.0]),
                 Shading::Lit => {
                     // Альфа диффузной текстуры — прозрачность только там, где шейдер не занял
@@ -1516,6 +1518,24 @@ impl MaterialFactory<'_> {
                 }
                 Shading::Ground { distance } => (true, [1.0, 0.0, 2.0, 1.0], [distance, 0.0, 0.0, 0.0]),
             };
+            if lit && !cutout && !sway && view != self.textures.white {
+                // Шероховатость по семейству. В штатных .gam степень блика часто равна нулю.
+                let roughness = if skinned && surface != self.textures.white && detail != self.textures.white {
+                    0.36
+                } else if !skinned && shade[3] > 0.0 && normal != self.textures.flat && normal != self.textures.white {
+                    0.38
+                } else if shade[0] == 1.0 && (!lightmap_uv1 || surface != self.textures.white) {
+                    0.60
+                } else {
+                    0.0
+                };
+                // При заданной степени Блинна переносим ширину лепестка в перцептивную шероховатость GGX.
+                extra[3] = if roughness > 0.0 && mat.specular_power.is_finite() && mat.specular_power > 0.0 {
+                    (2.0 / (mat.specular_power + 2.0)).powf(0.25).clamp(0.32, 0.85)
+                } else {
+                    roughness
+                };
+            }
             MaterialGpu {
                 bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade, light }),
                 two_sided,
@@ -2601,6 +2621,7 @@ impl Renderer {
             g.ambient = [0.5, 0.5, 0.5, 1.0];
             g.diffuse = [0.7, 0.7, 0.7, 1.0];
             g.specular = [1.0; 4];
+            g.trace[3] = self.graphics.high_materials as u8 as f32;
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
             g.weather = [0.0, 0.0, 0.0, 1.0];
@@ -4279,7 +4300,12 @@ impl Renderer {
         (self.globals.probe, self.globals.probe_b) = dynamic.then(|| self.env_cube.begin(probe_at)).flatten().unwrap_or_default();
         static MIRROR: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mirror = *MIRROR.get_or_init(|| std::env::var("EXM_DEBUG_MIRROR").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0));
-        self.globals.trace = [self.globals.params[3].min(800.0), (self.graphics.lights == crate::graphics::Lights::Improved) as u8 as f32, mirror as f32, 0.0];
+        self.globals.trace = [
+            self.globals.params[3].min(800.0),
+            (self.graphics.lights == crate::graphics::Lights::Improved) as u8 as f32,
+            mirror as f32,
+            self.graphics.high_materials as u8 as f32,
+        ];
         // Объёмный туман (№124): свет солнца в нём — как у лучей: нет теней погоды (ночь) или солнце под горизонтом —
         // нет, в ненастье втрое слабее, у горизонта гаснет.
         let sun_dir = self.sun_dir.normalize_or_zero();
