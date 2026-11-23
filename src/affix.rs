@@ -199,6 +199,21 @@ pub fn set(world: &mut World, obj: i32, id: u8, value: f32) {
     world.props.entry(obj).or_default().values.insert(id, value);
 }
 
+/// Пределы суммарной доли наложенных аффиксов объекта на свойстве `id`: каждый кладёт `база · доля`, доля — случайная
+/// между `low` и `high` (`CVector2::randomValue` в `modify`), поэтому значение без гаджетов известно только
+/// интервалом `база · (1 + [low, high])`. Нет аффиксов на свойстве — `(0, 0)`.
+pub fn share_range(world: &World, obj: i32, id: u8) -> (f32, f32) {
+    let (Some(e), Some(p)) = (world.get(obj), world.props.get(&obj)) else { return (0.0, 0.0) };
+    let mut range = (0.0, 0.0);
+    for a in p.prefixes.iter().chain(&p.suffixes).filter_map(|&a| world.affixes.affixes.get(a)) {
+        for m in a.mods.iter().filter(|m| property_id(&e.class, &m.property) == Some(id)) {
+            range.0 += m.low;
+            range.1 += m.high;
+        }
+    }
+    range
+}
+
 /// Правка одного свойства: имя и пределы доли (уже в долях, не в процентах).
 #[derive(Clone, Debug)]
 struct Modification {

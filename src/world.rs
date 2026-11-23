@@ -525,6 +525,9 @@ pub struct World {
     saved_walkers: HashMap<i32, xml::Element>,
     /// Мир собран из сцены сейва (у объектов есть `ObjectId`): их ход — из сейва, а не по прототипу.
     pub from_save: bool,
+    /// Гаджеты из сейва без метки сложного процента (`gadgets::STACK_MARK`): сейв оригинала или движка до 0.0.15.23 —
+    /// их множители могли быть сложены суммой, пересчёт — `gadgets::convert_summed` после загрузки сцены (№349).
+    unmarked_gadgets: std::collections::BTreeSet<i32>,
     /// Статистика игрока (`StatisticManager`): общая на всю игру — при переезде переходит в новый мир.
     pub stats: crate::stats::Statistics,
     /// Следы машин из сейва (`someRecollection`): номер машины и записи (время `GetGameTimeDiff`, где).
@@ -739,6 +742,8 @@ impl World {
         if let Some(doc) = scene.as_ref() {
             w.collect(game, doc, None);
         }
+        let unmarked = std::mem::take(&mut w.unmarked_gadgets);
+        crate::gadgets::convert_summed(&mut w, &unmarked);
         // Люди (`Npc`) в оригинале бессмертны и неубираемы: пропавший из сейва человек — след своей
         // ошибки, и его возвращает сцена карты (#61: без `Set_Bar_Customer1` триггер выезда к Оракулу
         // умирал ошибкой скрипта, и окно переезда больше не появлялось).
@@ -989,6 +994,8 @@ impl World {
                         self.gadgets.entry(p).or_default().insert(slot, id);
                         if !self.from_save || obj.attr(crate::netsave::FRESH_GADGET).is_some() {
                             crate::gadgets::apply_loaded(self, p, id);
+                        } else if obj.attr(crate::gadgets::STACK_MARK).is_none() {
+                            self.unmarked_gadgets.insert(id);
                         }
                     }
                 }
@@ -1900,6 +1907,9 @@ impl World {
     pub fn remove(&mut self, id: i32) {
         // Ушедший игрок (отключился гость) не остаётся в списке висячим номером.
         self.players.retain(|&p| p != id);
+        if self.get(id).is_some_and(|e| e.alive) {
+            self.detach_removed(id);
+        }
         self.erase(id);
         let Some(e) = self.get_mut(id) else { return };
         if !e.alive {
@@ -2388,6 +2398,24 @@ impl World {
         }
         self.parts_changed.insert(vehicle);
         old
+    }
+
+    /// Убираемый объект уходит от живой машины (`Vehicle::RemoveChild`): гаджет — из гнезда с правками
+    /// (`ApplyToVehicle(false)`), часть — из гнезда с правками гаджетов машины, машина пересоберётся. Без этого правки
+    /// убранного гаджета оставались на частях навсегда (№350). Убирается сама машина — её дети уходят каскадом, их не
+    /// трогаем.
+    fn detach_removed(&mut self, id: i32) {
+        if let Some((v, slot)) = self.gadgets.iter().find_map(|(&v, m)| m.iter().find(|(_, &o)| o == id).map(|(&s, _)| (v, s))) {
+            if self.get(v).is_some_and(|e| e.alive) {
+                crate::gadgets::remove(self, v, slot);
+            }
+            return;
+        }
+        let Some((parent, slot)) = self.get(id).and_then(|e| Some((e.parent?, e.slot.clone()?))) else { return };
+        if self.get(parent).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))) && self.part_in(parent, &slot) == Some(id) {
+            self.take_dead_part(parent, &slot);
+            self.parts_changed.insert(parent);
+        }
     }
 
     /// Снять часть с остова (`SetPartByName(имя, nullptr, false)` в `Vehicle::_DropChests`): объект остаётся тем же — с
