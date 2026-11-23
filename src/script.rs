@@ -2033,11 +2033,7 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                 }),
                 // `Vehicle::DetachTrailer`: шарнир снят, прицеп убран (`Remove`).
                 "DetachTrailer" if api::is_kind_of(&class, "Vehicle") => f!(move |lua, _: Value| {
-                    let s = shared(lua);
-                    let w = &mut s.borrow_mut().world;
-                    if let Some(t) = w.trailers.remove(&id) {
-                        w.remove(t);
-                    }
+                    shared(lua).borrow_mut().world.detach_trailer(id);
                     Ok(())
                 }),
                 // Спутник (`NPCMotionController::setVehicleUnderControl`, `getVehicleUnderControl`): машина без проверки типа.

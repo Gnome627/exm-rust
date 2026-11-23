@@ -1242,6 +1242,9 @@ pub fn trade_buy(game: &Game, world: &mut World, rand: &mut Rand, who: i32, t: &
     }
     let mut moved = Vec::new();
     if t.kind == TradeKind::Basket {
+        // №352, решение пользователя 23.11.2026: прицеп уходит со старым кузовом.
+        // Мод nekto при выезде сам цепляет прицеп, если он положен новому кузову.
+        world.detach_trailer(t.player);
         sell_repository(game, world, rand, t);
         for it in world.repos.get(&t.hacked).map_or(Vec::new(), |r| r.items.clone()) {
             world.repo_take(t.hacked, it.obj);
@@ -1746,6 +1749,33 @@ mod tests {
         trade_buy(&game, &mut world, &mut rand, player, &t).expect("купить кузов");
         assert_eq!(world.shops[&shop_b].article(&game, "potato").map(|a| a.amount), Some(had + 1), "товар — на склад магазина");
         assert!(!world.get(potato).unwrap().alive);
+    }
+
+    #[test]
+    fn basket_purchase_removes_trailer() {
+        let (game, mut world, vehicle) = world_with_parts();
+        let mut rand = Rand::new(1);
+        let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut rand);
+        let ws = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.workshop).expect("мастерская Южного");
+        let basket = compatible_parts(&game, &world, ws, vehicle, "BASKET")[0];
+        let player = world.player.unwrap();
+        let trailer = world.create("MolokovozTrailer");
+        world.adopt(vehicle, trailer);
+        world.trailers.insert(vehicle, trailer);
+
+        let trade = start_trade(&game, &mut world, ws, basket, vehicle).expect("примерка кузова");
+        trade_cancel(&mut world, &trade);
+        assert_eq!(world.trailers.get(&vehicle), Some(&trailer));
+        assert!(world.get(trailer).unwrap().alive);
+
+        world.get_mut(player).unwrap().money = 1_000_000;
+        let trade = start_trade(&game, &mut world, ws, basket, vehicle).expect("сделка кузова");
+        trade_buy(&game, &mut world, &mut rand, player, &trade).expect("купить кузов");
+        assert_eq!(world.part_in(vehicle, "BASKET"), Some(basket));
+        assert!(!world.trailers.contains_key(&vehicle));
+        assert!(!world.get(trailer).unwrap().alive);
+        assert!(world.commands.iter().any(|command| matches!(command, crate::world::Command::Kill(id) if *id == trailer)),
+            "бой уберёт тело прицепа и шарнир");
     }
 
     /// Сделка за кабину в мастерской Южного: орудие игрока переезжает на новую кабину и не
