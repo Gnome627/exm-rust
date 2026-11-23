@@ -115,6 +115,21 @@ pub struct Made {
     pub wares: Vec<String>,
 }
 
+impl Made {
+    /// Разница с прототипом. Пустая строка явно снимает часть при сборке машины.
+    pub fn refit(&self, game: &Game) -> Vec<(String, String)> {
+        let defaults = default_parts(game, &self.proto);
+        let mut refit: Vec<_> = self.parts.iter()
+            .filter(|(slot, part)| defaults.get(*slot) != Some(*part))
+            .map(|(slot, part)| (slot.clone(), part.clone()))
+            .collect();
+        refit.extend(defaults.into_iter()
+            .filter(|(slot, part)| !part.is_empty() && !self.parts.contains_key(slot))
+            .map(|(slot, _)| (slot, String::new())));
+        refit
+    }
+}
+
 struct GeneratorProto {
     count: Option<(u32, u32)>,
     descriptions: Vec<Description>,
@@ -542,6 +557,10 @@ mod tests {
         assert!(!parts.contains_key("CABIN_SMALL_GUN"), "{parts:?}");
         assert_eq!(parts.get("BASKET_SMALL_GUN_0").map(String::as_str), Some("storm01"));
         assert!(parts.contains_key("CABIN") && parts.contains_key("CHASSIS"));
+        let made = Made { proto: "Molokovoz01".into(), parts: parts.clone(), wares: Vec::new() };
+        let spec = crate::vehicle::build_with(&game, &made.proto, &made.refit(&game)).unwrap();
+        assert!(spec.guns.iter().all(|g| g.slot != "CABIN_SMALL_GUN"));
+        assert!(spec.guns.iter().any(|g| g.slot == "BASKET_SMALL_GUN_0"));
         parts.insert("CABIN".into(), "molokovozCab03".into());
         parts.insert("CABIN_SMALL_GUN".into(), "storm01".into());
         validate_parts(&game, &s, &mut parts);

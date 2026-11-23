@@ -702,8 +702,32 @@ pub fn scene_is_saved(map_dir: &std::path::Path) -> bool {
 /// странники и зоны.
 pub fn read_scene(game: &Game, file: &std::path::Path) -> Result<xml::Element> {
     let mut scene = read_scene_raw(file)?;
+    if file.parent().is_some_and(|dir| SCENES.with(|s| s.borrow().contains_key(&scene_key(dir)))) {
+        validate_saved_gang_parts(game, &mut scene);
+    }
     inherit_settlement_belong(game, &mut scene, None);
     Ok(scene)
+}
+
+/// В старом сейве у машины банды могло остаться орудие с прежней кабины (№351).
+fn validate_saved_gang_parts(game: &Game, node: &mut xml::Element) {
+    let proto = node.attr("Prototype").unwrap_or("");
+    let is_gang = game.prototype_attr(proto, "Class") == Some("InfectionTeam");
+    for child in node.children.iter_mut().filter(|c| c.name == "Object") {
+        if is_gang && wreck_of(child).is_none() {
+            let proto = child.attr("Prototype").unwrap_or("");
+            let slots = crate::generator::slots(game, proto);
+            if !slots.is_empty() {
+                let mut parts: HashMap<_, _> = scene_parts(child).0.into_iter().collect();
+                let before = parts.clone();
+                crate::generator::validate_parts(game, &slots, &mut parts);
+                if let Some(saved) = child.children.iter_mut().find(|c| c.name == "Parts") {
+                    saved.children.retain(|p| !before.contains_key(&p.name) || parts.contains_key(&p.name));
+                }
+            }
+        }
+        validate_saved_gang_parts(game, child);
+    }
 }
 
 fn read_scene_raw(file: &std::path::Path) -> Result<xml::Element> {
@@ -808,7 +832,7 @@ impl Level {
                 collect_scene(&scene, game, &terrain, &mut placements, &mut targets);
                 collect_wires(&scene, game, &mut placements, &mut wires);
                 player = find_player(&scene);
-                collect_vehicles(&scene, game, &mut vehicles);
+                collect_vehicles(&scene, game, scene_is_saved(&dir), &mut vehicles);
             }
             Err(e) => eprintln!("dynamicscene.xml: {e:#}"),
         }
@@ -1040,7 +1064,7 @@ fn find_player(scene: &xml::Element) -> Option<PlayerStart> {
 
 /// Машины сцены, кроме машины игрока. Лежат внутри команд (`settlementTeam`) на любой глубине,
 /// координаты у них мировые.
-fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>) {
+fn collect_vehicles(node: &xml::Element, game: &Game, saved: bool, out: &mut Vec<PlayerStart>) {
     for obj in node.children_named("Object") {
         let Some(proto) = obj.attr("Prototype") else { continue };
         if proto.eq_ignore_ascii_case("player") {
@@ -1048,8 +1072,20 @@ fn collect_vehicles(node: &xml::Element, game: &Game, out: &mut Vec<PlayerStart>
         }
         let pos = obj.attr_floats("Pos").filter(|p| p.len() >= 3);
         match pos {
-            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => out.push(vehicle_start(obj, proto, &p)),
-            _ => collect_vehicles(obj, game, out),
+            Some(p) if game.prototype_attr(proto, "Class").is_some_and(|c| crate::script::is_kind_of(c, "Vehicle")) => {
+                let mut start = vehicle_start(obj, proto, &p);
+                // `SAVE_FULL`: пропущенную часть не восстанавливают из прототипа. Остовам нужны
+                // модели оторванных частей для восстановления их состояния в `wreck_loaded`.
+                if saved && start.wreck.is_none() && !start.parts.is_empty() {
+                    let missing: Vec<_> = crate::generator::default_parts(game, proto).into_keys()
+                        .filter(|s| !start.parts.iter().any(|(slot, _)| slot == s))
+                        .map(|slot| (slot, String::new()))
+                        .collect();
+                    start.parts.extend(missing);
+                }
+                out.push(start);
+            }
+            _ => collect_vehicles(obj, game, saved, out),
         }
     }
 }
@@ -1295,6 +1331,34 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>, wi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_gang_does_not_restore_unattachable_storm() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join("exm_test_351_scene");
+        let file = dir.join("dynamicscene.xml");
+        let scene = xml::parse(r#"<DynamicScene><Object Prototype="FelixsSmallGang">
+            <Object Prototype="Molokovoz01" Pos="0 0 0"><Parts>
+                <CHASSIS Prototype="molokovozChassis" present="1"/>
+                <CABIN Prototype="molokovozCab01" present="1"/>
+                <BASKET Prototype="molokovozCargo01" present="1"/>
+                <CABIN_SMALL_GUN Prototype="storm01" present="1"/>
+                <BASKET_SMALL_GUN_0 Prototype="storm01" present="1"/>
+            </Parts></Object>
+        </Object></DynamicScene>"#).unwrap();
+        set_scene(&dir, Some(scene));
+        let scene = read_scene(&game, &file).unwrap();
+        set_scene(&dir, None);
+        let parts = scene.child("Object").unwrap().child("Object").unwrap().child("Parts").unwrap();
+        assert!(parts.child("CABIN_SMALL_GUN").is_none());
+        assert!(parts.child("BASKET_SMALL_GUN_0").is_some());
+        let mut vehicles = Vec::new();
+        collect_vehicles(&scene, &game, true, &mut vehicles);
+        let truck = &vehicles[0];
+        let spec = crate::vehicle::build_with(&game, &truck.prototype, &truck.parts).unwrap();
+        assert!(spec.guns.iter().all(|g| g.slot != "CABIN_SMALL_GUN"));
+        assert!(spec.guns.iter().any(|g| g.slot == "BASKET_SMALL_GUN_0"));
+    }
 
     /// Ход машины из сейва в виде оригинала: скорости корпуса, передача, обороты, колёса; `WheelInfo` без `Id`
     /// берёт прежний номер; скорости ниже порога не записаны — ноль.
