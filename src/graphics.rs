@@ -120,6 +120,8 @@ pub struct Graphics {
     /// Сила Ground Ambient, % ([`AMBIENT_MIN`]…[`AMBIENT_MAX`]; по умолчанию — [`AMBIENT_DEFAULT`]): доля земли в общем свете моделей.
     pub lighting_power: u32,
     pub reflections: Reflections,
+    /// Качество материалов: улучшенные блики и отражение на моделях с картами блеска.
+    pub high_materials: bool,
     /// «Трассировка отражений» (№209, решение пользователя 10.11.2026): флажок под «Отражениями». Только на видеокарте
     /// с лучами ([`ray_tracing_supported`]); включённая заменяет «Отражения» целиком (окно гасит их список).
     pub ray_tracing: bool,
@@ -206,7 +208,7 @@ impl Default for Graphics {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
         // вода «Ультра» — решение пользователя 16.11.2026 (№265, 0.0.10.5).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -243,7 +245,7 @@ fn always(_: usize) -> bool {
 
 /// Порядок строк окна — как принято в играх (решение пользователя 10.11.2026, №211): сглаживание и фильтрация,
 /// тени (детальные — строка `INLINE_ROWS` под фильтрацией, от облаков), освещение (Ground Ambient — под тенями от
-/// облаков, источники света), отражения (трассировка — под ними), вода, туман, эффекты (солнце, сумеречные лучи под
+/// облаков, источники света), материалы, отражения (трассировка — под ними), вода, туман, эффекты (солнце, сумеречные лучи под
 /// ним, блум). Строка окна опции — её место в `ui::menu::GFX_SLOTS` (тот же номер).
 pub const CHOICES: &[Choice] = &[
     Choice {
@@ -296,6 +298,14 @@ pub const CHOICES: &[Choice] = &[
         values: &["Низкое", "Высокое"],
         get: |g| (g.lights == Lights::Improved) as usize,
         set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
+        allowed: always,
+    },
+    Choice {
+        key: "exm_materials",
+        text: "exm_materials",
+        values: &["Среднее", "Высокое"],
+        get: |g| g.high_materials as usize,
+        set: |g, i| g.high_materials = i == 1,
         allowed: always,
     },
     Choice {
@@ -457,8 +467,10 @@ mod tests {
     #[test]
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
-        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0");
+        assert!(g.high_materials);
+        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0");
         assert_eq!(g.water, Water::Improved);
+        assert!(!g.high_materials);
         g.apply_str("water=2");
         assert_eq!(g.water, Water::Ultra);
         g.apply_str("water=1");
