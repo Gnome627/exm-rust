@@ -440,9 +440,9 @@ fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restor
     net.campaign = campaign;
     let me = net.session.id().as_str().to_string();
     let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
-    let start = netsave::start_car(&game.root, &game.first_level());
-    let start_node = netsave::start_car_node(&game.root, &game.first_level());
-    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world && !fresh, &start, start_node.as_ref(), fresh).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
+    let start_node = netsave::start_car_node(game, &game.first_level());
+    let start = start_node.as_ref().and_then(|car| car.attr("Prototype")).unwrap_or(netsave::GUEST_CAR);
+    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world && !fresh, start, start_node.as_ref(), fresh).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
     net.own_place = placed;
     println!(
         "сеть: мир хоста принят ({} байт), место — {}",

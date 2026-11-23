@@ -22,24 +22,16 @@ const MAGIC: &[u8; 4] = b"EXNS";
 pub const GUEST_CAR: &str = "Bug01";
 pub const GUEST_MONEY: i64 = 100;
 
-/// Машина нового игрока — машина игрока в сцене первой карты новой игры (`firstLevel`, у CR — `Bug01` r1m1; моды
-/// могут дать другую); сцены нет — `GUEST_CAR`.
-pub fn start_car(root: &Path, first_level: &str) -> String {
-    let scene = crate::level::map_file(&root.join("data").join("maps").join(first_level), "dynamicscene.xml");
-    let Ok(doc) = xml::load(&scene) else { return GUEST_CAR.to_string() };
-    // Сцена карты — корень `DynamicScene`, а не узел `General` сейва.
-    let car = doc.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))
-        .and_then(|p| p.child("Object")).and_then(|c| c.attr("Prototype")).map_or(GUEST_CAR.to_string(), str::to_string);
-    car
-}
-
 /// Машина нового игрока целиком — узел машины игрока в сцене первой карты (части, гаджеты, груз), как у новой игры:
 /// у мода nekto двигатель, КПП и бак — гаджеты-дети машины, и без них она не едет (№343, #123). Номера объектов
 /// убраны — у хоста они заняты его машиной; ход и место не берутся.
-pub fn start_car_node(root: &Path, first_level: &str) -> Option<Element> {
-    let scene = crate::level::map_file(&root.join("data").join("maps").join(first_level), "dynamicscene.xml");
+pub fn start_car_node(game: &crate::game::Game, first_level: &str) -> Option<Element> {
+    let scene = crate::level::map_file(&game.root.join("data").join("maps").join(first_level), "dynamicscene.xml");
     let doc = xml::load(&scene).ok()?;
-    let mut car = doc.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))?.child("Object")?.clone();
+    let player = doc.children_named("Object").find(|o| o.attr("Prototype").is_some_and(|p| p.eq_ignore_ascii_case("player")))?;
+    let mut car = player.children_named("Object").find(|o| o.attr("Pos").is_some())?.clone();
+    let defaults = crate::generator::default_parts(game, car.attr("Prototype")?);
+    complete_start_parts(&mut car, defaults);
     fn strip_ids(e: &mut Element) {
         e.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId"));
         for c in &mut e.children {
@@ -53,6 +45,21 @@ pub fn start_car_node(root: &Path, first_level: &str) -> Option<Element> {
         g.set(FRESH_GADGET, 1);
     }
     Some(car)
+}
+
+/// В сцене пропуск гнезда означает часть прототипа, в полном сейве — пустое гнездо (№353, #125).
+fn complete_start_parts(car: &mut Element, defaults: impl IntoIterator<Item = (String, String)>) {
+    let parts = match car.children.iter().position(|node| node.name.eq_ignore_ascii_case("Parts")) {
+        Some(index) => &mut car.children[index],
+        None => car.add(Element::new("Parts")),
+    };
+    let mut defaults: Vec<_> = defaults.into_iter().collect();
+    defaults.sort();
+    for (slot, prototype) in defaults {
+        if !prototype.is_empty() && !parts.children.iter().any(|part| part.name.eq_ignore_ascii_case(&slot)) {
+            parts.add(Element::new(&slot)).set("present", "yes").set("Prototype", prototype);
+        }
+    }
 }
 
 /// Свой атрибут гаджета, чьи правки ещё не на частях машины (`World::collect` накладывает его и в сейве); в `World::src`
@@ -378,7 +385,7 @@ pub fn personalize(dir: &Path, own: Option<&Path>, me: Option<&str>) -> Result<b
     personalize_mode(dir, own, me, true, GUEST_CAR, None, false)
 }
 
-/// `car` — машина без своего сейва (`start_car`), `start_node` — она же из сцены целиком (`start_car_node`: части и
+/// `start` — прототип машины без своего сейва, `start_node` — она же из сцены целиком (`start_car_node`: части и
 /// гаджеты новой игры); `respawn` — возрождение: личное чистится `respawn_player`, место — у хоста (`me` тогда `None`).
 pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restore: bool, start: &str, start_node: Option<&Element>, respawn: bool) -> Result<bool> {
     let path = dir.join("maps").join("currentmap.xml");
@@ -752,9 +759,33 @@ mod tests {
     fn start_car_is_first_level_player_car() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         if root.join("data/maps/r1m2/dynamicscene.xml").exists() {
-            assert_eq!(start_car(root, "r1m2"), "Ural01");
-            assert_eq!(start_car(root, "no_such_map"), GUEST_CAR);
+            let game = crate::game::Game::open(root.to_path_buf()).unwrap();
+            let car = start_car_node(&game, "r1m2").unwrap();
+            assert_eq!(car.attr("Prototype"), Some("Ural01"));
+            let parts = car.child("Parts").unwrap();
+            for slot in ["CABIN", "BASKET", "CHASSIS"] {
+                assert!(parts.child(slot).and_then(|part| part.attr("Prototype")).is_some(), "{slot}");
+            }
+            assert!(start_car_node(&game, "no_such_map").is_none());
         }
+    }
+
+    #[test]
+    fn start_parts_keep_scene_overrides_and_empty_slots() {
+        let mut car = xml::parse(r#"<Object><Parts>
+            <CABIN_SMALL_GUN present="yes" Prototype="hornet01"/>
+            <BASKET_BIG_GUN present="no"/>
+        </Parts></Object>"#).unwrap();
+        complete_start_parts(&mut car, [
+            ("CABIN", "scoutCab01"),
+            ("CABIN_SMALL_GUN", "storm01"),
+            ("BASKET_BIG_GUN", "storm01"),
+        ].map(|(slot, proto)| (slot.to_string(), proto.to_string())));
+        let parts = car.child("Parts").unwrap();
+        assert_eq!(parts.children.len(), 3);
+        assert_eq!(parts.child("CABIN").unwrap().attr("Prototype"), Some("scoutCab01"));
+        assert_eq!(parts.child("CABIN_SMALL_GUN").unwrap().attr("Prototype"), Some("hornet01"));
+        assert_eq!(parts.child("BASKET_BIG_GUN").unwrap().attr("present"), Some("no"));
     }
 
     #[test]
