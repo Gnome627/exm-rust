@@ -66,7 +66,7 @@ struct VsOut {
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
 // по производным места и UV на экране: у вершин модели их нет.
-fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, c: vec3<f32>, strength: f32) -> vec3<f32> {
     let dp1 = dpdx(p);
     let dp2 = dpdy(p);
     let duv1 = dpdx(uv);
@@ -79,7 +79,7 @@ fn perturb(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, c: vec3<f32>) -> vec3<f32>
     if (m < 1e-20) {
         return n;
     }
-    let inv = inverseSqrt(m);
+    let inv = inverseSqrt(m) * strength;
     let v = c * 2.0 - vec3<f32>(1.0);
     return normalize(t * inv * v.x + b * inv * v.y + n * v.z);
 }
@@ -260,8 +260,9 @@ fn ggx_highlight(n: vec3<f32>, v: vec3<f32>, roughness: f32, strength: f32) -> f
     let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     let fresnel = mix(0.22, 1.0, fresnel_grazing(dot(l, h)));
-    let highlight = distribution * 0.5 * nl * fresnel / max(gv + gl, 1e-4);
-    return min(3.0 * strength * highlight, 0.65);
+    let highlight = strength * distribution * nl * fresnel / max(gv + gl, 1e-4);
+    // Мягкое сжатие пика в диапазоне старого освещения: блеск на краске не выбеливает текстуру.
+    return highlight / (1.0 + 4.0 * highlight);
 }
 
 fn model_color(in: VsOut, front: bool) -> vec4<f32> {
@@ -311,6 +312,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         }
         ground = ground_light(in.world);
     }
+    let high_material = g.trace.w > 0.5 && material.flags.w < 0.5 && material.extra.w > 0.0;
     // Нормаль, отражение и выборка кубической карты — до отбрасывания пикселя: производные и выборки текстур идут в
     // общем для всех пикселей порядке.
     var vn = normalize(in.normal);
@@ -319,7 +321,8 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     }
     var n = vn;
     if (material.shade.w > 0.5) {
-        n = perturb(vn, in.world, in.uv, bump.rgb);
+        // Усиливаем тангенциальные компоненты: мелкий рельеф старых карт читается и вне блика.
+        n = perturb(vn, in.world, in.uv, bump.rgb, select(1.0, 1.75, high_material));
     }
     let to_view = normalize(g.camera.xyz - in.world);
     // Перепад глубины вдоль взгляда на точку кадра — допуск сверки с картой затенения (№307) на крутых гранях. До
@@ -360,10 +363,15 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     } else if (material.shade.x > 0.5) {
         specular = tex.a;
     }
-    let high_material = g.trace.w > 0.5 && material.flags.w < 0.5 && material.extra.w > 0.0;
     var roughness = 0.0;
     if (high_material) {
-        // У старых масок слабый блеск даёт более широкий блик.
+        // У проверенных Skinned половина значений R ниже 0,1. Возвращаем линейную маску
+        // из R² и растягиваем диапазон. У bump маска уже линейная.
+        if (material.shade.x > 2.5) {
+            specular = min(sqrt(specular) * 3.0, 1.0);
+        } else if (material.shade.x > 1.5) {
+            specular = min(specular * 2.4, 1.0);
+        }
         roughness = min(material.extra.w + 0.22 * (1.0 - sqrt(clamp(specular, 0.0, 1.0))), 0.95);
     }
     var cube = vec4<f32>(0.0);
@@ -476,7 +484,8 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     if (high_material && reflection > 0.0) {
         // Френель усиливает только уже разрешённое материалом отражение.
         let grazing = fresnel_grazing(dot(n, to_view));
-        reflection = mix(reflection * (1.0 - roughness * roughness), sqrt(reflection), grazing);
+        let reflectance = mix(reflection, sqrt(reflection), select(0.32, 0.46, material.extra.y > 0.5));
+        reflection = mix(reflectance * (1.0 - roughness * roughness), sqrt(reflectance), grazing);
     }
     // Отладка отражений (`EXM_DEBUG_MIRROR=1`, №208/№209): все модели — зеркала.
     if (g.trace.z > 0.5 && g.weather.w < 0.5) {
@@ -514,7 +523,13 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             env = mix(env, cube.rgb * light, roughness * roughness);
         }
     }
-    var color = mix(tex.rgb * light, env, reflection);
+    var diffuse_color = tex.rgb * light;
+    if (high_material) {
+        // На глянцевом участке часть отклика забирает зеркальный слой. Матовые участки
+        // с нулевой маской сохраняют диффузный цвет и получают рельеф от изменённой нормали.
+        diffuse_color = diffuse_color * (1.0 - 0.36 * specular);
+    }
+    var color = mix(diffuse_color, env, reflection);
     // Лужи (№319) на полотне дорог — только лужицы ровной середины (`puddle_road_area`, №324: лужа низины рельефа мочила
     // и скаты у обочин и обрывалась краем модели). Лужа земли у дороги уходит под прозрачный край в подложке `fs_road`.
     // Наклон полотна не проверяется: нормали полотна грунтовок неровные, и лужа резалась прямыми краями его
