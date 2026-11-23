@@ -7734,8 +7734,7 @@ impl Drive {
             let split = made.len() > 2 && made.len() as f32 * 0.25 > rand.unit();
             let half = made.len() / 2;
             for (k, m) in made.into_iter().enumerate() {
-                let defaults = generator::default_parts(game, &m.proto);
-                let refit: Vec<(String, String)> = m.parts.into_iter().filter(|(s, p)| defaults.get(s) != Some(p)).collect();
+                let refit = m.refit(game);
                 wave.push((m.proto, refit, m.wares, if split && k > half { last } else { first }));
             }
         }
