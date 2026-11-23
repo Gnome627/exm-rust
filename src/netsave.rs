@@ -42,7 +42,7 @@ pub fn start_car_node(game: &crate::game::Game, first_level: &str) -> Option<Ele
     car.children.retain(|c| c.name != "Runtime" && c.name != "Trailer");
     // Гаджеты сцены ещё не наложены на части (их накладывает постановка новой игры, №325), а снимок грузится как сейв.
     for g in car.children.iter_mut().filter(|c| c.name == "Object") {
-        g.set(FRESH_GADGET, 1);
+        g.set(FRESH_START, 1);
     }
     Some(car)
 }
@@ -62,9 +62,9 @@ fn complete_start_parts(car: &mut Element, defaults: impl IntoIterator<Item = (S
     }
 }
 
-/// Свой атрибут гаджета, чьи правки ещё не на частях машины (`World::collect` накладывает его и в сейве); в `World::src`
-/// не попадает — следующий сейв пишет уже наложенные правки.
-pub const FRESH_GADGET: &str = "ExmFresh";
+/// Метка стартовой машины и её гаджетов в снимке. Реестр применяет гаджеты и заправляет машину после их установки.
+/// В последующие сейвы метка не попадает: в них уже записаны свойства частей и остаток топлива.
+pub const FRESH_START: &str = "ExmFresh";
 
 /// Части машины, что остаются при возрождении гостя (решение пользователя 18.11.2026): кабина, кузов, шасси.
 const RESPAWN_PARTS: [&str; 3] = ["CABIN", "BASKET", "CHASSIS"];
@@ -438,6 +438,9 @@ pub fn personalize_mode(dir: &Path, own: Option<&Path>, me: Option<&str>, restor
                 }
                 car.children.retain(|c| c.name == "Runtime");
                 car.children.extend(node.children.iter().cloned());
+                if !respawn {
+                    car.set(FRESH_START, 1);
+                }
             }
             without_motion(car);
             player.attrs.retain(|(k, _)| k != "Money");
