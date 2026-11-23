@@ -1903,6 +1903,14 @@ impl World {
         self.removed.insert(id);
     }
 
+    /// Снять прицеп и убрать его из мира (`Vehicle::DetachTrailer`).
+    pub fn detach_trailer(&mut self, vehicle: i32) {
+        if let Some(trailer) = self.trailers.remove(&vehicle) {
+            self.remove(trailer);
+            self.commands.push(Command::Kill(trailer));
+        }
+    }
+
     /// Убрать объект из мира вместе с детьми (`Obj::Remove`); предмет уходит и со склада.
     pub fn remove(&mut self, id: i32) {
         // Ушедший игрок (отключился гость) не остаётся в списке висячим номером.

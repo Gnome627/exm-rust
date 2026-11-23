@@ -3149,6 +3149,11 @@ EXM_DEBUG_BOSS=1 EXM_DEBUG_BOSS_DAMAGE=500 engine/target/release/exm-rust.exe r1
 
 ## Прицеп из скриптов и модификаторы (21.10.2026)
 
+№352, 23.11.2026 (мод nekto): после покупки кузова старая сцепка сохранялась при пересборке той же машины.
+Теперь подтверждённая замена кузова вызывает `World::detach_trailer`, как Lua `Vehicle:DetachTrailer`.
+Прицеп удаляется из реестра и из боя через `Command::Kill`. При выезде `ktoAttachTrailer(1)` работает уже с новым
+кузовом и цепляет прицеп только для кузовов, которым он положен по скрипту мода.
+
 Сюжет `r1m4` (освобождение лидера экстремистов, `trFreeExtremistLeader_Take` → `trLeaderCarDie`) стоял на трёх методах,
 которых не было:
 - `Vehicle:AttachTrailer(прототип)` (`Vehicle::AttachTrailer`, `_AttachExistingTrailer`): объект `<машина>_Trailer` —
