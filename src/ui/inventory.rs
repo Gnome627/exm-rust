@@ -1747,7 +1747,14 @@ impl Inventory {
     pub fn poll_world_talk(&mut self, ui: &mut Ui, drive: &Drive) {
         let Some(script) = drive.script.as_ref() else { return };
         if self.talking {
-            script.shared.borrow_mut().talk.location = None;
+            let show = {
+                let mut sh = script.shared.borrow_mut();
+                sh.talk.location = None;
+                sh.talk.show.take()
+            };
+            if let Some(npc) = show {
+                self.begin_talk(ui, drive, npc);
+            }
             return;
         }
         // `MotherPanel:LeaveTown` из триггера (выезд из Пешта после вопроса о мосте): вне разговора его некому
@@ -1805,7 +1812,7 @@ impl Inventory {
         }
         let (c, out) = crate::dialogs::Conversation::begin(&self.replies, script, npc);
         println!("разговор с {}: {out:?}", script.shared.borrow().world.get(npc).map_or("?", |e| e.name.as_str()));
-        self.after_step(ui, drive, c, out);
+        self.after_step(ui, drive, c, out, true);
     }
 
     /// Ответ игрока номер `idx` (`UpdateOnSelectPlayerReply`); клавиши 1…0 — тоже сюда.
@@ -1817,13 +1824,13 @@ impl Inventory {
         }
         println!("ответ {}: {}", idx + 1, c.answers[idx].text);
         let out = c.select(&self.replies, script, idx);
-        self.after_step(ui, drive, c, out);
+        self.after_step(ui, drive, c, out, false);
     }
 
     /// Итог шага разговора: окно показывает реплику (`CN_BEGIN_CONVERSATION` →
     /// `UpdateOnStartConversation` — окно появляется, если его не было) или разговор уходит по
     /// флагам скрипта (`UpdateOnEndConversation`, `TalkWithNpcDlg::Hide`).
-    fn after_step(&mut self, ui: &mut Ui, drive: &Drive, c: crate::dialogs::Conversation, out: crate::dialogs::Outcome) {
+    fn after_step(&mut self, ui: &mut Ui, drive: &Drive, c: crate::dialogs::Conversation, out: crate::dialogs::Outcome, starting: bool) {
         use crate::dialogs::Outcome;
         use crate::script::{TALK_END, TALK_LEAVE_TOWN, TALK_START};
         let Some(script) = drive.script.as_ref() else { return };
@@ -1835,8 +1842,11 @@ impl Inventory {
             Outcome::NotStarted => {}
             Outcome::Going | Outcome::Abnormal => {
                 if let Some(t) = self.talk.as_mut() {
-                    if !self.talking {
+                    if starting {
+                        // `UpdateOnStartConversation` обновляет портрет и имя и в открытом окне.
                         t.start(ui, &script.shared.borrow().world, c.npc);
+                    }
+                    if !self.talking {
                         // `TalkWithNpcDlg::OnAfterAddToWndStation`: группировка собеседника встречена.
                         let belong = script.shared.borrow().world.get(c.npc).map_or(-1, |e| e.belong);
                         script.shared.borrow_mut().world.met_clans.push(belong);
