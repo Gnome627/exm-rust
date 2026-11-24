@@ -9,7 +9,7 @@ use crate::formats::xml;
 use crate::game::Game;
 use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Ключевых кадров цвета и размера на жизнь частицы (`TIME_DISCRETION`).
 const TD: usize = 20;
@@ -381,6 +381,7 @@ pub struct System {
     sprite_angle: f32,
     tex_tiling: i32,
     pub texture: Option<PathBuf>,
+    animation: Option<TextureAnimation>,
     /// `PsShaderType`: 0 — пыль (освещается), 1 — свет, 2 — пыль без тумана, 3 — свет без тумана.
     pub shader: u8,
     trail_len: i32,
@@ -405,6 +406,55 @@ pub struct System {
     pub model: String,
     /// Блик линзы фонаря или фары (`PS_LENS_*`): на экране не меньше `LENS_MIN_PX` точек.
     pub lens: bool,
+}
+
+/// Анимированная текстура `.shader` (`AnimatedTexture::LoadFile`, `FramePaths`, `Frame`).
+#[derive(Clone, Debug)]
+struct TextureAnimation {
+    frames: Vec<PathBuf>,
+    fps: u32,
+    looped: i32,
+}
+
+impl TextureAnimation {
+    fn load(game: &Game, path: &Path) -> Option<Self> {
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("shader")) {
+            return None;
+        }
+        let doc = xml::load(path).ok()?;
+        let maps = doc.children_named("Section").find(|s| s.attr("name") == Some("MAPS"))?;
+        let key = |name| maps.children_named("Key").find(|k| k.attr("name") == Some(name)).map(|k| k.text.trim());
+        let pattern = key("FRAME").filter(|p| !p.is_empty())?;
+        let frames = if let Some(at) = pattern.find('%') {
+            let digits = pattern[at..].bytes().take(3).take_while(|&c| c == b'%').count();
+            (0..10_usize.pow(digits as u32))
+                .map(|i| game.resolve(&format!("{}{i:0digits$}{}", &pattern[..at], &pattern[at + digits..])))
+                .take_while(|frame| frame.is_file())
+                .collect::<Vec<_>>()
+        } else {
+            vec![game.resolve(pattern)]
+        };
+        if frames.is_empty() {
+            return None;
+        }
+        let fps = key("FPS").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let looped = key("LOOPED").and_then(|v| v.parse().ok()).unwrap_or(0);
+        Some(Self { frames, fps, looped })
+    }
+
+    fn frame(&self, seconds: f32) -> &PathBuf {
+        let elapsed = (f64::from(seconds) * f64::from(self.fps)) as usize;
+        let count = self.frames.len();
+        let index = match self.looped {
+            0 => elapsed.min(count - 1),
+            2 => {
+                let place = elapsed % (2 * count);
+                place.min(2 * count - 1 - place)
+            }
+            _ => elapsed % count,
+        };
+        &self.frames[index]
+    }
 }
 
 /// Наименьший размер блика линзы (`System::lens`) на экране, точек (issue #16): у оригинала блик — в метрах мира, и фары
@@ -498,6 +548,7 @@ impl System {
             sprite_angle: 0.0,
             tex_tiling: 1,
             texture: None,
+            animation: None,
             shader: 0,
             trail_len: 15,
             have_trail: class == Class::StripAll,
@@ -548,6 +599,7 @@ impl System {
         // `ReadRenderParams`.
         if let Some(r) = ps.child("Render") {
             s.texture = r.attr("Texture").map(str::trim).filter(|t| !t.is_empty()).map(|t| game.resolve(t));
+            s.animation = s.texture.as_deref().and_then(|path| TextureAnimation::load(game, path));
             s.shader = scan_f(r, "ShaderType").map_or(0, |v| (v as i32).clamp(0, 3) as u8);
             if let Some(v) = scan_f(r, "ScaleParts") {
                 s.scaleparts = v;
@@ -1268,8 +1320,11 @@ impl Particles {
         for id in ids {
             let Some(s) = self.system(game, &id) else { continue };
             let sys = &self.systems[s];
-            if let Some(t) = sys.texture.as_ref().filter(|t| !textures.contains(*t)) {
-                textures.push(t.clone());
+            let frames = sys.animation.as_ref().map_or(sys.texture.as_slice(), |a| a.frames.as_slice());
+            for t in frames {
+                if !textures.contains(t) {
+                    textures.push(t.clone());
+                }
             }
             if !sys.model.is_empty() && !models.contains(&sys.model) {
                 models.push(sys.model.clone());
@@ -1601,20 +1656,21 @@ impl Particles {
         for &(o, size, clr) in items {
             Self::quad(&mut v, q.map(|c| o + c * size), [clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], s.shader as f32);
         }
-        Self::push(out, s, true, &v);
+        Self::push(out, s, 0.0, true, &v);
     }
 
-    fn push(out: &mut Frame, sys: &System, depth: bool, verts: &[Vertex]) {
+    fn push(out: &mut Frame, sys: &System, seconds: f32, depth: bool, verts: &[Vertex]) {
         if verts.is_empty() {
             return;
         }
         let first = out.vertices.len() as u32;
         out.vertices.extend_from_slice(verts);
-        if let Some(d) = out.draws.last_mut().filter(|d| d.texture == sys.texture && d.blend == sys.blend && d.depth == depth && d.first + d.count == first) {
+        let texture = sys.animation.as_ref().map(|a| a.frame(seconds)).or(sys.texture.as_ref());
+        if let Some(d) = out.draws.last_mut().filter(|d| d.texture.as_ref() == texture && d.blend == sys.blend && d.depth == depth && d.first + d.count == first) {
             d.count += verts.len() as u32;
             return;
         }
-        out.draws.push(Draw { texture: sys.texture.clone(), blend: sys.blend, depth, first, count: verts.len() as u32 });
+        out.draws.push(Draw { texture: texture.cloned(), blend: sys.blend, depth, first, count: verts.len() as u32 });
     }
 
     /// Четырёхугольник двумя треугольниками (`FillQuadTriangles`: v, v+1, v+2 и v+2, v+3, v).
@@ -1675,7 +1731,7 @@ impl Particles {
                     let s = (p.size * dir_scale * k).max(o.distance(cam) * lens_min * dir_scale.min(1.0));
                     Self::quad(&mut v, q.map(|c| o + c * s), [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
                 }
-                Self::push(out, sys, sys.class == Class::Quad, &v);
+                Self::push(out, sys, l.time, sys.class == Class::Quad, &v);
             }
             Class::Sprite => {
                 let rot = Mat3::from_rotation_y(l.sprite_angle);
@@ -1694,7 +1750,7 @@ impl Particles {
                     });
                     Self::quad(&mut v, corners, [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
                 }
-                Self::push(out, sys, true, &v);
+                Self::push(out, sys, l.time, true, &v);
             }
             Class::StripOne => {
                 let n = l.particles.len();
@@ -1708,7 +1764,7 @@ impl Particles {
                     Self::stripe(&mut v, &mut prev, a.origin, b.origin, o0, o1, a.size * scale, b.size * scale, a.clr, b.clr, cam, uv, i, sh);
                     tu += tadd;
                 }
-                Self::push(out, sys, true, &v);
+                Self::push(out, sys, l.time, true, &v);
             }
             Class::StripAll => {
                 let mut prev = Vec3::ZERO;
@@ -1735,7 +1791,7 @@ impl Particles {
                         }
                     }
                 }
-                Self::push(out, sys, true, &v);
+                Self::push(out, sys, l.time, true, &v);
             }
             Class::Poly => {
                 // Лента полосой: край по нынешнему месту частиц, другой — по месту выпуска; текстурные координаты
@@ -1773,7 +1829,7 @@ impl Particles {
                         v.push(Vertex { pos: pos[t].to_array(), color: clr[t], uv: uv[t], shader: sh });
                     }
                 }
-                Self::push(out, sys, true, &v);
+                Self::push(out, sys, l.time, true, &v);
             }
             Class::Rain => {
                 // `RainPS::Render`: капля — линия (`M3DPT_LINELIST`) вверх на свой размер, внизу цвета частицы, вверху
@@ -1845,7 +1901,7 @@ impl Particles {
                         }
                     }
                 }
-                Self::push(out, sys, true, &v);
+                Self::push(out, sys, l.time, true, &v);
             }
             Class::Model => {
                 if sys.model.is_empty() {
@@ -1875,6 +1931,18 @@ impl Particles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animated_texture_advances_and_loops_by_elapsed_time() {
+        let frames = ["00.dds", "01.dds", "02.dds"].map(PathBuf::from);
+        let mut animation = TextureAnimation { frames: frames.to_vec(), fps: 4, looped: 0 };
+        for (looped, expected) in [(0, [0, 1, 2, 2, 2, 2, 2, 2]), (1, [0, 1, 2, 0, 1, 2, 0, 1]), (2, [0, 1, 2, 2, 1, 0, 0, 1])] {
+            animation.looped = looped;
+            for (step, index) in expected.into_iter().enumerate() {
+                assert_eq!(animation.frame(step as f32 / 4.0), &frames[index], "LOOPED={looped}, шаг {step}");
+            }
+        }
+    }
 
     /// Смена действия отпускает вспышку, но её узел остаётся на дуле до конца жизни.
     #[test]
