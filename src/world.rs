@@ -972,6 +972,15 @@ impl World {
                 self.saved_teams.insert(id, t);
             }
             let class = self.entities[id as usize].class.as_str();
+            if class == "StaticAutoGun" {
+                let e = &mut self.entities[id as usize];
+                let max = game.prototype_f32(&e.prototype, "MaxHealth").unwrap_or(100.0).max(0.0);
+                let dead = obj.attr("Flags").and_then(|f| f.trim().parse::<u32>().ok()).is_some_and(|f| f & 8 != 0);
+                let health = if dead { 0.0 } else { obj.child("Runtime").and_then(|r| r.attr_f32("Health")).unwrap_or(max).clamp(0.0, max) };
+                e.health = Some((health, max));
+                e.alive = health > 0.0;
+            }
+            let class = self.entities[id as usize].class.as_str();
             // Ход боссов и их подчинённых (груз крана, станции и дроны тарелки) и кукол.
             if (crate::script::is_boss(class) || matches!(class, "BossMetalArmLoad" | "Boss04Station" | "Boss04Drone" | "JointedObj" | "CompositeObj")) && (obj.child("Runtime").is_some() || obj.child("Parts").is_some_and(|p| !p.children.is_empty())) {
                 let mut b = obj.clone();

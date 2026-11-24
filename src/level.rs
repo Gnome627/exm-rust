@@ -132,6 +132,8 @@ pub struct Target {
     pub look_radius: f32,
     /// Радиус препятствия для ИИ (`IntersectionRadius`).
     pub intersection: f32,
+    /// Расстановки корпуса и орудия.
+    pub parts: std::ops::Range<usize>,
     /// Орудие и номера расстановок его основания и ствола.
     pub gun: Option<(vehicle::GunSpec, usize, usize)>,
 }
@@ -1143,7 +1145,7 @@ fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
 /// Классы, которые ставит бой своей логикой (боссы, станции и дроны тарелки, грузы крана), а не расстановка уровня.
 pub const BOSS_CLASSES: [&str; 7] = ["Boss02", "Boss03", "Boss04", "Boss04Station", "Boss04Drone", "BossMetalArm", "BossMetalArmLoad"];
 
-fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
+pub(crate) fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3, rot: Quat, out: &mut Vec<Placement>, targets: &mut Vec<Target>) {
     let wreck = |attr: &str| game.prototype_attr(proto, attr).filter(|m| game.model_file(m).is_some()).map(|m| m.to_ascii_lowercase());
     let class = game.prototype_attr(proto, "Class").unwrap_or("");
     // Ящики — подвижные тела со складом, их ставит `Drive`; боссы, их части и грузы — тоже (`bosses.rs`); пешеходы
@@ -1176,6 +1178,7 @@ fn place_prototype(game: &Game, proto: &str, name: &str, belong: i32, pos: Vec3,
                     belong,
                     look_radius: game.prototype_f32(proto, "LookRadius").unwrap_or(0.0),
                     intersection: game.prototype_f32(proto, "IntersectionRadius").unwrap_or(0.0),
+                    parts: first..first + spec.parts.len(),
                     gun: spec.guns.into_iter().next().map(|g| {
                         let (b, r) = (first + g.base, first + g.barrel);
                         (g, b, r)

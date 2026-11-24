@@ -4296,6 +4296,14 @@ v=t:GetVehicle(j) if v then v:SetHealth(0) end end end end`. До правки: 
 
 ## Бой: что сделано и как (этап 1)
 
+№362 (#132): живой `StaticAutoGun` после `CreateNewObject` добавляется в `Level::targets` и `placements`
+через тот же `place_prototype`, что сцена. Гибель снимает орудие и заменяет корпус на `DestroyedModel`,
+если он задан. Сейв пишет `Runtime/Health` и признак гибели (`Flags & 8`), загрузка восстанавливает корпус
+без повторного события. `GE_OBJECT_DIE` разрешает имена целей на шаге события и заносит номера в
+`GetTriggeredObjectID`. В retruxx `Trigger::Activate` пропускает имя цели, которой ещё нет, и подписка
+теряется. Проверено на двух строительных триггерах Booster Mod, гибели от выстрелов, четырёх динамических
+целях и кооперативе. Improved Storyline проверяли по аналогичному сценарию, локальной копии мода не было.
+
 Справочник — `lib/server/objects/` в retruxxextra; всё ниже живёт в `src/drive.rs`, числа — из
 прототипов, `globalproperties.xml` и `config.cfg`.
 

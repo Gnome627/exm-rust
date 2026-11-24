@@ -4133,7 +4133,15 @@ impl Script {
                         "GE_START_CINEMATIC_FLY" => cine.iter().any(|c| matches!(c, crate::cinematic::Event::StartFly(p) if *p == t.fly_path)),
                         "GE_START_CINEMATIC_MSG" => cine.iter().any(|c| matches!(c, crate::cinematic::Event::StartMsg(m) if *m == t.msg_id)),
                         e if e.contains("CINEMATIC") => cine.iter().any(|c| c.name() == e),
-                        "GE_OBJECT_DIE" | "GE_OBJECT_DIE_SENSE" => deaths.iter().any(|d| d.eq_ignore_ascii_case(obj)),
+                        "GE_OBJECT_DIE" | "GE_OBJECT_DIE_SENSE" => {
+                            let hit = deaths.iter().any(|d| d.eq_ignore_ascii_case(obj));
+                            if let Some(id) = sh.world.find_present(obj).filter(|_| hit) {
+                                if !t.obj_ids.contains(&id) {
+                                    t.obj_ids.push(id);
+                                }
+                            }
+                            hit
+                        },
                         // Бессмертная машина без здоровья — каждый шаг (бой); смертная его не шлёт, она гибнет.
                         // Сеть: переезд уже идёт (сбор у выезда) — второй выезд не спрашивает: хост, подъехав к
                         // начавшему переезд гостю, иначе получал своё «Выехать?», и окно останавливало мир.
