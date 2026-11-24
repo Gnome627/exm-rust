@@ -792,6 +792,14 @@ struct Gunner {
 }
 
 impl Unit {
+    fn tractor_hitch(&self) -> Vec3 {
+        self.hitch.0.or(self.hitch.1).unwrap_or(Vec3::new(0.0, 1.0, -3.0))
+    }
+
+    fn trailer_hitch(&self) -> Vec3 {
+        self.hitch.1.unwrap_or(Vec3::new(0.0, 1.0, 3.0))
+    }
+
     fn new(game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, spec: &vehicle::VehicleSpec, pos: Vec3, rot: Quat, belong: i32) -> Self {
         let car = physics.add_car(spec, pos, rot);
         physics.set_belong(&car, belong);
@@ -7475,8 +7483,8 @@ impl Drive {
             }
             _ => return,
         };
-        let on_tractor = tractor_unit.hitch.0.or(tractor_unit.hitch.1).unwrap_or(Vec3::new(0.0, 1.0, -3.0));
-        let on_trailer = trailer_unit.hitch.1.unwrap_or(Vec3::new(0.0, 1.0, 3.0));
+        let on_tractor = tractor_unit.tractor_hitch();
+        let on_trailer = trailer_unit.trailer_hitch();
         self.physics.attach_trailer(&tractor_unit.car, &mut trailer_unit.car, on_tractor, on_trailer, put);
         println!("прицеп {} к {}: сцепка на тягаче {on_tractor:.2}, на прицепе {on_trailer:.2}", trailer_unit.prototype, tractor_unit.prototype);
     }
