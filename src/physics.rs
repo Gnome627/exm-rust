@@ -882,6 +882,13 @@ impl Physics {
         self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().filter(|c| !before.contains(c)).collect()).unwrap_or_default()
     }
 
+    /// Часть дота из скрипта: луч и волна должны видеть тот же индекс, что у части из сцены.
+    pub fn add_target_part(&mut self, game: &Game, p: &crate::level::Placement, index: usize) {
+        if let Some(model) = game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()) {
+            self.add_model_solid(&model, p.pos, p.rot, p.scale, Some(index));
+        }
+    }
+
     /// Включить или выключить коллайдеры (`SetNodeCollisionGeomsEnabled`).
     pub fn set_solid_enabled(&mut self, colliders: &[ColliderHandle], on: bool) {
         for &c in colliders {

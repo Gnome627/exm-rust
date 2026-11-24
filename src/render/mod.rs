@@ -3613,6 +3613,22 @@ impl Renderer {
         self.dynamic_free.entry(key).or_default().push(handle);
     }
 
+    /// Создать расстановку части дота в уже загруженном уровне.
+    pub fn add_runtime_placement(&mut self, game: &Game, index: usize, p: &crate::level::Placement) {
+        if let Some(handle) = self.add_dynamic_look(game, &p.model, p.skin, p.cfg) {
+            self.placement_dynamic.insert(index, handle);
+            self.set_placement(index, Mat4::from_scale_rotation_translation(p.scale, p.rot, p.pos));
+        }
+    }
+
+    pub fn remove_placement(&mut self, game: &Game, index: usize) {
+        self.set_placement(index, Mat4::from_scale(Vec3::ZERO));
+        if let Some(handle) = self.placement_dynamic.remove(&index) {
+            self.set_dynamic_effect_actions(game, handle, &[]);
+            self.release_dynamic(handle);
+        }
+    }
+
     /// Передвинуть объект уровня (по номеру его расстановки).
     pub fn set_placement(&mut self, placement: usize, transform: Mat4) {
         if let Some(&handle) = self.placement_dynamic.get(&placement) {

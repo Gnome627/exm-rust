@@ -55,12 +55,8 @@ impl NetKeys {
             if p.object.is_empty() { format!("{}@{:.0},{:.0},{:.0}", p.model, p.pos.x, p.pos.y, p.pos.z) } else { p.object.clone() }
         }));
         let mut k = NetKeys::default();
-        for (i, key) in target_keys.iter().enumerate() {
-            let n = number(key);
-            k.targets.push(n);
-            if k.target_of.insert(n, i).is_some() {
-                eprintln!("сеть: номер турели {key} совпал с другой — она по сети не ходит");
-            }
+        for key in &target_keys {
+            k.add_target(key);
         }
         for (&i, key) in breakable.iter().zip(&place_keys) {
             let n = number(key);
@@ -72,6 +68,15 @@ impl NetKeys {
             k.place_of.insert(n, i);
         }
         k
+    }
+
+    pub fn add_target(&mut self, key: &str) {
+        let n = number(key);
+        let index = self.targets.len();
+        self.targets.push(n);
+        if self.target_of.insert(n, index).is_some() {
+            eprintln!("сеть: номер турели {key} совпал с другой");
+        }
     }
 
     /// Сетевой номер турели по индексу `Level::targets`.
