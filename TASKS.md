@@ -15,7 +15,7 @@
 
 | № | ! | Задача | Статус | Владелец | Итог / что нужно |
 |---|---|---|---|---|---|
-| 356 | ! | [#131](https://github.com/Gnome627/exm-rust/issues/131): бой с Лисой в Improved Storyline блокирует квест | в работе | Codex | `agent/codex/356-fox-regeneration` |
+| 356 | ! | [#131](https://github.com/Gnome627/exm-rust/issues/131): бой с Лисой в Improved Storyline блокирует квест | проверить в игре | Codex | **0.0.16.1**, `agent/codex/356-fox-regeneration`. Триггер бессмертной машины получает событие и видит 0 до регенерации. A/B без окна на `Trailer1_01` из nektomod 5.2: старая версия пропускала событие, новая выдала его при 0, машина осталась жива и восстановила 41,67. Бой с Лисой в Improved Storyline не проверен. |
 | 357 |  | [#130](https://github.com/Gnome627/exm-rust/issues/130): в диалоге Improved Storyline не сменяются собеседники | свободна |  |  |
 | 358 | ! | [#129](https://github.com/Gnome627/exm-rust/issues/129): после покупки в nektomod 5.2 не появляется прицеп гостя | свободна |  |  |
 | 359 | ! | [#128](https://github.com/Gnome627/exm-rust/issues/128): чужие прицепы в сети отстают от тягача, проверка при RTT от 100 мс | свободна |  |  |

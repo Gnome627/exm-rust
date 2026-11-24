@@ -6611,6 +6611,13 @@ impl Drive {
         let profile_lua = std::time::Instant::now();
         script.update(dt, &deaths, &mut self.inside);
         self.ai_prof[6] += profile_lua.elapsed().as_secs_f64();
+        if dt > 0.0 {
+            // `Vehicle::Update` проверяет ноль до регенерации. Триггеры должны увидеть это
+            // состояние и событие `GE_VEHICLE_WITHOUT_HEALTH` до восстановления машины.
+            for unit in std::iter::once(&mut self.player).chain(&mut self.others).filter(|u| u.health <= 0.0) {
+                unit.regenerate();
+            }
+        }
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
         {
             let mut sh = script.shared.borrow_mut();
@@ -8429,7 +8436,9 @@ impl Drive {
         let mut seed = self.seed;
         for unit in std::iter::once(&mut self.player).chain(&mut self.others) {
             unit.dead_step(game, &mut self.physics, &mut seed);
-            unit.regenerate();
+            if unit.health > 0.0 {
+                unit.regenerate();
+            }
         }
         self.seed = seed;
         for d in &mut self.loose_debris {
