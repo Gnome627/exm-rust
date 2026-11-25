@@ -3288,6 +3288,12 @@ CompleteQuest("d_FindBenInSouth_Quest")' --lua-at 0.5 'CreateVehicleEx("Bug01", 
 оригинала), здоровье сохраняется. Сейв: `Runtime` контроллера (`VehicleUnderControl`, `Style`, `ElapsedStateTime`,
 `TimeForState`, `CharacteristicDist`; период не пишется — у оригинала тоже), у машины `NpcMotionControllerId`.
 
+На `r1m1` в Booster Mod (#135) четыре триггера создавали машины `FATER`, `TIM`, `HAROLD`, `GEORG`,
+затем падали на одноимённых необъявленных Lua-переменных до `Deactivate`. Старый сейв сохранял и машины,
+и `TS_ACTION`, поэтому загрузка повторяла создание. При чтении штатных тел этих триггеров движок подставляет
+поиск машины по имени с суффиксом `_vehicle_0`, ставит ей заданный скин и восстанавливает прицеп FATER,
+если его нет. Если машина уже есть в старом сейве, триггер использует её и выключается.
+
 `Vehicle:setGodMode`/`getGodMode` — урона нет совсем (`InflictDamage` выходит сразу), в сейв не идёт, переезжает с
 машиной. `setImmortalMode`/`getImmortalMode` — здоровье доходит до нуля, машина не гибнет ни от урона, ни от
 `SetHealth(0)` и каждый шаг шлёт `GE_VEHICLE_WITHOUT_HEALTH` (раньше это событие ловилось на гибели — теперь как у
