@@ -9166,7 +9166,7 @@ impl Drive {
             renderer.set_placement(turret.gun.barrel, turret.gun.barrel(turret.world));
         }
         for (placement, transform) in self.physics.moving_breakables() {
-            renderer.set_placement(placement, transform);
+            renderer.set_placement(placement, transform * Mat4::from_scale(level.placements[placement].scale));
         }
         renderer.set_contours(self.contours(game, level));
         self.spawn_effects(game, renderer);
@@ -11368,7 +11368,7 @@ impl Drive {
         let place = self.physics.breakable_place(ev.placement).unwrap_or_else(|| Mat4::from_rotation_translation(p.rot, p.pos));
         let (_, rot, _) = place.to_scale_rotation_translation();
         // `GetGeometricCenter`: середина коробки столкновений.
-        let center = Mat4::from_rotation_translation(rot, place.transform_point3(Vec3::new(0.0, b.size.y * 0.5, 0.0)));
+        let center = Mat4::from_rotation_translation(rot, place.transform_point3(Vec3::new(0.0, b.size.y * p.scale.y * 0.5, 0.0)));
         let model = |attr: &str| game.prototype_attr(&proto, attr).map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
         let effect = game.prototype_attr(&proto, "BreakEffect").map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         let hidden = Mat4::from_scale(Vec3::ZERO);
