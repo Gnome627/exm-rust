@@ -408,7 +408,7 @@ pub struct System {
     pub lens: bool,
 }
 
-/// Анимированная текстура `.shader` (`AnimatedTexture::LoadFile`, `FramePaths`, `Frame`).
+/// Анимированная текстура (`AnimatedTexture::LoadFile`, `FramePaths`, `Frame`).
 #[derive(Clone, Debug)]
 struct TextureAnimation {
     frames: Vec<PathBuf>,
@@ -419,7 +419,14 @@ struct TextureAnimation {
 impl TextureAnimation {
     fn load(game: &Game, path: &Path) -> Option<Self> {
         if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("shader")) {
-            return None;
+            // `AnimatedTexture::IsDescriptor` смотрит на содержимое: в Booster Mod описания листьев имеют суффикс .dds.
+            use std::io::Read;
+            const SIGNATURE: &[u8] = b"<!-- M3D_SHADER -->";
+            let mut signature = [0; SIGNATURE.len()];
+            std::fs::File::open(path).ok()?.read_exact(&mut signature).ok()?;
+            if signature.as_slice() != SIGNATURE {
+                return None;
+            }
         }
         let doc = xml::load(path).ok()?;
         let maps = doc.children_named("Section").find(|s| s.attr("name") == Some("MAPS"))?;
@@ -1931,6 +1938,22 @@ impl Particles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animated_texture_reads_descriptor_with_dds_extension() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let path = std::env::temp_dir().join(format!("exm_leaf_descriptor_{}.dds", std::process::id()));
+        std::fs::write(&path, r#"<!-- M3D_SHADER -->
+            <Ini><Section name="MAPS">
+                <Key name="FRAME">data/fx/Leaf1/Leaf00.dds</Key>
+                <Key name="FPS">18</Key><Key name="LOOPED">1</Key>
+            </Section></Ini>"#).unwrap();
+        let animation = TextureAnimation::load(&game, &path);
+        std::fs::remove_file(&path).unwrap();
+        let animation = animation.expect("описание распознаётся по сигнатуре");
+        assert_eq!(animation.frames, [game.resolve("data/fx/Leaf1/Leaf00.dds")]);
+        assert_eq!((animation.fps, animation.looped), (18, 1));
+    }
 
     #[test]
     fn animated_texture_advances_and_loops_by_elapsed_time() {
