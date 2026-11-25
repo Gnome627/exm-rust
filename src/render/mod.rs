@@ -3782,8 +3782,8 @@ impl Renderer {
 
     /// Ход постэффектов к часам `now` (`PostEffectManager::Render` до рисования): снимок для следующего кадра. В окне —
     /// раз в кадр, в прогоне — раз в шаг (кадр рисуется только в конце).
-    pub fn post_tick(&mut self, now: u32) {
-        self.post_frame = self.post.frame(now, self.graphics.bloom != 0);
+    pub fn post_tick(&mut self, now: u32, death_screen: bool) {
+        self.post_frame = self.post.game_frame(now, self.graphics.bloom != 0, death_screen);
     }
 
     pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {

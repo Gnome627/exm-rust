@@ -4267,13 +4267,11 @@ fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive
     renderer.shake.camera_origin = camera.pos;
     let mut asks = Vec::new();
     let mut dead = false;
-    let mut guest = false;
     if let Some(d) = drive {
         for (at, radius, damage) in d.shake_events.drain(..) {
             renderer.shake.touch(at, radius, damage, now);
         }
         dead = d.game_over;
-        guest = d.net.as_ref().is_some_and(|n| !n.host);
         asks.append(&mut d.post_asks);
         watch.damage.frame(d.player_hits.iter().map(|h| (h.seq, h.kind, h.damage, h.from.is_some())), &mut asks);
     }
@@ -4286,12 +4284,6 @@ fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive
         asks.clear();
     } else if asks.iter().any(|a| matches!(a, posteffects::Ask::Add(n, _) if n == "Dead")) {
         watch.dead_screen = true;
-    }
-    // Гость сетевой игры (решение пользователя 26.10.2026): у оригинала `Dead` в конце «соскакивает» плёнкой
-    // (`FilmShift` до 22,5) и замирает со съехавшим на полкадра изображением и чёрной полосой поперёк — у гостя он ждёт
-    // в меню гибели минимум 45 с. Начался прокат — последовательность стоп, сдвиг 0: остаётся сепия старой плёнки.
-    if guest && watch.dead_screen && renderer.post.get("FilmShift").is_some_and(|s| s != 0.0) {
-        asks.push(posteffects::Ask::Kill("Dead".into()));
         asks.push(posteffects::Ask::Set("FilmShift".into(), 0.0));
     }
     if menu_film != watch.menu_film {
@@ -4304,7 +4296,7 @@ fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive
     let debug = std::env::var_os("EXM_DEBUG_POST").is_some() && !asks.is_empty();
     let shown = debug.then(|| format!("{asks:?}"));
     let done = renderer.post_ask(now, asks);
-    renderer.post_tick(now);
+    renderer.post_tick(now, watch.dead_screen);
     renderer.shake.update(now);
     if let Some(s) = shown {
         println!("постэффекты {:.2} с: {s} → {done:?}, идут {:?}", now as f32 / 1000.0, renderer.post.running());

@@ -657,10 +657,15 @@ impl PostEffects {
         }
     }
 
+    #[cfg(test)]
+    pub fn frame(&mut self, now: u32, bloom_on: bool) -> Frame {
+        self.game_frame(now, bloom_on, false)
+    }
+
     /// `PostEffectManager::Render` без рисования: ход всех запущенных (и тех, что запустились по ходу, — у оригинала
     /// `std::list` обходится до нового конца), уход отработавших, побочные записи в переменные и снимок для кадра.
     /// `bloom_on` — `g_postEffectBloom` не 0.
-    pub fn frame(&mut self, now: u32, bloom_on: bool) -> Frame {
+    pub fn game_frame(&mut self, now: u32, bloom_on: bool, death_screen: bool) -> Frame {
         self.now = now;
         let mut i = 0;
         while i < self.effects.len() {
@@ -670,6 +675,11 @@ impl PostEffects {
                 self.do_frame(i);
             }
             i += 1;
+        }
+        // Экран гибели оставляет сепию и плёнку (решения пользователя 26.10.2026 и 25.11.2026, #138).
+        // Гасим Dead при первом сдвиге до снимка кадра: иначе уже виден рывок, а в конце набирается белая маска.
+        if death_screen && self.vars[FILM_SHIFT][VALUE] != 0.0 && self.kill("Dead") {
+            self.vars[FILM_SHIFT][VALUE] = 0.0;
         }
         for id in std::mem::take(&mut self.unreg) {
             if let Some(p) = self.effects.iter().position(|e| e.id == id) {
@@ -1129,5 +1139,24 @@ mod tests {
         let f = p.frame(t + 16, true);
         assert!(film, "гибель показывает плёнку");
         assert_eq!(f.mask, Some([1.0; 4]), "гибель кончается белым листом");
+    }
+
+    #[test]
+    fn death_screen_keeps_film_without_rolling_or_white_mask() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        if !root.join("data/PostEffects.xml").exists() {
+            return;
+        }
+        let mut post = PostEffects::load(&root);
+        assert!(post.ask(&Ask::Add("Dead".into(), 0.0)));
+        for now in (16..60_000).step_by(16) {
+            let frame = post.game_frame(now, true, true);
+            assert!(frame.film.is_none_or(|film| film.shift == 0.0));
+            assert_ne!(frame.mask, Some([1.0; 4]));
+        }
+        let frame = post.game_frame(60_000, true, true);
+        assert!(frame.film.is_some());
+        assert!(frame.sepia_film.1 > 0.0);
+        assert!(post.running().is_empty());
     }
 }
