@@ -44,6 +44,7 @@ use anyhow::Result;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use crate::graphics::CloudPlacement;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -278,6 +279,7 @@ struct MeshGpu {
     material: usize,
     /// Номер меша в модели `.gam` (анимация пересчитывает его вершины).
     source: usize,
+    node: i32,
 }
 
 /// Анимация модели (`AnimInfo` узла): модель, её анимации по действиям, состояние и меши, которые она двигает
@@ -740,9 +742,9 @@ pub struct Renderer {
     clouds_prev_view: Option<wgpu::TextureView>,
     stars_view: Option<wgpu::TextureView>,
     /// Объёмные облака (№226, `vclouds.rs`): проход, включены ли сейчас (карты облаков — их), пути текстур неба
-    /// (нынешняя и прежняя в плавной смене — для пересчёта карт при смене флажка) и их цвет неба и толщина слоя.
+    /// (нынешняя и прежняя в плавной смене — для пересчёта карт при смене режима) и их цвет неба и толщина слоя.
     vclouds: vclouds::VClouds,
-    vol_on: bool,
+    cloud_placement: Option<CloudPlacement>,
     /// Цвета неба и солнца без вспышки молнии (`Look::calm`) — для карты объёмных облаков.
     calm_light: (Vec3, Vec3),
     cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
@@ -833,8 +835,8 @@ pub struct Renderer {
     env_probe: Option<(Vec3, u32)>,
     /// Машина игрока для сумеречных лучей — середина и `IntersectionRadius` (`set_rays_player`, #102).
     rays_player: Option<(Vec3, f32)>,
-    /// Конвейеры моделей собраны с лучами (`raytrace::model_source`).
-    rt_shaders: bool,
+    /// Включены варианты конвейеров с трассировкой отражений.
+    rt_reflections: bool,
     /// Кадр и глубина под улучшенной водой (`refraction.rs`).
     refraction: refraction::Refraction,
     tracer_pipeline: wgpu::RenderPipeline,
@@ -1075,15 +1077,22 @@ fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &
 }
 
 /// Карты облаков по пути текстуры неба: плотность теней от облаков (`cloudshadow.rs`) или, с объёмными облаками
-/// (`vol`), их карта (`vclouds.rs`) с цветом неба. Посчитанные берутся из кэша; `tex` — уже прочитанная текстура.
-fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, pre: Option<&weathertex::Prepared>, vol: bool) -> Option<(wgpu::TextureView, vclouds::Sky)> {
-    let key = (path.to_path_buf(), vol);
+/// их карта (`vclouds.rs`) с цветом неба. Посчитанные берутся из кэша; `tex` — уже прочитанная текстура.
+fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, pre: Option<&weathertex::Prepared>, placement: Option<CloudPlacement>) -> Option<(wgpu::TextureView, vclouds::Sky)> {
+    let key = (path.to_path_buf(), placement);
     if let Some(found) = cache.get(&key) {
         return Some(found.clone());
     }
+    let upload_clouds = |map: &dds::Texture, sky: vclouds::Sky| {
+        let view = match placement {
+            Some(CloudPlacement::Random) => upload_texture(device, queue, &vclouds::random_map(map, sky.seen)),
+            _ => upload_texture(device, queue, map),
+        };
+        (view, sky)
+    };
     // Разобрано заранее (№330, `weathertex.rs`).
     let ready = match pre {
-        Some(p) if vol => p.clouds.as_ref().map(|(map, sky)| (upload_texture(device, queue, map), *sky)),
+        Some(p) if placement.is_some() => p.clouds.as_ref().map(|(map, sky)| upload_clouds(map, *sky)),
         Some(p) => p.density.as_ref().map(|map| (upload_texture(device, queue, map), vclouds::Sky::NONE)),
         None => None,
     };
@@ -1099,9 +1108,9 @@ fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache,
             &loaded
         }
     };
-    let entry = if vol {
+    let entry = if placement.is_some() {
         let (map, sky) = vclouds::analyze(tex);
-        (upload_texture(device, queue, &map), sky)
+        upload_clouds(&map, sky)
     } else {
         (upload_texture(device, queue, &cloudshadow::density(tex)), vclouds::Sky::NONE)
     };
@@ -1109,8 +1118,8 @@ fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache,
     Some(entry)
 }
 
-/// Кэш карт облаков: путь текстуры неба и объёмные ли облака.
-type CloudCache = HashMap<(std::path::PathBuf, bool), (wgpu::TextureView, vclouds::Sky)>;
+/// Кэш карт облаков: путь текстуры неба и режим объёмных облаков.
+type CloudCache = HashMap<(PathBuf, Option<CloudPlacement>), (wgpu::TextureView, vclouds::Sky)>;
 
 fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1296,7 +1305,7 @@ struct SceneLayouts<'a> {
     material: &'a wgpu::BindGroupLayout,
 }
 
-fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, rays: bool) -> ScenePipelines {
+fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, reflections: bool) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
         PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
     }
@@ -1305,13 +1314,13 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
     // Модели, дороги, трава: один шейдер, разные режимы. Покрытием выборок — только непрозрачные: у полотна дорог
     // альфа — смешивание.
     let model_source = format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
-    // Трассировка отражений (№209): вариант с лучами — только при включённой опции.
-    let model_source = if rays { raytrace::model_source(&model_source) } else { model_source };
+    let model_source = raytrace::model_source(model_source, reflections);
+    let terrain_source = crate::render::wgsl::TERRAIN;
     let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", &model_source, &model_layouts, &MODEL_BUFFERS, cull, blend) };
     ScenePipelines {
         sky: pipeline(device, format, samples, spec("sky", crate::render::wgsl::SKY, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
         stars: pipeline(device, format, samples, spec("stars", &stars_source, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
-        terrain: pipeline(device, format, samples, spec("terrain", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
+        terrain: pipeline(device, format, samples, spec("terrain", terrain_source, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
         model: pipeline(device, format, samples, model_spec(true, false)),
         model_two_sided: pipeline(device, format, samples, model_spec(false, false)),
         road: pipeline(device, format, samples, model_spec(true, true)),
@@ -1319,7 +1328,7 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
             bias: true,
             underlay: true,
             // Группа 2 — материал полотна (№298: где полотно непрозрачно, подложка не считается).
-            ..spec("road underlay", crate::render::wgsl::TERRAIN, &[l.globals, l.terrain, l.material], &MODEL_BUFFERS, true, false)
+            ..spec("road underlay", terrain_source, &[l.globals, l.terrain, l.material], &MODEL_BUFFERS, true, false)
         }),
         tracer: pipeline(device, format, samples, spec("tracer", crate::render::wgsl::TRACER, &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
@@ -1414,7 +1423,7 @@ impl MaterialFactory<'_> {
             .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials)
             .map(|(source, mesh, _, material)| {
                 let (vertices, indices) = buffers[source].get_or_insert_with(|| (vertex_buffer(self.device, &mesh.vertices), index_buffer(self.device, &mesh.indices))).clone();
-                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source }
+                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source, node: mesh.node }
             })
             .collect()
     }
@@ -1746,7 +1755,7 @@ impl Renderer {
         let mut cloud_cache = CloudCache::new();
         // Объёмные облака (№226) включаются в первом кадре по опциям (`set_vol_clouds`): карта сперва — плотность теней.
         let cloud_map = match &clouds_tex {
-            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), None, false).map_or_else(|| white.clone(), |m| m.0),
+            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), None, None).map_or_else(|| white.clone(), |m| m.0),
             _ => white.clone(),
         };
         let cloud_maps = (cloud_map.clone(), cloud_map);
@@ -2099,7 +2108,7 @@ impl Renderer {
             stars_path: None,
             stars_view: None,
             vclouds,
-            vol_on: false,
+            cloud_placement: None,
             calm_light: (light.sky, light.diffuse),
             cloud_paths,
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
@@ -2171,7 +2180,7 @@ impl Renderer {
             ray,
             env_probe: None,
             rays_player: None,
-            rt_shaders: false,
+            rt_reflections: false,
             refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -2337,12 +2346,12 @@ impl Renderer {
         self.rays_player = player;
     }
 
-    /// Отражения ещё набираются (куб окружения снят не целиком, BLAS лучей собраны не все): снимок дорисовывает кадры.
-    pub fn reflections_building(&self) -> bool {
-        if self.graphics.ray_traced() {
-            return self.ray.as_ref().is_some_and(|r| r.pending);
-        }
-        self.graphics.reflections == crate::graphics::Reflections::Dynamic && self.env_cube.building()
+    /// Снимок дорисовывает кадры, пока не готовы геометрия для лучей или куб окружения.
+    pub fn scene_lighting_building(&self) -> bool {
+        let rays_pending = self.graphics.ray_traced()
+            && self.ray.as_ref().is_some_and(|r| r.pending);
+        rays_pending || (!self.graphics.ray_traced()
+            && self.graphics.reflections == crate::graphics::Reflections::Dynamic && self.env_cube.building())
     }
 
     /// Текстура купола неба (облака или звёзды), повторяющаяся по краям.
@@ -2360,7 +2369,7 @@ impl Renderer {
         };
         let view = upload_texture(&self.device, &self.queue, &tex);
         // Тени от облаков (и объёмные облака) — по тем же облакам и с той же плавной сменой; разбор — готовый заранее.
-        let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), pre.as_deref(), self.vol_on) else { return };
+        let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), pre.as_deref(), self.cloud_placement) else { return };
         let prev_map = if fade { std::mem::replace(&mut self.cloud_maps.0, map.clone()) } else { map.clone() };
         self.cloud_maps = (map, prev_map);
         self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
@@ -2424,16 +2433,20 @@ impl Renderer {
         }
     }
 
-    /// Флажок «Объёмные облака» сменился: карты облаков (привязки 11–12 группы 0) — их или плотность теней.
-    fn set_vol_clouds(&mut self, on: bool) {
-        self.vol_on = on;
+    /// Сменился режим объёмных облаков: обновить карты покрытия и теней (привязки 11–12 группы 0).
+    fn set_vol_clouds(&mut self, placement: Option<CloudPlacement>) {
         let (cur, prev) = self.cloud_paths.clone();
-        let mut map = |p: Option<std::path::PathBuf>| p.and_then(|p| cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &p, None, None, on));
+        let mut map = |p: Option<std::path::PathBuf>| {
+            let path = p?;
+            let pre = self.weather_tex.get(&path);
+            cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &path, pre.as_ref().map(|p| p.tex.as_ref()), pre.as_deref(), placement)
+        };
         let (Some(cur), prev) = (map(cur), map(prev)) else { return };
         let prev = prev.unwrap_or_else(|| cur.clone());
+        self.cloud_placement = placement;
         self.cloud_maps = (cur.0, prev.0);
         self.cloud_skies = (cur.1, prev.1);
-        self.vclouds.restart();
+        self.vclouds.invalidate();
         self.rebuild_globals_bind();
     }
 
@@ -3142,7 +3155,7 @@ impl Renderer {
 
     /// Источники кадра: узлы в мире (фонари, эффекты со светом) и эффекты на точках показанных подвижных — фары
     /// (`ET_PS_PROJECTOR_*` на `LP_PROJECTOR` действия `RESERVED2`).
-    fn light_sources(&mut self) -> Vec<lights::Source> {
+    fn light_sources(&mut self, ultra: bool) -> Vec<lights::Source> {
         let mut out: Vec<lights::Source> = Vec::new();
         // Свет фонарей — с накалом плавной смены времени суток (№55); узлы фонарей — те же ключи `lights.world`.
         let lamps: std::collections::HashSet<u64> = if self.lights.glow < 1.0 { self.lights.lamps.values().filter_map(|l| l.node).collect() } else { Default::default() };
@@ -3150,27 +3163,42 @@ impl Renderer {
             let dim = if lamps.contains(&key) { self.lights.glow } else { 1.0 };
             out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc, group: None, dim }));
         }
-        let mut found = Vec::new();
         for (h, e) in self.dynamic_effects.iter().enumerate() {
-            if e.current.is_empty() || self.dynamic[h].instance_count == 0 {
+            let headlights = ultra && e.actions.contains(&crate::anim::RESERVED2);
+            if self.dynamic[h].instance_count == 0 || (e.current.is_empty() && !headlights) {
                 continue;
             }
+            let group = self.dynamic_group.get(&h).copied();
+            let mut projector = None;
             for (lp, key) in &e.current {
-                let d = self.lights.prefab(&self.effects_lib, &lp.effect, *key as u32);
-                if !d.is_empty() {
-                    found.push((h, *key, lp.lp.clone(), d));
+                for desc in self.lights.prefab(&self.effects_lib, &lp.effect, *key as u32) {
+                    if headlights && lp.lp.eq_ignore_ascii_case("LP_PROJECTOR") {
+                        if let lights::Desc::Projector(i) = desc {
+                            projector = Some((*key, self.lights.projectors[i].radius));
+                            continue;
+                        }
+                    }
+                    out.push(lights::Source { key: *key, at: self.lp_matrix(h, &lp.lp), desc, group, dim: 1.0 });
                 }
             }
-        }
-        for (h, key, lp, descs) in found {
-            let at = self.lp_matrix(h, &lp);
-            let group = self.dynamic_group.get(&h).copied();
-            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc, group, dim: 1.0 }));
+            if !headlights {
+                continue;
+            }
+            // У части может быть модель фар без отдельного эффекта прожектора.
+            let (key, radius) = projector.unwrap_or((h as u64, lights::HEADLIGHT_REACH));
+            let Some(gam) = self.dynamic_gam(h) else { continue };
+            for (i, bone) in gam.bones.iter().enumerate() {
+                if !lights::is_headlight_lp(&bone.name) || e.suppressed.as_ref().is_some_and(|s| s.contains(&bone.name.to_ascii_uppercase())) {
+                    continue;
+                }
+                let at = self.dynamic_world[h] * self.dented_lp(h, Some(gam.bone_matrix(i)));
+                out.push(lights::Source { key, at, desc: lights::Desc::Headlight { radius, model: h, lens: bone.parent }, group: None, dim: 1.0 });
+            }
         }
         out
     }
 
-    /// Подвижная — часть машины `group` (номер её тела): своя машина не закрывает свет своих фар.
+    /// Подвижная — часть машины `group` (номер её тела), для карты теней общего прожектора.
     pub fn set_dynamic_group(&mut self, handle: usize, group: u32) {
         if self.dynamic_group.get(&handle) != Some(&group) {
             self.dynamic_group.insert(handle, group);
@@ -3905,9 +3933,10 @@ impl Renderer {
         forced.unwrap_or_else(|| if self.graphics.ao { self.graphics.ao_power.clamp(crate::graphics::AO_MIN, crate::graphics::AO_MAX) as f32 * 0.01 } else { 0.0 })
     }
 
-    /// Истории SSR нужна: SSR, «Динамические» (их промахи — куб) и трассировка (вода берёт SSR).
+    /// Историю читают модели и вода в экранных и динамических отражениях.
     fn ssr_wanted(&self) -> bool {
-        matches!(self.graphics.reflections, crate::graphics::Reflections::Ssr | crate::graphics::Reflections::Dynamic) || (self.graphics.ray_traced() && self.ray.is_some())
+        !(self.graphics.ray_traced() && self.ray.is_some())
+            && matches!(self.graphics.reflections, crate::graphics::Reflections::Ssr | crate::graphics::Reflections::Dynamic)
     }
 
     fn set_samples(&mut self, samples: u32) {
@@ -3915,12 +3944,12 @@ impl Renderer {
         self.samples = samples;
         self.depth = attachment(device, DEPTH_FORMAT, width, height, samples);
         self.color = (samples > 1).then(|| attachment(device, self.format, width, height, samples));
-        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_shaders);
+        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
-        self.water.set_samples(device, self.format, &self.globals_layout, samples);
+        self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_reflections);
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
@@ -4147,7 +4176,8 @@ impl Renderer {
         // Только списки в пирамиде камеры и ближе границы отрисовки (у оригинала узел вне кадра не рисуется).
         let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;
         let view_planes = side_planes(camera.view_proj(aspect_now));
-        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, draw_far)));
+        let ultra = self.graphics.lights == crate::graphics::Lights::Ultra;
+        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, draw_far)), ultra);
         lap(0, &mut self.prof);
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
@@ -4270,21 +4300,14 @@ impl Renderer {
         if self.graphics.filtering != self.filtering {
             self.set_filtering(self.graphics.filtering);
         }
-        // Трассировка отражений (№209): включили или выключили — конвейеры моделей в своём варианте шейдера.
         let rays = self.graphics.ray_traced() && self.ray.is_some();
-        if rays != self.rt_shaders {
-            self.rt_shaders = rays;
+        if rays != self.rt_reflections {
+            self.rt_reflections = rays;
             self.set_samples(self.samples);
         }
-        // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята. С трассировкой модели
-        // отражают лучами, историю читает только вода — куски не уровня зеркала (`Water::needs_ssr`): нет таких в
-        // кадре — кадр в историю не снимается (№296, ~6% видеокарты), а камера истории сбрасывается, и вода, появившись,
-        // кадр обходится без SSR, а не читает прежний снимок. Сама текстура остаётся (иначе каждое появление воды
-        // пересобирало бы привязки и кэши команд).
-        let water_ssr = self.water.has_surface()
-            && self.water.needs_ssr(camera, &view_planes, draw_far, water_plane, self.graphics.water == crate::graphics::Water::Ultra);
-        let ssr_on = self.ssr_wanted() && (!rays || water_ssr);
-        if self.ssr.ensure(&self.device, self.ssr_wanted().then_some(self.size)) {
+        // При трассировке и модели, и вода получают отражение из сцены лучей.
+        let ssr_on = self.ssr_wanted();
+        if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
             self.rebuild_globals_bind();
         }
         match self.ssr_camera.filter(|_| ssr_on && self.ssr.valid) {
@@ -4324,9 +4347,10 @@ impl Renderer {
         (self.globals.probe, self.globals.probe_b) = dynamic.then(|| self.env_cube.begin(probe_at)).flatten().unwrap_or_default();
         static MIRROR: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mirror = *MIRROR.get_or_init(|| std::env::var("EXM_DEBUG_MIRROR").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0));
+        let improved = self.graphics.lights != crate::graphics::Lights::Original;
         self.globals.trace = [
             self.globals.params[3].min(800.0),
-            (self.graphics.lights == crate::graphics::Lights::Improved) as u8 as f32,
+            improved as u8 as f32,
             mirror as f32,
             self.graphics.high_materials as u8 as f32,
         ];
@@ -4352,13 +4376,14 @@ impl Renderer {
             self.rebuild_globals_bind();
         }
         self.globals.fog_opts[2] = scatter;
-        // Объёмные облака (№226): флажок сменился — карты облаков их или теней; кадр облаков под кадр. Цвет неба и
+        // Объёмные облака (№226): режим определяет карту покрытия; цвет неба и
         // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
         let vol = self.graphics.vol_clouds && self.sky.is_some();
+        let placement = vol.then_some(self.graphics.cloud_placement);
         // Снос облаков — купол, тени от облаков и карта объёмных облаков вместе.
         self.globals.weather[0] = self.clouds_offset * if vol { VOL_CLOUDS_DRIFT } else { 1.0 };
-        if vol != self.vol_on {
-            self.set_vol_clouds(vol);
+        if placement != self.cloud_placement {
+            self.set_vol_clouds(placement);
         }
         if self.vclouds.ensure(&self.device, &self.queue, vol) {
             self.rebind_sky();
@@ -4390,8 +4415,7 @@ impl Renderer {
         self.globals.clouds[3] = cloud_power;
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
-        let improved = self.graphics.lights == crate::graphics::Lights::Improved;
-        let sources = self.light_sources();
+        let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
         let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved);
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, 0.0];
@@ -4452,7 +4476,8 @@ impl Renderer {
         };
         lap(2, &mut self.prof);
         if !light_views.is_empty() {
-            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
+            let terrain = (&self.terrain_vertices, &self.terrain_indices, self.terrain_chunks.as_slice());
+            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos, terrain);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
         // Горизонт рельефа (№233): только когда солнце ушло по азимуту, до всего, что читает тень солнца.
@@ -4480,8 +4505,7 @@ impl Renderer {
         }
         if rays {
             if let Some(mut ray) = self.ray.take() {
-                let radius = self.globals.trace[0];
-                let rebind = ray.update(self, &mut encoder, camera.pos, radius);
+                let rebind = ray.update(self, &mut encoder, camera.pos, self.globals.trace[0]);
                 self.ray = Some(ray);
                 if rebind {
                     // Как `rebuild_globals_bind`, но полем: поток теней (№266) держит чтения других полей.

@@ -23,7 +23,7 @@ fn rt_oct_decode(v: u32) -> vec3<f32> {
     return normalize(n);
 }
 
-// Закрыт ли путь от `o` вдоль `d` на `tmax` (тень солнца в точке попадания).
+// Есть ли преграда от отражённой точки до солнца.
 fn rt_blocked(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> bool {
     var rq: ray_query;
     rayQueryInitialize(&rq, rt_scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, tmax, o, d));
@@ -31,10 +31,10 @@ fn rt_blocked(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> bool {
     return rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
 }
 
-// Отражение лучом из точки `p` (нормаль `vn`) вдоль `r`: цвет первого, во что луч упрётся, освещённый правдоподобно —
+// Один луч из `p` вдоль `r`: цвет первого попадания —
 // цвет текстуры треугольника, общий свет погоды и солнце с тенью вторым лучом, фонари, туман по длине пути; земля —
 // лайтмап (в нём её свет и тени). Промах — небо погоды (`sky_env`). Без производных — можно в неоднородном ветвлении.
-fn rt_reflect(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>) -> vec3<f32> {
+fn rt_reflect_sample(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>, water: bool, level: f32) -> vec3<f32> {
     // Начало чуть над поверхностью: иначе луч заденет свой же треугольник (гладкая нормаль круче граней).
     let o = p + vn * 0.04 + r * 0.02;
     var rq: ray_query;
@@ -42,11 +42,15 @@ fn rt_reflect(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>) -> vec3<f32> {
     rayQueryProceed(&rq);
     let h = rayQueryGetCommittedIntersection(&rq);
     if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
-        return sky_env(r, p);
+        return sky_env(vec3<f32>(r.x, select(r.y, max(r.y, 0.0), water), r.z), p);
+    }
+    let at = o + r * h.t;
+    if (water && at.y < level) {
+        // У воды есть свой цвет дна в преломлении. Лучи под поверхностью отражают цвет горизонта.
+        return g.fog.rgb;
     }
     let rec = rt_records[h.instance_custom_index + h.geometry_index];
     let tri = rt_tris[rec.x + h.primitive_index];
-    let at = o + r * h.t;
     var color = unpack4x8unorm(tri.y).rgb;
     var lit = vec3<f32>(1.0);
     if ((rec.y & RT_TERRAIN) != 0u) {
@@ -81,7 +85,17 @@ fn rt_reflect(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>) -> vec3<f32> {
         }
     }
     // Туман — по всему пути света: от камеры до отражающей точки и дальше до попадания.
-    let path = distance(g.camera.xyz, p) + h.t;
+    // Шейдер воды сам добавляет туман перед поверхностью.
+    let path = select(distance(g.camera.xyz, p), 0.0, water) + h.t;
     let fog_at = g.camera.xyz + normalize(at - g.camera.xyz) * path;
     return mix(color * lit, fog_color(fog_at), fog_amount(fog_at));
+}
+
+fn rt_reflect(p: vec3<f32>, r: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return rt_reflect_sample(p, r, n, false, 0.0);
+}
+
+fn rt_water_reflect(p: vec3<f32>, r: vec3<f32>, level: f32) -> vec3<f32> {
+    // Волны меняют направление отражения. Начало луча остаётся чуть выше воды.
+    return rt_reflect_sample(p, r, vec3<f32>(0.0, 1.0, 0.0), true, min(p.y, level) - 0.08);
 }

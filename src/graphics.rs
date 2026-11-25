@@ -45,6 +45,8 @@ pub enum Lights {
     /// Свет ложится на цвет поверхности (текстура × свет) с затуханием по расстоянию, а предметы на его пути отбрасывают
     /// тень: у фонаря — кубическая карта теней на шесть граней, у фары — карта по её конусу.
     Improved,
+    /// Отдельный луч и карта теней для каждой фары модели.
+    Ultra,
 }
 
 /// Туман (№124, решение пользователя 03.11.2026; у оригинала — только линейный).
@@ -158,6 +160,7 @@ pub struct Graphics {
     /// Объёмные облака (№226, решение пользователя 10.11.2026; у оригинала — облака на куполе): флажок под «Тенями от
     /// облаков», по умолчанию включён (решение пользователя 10.11.2026; `render/vclouds.rs`).
     pub vol_clouds: bool,
+    pub cloud_placement: CloudPlacement,
     /// Затенение окружения моделей (№307, пользователь 18.11.2026, у оригинала нет; `render/ao.rs`): флажок и сила, %
     /// ([`AO_MIN`]…[`AO_MAX`]; 100 — видимость неба как есть, больше — её степень). Строка — под Ground Ambient.
     pub ao: bool,
@@ -205,8 +208,8 @@ impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
-        // вода «Ультра» — решение пользователя 16.11.2026 (№265, 0.0.10.5).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
+        // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -242,7 +245,7 @@ fn always(_: usize) -> bool {
 }
 
 /// Порядок строк окна — как принято в играх (решение пользователя 10.11.2026, №211): сглаживание и фильтрация,
-/// тени (детальные — строка `INLINE_ROWS` под фильтрацией, от облаков), освещение (Ground Ambient — под тенями от
+/// тени (детальные под фильтрацией, трассировка контактных теней, тени от облаков), освещение (Ground Ambient — под тенями от
 /// облаков, источники света), материалы, отражения (трассировка — под ними), вода, туман, эффекты (солнце, сумеречные лучи под
 /// ним, блум). Строка окна опции — её место в `ui::menu::GFX_SLOTS` (тот же номер).
 pub const CHOICES: &[Choice] = &[
@@ -287,15 +290,23 @@ pub const CHOICES: &[Choice] = &[
         set: |g, i| g.cloud_shadows = i.min(CLOUD_SHADOWS.len() - 1) as u32,
         allowed: always,
     },
+    Choice {
+        key: "exm_cloud_placement",
+        text: "gfx.vol_clouds",
+        values: &["Из погоды", "Случайно"],
+        get: |g| (g.cloud_placement == CloudPlacement::Random) as usize,
+        set: |g, i| g.cloud_placement = if i == 1 { CloudPlacement::Random } else { CloudPlacement::Weather },
+        allowed: always,
+    },
     // «Качество …» (№211): «Низкое» — как у оригинала, «Высокое» — улучшенное, «Ультра» — у тумана сетка воздуха, у воды
     // — своя, без ванильного стиля (№263).
     // Подписи — свои номера строк (`text`), ключ настройки прежний: сохранённый выбор не сбивается.
     Choice {
         key: "exm_lights",
         text: "gfx.quality.lights",
-        values: &["Низкое", "Высокое"],
-        get: |g| (g.lights == Lights::Improved) as usize,
-        set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
+        values: &["Низкое", "Высокое", "Ультра"],
+        get: |g| g.lights as usize,
+        set: |g, i| g.lights = [Lights::Original, Lights::Improved, Lights::Ultra][i],
         allowed: always,
     },
     Choice {
@@ -341,6 +352,13 @@ pub const CHOICES: &[Choice] = &[
     Choice { key: "exm_sun_path", text: "gfx.sun", values: &["Из погоды", "Переопределить"], get: |g| g.sun_override as usize, set: |g, i| g.sun_override = i == 1, allowed: always },
     Choice { key: "exm_bloom", text: "exm_bloom", values: &["Выкл", "Низкий", "Высокий"], get: |g| g.bloom.min(2) as usize, set: |g, i| g.bloom = i.min(2) as u32, allowed: always },
 ];
+
+/// Источник расположения объёмных облаков (№372).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CloudPlacement {
+    Weather,
+    Random,
+}
 
 impl Graphics {
     /// Показатель степени яркости: `цвет^(1/гамма)`; середина ползунка — 1, края — 0,6 и 1,6.
@@ -405,6 +423,8 @@ impl Graphics {
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             "exm_ray_tracing" => self.ray_tracing = n.unwrap_or(0) != 0,
+            // Старые конфиги и команды могут содержать снятые параметры трассировки.
+            "exm_ray_reflection_quality" | "exm_ray_shadows" | "exm_ray_shadow_quality" => return true,
             "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
             "exm_sun" => self.sun = n.unwrap_or(1) != 0,
             "exm_ao" => self.ao = n.unwrap_or(1) != 0,
@@ -466,7 +486,9 @@ mod tests {
     fn roundtrip_and_str() {
         let mut g = Graphics::default();
         assert!(g.high_materials);
-        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0");
+        assert_eq!(g.cloud_placement, CloudPlacement::Weather);
+        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0,cloud_placement=1");
+        assert_eq!(g.cloud_placement, CloudPlacement::Random);
         assert_eq!(g.water, Water::Improved);
         assert!(!g.high_materials);
         g.apply_str("water=2");
@@ -474,7 +496,11 @@ mod tests {
         g.apply_str("water=1");
         assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1));
         assert!((g.brightness - 0.7).abs() < 1e-6);
+        assert_eq!(Graphics::default().lights, Lights::Ultra);
+        g.apply_str("lights=2");
+        assert_eq!(g.lights, Lights::Ultra);
         let mut back = Graphics::default();
+        back.apply_str("lights=0");
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {
             let (k, v) = line.trim().split_once('=').unwrap();
             assert!(back.apply_param(k, v.trim_matches('"')));
@@ -483,16 +509,31 @@ mod tests {
         assert!((Graphics::default().gamma() - 1.0).abs() < 1e-6);
     }
 
-    /// «Динамические» отражения (№208) и флажок трассировки (№209) пишутся и читаются; трассировка не по умолчанию и без
-    /// лучей у видеокарты не идёт, даже записанная в настройках.
+    #[test]
+    fn legacy_ray_shadow_settings_are_ignored() {
+        let mut g = Graphics::default();
+        assert!(g.apply_param("exm_ray_shadows", "1"));
+        assert!(g.apply_param("exm_ray_shadow_quality", "3"));
+        assert_eq!(g, Graphics::default());
+        let attrs = g.attrs();
+        assert!(!attrs.contains("exm_ray_shadows"));
+        assert!(!attrs.contains("exm_ray_shadow_quality"));
+    }
+
+    /// «Динамические» отражения и флажок трассировки пишутся и читаются независимо.
     #[test]
     fn dynamic_reflections_and_ray_tracing_roundtrip() {
         assert!(!Graphics::default().ray_tracing);
         let mut g = Graphics::default();
         g.apply_str("reflections=3,ray_tracing=1");
+        let enabled = g.clone();
+        assert!(g.apply_param("exm_ray_reflection_quality", "3"));
+        assert_eq!(g, enabled);
         assert_eq!((g.reflections, g.ray_tracing), (Reflections::Dynamic, true));
         let mut back = Graphics::default();
-        for line in g.attrs().lines().filter(|l| !l.is_empty()) {
+        let attrs = g.attrs();
+        assert!(!attrs.contains("exm_ray_reflection_quality"));
+        for line in attrs.lines().filter(|l| !l.is_empty()) {
             let (k, v) = line.trim().split_once('=').unwrap();
             assert!(back.apply_param(k, v.trim_matches('"')));
         }

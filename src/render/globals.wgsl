@@ -744,7 +744,10 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
                 if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
                     continue;
                 }
-                color = textureSampleLevel(projector_tex, lightmap_sampler, uv, i32(lights[i].info.y), 0.0).rgb * lights[i].dir.w;
+                color = projector_color(i, uv);
+                if (lights[i].info.y < 0.0 && color.r <= 0.0) {
+                    continue;
+                }
             }
             let win = 1.0 - k * k;
             light = light + color * (win * win * ff * air_light_visibility(i, p));
@@ -882,6 +885,21 @@ fn sun_texel_at(world: vec3<f32>) -> f32 {
     return g.sun_texel[i / 4][i % 4];
 }
 
+// Профиль луча фары шире по горизонтали. Моды задают положение и направление точкой модели.
+fn headlight_beam(uv: vec2<f32>) -> f32 {
+    let p = (uv * 2.0 - 1.0) * vec2<f32>(1.0, 1.65);
+    return 1.0 - smoothstep(0.1, 1.0, dot(p, p));
+}
+
+fn projector_color(i: u32, uv: vec2<f32>) -> vec3<f32> {
+    let layer = lights[i].info.y;
+    let strength = lights[i].dir.w;
+    if (layer < 0.0) {
+        return vec3<f32>(headlight_beam(uv) * strength);
+    }
+    return textureSampleLevel(projector_tex, lightmap_sampler, uv, i32(layer), 0.0).rgb * strength;
+}
+
 // Доля света источника `i` в точке по его карте теней (1 — освещена, без карты — 1): у фонаря грань кубической карты —
 // по главной оси от него к точке (+X, −X, +Y, −Y, +Z, −Z, как `lights.rs`), у фары — её конус. Точка отодвинута по
 // нормали на долю расстояния (тексель грани в 90° на 512 точек — ~0,4% расстояния). Край — как у солнца: девять
@@ -894,7 +912,8 @@ fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     }
     var layer = i32(info.x);
     let d = world - lights[i].pos.xyz;
-    let p = world + n * (0.04 + length(d) * 0.008);
+    let headlight = info.y < 0.0;
+    let p = world + n * select(0.04 + length(d) * 0.008, 0.012 + length(d) * 0.002, headlight);
     if (lights[i].color.w < 0.5) {
         let a = abs(d);
         if (a.x >= a.y && a.x >= a.z) {
@@ -927,7 +946,7 @@ fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
         half_tan = 0.57735;
     }
     let light_texel = 2.0 * max(depth, 0.01) * half_tan / tile;
-    let step = max(sun_texel_at(world) / light_texel, 1.0) / tile;
+    let step = select(max(sun_texel_at(world) / light_texel, 1.0), 1.0, headlight) / tile;
     var sum = 0.0;
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
@@ -977,8 +996,11 @@ fn light_sum(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
                 continue;
             }
             let dir = lights[i].dir;
-            color = textureSampleLevel(projector_tex, lightmap_sampler, uv, i32(lights[i].info.y), 0.0).rgb * dir.w;
-            dp = dot(n, -dir.xyz);
+            color = projector_color(i, uv);
+            if (lights[i].info.y < 0.0 && color.r <= 0.0) {
+                continue;
+            }
+            dp = dot(n, select(-dir.xyz, to / max(dist, 0.001), lights[i].info.y < 0.0));
         } else {
             dp = dot(n, to / max(dist, 0.001));
         }
@@ -988,7 +1010,7 @@ fn light_sum(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (improved) {
             let k = dist2 / (r * r);
             let win = clamp(1.0 - k * k, 0.0, 1.0);
-            let power = select(0.18, 0.03, kind > 0.5) * r * r;
+            let power = select(select(0.18, 0.03, kind > 0.5), 0.012, lights[i].info.y < 0.0) * r * r;
             let e = min(power * win * win / (dist2 + 1.0), 4.0) * dp;
             sum = sum + color * e * ff * light_visibility(i, world, n);
         } else {

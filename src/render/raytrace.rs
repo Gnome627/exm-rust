@@ -79,10 +79,13 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     ]
 }
 
-/// Шейдер моделей с лучами: вызов в метке `model.wgsl` и сам `raytrace.wgsl`.
-pub fn model_source(base: &str) -> String {
-    assert!(base.contains("// @RT_REFLECT"), "в шейдере моделей нет метки трассировки");
-    format!("{}\n{}", crate::render::wgsl::RAYTRACE, base.replace("// @RT_REFLECT", "env = rt_reflect(in.world, r, vn);"))
+pub fn model_source(mut source: String, reflections: bool) -> String {
+    if reflections {
+        source = source.replace("// @RT_REFLECT", "env = rt_reflect(in.world, r, vn);");
+        source.insert_str(0, "\n");
+        source.insert_str(0, crate::render::wgsl::RAYTRACE);
+    }
+    source
 }
 
 /// Меш для BLAS: буферы, сколько вершин и индексов, шаг вершины, где uv, текстура цвета и вид.
@@ -125,7 +128,7 @@ pub struct RayTrace {
     capacity: u32,
     /// Статика рядом: номер модели и матрицы её экземпляров; где и в каком кадре собрана.
     statics: Vec<(usize, Vec<[f32; 12]>)>,
-    statics_at: Option<(Vec3, u64)>,
+    statics_at: Option<(Vec3, u64, f32)>,
     records: wgpu::Buffer,
     records_cpu: Vec<[u32; 4]>,
     records_uploaded: usize,
@@ -318,7 +321,9 @@ impl RayTrace {
             (m.meshes.iter().map(|mesh| mesh.indices.clone()).collect(), textures)
         };
         // Статика — с запасом `STATIC_MOVE` к дальности, чтобы за время до пересчёта ничего не выпало.
-        if self.statics_at.is_none_or(|(at, frame)| at.distance(eye) > STATIC_MOVE || self.frame - frame >= STATIC_FRAMES) {
+        if self.statics_at.is_none_or(|(at, frame, cached_radius)| {
+            cached_radius != radius || at.distance(eye) > STATIC_MOVE || self.frame - frame >= STATIC_FRAMES
+        }) {
             let reach = radius + STATIC_MOVE;
             let near_static = |c: Vec3, rad: f32| c.distance(eye) <= reach + rad;
             self.statics.clear();
@@ -343,7 +348,7 @@ impl RayTrace {
                     self.statics.push((i, list));
                 }
             }
-            self.statics_at = Some((eye, self.frame));
+            self.statics_at = Some((eye, self.frame, radius));
         }
         for (i, list) in &self.statics {
             let Some(m) = r.models.get(*i) else { continue };
@@ -409,11 +414,11 @@ impl RayTrace {
                 kind: TERRAIN,
             }]
         };
-        let (k, build) = intern((vec![r.terrain_indices.clone()], Vec::new()), &self.entries);
+        let (terrain_key, build) = intern((vec![r.terrain_indices.clone()], Vec::new()), &self.entries);
         if build {
-            parts_of.push((k, terrain()));
+            parts_of.push((terrain_key, terrain()));
         }
-        instances.push((k, identity));
+        instances.push((terrain_key, identity));
         drop(intern);
         // Недостающие — по порядку, пока влезают в кадр; землю — первой (она больше всех и видна всегда).
         let mut todo = parts_of;
@@ -537,7 +542,7 @@ impl RayTrace {
         for (k, transform) in &instances {
             let Some((address, base)) = resolved[*k].filter(|(a, _)| *a != 0) else { continue };
             self.raw.extend_from_slice(bytemuck::cast_slice(transform));
-            self.raw.extend_from_slice(&((base & 0x00FF_FFFF) | 0xFF << 24).to_le_bytes());
+            self.raw.extend_from_slice(&((base & 0x00FF_FFFF) | 0xFF00_0000).to_le_bytes());
             self.raw.extend_from_slice(&0u32.to_le_bytes());
             self.raw.extend_from_slice(&address.to_le_bytes());
         }
@@ -654,7 +659,7 @@ mod tests {
         let base = format!("{}
 {}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
         let source = format!("{}
-{}", crate::render::wgsl::GLOBALS, model_source(&base));
+{}", crate::render::wgsl::GLOBALS, model_source(base, true));
         assert!(source.contains("env = rt_reflect(in.world, r, vn);") && !source.contains("// @RT_REFLECT"));
         let module = wgpu::naga::front::wgsl::parse_str(&source).expect("шейдер моделей с лучами");
         assert!(module.entry_points.iter().any(|e| e.name == "fs"));
