@@ -110,9 +110,7 @@ const SHADOW_PULLBACK: f32 = 400.0;
 struct Globals {
     view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
-    /// Взгляд камеры, в w — число лучей на точку отражения.
     forward: [f32; 4],
-    /// Направление на солнце и число лучей для контактных теней в w (0 — выключены).
     sun: [f32; 4],
     ambient: [f32; 4],
     diffuse: [f32; 4],
@@ -837,8 +835,8 @@ pub struct Renderer {
     env_probe: Option<(Vec3, u32)>,
     /// Машина игрока для сумеречных лучей — середина и `IntersectionRadius` (`set_rays_player`, #102).
     rays_player: Option<(Vec3, f32)>,
-    /// Варианты конвейеров с трассировкой отражений и теней соответственно.
-    rt_shaders: (bool, bool),
+    /// Включены варианты конвейеров с трассировкой отражений.
+    rt_reflections: bool,
     /// Кадр и глубина под улучшенной водой (`refraction.rs`).
     refraction: refraction::Refraction,
     tracer_pipeline: wgpu::RenderPipeline,
@@ -1307,7 +1305,7 @@ struct SceneLayouts<'a> {
     material: &'a wgpu::BindGroupLayout,
 }
 
-fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, (reflections, shadows): (bool, bool)) -> ScenePipelines {
+fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, reflections: bool) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
         PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
     }
@@ -1316,13 +1314,13 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
     // Модели, дороги, трава: один шейдер, разные режимы. Покрытием выборок — только непрозрачные: у полотна дорог
     // альфа — смешивание.
     let model_source = format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
-    let model_source = raytrace::model_source(model_source, reflections, shadows);
-    let terrain_source = raytrace::terrain_source(crate::render::wgsl::TERRAIN, shadows);
+    let model_source = raytrace::model_source(model_source, reflections);
+    let terrain_source = crate::render::wgsl::TERRAIN;
     let model_spec = |cull, blend| PipelineSpec { bias: blend, coverage: Some(!blend), ..spec("model", &model_source, &model_layouts, &MODEL_BUFFERS, cull, blend) };
     ScenePipelines {
         sky: pipeline(device, format, samples, spec("sky", crate::render::wgsl::SKY, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
         stars: pipeline(device, format, samples, spec("stars", &stars_source, &[l.globals, l.sky], &[SKY_LAYOUT], false, true)),
-        terrain: pipeline(device, format, samples, spec("terrain", &terrain_source, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
+        terrain: pipeline(device, format, samples, spec("terrain", terrain_source, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
         model: pipeline(device, format, samples, model_spec(true, false)),
         model_two_sided: pipeline(device, format, samples, model_spec(false, false)),
         road: pipeline(device, format, samples, model_spec(true, true)),
@@ -1330,7 +1328,7 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
             bias: true,
             underlay: true,
             // Группа 2 — материал полотна (№298: где полотно непрозрачно, подложка не считается).
-            ..spec("road underlay", &terrain_source, &[l.globals, l.terrain, l.material], &MODEL_BUFFERS, true, false)
+            ..spec("road underlay", terrain_source, &[l.globals, l.terrain, l.material], &MODEL_BUFFERS, true, false)
         }),
         tracer: pipeline(device, format, samples, spec("tracer", crate::render::wgsl::TRACER, &[l.globals], &[POSITION_LAYOUT], false, true)),
     }
@@ -1883,7 +1881,7 @@ impl Renderer {
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
-            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, (false, false));
+            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, false);
 
         let filtering = crate::graphics::Graphics::default().filtering;
         let repeat_sampler = world_sampler(&device, wgpu::AddressMode::Repeat, filtering);
@@ -2182,7 +2180,7 @@ impl Renderer {
             ray,
             env_probe: None,
             rays_player: None,
-            rt_shaders: (false, false),
+            rt_reflections: false,
             refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -2350,7 +2348,7 @@ impl Renderer {
 
     /// Снимок дорисовывает кадры, пока не готовы геометрия для лучей или куб окружения.
     pub fn scene_lighting_building(&self) -> bool {
-        let rays_pending = (self.graphics.ray_traced() || self.graphics.ray_shadow_samples() > 0)
+        let rays_pending = self.graphics.ray_traced()
             && self.ray.as_ref().is_some_and(|r| r.pending);
         rays_pending || (!self.graphics.ray_traced()
             && self.graphics.reflections == crate::graphics::Reflections::Dynamic && self.env_cube.building())
@@ -3946,12 +3944,12 @@ impl Renderer {
         self.samples = samples;
         self.depth = attachment(device, DEPTH_FORMAT, width, height, samples);
         self.color = (samples > 1).then(|| attachment(device, self.format, width, height, samples));
-        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_shaders);
+        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
-        self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_shaders.0);
+        self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_reflections);
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
@@ -4303,14 +4301,10 @@ impl Renderer {
             self.set_filtering(self.graphics.filtering);
         }
         let rays = self.graphics.ray_traced() && self.ray.is_some();
-        let shadow_samples = if self.ray.is_some() { self.graphics.ray_shadow_samples() } else { 0 };
-        let rt_shaders = (rays, shadow_samples > 0);
-        if rt_shaders != self.rt_shaders {
-            self.rt_shaders = rt_shaders;
+        if rays != self.rt_reflections {
+            self.rt_reflections = rays;
             self.set_samples(self.samples);
         }
-        self.globals.sun[3] = shadow_samples as f32;
-        self.globals.forward[3] = self.graphics.ray_reflection_samples() as f32;
         // При трассировке и модели, и вода получают отражение из сцены лучей.
         let ssr_on = self.ssr_wanted();
         if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
@@ -4509,13 +4503,9 @@ impl Renderer {
             self.env_cube.draw(self, &mut encoder, self.env_probe.map(|(_, g)| g));
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "куб окружения"); }
         }
-        if rays || shadow_samples > 0 {
+        if rays {
             if let Some(mut ray) = self.ray.take() {
-                let mut radius = if rays { self.globals.trace[0] } else { 0.0 };
-                if shadow_samples > 0 {
-                    radius = radius.max(raytrace::CONTACT_SCENE_RADIUS);
-                }
-                let rebind = ray.update(self, &mut encoder, camera.pos, radius);
+                let rebind = ray.update(self, &mut encoder, camera.pos, self.globals.trace[0]);
                 self.ray = Some(ray);
                 if rebind {
                     // Как `rebuild_globals_bind`, но полем: поток теней (№266) держит чтения других полей.

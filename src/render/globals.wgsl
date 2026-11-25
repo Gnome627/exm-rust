@@ -3,9 +3,7 @@
 struct Globals {
     view_proj: mat4x4<f32>,
     camera: vec4<f32>,
-    // Взгляд камеры, в w — число лучей на точку отражения.
     forward: vec4<f32>,
-    // Направление на солнце и число лучей контактных теней в w (0 — выключены).
     sun: vec4<f32>,
     ambient: vec4<f32>,
     diffuse: vec4<f32>,
@@ -471,16 +469,12 @@ fn dome_t(d: vec3<f32>, h: f32) -> f32 {
 // солнца уже нет — облако их второй раз не темнит. Доля бывает меньше 0 и больше 1 — `shade` линейна. Переопределённое
 // солнце — `ground_relit`.
 fn ground_visibility(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
-    return ground_visibility_with_casters(cascade_visibility(shadow_at), world, lit);
-}
-
-fn ground_visibility_with_casters(casters: f32, world: vec3<f32>, lit: vec3<f32>) -> f32 {
     if (textureDimensions(terrain_horizon).x >= 2u && g.weather.z > 0.5 && g.weather.y > 0.0) {
-        return ground_relit(casters, world, lit);
+        return ground_relit(shadow_at, world, lit);
     }
     // Солнце «Из погоды» (или теней нет): лайтмап запечён под это же солнце — только каскады и облака.
     let c = cloud_light(world);
-    var v = casters;
+    var v = cascade_visibility(shadow_at);
     if (c < 1.0) {
         v = v * mix(1.0, c, smoothstep(0.65, 0.9, lightmap_ratio(world, lit)));
     }
@@ -494,13 +488,13 @@ fn ground_visibility_with_casters(casters: f32, world: vec3<f32>, lit: vec3<f32>
 // - В тени точка темнеет до тени окрестности (средний лайтмап × `shade(0)`); что на лайтмапе темнее — как есть. Земля
 //   не светлеет. У всех точек одна цель тени: доля от своей яркости и порог «запечённой тени» давали пятна на буграх.
 // - Тень окрестности — в доле проявленных теней (`blend.z`, №237): иначе в конце смены на ночь склоны разом светлели.
-fn ground_relit(casters: f32, world: vec3<f32>, lit: vec3<f32>) -> f32 {
+fn ground_relit(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
     let k = g.weather.y;
     let normal = terrain_normal_at(world.xz);
     let was = dot(normal, normalize(g.map_sun.xyz));
     let now = max(dot(normal, normalize(g.sun.xyz)), 0.0);
     let face = select(1.0, clamp(now / max(was, 1.0e-3), 0.0, 1.0), was > 0.0);
-    let vis = terrain_sun_ground(world) * face * casters * cloud_light(world);
+    let vis = terrain_sun_ground(world) * face * cascade_visibility(shadow_at) * cloud_light(world);
     let ratio = lightmap_ratio(world, lit);
     let low = mix(1.0, min(1.0, (1.0 - k) / max(ratio, 0.01)), g.blend.z);
     return 1.0 - (1.0 - mix(low, 1.0, vis)) / k;

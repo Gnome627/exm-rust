@@ -125,10 +125,6 @@ pub struct Graphics {
     /// «Трассировка отражений» (№209, решение пользователя 10.11.2026): флажок под «Отражениями». Только на видеокарте
     /// с лучами ([`ray_tracing_supported`]); включённая заменяет «Отражения» целиком (окно гасит их список).
     pub ray_tracing: bool,
-    pub ray_reflection_quality: usize,
-    /// Контактные тени от солнца, независимо от трассировки отражений.
-    pub ray_shadows: bool,
-    pub ray_shadow_quality: usize,
     pub lights: Lights,
     /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок, или [`FXAA`]; рисует рендер
     /// [`Graphics::samples`] и [`Graphics::fxaa`].
@@ -213,7 +209,7 @@ impl Default for Graphics {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
         // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, ray_reflection_quality: 0, ray_shadows: false, ray_shadow_quality: 1, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -287,14 +283,6 @@ pub const CHOICES: &[Choice] = &[
         allowed: always,
     },
     Choice {
-        key: "exm_ray_shadow_quality",
-        text: "gfx.ray_shadows",
-        values: &["Низкое", "Среднее", "Высокое", "Ультра"],
-        get: |g| g.ray_shadow_quality.min(3),
-        set: |g, i| g.ray_shadow_quality = i.min(3),
-        allowed: always,
-    },
-    Choice {
         key: "exm_cloud_shadows",
         text: "exm_cloud_shadows",
         values: &["Выкл", "Слабые", "Сильные"],
@@ -345,14 +333,6 @@ pub const CHOICES: &[Choice] = &[
         allowed: always,
     },
     Choice {
-        key: "exm_ray_reflection_quality",
-        text: "gfx.ray_tracing",
-        values: &["Низкое", "Среднее", "Высокое", "Ультра"],
-        get: |g| g.ray_reflection_quality.min(3),
-        set: |g, i| g.ray_reflection_quality = i.min(3),
-        allowed: always,
-    },
-    Choice {
         key: "exm_water",
         text: "gfx.quality.water",
         values: &["Низкое", "Высокое", "Ультра"],
@@ -391,20 +371,6 @@ impl Graphics {
     /// Трассировка отражений идёт: выбрана и видеокарта умеет (настройки с другого компьютера её не включат).
     pub fn ray_traced(&self) -> bool {
         self.ray_tracing && ray_tracing_supported()
-    }
-
-    /// Число лучей на точку отражающей поверхности, если включена трассировка отражений.
-    pub fn ray_reflection_samples(&self) -> u32 {
-        1 << self.ray_reflection_quality.min(3)
-    }
-
-    /// Число лучей на освещённую точку вблизи камеры. Ноль отключает трассировку теней.
-    pub fn ray_shadow_samples(&self) -> u32 {
-        if self.ray_shadows && ray_tracing_supported() {
-            1 << self.ray_shadow_quality.min(3)
-        } else {
-            0
-        }
     }
 
     /// Вода не оригинальная: преломление, рябь от объектов, зеркальная сцена.
@@ -457,14 +423,15 @@ impl Graphics {
             "exm_god_rays_power" => self.god_rays_power = n.unwrap_or(self.god_rays_power).clamp(GOD_RAYS_MIN, GOD_RAYS_MAX),
             "exm_shadow_distance" => self.shadow_distance = shadow_distance(n.unwrap_or(self.shadow_distance)),
             "exm_ray_tracing" => self.ray_tracing = n.unwrap_or(0) != 0,
-            "exm_ray_shadows" => self.ray_shadows = n.unwrap_or(0) != 0,
+            // Старые конфиги и команды могут содержать снятые параметры трассировки.
+            "exm_ray_reflection_quality" | "exm_ray_shadows" | "exm_ray_shadow_quality" => return true,
             "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
             "exm_sun" => self.sun = n.unwrap_or(1) != 0,
             "exm_ao" => self.ao = n.unwrap_or(1) != 0,
             "exm_ao_power" => self.ao_power = n.unwrap_or(self.ao_power).clamp(AO_MIN, AO_MAX),
             _ => {}
         }
-        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || matches!(key, "exm_ray_tracing" | "exm_ray_shadows") || key == "exm_vol_clouds" || key == "exm_sun" || key == "exm_ao" || key == "exm_ao_power" {
+        if key.starts_with("exm_fps") || key == "exm_vsync" || key.starts_with("exm_bg_") || key.starts_with("exm_god_rays") || key.starts_with("exm_lighting") || key == "exm_shadow_distance" || key == "exm_ray_tracing" || key == "exm_vol_clouds" || key == "exm_sun" || key == "exm_ao" || key == "exm_ao_power" {
             return true;
         }
         let Some(c) = CHOICES.iter().find(|c| c.key == key) else { return false };
@@ -485,7 +452,7 @@ impl Graphics {
         s += &format!("\n\texm_lighting=\"{}\"\n\texm_lighting_power=\"{}\"", (self.lighting == Lighting::Enhanced) as u8, self.lighting_power);
         s += &format!("\n\texm_god_rays=\"{}\"\n\texm_god_rays_power=\"{}\"", self.god_rays as u8, self.god_rays_power);
         s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
-        s += &format!("\n\texm_ray_tracing=\"{}\"\n\texm_ray_shadows=\"{}\"", self.ray_tracing as u8, self.ray_shadows as u8);
+        s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
         s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
         s += &format!("\n\texm_sun=\"{}\"", self.sun as u8);
         s += &format!("\n\texm_ao=\"{}\"\n\texm_ao_power=\"{}\"", self.ao as u8, self.ao_power);
@@ -542,37 +509,31 @@ mod tests {
         assert!((Graphics::default().gamma() - 1.0).abs() < 1e-6);
     }
 
-    /// «Динамические» отражения (№208) и флажок трассировки (№209) пишутся и читаются; трассировка не по умолчанию и без
-    /// лучей у видеокарты не идёт, даже записанная в настройках.
     #[test]
-    fn ray_shadow_quality_roundtrip() {
+    fn legacy_ray_shadow_settings_are_ignored() {
         let mut g = Graphics::default();
-        assert!(!g.ray_shadows);
-        assert_eq!(g.ray_shadow_quality, 1);
-        for (quality, samples) in [1, 2, 4, 8].into_iter().enumerate() {
-            g.apply_str(&format!("ray_shadows=1,ray_shadow_quality={quality}"));
-            assert_eq!(g.ray_shadow_samples(), if ray_tracing_supported() { samples } else { 0 });
-            let mut loaded = Graphics::default();
-            for attr in g.attrs().lines().map(str::trim).filter(|s| !s.is_empty()) {
-                let (key, value) = attr.split_once('=').unwrap();
-                assert!(loaded.apply_param(key, value.trim_matches('"')));
-            }
-            assert!(loaded.ray_shadows);
-            assert_eq!(loaded.ray_shadow_quality, quality);
-            assert!(!loaded.ray_tracing);
-        }
+        assert!(g.apply_param("exm_ray_shadows", "1"));
+        assert!(g.apply_param("exm_ray_shadow_quality", "3"));
+        assert_eq!(g, Graphics::default());
+        let attrs = g.attrs();
+        assert!(!attrs.contains("exm_ray_shadows"));
+        assert!(!attrs.contains("exm_ray_shadow_quality"));
     }
 
+    /// «Динамические» отражения и флажок трассировки пишутся и читаются независимо.
     #[test]
     fn dynamic_reflections_and_ray_tracing_roundtrip() {
         assert!(!Graphics::default().ray_tracing);
-        assert_eq!(Graphics::default().ray_reflection_samples(), 1);
         let mut g = Graphics::default();
-        g.apply_str("reflections=3,ray_tracing=1,ray_reflection_quality=3");
-        assert_eq!(g.ray_reflection_samples(), 8);
+        g.apply_str("reflections=3,ray_tracing=1");
+        let enabled = g.clone();
+        assert!(g.apply_param("exm_ray_reflection_quality", "3"));
+        assert_eq!(g, enabled);
         assert_eq!((g.reflections, g.ray_tracing), (Reflections::Dynamic, true));
         let mut back = Graphics::default();
-        for line in g.attrs().lines().filter(|l| !l.is_empty()) {
+        let attrs = g.attrs();
+        assert!(!attrs.contains("exm_ray_reflection_quality"));
+        for line in attrs.lines().filter(|l| !l.is_empty()) {
             let (k, v) = line.trim().split_once('=').unwrap();
             assert!(back.apply_param(k, v.trim_matches('"')));
         }

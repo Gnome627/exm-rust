@@ -53,15 +53,6 @@
 	<string id="gfx.god_rays" value="God rays" />
 	<string id="gfx.ambient_occlusion" value="Ambient Occlusion" />
 	<string id="gfx.ray_tracing" value="Ray-traced reflections" />
-	<string id="gfx.ray_tracing.0" value="Low" />
-	<string id="gfx.ray_tracing.1" value="Medium" />
-	<string id="gfx.ray_tracing.2" value="High" />
-	<string id="gfx.ray_tracing.3" value="Ultra" />
-	<string id="gfx.ray_shadows" value="Ray-traced shadows" />
-	<string id="gfx.ray_shadows.0" value="Low" />
-	<string id="gfx.ray_shadows.1" value="Medium" />
-	<string id="gfx.ray_shadows.2" value="High" />
-	<string id="gfx.ray_shadows.3" value="Ultra" />
 	<string id="gfx.vol_clouds" value="Volumetric clouds" />
 	<string id="gfx.vol_clouds.0" value="From weather" />
 	<string id="gfx.vol_clouds.1" value="Random" />

@@ -79,36 +79,13 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     ]
 }
 
-/// 45 м от камеры до поверхности и до 12 м от неё до препятствия.
-pub const CONTACT_SCENE_RADIUS: f32 = 57.0;
-
-pub fn model_source(mut source: String, reflections: bool, shadows: bool) -> String {
+pub fn model_source(mut source: String, reflections: bool) -> String {
     if reflections {
         source = source.replace("// @RT_REFLECT", "env = rt_reflect(in.world, r, vn);");
-    }
-    if shadows {
-        source = source.replace("// @RT_MODEL_SHADOW", r#"
-    if (material.flags.y < 0.5 || material.flags.w > 0.5) {
-        let normal = select(vn, vec3<f32>(0.0, 1.0, 0.0), material.flags.w > 0.5);
-        casters = rt_sun_contact(in.world, normal, casters);
-    }"#);
-    }
-    if reflections || shadows {
         source.insert_str(0, "\n");
         source.insert_str(0, crate::render::wgsl::RAYTRACE);
     }
     source
-}
-
-pub fn terrain_source(base: &str, shadows: bool) -> std::borrow::Cow<'_, str> {
-    if !shadows {
-        return base.into();
-    }
-    let base = base.replace(
-        "// @RT_TERRAIN_SHADOW",
-        "casters = rt_sun_contact(shadow_at, vec3<f32>(0.0, 1.0, 0.0), casters);",
-    );
-    format!("{}\n{base}", crate::render::wgsl::RAYTRACE).into()
 }
 
 /// Меш для BLAS: буферы, сколько вершин и индексов, шаг вершины, где uv, текстура цвета и вид.
@@ -565,9 +542,7 @@ impl RayTrace {
         for (k, transform) in &instances {
             let Some((address, base)) = resolved[*k].filter(|(a, _)| *a != 0) else { continue };
             self.raw.extend_from_slice(bytemuck::cast_slice(transform));
-            // Контактные лучи ищут тени объектов. Рельеф уже отбрасывает тень по карте горизонта.
-            let mask = if *k == terrain_key { 0x02 } else { 0x01 };
-            self.raw.extend_from_slice(&((base & 0x00FF_FFFF) | mask << 24).to_le_bytes());
+            self.raw.extend_from_slice(&((base & 0x00FF_FFFF) | 0xFF00_0000).to_le_bytes());
             self.raw.extend_from_slice(&0u32.to_le_bytes());
             self.raw.extend_from_slice(&address.to_le_bytes());
         }
@@ -684,14 +659,10 @@ mod tests {
         let base = format!("{}
 {}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
         let source = format!("{}
-{}", crate::render::wgsl::GLOBALS, model_source(base, true, true));
+{}", crate::render::wgsl::GLOBALS, model_source(base, true));
         assert!(source.contains("env = rt_reflect(in.world, r, vn);") && !source.contains("// @RT_REFLECT"));
         let module = wgpu::naga::front::wgsl::parse_str(&source).expect("шейдер моделей с лучами");
         assert!(module.entry_points.iter().any(|e| e.name == "fs"));
-        assert!(source.contains("casters = rt_sun_contact(in.world, normal, casters);"));
-        let ground = format!("{}\n{}", crate::render::wgsl::GLOBALS, terrain_source(crate::render::wgsl::TERRAIN, true));
-        assert!(ground.contains("casters = rt_sun_contact(shadow_at,"));
-        wgpu::naga::front::wgsl::parse_str(&ground).expect("шейдер земли и подложки дорог с лучами");
         wgpu::naga::front::wgsl::parse_str(crate::render::wgsl::RAYTRACE_ATTRS).expect("шейдер свойств треугольников");
     }
 

@@ -153,17 +153,15 @@ struct Credits {
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
 /// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
-/// Списки трассировки теней, теней от облаков, материалов и тумана — копии строки сглаживания (`add_fps_rows`).
-const GFX_SLOTS: [(&str, &str, &str); 13] = [
+/// Списки теней от облаков, материалов и тумана — копии строки сглаживания (`add_fps_rows`).
+const GFX_SLOTS: [(&str, &str, &str); 11] = [
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
-    ("cbRayShadows", "lblRayShadows", "emboss_cbRayShadows"),
     ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
     ("cbVolClouds", "lblVolClouds", "emboss_cbVolClouds"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
     ("cbMaterials", "lblMaterials", "emboss_cbMaterials"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
-    ("cbRayTrace", "lblRayTrace", "emboss_cbRayTrace"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbFog", "lblFog", "emboss_cbFog"),
     ("cbGraphicQuality", "lblGraphicQuality", "emboss_cbGraphicQuality"),
@@ -173,17 +171,23 @@ const GFX_SLOTS: [(&str, &str, &str); 13] = [
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026).
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
 /// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, Ground Ambient и затенение окружения
-/// (№307) — под объёмными облаками, трассировка отражений со своим списком стоит под «Отражениями»,
+/// (№307) — под объёмными облаками, флажок трассировки — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
 /// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
-const INLINE_ROWS: [(&str, &str); 4] = [("ShadowDist", "exm_filtering"), ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"), ("GodRays", "exm_sun_path")];
-const CHECK_ROWS: [&str; 6] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg"];
+const INLINE_ROWS: [(&str, &str); 5] = [
+    ("ShadowDist", "exm_filtering"),
+    ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
+    ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path"),
+];
+const CHECK_ROWS: [&str; 7] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// Строки `CHECK_ROWS` только с ползунком: кнопки и ползунок — на местах яркости, во всю ширину (места `slider_row_places`
 /// уступают флажку, и ползунок был короче на его ширину — пользователь 20.11.2026).
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
+/// Строки `CHECK_ROWS` с одним флажком.
+const NO_SLIDER: [&str; 1] = ["RayTrace"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -204,10 +208,6 @@ fn sun_slot() -> Option<&'static (&'static str, &'static str, &'static str)> {
 fn gfx_combo_check(cb: &str) -> Option<(&'static str, &'static str)> {
     if sun_slot().is_some_and(|s| s.0 == cb) {
         Some(("checkSun", "emboss_checkSun"))
-    } else if cb == "cbRayShadows" {
-        Some(("checkRayShadows", "emboss_checkRayShadows"))
-    } else if cb == "cbRayTrace" {
-        Some(("checkRayTrace", "emboss_checkRayTrace"))
     } else if cb == "cbVolClouds" {
         Some(("checkVolClouds", "emboss_checkVolClouds"))
     } else {
@@ -1408,7 +1408,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1421,6 +1421,9 @@ impl Menu {
             ];
             for (page, from, name, (x, w)) in parts {
                 if NO_CHECK.contains(&row) && from.contains("check") {
+                    continue;
+                }
+                if NO_SLIDER.contains(&row) && matches!(from, "btnGammaPrev" | "sliderGamma" | "btnGammaNext") {
                     continue;
                 }
                 let Some(s) = src(self, page, from) else { continue };
@@ -1436,7 +1439,7 @@ impl Menu {
             }
         }
         // Дополнительные списки: копии строки сглаживания, место ставит `update_page`.
-        for slot in ["Fog", "CloudShadows", "VolClouds", "Materials", "RayShadows", "RayTrace"] {
+        for slot in ["Fog", "CloudShadows", "VolClouds", "Materials"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
                 let Some(s) = src(self, video, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
@@ -1620,13 +1623,10 @@ impl Menu {
             }
         }
         let ray_supported = crate::graphics::ray_tracing_supported();
-        let ray_shadows = g.ray_shadows && ray_supported;
-        self.set_check(self.page_child(0, "checkRayShadows"), ray_shadows);
         self.set_check(self.page_child(0, "checkRayTrace"), g.ray_traced());
         self.set_check(self.page_child(0, "checkVolClouds"), g.vol_clouds);
         for (name, enabled) in [
-            ("checkRayShadows", ray_supported), ("cbRayShadows", ray_shadows),
-            ("checkRayTrace", ray_supported), ("cbRayTrace", g.ray_traced()),
+            ("checkRayTrace", ray_supported),
             ("cbVolClouds", g.vol_clouds),
         ] {
             if let Some(w) = self.page_child(0, name) {
@@ -2545,10 +2545,6 @@ impl Menu {
             "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => {
                 self.settings.graphics.vol_clouds = on;
-                self.update_fps_rows();
-            }
-            "checkRayShadows" if crate::graphics::ray_tracing_supported() => {
-                self.settings.graphics.ray_shadows = on;
                 self.update_fps_rows();
             }
             "checkRayTrace" => {
@@ -4395,34 +4391,9 @@ mod tests {
         // Сумеречные лучи — та же строка, сразу под «Солнцем» (просьба пользователя 02.11.2026).
         let sun = sun_slot().unwrap().1;
         assert_eq!(y(&m, "lblGodRays"), y(&m, sun) + step);
-        // После дальности теней — трассировка и тени от облаков.
-        assert_eq!(y(&m, "lblRayShadows"), y(&m, "lblShadowDist") + step);
-        assert_eq!(y(&m, "lblCloudShadows"), y(&m, "lblRayShadows") + step);
-        let shadow_check = m.page_child(0, "checkRayShadows").unwrap();
-        let shadow_combo = m.page_child(0, "cbRayShadows").unwrap();
-        let check_bounds = m.ui.wnds[shadow_check].bounds;
-        let combo_bounds = m.ui.wnds[shadow_combo].bounds;
-        let check_center = check_bounds.y + 0.5 * check_bounds.h;
-        let combo_center = combo_bounds.y + 0.5 * combo_bounds.h;
-        assert!((check_center - combo_center).abs() <= 3.0);
-        assert!((check_bounds.x + check_bounds.w - combo_bounds.x).abs() <= 3.0);
-        let Kind::Combo(combo) = &m.widgets[&shadow_combo].kind else { panic!("не список") };
-        assert_eq!(combo.items.iter().map(|item| item.2.as_str()).collect::<Vec<_>>(),
-            ["Низкое", "Среднее", "Высокое", "Ультра"]);
-        assert!(off(&m, "cbRayShadows"));
-        assert!(!m.settings.graphics.ray_shadows);
-        if !crate::graphics::ray_tracing_supported() {
-            assert!(off(&m, "checkRayShadows"));
-            m.on_check(shadow_check, true);
-            assert!(!m.settings.graphics.ray_shadows);
-            m.settings.graphics.ray_shadows = true;
-            m.update_fps_rows();
-            assert!(off(&m, "checkRayShadows") && off(&m, "cbRayShadows"));
-            assert_eq!(m.settings.graphics.ray_shadow_samples(), 0);
-            m.settings.graphics.ray_shadows = false;
-        }
-        m.on_combo(shadow_combo, 3);
-        assert_eq!(m.settings.graphics.ray_shadow_quality, 3);
+        assert_eq!(y(&m, "lblCloudShadows"), y(&m, "lblShadowDist") + step);
+        assert!(m.page_child(0, "cbRayShadows").is_none());
+        assert!(m.page_child(0, "checkRayShadows").is_none());
         assert_eq!(y(&m, "lblVolClouds"), y(&m, "lblCloudShadows") + step);
         let cloud_check = m.page_child(0, "checkVolClouds").unwrap();
         let cloud_combo = m.page_child(0, "cbVolClouds").unwrap();
@@ -4462,9 +4433,9 @@ mod tests {
         click(&mut m, &game, w);
         let visible = |m: &Menu, name: &str| m.page_child(0, name).is_some_and(|i| m.ui.wnds[i].style & WS_IS_VISIBLE != 0);
         let bar = m.video_bar_rect().expect("полоса видна");
-        // До прокрутки видна строка трассировки под дальностью теней. Нижние опции за краем.
+        // До прокрутки видны тени от облаков под дальностью теней. Нижние опции за краем.
         assert!(m.options.as_ref().unwrap().video_bar.enabled());
-        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "checkFpsBg") && visible(&m, "sliderShadowDist") && visible(&m, "checkRayShadows") && visible(&m, "cbRayShadows") && !visible(&m, "cbGrass") && !visible(&m, "cbFog"));
+        assert!(visible(&m, "cbResolution") && visible(&m, "checkFullScreen") && visible(&m, "checkFpsBg") && visible(&m, "sliderShadowDist") && visible(&m, "cbCloudShadows") && !visible(&m, "cbGrass") && !visible(&m, "cbFog"));
         assert!(!visible(&m, "btnApply") && !visible(&m, "wndLine2"));
         // Низ области под четвёртой строкой: влезают разрешение, полный экран, синхронизация, ограничитель.
         let full_y = m.ui.wnds[m.page_child(0, "lblFullScreen").unwrap()].bounds.y;
@@ -4584,14 +4555,10 @@ mod tests {
         let cb = m.page_child(0, "cbWaterQuality").unwrap();
         m.on_combo(cb, 2);
         assert_eq!(m.settings.graphics.reflections, crate::graphics::Reflections::Ssr);
-        let ray_combo = m.page_child(0, "cbRayTrace").unwrap();
-        let ray_check = m.page_child(0, "checkRayTrace").unwrap();
-        let (cbb, chb) = (m.ui.wnds[ray_combo].bounds, m.ui.wnds[ray_check].bounds);
-        assert!(chb.x + chb.w <= cbb.x + 0.5 && (chb.y - cbb.y).abs() < cbb.h);
+        assert!(m.page_child(0, "cbRayTrace").is_none());
+        assert_eq!(m.video_y("checkRayTrace").unwrap(), m.video_y("lblRayTrace").unwrap());
         assert_eq!(m.video_y("lblRayTrace").unwrap() - m.video_y("lblWaterQuality").unwrap(),
             m.video_y("lblFullScreen").unwrap() - m.video_y("lblResolution").unwrap());
-        m.on_combo(ray_combo, 3);
-        assert_eq!(m.settings.graphics.ray_reflection_samples(), 8);
         let cb = m.page_child(0, "cbMaterials").unwrap();
         assert!(m.settings.graphics.high_materials);
         m.on_combo(cb, 0);
@@ -4604,8 +4571,8 @@ mod tests {
         assert_eq!(m.settings.graphics.antialiasing, 1);
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.antialiasing, 4);
-        // Список и флажок «Солнца», два списка отражений, два выбора материалов и два выбора сглаживания.
-        assert_eq!(m.take_acts(), vec![Act::Settings; 8]);
+        // Список и флажок «Солнца», список отражений, два выбора материалов и два выбора сглаживания.
+        assert_eq!(m.take_acts(), vec![Act::Settings; 7]);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
