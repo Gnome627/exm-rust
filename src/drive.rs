@@ -5311,7 +5311,7 @@ impl Drive {
                         }
                     }
                 }
-                GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from),
+                GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from, belong),
                 GunKind::Oil | GunKind::Nails => self.launch_trap(game, level, who, kind, &spec.shell.prototype, from, belong),
                 GunKind::Mine => {
                     // `MinePusher::_LaunchShells`: позади машины на полдлины и метр, без скорости, смотрит по стволу.
@@ -5342,7 +5342,7 @@ impl Drive {
     /// Выстрел дымовой завесы (`LocationPusher::_LaunchShells`): локация — позади машины, в `LookRadius + полдлины + 4`
     /// от её середины, и смотрит туда же, где эффект выпуска (`CreateEffectNode`); у турели — у орудия. Само облако —
     /// своё (`smoke.rs`, решение пользователя 26.10.2026).
-    fn launch_smoke(&mut self, game: &Game, level: &Level, who: Who, shell: &str, muzzle: Vec3) {
+    fn launch_smoke(&mut self, game: &Game, level: &Level, who: Who, shell: &str, muzzle: Vec3, belong: i32) {
         let look = game.prototype_f32(shell, "LookRadius").unwrap_or(10.0);
         let place = match self.unit(who) {
             Some(u) => {
@@ -5361,7 +5361,7 @@ impl Drive {
         let ttl = game.prototype_f32(shell, "TTL").unwrap_or(10.0);
         let ground = |x: f32, z: f32| level.terrain.height(x, z);
         let center = Vec3::new(at.x, ground(at.x, at.z), at.z);
-        if self.smoke.iter_mut().any(|c| c.renew(center, ttl)) {
+        if self.smoke.iter_mut().any(|c| c.belong == belong && c.renew(center, ttl)) {
             if debug_smoke() {
                 println!("  завеса: выпуск у {:.0} {:.0} — облако рядом продлено на {ttl} с", center.x, center.z);
             }
@@ -5371,7 +5371,7 @@ impl Drive {
             println!("  завеса: облако у {:.0} {:.0} {:.0}, включится через {activate} с, проживёт {ttl} с", center.x, center.y, center.z);
         }
         let seed = &mut self.seed;
-        self.smoke.push(crate::smoke::Cloud::new(center, look, activate, ttl, ground, &mut || uniform(seed)));
+        self.smoke.push(crate::smoke::Cloud::new(center, belong, look, activate, ttl, ground, &mut || uniform(seed)));
     }
 
     /// Выстрел масла или гвоздей (`LocationPusher::_LaunchShells`): зона позади машины в `радиус + полдлины + 4` от её
@@ -5415,8 +5415,8 @@ impl Drive {
         self.traps.push(zone);
     }
 
-    /// Зоны масла и гвоздей за шаг и кто в них (`OnObjectIn`/`OnObjectOut`): масло — все машины, гвозди — машины не той
-    /// группировки, что их бросила (решение пользователя 03.11.2026).
+    /// Зоны масла и гвоздей за шаг (`OnObjectIn`/`OnObjectOut`): масло действует на все машины, гвозди щадят
+    /// свою группировку и союзников бросившего (решение пользователя 25.11.2026, #127).
     fn step_traps(&mut self) {
         for z in &mut self.traps {
             z.update(physics::STEP);
@@ -5424,11 +5424,14 @@ impl Drive {
         self.traps.retain(|z| z.alive());
         let traps = &self.traps;
         let physics = &self.physics;
+        let relations = self.relations.borrow();
         let mark = |u: &mut Unit| {
             let p = physics.car_transform(&u.car).w_axis.truncate();
             let live = !u.dead && !u.gone && !u.hidden;
             u.car.on_oil = live && traps.iter().any(|z| z.kind == crate::traps::Kind::Oil && z.covers(p, u.radius));
-            u.car.stopped = live && traps.iter().any(|z| z.kind == crate::traps::Kind::Nails && z.belong != u.belong && z.covers(p, u.radius));
+            u.car.stopped = live && traps.iter().any(|z| {
+                z.kind == crate::traps::Kind::Nails && z.covers(p, u.radius) && relations.tolerance(u.belong, z.belong) < game::ALLY
+            });
         };
         mark(&mut self.player);
         self.others.iter_mut().for_each(mark);
@@ -5485,16 +5488,19 @@ impl Drive {
             .map(|(_, w)| w)
     }
 
-    /// Облака завесы за шаг и кто в них (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): машины ИИ (не игрок, как
-    /// `!bIsControlledByPlayer`) и турели — их в облаке оригинал не трогал, по просьбе пользователя слепнут и они.
+    /// Облака завесы за шаг (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): дым действует на машины ИИ и турели,
+    /// щадя свою группировку и союзников стрелка (решение пользователя 25.11.2026, #127).
     fn step_smoke(&mut self) {
         for c in &mut self.smoke {
             c.update(physics::STEP);
         }
         self.smoke.retain(|c| c.alive());
-        let covered = |p: Vec3, size: f32| self.smoke.iter().any(|c| c.covers(p, size));
-        self.smoked = self.others.iter().map(|u| !u.dead && !u.gone && covered(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius)).collect();
-        self.smoked_turrets = self.turrets.iter().map(|t| covered(t.world.w_axis.truncate(), 0.0)).collect();
+        let relations = self.relations.borrow();
+        let covered = |p: Vec3, size: f32, belong: i32| {
+            self.smoke.iter().any(|c| c.covers(p, size) && relations.tolerance(belong, c.belong) < game::ALLY)
+        };
+        self.smoked = self.others.iter().map(|u| !u.dead && !u.gone && covered(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius, u.belong)).collect();
+        self.smoked_turrets = self.turrets.iter().map(|t| covered(t.world.w_axis.truncate(), 0.0, t.belong)).collect();
         if debug_smoke() && !self.smoke.is_empty() && self.clock.fract() < physics::STEP as f64 {
             let radii: Vec<String> = self.smoke.iter().map(|c| format!("{:.0}", c.radius())).collect();
             let inside: Vec<String> = (0..self.others.len()).filter(|&i| self.smoked[i]).map(|i| {
