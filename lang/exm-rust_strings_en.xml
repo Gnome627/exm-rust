@@ -62,6 +62,8 @@
 	<string id="gfx.ray_shadows.2" value="High" />
 	<string id="gfx.ray_shadows.3" value="Ultra" />
 	<string id="gfx.vol_clouds" value="Volumetric clouds" />
+	<string id="gfx.vol_clouds.0" value="From weather" />
+	<string id="gfx.vol_clouds.1" value="Random" />
 	<string id="gfx.shadow_dist" value="Detailed shadows" />
 	<string id="gfx.fps_limit" value="FPS limit" />
 	<string id="gfx.fps_bg" value="In background" />

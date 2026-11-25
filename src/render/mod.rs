@@ -44,6 +44,7 @@ use anyhow::Result;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use crate::graphics::CloudPlacement;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -742,9 +743,9 @@ pub struct Renderer {
     clouds_prev_view: Option<wgpu::TextureView>,
     stars_view: Option<wgpu::TextureView>,
     /// Объёмные облака (№226, `vclouds.rs`): проход, включены ли сейчас (карты облаков — их), пути текстур неба
-    /// (нынешняя и прежняя в плавной смене — для пересчёта карт при смене флажка) и их цвет неба и толщина слоя.
+    /// (нынешняя и прежняя в плавной смене — для пересчёта карт при смене режима) и их цвет неба и толщина слоя.
     vclouds: vclouds::VClouds,
-    vol_on: bool,
+    cloud_placement: Option<CloudPlacement>,
     /// Цвета неба и солнца без вспышки молнии (`Look::calm`) — для карты объёмных облаков.
     calm_light: (Vec3, Vec3),
     cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
@@ -1077,15 +1078,22 @@ fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &
 }
 
 /// Карты облаков по пути текстуры неба: плотность теней от облаков (`cloudshadow.rs`) или, с объёмными облаками
-/// (`vol`), их карта (`vclouds.rs`) с цветом неба. Посчитанные берутся из кэша; `tex` — уже прочитанная текстура.
-fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, pre: Option<&weathertex::Prepared>, vol: bool) -> Option<(wgpu::TextureView, vclouds::Sky)> {
-    let key = (path.to_path_buf(), vol);
+/// их карта (`vclouds.rs`) с цветом неба. Посчитанные берутся из кэша; `tex` — уже прочитанная текстура.
+fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, pre: Option<&weathertex::Prepared>, placement: Option<CloudPlacement>) -> Option<(wgpu::TextureView, vclouds::Sky)> {
+    let key = (path.to_path_buf(), placement);
     if let Some(found) = cache.get(&key) {
         return Some(found.clone());
     }
+    let upload_clouds = |map: &dds::Texture, sky: vclouds::Sky| {
+        let view = match placement {
+            Some(CloudPlacement::Random) => upload_texture(device, queue, &vclouds::random_map(map, sky.seen)),
+            _ => upload_texture(device, queue, map),
+        };
+        (view, sky)
+    };
     // Разобрано заранее (№330, `weathertex.rs`).
     let ready = match pre {
-        Some(p) if vol => p.clouds.as_ref().map(|(map, sky)| (upload_texture(device, queue, map), *sky)),
+        Some(p) if placement.is_some() => p.clouds.as_ref().map(|(map, sky)| upload_clouds(map, *sky)),
         Some(p) => p.density.as_ref().map(|map| (upload_texture(device, queue, map), vclouds::Sky::NONE)),
         None => None,
     };
@@ -1101,9 +1109,9 @@ fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache,
             &loaded
         }
     };
-    let entry = if vol {
+    let entry = if placement.is_some() {
         let (map, sky) = vclouds::analyze(tex);
-        (upload_texture(device, queue, &map), sky)
+        upload_clouds(&map, sky)
     } else {
         (upload_texture(device, queue, &cloudshadow::density(tex)), vclouds::Sky::NONE)
     };
@@ -1111,8 +1119,8 @@ fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache,
     Some(entry)
 }
 
-/// Кэш карт облаков: путь текстуры неба и объёмные ли облака.
-type CloudCache = HashMap<(std::path::PathBuf, bool), (wgpu::TextureView, vclouds::Sky)>;
+/// Кэш карт облаков: путь текстуры неба и режим объёмных облаков.
+type CloudCache = HashMap<(PathBuf, Option<CloudPlacement>), (wgpu::TextureView, vclouds::Sky)>;
 
 fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1748,7 +1756,7 @@ impl Renderer {
         let mut cloud_cache = CloudCache::new();
         // Объёмные облака (№226) включаются в первом кадре по опциям (`set_vol_clouds`): карта сперва — плотность теней.
         let cloud_map = match &clouds_tex {
-            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), None, false).map_or_else(|| white.clone(), |m| m.0),
+            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), None, None).map_or_else(|| white.clone(), |m| m.0),
             _ => white.clone(),
         };
         let cloud_maps = (cloud_map.clone(), cloud_map);
@@ -2101,7 +2109,7 @@ impl Renderer {
             stars_path: None,
             stars_view: None,
             vclouds,
-            vol_on: false,
+            cloud_placement: None,
             calm_light: (light.sky, light.diffuse),
             cloud_paths,
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
@@ -2362,7 +2370,7 @@ impl Renderer {
         };
         let view = upload_texture(&self.device, &self.queue, &tex);
         // Тени от облаков (и объёмные облака) — по тем же облакам и с той же плавной сменой; разбор — готовый заранее.
-        let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), pre.as_deref(), self.vol_on) else { return };
+        let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), pre.as_deref(), self.cloud_placement) else { return };
         let prev_map = if fade { std::mem::replace(&mut self.cloud_maps.0, map.clone()) } else { map.clone() };
         self.cloud_maps = (map, prev_map);
         self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
@@ -2426,16 +2434,20 @@ impl Renderer {
         }
     }
 
-    /// Флажок «Объёмные облака» сменился: карты облаков (привязки 11–12 группы 0) — их или плотность теней.
-    fn set_vol_clouds(&mut self, on: bool) {
-        self.vol_on = on;
+    /// Сменился режим объёмных облаков: обновить карты покрытия и теней (привязки 11–12 группы 0).
+    fn set_vol_clouds(&mut self, placement: Option<CloudPlacement>) {
         let (cur, prev) = self.cloud_paths.clone();
-        let mut map = |p: Option<std::path::PathBuf>| p.and_then(|p| cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &p, None, None, on));
+        let mut map = |p: Option<std::path::PathBuf>| {
+            let path = p?;
+            let pre = self.weather_tex.get(&path);
+            cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &path, pre.as_ref().map(|p| p.tex.as_ref()), pre.as_deref(), placement)
+        };
         let (Some(cur), prev) = (map(cur), map(prev)) else { return };
         let prev = prev.unwrap_or_else(|| cur.clone());
+        self.cloud_placement = placement;
         self.cloud_maps = (cur.0, prev.0);
         self.cloud_skies = (cur.1, prev.1);
-        self.vclouds.restart();
+        self.vclouds.invalidate();
         self.rebuild_globals_bind();
     }
 
@@ -4352,13 +4364,14 @@ impl Renderer {
             self.rebuild_globals_bind();
         }
         self.globals.fog_opts[2] = scatter;
-        // Объёмные облака (№226): флажок сменился — карты облаков их или теней; кадр облаков под кадр. Цвет неба и
+        // Объёмные облака (№226): режим определяет карту покрытия; цвет неба и
         // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
         let vol = self.graphics.vol_clouds && self.sky.is_some();
+        let placement = vol.then_some(self.graphics.cloud_placement);
         // Снос облаков — купол, тени от облаков и карта объёмных облаков вместе.
         self.globals.weather[0] = self.clouds_offset * if vol { VOL_CLOUDS_DRIFT } else { 1.0 };
-        if vol != self.vol_on {
-            self.set_vol_clouds(vol);
+        if placement != self.cloud_placement {
+            self.set_vol_clouds(placement);
         }
         if self.vclouds.ensure(&self.device, &self.queue, vol) {
             self.rebind_sky();

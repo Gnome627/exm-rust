@@ -154,11 +154,12 @@ struct Credits {
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
 /// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
 /// Списки трассировки теней, теней от облаков, материалов и тумана — копии строки сглаживания (`add_fps_rows`).
-const GFX_SLOTS: [(&str, &str, &str); 12] = [
+const GFX_SLOTS: [(&str, &str, &str); 13] = [
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbRayShadows", "lblRayShadows", "emboss_cbRayShadows"),
     ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
+    ("cbVolClouds", "lblVolClouds", "emboss_cbVolClouds"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
     ("cbMaterials", "lblMaterials", "emboss_cbMaterials"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
@@ -171,20 +172,18 @@ const GFX_SLOTS: [(&str, &str, &str); 12] = [
 
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026).
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
-/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, объёмные облака (№226, только флажок) и
-/// Ground Ambient и затенение окружения (№307) — под тенями от облаков, трассировка отражений со своим списком стоит под «Отражениями»,
+/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, Ground Ambient и затенение окружения
+/// (№307) — под объёмными облаками, трассировка отражений со своим списком стоит под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
 /// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
-const INLINE_ROWS: [(&str, &str); 5] = [("ShadowDist", "exm_filtering"), ("VolClouds", "exm_cloud_shadows"), ("Ambient", "exm_cloud_shadows"), ("Ao", "exm_cloud_shadows"), ("GodRays", "exm_sun_path")];
-const CHECK_ROWS: [&str; 7] = ["Ambient", "Ao", "GodRays", "ShadowDist", "VolClouds", "FpsLimit", "FpsBg"];
+const INLINE_ROWS: [(&str, &str); 4] = [("ShadowDist", "exm_filtering"), ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"), ("GodRays", "exm_sun_path")];
+const CHECK_ROWS: [&str; 6] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// Строки `CHECK_ROWS` только с ползунком: кнопки и ползунок — на местах яркости, во всю ширину (места `slider_row_places`
 /// уступают флажку, и ползунок был короче на его ширину — пользователь 20.11.2026).
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
-/// Строки `CHECK_ROWS` только с флажком.
-const NO_SLIDER: [&str; 1] = ["VolClouds"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -209,6 +208,8 @@ fn gfx_combo_check(cb: &str) -> Option<(&'static str, &'static str)> {
         Some(("checkRayShadows", "emboss_checkRayShadows"))
     } else if cb == "cbRayTrace" {
         Some(("checkRayTrace", "emboss_checkRayTrace"))
+    } else if cb == "cbVolClouds" {
+        Some(("checkVolClouds", "emboss_checkVolClouds"))
     } else {
         None
     }
@@ -1407,7 +1408,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("VolClouds", tr("gfx.vol_clouds")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1419,7 +1420,7 @@ impl Menu {
                 (video, "lblGamma", format!("lbl{row}"), (-1.0, -1.0)),
             ];
             for (page, from, name, (x, w)) in parts {
-                if NO_CHECK.contains(&row) && from.contains("check") || NO_SLIDER.contains(&row) && (from.contains("slider") || from.contains("btn")) {
+                if NO_CHECK.contains(&row) && from.contains("check") {
                     continue;
                 }
                 let Some(s) = src(self, page, from) else { continue };
@@ -1435,7 +1436,7 @@ impl Menu {
             }
         }
         // Дополнительные списки: копии строки сглаживания, место ставит `update_page`.
-        for slot in ["Fog", "CloudShadows", "Materials", "RayShadows", "RayTrace"] {
+        for slot in ["Fog", "CloudShadows", "VolClouds", "Materials", "RayShadows", "RayTrace"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
                 let Some(s) = src(self, video, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
@@ -1595,7 +1596,6 @@ impl Menu {
             ("Ao", tr("gfx.ambient_occlusion"), g.ao, g.ao_power, true, (crate::graphics::AO_MIN as i32, crate::graphics::AO_MAX as i32), "%"),
             ("GodRays", tr("gfx.god_rays"), g.god_rays, g.god_rays_power, true, (rays_min, rays_max), "%"),
             ("ShadowDist", tr("gfx.shadow_dist"), true, g.shadow_distance, true, (sh_min, sh_max), tr("gfx.metres")),
-            ("VolClouds", tr("gfx.vol_clouds"), g.vol_clouds, 0, true, (0, 0), ""),
             ("FpsLimit", tr("gfx.fps_limit"), g.fps_on, g.fps, true, (min, max), ""),
             ("FpsBg", tr("gfx.fps_bg"), g.bg_on, g.bg_fps, true, (min, max), ""),
         ];
@@ -1604,7 +1604,7 @@ impl Menu {
             let v = (value as i32).clamp(min, max);
             self.set_slider(self.page_child(0, &format!("slider{row}")), min, max, v);
             if let Some(l) = self.page_child(0, &format!("lbl{row}")) {
-                self.ui.wnds[l].caption = if NO_SLIDER.contains(&row) { label.to_string() } else { format!("{label}: {v}{unit}") };
+                self.ui.wnds[l].caption = format!("{label}: {v}{unit}");
             }
             for part in ["check", "slider", "btn"] {
                 let names: Vec<String> = if part == "btn" { vec![format!("btn{row}Prev"), format!("btn{row}Next")] } else { vec![format!("{part}{row}")] };
@@ -1623,9 +1623,11 @@ impl Menu {
         let ray_shadows = g.ray_shadows && ray_supported;
         self.set_check(self.page_child(0, "checkRayShadows"), ray_shadows);
         self.set_check(self.page_child(0, "checkRayTrace"), g.ray_traced());
+        self.set_check(self.page_child(0, "checkVolClouds"), g.vol_clouds);
         for (name, enabled) in [
             ("checkRayShadows", ray_supported), ("cbRayShadows", ray_shadows),
             ("checkRayTrace", ray_supported), ("cbRayTrace", g.ray_traced()),
+            ("cbVolClouds", g.vol_clouds),
         ] {
             if let Some(w) = self.page_child(0, name) {
                 if enabled {
@@ -1696,7 +1698,7 @@ impl Menu {
         // Строки опций — в порядке мест (`gfx_order`).
         for row in gfx_order() {
             names.push(match row {
-                // Флажки солнца и трассировки стоят на одной строке со своими списками.
+                // Флажки и их списки прокручиваются одной строкой.
                 Ok(i) => GFX_SLOTS.get(i).map_or(Vec::new(), |s| {
                     let mut v = vec![s.0, s.1, s.2];
                     if let Some((check, emboss)) = gfx_combo_check(s.0) {
@@ -2541,7 +2543,10 @@ impl Menu {
             "checkGodRays" => self.settings.graphics.god_rays = on,
             "checkAo" => self.settings.graphics.ao = on,
             "checkSun" => self.settings.graphics.sun = on,
-            "checkVolClouds" => self.settings.graphics.vol_clouds = on,
+            "checkVolClouds" => {
+                self.settings.graphics.vol_clouds = on;
+                self.update_fps_rows();
+            }
             "checkRayShadows" => {
                 self.settings.graphics.ray_shadows = on;
                 self.update_fps_rows();
@@ -4407,6 +4412,22 @@ mod tests {
         assert!(off(&m, "cbRayShadows"));
         m.on_combo(shadow_combo, 3);
         assert_eq!(m.settings.graphics.ray_shadow_quality, 3);
+        assert_eq!(y(&m, "lblVolClouds"), y(&m, "lblCloudShadows") + step);
+        let cloud_check = m.page_child(0, "checkVolClouds").unwrap();
+        let cloud_combo = m.page_child(0, "cbVolClouds").unwrap();
+        let check = m.ui.wnds[cloud_check].bounds;
+        let list = m.ui.wnds[cloud_combo].bounds;
+        assert!((check.y + 0.5 * check.h - list.y - 0.5 * list.h).abs() <= 3.0);
+        assert!((check.x + check.w - list.x).abs() <= 3.0);
+        let Kind::Combo(combo) = &m.widgets[&cloud_combo].kind else { panic!("не список") };
+        assert_eq!(combo.sel, 0);
+        assert_eq!(combo.items.iter().map(|item| item.2.as_str()).collect::<Vec<_>>(), ["Из погоды", "Случайно"]);
+        m.on_combo(cloud_combo, 1);
+        m.on_check(cloud_check, false);
+        assert!(off(&m, "cbVolClouds"));
+        m.on_check(cloud_check, true);
+        assert!(!off(&m, "cbVolClouds"));
+        assert_eq!(m.settings.graphics.cloud_placement, crate::graphics::CloudPlacement::Random);
         assert_eq!(m.video_rows().iter().position(|r| r.contains(&m.page_child(0, "lblGodRays").unwrap())), m.video_rows().iter().position(|r| r.contains(&m.page_child(0, sun).unwrap())).map(|i| i + 1));
         let check = m.page_child(0, "checkGodRays").unwrap();
         m.on_check(check, true);
