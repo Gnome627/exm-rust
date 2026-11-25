@@ -48,6 +48,8 @@ struct Puff {
 
 /// Облако завесы (`SmokeScreenLocation`): стоит на месте, растёт, накрывает машины, потом рассеивается.
 pub struct Cloud {
+    /// Группировка стрелка.
+    pub belong: i32,
     /// Середина на земле.
     center: Vec3,
     /// Радиус при выпуске (`LookRadius` прототипа).
@@ -66,7 +68,7 @@ fn ease_out(t: f32) -> f32 {
 
 impl Cloud {
     /// Облако в `center` (на земле); `ground` — высота земли в точке, `rnd` — случайное от 0 до 1.
-    pub fn new(center: Vec3, start: f32, activate: f32, ttl: f32, ground: impl Fn(f32, f32) -> f32, rnd: &mut impl FnMut() -> f32) -> Cloud {
+    pub fn new(center: Vec3, belong: i32, start: f32, activate: f32, ttl: f32, ground: impl Fn(f32, f32) -> f32, rnd: &mut impl FnMut() -> f32) -> Cloud {
         let puffs = (0..PUFFS)
             .map(|_| {
                 // Гуще к середине: доля радиуса — корень с меньшим показателем, чем у равномерного круга.
@@ -85,7 +87,7 @@ impl Cloud {
                 }
             })
             .collect();
-        Cloud { center, start: start.min(RADIUS), age: 0.0, activate, ttl, puffs }
+        Cloud { belong, center, start: start.min(RADIUS), age: 0.0, activate, ttl, puffs }
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -152,7 +154,7 @@ mod tests {
             seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
             ((seed >> 16) & 0x7fff) as f32 / 32767.0
         };
-        Cloud::new(Vec3::new(100.0, 50.0, 100.0), 10.0, 0.5, 10.0, |_, _| 50.0, &mut rnd)
+        Cloud::new(Vec3::new(100.0, 50.0, 100.0), 1100, 10.0, 0.5, 10.0, |_, _| 50.0, &mut rnd)
     }
 
     #[test]
