@@ -222,8 +222,11 @@ impl EnvCube {
             globals.ao[0] = 0.0; // Карта затенения (№307) снята с камеры кадра.
             globals.probe = [0.0; 4];
             globals.probe_b = [0.0; 4];
-            globals.params[3] = globals.params[3].min(far);
-            globals.params[2] = globals.params[2].min(far * 0.5);
+            globals.fog[3] = far;
+            if globals.fog_opts[0] < 0.5 {
+                globals.params[3] = far;
+                globals.params[2] = globals.params[2].min(far * 0.5);
+            }
             scene.queue.write_buffer(&self.globals[face], 0, bytemuck::bytes_of(&globals));
             let bind = binds[face].clone();
             let planes = side_planes(vp);

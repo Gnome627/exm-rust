@@ -238,7 +238,7 @@ impl Planar {
             }
         }
         // Отбор своей зеркальной камерой: объекты за краями основного кадра тоже отражаются.
-        let far = Some((eye, forward, globals.params[3]));
+        let far = Some((eye, forward, globals.fog[3]));
         let shown: Vec<(&ModelGpu, Vec<std::ops::Range<u32>>)> = scene
             .models
             .iter()
