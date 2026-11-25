@@ -1021,7 +1021,8 @@ impl Physics {
                 }
             }
             let place = iso(pos, p.rot);
-            let half = Vector3::new(b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5);
+            let half_size = b.size * p.scale.abs() * 0.5;
+            let half = Vector3::new(half_size.x, half_size.y, half_size.z);
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
             let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
             let model_shapes = !shapes.is_empty();
