@@ -2811,6 +2811,8 @@ pub struct Drive {
     dead_names: Vec<String>,
     /// Команды скриптов объектам, которые ещё не встали в бой.
     deferred: Vec<Command>,
+    /// Свойства ждут появления физического тела. У целого дерева его нет до срыва (#134).
+    pending_body: HashMap<i32, Vec<world::BodyProperty>>,
     /// Радио (`RadioManager`): машины ИИ в шаре игрока (подписаны на радио) и сообщения окну (`SM_SOUND_MESSAGE`:
     /// группировка, вид, имя реплики).
     radio_near: Vec<bool>,
@@ -3058,6 +3060,7 @@ impl Drive {
             recharge_sound: false,
             dead_names: Vec::new(),
             deferred: Vec::new(),
+            pending_body: HashMap::new(),
             radio_near: Vec::new(),
             radio: Vec::new(),
             fight_sent: FIGHT_NONE,
@@ -6530,9 +6533,17 @@ impl Drive {
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
         let mut dead_vehicles = Vec::new();
+        let mut ready_body = Vec::new();
         {
             let mut sh = script.shared.borrow_mut();
+            self.pending_body.retain(|&id, _| sh.world.get(id).is_some_and(|e| e.alive));
+            let mut body_ready = |id| {
+                if let Some(props) = self.pending_body.remove(&id) {
+                    ready_body.extend(props.into_iter().map(|prop| Command::Body(id, prop)));
+                }
+            };
             for (&id, &body) in self.moving_solids.iter().chain(self.walker_bodies.iter()) {
+                body_ready(id);
                 let (v, angular) = self.physics.body_velocities(body);
                 sh.world.velocities.insert(id, v);
                 sh.world.angular_velocities.insert(id, angular);
@@ -6542,6 +6553,7 @@ impl Drive {
             // картах этот снимок превращался в O(N²). Тела есть лишь у сорванных объектов.
             for (placement, body) in self.physics.breakable_bodies() {
                 if let Some(id) = self.breakable_objects.get(&placement).and_then(|name| sh.world.find_present(name)) {
+                    body_ready(id);
                     let (v, angular) = self.physics.body_velocities(body);
                     sh.world.velocities.insert(id, v);
                     sh.world.angular_velocities.insert(id, angular);
@@ -6560,6 +6572,7 @@ impl Drive {
             }
             for (n, id) in self.entities.iter().enumerate() {
                 let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
+                body_ready(id);
                 let place = self.physics.car_transform(&unit.car);
                 // Скорость тела для `GetLinearVelocity` скриптов (№162: караваны мода Revision меряют, не застряли ли).
                 if !sh.world.parts_changed.contains(&id) {
@@ -6781,8 +6794,8 @@ impl Drive {
         // Команды машине, которая ещё не встала в бой (создана скриптом на этом шаге — `CreateVehicleEx`, `SetThrottle`,
         // `SetExternalPathByName` подряд), ждут её: у оригинала объект готов сразу. Так же ждут новую машину игрока, пока бой
         // не пересадил его (`rebuild_player` в `sync`): `AddPlayerNewVehicle` главного меню и сразу путь зоны.
-        let mut commands = std::mem::take(&mut self.deferred).into_iter().chain(commands).collect::<Vec<_>>();
-        let (wait, now): (Vec<_>, Vec<_>) = commands.drain(..).partition(|c| !matches!(c, Command::Kill(_)) && (self.spawn.contains(&c.target()) || new_player == Some(c.target())));
+        let commands = std::mem::take(&mut self.deferred).into_iter().chain(ready_body).chain(commands);
+        let (wait, now): (Vec<_>, Vec<_>) = commands.partition(|c| !matches!(c, Command::Kill(_)) && (self.spawn.contains(&c.target()) || new_player == Some(c.target())));
         self.deferred = wait;
         for command in now {
             self.net_op_command(&command);
@@ -6991,8 +7004,9 @@ impl Drive {
                             world::BodyProperty::Mass(mass) => self.physics.set_body_game_mass(body, mass),
                         }
                     } else if self.script.as_ref().is_some_and(|s| s.shared.borrow().world.get(id).is_some_and(|e| e.alive)) {
-                        self.deferred.retain(|c| !matches!(c, Command::Body(v, p) if *v == id && std::mem::discriminant(p) == std::mem::discriminant(&prop)));
-                        self.deferred.push(Command::Body(id, prop));
+                        let props = self.pending_body.entry(id).or_default();
+                        props.retain(|old| std::mem::discriminant(old) != std::mem::discriminant(&prop));
+                        props.push(prop);
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
