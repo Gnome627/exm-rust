@@ -117,6 +117,12 @@ fn fs_mirror(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(color, 1.0);
 }
 
+fn terrain_visibility(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
+    var casters = cascade_visibility(shadow_at);
+    // @RT_TERRAIN_SHADOW
+    return ground_visibility_with_casters(casters, world, lit);
+}
+
 fn ground_color(in: VsOut) -> vec3<f32> {
     let tile = tile_color(in.world);
     // Лайтмап — не ближе полутора текселей к краю (#71): крайний тексель в данных тёмный, у края карты сквозь воду шла
@@ -130,7 +136,7 @@ fn ground_color(in: VsOut) -> vec3<f32> {
     if (away > 0.0) {
         light = mix(light, ground_light_level(inner, 5.0), smoothstep(0.0, 96.0, away));
     }
-    let vis = ground_visibility(in.world, in.world, light);
+    let vis = terrain_visibility(in.world, in.world, light);
     var color = tile * light * shade(vis);
     // Лужи (№319) — только когда земля мокрая (условие одно на кадр). Грунт — долей мокрости: у границы с травой
     // лужи мельчают, а не бледнеют.
@@ -291,7 +297,7 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     }
     let tile = tile_color(under);
     let lit = ground_light(under);
-    let vis = ground_visibility(in.world, under, lit);
+    let vis = terrain_visibility(in.world, under, lit);
     // Лужи под полотном (№319): без них лужа низины, через которую идёт грунтовка
     // (полотно почти всё полупрозрачное), обрезалась прямыми краями полотна — «угловатые лужи» (пользователь
     // 20.11.2026). В 0.0.14.10–0.0.14.13 их не было: тогда лужи клал шум и на выпуклые края дорог, теперь — низина.

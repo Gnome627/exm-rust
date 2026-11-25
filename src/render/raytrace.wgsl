@@ -23,12 +23,40 @@ fn rt_oct_decode(v: u32) -> vec3<f32> {
     return normalize(n);
 }
 
-// Закрыт ли путь от `o` вдоль `d` на `tmax` (тень солнца в точке попадания).
-fn rt_blocked(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> bool {
+// Есть ли преграда по пути к солнцу. Маска 1 оставляет только объекты, 0xFF включает и рельеф.
+fn rt_blocked_masked(o: vec3<f32>, d: vec3<f32>, tmax: f32, mask: u32) -> bool {
     var rq: ray_query;
-    rayQueryInitialize(&rq, rt_scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, tmax, o, d));
+    rayQueryInitialize(&rq, rt_scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, mask, 0.0, tmax, o, d));
     rayQueryProceed(&rq);
     return rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
+}
+
+fn rt_blocked(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> bool {
+    return rt_blocked_masked(o, d, tmax, 0xFFu);
+}
+
+// Контактная тень поверх каскадов. Направления распределены по диску солнца и постоянны между кадрами.
+fn rt_sun_contact(p: vec3<f32>, n: vec3<f32>, visibility: f32) -> f32 {
+    let samples = u32(g.sun.w);
+    let camera_distance = distance(p, g.camera.xyz);
+    if (samples == 0u || camera_distance >= 45.0 || g.weather.z < 0.5 || g.weather.w > 0.5
+        || g.sun.y <= 0.0 || visibility <= 0.0 || dot(n, g.sun.xyz) <= 0.0) {
+        return visibility;
+    }
+    let sun = normalize(g.sun.xyz);
+    let axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun.y) > 0.99);
+    let u = normalize(cross(sun, axis));
+    let v = cross(sun, u);
+    let origin = p + n * 0.025 + sun * 0.01;
+    var blocked = 0.0;
+    for (var i = 0u; i < samples; i++) {
+        let angle = 2.3999632 * f32(i);
+        let r = select(0.0, 0.00465 * sqrt((f32(i) + 0.5) / f32(samples)), samples > 1u);
+        let dir = normalize(sun + r * (cos(angle) * u + sin(angle) * v));
+        blocked += select(0.0, 1.0, rt_blocked_masked(origin, dir, 12.0, 0x01u));
+    }
+    let weight = 1.0 - smoothstep(30.0, 45.0, camera_distance);
+    return min(visibility, 1.0 - weight * blocked / f32(samples));
 }
 
 // Отражение лучом из точки `p` (нормаль `vn`) вдоль `r`: цвет первого, во что луч упрётся, освещённый правдоподобно —

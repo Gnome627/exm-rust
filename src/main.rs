@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.16.14";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.16.15";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1675,12 +1675,14 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     }
     // Отражениям SSR нужен прошлый кадр (`render/ssr.rs`): снимок — второй кадр с той же камеры.
     // Затенению окружения (№307) — тоже: карта снимается кадром раньше.
-    if matches!(renderer.graphics.reflections, graphics::Reflections::Ssr | graphics::Reflections::Dynamic) || renderer.graphics.ray_traced() || renderer.ao_power() > 0.0 {
+    if matches!(renderer.graphics.reflections, graphics::Reflections::Ssr | graphics::Reflections::Dynamic)
+        || renderer.graphics.ray_traced() || renderer.graphics.ray_shadow_samples() > 0 || renderer.ao_power() > 0.0
+    {
         renderer.render(&target.create_view(&Default::default()), &camera);
     }
     // Куб окружения (№208) снимается по граням, BLAS лучей (№209) — по мере надобности: кадры до готовности.
     for _ in 0..60 {
-        if !renderer.reflections_building() {
+        if !renderer.scene_lighting_building() {
             break;
         }
         renderer.render(&target.create_view(&Default::default()), &camera);

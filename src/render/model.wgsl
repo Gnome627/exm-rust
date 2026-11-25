@@ -414,11 +414,13 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     }
     // Тени от облаков (№170) и рельефа (№233): лежащее на земле (полотно) — с маской запечённых теней лайтмапа, как
     // сама земля.
+    var casters = cascade_visibility(shadow_at);
+    // @RT_MODEL_SHADOW
     var visibility = 1.0;
     if (material.flags.w > 0.5) {
-        visibility = ground_visibility(shadow_at, in.world, ground);
+        visibility = ground_visibility_with_casters(casters, in.world, ground);
     } else {
-        visibility = sun_visibility(shadow_at) * cloud_light(in.world);
+        visibility = min(casters, terrain_sun(shadow_at)) * cloud_light(in.world);
     }
     var light = shade(visibility);
     var lum = 0.0;
