@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.16.17";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.16.18";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1688,7 +1688,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
         renderer.render(&target.create_view(&Default::default()), &camera);
     }
     // Тени фонарей («Улучшенные» источники света) набирают кэш граней за несколько кадров (`render/lights.rs`).
-    if renderer.graphics.lights == graphics::Lights::Improved {
+    if renderer.graphics.lights != graphics::Lights::Original {
         for _ in 0..40 {
             renderer.render(&target.create_view(&Default::default()), &camera);
             if !renderer.lights.building() {

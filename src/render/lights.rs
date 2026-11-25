@@ -8,12 +8,12 @@
 //! `objectprojector.fx` CR, без теней. У нас — те же формулы в шейдерах моделей и земли (`light_sum` в `globals.wgsl`),
 //! после тумана. «Улучшенные» — свет добавляется к цвету поверхности (текстура × свет) до тумана, с затуханием по
 //! расстоянию, и предметы на его пути отбрасывают тень: фонарь — шесть граней кубической карты, фара — одна карта по её
-//! конусу. Рельеф тени не отбрасывает (как и у солнца — у нас его тени в лайтмапе).
+//! конусу. «Ультра» берёт лучи с видимых `LP_LIGHT` и добавляет рельеф в карты этих лучей.
 //!
 //! Тени фонарей ([`POINT_SHADOWS`] ближайших): статика рисуется в свой кэш граней, когда фонарь получил место или рядом
 //! сдвинулась статика (сбитый объект); пока рядом есть подвижные модели (машина под фонарём), грань кадра — копия кэша и
-//! поверх подвижные, иначе остаётся прежняя. Все грани кадра — клетки одного атласа ([`TILES_X`] × [`TILES_Y`]), кэш — такой
-//! же атлас: за кадр два прохода, а не проход на грань (проход стоил процессору ~45 мкс). Фар с тенями — [`SPOT_SHADOWS`] ближайших, каждый кадр. Отбрасывающие тень
+//! поверх подвижные, иначе остаётся прежняя. Все грани кадра — клетки одного атласа ([`TILES_X`] × [`TILES_Y`]), кэш
+//! хранит только фонари. За кадр два прохода: кэш и кадр. Ближайшие фары обновляют тени каждый кадр. Отбрасывающие тень
 //! экземпляры статики отбираются поштучно по шару света и пирамиде грани (у модели — копия матриц на процессоре).
 
 use super::{side_planes, ModelGpu, DEPTH_FORMAT};
@@ -29,12 +29,13 @@ const SHADOW_SIZE: u32 = 512;
 /// Фонарей с тенями (по шесть слоёв) и фар с тенями (по слою).
 const POINT_SHADOWS: usize = 6;
 const SPOT_SHADOWS: usize = 6;
+const ULTRA_SPOT_SHADOWS: usize = 20;
 /// Граней кэша статики фонарей за кадр: фонарь, вошедший в ближайшие, набирает их за несколько кадров и до того
 /// светит без тени (кэш фонаря целиком — ~1 мс процессора, несколько сразу давали кадр в 5 мс).
 const CACHE_FACES_PER_FRAME: u32 = 2;
 /// Все шесть граней кэша нарисованы.
 const ALL_FACES: u8 = 0x3F;
-const LAYERS: usize = POINT_SHADOWS * 6 + SPOT_SHADOWS;
+const LAYERS: usize = POINT_SHADOWS * 6 + ULTRA_SPOT_SHADOWS;
 /// Атлас карт теней: клеток по ширине и высоте (клетка = слой `LAYERS`, строками). Шейдер (`light_visibility`) делит так же.
 const TILES_X: usize = 7;
 const TILES_Y: usize = LAYERS.div_ceil(TILES_X);
@@ -56,6 +57,11 @@ const GRASS_CELL: f32 = 16.0;
 const GRASS_SHADOW_REACH: f32 = 40.0;
 /// Угол прожектора по вертикали (`ProjectorsServer::RenderItem`: `SetFovY(π/3)`).
 const PROJECTOR_FOV: f32 = std::f32::consts::FRAC_PI_3;
+pub const HEADLIGHT_REACH: f32 = 80.0;
+
+pub fn is_headlight_lp(name: &str) -> bool {
+    name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("LP_LIGHT"))
+}
 
 /// Точечный свет (`PointLightModel`): радиус и цвет. `Ttl` движок для узлов `LightObj` не применяет — фонари горят,
 /// пока их не снимет погода или поломка столба.
@@ -73,15 +79,15 @@ pub struct ProjectorDesc {
     pub aspect: f32,
 }
 
-/// Описание источника: точечный (номер в `points`) или прожектор (номер в `projectors`).
+/// Описание источника: точечный, прожектор с текстурой или луч фары из модели.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Desc {
     Point(usize),
     Projector(usize),
+    Headlight { radius: f32, model: usize, lens: i32 },
 }
 
-/// Источник кадра: номер узла (для постоянного места тени), матрица узла, описание; у фары — машина, на которой она
-/// стоит (части этой машины в её тень не идут).
+/// Источник кадра: номер узла, матрица, описание. Группа исключает свою машину из карты общего прожектора.
 #[derive(Clone, Copy)]
 pub struct Source {
     pub key: u64,
@@ -102,7 +108,7 @@ struct GpuLight {
     color: [f32; 4],
     /// Прожектор: куда светит и сила (`Intensity`).
     dir: [f32; 4],
-    /// x — первый слой карты теней (−1 — без теней), y — слой текстуры прожектора.
+    /// x — первый слой карты теней (−1 — без теней), y — слой текстуры прожектора (−1 — луч фары).
     info: [f32; 4],
     /// Прожектор: матрица «мир → его экран» (текстура пятна).
     vp: [[f32; 4]; 4],
@@ -134,6 +140,8 @@ struct Op {
     copy: bool,
     statics: Vec<(usize, u32, u32)>,
     dynamics: Vec<usize>,
+    terrain: Vec<std::ops::Range<u32>>,
+    lens: Option<(usize, i32)>,
 }
 
 /// Очистка клетки атласа и копия клетки кэша в атлас кадра: треугольник во всю область вывода пишет глубину.
@@ -169,6 +177,8 @@ pub struct View {
     faces: Vec<(usize, Mat4)>,
     /// Машина фары: её части тени не отбрасывают.
     group: Option<u32>,
+    /// Меши кости со стеклом фары пропускаются в её карте. Остальная машина может заслонить луч.
+    lens: Option<(usize, i32)>,
 }
 
 pub struct LightPass {
@@ -194,6 +204,7 @@ pub struct LightPass {
     cache: wgpu::TextureView,
     clear_pipeline: wgpu::RenderPipeline,
     copy_pipeline: wgpu::RenderPipeline,
+    terrain_pipeline: wgpu::RenderPipeline,
     copy_bind: wgpu::BindGroup,
     face_buffers: Vec<wgpu::Buffer>,
     /// Что записано в буфер матрицы каждой клетки (у фонарей матрицы не меняются — не писать каждый кадр).
@@ -293,11 +304,11 @@ impl LightPass {
         };
         let lights = storage("lights", MAX_LIGHTS * std::mem::size_of::<GpuLight>());
         let faces = storage("light faces", LAYERS * 64);
-        let atlas = |label| {
+        let atlas = |label, rows| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: SHADOW_SIZE * TILES_X as u32, height: SHADOW_SIZE * TILES_Y as u32, depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width: SHADOW_SIZE * TILES_X as u32, height: SHADOW_SIZE * rows as u32, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -307,8 +318,35 @@ impl LightPass {
                 })
                 .create_view(&Default::default())
         };
-        let shadow_atlas = atlas("light shadows");
-        let cache = atlas("light shadow cache");
+        let shadow_atlas = atlas("light shadows", TILES_Y);
+        let cache = atlas("light shadow cache", (POINT_SHADOWS * 6).div_ceil(TILES_X));
+        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain light shadows"),
+            source: wgpu::ShaderSource::Wgsl("
+                @group(0) @binding(0) var<uniform> vp: mat4x4<f32>;
+                @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+                    return vp * vec4<f32>(p, 1.0);
+                }
+            ".into()),
+        });
+        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain light shadows"), bind_group_layouts: &[face_layout], push_constant_ranges: &[],
+        });
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain light shadows"),
+            layout: Some(&terrain_layout),
+            vertex: wgpu::VertexState { module: &terrain_shader, entry_point: Some("vs"), buffers: &[super::POSITION_LAYOUT], compilation_options: Default::default() },
+            fragment: None,
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.5, clamp: 0.0 },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
         let blit = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("light blit"), source: wgpu::ShaderSource::Wgsl(BLIT.into()) });
         let copy_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light blit"),
@@ -357,6 +395,7 @@ impl LightPass {
             cache,
             clear_pipeline,
             copy_pipeline,
+            terrain_pipeline,
             copy_bind,
             face_buffers,
             face_written: vec![[f32::NAN; 16]; LAYERS],
@@ -442,6 +481,7 @@ impl LightPass {
         match d {
             Desc::Point(i) => self.points[i].radius,
             Desc::Projector(i) => self.projectors[i].radius,
+            Desc::Headlight { radius, .. } => radius,
         }
     }
 
@@ -489,6 +529,7 @@ impl LightPass {
         let mut faces = vec![[0.0f32; 16]; LAYERS];
         let mut views = Vec::new();
         let mut spots = 0;
+        let mut projectors = 0;
         for (_, s) in &near {
             let pos = s.at.w_axis.truncate();
             let mut l = GpuLight { pos: pos.extend(self.radius(s.desc)).into(), color: [0.0; 4], dir: [0.0; 4], info: [-1.0, 0.0, 0.0, 0.0], vp: Mat4::IDENTITY.to_cols_array_2d() };
@@ -516,25 +557,39 @@ impl LightPass {
                         if self.slots[slot].is_some_and(|sl| sl.built == ALL_FACES) {
                             l.info[0] = base as f32;
                         }
-                        views.push(View { pos, radius: d.radius, slot: Some(slot), planes: None, faces: list, group: None });
+                        views.push(View { pos, radius: d.radius, slot: Some(slot), planes: None, faces: list, group: None, lens: None });
                     }
                 }
-                Desc::Projector(i) => {
-                    let d = self.projectors[i];
-                    // Луч прожектора — ось Y узла (`_21.._23` матрицы), верх камеры — мировой (`lookAt(…, (0, 1, 0))`).
+                Desc::Projector(_) | Desc::Headlight { .. } => {
+                    let (radius, aspect, texture, lens) = match s.desc {
+                        Desc::Projector(i) => {
+                            let d = self.projectors[i];
+                            (d.radius, d.aspect, d.layer as f32, None)
+                        }
+                        Desc::Headlight { radius, model, lens } => (radius, 1.0, -1.0, Some((model, lens))),
+                        Desc::Point(_) => unreachable!(),
+                    };
+                    // Луч идёт по оси Y точки, у фары верх по −Z точки следует за креном машины.
                     let Some(dir) = s.at.y_axis.truncate().try_normalize() else { continue };
-                    let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-                    let vp = Mat4::perspective_lh(PROJECTOR_FOV, d.aspect, SPOT_NEAR, d.radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(pos, dir, up);
+                    let world_up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+                    let up = if lens.is_some() { (-s.at.z_axis.truncate()).normalize_or(world_up) } else { world_up };
+                    let vp = Mat4::perspective_lh(PROJECTOR_FOV, aspect, SPOT_NEAR, radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(pos, dir, up);
                     l.color = [1.0, 1.0, 1.0, 1.0];
                     l.dir = dir.extend(strength * s.dim).into();
-                    l.info[1] = d.layer as f32;
+                    l.info[1] = texture;
                     l.vp = vp.to_cols_array_2d();
-                    if shadows && spots < SPOT_SHADOWS {
+                    let has_shadow = shadows && spots < ULTRA_SPOT_SHADOWS && (lens.is_some() || projectors < SPOT_SHADOWS);
+                    // За пределами бюджета дальняя фара не должна просвечивать сквозь преграды.
+                    if lens.is_some() && !has_shadow {
+                        continue;
+                    }
+                    if has_shadow {
                         let layer = POINT_SHADOWS * 6 + spots;
                         spots += 1;
+                        projectors += usize::from(lens.is_none());
                         faces[layer] = vp.to_cols_array();
                         l.info[0] = layer as f32;
-                        views.push(View { pos, radius: d.radius, slot: None, planes: Some(side_planes(vp)), faces: vec![(layer, vp)], group: s.group });
+                        views.push(View { pos, radius, slot: None, planes: Some(side_planes(vp)), faces: vec![(layer, vp)], group: s.group, lens });
                     }
                 }
             }
@@ -573,7 +628,7 @@ impl LightPass {
     /// Экземпляры статики, отбрасывающие тень в карту источника в `pos` радиуса `radius`: шар экземпляра задевает шар
     /// света и пирамиду `planes`; свет внутри габаритов экземпляра (столб своего фонаря) — не тень. Матрицы — в
     /// `matrices`, возвращает (модель, начало, число).
-    fn gather(models: &[ModelGpu], pos: Vec3, radius: f32, planes: &[Vec4; 4], matrices: &mut Vec<[f32; 16]>) -> Vec<(usize, u32, u32)> {
+    fn gather(models: &[ModelGpu], pos: Vec3, radius: f32, planes: &[Vec4; 4], skip_enclosing: bool, matrices: &mut Vec<[f32; 16]>) -> Vec<(usize, u32, u32)> {
         let inside = |c: Vec3, r: f32| c.distance(pos) <= r + radius && planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r);
         let mut out = Vec::new();
         for (mi, m) in models.iter().enumerate().filter(|(_, m)| m.casts_shadow && !m.cpu.is_empty()) {
@@ -586,9 +641,11 @@ impl LightPass {
                     if scale < 1e-6 || !inside(mat.w_axis.truncate(), m.radius * scale) {
                         continue;
                     }
-                    let local = mat.inverse().transform_point3(pos);
-                    if local.cmpge(m.bounds[0] - Vec3::splat(0.05)).all() && local.cmple(m.bounds[1] + Vec3::splat(0.05)).all() {
-                        continue;
+                    if skip_enclosing {
+                        let local = mat.inverse().transform_point3(pos);
+                        if local.cmpge(m.bounds[0] - Vec3::splat(0.05)).all() && local.cmple(m.bounds[1] + Vec3::splat(0.05)).all() {
+                            continue;
+                        }
                     }
                     if matrices.len() >= CASTERS {
                         break;
@@ -608,7 +665,7 @@ impl LightPass {
     /// статика и подвижные в её конусе каждый кадр. Сначала проход кэша, потом проход кадра. Трава отбрасывает тень
     /// вместе со статикой — вырезом по альфе своей текстуры (`shadow.wgsl`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], groups: &HashMap<usize, u32>, views: &[View], eye: Vec3) {
+    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], groups: &HashMap<usize, u32>, views: &[View], eye: Vec3, terrain: (&wgpu::Buffer, &wgpu::Buffer, &[super::Chunk])) {
         let moved = std::mem::take(&mut self.moved);
         let mut matrices: Vec<[f32; 16]> = Vec::new();
         let mut ops = Vec::new();
@@ -626,9 +683,15 @@ impl LightPass {
             let Some(slot) = v.slot else {
                 let (layer, vp) = v.faces[0];
                 let planes = side_planes(vp);
-                let mut statics = Self::gather(models, v.pos, v.radius, &planes, &mut matrices);
+                let mut statics = Self::gather(models, v.pos, v.radius, &planes, v.lens.is_none(), &mut matrices);
                 statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
-                ops.push(Op { cache: false, layer, vp, copy: false, statics, dynamics });
+                let ground = if v.lens.is_some() {
+                    terrain.2.iter().filter(|c| c.center.distance(v.pos) <= c.radius + v.radius && touches(c, &planes))
+                        .map(|c| c.range.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                ops.push(Op { cache: false, layer, vp, copy: false, statics, dynamics, terrain: ground, lens: v.lens });
                 continue;
             };
             let s = self.slots[slot].expect("место фонаря выдано в prepare");
@@ -645,9 +708,9 @@ impl LightPass {
                     budget -= 1;
                 }
                 let planes = side_planes(vp);
-                let mut statics = Self::gather(models, v.pos, v.radius, &planes, &mut matrices);
+                let mut statics = Self::gather(models, v.pos, v.radius, &planes, true, &mut matrices);
                 statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
-                ops.push(Op { cache: true, layer, vp, copy: false, statics, dynamics: Vec::new() });
+                ops.push(Op { cache: true, layer, vp, copy: false, statics, dynamics: Vec::new(), terrain: Vec::new(), lens: None });
                 built |= 1 << f;
             }
             if built != ALL_FACES {
@@ -665,7 +728,7 @@ impl LightPass {
                     mask |= 1 << f;
                 }
                 if fresh || !mine.is_empty() || s.dynamic & (1 << f) != 0 {
-                    ops.push(Op { cache: false, layer, vp, copy: true, statics: Vec::new(), dynamics: mine });
+                    ops.push(Op { cache: false, layer, vp, copy: true, statics: Vec::new(), dynamics: mine, terrain: Vec::new(), lens: None });
                 }
             }
             self.slots[slot] = Some(Slot { built, dynamic: mask, ..s });
@@ -711,6 +774,16 @@ impl LightPass {
                     pass.set_pipeline(&self.clear_pipeline);
                 }
                 pass.draw(0..3, 0..1);
+                if !op.terrain.is_empty() {
+                    pass.set_pipeline(&self.terrain_pipeline);
+                    pass.set_bind_group(0, &self.face_binds[op.layer], &[]);
+                    pass.set_vertex_buffer(0, terrain.0.slice(..));
+                    pass.set_index_buffer(terrain.1.slice(..), wgpu::IndexFormat::Uint32);
+                    for range in &op.terrain {
+                        pass.draw_indexed(range.clone(), 0, 0..1);
+                        self.draws += 1;
+                    }
+                }
                 if op.statics.is_empty() && op.dynamics.is_empty() {
                     continue;
                 }
@@ -731,6 +804,9 @@ impl LightPass {
                     let m = &dynamic[h];
                     pass.set_vertex_buffer(1, m.instances.slice(m.instance_offset..));
                     for mesh in &m.meshes {
+                        if mesh.node >= 0 && op.lens == Some((h, mesh.node)) {
+                            continue;
+                        }
                         pass.set_bind_group(1, &m.materials[mesh.material].bind_group.group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);

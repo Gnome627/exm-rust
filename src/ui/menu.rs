@@ -2547,7 +2547,7 @@ impl Menu {
                 self.settings.graphics.vol_clouds = on;
                 self.update_fps_rows();
             }
-            "checkRayShadows" => {
+            "checkRayShadows" if crate::graphics::ray_tracing_supported() => {
                 self.settings.graphics.ray_shadows = on;
                 self.update_fps_rows();
             }
@@ -4410,6 +4410,17 @@ mod tests {
         assert_eq!(combo.items.iter().map(|item| item.2.as_str()).collect::<Vec<_>>(),
             ["Низкое", "Среднее", "Высокое", "Ультра"]);
         assert!(off(&m, "cbRayShadows"));
+        assert!(!m.settings.graphics.ray_shadows);
+        if !crate::graphics::ray_tracing_supported() {
+            assert!(off(&m, "checkRayShadows"));
+            m.on_check(shadow_check, true);
+            assert!(!m.settings.graphics.ray_shadows);
+            m.settings.graphics.ray_shadows = true;
+            m.update_fps_rows();
+            assert!(off(&m, "checkRayShadows") && off(&m, "cbRayShadows"));
+            assert_eq!(m.settings.graphics.ray_shadow_samples(), 0);
+            m.settings.graphics.ray_shadows = false;
+        }
         m.on_combo(shadow_combo, 3);
         assert_eq!(m.settings.graphics.ray_shadow_quality, 3);
         assert_eq!(y(&m, "lblVolClouds"), y(&m, "lblCloudShadows") + step);
@@ -4534,6 +4545,10 @@ mod tests {
                 assert_eq!(m.ui.wnds[m.page_child(0, lbl).unwrap()].caption, tr(c.text));
                 let Kind::Combo(combo) = &m.widgets[&m.page_child(0, cb).unwrap()].kind else { panic!("{cb} не список") };
                 assert_eq!(combo.items.len(), c.shown().len());
+                if c.key == "exm_lights" {
+                    assert_eq!(combo.items[2].2, "Ультра");
+                    assert_eq!((c.get)(&m.settings.graphics), 2);
+                }
             }
         }
         assert!(!visible(&m, "sliderFarDistance"));

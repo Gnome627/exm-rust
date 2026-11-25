@@ -18,6 +18,7 @@
 	<string id="gfx.quality.lights" value="Light quality" />
 	<string id="gfx.quality.lights.0" value="Low" />
 	<string id="gfx.quality.lights.1" value="High" />
+	<string id="gfx.quality.lights.2" value="Ultra" />
 	<string id="exm_antialiasing" value="Anti-aliasing" />
 	<string id="exm_antialiasing.0" value="Off" />
 	<string id="exm_antialiasing.1" value="MSAA 2x" />

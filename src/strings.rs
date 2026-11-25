@@ -34,6 +34,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("gfx.quality.lights", "Качество источников света"),
     ("gfx.quality.lights.0", "Низкое"),
     ("gfx.quality.lights.1", "Высокое"),
+    ("gfx.quality.lights.2", "Ультра"),
     ("exm_antialiasing", "Сглаживание"),
     ("exm_antialiasing.0", "Выкл"),
     ("exm_antialiasing.1", "MSAA 2x"),

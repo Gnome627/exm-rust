@@ -371,6 +371,8 @@ pub struct System {
     /// Порядок пути текстуры: сравнение PathBuf в Windows разбирает компоненты пути.
     /// Считается при загрузке системы, а не при каждой перестановке эффектов кадра.
     texture_rank: usize,
+    /// Декоративная лента фары, которую в «Ультра» заменяет свет в воздухе.
+    headlight_volume: bool,
     pub class: Class,
     colors: [u32; TD],
     sizes: [f32; TD],
@@ -545,6 +547,7 @@ impl System {
         };
         let mut s = System {
             texture_rank: 0,
+            headlight_volume: false,
             class,
             colors: [UNDEFINED; TD],
             sizes: [0.3; TD],
@@ -1347,6 +1350,7 @@ impl Particles {
         }
         let loaded = self.files.get(&key).and_then(|f| crate::perf::disk(crate::perf::Disk::Particles, || System::load(game, f))).map(|mut s| {
             s.lens = key.starts_with("PS_LENS");
+            s.headlight_volume = matches!(key.as_str(), "PS_HLIGHT_VOL" | "PS_HLIGHT_SM_VOL");
             s.texture_rank = match self.textures.binary_search(&s.texture) {
                 Ok(rank) => rank,
                 Err(rank) => {
@@ -1619,7 +1623,7 @@ impl Particles {
 
     /// Вершины кадра (`RenderNodeSet`: системы по шейдеру и текстуре, каждая — своим `Render`).
     /// `view` — плоскости пирамиды камеры (нормаль внутрь), взгляд и глубина конца тумана: списки вне их не строятся.
-    pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3, view: Option<(&[glam::Vec4; 4], Vec3, f32)>) -> Frame {
+    pub fn frame(&self, camera: Vec3, right: Vec3, up: Vec3, view: Option<(&[glam::Vec4; 4], Vec3, f32)>, ultra_lights: bool) -> Frame {
         let mut out = Frame::default();
         // Непрозрачные узлы — в проходе статики, раньше всех прозрачных (`SceneGraph::Render`).
         let mut order: Vec<(bool, u8, usize, u64, usize)> = Vec::new();
@@ -1635,6 +1639,9 @@ impl Particles {
                     }
                 }
                 let sys = &self.systems[*s];
+                if ultra_lights && sys.headlight_volume {
+                    continue;
+                }
                 order.push((!l.opaque, sys.shader, sys.texture_rank, k, i));
             }
         }
@@ -2035,7 +2042,7 @@ mod tests {
             ps.update(17);
         }
         let width = |ps: &Particles, d: f32| {
-            let f = ps.frame(at + Vec3::new(0.0, 0.0, -d), Vec3::X, Vec3::Y, None);
+            let f = ps.frame(at + Vec3::new(0.0, 0.0, -d), Vec3::X, Vec3::Y, None, false);
             let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
             xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min)
         };
@@ -2045,7 +2052,7 @@ mod tests {
         assert!(px_far >= LENS_MIN_PX - 0.01, "вдали {px_far} точек");
         assert!(far > near, "вдали не крупнее: {near} → {far}");
         // Свет с туманом — своим видом вершин (мягкий туман).
-        let f = ps.frame(at + Vec3::new(0.0, 0.0, -50.0), Vec3::X, Vec3::Y, None);
+        let f = ps.frame(at + Vec3::new(0.0, 0.0, -50.0), Vec3::X, Vec3::Y, None, false);
         assert!(f.vertices.iter().all(|v| v.shader == LENS_SHADER));
     }
 
@@ -2108,7 +2115,7 @@ mod tests {
             most = most.max(ps.count().1);
         }
         assert!(most > 0, "частиц нет");
-        let f = ps.frame(Vec3::new(100.0, 50.0, 90.0), Vec3::X, Vec3::Y, None);
+        let f = ps.frame(Vec3::new(100.0, 50.0, 90.0), Vec3::X, Vec3::Y, None, false);
         let _ = f;
         for _ in 0..2000 {
             ps.update(50);
@@ -2130,7 +2137,7 @@ mod tests {
         ps.stop(key, false);
         ps.update(17);
         assert_eq!(ps.count().1, 2);
-        let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None);
+        let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None, false);
         let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
         let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
         assert!((lo - from.x).abs() < 0.5 && (hi - at.x).abs() < 0.5, "полоса {lo}..{hi}");
@@ -2142,7 +2149,7 @@ mod tests {
         let muzzle = Vec3::new(6.0, 1.0, 0.0);
         ps.move_particles(key, &[muzzle, at]);
         ps.update(17);
-        let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None);
+        let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None, false);
         let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
         let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
         assert!((lo - muzzle.x).abs() < 0.5 && (hi - at.x).abs() < 0.5, "полоса за дулом {lo}..{hi}");

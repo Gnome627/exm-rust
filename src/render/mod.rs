@@ -281,6 +281,7 @@ struct MeshGpu {
     material: usize,
     /// Номер меша в модели `.gam` (анимация пересчитывает его вершины).
     source: usize,
+    node: i32,
 }
 
 /// Анимация модели (`AnimInfo` узла): модель, её анимации по действиям, состояние и меши, которые она двигает
@@ -1424,7 +1425,7 @@ impl MaterialFactory<'_> {
             .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials)
             .map(|(source, mesh, _, material)| {
                 let (vertices, indices) = buffers[source].get_or_insert_with(|| (vertex_buffer(self.device, &mesh.vertices), index_buffer(self.device, &mesh.indices))).clone();
-                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source }
+                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source, node: mesh.node }
             })
             .collect()
     }
@@ -3156,7 +3157,7 @@ impl Renderer {
 
     /// Источники кадра: узлы в мире (фонари, эффекты со светом) и эффекты на точках показанных подвижных — фары
     /// (`ET_PS_PROJECTOR_*` на `LP_PROJECTOR` действия `RESERVED2`).
-    fn light_sources(&mut self) -> Vec<lights::Source> {
+    fn light_sources(&mut self, ultra: bool) -> Vec<lights::Source> {
         let mut out: Vec<lights::Source> = Vec::new();
         // Свет фонарей — с накалом плавной смены времени суток (№55); узлы фонарей — те же ключи `lights.world`.
         let lamps: std::collections::HashSet<u64> = if self.lights.glow < 1.0 { self.lights.lamps.values().filter_map(|l| l.node).collect() } else { Default::default() };
@@ -3164,27 +3165,42 @@ impl Renderer {
             let dim = if lamps.contains(&key) { self.lights.glow } else { 1.0 };
             out.extend(descs.iter().map(|&desc| lights::Source { key, at: *at, desc, group: None, dim }));
         }
-        let mut found = Vec::new();
         for (h, e) in self.dynamic_effects.iter().enumerate() {
-            if e.current.is_empty() || self.dynamic[h].instance_count == 0 {
+            let headlights = ultra && e.actions.contains(&crate::anim::RESERVED2);
+            if self.dynamic[h].instance_count == 0 || (e.current.is_empty() && !headlights) {
                 continue;
             }
+            let group = self.dynamic_group.get(&h).copied();
+            let mut projector = None;
             for (lp, key) in &e.current {
-                let d = self.lights.prefab(&self.effects_lib, &lp.effect, *key as u32);
-                if !d.is_empty() {
-                    found.push((h, *key, lp.lp.clone(), d));
+                for desc in self.lights.prefab(&self.effects_lib, &lp.effect, *key as u32) {
+                    if headlights && lp.lp.eq_ignore_ascii_case("LP_PROJECTOR") {
+                        if let lights::Desc::Projector(i) = desc {
+                            projector = Some((*key, self.lights.projectors[i].radius));
+                            continue;
+                        }
+                    }
+                    out.push(lights::Source { key: *key, at: self.lp_matrix(h, &lp.lp), desc, group, dim: 1.0 });
                 }
             }
-        }
-        for (h, key, lp, descs) in found {
-            let at = self.lp_matrix(h, &lp);
-            let group = self.dynamic_group.get(&h).copied();
-            out.extend(descs.into_iter().map(|desc| lights::Source { key, at, desc, group, dim: 1.0 }));
+            if !headlights {
+                continue;
+            }
+            // У части может быть модель фар без отдельного эффекта прожектора.
+            let (key, radius) = projector.unwrap_or((h as u64, lights::HEADLIGHT_REACH));
+            let Some(gam) = self.dynamic_gam(h) else { continue };
+            for (i, bone) in gam.bones.iter().enumerate() {
+                if !lights::is_headlight_lp(&bone.name) || e.suppressed.as_ref().is_some_and(|s| s.contains(&bone.name.to_ascii_uppercase())) {
+                    continue;
+                }
+                let at = self.dynamic_world[h] * self.dented_lp(h, Some(gam.bone_matrix(i)));
+                out.push(lights::Source { key, at, desc: lights::Desc::Headlight { radius, model: h, lens: bone.parent }, group: None, dim: 1.0 });
+            }
         }
         out
     }
 
-    /// Подвижная — часть машины `group` (номер её тела): своя машина не закрывает свет своих фар.
+    /// Подвижная — часть машины `group` (номер её тела), для карты теней общего прожектора.
     pub fn set_dynamic_group(&mut self, handle: usize, group: u32) {
         if self.dynamic_group.get(&handle) != Some(&group) {
             self.dynamic_group.insert(handle, group);
@@ -4162,7 +4178,8 @@ impl Renderer {
         // Только списки в пирамиде камеры и ближе границы отрисовки (у оригинала узел вне кадра не рисуется).
         let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;
         let view_planes = side_planes(camera.view_proj(aspect_now));
-        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, draw_far)));
+        let ultra = self.graphics.lights == crate::graphics::Lights::Ultra;
+        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, draw_far)), ultra);
         lap(0, &mut self.prof);
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
@@ -4336,9 +4353,10 @@ impl Renderer {
         (self.globals.probe, self.globals.probe_b) = dynamic.then(|| self.env_cube.begin(probe_at)).flatten().unwrap_or_default();
         static MIRROR: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mirror = *MIRROR.get_or_init(|| std::env::var("EXM_DEBUG_MIRROR").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0));
+        let improved = self.graphics.lights != crate::graphics::Lights::Original;
         self.globals.trace = [
             self.globals.params[3].min(800.0),
-            (self.graphics.lights == crate::graphics::Lights::Improved) as u8 as f32,
+            improved as u8 as f32,
             mirror as f32,
             self.graphics.high_materials as u8 as f32,
         ];
@@ -4403,8 +4421,7 @@ impl Renderer {
         self.globals.clouds[3] = cloud_power;
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
-        let improved = self.graphics.lights == crate::graphics::Lights::Improved;
-        let sources = self.light_sources();
+        let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
         let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved);
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, 0.0];
@@ -4465,7 +4482,8 @@ impl Renderer {
         };
         lap(2, &mut self.prof);
         if !light_views.is_empty() {
-            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos);
+            let terrain = (&self.terrain_vertices, &self.terrain_indices, self.terrain_chunks.as_slice());
+            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos, terrain);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
         // Горизонт рельефа (№233): только когда солнце ушло по азимуту, до всего, что читает тень солнца.

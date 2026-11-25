@@ -45,6 +45,8 @@ pub enum Lights {
     /// Свет ложится на цвет поверхности (текстура × свет) с затуханием по расстоянию, а предметы на его пути отбрасывают
     /// тень: у фонаря — кубическая карта теней на шесть граней, у фары — карта по её конусу.
     Improved,
+    /// Отдельный луч и карта теней для каждой фары модели.
+    Ultra,
 }
 
 /// Туман (№124, решение пользователя 03.11.2026; у оригинала — только линейный).
@@ -210,8 +212,8 @@ impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
-        // вода «Ультра» — решение пользователя 16.11.2026 (№265, 0.0.10.5).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, ray_reflection_quality: 0, ray_shadows: false, ray_shadow_quality: 1, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, ray_reflection_quality: 0, ray_shadows: false, ray_shadow_quality: 1, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -314,9 +316,9 @@ pub const CHOICES: &[Choice] = &[
     Choice {
         key: "exm_lights",
         text: "gfx.quality.lights",
-        values: &["Низкое", "Высокое"],
-        get: |g| (g.lights == Lights::Improved) as usize,
-        set: |g, i| g.lights = if i == 1 { Lights::Improved } else { Lights::Original },
+        values: &["Низкое", "Высокое", "Ультра"],
+        get: |g| g.lights as usize,
+        set: |g, i| g.lights = [Lights::Original, Lights::Improved, Lights::Ultra][i],
         allowed: always,
     },
     Choice {
@@ -527,7 +529,11 @@ mod tests {
         g.apply_str("water=1");
         assert_eq!((g.lighting, g.sun, g.reflections, g.lights, g.antialiasing), (Lighting::Enhanced, false, Reflections::Ssr, Lights::Improved, 1));
         assert!((g.brightness - 0.7).abs() < 1e-6);
+        assert_eq!(Graphics::default().lights, Lights::Ultra);
+        g.apply_str("lights=2");
+        assert_eq!(g.lights, Lights::Ultra);
         let mut back = Graphics::default();
+        back.apply_str("lights=0");
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {
             let (k, v) = line.trim().split_once('=').unwrap();
             assert!(back.apply_param(k, v.trim_matches('"')));
