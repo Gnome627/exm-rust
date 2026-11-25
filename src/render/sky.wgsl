@@ -93,6 +93,14 @@ fn vol_clouds(in: VsOut) -> vec4<f32> {
     return c;
 }
 
+// Рассеяние перед куполом. Под его краем остаётся цвет горизонта, а выше туман редеет по тому же профилю, что на земле.
+fn sky_fog(color: vec3<f32>, dir: vec3<f32>, visibility: f32) -> vec3<f32> {
+    let ray = normalize(dir);
+    let point = g.camera.xyz + ray * (g.params.w * 1.35);
+    let through = fog_transmit(point);
+    return mix(fog_color_dir(ray), color, visibility * through) + air_glow_sky(ray);
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     if (g.vclouds.x > 0.5) {
@@ -102,7 +110,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let color = (g.vsky.rgb * g.sky.rgb * 2.0 + s.rgb) * c.a + c.rgb;
         let a = max(in.alpha, s.a * c.a);
         if (g.fog_opts.x > 0.5) {
-            return vec4<f32>(mix(fog_color_dir(in.dir), color, a) + air_glow_sky(in.dir), 1.0);
+            return vec4<f32>(sky_fog(color, in.dir, a), 1.0);
         }
         return vec4<f32>(color, a);
     }
@@ -110,10 +118,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let s = sun(in.dir, tex);
     let a = max(in.alpha, s.a);
     if (g.fog_opts.x > 0.5) {
-        // Объёмный туман светлее к солнцу, а фон кадра — ровный цвет тумана: край купола растворяется в цвете тумана
-        // своего направления, иначе у горизонта шов с далёкой землёй.
-        // Свет фонарей и фар в воздухе перед небом (туман «Ультра», №246): у поверхностей его кладёт `apply_fog`.
-        return vec4<f32>(mix(fog_color_dir(in.dir), tex * g.sky.rgb * 2.0 + s.rgb, a) + air_glow_sky(in.dir), 1.0);
+        return vec4<f32>(sky_fog(tex * g.sky.rgb * 2.0 + s.rgb, in.dir, a), 1.0);
     }
     return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, a);
 }
@@ -138,5 +143,9 @@ fn fs_stars(in: VsOut) -> @location(0) vec4<f32> {
     // С объёмными облаками — так же поверх купола: ночью слой звёзд оригинала закрывает облачную текстуру почти целиком,
     // и объёмные облака под ним проступают ровно так же (пользователь 10.11.2026: «текстура облаков ночью практически
     // прозрачной становится»).
-    return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, in.alpha * g.blend.y * (1.0 - s.a));
+    var alpha = in.alpha * g.blend.y * (1.0 - s.a);
+    if (g.fog_opts.x > 0.5) {
+        alpha = alpha * fog_transmit(g.camera.xyz + normalize(in.dir) * (g.params.w * 1.35));
+    }
+    return vec4<f32>(textureSample(clouds, clouds_sampler, in.uv).rgb, alpha);
 }

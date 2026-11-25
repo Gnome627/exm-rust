@@ -792,6 +792,14 @@ struct Gunner {
 }
 
 impl Unit {
+    fn tractor_hitch(&self) -> Vec3 {
+        self.hitch.0.or(self.hitch.1).unwrap_or(Vec3::new(0.0, 1.0, -3.0))
+    }
+
+    fn trailer_hitch(&self) -> Vec3 {
+        self.hitch.1.unwrap_or(Vec3::new(0.0, 1.0, 3.0))
+    }
+
     fn new(game: &Game, renderer: &mut Renderer, physics: &mut physics::Physics, spec: &vehicle::VehicleSpec, pos: Vec3, rot: Quat, belong: i32) -> Self {
         let car = physics.add_car(spec, pos, rot);
         physics.set_belong(&car, belong);
@@ -2258,9 +2266,27 @@ struct Turret {
     firing: bool,
 }
 
+impl Turret {
+    fn new(target: usize, t: &crate::level::Target) -> Option<Self> {
+        let (gun, base, barrel) = t.gun.as_ref()?;
+        Some(Self {
+            target,
+            gun: Gun::new(gun, *base, *barrel),
+            world: Mat4::from_rotation_translation(t.rot, t.pos),
+            aim: Vec3::ZERO,
+            own: t.parts.clone().collect(),
+            belong: t.belong,
+            look_radius: t.look_radius,
+            timer: 0.1,
+            enemy: None,
+            firing: false,
+        })
+    }
+}
+
 /// Что исчезло из мира с прошлой синхронизации — рендеру надо сменить модели.
 enum Kill {
-    Turret(usize),
+    Turret { target: usize, wreck: bool },
 }
 
 /// Чей снаряд и что он несёт.
@@ -2521,6 +2547,8 @@ pub struct Drive {
     rope_links: HashMap<String, Vec<i32>>,
     /// Здоровье турелей (по `Level::targets`).
     target_health: Vec<f32>,
+    turret_wrecks: HashMap<usize, (Option<usize>, Vec<physics::ColliderHandle>)>,
+    pending_turret_deaths: Vec<u32>,
     /// Сетевые номера турелей и ломаемых (№221: индексы уровня у хоста и гостя разные).
     net_keys: netkeys::NetKeys,
     kills: Vec<Kill>,
@@ -2783,6 +2811,8 @@ pub struct Drive {
     dead_names: Vec<String>,
     /// Команды скриптов объектам, которые ещё не встали в бой.
     deferred: Vec<Command>,
+    /// Свойства ждут появления физического тела. У целого дерева его нет до срыва (#134).
+    pending_body: HashMap<i32, Vec<world::BodyProperty>>,
     /// Радио (`RadioManager`): машины ИИ в шаре игрока (подписаны на радио) и сообщения окну (`SM_SOUND_MESSAGE`:
     /// группировка, вид, имя реплики).
     radio_near: Vec<bool>,
@@ -2911,21 +2941,7 @@ impl Drive {
             .targets
             .iter()
             .enumerate()
-            .filter_map(|(target, t)| {
-                let (g, base, barrel) = t.gun.as_ref()?;
-                Some(Turret {
-                    target,
-                    gun: Gun::new(g, *base, *barrel),
-                    world: Mat4::from_rotation_translation(t.rot, t.pos),
-                    aim: Vec3::ZERO,
-                    own: level.placements.iter().enumerate().filter(|(_, p)| p.owner == Some(target)).map(|(i, _)| i).collect(),
-                    belong: t.belong,
-                    look_radius: t.look_radius,
-                    timer: 0.1,
-                    enemy: None,
-                    firing: false,
-                })
-            })
+            .filter_map(|(target, t)| Turret::new(target, t))
             .collect();
         let static_obstacles = pilot::load_static(&level.dir.join(level.keys.get("STATICOBSTACLES").map_or("static_obstacles.xml", |s| s.trim())));
         println!("твёрдых тел обстановки: {solids}, чужих машин: {}, препятствий для ИИ: {}", others.len(), static_obstacles.len());
@@ -2978,6 +2994,8 @@ impl Drive {
             broken_wires: HashSet::new(),
             rope_links: HashMap::new(),
             target_health: level.targets.iter().map(|t| t.max_health).collect(),
+            turret_wrecks: HashMap::new(),
+            pending_turret_deaths: Vec::new(),
             net_keys: netkeys::NetKeys::new(level),
             kills: Vec::new(),
             projectiles: Vec::new(),
@@ -3042,6 +3060,7 @@ impl Drive {
             recharge_sound: false,
             dead_names: Vec::new(),
             deferred: Vec::new(),
+            pending_body: HashMap::new(),
             radio_near: Vec::new(),
             radio: Vec::new(),
             fight_sent: FIGHT_NONE,
@@ -4638,11 +4657,23 @@ impl Drive {
             let victim_id = self.turret_ids.get(target).copied().flatten();
             self.lose_reputation(belong, lost / level.targets[target].max_health.max(1.0), victim_id, me);
         }
-        let health = &mut self.target_health[target];
-        if *health > 0.0 {
-            *health -= raw;
-            if *health <= 0.0 {
-                self.turret_down(target);
+        self.set_turret_health(level, target, self.target_health[target] - raw);
+    }
+
+    fn set_turret_health(&mut self, level: &Level, target: usize, health: f32) {
+        if self.target_health[target] <= 0.0 {
+            return;
+        }
+        let max = level.targets[target].max_health.max(0.0);
+        let health = health.clamp(0.0, max);
+        if health == 0.0 {
+            self.turret_down(target);
+        } else {
+            self.target_health[target] = health;
+            if let (Some(script), Some(id)) = (&self.script, self.turret_ids[target]) {
+                if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                    e.health = Some((health, max));
+                }
             }
         }
     }
@@ -4819,7 +4850,7 @@ impl Drive {
                 }
                 physics::Hit::Placement(index) => {
                     let Some(target) = level.placements[index].owner else { continue };
-                    let parts = level.placements.iter().filter(|p| p.owner == Some(target)).count().max(1) as f32;
+                    let parts = level.targets[target].parts.len().max(1) as f32;
                     let dist = level.placements[index].pos.distance(at);
                     self.hurt_turret(level, target, blast.damage_at(dist) / parts, attacker, true);
                 }
@@ -5283,7 +5314,7 @@ impl Drive {
                         }
                     }
                 }
-                GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from),
+                GunKind::Smoke => self.launch_smoke(game, level, who, &spec.shell.prototype, from, belong),
                 GunKind::Oil | GunKind::Nails => self.launch_trap(game, level, who, kind, &spec.shell.prototype, from, belong),
                 GunKind::Mine => {
                     // `MinePusher::_LaunchShells`: позади машины на полдлины и метр, без скорости, смотрит по стволу.
@@ -5314,7 +5345,7 @@ impl Drive {
     /// Выстрел дымовой завесы (`LocationPusher::_LaunchShells`): локация — позади машины, в `LookRadius + полдлины + 4`
     /// от её середины, и смотрит туда же, где эффект выпуска (`CreateEffectNode`); у турели — у орудия. Само облако —
     /// своё (`smoke.rs`, решение пользователя 26.10.2026).
-    fn launch_smoke(&mut self, game: &Game, level: &Level, who: Who, shell: &str, muzzle: Vec3) {
+    fn launch_smoke(&mut self, game: &Game, level: &Level, who: Who, shell: &str, muzzle: Vec3, belong: i32) {
         let look = game.prototype_f32(shell, "LookRadius").unwrap_or(10.0);
         let place = match self.unit(who) {
             Some(u) => {
@@ -5333,7 +5364,7 @@ impl Drive {
         let ttl = game.prototype_f32(shell, "TTL").unwrap_or(10.0);
         let ground = |x: f32, z: f32| level.terrain.height(x, z);
         let center = Vec3::new(at.x, ground(at.x, at.z), at.z);
-        if self.smoke.iter_mut().any(|c| c.renew(center, ttl)) {
+        if self.smoke.iter_mut().any(|c| c.belong == belong && c.renew(center, ttl)) {
             if debug_smoke() {
                 println!("  завеса: выпуск у {:.0} {:.0} — облако рядом продлено на {ttl} с", center.x, center.z);
             }
@@ -5343,7 +5374,7 @@ impl Drive {
             println!("  завеса: облако у {:.0} {:.0} {:.0}, включится через {activate} с, проживёт {ttl} с", center.x, center.y, center.z);
         }
         let seed = &mut self.seed;
-        self.smoke.push(crate::smoke::Cloud::new(center, look, activate, ttl, ground, &mut || uniform(seed)));
+        self.smoke.push(crate::smoke::Cloud::new(center, belong, look, activate, ttl, ground, &mut || uniform(seed)));
     }
 
     /// Выстрел масла или гвоздей (`LocationPusher::_LaunchShells`): зона позади машины в `радиус + полдлины + 4` от её
@@ -5387,8 +5418,8 @@ impl Drive {
         self.traps.push(zone);
     }
 
-    /// Зоны масла и гвоздей за шаг и кто в них (`OnObjectIn`/`OnObjectOut`): масло — все машины, гвозди — машины не той
-    /// группировки, что их бросила (решение пользователя 03.11.2026).
+    /// Зоны масла и гвоздей за шаг (`OnObjectIn`/`OnObjectOut`): масло действует на все машины, гвозди щадят
+    /// свою группировку и союзников бросившего (решение пользователя 25.11.2026, #127).
     fn step_traps(&mut self) {
         for z in &mut self.traps {
             z.update(physics::STEP);
@@ -5396,11 +5427,14 @@ impl Drive {
         self.traps.retain(|z| z.alive());
         let traps = &self.traps;
         let physics = &self.physics;
+        let relations = self.relations.borrow();
         let mark = |u: &mut Unit| {
             let p = physics.car_transform(&u.car).w_axis.truncate();
             let live = !u.dead && !u.gone && !u.hidden;
             u.car.on_oil = live && traps.iter().any(|z| z.kind == crate::traps::Kind::Oil && z.covers(p, u.radius));
-            u.car.stopped = live && traps.iter().any(|z| z.kind == crate::traps::Kind::Nails && z.belong != u.belong && z.covers(p, u.radius));
+            u.car.stopped = live && traps.iter().any(|z| {
+                z.kind == crate::traps::Kind::Nails && z.covers(p, u.radius) && relations.tolerance(u.belong, z.belong) < game::ALLY
+            });
         };
         mark(&mut self.player);
         self.others.iter_mut().for_each(mark);
@@ -5457,16 +5491,19 @@ impl Drive {
             .map(|(_, w)| w)
     }
 
-    /// Облака завесы за шаг и кто в них (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): машины ИИ (не игрок, как
-    /// `!bIsControlledByPlayer`) и турели — их в облаке оригинал не трогал, по просьбе пользователя слепнут и они.
+    /// Облака завесы за шаг (`SmokeScreenLocation::OnObjectIn/OnObjectOut`): дым действует на машины ИИ и турели,
+    /// щадя свою группировку и союзников стрелка (решение пользователя 25.11.2026, #127).
     fn step_smoke(&mut self) {
         for c in &mut self.smoke {
             c.update(physics::STEP);
         }
         self.smoke.retain(|c| c.alive());
-        let covered = |p: Vec3, size: f32| self.smoke.iter().any(|c| c.covers(p, size));
-        self.smoked = self.others.iter().map(|u| !u.dead && !u.gone && covered(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius)).collect();
-        self.smoked_turrets = self.turrets.iter().map(|t| covered(t.world.w_axis.truncate(), 0.0)).collect();
+        let relations = self.relations.borrow();
+        let covered = |p: Vec3, size: f32, belong: i32| {
+            self.smoke.iter().any(|c| c.covers(p, size) && relations.tolerance(belong, c.belong) < game::ALLY)
+        };
+        self.smoked = self.others.iter().map(|u| !u.dead && !u.gone && covered(self.physics.car_transform(&u.car).w_axis.truncate(), u.radius, u.belong)).collect();
+        self.smoked_turrets = self.turrets.iter().map(|t| covered(t.world.w_axis.truncate(), 0.0, t.belong)).collect();
         if debug_smoke() && !self.smoke.is_empty() && self.clock.fract() < physics::STEP as f64 {
             let radii: Vec<String> = self.smoke.iter().map(|c| format!("{:.0}", c.radius())).collect();
             let inside: Vec<String> = (0..self.others.len()).filter(|&i| self.smoked[i]).map(|i| {
@@ -5983,18 +6020,17 @@ impl Drive {
                     return None;
                 }
                 let named = !t.name.is_empty() && !t.name.starts_with("_Child");
-                let id = w.find(&t.name).filter(|_| named).or_else(|| {
+                let id = w.find_present(&t.name).filter(|_| named).or_else(|| {
                     let (class, kind) = w.class_of(&t.prototype);
                     let parent = t.name.rsplit_once("_Child").and_then(|(p, _)| w.find(p));
                     let mut e = world::Entity::new(t.name.clone(), t.prototype.clone(), class, kind, t.belong, parent);
                     (e.pos, e.rot, e.radius) = (t.pos, t.rot, t.intersection);
                     Some(w.add(e))
                 })?;
-                let from_save = w.from_save;
                 if let Some(e) = w.get_mut(id) {
                     (e.pos, e.rot, e.radius, e.belong) = (t.pos, t.rot, t.intersection, t.belong);
                     // На посещённой карте и из сейва турель такая, какой её оставили.
-                    if !from_save || e.health.is_none() {
+                    if e.health.is_none() {
                         e.health = Some((t.max_health, t.max_health));
                     }
                 }
@@ -6007,6 +6043,9 @@ impl Drive {
             if let Some((h, _)) = id.and_then(|id| w.get(id)).and_then(|e| e.health) {
                 if let Some(slot) = self.target_health.get_mut(t) {
                     *slot = h;
+                    if h <= 0.0 {
+                        self.kills.push(Kill::Turret { target: t, wreck: true });
+                    }
                 }
             }
         }
@@ -6494,9 +6533,17 @@ impl Drive {
         let Some(script) = self.script.as_mut() else { return };
         let mut deaths = Vec::new();
         let mut dead_vehicles = Vec::new();
+        let mut ready_body = Vec::new();
         {
             let mut sh = script.shared.borrow_mut();
+            self.pending_body.retain(|&id, _| sh.world.get(id).is_some_and(|e| e.alive));
+            let mut body_ready = |id| {
+                if let Some(props) = self.pending_body.remove(&id) {
+                    ready_body.extend(props.into_iter().map(|prop| Command::Body(id, prop)));
+                }
+            };
             for (&id, &body) in self.moving_solids.iter().chain(self.walker_bodies.iter()) {
+                body_ready(id);
                 let (v, angular) = self.physics.body_velocities(body);
                 sh.world.velocities.insert(id, v);
                 sh.world.angular_velocities.insert(id, angular);
@@ -6506,6 +6553,7 @@ impl Drive {
             // картах этот снимок превращался в O(N²). Тела есть лишь у сорванных объектов.
             for (placement, body) in self.physics.breakable_bodies() {
                 if let Some(id) = self.breakable_objects.get(&placement).and_then(|name| sh.world.find_present(name)) {
+                    body_ready(id);
                     let (v, angular) = self.physics.body_velocities(body);
                     sh.world.velocities.insert(id, v);
                     sh.world.angular_velocities.insert(id, angular);
@@ -6524,6 +6572,7 @@ impl Drive {
             }
             for (n, id) in self.entities.iter().enumerate() {
                 let (Some(id), Some(unit)) = (*id, if n == 0 { Some(&self.player) } else { self.others.get(n - 1) }) else { continue };
+                body_ready(id);
                 let place = self.physics.car_transform(&unit.car);
                 // Скорость тела для `GetLinearVelocity` скриптов (№162: караваны мода Revision меряют, не застряли ли).
                 if !sh.world.parts_changed.contains(&id) {
@@ -6611,6 +6660,13 @@ impl Drive {
         let profile_lua = std::time::Instant::now();
         script.update(dt, &deaths, &mut self.inside);
         self.ai_prof[6] += profile_lua.elapsed().as_secs_f64();
+        if dt > 0.0 {
+            // `Vehicle::Update` проверяет ноль до регенерации. Триггеры должны увидеть это
+            // состояние и событие `GE_VEHICLE_WITHOUT_HEALTH` до восстановления машины.
+            for unit in std::iter::once(&mut self.player).chain(&mut self.others).filter(|u| u.health <= 0.0) {
+                unit.regenerate();
+            }
+        }
         // Спутники игрока (`NPCMotionController::Update`): машина без роли едет к точке у игрока.
         {
             let mut sh = script.shared.borrow_mut();
@@ -6738,8 +6794,8 @@ impl Drive {
         // Команды машине, которая ещё не встала в бой (создана скриптом на этом шаге — `CreateVehicleEx`, `SetThrottle`,
         // `SetExternalPathByName` подряд), ждут её: у оригинала объект готов сразу. Так же ждут новую машину игрока, пока бой
         // не пересадил его (`rebuild_player` в `sync`): `AddPlayerNewVehicle` главного меню и сразу путь зоны.
-        let mut commands = std::mem::take(&mut self.deferred).into_iter().chain(commands).collect::<Vec<_>>();
-        let (wait, now): (Vec<_>, Vec<_>) = commands.drain(..).partition(|c| !matches!(c, Command::Kill(_)) && (self.spawn.contains(&c.target()) || new_player == Some(c.target())));
+        let commands = std::mem::take(&mut self.deferred).into_iter().chain(ready_body).chain(commands);
+        let (wait, now): (Vec<_>, Vec<_>) = commands.partition(|c| !matches!(c, Command::Kill(_)) && (self.spawn.contains(&c.target()) || new_player == Some(c.target())));
         self.deferred = wait;
         for command in now {
             self.net_op_command(&command);
@@ -6772,6 +6828,10 @@ impl Drive {
                 }
                 // Здоровье машины от скрипта (`Vehicle::SetHealth`): не больше наибольшего.
                 Command::SetHealth(id, h) => {
+                    if let Some(&target) = self.turret_of.get(&id) {
+                        self.set_turret_health(level, target, h);
+                        continue;
+                    }
                     let n = self.entities.iter().position(|e| *e == Some(id));
                     let unit = match n {
                         Some(0) => Some(&mut self.player),
@@ -6823,6 +6883,12 @@ impl Drive {
                     }
                 }
                 Command::Modify(id, prop, m) => {
+                    if let Some(&target) = self.turret_of.get(&id) {
+                        if prop.starts_with("hp") {
+                            self.set_turret_health(level, target, m.apply(self.target_health[target], level.targets[target].max_health));
+                        }
+                        continue;
+                    }
                     let n = self.entities.iter().position(|e| *e == Some(id));
                     let god = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.god.contains(&id)) || (n == Some(0) && self.god);
                     let unit = match n {
@@ -6938,12 +7004,18 @@ impl Drive {
                             world::BodyProperty::Mass(mass) => self.physics.set_body_game_mass(body, mass),
                         }
                     } else if self.script.as_ref().is_some_and(|s| s.shared.borrow().world.get(id).is_some_and(|e| e.alive)) {
-                        self.deferred.retain(|c| !matches!(c, Command::Body(v, p) if *v == id && std::mem::discriminant(p) == std::mem::discriminant(&prop)));
-                        self.deferred.push(Command::Body(id, prop));
+                        let props = self.pending_body.entry(id).or_default();
+                        props.retain(|old| std::mem::discriminant(old) != std::mem::discriminant(&prop));
+                        props.push(prop);
                     }
                 }
                 // `Obj::Remove` машины: исчезает без остова.
                 Command::Kill(id) => {
+                    if let Some(target) = self.turret_of.remove(&id) {
+                        self.target_health[target] = 0.0;
+                        self.turret_ids[target] = None;
+                        self.kills.push(Kill::Turret { target, wreck: false });
+                    }
                     if let Some(Who::Other(i)) = self.who_of(id) {
                         self.vanish(i);
                     }
@@ -7468,8 +7540,8 @@ impl Drive {
             }
             _ => return,
         };
-        let on_tractor = tractor_unit.hitch.0.or(tractor_unit.hitch.1).unwrap_or(Vec3::new(0.0, 1.0, -3.0));
-        let on_trailer = trailer_unit.hitch.1.unwrap_or(Vec3::new(0.0, 1.0, 3.0));
+        let on_tractor = tractor_unit.tractor_hitch();
+        let on_trailer = trailer_unit.trailer_hitch();
         self.physics.attach_trailer(&tractor_unit.car, &mut trailer_unit.car, on_tractor, on_trailer, put);
         println!("прицеп {} к {}: сцепка на тягаче {on_tractor:.2}, на прицепе {on_trailer:.2}", trailer_unit.prototype, tractor_unit.prototype);
     }
@@ -8063,7 +8135,7 @@ impl Drive {
 
     /// Машины, которые создали скрипты (`CreateNewObject` + `SetGamePositionOnGround`): как только
     /// у них есть место, они встают в мир — пока на тормозе, без водителя.
-    fn spawn_scripted(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+    fn spawn_scripted(&mut self, game: &Game, level: &mut Level, renderer: &mut Renderer) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
         let mut waiting = Vec::new();
         for id in std::mem::take(&mut self.spawn) {
@@ -8075,6 +8147,10 @@ impl Drive {
             };
             if pos == Vec3::ZERO && game.prototype_attr(&proto, "Class") != Some("Submarine") {
                 waiting.push(id);
+                continue;
+            }
+            if game.prototype_attr(&proto, "Class") == Some("StaticAutoGun") {
+                self.spawn_turret(game, level, renderer, &shared, id);
                 continue;
             }
             // Ящик (в том числе с тем, что не влезло в машину) — подвижное тело.
@@ -8260,6 +8336,49 @@ impl Drive {
         self.spawn = waiting;
     }
 
+    /// `StaticAutoGun` из фабрики получает те же части, коллайдеры и цель боя, что дот из сцены.
+    fn spawn_turret(&mut self, game: &Game, level: &mut Level, renderer: &mut Renderer, shared: &std::rc::Rc<std::cell::RefCell<Shared>>, id: i32) {
+        if self.turret_of.contains_key(&id) {
+            return;
+        }
+        let (proto, name, mut pos, rot, belong, skin) = {
+            let sh = shared.borrow();
+            let Some(e) = sh.world.get(id) else { return };
+            (e.prototype.clone(), e.name.clone(), e.pos, e.rot, e.belong, e.skin.max(0) as usize)
+        };
+        if !self.net_guest() {
+            // `StaticAutoGun::SetPositionSelf` → `GetGroundPos` с коллизиями, верхняя поверхность.
+            let top = Vec3::new(pos.x, 3000.0, pos.z);
+            pos.y = self.physics.static_ray(top, -Vec3::Y, 3100.0).map_or_else(|| level.terrain.height(pos.x, pos.z), |d| top.y - d);
+        }
+        let target = level.targets.len();
+        let first = level.placements.len();
+        crate::level::place_prototype(game, &proto, &name, belong, pos, rot, &mut level.placements, &mut level.targets);
+        let Some(t) = level.targets.get(target) else {
+            level.placements.truncate(first);
+            return;
+        };
+        for i in t.parts.clone() {
+            let p = &mut level.placements[i];
+            p.skin = skin;
+            self.physics.add_target_part(game, p, i);
+            renderer.add_runtime_placement(game, i, p);
+        }
+        self.physics.refresh_queries(false);
+        if let Some(turret) = Turret::new(target, t) {
+            self.turrets.push(turret);
+        }
+        self.target_health.push(t.max_health);
+        self.target_obstacles.push((t.pos, t.intersection));
+        self.turret_ids.push(Some(id));
+        self.turret_of.insert(id, target);
+        self.net_keys.add_target(&name);
+        if let Some(e) = shared.borrow_mut().world.get_mut(id) {
+            (e.pos, e.radius, e.health) = (pos, t.intersection, Some((t.max_health, t.max_health)));
+        }
+        self.net_op_spawn(id);
+    }
+
     pub fn step(&mut self, game: &Game, level: &Level) {
         self.exit_shield = (self.exit_shield - physics::STEP).max(0.0);
         if let Some(s) = self.script.as_ref().filter(|_| self.net.is_some()) {
@@ -8429,7 +8548,9 @@ impl Drive {
         let mut seed = self.seed;
         for unit in std::iter::once(&mut self.player).chain(&mut self.others) {
             unit.dead_step(game, &mut self.physics, &mut seed);
-            unit.regenerate();
+            if unit.health > 0.0 {
+                unit.regenerate();
+            }
         }
         self.seed = seed;
         for d in &mut self.loose_debris {
@@ -8763,7 +8884,7 @@ impl Drive {
         }
     }
 
-    pub fn sync(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+    pub fn sync(&mut self, game: &Game, level: &mut Level, renderer: &mut Renderer) {
         let mut clock = std::time::Instant::now();
         let mut lap = |slot: usize, prof: &mut [f64; SYNC_PARTS]| {
             let now = std::time::Instant::now();
@@ -8788,6 +8909,9 @@ impl Drive {
         self.sync_ragdolls(game, level, renderer);
         self.sync_model_changes(game, level, renderer);
         self.spawn_scripted(game, level, renderer);
+        for number in std::mem::take(&mut self.pending_turret_deaths) {
+            self.net_turret_destroyed(number);
+        }
         self.sync_dummy_anims(game, renderer);
         if let Some(script) = &self.script {
             let mut sh = script.shared.borrow_mut();
@@ -8803,20 +8927,28 @@ impl Drive {
         // У убитой турели пропадает орудие, а дот сменяется обломками (`DestroyedModel`).
         let hidden = Mat4::from_scale(Vec3::ZERO);
         for kill in self.kills.drain(..) {
-            let wreck = match kill {
-                Kill::Turret(target) => {
-                    self.destroyed[0] += 1;
-                    for (index, _) in level.placements.iter().enumerate().filter(|(_, p)| p.owner == Some(target)) {
-                        renderer.set_placement(index, hidden);
-                    }
-                    let t = &level.targets[target];
-                    t.wreck.as_ref().map(|m| (m, Mat4::from_rotation_translation(t.rot, t.pos)))
+            let Kill::Turret { target, wreck } = kill;
+            let t = &level.targets[target];
+            let wreck = wreck && self.turret_ids[target].is_some();
+            for index in t.parts.clone() {
+                // Без `DestroyedModel` оригинал оставляет корпус дота, сняв только орудие.
+                if wreck && t.wreck.is_none() && t.gun.as_ref().is_none_or(|(_, base, barrel)| index != *base && index != *barrel) {
+                    continue;
                 }
-            };
-            if let Some((model, at)) = wreck {
-                if let Some(handle) = renderer.add_dynamic(game, model) {
-                    renderer.set_dynamic(handle, at);
+                self.physics.remove_placement(index);
+                renderer.remove_placement(game, index);
+            }
+            if let Some((handle, colliders)) = self.turret_wrecks.remove(&target) {
+                self.physics.remove_colliders(&colliders);
+                if let Some(handle) = handle {
+                    renderer.release_dynamic(handle);
                 }
+            }
+            if let Some(model) = t.wreck.as_ref().filter(|_| wreck) {
+                let at = Mat4::from_rotation_translation(t.rot, t.pos);
+                let handle = renderer.add_dynamic(game, model).inspect(|&h| renderer.set_dynamic(h, at));
+                let colliders = self.physics.add_switchable_solid(game, model, at);
+                self.turret_wrecks.insert(target, (handle, colliders));
             }
         }
         // `Vehicle::_DeadActions`: остов старше минуты убирается (`Remove`), как только его не видно — иначе горящие

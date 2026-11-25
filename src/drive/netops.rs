@@ -263,7 +263,7 @@ impl Drive {
                     }
                 }
                 net::Op::Effect { name, pos, life } => script.borrow_mut().effects.push((name, Vec3::from_array(pos), life)),
-                net::Op::Turret { target } => self.net_turret_destroyed(target),
+                net::Op::Turret { target } => self.pending_turret_deaths.push(target),
                 net::Op::Credit { to, belong } => self.net_take_credit(to, belong),
                 net::Op::RunTrigger { to, name } => {
                     if self.net.as_ref().is_some_and(|n| n.me == to) {

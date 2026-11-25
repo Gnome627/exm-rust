@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.16.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.16.10";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1312,7 +1312,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     renderer.eye = step_camera.pos;
                     renderer.remember_camera(&step_camera);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
-                    drive.sync(game, &level, &mut renderer);
+                    drive.sync(game, &mut level, &mut renderer);
                     // Постэффекты идут каждый шаг (кадр рисуется только в конце), часы — время прогона.
                     renderer.graphics = menu.settings.graphics;
                     post_frame(&mut renderer, &step_camera, Some(&mut drive), menu.film(), &mut post_watch, (now * 1000.0) as u32);
@@ -1488,7 +1488,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         println!("  чужая машина {i} ({state}): здоровье {:.0}, прочность {:.1} из {:.1}, место {:.1} {:.1} {:.1}", unit.health, now, max, at.x, at.y, at.z);
                     }
                 }
-                drive.sync(game, &level, &mut renderer);
+                drive.sync(game, &mut level, &mut renderer);
                 if args.cam.is_none() {
                     let (pos, target) = drive.chase(0.0, &level);
                     camera.pos = pos;
@@ -1548,7 +1548,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             drive.physics.render_alpha = Some(pending / physics::STEP);
                         }
                         lap(0, &mut f);
-                        drive.sync(game, &level, &mut renderer);
+                        drive.sync(game, &mut level, &mut renderer);
                         lap(1, &mut f);
                         renderer.animate((dt * 1000.0) as u32);
                         lap(2, &mut f);
@@ -2893,7 +2893,7 @@ impl App {
                 self.parts[1] += world;
             }
             let t = Instant::now();
-            drive.sync(&self.game, &self.level, &mut state.renderer);
+            drive.sync(&self.game, &mut self.level, &mut state.renderer);
             self.parts[2] += t.elapsed().as_secs_f64();
             // Анимации моделей (`SgAnimatedModelNode::Think`) и частицы: в паузе стоят, в городе тоже — панель города
             // модальная и держит таймер (`MotherPanel` → `Pause()`); идут только под катсценой города.
@@ -3756,7 +3756,7 @@ fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)
     drive.net_players = Some(netsave::PlayerStates::default());
     stage_init();
     drive.start_scripts(game, &level);
-    drive.sync(game, &level, renderer);
+    drive.sync(game, &mut level, renderer);
     loading::put(100, "InitWorld");
     println!("карта {name} загружена за {:.2} с", started.elapsed().as_secs_f32());
     Ok((level, drive))
@@ -3792,7 +3792,7 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
         Ok((level, drive))
     })();
     level::set_scene(&map_dir, None);
-    let (level, mut drive) = built?;
+    let (mut level, mut drive) = built?;
     loading::put(0, "SavedGameLoading");
     if let Some(sc) = drive.script.as_mut() {
         sc.apply_save(&saved);
@@ -3814,7 +3814,7 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     // Места машин игроков сети (сейв хоста): вернувшиеся встанут на свои (`netsave::personalize`).
     drive.net_places = netsave::Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&saved.map)).unwrap_or_default();
     drive.net_players = netsave::PlayerStates::load(dir)?;
-    drive.sync(game, &level, renderer);
+    drive.sync(game, &mut level, renderer);
     println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);
     Ok((level, drive))
 }
@@ -4092,7 +4092,7 @@ fn next_map(game: &Game, renderer: &mut Renderer, carry: drive::Carry, fog: (f32
     }
     // Машина игрока — сразу та, что приехала (до первого шага: по ней считаются сила для поручений
     // городов и вид машины в интерфейсе).
-    drive.sync(game, &level, renderer);
+    drive.sync(game, &mut level, renderer);
     println!("карта {name} загружена за {:.2} с", started.elapsed().as_secs_f32());
     Ok((level, drive))
 }

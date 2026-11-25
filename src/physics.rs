@@ -861,9 +861,10 @@ impl Physics {
         };
         if let Some(mesh) = &model.collision {
             // Масштаб экземпляра запекается в вершины: у коллайдера своего масштаба нет.
-            let points = mesh.points.iter().map(|v| Point3::new(v[0] * scale.x, v[1] * scale.y, v[2] * scale.z)).collect();
-            let triangles = mesh.triangles.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
-            insert(self, ColliderBuilder::trimesh(points, triangles).position(place).friction(0.8));
+            let points: Vec<_> = mesh.points.iter().map(|v| Point3::new(v[0] * scale.x, v[1] * scale.y, v[2] * scale.z)).collect();
+            let triangles: Vec<_> = mesh.triangles.iter().map(|t| t.map(u32::from)).collect();
+            let flags = solid_mesh_flags(&points, &triangles);
+            insert(self, ColliderBuilder::trimesh_with_flags(points, triangles, flags).position(place).friction(0.8));
             count += 1;
         }
         for (shape, local) in geom_shapes(model, scale) {
@@ -880,6 +881,13 @@ impl Physics {
         let before: std::collections::HashSet<ColliderHandle> = self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().collect()).unwrap_or_default();
         self.add_model_solid(&m, pos, rot, scale, None);
         self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().filter(|c| !before.contains(c)).collect()).unwrap_or_default()
+    }
+
+    /// Часть дота из скрипта: луч и волна должны видеть тот же индекс, что у части из сцены.
+    pub fn add_target_part(&mut self, game: &Game, p: &crate::level::Placement, index: usize) {
+        if let Some(model) = game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()) {
+            self.add_model_solid(&model, p.pos, p.rot, p.scale, Some(index));
+        }
     }
 
     /// Включить или выключить коллайдеры (`SetNodeCollisionGeomsEnabled`).
@@ -3546,6 +3554,34 @@ fn heard_shift((avg, heard): &mut (f32, usize), gear: usize) -> bool {
     true
 }
 
+/// У сетки с наружным обходом согласуем нормали соседних треугольников (`FIX_INTERNAL_EDGES`).
+/// Так колесо на стыке трубы получает опору от поверхности, как и на сетке дороги (#133).
+/// Плоская сетка, обратный обход (у некоторых мостов) и расходящиеся нормали сохраняют двусторонние контакты.
+fn solid_mesh_flags(points: &[Point3<f32>], triangles: &[[u32; 3]]) -> TriMeshFlags {
+    let Some(&origin) = points.first() else { return TriMeshFlags::empty() };
+    let mut vertex_ids = HashMap::new();
+    let vertices: Vec<_> = points.iter().enumerate().map(|(i, point)| {
+        let key = [point.x, point.y, point.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        *vertex_ids.entry(key).or_insert(i)
+    }).collect();
+    let mut oriented_edges = HashSet::new();
+    let mut signed_volume = 0.0f64;
+    for &[a, b, c] in triangles {
+        let [a, b, c] = [a, b, c].map(|i| vertices[i as usize]);
+        let area = (points[b] - points[a]).cross(&(points[c] - points[a]));
+        if area.norm_squared() == 0.0 {
+            continue;
+        }
+        for edge in [(a, b), (b, c), (c, a)] {
+            if !oriented_edges.insert(edge) {
+                return TriMeshFlags::empty();
+            }
+        }
+        signed_volume += f64::from((points[a] - origin).dot(&area));
+    }
+    if signed_volume > 0.0 { TriMeshFlags::FIX_INTERNAL_EDGES } else { TriMeshFlags::empty() }
+}
+
 #[cfg(test)]
 mod tests {
     /// №280: луч с NaN или нулевым направлением parry роняет паникой в `clip_aabb_line`; лучи физики его пропускают.
@@ -4145,6 +4181,64 @@ mod tests {
         assert!(chest.distance(Vec3::new(100.0, 1.5, 108.0)) < 0.2, "проходимый ящик сдвинут: {chest}");
         assert!(chest.y > 1.3, "проходимый ящик провалился под землю: {chest}");
         assert!(car_z > 110.0, "машина не проехала сквозь ящик: z {car_z}");
+    }
+
+    /// #133: прямой проезд через стыки и поворот в Т-образной секции труб на Игнотте.
+    #[test]
+    fn scout_wheels_stay_outside_r3m2_pipe_walls() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r3m2").unwrap();
+        let spec = crate::vehicle::build(&game, "ArcadeScout01").unwrap();
+        let mut physics = Physics::new(&level.terrain);
+        let maze = Vec3::new(2660.0, 258.0, 2960.0);
+        let mut meshes = Vec::new();
+        for (index, place) in level.placements.iter().enumerate().filter(|(_, place)| {
+            place.model.starts_with("concrete_tube") && place.pos.distance(maze) < 180.0
+        }) {
+            let model = gam::Model::load(&game.model_file(&place.model).unwrap()).unwrap();
+            physics.add_model_solid(&model, place.pos, place.rot, place.scale, Some(index));
+            let mesh = model.collision.as_ref().unwrap();
+            let points = mesh.points.iter().map(|&point| {
+                let point = Vec3::from(point) * place.scale;
+                Point3::new(point.x, point.y, point.z)
+            }).collect();
+            let faces = mesh.triangles.iter().map(|t| t.map(u32::from)).collect();
+            // Отдельная копия сетки определяет, с какой стороны грани оказался центр колеса.
+            meshes.push((place, TriMesh::with_flags(points, faces, TriMeshFlags::ORIENTED)));
+        }
+        for (x, throttle, steer, travel) in [(2685.445, 1.0, -0.55, 5.0), (2661.981, 0.8, 0.0, 90.0)] {
+            let (start, mesh) = meshes.iter().find(|(place, _)| {
+                place.model == "concrete_tube_t" && (place.pos.x - x).abs() < 0.01
+            }).unwrap();
+            let ray = Ray::new(Point3::new(0.0, 6.5, 0.0), -Vector3::y());
+            let hit = mesh.cast_local_ray(&ray, 15.0, false).unwrap();
+            let pos = start.pos + start.rot * Vec3::new(0.0, 6.5 - hit + 1.18, 0.0);
+            let mut car = physics.add_car(&spec, pos, start.rot);
+            physics.refresh_queries(true);
+            let input = Input { throttle, steer, ..Default::default() };
+            let mut deepest = 0.0f32;
+            for _ in 0..420 {
+                physics.step(&mut [(&mut car, input)], &mut []);
+                for wheel in physics.car_wheels[&car.body].iter().flatten() {
+                    let world = *physics.bodies[wheel.body].translation();
+                    let world = Vec3::new(world.x, world.y, world.z);
+                    for (place, mesh) in &meshes {
+                        let at = place.rot.inverse() * (world - place.pos);
+                        let at = Point3::new(at.x, at.y, at.z);
+                        if mesh.local_aabb().contains_local_point(&at) {
+                            let projection = mesh.project_local_point(&at, false);
+                            if projection.is_inside {
+                                deepest = deepest.max((projection.point - at).norm());
+                            }
+                        }
+                    }
+                }
+            }
+            let distance = physics.car_transform(&car).w_axis.truncate().distance(pos);
+            assert!(distance > travel, "Скаут застрял в трубе у x={x}: проехал {distance:.2} м");
+            assert!(deepest < 0.1, "центр колеса ушёл в стенку у x={x} на {deepest:.2} м");
+            physics.remove_car(&car);
+        }
     }
 
     /// №278 на настоящем просёлке r3m2 (место из жалобы): колёса с номерами коллайдеров ниже дорог (после переезда

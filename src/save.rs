@@ -426,6 +426,10 @@ fn removed(w: &World, id: i32, s: &Snapshot) -> bool {
     s.unit_parts.get(&id).is_some_and(|u| u.gone) || w.get(id).is_some_and(|e| !e.name.is_empty() && s.breakables.get(&e.name.to_ascii_lowercase()).is_some_and(|b| b.0 == 2))
 }
 
+fn stays_in_scene(w: &World, e: &crate::world::Entity) -> bool {
+    e.alive || ((w.npcs.contains_key(&e.id) || e.class == "StaticAutoGun") && !w.removed.contains(&e.id))
+}
+
 /// Узел объекта (`Obj::SaveToXML` и классы): исходный узел сцены с тем, что изменилось.
 fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     let e = &w.entities[id as usize];
@@ -462,7 +466,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     if let Some(m) = e.model.as_ref().filter(|_| e.class == "SgNodeObj") {
         n.set("ModelFile", m.to_ascii_uppercase());
     }
-    let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.model.is_some() || w.walkers.contains_key(&id);
+    let physical = matches!(e.kind, Kind::Vehicle(_) | Kind::Chest) || e.class == "StaticAutoGun" || e.model.is_some() || w.walkers.contains_key(&id);
     if had(&n, "Pos") || (physical && e.pos != Vec3::ZERO) || (!w.src.contains_key(&id) && e.pos != Vec3::ZERO) {
         n.set("Pos", fmt_vec(e.pos));
     }
@@ -713,6 +717,15 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         n.set("Rot", fmt_quat(e.rot));
         n.child_or_add("Runtime").set("CollisionMode", mode).set("Health", format!("{health:.3}"));
     }
+    if e.class == "StaticAutoGun" {
+        if let Some((health, _)) = e.health {
+            n.child_or_add("Runtime").set("Health", format!("{health:.3}"));
+            if !e.alive {
+                let flags = n.attr("Flags").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+                n.set("Flags", flags | 8);
+            }
+        }
+    }
     // Босс (`Boss03::SaveRuntimeValues`): здоровье, скорости, стадии, таймеры, куда летит, путь облёта.
     if let Some(b) = s.bosses.get(&id) {
         let x = &b.boss;
@@ -767,8 +780,7 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
         let chest_item = e.kind == Kind::Chest;
         // Люди бара (`Npc`) в оригинале бессмертны и пишутся всегда: погибнуть они могут только из-за
         // своей ошибки движка, и пропажа из сейва ломает скрипты, которые их ищут (#61).
-        let keep_dead_npc = w.npcs.contains_key(&c) && !w.removed.contains(&c);
-        if w.get(c).is_some_and(|x| (x.alive || keep_dead_npc) && (x.holder.is_none() || (chest_item && x.holder == Some(id)))) && !removed(w, c, s) {
+        if w.get(c).is_some_and(|x| stays_in_scene(w, x) && (x.holder.is_none() || (chest_item && x.holder == Some(id)))) && !removed(w, c, s) {
             let mut child = object_node(w, c, s);
             // Прицеп (`Vehicle::SaveToXML`): объект в узле `Trailer`.
             if w.trailers.get(&id) == Some(&c) {
@@ -1019,7 +1031,7 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
     // Имена целей поручений «уничтожить» (`DynamicQuestDestroy::SaveNamesForTargetsToXml`): читались, но не писались.
     d.add(Element::new("TargetNamesForDestroy")).set("Names", w.dynamic.names.join(" "));
     // Поручения гостей (№220) — не хоста: в его сейв не идут.
-    for e in w.entities.iter().filter(|e| (e.alive || (w.npcs.contains_key(&e.id) && !w.removed.contains(&e.id))) && e.parent.is_none() && e.holder.is_none() && !w.remote.contains(&e.id) && !w.dynamic.is_foreign(e.id)) {
+    for e in w.entities.iter().filter(|e| stays_in_scene(w, e) && e.parent.is_none() && e.holder.is_none() && !w.remote.contains(&e.id) && !w.dynamic.is_foreign(e.id)) {
         // Прилавки — внутри зданий.
         if e.prototype.is_empty() && e.class == "GeomRepository" {
             continue;

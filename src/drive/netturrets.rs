@@ -98,17 +98,21 @@ impl Drive {
 
     /// Турель разрушена (`StaticAutoGun::_OnDeath`): взрыв, модель обломков; у хоста — гостям действием.
     pub(super) fn turret_down(&mut self, target: usize) {
-        if self.target_health.get(target).is_none_or(|&h| h > 0.0) {
-            if let Some(h) = self.target_health.get_mut(target) {
-                *h = 0.0;
-            }
-        }
+        let Some(health) = self.target_health.get_mut(target).filter(|h| **h > 0.0) else { return };
+        *health = 0.0;
         // `StaticAutoGun::_OnDeath`: `ET_PS_AUTOGUN_EXP`.
         if let Some(at) = self.turrets.iter().find(|t| t.target == target).map(|t| t.world.w_axis.truncate()) {
             self.effect("ET_PS_AUTOGUN_EXP", at);
         }
-        self.kills.push(Kill::Turret(target));
+        self.destroyed[0] += 1;
+        self.kills.push(Kill::Turret { target, wreck: true });
         self.deaths.push(Who::Turret(target));
+        if let (Some(script), Some(id)) = (&self.script, self.turret_ids[target]) {
+            if let Some(e) = script.shared.borrow_mut().world.get_mut(id) {
+                e.alive = false;
+                e.health = e.health.map(|(_, max)| (0.0, max));
+            }
+        }
         let number = self.net_keys.target(target);
         if let Some(n) = self.net.as_mut().filter(|n| n.host) {
             n.ops_out.push(net::Op::Turret { target: number });

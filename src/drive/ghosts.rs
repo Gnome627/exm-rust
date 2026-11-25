@@ -705,13 +705,18 @@ impl Drive {
         self.others.iter().position(|u| !u.remote && u.car.body() == body).map(|j| j as u32 + 1)
     }
 
+    fn ghost_tractor(&self, trailer: &Ghost) -> Option<&Ghost> {
+        let key = trailer.outfit.as_ref()?.towed_by.filter(|&k| k != trailer.key)?;
+        self.ghosts.iter().find(|g| g.id == trailer.id && g.key == key && !g.gone && g.slot.is_some())
+    }
+
     /// Призраки прицепов — в пространство призраков их тягачей (`Physics::ghost_tow`): не бьются о них и не цель, луч в
     /// прицеп — тягач (№345, №347). Тягача нет (уехал, пересобран) — прицеп отпускается.
     fn link_ghost_trailers(&mut self) {
         for gi in 0..self.ghosts.len() {
             let g = &self.ghosts[gi];
             let Some(slot) = g.slot.filter(|_| !g.gone) else { continue };
-            let want = g.outfit.as_ref().and_then(|o| o.towed_by).and_then(|k| self.ghosts.iter().find(|t| t.id == g.id && t.key == k && !t.gone).and_then(|t| t.slot));
+            let want = self.ghost_tractor(g).and_then(|t| t.slot);
             let tractor = want.map(|s| self.others[s].car.body());
             if self.others[slot].car.towed_by() == tractor {
                 continue;
@@ -1275,8 +1280,22 @@ impl Drive {
             // Броня машины ИИ — из позы владельца (№216); у машины игрока прочность частей ставит его износ (`apply_wear`).
             let armor = (g.key != 0).then_some(armor);
             // К концу шага, который сейчас будет.
-            let t = now + physics::STEP as f64 + offset - DELAY;
-            let Some(s) = sample(&g.poses, t) else { continue };
+            let display = now + physics::STEP as f64 - DELAY;
+            // Пакеты сцепки приходят независимо, но у тягача и прицепа один шаг владельца.
+            // Координаты прицепа берём от сцепки, а его поворот — из позы на время тягача.
+            let tractor = self.ghost_tractor(g).and_then(|t| {
+                let u = &self.others[t.slot?];
+                let time = display + t.offset?;
+                if u.hidden || u.dead || !t.last()?.alive || self.others[slot].car.towed_by() != Some(u.car.body()) {
+                    return None;
+                }
+                Some((time, sample(&t.poses, time)?, u.tractor_hitch()))
+            });
+            let t = tractor.as_ref().map_or(display + offset, |(time, _, _)| *time);
+            let Some(mut s) = sample(&g.poses, t) else { continue };
+            if let Some((_, tractor, on_tractor)) = tractor {
+                s.align_hitch(&tractor, on_tractor, self.others[slot].trailer_hitch());
+            }
             let placed = g.placed;
             let unit = &mut self.others[slot];
             if unit.gone {
@@ -1618,6 +1637,15 @@ struct Sample {
     aim: Option<Vec3>,
 }
 
+impl Sample {
+    fn align_hitch(&mut self, tractor: &Self, on_tractor: Vec3, on_trailer: Vec3) {
+        let rear = tractor.rot * on_tractor;
+        let front = self.rot * on_trailer;
+        self.pos = tractor.pos + rear - front;
+        self.vel = tractor.vel + tractor.ang.cross(rear) - self.ang.cross(front);
+    }
+}
+
 /// Поза на время владельца `t`: между двумя принятыми — по прямой и сферически, после последней — по её скорости
 /// не дальше `EXTRAPOLATE`, до первой — первая. Спуск и прицел — ближайшей позы не позже `t`.
 fn sample(poses: &VecDeque<(f64, net::Pose)>, t: f64) -> Option<Sample> {
@@ -1656,6 +1684,20 @@ fn sample(poses: &VecDeque<(f64, net::Pose)>, t: f64) -> Option<Sample> {
 #[cfg(test)]
 mod cine_tests {
     use super::*;
+
+    #[test]
+    fn ghost_trailer_matches_the_tractor_at_the_pivot() {
+        let pose = |pos, rot, vel, ang| Sample { pos, rot, vel, ang, steer: 0.0, fire: 0, aim: None };
+        let tractor = pose(Vec3::new(40.0, 2.0, 50.0), Quat::from_rotation_y(1.0), Vec3::Z * 12.0, Vec3::Y * 0.5);
+        let mut trailer = pose(Vec3::ZERO, Quat::from_rotation_y(0.6), Vec3::ZERO, Vec3::Y * 0.3);
+        let rot = trailer.rot;
+        let rear = Vec3::new(0.0, 0.4, -3.0);
+        let front = Vec3::Z * 3.3;
+        trailer.align_hitch(&tractor, rear, front);
+        assert_eq!(trailer.rot, rot);
+        assert!((trailer.pos + trailer.rot * front).abs_diff_eq(tractor.pos + tractor.rot * rear, 1e-5));
+        assert!((trailer.vel + trailer.ang.cross(trailer.rot * front)).abs_diff_eq(tractor.vel + tractor.ang.cross(tractor.rot * rear), 1e-5));
+    }
 
     /// №289: камера катсцены хоста у гостя — между позами плавно, по времени хоста, несмотря на неровный приход
     /// пакетов; склейка кадров — скачком.

@@ -15,7 +15,9 @@ use std::sync::OnceLock;
 /// Имя файла в `exm_net/`.
 pub const FILE: &str = "personal_triggers.xml";
 
-/// Стандартный файл: Пешт r1m3.
+const TRAILER_EXIT: &str = "trExitFromTowns";
+
+/// Стандартный файл: Пешт r1m3 и прицепы nektomod при выезде из города.
 pub const DEFAULT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <!--
   Личные триггеры сетевой игры Ex Machina on Rust (exm-rust).
@@ -24,9 +26,15 @@ pub const DEFAULT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   Var — переменная, которую итог хоста у гостя не перезаписывает (глобальные SetVar/GetVar скриптов — переменные
   триггера GlobalVar; переменная с этим именем у любого триггера карты).
   Файл можно править (моды); удалённый файл пишется заново при запуске сетевой игры.
+  Для старого файла без Version движок добавляет в памяти trExitFromTowns на картах nektomod.
+  Version="2" означает, что применяется список из файла целиком.
 -->
-<PersonalTriggers>
+<PersonalTriggers Version="2">
+	<!-- nektomod: на выезде каждый игрок цепляет прицеп к своему кузову. -->
+	<Map Name="r1m1"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r1m2"><Trigger Name="trExitFromTowns" /></Map>
 	<Map Name="r1m3">
+		<Trigger Name="trExitFromTowns" />
 		<!-- Пешт — город-мост: переезжает, решает и платит каждый игрок сам. -->
 		<Trigger Name="tr_PeshtTrue" />
 		<Trigger Name="tr_PeshtFalse" />
@@ -36,6 +44,13 @@ pub const DEFAULT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 		<Trigger Name="tr_RolikAndPosLeavePesht_false" />
 		<Var Name="globalEnterToPesht" />
 	</Map>
+	<Map Name="r1m4"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r2m1"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r2m2"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r3m1"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r3m2"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r4m1"><Trigger Name="trExitFromTowns" /></Map>
+	<Map Name="r4m2"><Trigger Name="trExitFromTowns" /></Map>
 </PersonalTriggers>
 "#;
 
@@ -54,14 +69,22 @@ pub struct Personal {
 
 impl Personal {
     pub fn parse(text: &str) -> Personal {
+        let Ok(doc) = crate::formats::xml::parse(text) else { return Personal::default() };
         let mut out = Personal::default();
-        let Ok(doc) = crate::formats::xml::parse(text) else { return out };
         for m in doc.children_named("Map") {
             let Some(map) = m.attr("Name").map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()) else { continue };
             let rules = out.maps.entry(map).or_default();
             let names = |tag: &str| m.children_named(tag).filter_map(|t| t.attr("Name")).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect::<Vec<_>>();
             rules.triggers.extend(names("Trigger"));
             rules.vars.extend(names("Var"));
+        }
+        // Старый файл мог содержать настройки мода. Добавляем только новое правило, сохраняя его список.
+        if doc.name.eq_ignore_ascii_case("PersonalTriggers") && doc.attr("Version").is_none() {
+            for (map, rules) in Personal::parse(DEFAULT).maps {
+                if rules.triggers.contains(TRAILER_EXIT) {
+                    out.maps.entry(map).or_default().triggers.insert(TRAILER_EXIT.to_string());
+                }
+            }
         }
         out
     }
@@ -101,15 +124,28 @@ pub fn get(root: &Path) -> &'static Personal {
 mod tests {
     use super::*;
 
-    /// Стандартный файл разбирается: Пешт r1m3 — шесть триггеров и переменная берега; имя карты — без учёта регистра.
+    /// Стандартный файл содержит правила Пешта и выезда nektomod; имя карты — без учёта регистра.
     #[test]
     fn default_file_lists_pesht() {
         let p = Personal::parse(DEFAULT);
         let r = p.map("R1M3").expect("r1m3");
-        assert_eq!(r.triggers.len(), 6);
+        assert_eq!(r.triggers.len(), 7);
         assert!(p.trigger("r1m3", "tr_LeavePesht"));
         assert!(!p.trigger("r1m3", "GlobalVar"));
         assert!(r.vars.contains("globalEnterToPesht"));
-        assert!(p.map("r1m1").is_none());
+        assert!(p.trigger("r1m1", TRAILER_EXIT));
+        assert!(p.trigger("r4m2", TRAILER_EXIT));
+        assert!(p.map("cr_suomi").is_none());
+    }
+
+    #[test]
+    fn old_personal_file_gains_trailer_exit_and_keeps_custom_rules() {
+        let p = Personal::parse(r#"<PersonalTriggers><Map Name="r1m1"><Trigger Name="Custom" /><Var Name="localVar" /></Map></PersonalTriggers>"#);
+        let map = p.map("r1m1").unwrap();
+        assert!(map.triggers.contains(TRAILER_EXIT));
+        assert!(map.triggers.contains("Custom"));
+        assert!(map.vars.contains("localVar"));
+        assert!(p.trigger("r4m2", TRAILER_EXIT));
+        assert!(Personal::parse(r#"<PersonalTriggers Version="2" />"#).map("r1m1").is_none());
     }
 }
