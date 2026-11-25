@@ -109,6 +109,7 @@ const SHADOW_PULLBACK: f32 = 400.0;
 struct Globals {
     view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
+    /// Взгляд камеры, в w — число лучей на точку отражения.
     forward: [f32; 4],
     /// Направление на солнце и число лучей для контактных теней в w (0 — выключены).
     sun: [f32; 4],
@@ -3906,9 +3907,10 @@ impl Renderer {
         forced.unwrap_or_else(|| if self.graphics.ao { self.graphics.ao_power.clamp(crate::graphics::AO_MIN, crate::graphics::AO_MAX) as f32 * 0.01 } else { 0.0 })
     }
 
-    /// Истории SSR нужна: SSR, «Динамические» (их промахи — куб) и трассировка (вода берёт SSR).
+    /// Историю читают модели и вода в экранных и динамических отражениях.
     fn ssr_wanted(&self) -> bool {
-        matches!(self.graphics.reflections, crate::graphics::Reflections::Ssr | crate::graphics::Reflections::Dynamic) || (self.graphics.ray_traced() && self.ray.is_some())
+        !(self.graphics.ray_traced() && self.ray.is_some())
+            && matches!(self.graphics.reflections, crate::graphics::Reflections::Ssr | crate::graphics::Reflections::Dynamic)
     }
 
     fn set_samples(&mut self, samples: u32) {
@@ -3921,7 +3923,7 @@ impl Renderer {
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
-        self.water.set_samples(device, self.format, &self.globals_layout, samples);
+        self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_shaders.0);
         self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
@@ -4279,15 +4281,10 @@ impl Renderer {
             self.set_samples(self.samples);
         }
         self.globals.sun[3] = shadow_samples as f32;
-        // Отражения SSR: история в размер кадра (без них — 1×1) и камера, которой она снята. С трассировкой модели
-        // отражают лучами, историю читает только вода — куски не уровня зеркала (`Water::needs_ssr`): нет таких в
-        // кадре — кадр в историю не снимается (№296, ~6% видеокарты), а камера истории сбрасывается, и вода, появившись,
-        // кадр обходится без SSR, а не читает прежний снимок. Сама текстура остаётся (иначе каждое появление воды
-        // пересобирало бы привязки и кэши команд).
-        let water_ssr = self.water.has_surface()
-            && self.water.needs_ssr(camera, &view_planes, draw_far, water_plane, self.graphics.water == crate::graphics::Water::Ultra);
-        let ssr_on = self.ssr_wanted() && (!rays || water_ssr);
-        if self.ssr.ensure(&self.device, self.ssr_wanted().then_some(self.size)) {
+        self.globals.forward[3] = self.graphics.ray_reflection_samples() as f32;
+        // При трассировке и модели, и вода получают отражение из сцены лучей.
+        let ssr_on = self.ssr_wanted();
+        if self.ssr.ensure(&self.device, ssr_on.then_some(self.size)) {
             self.rebuild_globals_bind();
         }
         match self.ssr_camera.filter(|_| ssr_on && self.ssr.valid) {

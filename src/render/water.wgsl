@@ -186,6 +186,7 @@ fn water_reflection(p: vec3<f32>, view: vec3<f32>, slope: vec2<f32>) -> vec4<f32
 // уровне `level` или берега, постройки и машины прошлого кадра поверх неба.
 fn reflected(world: vec3<f32>, level: f32, view: vec3<f32>, normal: vec3<f32>, slope: vec2<f32>) -> vec3<f32> {
     let ray = reflect(-view, normal);
+    // @RT_WATER_REFLECT
     var env = sky_env(ray, world);
     if (g.options.z > 1.5) {
         let planar = w.heights.z > 0.5 && abs(level - w.heights.w) < 0.65;

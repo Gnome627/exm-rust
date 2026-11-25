@@ -123,6 +123,7 @@ pub struct Graphics {
     /// «Трассировка отражений» (№209, решение пользователя 10.11.2026): флажок под «Отражениями». Только на видеокарте
     /// с лучами ([`ray_tracing_supported`]); включённая заменяет «Отражения» целиком (окно гасит их список).
     pub ray_tracing: bool,
+    pub ray_reflection_quality: usize,
     /// Контактные тени от солнца, независимо от трассировки отражений.
     pub ray_shadows: bool,
     pub ray_shadow_quality: usize,
@@ -209,7 +210,7 @@ impl Default for Graphics {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
         // вода «Ультра» — решение пользователя 16.11.2026 (№265, 0.0.10.5).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, ray_shadows: false, ray_shadow_quality: 1, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, ray_reflection_quality: 0, ray_shadows: false, ray_shadow_quality: 1, lights: Lights::Improved, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -333,6 +334,14 @@ pub const CHOICES: &[Choice] = &[
         allowed: always,
     },
     Choice {
+        key: "exm_ray_reflection_quality",
+        text: "gfx.ray_tracing",
+        values: &["Низкое", "Среднее", "Высокое", "Ультра"],
+        get: |g| g.ray_reflection_quality.min(3),
+        set: |g, i| g.ray_reflection_quality = i.min(3),
+        allowed: always,
+    },
+    Choice {
         key: "exm_water",
         text: "gfx.quality.water",
         values: &["Низкое", "Высокое", "Ультра"],
@@ -364,6 +373,11 @@ impl Graphics {
     /// Трассировка отражений идёт: выбрана и видеокарта умеет (настройки с другого компьютера её не включат).
     pub fn ray_traced(&self) -> bool {
         self.ray_tracing && ray_tracing_supported()
+    }
+
+    /// Число лучей на точку отражающей поверхности, если включена трассировка отражений.
+    pub fn ray_reflection_samples(&self) -> u32 {
+        1 << self.ray_reflection_quality.min(3)
     }
 
     /// Число лучей на освещённую точку вблизи камеры. Ноль отключает трассировку теней.
@@ -528,8 +542,10 @@ mod tests {
     #[test]
     fn dynamic_reflections_and_ray_tracing_roundtrip() {
         assert!(!Graphics::default().ray_tracing);
+        assert_eq!(Graphics::default().ray_reflection_samples(), 1);
         let mut g = Graphics::default();
-        g.apply_str("reflections=3,ray_tracing=1");
+        g.apply_str("reflections=3,ray_tracing=1,ray_reflection_quality=3");
+        assert_eq!(g.ray_reflection_samples(), 8);
         assert_eq!((g.reflections, g.ray_tracing), (Reflections::Dynamic, true));
         let mut back = Graphics::default();
         for line in g.attrs().lines().filter(|l| !l.is_empty()) {

@@ -210,7 +210,7 @@ impl WaterPass {
             ],
         });
         let (surface_pipeline, surf_pipeline) =
-            Self::pipelines(device, format, globals, &layout, samples);
+            Self::pipelines(device, format, globals, &layout, samples, false);
         let key = |name: &str, default: &str| {
             level
                 .keys
@@ -456,6 +456,7 @@ impl WaterPass {
         globals: &wgpu::BindGroupLayout,
         layout: &wgpu::BindGroupLayout,
         samples: u32,
+        rays: bool,
     ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
         let make = |label, source, buffers: &[wgpu::VertexBufferLayout]| {
             pipeline(
@@ -476,8 +477,7 @@ impl WaterPass {
             )
         };
         (
-            // «Ультра» — отдельным модулем в той же программе (№263).
-            make("вода", concat!(include_str!("water.wgsl"), "\n", include_str!("water_ultra.wgsl")), &[POSITION_LAYOUT]),
+            make("вода", &water_source(rays), &[POSITION_LAYOUT]),
             make("прибой", crate::render::wgsl::SURF, &[SURF_LAYOUT]),
         )
     }
@@ -488,9 +488,10 @@ impl WaterPass {
         format: wgpu::TextureFormat,
         globals: &wgpu::BindGroupLayout,
         samples: u32,
+        rays: bool,
     ) {
         (self.surface_pipeline, self.surf_pipeline) =
-            Self::pipelines(device, format, globals, &self.layout, samples);
+            Self::pipelines(device, format, globals, &self.layout, samples, rays);
     }
 
     pub fn weather(&mut self, waves: Waves, from: Option<(Waves, f32)>, seconds: f32) {
@@ -533,22 +534,6 @@ impl WaterPass {
                     .total_cmp(&b.distance_squared(camera.pos))
             })
             .map(|p| p.y)
-    }
-
-    /// Читает ли вода кадра историю SSR (`water_reflection` в `water.wgsl`): её берут видимые куски воды, которые не
-    /// отражаются зеркальной сценой, — уровень которых дальше 0,65 м от плоскости зеркала `plane` (нет зеркала — любые).
-    /// Видимость — как у `plane`; порог с запасом в сторону «читает» (№296). Кроме «Ультра» уровень точки в шейдере — с
-    /// волнами (`in.world.y`), и гребень основного водоёма тоже уходит в SSR: там порог меньше на высоту волн.
-    pub fn needs_ssr(&self, camera: &Camera, planes: &[glam::Vec4; 4], far: f32, plane: Option<f32>, ultra: bool) -> bool {
-        let forward = camera.forward();
-        let radius = TILE * std::f32::consts::FRAC_1_SQRT_2 + 2.0;
-        let height = |w: &Waves| w.heights[0].abs() + w.heights[1].abs();
-        let waves = if ultra { 0.0 } else { height(&self.waves).max(self.waves_from.map_or(0.0, |(w, _)| height(&w))) };
-        self.cells.iter().any(|p| {
-            (*p - camera.pos).dot(forward) - radius <= far
-                && planes.iter().all(|pl| pl.truncate().dot(*p) + pl.w >= -radius)
-                && plane.is_none_or(|h| (p.y - h).abs() + waves >= 0.6)
-        })
     }
 
     /// `refracted` — в этом кадре под воду снято преломление (`refraction.rs`): режим 2 шейдера вместо альфы.
@@ -634,6 +619,25 @@ fn params_buffer(device: &wgpu::Device) -> wgpu::Buffer {
         mapped_at_creation: false,
     })
 }
+
+/// У всех уровней воды общий расчёт отражения, в том числе у модуля «Ультра».
+fn water_source(rays: bool) -> std::borrow::Cow<'static, str> {
+    const BASE: &str = concat!(include_str!("water.wgsl"), "\n", include_str!("water_ultra.wgsl"));
+    if !rays {
+        return BASE.into();
+    }
+    let source = BASE.replace("// @RT_WATER_REFLECT", r#"
+    if (g.options.z > 3.5) {
+        // Наклоны мелких волн сильно сдвигают отражение далёкого берега. С удалением
+        // усредняем их влияние на отражение, сохраняя рябь в преломлении и блике.
+        let close = 1.0 - smoothstep(12.0, 85.0, distance(g.camera.xyz, world));
+        let tilt = slope * mix(0.12, 0.55, close);
+        let filtered = normalize(vec3<f32>(tilt.x, 1.0, tilt.y));
+        return rt_water_reflect(world, reflect(-view, filtered), level);
+    }"#);
+    format!("{}\n{source}", crate::render::wgsl::RAYTRACE).into()
+}
+
 fn bind(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1053,6 +1057,13 @@ fn generate_shores(level: &Level) -> Vec<Vec<Vec3>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn water_ray_shader_has_shared_reflection() {
+        let source = format!("{}\n{}", crate::render::wgsl::GLOBALS, super::water_source(true));
+        assert!(source.contains("return rt_water_reflect(world, reflect(-view, filtered), level);"));
+        let module = wgpu::naga::front::wgsl::parse_str(&source).expect("шейдер воды с лучами");
+        assert!(module.entry_points.iter().any(|entry| entry.name == "fs"));
+    }
     use super::*;
 
     #[test]
